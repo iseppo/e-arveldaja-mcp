@@ -13,6 +13,7 @@ import { classifyMutationFailure, isMutationIndeterminate, MutationIndeterminate
 import { BaseResource, cache } from "./base-resource.js";
 import { afterRegistration } from "../banking/confirmation-outcome.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
+import { resolvePayrollLiability, type PayrollLiabilityResolution } from "../banking/salary-payment.js";
 import {
   compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, TransactionMaterialDriftError,
   type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
@@ -325,6 +326,8 @@ export function matchesClientWrite(baseline: BankTransactionMaterialSnapshot, cl
 // lock): two in-process confirms of one transaction must not interleave their
 // client auto-fix/reassign update with the other's register call.
 const confirmLocks = new Map<string, Promise<void>>();
+/** The equity guard's lock release and the payroll liability of the chart it read (unset without a guard: the standard 2610). */
+interface GuardState { release?: () => void; payrollLiability?: PayrollLiabilityResolution }
 // Confirm locks the current async call chain holds, so confirm() inside withConfirmLock() does not wait on itself.
 const heldConfirmLocks = new AsyncLocalStorage<ReadonlySet<string>>();
 
@@ -349,10 +352,12 @@ export class TransactionsApi extends BaseResource<Transaction> {
     transaction: EquityBankTransaction,
     body: TransactionDistribution[],
     options: TransactionConfirmOptions | undefined,
-    equityLock: { release?: () => void },
+    equityLock: GuardState,
   ): Promise<void> {
     if (!this.accountDistributionGuard || !body.some(dist => dist.related_table === "accounts")) return;
-    equityLock.release = await this.accountDistributionGuard({ transactionId: id, transaction, distributions: body, approval: options?.equityApproval });
+    const { release, accounts } = await this.accountDistributionGuard({ transactionId: id, transaction, distributions: body, approval: options?.equityApproval });
+    equityLock.release = release;
+    equityLock.payrollLiability = resolvePayrollLiability(accounts);
   }
 
   public invalidateTransactionsAfterAmbiguousCleanup(): void {
@@ -455,7 +460,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     }
     return this.withConfirmLock(id, async () => {
       // The equity guard's lock, held through registration and cache invalidation (Astra rr1 A1).
-      const equityLock: { release?: () => void } = {};
+      const equityLock: GuardState = {};
       try {
         return await this.confirmUnlocked(id, distributions, options, equityLock);
       } finally {
@@ -491,7 +496,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     id: number,
     distributions: TransactionDistribution[] | undefined,
     options: TransactionConfirmOptions | undefined,
-    equityLock: { release?: () => void },
+    equityLock: GuardState,
   ): Promise<ApiResponse> {
     const body = distributions ?? [];
     const autoFixClientsId = options?.autoFixClientsId !== false;
@@ -680,7 +685,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     }
 
     const refusal = body.some(row => row.related_table === "accounts")
-      ? accountBindingRefusal(error, tx ?? options?.expectedTransaction) : undefined;
+      ? accountBindingRefusal(error, tx ?? options?.expectedTransaction, equityLock.payrollLiability) : undefined;
     const rejection = refusal && error instanceof HttpError ? new AccountNotBankBindableError(error, refusal) : error;
     if (clientWrite && baseline) {
       cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));

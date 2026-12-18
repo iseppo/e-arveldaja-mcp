@@ -24,6 +24,7 @@ import {
   parseDescription,
   renderDescription,
   reviewedFx,
+  reviewedWisePayrollPurpose,
   reviewedWiseTagId,
   signedDirectionMarker,
   startsWithMainWiseTag,
@@ -35,6 +36,7 @@ import {
   wiseTagIdentity,
   withoutCamtMarkerLineStrict,
   withoutDirectionMarker,
+  WISE_PURPOSE_ADVANCE_OR_OTHER_TAG,
   type ParsedDescription,
 } from "./description-codec.js";
 
@@ -76,6 +78,34 @@ describe("description codec: byte identity", () => {
       const camt = parseDescription(description).camt;
       if (camt) expect(camt.metadata).toEqual(extractCamtDescriptionMetadata(description));
     }
+  });
+});
+
+describe("description codec: the owner's Wise payroll answer (Astra high M2)", () => {
+  const answered = (word: string, fx = "") => `WISE:TRANSFER-101 [wise_reviewed] ${fx}${word ? word + " " : ""}Mari Maasikas [source_direction=OUT]`;
+
+  it("the advance_or_other tag leaves every existing reader's decision unchanged", () => {
+    const tagged = [answered(WISE_PURPOSE_ADVANCE_OR_OTHER_TAG), answered(WISE_PURPOSE_ADVANCE_OR_OTHER_TAG, "fx=USD:12.34 "),
+      `WISE:TRANSFER-101 [wise_reviewed] ${WISE_PURPOSE_ADVANCE_OR_OTHER_TAG} [source_direction=OUT]`];
+    expect(failuresOver(tagged)).toEqual([]);
+    const plain = answered("");
+    const tag = answered(WISE_PURPOSE_ADVANCE_OR_OTHER_TAG);
+    for (const reader of ["signedDirection", "reviewedWiseTagId", "strictOtherWiseTag", "wiseTag", "startsWithWiseCs", "firstSpaceToken"] as const) {
+      expect(ORACLES[reader](tag), reader).toEqual(ORACLES[reader](plain));
+    }
+    expect(ORACLES.reviewedDraftPrefix(tag, "TRANSFER-101")).toBe(true);
+  });
+
+  it("reads the answer only from its reserved place", () => {
+    expect(reviewedWisePayrollPurpose(answered("palk"))).toBe("salary");
+    expect(reviewedWisePayrollPurpose(answered(WISE_PURPOSE_ADVANCE_OR_OTHER_TAG))).toBe("advance_or_other");
+    expect(reviewedWisePayrollPurpose(answered("palk", "fx=USD:12.34 "))).toBe("salary");
+    expect(reviewedWisePayrollPurpose(answered(""))).toBeUndefined();
+    expect(reviewedWisePayrollPurpose(answered("Palk"))).toBeUndefined();
+    expect(reviewedWisePayrollPurpose(answered("palkade"))).toBeUndefined();
+    expect(reviewedWisePayrollPurpose(`WISE:TRANSFER-101 Mari ${WISE_PURPOSE_ADVANCE_OR_OTHER_TAG} [source_direction=OUT]`)).toBeUndefined();
+    expect(reviewedWisePayrollPurpose(`WISE:FEE:TRANSFER-101 [wise_reviewed] palk [source_direction=OUT]`)).toBeUndefined();
+    expect(reviewedWisePayrollPurpose("palk")).toBeUndefined();
   });
 });
 

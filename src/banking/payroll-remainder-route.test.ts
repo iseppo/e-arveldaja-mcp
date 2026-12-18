@@ -3,6 +3,9 @@ import type { Account, Journal, Transaction } from "../types/api.js";
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { payrollRemainderRoutes } from "./payroll-remainder-route.js";
 
+const AMOUNT_ONLY_ET = "Summa kattub maksmata palgaga. Kontrolli saajat ja palgaarvestust. Kui see on palgamakse, jäta pangarida alles ja seo see " +
+  "e-arveldajas palgaarvestusega (Personal → Väljamaksete arvestus). Kui saaja on teine, kontrolli makse selgitust ja arvet.";
+
 // Synthetic chart, journals and rows (owner run 2026-12-17 shape: November salary declared, a
 // 0.01 net-pay remainder paid in December from the bank).
 const accounts = [
@@ -29,12 +32,13 @@ const row = (overrides: Partial<Transaction> = {}): Transaction => withSignedCam
 } as Transaction, "DBIT", "LHVT0000000001");
 
 describe("payroll payment guidance", () => {
-  it("tells the owner to link a remainder equal to the open 2610 balance to the payroll calculation, never to book it", () => {
+  it("tells the owner to link a salary remainder equal to the open 2610 balance to the payroll calculation, never to book it", () => {
     const routes = payrollRemainderRoutes({ transactions: [row()], journals: payroll, accounts });
     const route = routes.get(14000010)!;
     expect(route).toMatchObject({
-      code: "payroll_payment_link_in_e_arveldaja", account_number: "2610", open_balance_eur: 0.01, basis: "amount_equals_open_balance",
+      code: "payroll_payment_link_in_e_arveldaja", account_number: "2610", open_balance_eur: 0.01, basis: "payroll_text",
     });
+    expect(route.owner_sentence_et).toMatch(/^See on palgamakse/);
     expect(route.owner_sentence_et).toContain("Märgi makstuks");
     expect(route.owner_sentence_et).toContain("kontole 2521, mitte 2520");
     expect(route.owner_sentence_et).not.toContain("broneeri");
@@ -63,6 +67,73 @@ describe("payroll payment guidance", () => {
     expect(payrollRemainderRoutes({ transactions: [row()], journals, accounts }).get(14000010)?.basis).toBe("payroll_text");
     expect(payrollRemainderRoutes({ transactions: [{ ...plain, clients_id: 77 }], journals, accounts }).get(14000010)?.basis)
       .toBe("amount_equals_client_open_balance");
+  });
+
+  // Astra high M2: an amount coincidence is a conditional hint, never "See on palgamakse" or "Märgi makstuks".
+  it("supplier amount coincidence: conditional guidance only", () => {
+    const supplier = row({ clients_id: 88, description: "Invoice payment", bank_account_name: "Supplier OÜ" });
+    const route = payrollRemainderRoutes({ transactions: [supplier], journals: payroll, accounts }).get(14000010)!;
+    expect(route).toMatchObject({ basis: "amount_equals_open_balance", account_number: "2610" });
+    expect(route.owner_sentence_et).toBe(AMOUNT_ONLY_ET);
+    expect(route.owner_sentence_et).not.toContain("See on palgamakse");
+    expect(route.owner_sentence_et).not.toContain("Märgi makstuks");
+    expect(route.next_action).toMatch(/^Only the amount matches/);
+    expect(route.next_action).toContain("Otherwise continue matching the payment");
+    expect(route.next_action).not.toContain("Märgi makstuks");
+  });
+
+  it("advance_or_other suppresses: the owner's answer drops the amount route and defeats payroll wording", () => {
+    const advance = (name: string, extra: Partial<Transaction> = {}) => ({
+      ...row(), bank_ref_number: null, ...extra,
+      description: `WISE:TRANSFER-101 [wise_reviewed] [wise_purpose=advance_or_other] ${name} [source_direction=OUT]`,
+    });
+    expect(payrollRemainderRoutes({ transactions: [advance("Mari Maasikas")], journals: payroll, accounts }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [advance("Palk OÜ")], journals: payroll, accounts }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [advance("Mari Maasikas", { ref_number: "palk" })], journals: payroll, accounts }).size).toBe(0);
+    // Paired: the same draft answered "salary", and the tag outside its reserved place, still route.
+    const salary = { ...row(), bank_ref_number: null, description: "WISE:TRANSFER-101 [wise_reviewed] palk Mari Maasikas [source_direction=OUT]" };
+    expect(payrollRemainderRoutes({ transactions: [salary], journals: payroll, accounts }).get(14000010)?.basis).toBe("payroll_text");
+    const misplaced = { ...row(), bank_ref_number: null, description: "WISE:TRANSFER-101 Mari [wise_purpose=advance_or_other] [source_direction=OUT]" };
+    expect(payrollRemainderRoutes({ transactions: [misplaced], journals: payroll, accounts }).get(14000010)?.basis).toBe("amount_equals_open_balance");
+  });
+
+  it("a one-cent difference removes the equality hint; a real 0.01 remainder with salary text still routes", () => {
+    // Open 0.02: a 0.01 row is not the whole balance.
+    const wider = [payroll[0]!, journal(502, "2026-11-30", [[2610, "D", 999.98], [1020, "C", 999.98]], { clients_id: 77 })];
+    expect(payrollRemainderRoutes({ transactions: [row({ description: "Ülekanne" })], journals: wider, accounts }).size).toBe(0);
+    expect(payrollRemainderRoutes({ transactions: [row()], journals: wider, accounts }).get(14000010)).toMatchObject({
+      basis: "payroll_text", open_balance_eur: 0.02,
+    });
+  });
+
+  // Astra high M3 (reference part): the reference is read for payroll wording, the counterparty name never is.
+  it("reference palk: payroll wording in ref_number or bank_ref_number routes", () => {
+    const wider = [payroll[0]!, journal(502, "2026-11-30", [[2610, "D", 999.98], [1020, "C", 999.98]], { clients_id: 77 })];
+    const viaRef = row({ description: "Ülekanne", ref_number: "palk" });
+    expect(payrollRemainderRoutes({ transactions: [viaRef], journals: wider, accounts }).get(14000010)?.basis).toBe("payroll_text");
+    const viaBankRef = { ...row({ description: "Ülekanne" }), bank_ref_number: "Palk november" };
+    expect(payrollRemainderRoutes({ transactions: [viaBankRef], journals: wider, accounts }).get(14000010)?.basis).toBe("payroll_text");
+  });
+
+  it("name Palk negative control: a counterparty named Palk is not payroll wording", () => {
+    const wider = [payroll[0]!, journal(502, "2026-11-30", [[2610, "D", 999.98], [1020, "C", 999.98]], { clients_id: 77 })];
+    const named = row({ description: "Ülekanne", bank_account_name: "Palk Ltd" });
+    expect(payrollRemainderRoutes({ transactions: [named], journals: wider, accounts }).size).toBe(0);
+  });
+
+  it("names the resolved account, not 2610, on a renumbered chart", () => {
+    const renumbered = [
+      { id: 1020, name_est: "Arvelduskonto", is_valid: true },
+      { id: 2610, name_est: "Muud viitvõlad", is_valid: true },
+      { id: 2625, name_est: "Võlad töövõtjatele", is_valid: true },
+    ] as unknown as Account[];
+    const journals = payroll.map(j => ({ ...j, postings: j.postings.map(p => p.accounts_id === 2610 ? { ...p, accounts_id: 2625 } : p) }));
+    const route = payrollRemainderRoutes({ transactions: [row()], journals, accounts: renumbered }).get(14000010)!;
+    expect(route).toMatchObject({ account_number: "2625", basis: "payroll_text" });
+    expect(route.owner_sentence_et).toContain("kontole 2625");
+    expect(route.next_action).toContain("Do not book it straight to 2625");
+    // The unrelated 2610 carries nothing.
+    expect(payrollRemainderRoutes({ transactions: [row()], journals: payroll, accounts: renumbered }).size).toBe(0);
   });
 
   it("offers nothing without an open balance covering the row", () => {

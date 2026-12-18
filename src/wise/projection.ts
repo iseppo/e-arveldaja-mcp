@@ -9,6 +9,8 @@ import {
   wiseFeeTagOf,
   wiseLegTagMatch,
   wiseTagIdPart,
+  WISE_PURPOSE_ADVANCE_OR_OTHER_TAG,
+  WISE_PURPOSE_SALARY_WORD,
 } from "../ledger-markers/description-codec.js";
 import { createHash } from "node:crypto";
 import type { AccountDimension, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
@@ -1232,9 +1234,11 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const narrativeParts: string[] = [];
     if (input.reviewedActivity) narrativeParts.push("[wise_reviewed]");
     if (input.reviewedActivity && row.reviewedFx) narrativeParts.push(reviewedFxNarrative(row.reviewedFx));
-    // The owner's "salary" answer travels in the draft as the payroll word, early so the cap never trims
-    // it: the unconfirmed-row analysis then says to link the payment to the payroll calculation in e-arveldaja, not an expense or 1360.
-    if (input.reviewedActivity && row.reviewedPayrollPurpose === "salary") narrativeParts.push("palk");
+    // The owner's answer travels in the draft, early so the cap never trims it: "salary" as the payroll word (the
+    // unconfirmed-row analysis then says to link the payment to the payroll calculation in e-arveldaja, not an expense
+    // or 1360), "advance_or_other" as its tag, which suppresses the amount-only payroll hint (reviewedWisePayrollPurpose).
+    if (input.reviewedActivity && row.reviewedPayrollPurpose === "salary") narrativeParts.push(WISE_PURPOSE_SALARY_WORD);
+    if (input.reviewedActivity && row.reviewedPayrollPurpose === "advance_or_other") narrativeParts.push(WISE_PURPOSE_ADVANCE_OR_OTHER_TAG);
     const narrativeName = counterpartyName && withoutReviewedMarker(counterpartyName);
     const narrativeCategory = row.category && withoutReviewedMarker(row.category);
     if (narrativeName) narrativeParts.push(narrativeName);

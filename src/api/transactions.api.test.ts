@@ -6,6 +6,7 @@ import {
 } from "./transactions.api.js";
 import { cache } from "./base-resource.js";
 import type { HttpClient } from "../http-client.js";
+import type { Account } from "../types/api.js";
 import { HttpError } from "../http-client.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -226,7 +227,7 @@ describe("TransactionsApi.confirm", () => {
     const { client, patchCalls } = makeClient({ getById: path => path.startsWith("/transactions/")
       ? unsigned : { id: Number(path.split("/").pop()), clients_id: 7 } });
     const api = new TransactionsApi(client);
-    api.setAccountDistributionGuard(async () => () => {});
+    api.setAccountDistributionGuard(async () => ({ release: () => {}, accounts: [] }));
     const rows = [{ related_table: table, related_id: 8, amount: 25 }];
     const refusal = await api.confirm(1, rows).catch((error: unknown) => error);
     expect(refusal).toMatchObject({ category: "camt_marker_unverified", camt_review_digest: expect.any(String) });
@@ -309,6 +310,36 @@ describe("TransactionsApi.confirm", () => {
     });
     // Callers that re-read the refusal (classification apply) keep the recipe.
     expect(accountBindingRefusal(failure)).toMatchObject({ journal_recipe: { document_number: "BANK:2026112100042" } });
+  });
+
+  // Astra high M1: the guard's chart decides "payroll liability", not the literal 2610.
+  it.each([
+    ["409 2625", "2625", false],
+    ["409 repurposed 2610", "2610", true],
+  ] as const)("%s: the chart the guard read decides between payroll guidance and the journal recipe", async (_label, account, recipe) => {
+    const detail = wrapUntrustedOcr(`The account ${account} has not been allowed to be reconciled ([1010, 1020])!`);
+    const row = {
+      id: 3, status: "PROJECT", clients_id: 7, type: "C", date: "2026-11-21", amount: 100, cl_currencies_id: "EUR",
+      accounts_dimensions_id: 900001, bank_ref_number: "2026112100042", description: "Ülekanne",
+    };
+    const { client } = makeClient({
+      getById: () => row,
+      patchHandler: () => { throw new HttpError("HTTP 409", 409, "PATCH", "/transactions/3/register", { upstream_detail: detail }); },
+    });
+    const api = new TransactionsApi(client);
+    const chart = [
+      { id: 2610, name_est: "Muud viitvõlad", account_type_est: "Kohustused", is_valid: true },
+      { id: 2625, name_est: "Võlad töövõtjatele", account_type_est: "Kohustused", is_valid: true },
+    ] as unknown as Account[];
+    api.setAccountDistributionGuard(async () => ({ release: () => {}, accounts: chart }));
+    const failure = await api.confirm(3, [{ related_table: "accounts", related_id: Number(account), amount: 100 }]).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ name: "AccountNotBankBindableError", account_number: account });
+    if (recipe) {
+      expect(failure).toMatchObject({ journal_recipe: { account_number: "2610" } });
+    } else {
+      expect((failure as { journal_recipe?: unknown }).journal_recipe).toBeUndefined();
+      expect((failure as { next_action: string }).next_action).toContain("Do not book it straight to 2625");
+    }
   });
 
   it("preserves other register failures and invoice-only confirmations", async () => {

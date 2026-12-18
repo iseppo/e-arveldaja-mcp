@@ -2,7 +2,8 @@ import { HttpError } from "../http-client.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { isWiseJournalLabel, startsWithWiseTag, unsuffixedMainWiseId, wiseJournalLabel } from "../ledger-markers/description-codec.js";
-import { PAYROLL_LIABILITY_ACCOUNT, payrollPaymentGuidance } from "./payroll-remainder-route.js";
+import { payrollPaymentGuidance } from "./payroll-remainder-route.js";
+import { isPayrollLiabilityAccount, type PayrollLiabilityResolution } from "./salary-payment.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, normalizeOptionalReference } from "../camt/duplicate-identity.js";
 
 /**
@@ -113,9 +114,12 @@ function recipeNextAction(recipe: BankRowJournalRecipe, lead: string): string {
 
 /**
  * Only the register endpoint's specific refusal is interpreted; no chart flags are guessed.
- * With the refused row, the refusal carries the journal recipe and leads with it.
+ * With the refused row, the refusal carries the journal recipe and leads with it. `payrollLiability` is the
+ * chart's payroll liability as resolved before the write (no chart: the standard 2610).
  */
-export function accountBindingRefusal(error: unknown, transaction?: RecipeSource): AccountBindingRefusal | undefined {
+export function accountBindingRefusal(
+  error: unknown, transaction?: RecipeSource, payrollLiability?: PayrollLiabilityResolution,
+): AccountBindingRefusal | undefined {
   if (error instanceof AccountNotBankBindableError) {
     return {
       code: error.code, account_number: error.account_number, next_action: error.next_action, upstream_detail: error.upstream_detail,
@@ -130,7 +134,7 @@ export function accountBindingRefusal(error: unknown, transaction?: RecipeSource
   if (!match) return undefined;
   // The payroll liability is never a journal-recipe account: a salary payment booked straight to it leaves the payroll
   // calculation unpaid and the income tax on 2521 (live 2026-12-17). The owner links it to the calculation instead.
-  const payroll = match[1] === String(PAYROLL_LIABILITY_ACCOUNT);
+  const payroll = isPayrollLiabilityAccount(payrollLiability, match[1]!);
   const recipe = transaction && !payroll ? bankRowJournalRecipe(transaction, match[1]!) : undefined;
   return {
     code: "account_not_bank_bindable",

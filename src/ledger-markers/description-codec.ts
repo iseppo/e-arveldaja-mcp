@@ -555,6 +555,22 @@ export function reviewedFx(text: string | null | undefined): { currency: string;
   return value[end] === " " ? { currency: fx.currency, amount: fx.amount } : undefined;
 }
 
+/** The owner's Wise "salary or advance?" answers, written right after `[wise_reviewed]` (and its fx token). */
+export const WISE_PURPOSE_SALARY_WORD = "palk";
+export const WISE_PURPOSE_ADVANCE_OR_OTHER_TAG = "[wise_purpose=advance_or_other]";
+
+/**
+ * Parse view. The owner's reviewed payroll answer on a main Wise leg: the first
+ * narrative token after `[wise_reviewed]` (and fx) is exactly `palk` (salary)
+ * or `[wise_purpose=advance_or_other]`. Anywhere else the text is narrative.
+ */
+export function reviewedWisePayrollPurpose(text: string | null | undefined): "salary" | "advance_or_other" | undefined {
+  const { wise, reviewed, narrative } = parseDescription(text ?? "");
+  if (!wise || wise.prefix !== "WISE:" || wise.fee !== "" || reviewed?.raw !== "[wise_reviewed]") return undefined;
+  const first = /^\S+/.exec(narrative)?.[0];
+  return first === WISE_PURPOSE_SALARY_WORD ? "salary" : first === WISE_PURPOSE_ADVANCE_OR_OTHER_TAG ? "advance_or_other" : undefined;
+}
+
 /** SHIM: the other side of a Wise conversion, `[<amount> <CCY> @ <rate>]` on the tag's line. */
 export function wiseOppositeSide(text: string | null | undefined): { amount: string; currency: string } | undefined {
   const match = /^WISE:\S+[^\n]*?\[(\d+(?:\.\d+)?) ([A-Z]{3}) @ [^\]\n]{1,40}\]/.exec(text ?? "");

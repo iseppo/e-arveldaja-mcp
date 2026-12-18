@@ -92,8 +92,9 @@ describe("reference-less Wise transfer to a payroll recipient", () => {
     expect(command).not.toHaveProperty("create_payload.ref_number", expect.anything());
   });
 
-  // The answer must reach the draft: only "salary" carries the payroll word the unconfirmed-row analysis routes on.
-  it("carries a salary answer into the draft text; advance_or_other drafts exactly like no answer", async () => {
+  // The answer must reach the draft: "salary" as the payroll word the unconfirmed-row analysis routes on,
+  // "advance_or_other" as its tag, which suppresses the amount-only payroll hint (Astra high M2).
+  it("carries both answers into the draft text in the reserved place", async () => {
     const descriptionFor = async (purpose?: "salary" | "advance_or_other") => {
       const context = setup("TRANSFER-101", purpose ? { reviewedPayrollPurpose: purpose } : { reference: "x" });
       context.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
@@ -104,8 +105,8 @@ describe("reference-less Wise transfer to a payroll recipient", () => {
     const advance = await descriptionFor("advance_or_other");
     const none = await descriptionFor();
     expect(salary).toBe("WISE:TRANSFER-101 [wise_reviewed] palk Mari Maasikas [source_direction=OUT]");
-    expect(advance).toBe("WISE:TRANSFER-101 [wise_reviewed] Mari Maasikas [source_direction=OUT]");
-    expect(none).toBe(advance);
+    expect(advance).toBe("WISE:TRANSFER-101 [wise_reviewed] [wise_purpose=advance_or_other] Mari Maasikas [source_direction=OUT]");
+    expect(none).toBe("WISE:TRANSFER-101 [wise_reviewed] Mari Maasikas [source_direction=OUT]");
   });
 
   it("finds the payroll liability by chart, not the fixed number 2610", async () => {

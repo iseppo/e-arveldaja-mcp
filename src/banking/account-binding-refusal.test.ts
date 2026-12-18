@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal } from "./account-binding-refusal.js";
+import { resolvePayrollLiability } from "./salary-payment.js";
+import type { Account } from "../types/api.js";
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 
 describe("bank account binding refusal", () => {
@@ -83,6 +85,36 @@ describe("bank account binding refusal", () => {
     expect(refusal.next_action).not.toContain("create_journal");
     // Paired: another refused account keeps the recipe.
     expect(accountBindingRefusal(refused("5230"), refundRow)!.journal_recipe).toBeDefined();
+  });
+
+  // Astra high M1: the resolved chart account decides, not the literal 2610.
+  const renumbered = resolvePayrollLiability([
+    { id: 2610, name_est: "Muud viitvõlad", account_type_est: "Kohustused", is_valid: true },
+    { id: 2625, name_est: "  võlad  TÖÖVÕTJATELE ", account_type_est: "Kohustused", is_valid: true },
+  ] as unknown as Account[]);
+  const salaryRow = { ...refundRow, description: "Ülekanne [source_direction=OUT]" };
+
+  it("409 2625: a renumbered payroll liability gets the payroll guidance and no recipe", () => {
+    const refusal = accountBindingRefusal(refused("2625"), salaryRow, renumbered)!;
+    expect(refusal).toMatchObject({ code: "account_not_bank_bindable", account_number: "2625" });
+    expect(refusal.journal_recipe).toBeUndefined();
+    expect(refusal.next_action).toContain("Do not book it straight to 2625");
+    expect(refusal.next_action).not.toContain("create_journal");
+  });
+
+  it("409 repurposed 2610: an unrelated 2610 on that chart keeps the ordinary recipe", () => {
+    const refusal = accountBindingRefusal(refused("2610"), refundRow, renumbered)!;
+    expect(refusal.journal_recipe).toMatchObject({ account_number: "2610", document_number: "BANK:2026112100042" });
+    expect(refusal.next_action).toContain("create_journal");
+  });
+
+  it("several accounts named as the payroll liability: none of them gets a recipe", () => {
+    const ambiguous = resolvePayrollLiability([
+      { id: 2620, name_est: "Võlad töövõtjatele", is_valid: true }, { id: 2625, name_est: "Võlad töövõtjatele", is_valid: true },
+    ] as unknown as Account[]);
+    expect(accountBindingRefusal(refused("2620"), refundRow, ambiguous)!.journal_recipe).toBeUndefined();
+    expect(accountBindingRefusal(refused("2625"), refundRow, ambiguous)!.journal_recipe).toBeUndefined();
+    expect(accountBindingRefusal(refused("5230"), refundRow, ambiguous)!.journal_recipe).toBeDefined();
   });
 });
 

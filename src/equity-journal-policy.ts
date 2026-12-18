@@ -514,14 +514,15 @@ export interface EquityBankApproval {
 /**
  * Guard TransactionsApi.confirm calls before writing; throws ProtectedEquityDistributionError.
  * Resolves to the equity lock's release: the caller holds it through registration and cache
- * invalidation and calls it afterwards (a no-op when the guards did not apply).
+ * invalidation and calls it afterwards (a no-op when the guards did not apply). `accounts` is the
+ * chart the guard read, so a refused registration is explained without another read.
  */
 export type AccountDistributionGuard = (input: {
   transactionId: number;
   transaction: EquityBankTransaction;
   distributions: readonly TransactionDistribution[];
   approval?: EquityBankApproval;
-}) => Promise<() => void>;
+}) => Promise<{ release: () => void; accounts: readonly Account[] }>;
 
 /** A bank registration refused by the equity guards; nothing was written. */
 export class ProtectedEquityDistributionError extends Error {
@@ -632,7 +633,7 @@ export function createAccountDistributionGuard(api: ApiContext, runtime?: Runtim
       }, approval === undefined ? undefined : runtime);
       if (!result.ok) throw new ProtectedEquityDistributionError(result.refusal);
       approval?.onAccepted?.({ warnings: result.warnings, exceptions: result.exceptions });
-      return release;
+      return { release, accounts };
     } catch (error) {
       release();
       throw error;

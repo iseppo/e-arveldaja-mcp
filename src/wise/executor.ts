@@ -46,7 +46,7 @@ import { reviewedFxOf, wiseActivityConflictKey } from "./activity-identity.js";
 import type { ReviewedActivity } from "./activity.js";
 import { createBankTransaction } from "../bank-transaction-create.js";
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
-import { payrollLiabilityAccount } from "../banking/payroll-remainder-route.js";
+import { payrollLiabilityAccount } from "../banking/salary-payment.js";
 import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
 import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";

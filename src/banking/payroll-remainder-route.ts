@@ -1,17 +1,11 @@
 import type { Account, Journal, Transaction } from "../types/api.js";
-import { findAccountByName } from "../account-resolution.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { isProjectTransaction } from "../transaction-status.js";
+import { payrollLiabilityAccount, salaryPaymentEvidence } from "./salary-payment.js";
 
 /** Advisory route code (not a hold: nothing is held). */
 export const PAYROLL_REMAINDER_ROUTE_CODE = "payroll_payment_link_in_e_arveldaja" as const;
-
-/** Standard-chart payroll liability "Võlad töövõtjatele". */
-export const PAYROLL_LIABILITY_ACCOUNT = 2610;
-const PAYROLL_LIABILITY_NAME = /^võlad töövõtjatele$/i;
-/** Payroll words in a bank row's text (Estonian and English). */
-const PAYROLL_TEXT = /(?:^|[^\p{L}\p{N}])(?:palk|palga\p{L}*|töötasu\p{L}*|salary|salaries|wages?|payroll)(?=$|[^\p{L}\p{N}])/iu;
 
 /**
  * Guidance for an unconfirmed outgoing bank row that pays an open payroll liability (owner run
@@ -26,9 +20,13 @@ export interface PayrollRemainderRoute {
   account_number: string;
   /** Registered open credit balance of the payroll liability account up to the row's date (EUR). */
   open_balance_eur: number;
-  /** Why the row was linked to the payroll liability. */
+  /**
+   * Why the row was linked to the payroll liability. `payroll_text`: explicit salary evidence (the owner's
+   * Wise "salary" answer, or payroll wording in the description or a reference), definite guidance. The
+   * amount bases are a coincidence only: conditional guidance (check the payee first), never "Märgi makstuks".
+   */
   basis: "amount_equals_open_balance" | "amount_equals_client_open_balance" | "payroll_text";
-  /** One sentence for the owner, in Estonian. */
+  /** Owner guidance, in Estonian. */
   owner_sentence_et: string;
   /** What the agent does and does not do, in English. */
   next_action: string;
@@ -51,6 +49,18 @@ export function payrollPaymentGuidance(accountNumber: string): { owner_sentence_
   };
 }
 
+/** The guidance when only the amount equals open payroll: check the payee and the calculation first. */
+export function payrollAmountOnlyGuidance(accountNumber: string): { owner_sentence_et: string; next_action: string } {
+  return {
+    owner_sentence_et: "Summa kattub maksmata palgaga. Kontrolli saajat ja palgaarvestust. Kui see on palgamakse, jäta pangarida alles ja seo see " +
+      "e-arveldajas palgaarvestusega (Personal → Väljamaksete arvestus). Kui saaja on teine, kontrolli makse selgitust ja arvet.",
+    next_action: `Only the amount matches the open payroll liability (account ${accountNumber}); nothing says this row is a salary payment. ` +
+      "Check the payee and the payroll calculation first. If it is salary, keep the draft and ask the owner to link it to the payroll calculation " +
+      `in e-arveldaja (Personal → Väljamaksete arvestus); do not book it straight to ${accountNumber}. Otherwise continue matching the payment as usual. ` +
+      "This is a hint only: nothing is held or written.",
+  };
+}
+
 function cents(value: number): number {
   return Math.round(value * 100);
 }
@@ -62,21 +72,15 @@ function rowEurCents(tx: Transaction): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value !== 0 ? Math.abs(cents(value)) : undefined;
 }
 
-/** The payroll liability account of the chart: by name, else the standard 2610 when valid. */
-export function payrollLiabilityAccount(accounts: readonly Account[]): number | undefined {
-  const byName = findAccountByName([...accounts], PAYROLL_LIABILITY_NAME);
-  if (byName !== undefined) return byName;
-  return accounts.some(a => a.id === PAYROLL_LIABILITY_ACCOUNT && a.is_valid !== false) ? PAYROLL_LIABILITY_ACCOUNT : undefined;
-}
-
 interface LiabilityMovement { date: string; clientId: number | null; creditCents: number }
 
 /**
  * Payroll guidance keyed by transaction id. A row qualifies when it is a PROJECT row whose direction is not
  * incoming, the payroll liability account has an open registered credit balance at the row's date that
- * covers the row's EUR amount, and either the amount equals that open balance (account-wide or of the
- * row's client on the journals) or the row's text names payroll. A posting without a verified EUR amount
- * makes the balance unknown: no guidance is offered then.
+ * covers the row's EUR amount, and either the row carries explicit salary evidence (`salaryPaymentEvidence`:
+ * definite guidance) or the amount equals that open balance (account-wide or of the row's client on the
+ * journals: conditional guidance). The owner's Wise `advance_or_other` answer offers nothing. A posting
+ * without a verified EUR amount makes the balance unknown: no guidance is offered then.
  */
 export function payrollRemainderRoutes(input: {
   transactions: readonly Transaction[];
@@ -117,13 +121,16 @@ export function payrollRemainderRoutes(input: {
     const clientOpen = tx.clients_id != null
       ? upToDate.filter(m => m.clientId === tx.clients_id).reduce((sum, m) => sum + m.creditCents, 0)
       : undefined;
-    const basis: PayrollRemainderRoute["basis"] | undefined = amount === open
-      ? "amount_equals_open_balance"
-      : clientOpen === amount
-        ? "amount_equals_client_open_balance"
-        : PAYROLL_TEXT.test(tx.description ?? "") ? "payroll_text" : undefined;
+    const evidence = salaryPaymentEvidence(tx);
+    if (evidence.ownerAnswer === "advance_or_other") continue;
+    const basis: PayrollRemainderRoute["basis"] | undefined = evidence.explicitSalary
+      ? "payroll_text"
+      : amount === open
+        ? "amount_equals_open_balance"
+        : clientOpen === amount ? "amount_equals_client_open_balance" : undefined;
     if (basis === undefined) continue;
-    routes.set(tx.id!, { code: PAYROLL_REMAINDER_ROUTE_CODE, account_number: String(account), open_balance_eur: open / 100, basis, ...payrollPaymentGuidance(String(account)) });
+    const guidance = basis === "payroll_text" ? payrollPaymentGuidance(String(account)) : payrollAmountOnlyGuidance(String(account));
+    routes.set(tx.id!, { code: PAYROLL_REMAINDER_ROUTE_CODE, account_number: String(account), open_balance_eur: open / 100, basis, ...guidance });
   }
   return routes;
 }
