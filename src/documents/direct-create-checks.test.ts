@@ -154,3 +154,33 @@ describe("package D (Astra high 2026-12-17): effective KMD option, region eviden
     expect(documentFieldMismatches(read, US, { invoice_date: "2026-03-21" }, { ocrDominant: false }).map(m => m.field)).toEqual(["invoice_date"]);
   });
 });
+
+describe("package D r2 (astra r2 2026-12-18)", () => {
+  it("N6: a complete labelled number is not cut by another line ending alike; a dotted cut warns from the label", () => {
+    const text = ["Cloud Inc", "Invoice no AB1234", "Total 124.00 EUR", "Please quote payment reference PAY-AB1234."].join("\n");
+    const read: ExtractedReceiptFields = { invoice_number: "AB1234", total_gross: 124 };
+    expect(documentFieldMismatches(read, text, { invoice_number: "CD9876" }, { ocrDominant: false }).map(m => m.field)).toEqual(["invoice_number"]);
+    expect(documentFieldWarnings(read, text, { invoice_number: "AB1234" }, { ocrDominant: false })).toEqual([]);
+    // The cut needs a line break after it: the last line is never cut.
+    expect(documentFieldWarnings({ invoice_number: "CLOUD-2026-03-" }, "Invoice no CLOUD-2026-03-", {}, { ocrDominant: false })).toEqual([]);
+    const dotted = ["Invoice no CLOUD.2026.", "123456789", "Total 124.00 EUR"].join("\n");
+    expect(documentFieldWarnings({ invoice_number: "AUTO-20260320-CL" }, dotted, { invoice_number: "CLOUD.2026.123456789" }, { ocrDominant: false }))
+      .toEqual([expect.stringContaining("Check the full invoice number")]);
+  });
+
+  it("M6: a negative reading held for consistency still refuses the opposite sign; the same sign passes", () => {
+    const text = ["Invoice no AB1234", "Net -100.00", "VAT -24.00", "Total -124.00 EUR"].join("\n");
+    const read: ExtractedReceiptFields = { total_gross: -124, total_vat: -24, vat_explicit: true, amount_consistency_issues: ["net_negative"] };
+    expect(documentFieldMismatches(read, text, { gross_price: 124, vat_price: 24 }, { ocrDominant: false }).map(m => m.field)).toEqual(["gross_price", "vat_price"]);
+    expect(documentFieldMismatches(read, text, { gross_price: -124, vat_price: -24 }, { ocrDominant: false })).toEqual([]);
+    // A different magnitude on a held reading still compares nothing.
+    expect(documentFieldMismatches(read, text, { gross_price: 300 }, { ocrDominant: false })).toEqual([]);
+  });
+
+  it("M6: a credit word only below the totals is a footer, not a credit note", () => {
+    const footer = [...TEXT.split("\n"), "Refund policy applies"].join("\n");
+    expect(documentFieldMismatches(READ, footer, { gross_price: -124, vat_price: -24 }, { ocrDominant: false }).map(m => m.field)).toEqual(["gross_price", "vat_price"]);
+    const heading = ["Refund", ...TEXT.split("\n")].join("\n");
+    expect(documentFieldMismatches(READ, heading, { gross_price: -124, vat_price: -24 }, { ocrDominant: false })).toEqual([]);
+  });
+});

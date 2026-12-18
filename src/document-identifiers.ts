@@ -65,7 +65,19 @@ export function isValidIban(value: string): boolean {
 // ---------------------------------------------------------------------------
 
 /** Buyer-section anchor used by both extractors to prefer supplier-side matches. */
-const BUYER_SECTION_RE = /\b(bill to|invoice to|arve saaja|klient|client|ostja)\b/i;
+const BUYER_SECTION_RE = /\b(bill to|invoice to|sold to|arve saaja|klient|client|ostja)\b/i;
+
+// A party word in an identifier's own label ("Customer VAT ID", "Buyer VAT", "Kliendi KMKR"): the number is the buyer's.
+const CUSTOMER_LABEL_RE =
+  /(?<![\p{L}\d])(?:customer|client|buyer|purchaser|klien(?:t|di)|ostja|bill\s*to|sold\s*to|invoice\s*to|arve\s*saaja)(?![\p{L}\d])/iu;
+
+/** The labelled match's own label span (its line's text since the last column gap) names the customer. */
+function customerLabelledMatch(text: string, match: RegExpMatchArray): boolean {
+  const index = match.index ?? 0;
+  const lineStart = text.lastIndexOf("\n", index - 1) + 1;
+  const labelSpan = text.slice(lineStart, index).split(/[ \u00a0]{2,}|\t|[;|]/).pop() ?? "";
+  return CUSTOMER_LABEL_RE.test(labelSpan);
+}
 
 export function normalizeVatValue(value: string | null | undefined): string | undefined {
   const normalized = value?.replace(/\s+/g, "").toUpperCase();
@@ -779,7 +791,7 @@ function resolveVatNo(
 
   // Tier 1: labeled matches.
   const labeledVatMatches = [...text.matchAll(VAT_LABEL_RE)];
-  const labeledVatFiltered = labeledVatMatches.filter(match => {
+  let labeledVatFiltered = labeledVatMatches.filter(match => {
     const candidate = match[1] ? normalizeVatCandidate(match[1]) : undefined;
     if (!candidate) return false;
     pushCandidate(candidate);
@@ -791,8 +803,14 @@ function resolveVatNo(
     }
     return true;
   });
+  // A number whose own label names the customer is the buyer's wherever it is printed:
+  // never supplier evidence, at most a buyer-section reading.
+  const customerLabelled = labeledVatFiltered.filter(match => customerLabelledMatch(text, match));
+  labeledVatFiltered = labeledVatFiltered.filter(match => !customerLabelled.includes(match));
 
-  let buyerSectionFallback: string | undefined;
+  let buyerSectionFallback: string | undefined = customerLabelled[0]?.[1] && labeledVatFiltered.length === 0
+    ? normalizeVatCandidate(customerLabelled[0][1])
+    : undefined;
 
   if (labeledVatFiltered.length > 0) {
     if (buyerSectionIndex >= 0) {
@@ -854,7 +872,7 @@ function resolveVatNo(
 
   if (!value && buyerSectionFallback) {
     value = buyerSectionFallback;
-    const fallbackMatch = labeledVatFiltered.find(match => normalizeVatCandidate(match[1]!) === buyerSectionFallback);
+    const fallbackMatch = [...labeledVatFiltered, ...customerLabelled].find(match => normalizeVatCandidate(match[1]!) === buyerSectionFallback);
     if (fallbackMatch?.[1]) {
       selectedOccurrenceIndex = candidateOccurrenceIndex(text, value, matchValueIndex(text, fallbackMatch, fallbackMatch[1]));
     }

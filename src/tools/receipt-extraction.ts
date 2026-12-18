@@ -659,6 +659,17 @@ function blankProvenIdentifiers(text: string): string {
 const APOSTROPHE_DIGIT_BEFORE_RE = /\d\s?['’‘ʼ′´`]\s?$/;
 const APOSTROPHE_DIGIT_AFTER_RE = /^\s?['’‘ʼ′´`]\s?\d/;
 
+// A minus printed before an amount token the token regex does not take: the
+// minus sign U+2212, a minus before the currency ("-€124.00", "−EUR 124.00")
+// or one space before the number ("- 124.00", "€ - 124.00"). It starts the
+// line or follows a space, colon, "=", "(" or "€"; after a digit it is a range
+// or a date ("1 - 31", "10−20").
+const PRINTED_MINUS_BEFORE_RE = /(?:^|[\s:=(€])[-\u2212][ \u00a0]?(?:(?:€|EUR)[ \u00a0]?)?$/u;
+const RANGE_DASH_BEFORE_RE = /\d[ \u00a0]*[-\u2212][ \u00a0]?(?:(?:€|EUR)[ \u00a0]?)?$/u;
+function printedMinusBefore(before: string): boolean {
+  return PRINTED_MINUS_BEFORE_RE.test(before) && !RANGE_DASH_BEFORE_RE.test(before);
+}
+
 /** extractAmountsFromLine before de-duplication: one value per amount token. */
 function extractAmountTokensFromLine(
   line: string,
@@ -714,7 +725,7 @@ function extractAmountTokensFromLine(
       // untouched.
       const start = match.index ?? 0;
       const parenWrapped = line[start - 1] === "(" && line[start + raw.length] === ")";
-      return parenWrapped && parsed > 0 ? -parsed : parsed;
+      return (parenWrapped || printedMinusBefore(line.slice(0, start))) && parsed > 0 ? -parsed : parsed;
     })
     .filter((value): value is number =>
       value !== undefined && (options.includeZero === true || value !== 0));
@@ -3693,14 +3704,35 @@ export function printedAmountValues(text: string, options: { signed?: boolean } 
 }
 
 // A payment-date label ("Date paid", "Paid on", "Makstud"): its date is when the invoice was paid, not issued.
-const PAYMENT_DATE_LINE_RE =
-  /(?<![\p{L}\d])(?:date\s*paid|paid(?:\s*on)?|payment\s*date|makstud|tasutud|maksekuupäev|makse\s*kuupäev|tasumise\s*kuupäev|tasumiskuupäev)(?![\p{L}\d])/iu;
+const PAYMENT_DATE_LABEL_RE =
+  /(?<![\p{L}\d])(?:date\s*paid|paid(?:\s*on)?|payment\s*date|makstud|tasutud|maksekuupäev|makse\s*kuupäev|tasumise\s*kuupäev|tasumiskuupäev)(?![\p{L}\d])/giu;
+// A word that starts another date's label ("Invoice date", "Due", "Kuupäev").
+const DATE_LABEL_WORD_RE = /(?<![\p{L}\d])(?:date|kuupäev|kpv|issued|due|tähtaeg)(?![\p{L}\d])/iu;
 
-/** Dates printed only on payment-date lines ("Date paid March 24, 2026"), in ISO form. */
+/**
+ * Dates printed only as payment dates, in ISO form: the first date after a
+ * payment label, directly after it (also on the next line: "Date paid" /
+ * "March 24, 2026") or later on its line with no other date label between
+ * ("Paid by card on 24.03.2026"). Another date on the same line
+ * ("Invoice date 20.03.2026    Date paid 24.03.2026") keeps its own label.
+ */
 export function paymentOnlyDateValues(text: string): Set<string> {
-  const lines = text.split(/\r?\n/);
-  const elsewhere = printedDateValues(lines.filter(line => !PAYMENT_DATE_LINE_RE.test(line)).join("\n"));
-  const paid = printedDateValues(lines.filter(line => PAYMENT_DATE_LINE_RE.test(line)).join("\n"));
+  const dates = [...text.matchAll(new RegExp(`\\b(${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})\\b`, "giu"))];
+  const bound = new Set<RegExpMatchArray>();
+  for (const label of text.matchAll(PAYMENT_DATE_LABEL_RE)) {
+    const end = (label.index ?? 0) + label[0].length;
+    const next = dates.find(date => (date.index ?? 0) >= end);
+    if (!next) continue;
+    const gap = text.slice(end, next.index);
+    if (/^[\s:#.-]*$/.test(gap) || (!gap.includes("\n") && !DATE_LABEL_WORD_RE.test(gap))) bound.add(next);
+  }
+  let elsewhereText = text;
+  for (const date of bound) {
+    const start = date.index ?? 0;
+    elsewhereText = elsewhereText.slice(0, start) + " ".repeat(date[0].length) + elsewhereText.slice(start + date[0].length);
+  }
+  const elsewhere = printedDateValues(elsewhereText);
+  const paid = printedDateValues([...bound].map(date => date[0]).join("\n"));
   return new Set([...paid].filter(date => !elsewhere.has(date)));
 }
 
