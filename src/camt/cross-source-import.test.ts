@@ -32,7 +32,7 @@ import { registerProcessBankInputTool } from "../guided/process-bank-input.js";
 import { preflightLhvStatementJson } from "../lhv/statement-adapter.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { preflightCamt053Xml } from "./parser.js";
-import { camtRecheckWindow, CAMT_RECHECK_MARGIN_DAYS, crossSourceBalanceGate, mergeRecheckWindow } from "./executor.js";
+import { camtRecheckWindow, CAMT_RECHECK_MARGIN_DAYS, crossSourceBalanceGate, mergeRecheckWindow, readsConflictOnState } from "./executor.js";
 import { HttpError } from "../http-client.js";
 import { renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
@@ -329,7 +329,7 @@ describe("two identical payments on one day (owner run 2026-12-17, O-S1)", () =>
 
     // Astra r2 B1: 502 came in from a CAMT file as one entry BANK123 on 11 March
     // split into legs of €40 and €60 (l=0/2, l=1/2; #9002, #9003).
-    const prepareSplit = async (legAmounts: readonly string[], bankMovement: CrossSourceMovement) => {
+    const prepareSplit = async (legAmounts: readonly string[], bankMovement: CrossSourceMovement, legReferences: readonly string[] = []) => {
       const env = setup();
       expect((await env.importOnce(env.lhvOf(DAY_10, A), DAY_10)).created).toBe(1);
       resetPendingCamtWritesForTests();
@@ -337,7 +337,7 @@ describe("two identical payments on one day (owner run 2026-12-17, O-S1)", () =>
       const total = legAmounts.reduce((sum, amount) => sum + Math.round(Number(amount) * 100), 0);
       const split = {
         ...movementAsCamtEntry(B), amount: (total / 100).toFixed(2), ref: "BANK123", date: PERIOD_10_11.to, dtime: undefined,
-        legs: legAmounts.map(amount => ({ amount, text: "Subscription", counterparty: BUYER })),
+        legs: legAmounts.map((amount, index) => ({ amount, text: "Subscription", counterparty: BUYER, ref: legReferences[index] })),
       };
       expect((await camt.importOnce(camt.camtFor([split], split.date, split.date, [bankMovement]))).created).toBe(legAmounts.length);
       for (const row of camt.ledger) env.land(row);
@@ -357,6 +357,28 @@ describe("two identical payments on one day (owner run 2026-12-17, O-S1)", () =>
       ]);
       expect(again.skipped[1]!.reason).toMatch(/9002/);
       expect(again.skipped[1]!.reason).toMatch(/9003/);
+    });
+
+    it("a date-only split whose legs carry distinct detail references holds the twin too; nothing is created (astra final B2)", async () => {
+      const env = await prepareSplit(["40.00", "60.00"], B, ["REF001", "REF002"]);
+      env.record([missingOpening]);
+      const again = await env.importOnce(env.lhvOf(PERIOD_10_11, A, B), PERIOD_10_11);
+      expect(again.created).toBe(0);
+      expect(env.ledger.map(row => row.id)).toEqual([9001, 9002, 9003]);
+      expect(again.skipped.map(row => [lhvRef(row), row.skip_code, row.duplicate_transaction_ids])).toEqual([
+        ["LHVT501", undefined, [9001]],
+        ["LHVT502", "cross_source_ambiguous", [9002, 9003]],
+      ]);
+      expect(again.skipped[1]!.reason).toMatch(/9002/);
+      expect(again.skipped[1]!.reason).toMatch(/9003/);
+    });
+
+    it("near-neighbour: distinct-reference legs that do not add up to the twin (two separate receipts of 40 and 50) are no veto (astra final B2)", async () => {
+      const separate: CrossSourceMovement = { ...A, id: 503, amount: 90, dtime: "2026-03-11T08:00:00Z" };
+      const env = await prepareSplit(["40.00", "50.00"], separate, ["REF001", "REF002"]);
+      const again = await env.importOnce(env.lhvOf(PERIOD_10_11, A, B, separate), PERIOD_10_11);
+      expect(again.created).toBe(1);
+      expect(again.skipped.find(row => lhvRef(row) === "LHVT502")).toBeUndefined();
     });
 
     it("near-neighbour: a split of another amount (a separate €90 receipt) is no twin veto; the twin is created when the books reconcile", async () => {
@@ -1466,6 +1488,33 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
         .toEqual([[100, "failed", code]]);
     });
 
+    it.each([true, false])("a lagging whole read that shows a draft as confirmed stops the run instead of hiding it (astra final B1, whole read lags: %s)", async stale => {
+      // #9001 is back in PROJECT (its registration journal is gone). The
+      // range read lists it as PROJECT; a lagging whole read still says CONFIRMED.
+      const env = setup();
+      const other = setup();
+      await other.importOnce(other.camtOf({ ...B, dtime: "2026-03-11T00:00:05Z" }));
+      resetPendingCamtWritesForTests();
+      env.land(other.ledger[0]!);
+      const real = env.api.transactions.listAll.getMockImplementation() as (filter?: { start_date?: string }) => Promise<Array<Record<string, unknown>>>;
+      let windowRead = false;
+      env.api.transactions.listAll.mockImplementation(async (filter?: { start_date?: string }) => {
+        if (filter?.start_date !== undefined) windowRead = true;
+        const lag = filter?.start_date === undefined && (!windowRead || stale);
+        return (await real(filter)).map(row => row.id === 9001 && lag ? { ...row, status: "CONFIRMED" } : row);
+      });
+      const statement = env.lhvOf(PERIOD_10_11, B);
+      const dry = await env.dryRun(statement, PERIOD_10_11);
+      expect(dry.payload.result.created_count).toBe(1);
+      const result = (await env.execute(statement, PERIOD_10_11, dry.payload.result.plan_handle!)).payload.result;
+      expect(result.created_count).toBe(0);
+      expect(env.ledger.map(row => row.id)).toEqual([9001]);
+      // A whole read that agrees ends in the duplicate hold, a disagreeing one in the stop.
+      if (stale) {
+        expect((result.execution.errors as unknown as Array<Record<string, unknown>>).map(row => row.code)).toEqual(["ledger_reads_disagree"]);
+      }
+    });
+
     it("near-neighbour: without a residual row of either movement both rows are created and no whole re-read is made", async () => {
       const clean = setup();
       const lhv = clean.lhvOf(PERIOD_10_11, M1, B);
@@ -2560,6 +2609,15 @@ describe("the pre-write re-check window (owner run 2026-12-17, O-S4)", () => {
     if (!loaded.ok) throw new Error("fixture statement refused");
     expect(CAMT_RECHECK_MARGIN_DAYS).toBeGreaterThanOrEqual(28);
     expect(camtRecheckWindow(loaded.value)).toEqual({ start_date: "2026-02-03", end_date: "2026-04-15" });
+  });
+
+  it("a record two reads list with another status or deleted flag is a conflict; the run's own rows and agreeing records are not (astra final B1)", () => {
+    const state = (row: { status: string; is_deleted?: boolean }) => `${row.status}|${row.is_deleted === true}`;
+    const earlier: Array<{ id: number; status: string; is_deleted?: boolean }> = [{ id: 1, status: "CONFIRMED" }, { id: 2, status: "PROJECT" }];
+    expect(readsConflictOnState(earlier, [{ id: 1, status: "PROJECT" }], state)).toBe(true);
+    expect(readsConflictOnState(earlier, [{ id: 2, status: "PROJECT", is_deleted: true }], state)).toBe(true);
+    expect(readsConflictOnState(earlier, [{ id: 1, status: "PROJECT" }], state, new Set([1]))).toBe(false);
+    expect(readsConflictOnState(earlier, [{ id: 1, status: "CONFIRMED" }, { id: 3, status: "PROJECT" }], state)).toBe(false);
   });
 
   it("takes the fresh copy inside the window, keeps the whole read outside it and a row the fresh read lost (fail closed)", () => {

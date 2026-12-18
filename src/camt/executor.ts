@@ -1108,6 +1108,28 @@ export function mergeRecheckWindow<T extends { id?: number }>(
   return [...merged, ...freshInWindow.filter(record => record.id === undefined || !wholeIds.has(record.id))];
 }
 
+/**
+ * Astra final B1: the same record listed with another status (or deleted flag)
+ * by two reads of one run. A lagging list can show a draft as confirmed or the
+ * reverse; the merge would let either copy win silently, so the run stops.
+ * `state` is the record's status-like key; records this run wrote are exempt.
+ */
+export function readsConflictOnState<T extends { id?: number }>(
+  earlier: readonly T[],
+  fresh: readonly T[],
+  state: (record: T) => string,
+  own: ReadonlySet<number | undefined> = new Set(),
+): boolean {
+  const earlierById = new Map(earlier.flatMap(record => record.id !== undefined ? [[record.id, record] as const] : []));
+  return fresh.some(record => {
+    if (record.id === undefined || own.has(record.id)) return false;
+    const before = earlierById.get(record.id);
+    return before !== undefined && state(before) !== state(record);
+  });
+}
+const transactionReadState = (row: Transaction) => `${row.status ?? ""}|${row.is_deleted === true}`;
+const journalReadState = (journal: Journal) => `${journal.registered === true}|${journal.is_deleted === true}`;
+
 /** Why a row of the plan was not written, by the stop code (the balance gate keeps its own measured reason). */
 const CAMT_STOP_REASONS: Readonly<Record<string, string>> = {
   duplicate_appeared: "A row with this movement's bank reference appeared in the books after the preview.",
@@ -1327,6 +1349,10 @@ async function executeLockedCamtImport(
       } else {
         for (const row of fresh) if (row.id !== undefined && inRecheckWindow(row.date)) windowSeenTransactionIds.add(row.id);
       }
+      // Astra final B1: a record both reads list with another status stops the run.
+      if (readsConflictOnState(wholeReads.ledger, whole ? fresh : fresh.filter(row => inRecheckWindow(row.date)), transactionReadState, new Set(createdThisRun.map(row => row.id)))) {
+        return { error_code: CAMT_LEDGER_READS_DISAGREE };
+      }
       merged = mergeRecheckWindow(wholeReads.ledger, fresh, whole ? () => true : row => inRecheckWindow(row.date));
       wholeReads.ledger = merged;
     } else {
@@ -1380,6 +1406,7 @@ async function executeLockedCamtImport(
             const fresh = whole ? await api.journals.listAllWithPostings() : await api.journals.listAllWithPostings(recheckWindow);
             if (whole) journalsDisagree = unlistedWindowSeen(windowSeenJournalIds, fresh);
             else for (const journal of fresh) if (journal.id !== undefined && inRecheckWindow(journal.effective_date)) windowSeenJournalIds.add(journal.id);
+            if (readsConflictOnState(wholeJournals, whole ? fresh : fresh.filter(journal => inRecheckWindow(journal.effective_date)), journalReadState)) journalsDisagree = true;
             return mergeRecheckWindow(wholeJournals, fresh, whole ? () => true : journal => inRecheckWindow(journal.effective_date));
           }
           : undefined,
