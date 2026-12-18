@@ -606,7 +606,9 @@ export class TransactionsApi extends BaseResource<Transaction> {
           invoiceTable: invoice.table, invoiceId: invoice.id, invoiceClientsId: invoice.clientsId,
         });
       }
-      await this.guardAccountDistributions(id, { ...tx, ...(manualCamt ? { description: null } : {}), target_client_id: invoice?.clientsId }, body, options, equityLock);
+      await this.guardAccountDistributions(id, {
+        ...tx, ...(manualCamt ? { description: null, unverified_description: tx.description ?? null } : {}), target_client_id: invoice?.clientsId,
+      }, body, options, equityLock);
       if (baseline && invoice && invoice.clientsId !== tx.clients_id) {
         // The invoice and equity reads can overlap an edit by another writer.
         for (const approved of snapshots.values()) {

@@ -41,6 +41,7 @@ import {
 } from "./shared.js";
 import { isMutationIndeterminate } from "../../mutation-outcome.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../../api/journals.api.js";
+import { salaryJournalCheck } from "../../banking/salary-payment-guard.js";
 import { acquireEquityLock, equityJournalGuardApplies, evaluateEquityJournalPolicy, evaluateJournalRemoval, type EquityPolicyFlags, withEquityLock } from "../../equity-journal-policy.js";
 
 // The JournalsApi boundary refuses the same titles; checking here first keeps
@@ -111,11 +112,16 @@ function livePostings(postings: readonly Posting[] | undefined): Posting[] {
 
 export interface BatchConfirmJournalResult {
   id: number;
-  status: "confirmed" | "skipped_already_confirmed" | "skipped_missing" | "lookup_failed" | "failed" | "indeterminate" | "held_equity_guard";
+  status: "confirmed" | "skipped_already_confirmed" | "skipped_missing" | "lookup_failed" | "failed" | "indeterminate" | "held_equity_guard"
+    | "held_salary_payment";
   error?: string;
   may_have_occurred?: true;
-  /** Equity-guard category when status is held_equity_guard. */
+  /** Equity-guard category when status is held_equity_guard; the payroll route code when held_salary_payment. */
   category?: string;
+  /** held_salary_payment: link the bank payment to the payroll calculation in e-arveldaja. */
+  next_action?: string;
+  /** Advisory warnings of a confirmed journal (a payroll-liability debit without salary evidence). */
+  warnings?: string[];
 }
 
 /** Output of batch_confirm_journals. */
@@ -271,6 +277,11 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
     if (balanceError) {
       return toolError({ error: "Posting validation failed", details: [balanceError] });
     }
+    // B5: a salary payment is never booked D payroll liability / C bank.
+    const salary = await salaryJournalCheck(api, accounts, {
+      title: params.title, document_number: params.document_number, cl_currencies_id: params.cl_currencies_id, postings,
+    });
+    if (salary.refusal) return toolError(salary.refusal);
 
     // The equity check through the create holds the connection's equity lock (Astra rr1 A1).
     const releaseEquityLock = await acquireEquityLock(api, equityJournalGuardApplies(postings, accounts, params.cl_currencies_id));
@@ -429,7 +440,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       // only reported once.
       const seenJournalIds = new Set<number>();
       let scanUnavailableNoteAdded = false;
-      const warnings: string[] = [...equityWarnings];
+      const warnings: string[] = [...salary.warnings, ...equityWarnings];
       const possibleDuplicatePostings: Array<{
         accounts_id: number;
         accounts_dimensions_id: number;
@@ -564,6 +575,18 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       const accounts = guarded ? await api.readonly.getAccounts() : undefined;
       const mergedPostings = livePostings((parsed.postings as Posting[] | undefined) ?? current.postings);
       const mergedCurrency = (parsed.cl_currencies_id as string | null | undefined) ?? current.cl_currencies_id;
+      // B5: the merged draft meets the create_journal salary-payment check when its postings or text change.
+      if (!isConfirmed && (guarded || parsed.title !== undefined || parsed.document_number !== undefined)) {
+        const salary = await salaryJournalCheck(api, accounts ?? await api.readonly.getAccounts(), {
+          id,
+          title: (parsed.title as string | null | undefined) ?? current.title,
+          document_number: (parsed.document_number as string | null | undefined) ?? current.document_number,
+          cl_currencies_id: mergedCurrency,
+          postings: mergedPostings,
+        });
+        if (salary.refusal) return toolError(salary.refusal);
+        equityWarnings.push(...salary.warnings);
+      }
       // Equity check through the update under the connection's equity lock (Astra rr1 A1).
       const outcome = await withEquityLock(api,
         accounts !== undefined && equityJournalGuardApplies(mergedPostings, accounts, mergedCurrency),
@@ -635,6 +658,10 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       api.journals.invalidateListCache();
       const journal = await api.journals.get(id);
       const accounts = journal.registered === true ? undefined : await api.readonly.getAccounts();
+      // B5: a salary payment is never registered D payroll liability / C bank.
+      const salary = accounts === undefined ? undefined
+        : await salaryJournalCheck(api, accounts, { ...journal, id, postings: livePostings(journal.postings) });
+      if (salary?.refusal) return toolError(salary.refusal);
       // Equity check through registration under the connection's equity lock (Astra rr1 A1).
       const outcome = await withEquityLock(api,
         accounts !== undefined && equityJournalGuardApplies(livePostings(journal.postings), accounts, journal.cl_currencies_id),
@@ -653,7 +680,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
               entity_id: id,
             }, runtimeSafetyContext);
             if (!equity.ok) return { refusal: equity.refusal };
-            warnings = equity.warnings;
+            warnings = [...(salary?.warnings ?? []), ...equity.warnings];
             exceptions = equity.exceptions;
           }
           try {
@@ -699,6 +726,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         // A guarded draft holds the connection's equity lock from its check through its confirm (Astra rr1 A1).
         let releaseEquityLock: () => void = () => {};
         let readingJournal = true;
+        let salaryWarnings: string[] = [];
         // The journal lock (Astra full2 A2) spans the fresh read through the confirm.
         const releaseJournalLock = await acquireJournalLock(api, id);
         try {
@@ -712,6 +740,20 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             continue;
           }
           accounts ??= await api.readonly.getAccounts();
+          // B5: a salary payment is held like an equity exception; the rest of the batch goes on.
+          const salary = await salaryJournalCheck(api, accounts, { ...journal, id, postings: livePostings(journal.postings) });
+          if (salary.refusal) {
+            releaseJournalLock();
+            results.push({
+              id,
+              status: "held_salary_payment",
+              category: String(salary.refusal.category),
+              error: String(salary.refusal.error),
+              next_action: String(salary.refusal.next_action),
+            });
+            continue;
+          }
+          salaryWarnings = salary.warnings;
           releaseEquityLock = await acquireEquityLock(api,
             equityJournalGuardApplies(livePostings(journal.postings), accounts, journal.cl_currencies_id));
           const equity = await evaluateEquityJournalPolicy(api, accounts, {
@@ -749,7 +791,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             summary: `Confirmed journal ${id}: ${reason}`,
             details: { reason },
           });
-          results.push({ id, status: "confirmed" });
+          results.push({ id, status: "confirmed", ...(salaryWarnings.length > 0 ? { warnings: salaryWarnings } : {}) });
         } catch (error: unknown) {
           const message = error instanceof Error ? error.message : String(error);
           if (isMutationIndeterminate(error)) {
@@ -775,7 +817,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       const lookupFailed = results.filter(r => r.status === "lookup_failed").length;
       const failed = results.filter(r => r.status === "failed").length;
       const indeterminate = results.filter(r => r.status === "indeterminate").length;
-      const held = results.filter(r => r.status === "held_equity_guard").length;
+      const held = results.filter(r => r.status === "held_equity_guard" || r.status === "held_salary_payment").length;
       const payload: BatchConfirmJournalsPayload = {
         requested: unique.length,
         confirmed_count: confirmed,

@@ -1609,6 +1609,31 @@ ${entryXml}
     });
   });
 
+  // B5 exit: the ordinary delete tools keep a salary row, but a proven CAMT duplicate of a
+  // salary payment is still removed through this path (owner decision 2026-12-17).
+  it("cleanup_camt_possible_duplicate still deletes a duplicate row whose text names payroll", async () => {
+    const identity = {
+      accounts_dimensions_id: 5, date: "2026-07-01", type: "C", description: `Palk juuni\n${CAMT_DBIT_MARKER}`,
+      amount: 42.5, cl_currencies_id: "EUR", bank_account_name: "Mari Test", ref_number: "Palk 06/2026",
+    };
+    const { handler, api } = setupAccountingInboxTool({
+      transactions: {
+        listAll: vi.fn().mockResolvedValue([]),
+        get: vi.fn().mockImplementation(async (id: number) => id === 77
+          ? { id: 77, status: "CONFIRMED", is_deleted: false, ...identity }
+          : { id, status: "PROJECT", is_deleted: false, ...identity }),
+        update: vi.fn().mockResolvedValue({}),
+        delete: vi.fn().mockResolvedValue({ deleted: true }),
+      },
+    }, "cleanup_camt_possible_duplicate");
+
+    const result = await handler({ keep_transaction_id: 77, delete_transaction_id: 9001 });
+
+    expect(api.transactions.delete).toHaveBeenCalledWith(9001);
+    expect(result.isError).not.toBe(true);
+    expect(result.content[0]!.text).toMatch(/cleaned"?: true/);
+  });
+
   // These fields are handed to the model sandbox-wrapped and come back through
   // the caller. Written wrapped, ref_number is stored truncated to its 20-char
   // cap as "<<UNTRUSTED_OCR_STAR" and later CAMT dedup on that reference breaks.

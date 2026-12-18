@@ -19,6 +19,7 @@ import {
 import { loadJournalsWithOpeningBalance } from "./opening-balance-journal.js";
 import { bankTransactionDirection } from "./bank-transaction-direction.js";
 import { roundMoney } from "./money.js";
+import { SalaryPaymentRefusedError, salaryBankConfirmCheck } from "./banking/salary-payment-guard.js";
 import { PlanStoreError, planHandleExpiresAt } from "./plan-store.js";
 import type { RuntimeSafetyContext } from "./runtime-safety-context.js";
 import {
@@ -499,6 +500,13 @@ export interface EquityBankTransaction {
   date?: string | null;
   description?: string | null;
   cl_currencies_id?: string | null;
+  /** Read by the salary-payment check only (B5). */
+  status?: string | null;
+  is_deleted?: boolean | null;
+  ref_number?: string | null;
+  bank_ref_number?: string | null;
+  /** The row's text when `description` is withheld for direction (an unverified CAMT marker). */
+  unverified_description?: string | null;
 }
 
 export interface EquityBankApproval {
@@ -512,7 +520,8 @@ export interface EquityBankApproval {
 }
 
 /**
- * Guard TransactionsApi.confirm calls before writing; throws ProtectedEquityDistributionError.
+ * Guard TransactionsApi.confirm calls before writing; throws ProtectedEquityDistributionError, or
+ * SalaryPaymentRefusedError for a salary payment registered to the payroll liability (B5).
  * Resolves to the equity lock's release: the caller holds it through registration and cache
  * invalidation and calls it afterwards (a no-op when the guards did not apply). `accounts` is the
  * chart the guard read, so a refused registration is explained without another read.
@@ -618,6 +627,9 @@ export async function evaluateEquityBankDistribution(
 export function createAccountDistributionGuard(api: ApiContext, runtime?: RuntimeSafetyContext): AccountDistributionGuard {
   return async ({ transactionId, transaction, distributions, approval }) => {
     const accounts = await api.readonly.getAccounts();
+    // B5: a salary payment is never registered to the payroll liability; checked before the equity guards.
+    const salary = await salaryBankConfirmCheck(api, accounts, { ...transaction, id: transactionId }, distributions);
+    if (salary.refusal) throw new SalaryPaymentRefusedError(salary.refusal);
     const release = await acquireEquityLock(api, equityBankGuardApplies(accounts, distributions));
     try {
       const result = await evaluateEquityBankDistribution(api, accounts, {
@@ -632,7 +644,7 @@ export function createAccountDistributionGuard(api: ApiContext, runtime?: Runtim
         },
       }, approval === undefined ? undefined : runtime);
       if (!result.ok) throw new ProtectedEquityDistributionError(result.refusal);
-      approval?.onAccepted?.({ warnings: result.warnings, exceptions: result.exceptions });
+      approval?.onAccepted?.({ warnings: [...salary.warnings, ...result.warnings], exceptions: result.exceptions });
       return { release, accounts };
     } catch (error) {
       release();

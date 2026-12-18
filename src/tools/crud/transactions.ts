@@ -64,6 +64,7 @@ import {
 import type { BankAccount, Transaction } from "../../types/api.js";
 import type { ApiContext } from "./shared.js";
 import { ProtectedEquityDistributionError, evaluateJournalRemoval, withEquityLock } from "../../equity-journal-policy.js";
+import { SalaryPaymentRefusedError, salaryBankConfirmCheck, salaryDeleteCheck } from "../../banking/salary-payment-guard.js";
 import {
   coerceId,
   idParam,
@@ -857,6 +858,12 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           if (error instanceof TransactionMaterialDriftError || error instanceof CamtReviewRequired) return toolError(error);
           throw error;
         }
+        // B5: a salary payment to the payroll liability is refused before the client write
+        // (TransactionsApi.confirm checks it again at registration).
+        if (dist?.some(d => d.related_table === "accounts")) {
+          const salary = await salaryBankConfirmCheck(api, await api.readonly.getAccounts(), tx, dist);
+          if (salary.refusal) return toolError(salary.refusal);
+        }
         if (dist?.some(d => d.related_table === "sale_invoices" || d.related_table === "purchase_invoices")) {
           // Use the invoice-aware transition inside TransactionsApi.confirm.
           // It verifies payability, amounts and client before the first PATCH
@@ -958,6 +965,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           || error instanceof LinkedInvoiceClientsAmbiguousError
         ) return toolError(error);
         if (error instanceof ProtectedEquityDistributionError) return toolError({ ...error.refusal, ...clientWriteEvidence("restored") });
+        if (error instanceof SalaryPaymentRefusedError) return toolError({ ...error.refusal, ...clientWriteEvidence("restored") });
         throw error;
       }
     };
@@ -1149,6 +1157,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       }
       return { status: "failed" as const, error: "Cannot verify a live PROJECT transaction with the requested ID. Refresh the transaction before continuing." };
     }
+    // B5: a salary payment stays for linking to the payroll calculation in e-arveldaja.
+    const salary = await salaryDeleteCheck(api, existing);
+    if (salary.refusal) return { status: "held_salary_payment" as const, error: String(salary.refusal.error), refusal: salary.refusal };
     const details = { reason, snapshot: existing };
     const auditWarning = (saved: boolean) => saved === false
       ? { audit_warning: "Audit log write failed. Record the transaction ID, reason and outcome manually. Do not retry the deletion based on this warning." }
@@ -1175,6 +1186,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     { ...destructive, title: "Delete Transaction" }, async ({ id }) => {
       const result = await deleteDraft(id);
       const warning = "audit_warning" in result ? { audit_warning: result.audit_warning } : {};
+      if (result.status === "held_salary_payment") return toolError({ ...result.refusal, id, entity: "transaction" });
       if (result.status !== "deleted") {
         const unknown = result.status === "indeterminate";
         return toolError({ error: result.error, id, entity: "transaction", mutation_may_have_occurred: unknown, ...warning,
@@ -1194,20 +1206,26 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       const unique = [...new Set(ids)];
       const results: Array<{
         id: number;
-        status: "deleted" | "skipped_confirmed" | "skipped_missing" | "lookup_failed" | "failed" | "indeterminate";
+        status: "deleted" | "skipped_confirmed" | "skipped_missing" | "lookup_failed" | "failed" | "indeterminate" | "held_salary_payment";
         error?: string;
         may_have_occurred?: true;
         audit_warning?: string;
+        category?: string;
+        next_action?: string;
       }> = [];
       for (const id of unique) {
         const result = await deleteDraft(id, reason);
-        results.push(result.status === "deleted" ? { id, status: "deleted", audit_warning: result.audit_warning } : { id, ...result });
+        results.push(result.status === "deleted" ? { id, status: "deleted", audit_warning: result.audit_warning }
+          : result.status === "held_salary_payment"
+            ? { id, status: result.status, error: result.error, category: String(result.refusal.category), next_action: String(result.refusal.next_action) }
+            : { id, ...result });
       }
       const deleted = results.filter(r => r.status === "deleted").length;
       const skipped = results.filter(r => r.status === "skipped_confirmed" || r.status === "skipped_missing").length;
       const lookupFailed = results.filter(r => r.status === "lookup_failed").length;
       const failed = results.filter(r => r.status === "failed").length;
       const indeterminate = results.filter(r => r.status === "indeterminate").length;
+      const held = results.filter(r => r.status === "held_salary_payment").length;
       return {
         content: [{
           type: "text",
@@ -1218,6 +1236,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             lookup_failed_count: lookupFailed,
             failed_count: failed,
             indeterminate_count: indeterminate,
+            held_count: held,
             reason,
             results,
           }),
