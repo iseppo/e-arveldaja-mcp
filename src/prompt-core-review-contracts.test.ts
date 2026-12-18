@@ -482,7 +482,10 @@ describe("Astra high review 2026-12-17 workflow text (package I)", () => {
     expect(body.indexOf("Otherwise present its current state")).toBeGreaterThan(salary);
     expect(body).toContain("A create the API rejected (HTTP 4xx, not a timeout) wrote nothing and holds nothing.");
     expect(body).toContain("The suggested execute arguments never carry an inline statement (`camt_inline_source`)");
-    expect(body).toContain("a call without it fails with `source_invalid` and uses up the plan");
+    expect(body).toContain(profile === "standard"
+      ? "a call without it fails and, on `process_camt053`, also uses up the plan (then run a fresh dry run);"
+      : "a call without it fails (on `process_bank_input` the plan stays usable once the statement is passed);");
+    expect(body).not.toContain("a call without it fails with `source_invalid` and uses up the plan");
   });
 
   it("CAMT reports failed, unknown-outcome and untouched commands apart", () => {
