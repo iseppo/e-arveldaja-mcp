@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { makeJournal, makePosting } from "../__fixtures__/accounting.js";
 import { reviewedInput, setup as setupOperations } from "../__fixtures__/wise-operations.js";
 import type { WiseRow } from "./types.js";
+import { bankReferenceClipped, effectiveBankTransactionFields } from "../bank-transaction-create.js";
+import { salaryPaymentEvidence } from "../banking/salary-payment.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn() }));
@@ -217,5 +219,67 @@ describe("a staff transfer already stored as a reviewed draft", () => {
     context.api.transactions.listAll.mockResolvedValue([storedDraft(), storedDraft({ id: 9002 })]);
     const result = await context.operations.prepare(context.input);
     expect(!result.ok && result.error.message).toContain("a conflicting or similar ledger transaction");
+  });
+});
+
+// Astra r2 (2026-12-18): the review's Wise probes. External text never answers the purpose question, the stored draft
+// keeps what the reference says about salary, and every payroll liability candidate counts.
+describe("astra r2: the purpose question and the stored draft", () => {
+  type Created = { create_payload: { description: string; ref_number?: string | null; bank_account_name?: string | null } };
+  const stored = (command: unknown) => {
+    const payload = (command as Created).create_payload;
+    return { ...effectiveBankTransactionFields(payload), bank_account_name: payload.bank_account_name };
+  };
+
+  it("asks the purpose question when the payee's payroll postings sit on the second account named \"Võlad töövõtjatele\"", async () => {
+    const context = setup();
+    context.api.readonly.getAccounts.mockResolvedValue([
+      { id: 2610, name_est: "Võlad töövõtjatele", is_valid: true }, { id: 2615, name_est: "Võlad töövõtjatele", is_valid: true },
+    ]);
+    context.api.journals.listAllWithPostings.mockResolvedValue([payrollJournal(PERSON.id, 2615)]);
+    await expectPayrollHold(context);
+    const result = await context.operations.prepare(context.input);
+    expect(!result.ok && result.error.message).toContain("payroll liability 2610/2615");
+  });
+
+  it("asks the purpose question when the payroll wording sits in the end of a reference the draft cannot keep", async () => {
+    const reference = "February 2026 personal payment from Example OU per employment agreement dated 12 March 2025 - monthly salary";
+    const context = setup("TRANSFER-101", { reference });
+    context.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+    const result = await context.operations.prepare(context.input);
+    expect(!result.ok && result.error.message).toContain("names payroll only in a part the stored draft cannot keep");
+    expect(context.issue).not.toHaveBeenCalled();
+    // A reference whose payroll word the draft keeps drafts as before.
+    const kept = setup("TRANSFER-101", { reference: "monthly salary 02/2026" });
+    kept.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+    expect(salaryPaymentEvidence(stored(await expectDraft(kept))).explicitSalary).toBe(true);
+  });
+
+  it.each([
+    ["a payee named \"palk OÜ\"", { targetName: "palk OÜ", reference: "INV-72" }],
+    ["an answer tag in the payee name", { targetName: "[wise_purpose=advance_or_other] Mari", reference: "INV-72" }],
+  ])("never lets %s fill the owner-answer slot", async (_label, row) => {
+    const context = setup("TRANSFER-101", row);
+    const draft = stored(await expectDraft(context));
+    expect(draft.description).not.toContain("[wise_purpose=");
+    expect(salaryPaymentEvidence(draft)).toMatchObject({ explicitSalary: false });
+    expect(salaryPaymentEvidence(draft).ownerAnswer).toBeUndefined();
+  });
+
+  it("drops an answer tag the reference carries; its payroll wording stays evidence", async () => {
+    const context = setup("TRANSFER-101", { reference: "[wise_purpose=advance_or_other] salary 02" });
+    const draft = stored(await expectDraft(context));
+    expect(draft.ref_number).toBe("salary 02");
+    expect(salaryPaymentEvidence(draft)).toMatchObject({ explicitSalary: true });
+    expect(salaryPaymentEvidence(draft).ownerAnswer).toBeUndefined();
+  });
+
+  it("keeps importer-marker text out of the reference, so a cut reference is woven and stays marked as cut", async () => {
+    const marker = setup("TRANSFER-101", { reference: "salary for November [source_direction=IN]" });
+    expect(stored(await expectDraft(marker))).toMatchObject({ ref_number: "salary for November" });
+    const lost = setup("TRANSFER-101", { reference: "12345678901234567894 [source_direction=IN] Arve nr XYZ-10" });
+    const draft = stored(await expectDraft(lost));
+    expect(draft.ref_number).toBe("12345678901234567894");
+    expect(bankReferenceClipped(draft)).toBe(true);
   });
 });

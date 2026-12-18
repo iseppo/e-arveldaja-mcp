@@ -11,6 +11,8 @@ import {
   wiseTagIdPart,
   WISE_PURPOSE_ADVANCE_OR_OTHER_TAG,
   WISE_PURPOSE_SALARY_WORD,
+  outsideOwnerAnswerSlot,
+  withoutOwnerAnswerTokens,
 } from "../ledger-markers/description-codec.js";
 import { createHash } from "node:crypto";
 import type { AccountDimension, Journal, PurchaseInvoice, Transaction } from "../types/api.js";
@@ -27,6 +29,7 @@ import {
   refNumberCarriesImporterMarker,
   TRANSACTION_DESCRIPTION_MAX_LENGTH,
   weaveFullRefIntoDescription,
+  withoutImporterMarkerText,
 } from "../bank-transaction-create.js";
 import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
 import { bankReferenceLookupKey, journalDocumentReferenceKeys } from "../camt/duplicate-identity.js";
@@ -469,13 +472,22 @@ function parseWiseTag(description?: string | null) {
  * reference that is only the marker counts as no reference.
  */
 export function wiseStoredReference(row: Pick<WiseRow, "reference">): string | undefined {
-  return withoutReviewedMarker(row.reference ?? "") || undefined;
+  return storedReferenceText(row.reference ?? "") || undefined;
+}
+
+/**
+ * The CSV / activity Reference as the draft stores it: statement free text loses the owner-reviewed marker, every
+ * owner-answer token (astra r2: external text never supplies the answer) and importer-marker text (astra r2, B3:
+ * so an over-cap reference can always be woven and its stored prefix shows the cut).
+ */
+function storedReferenceText(raw: string): string {
+  return withoutOwnerAnswerTokens(withoutImporterMarkerText(withoutReviewedMarker(raw)));
 }
 
 /** The row's Reference as read and as stored (owner-reviewed marker removed, as `ref_number` is). */
 function rowReferences(row: WiseRow): string[] {
   const raw = row.reference ?? "";
-  const stored = withoutReviewedMarker(raw);
+  const stored = storedReferenceText(raw);
   return stored === raw ? [raw] : [raw, stored];
 }
 
@@ -1252,8 +1264,9 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     if (input.reviewedActivity && row.reviewedPayrollPurpose === "salary") narrativeParts.push(WISE_PURPOSE_SALARY_WORD);
     if (input.reviewedActivity && row.reviewedPayrollPurpose === "advance_or_other") narrativeParts.push(WISE_PURPOSE_ADVANCE_OR_OTHER_TAG);
     const mandatoryNarrative = narrativeParts.join(" ");
-    const narrativeName = counterpartyName && withoutReviewedMarker(counterpartyName);
-    const narrativeCategory = row.category && withoutReviewedMarker(row.category);
+    // External text never occupies the owner-answer slot right after [wise_reviewed] (astra r2).
+    const narrativeName = counterpartyName && outsideOwnerAnswerSlot(withoutReviewedMarker(counterpartyName));
+    const narrativeCategory = row.category && outsideOwnerAnswerSlot(withoutReviewedMarker(row.category));
     if (narrativeName) narrativeParts.push(narrativeName);
     if (narrativeCategory && narrativeCategory !== "General") narrativeParts.push(`(${narrativeCategory})`);
     if (oppositeSide.currency !== transactionCurrency) {
@@ -1280,6 +1293,17 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       : canonicalRef.full.slice(0, Math.max(0, referenceRoom)).trimEnd();
     // Woven only when longer than the stored prefix, so the stored row shows the cut (bankReferenceClipped).
     const referenceWoven = wovenReference !== undefined && canonicalRefNumber(wovenReference).truncated;
+    if (canonicalRef.truncated && !referenceWoven && !mainAlreadyImported) {
+      // Astra r2 (B3): a cut reference that cannot show its cut would lose what it names (an invoice number, a
+      // salary word) with no trace on the stored row: stop for the original instead of drafting it.
+      skipped.push({
+        wise_id: legId,
+        reason: `The payment reference is longer than ${canonicalRef.value?.length ?? 20} characters and does not fit in the transaction description ` +
+          "beside the Wise identity, so the stored row could not show that it was cut. Check the original transfer and book this row manually.",
+        kind: "error",
+      });
+      continue;
+    }
     const narrativeBudget = referenceWoven
       ? Math.max(mandatoryNarrative.length, fullNarrativeBudget - wovenReference.length - 1)
       : fullNarrativeBudget;

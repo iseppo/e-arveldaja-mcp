@@ -7,7 +7,7 @@ import { renderWiseFailure, renderWiseOperationFailure, wiseDigestInputRejection
 import { isWiseTransferCandidate } from "./preflight.js";
 import { effectiveBankTransactionFields } from "../bank-transaction-create.js";
 import { canonicalRefNumber } from "../ref-number.js";
-import { withoutReviewedMarker } from "./activity-identity.js";
+import { wiseStoredReference } from "./projection.js";
 
 export const activityInputs = {
   wise_activity: activitySchema.optional().describe("Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts. The activity list omits payment references: get each transfer's from Wise (search or transfer details) as verified.reference (stored as ref_number). A reference-less outgoing transfer to a payroll recipient is held until verified.reference or the owner's verified.payroll_recipient_purpose is given."),
@@ -57,7 +57,7 @@ function report(input: ActivityInput, dimension: number, held: ReturnType<typeof
       // prefix there (null: none), its full or fitting text is in the description, and the row then gets no
       // automatic invoice match: it is confirmed individually after checking the original transfer.
       ...(c.action === "main_create" ? storedFields(c.create_payload) : {}),
-      ...(canonicalRefNumber(withoutReviewedMarker(verified.reference ?? "")).truncated ? { reference_clipped: true as const } : {}),
+      ...(canonicalRefNumber(wiseStoredReference({ reference: verified.reference ?? "" }) ?? "").truncated ? { reference_clipped: true as const } : {}),
       ...(verified.payroll_recipient_purpose ? { payroll_recipient_purpose: verified.payroll_recipient_purpose } : {}),
       ...(verified.foreign_card_payment_settled_in_eur ? {
         original_amount: `${verified.foreign_amount} ${verified.foreign_currency}`, wise_fee: "not separated (included)",

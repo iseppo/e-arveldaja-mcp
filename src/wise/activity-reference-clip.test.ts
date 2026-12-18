@@ -144,12 +144,16 @@ describe("B3: a clipped Wise reference is never an automatic invoice match", () 
     expect(confirm).not.toHaveBeenCalled();
   });
 
-  it("stores no prefix of an over-cap reference carrying marker text", async () => {
-    const { stored, preview } = await importDraft(SHORT_NAME, `${REF} [source_direction=IN]`);
-    expect(stored.ref_number ?? undefined).toBeUndefined();
-    expect(stored.description).toBe(`WISE:TRANSFER-123 [wise_reviewed] ${SHORT_NAME} [source_direction=OUT]`);
+  // Astra r2: importer-marker text is taken out of the payer's reference before storage, so the rest is woven and the
+  // stored prefix shows the cut (before, the whole reference was dropped and the invoice number in it was lost).
+  it("takes marker text out of an over-cap reference and weaves the rest, so the prefix still shows the cut", async () => {
+    const { stored, preview } = await importDraft(SHORT_NAME, `${REF} [source_direction=IN] Arve nr XYZ-10`);
+    expect(stored.ref_number).toBe(REF);
+    expect(stored.description).toBe(`WISE:TRANSFER-123 [wise_reviewed] ${SHORT_NAME} ${REF} Arve nr XYZ-10 [source_direction=OUT]`);
     expect(preview.drafts[0]!.reference_clipped).toBe(true);
-    expect(preview.drafts[0]!.stored_ref_number).toBeNull();
+    const { projection, confirm } = await reconcile(stored, [invoice(501, "XYZ-9", REF, SHORT_NAME)]);
+    expect(projection.confirms).toEqual([]);
+    expect(confirm).not.toHaveBeenCalled();
   });
 
   // Near-neighbours: a complete reference keeps its exact match, and a cent off still confirms nothing.
