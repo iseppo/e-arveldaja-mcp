@@ -33,6 +33,7 @@ import { fixturePurchaseReadback } from "../__fixtures__/purchase-readback.js";
 import { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import { runWithToolProfile } from "../tool-profile.js";
 import type { CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
+import type { ClassifiedTransactionGroupResult } from "./classification-types.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -2340,6 +2341,152 @@ describe("classification operations — ledger context (F6)", () => {
       expect(executed.ok).toBe(true);
       expect(api.transactions.confirm).not.toHaveBeenCalled();
       expect(api.transactions.update).not.toHaveBeenCalled();
+    });
+
+    // Astra high 2026-12-17 B4 (probe H "salary history"): signed outgoing #61 "Palk", €100, client 77, two earlier
+    // bank rows of the same person booked to 2610. Bindable history proposed and applied €100 to 2610; non-bindable
+    // history prescribed a journal and a deletion. Both branches are now review only with the payroll route.
+    describe("B4: history to the payroll liability", () => {
+      const payroll = (id: number, bind: boolean, name = "Võlad töövõtjatele") =>
+        ({ id, name_est: name, is_valid: true, account_type_est: "Kohustused", transaction_out_bindable: bind });
+      const salaryRow = (description = "Palk", amount = 100) =>
+        ({ ...camtRow({ id: 61, amount, date: "2026-10-19", direction: "DBIT", name: "Mari Maasikas", iban: PERSON_IBAN, description }), clients_id: 77 });
+      const FORBIDDEN = /Book a journal|create_journal|confirm_transaction with the distribution|delete the bank row|delete_transaction/;
+
+      async function forcedApply(operations: ReturnType<typeof historyOperations>["operations"], group: ClassifiedTransactionGroupResult) {
+        const outcomes = [];
+        for (const candidate of [group, { ...group, apply_mode: "account_distribution" as const }]) {
+          const classificationsJson = { groups: [candidate] };
+          const dry = await operations.applyClassifications({ classificationsJson });
+          if (!dry.ok) throw new Error("dry run failed");
+          expect(dry.value.results[0]!.status).toBe("skipped");
+          outcomes.push(dry.value.results[0]!);
+          if (dry.value.planHandle !== undefined) {
+            const executed = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+            if (!executed.ok) throw new Error(executed.error.code);
+            expect(executed.value.results[0]!.status).toBe("skipped");
+            outcomes.push(executed.value.results[0]!);
+          }
+        }
+        return outcomes;
+      }
+
+      it.each([true, false])("salary history (bindable %s) is review only with the payroll route; zero confirms, client writes or journal/delete recipe", async bind => {
+        const history = kassaHistory([[2610, null], [2610, null]]);
+        const { api, operations } = historyOperations({
+          rows: [salaryRow(), ...history.transactions], journals: history.journals, allowWrites: true, accounts: [payroll(2610, bind)],
+        });
+        const { groups } = await analyze(operations);
+        expect(groups).toHaveLength(1);
+        const group = groups[0]!;
+        expect(group.apply_mode).toBe("review_only");
+        expect(group.suggested_booking.suggested_distribution).toBeUndefined();
+        // History stays visible as evidence.
+        expect(group.suggested_booking.transaction_history).toMatchObject({ account_id: 2610, streak: 2, last_journal_ids: [9510, 9500] });
+        expect(group.payroll_guidance).toMatchObject({
+          code: "payroll_payment_link_in_e_arveldaja", account_number: "2610", basis: "payroll_text",
+          owner_sentence_et: expect.stringContaining("Personal → Väljamaksete arvestus"),
+        });
+        const text = JSON.stringify([group.suggested_booking.reason, group.review_guidance]);
+        expect(text).toContain("Personal → Väljamaksete arvestus");
+        expect(text).not.toMatch(FORBIDDEN);
+        // The guided compact names the payroll route too.
+        const compact = renderClassificationAnalysisCompact({ result: await analyze(operations), accountsDimensionsId: 100 });
+        expect(JSON.stringify(compact.summary.warnings)).toContain("Personal → Väljamaksete arvestus");
+        const outcomes = await forcedApply(operations, group);
+        const forced = outcomes.filter(result => result.direct_confirmation);
+        expect(forced.length).toBeGreaterThan(0);
+        for (const result of forced) {
+          expect(result.review_reasons).toEqual([expect.objectContaining({ code: "payroll_payment_link_in_e_arveldaja", account_number: "2610", transaction_id: 61 })]);
+          expect(result.notes.join(" ")).not.toMatch(FORBIDDEN);
+        }
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(api.transactions.update).not.toHaveBeenCalled();
+      });
+
+      it.each([true, false])("history to the payroll liability without salary wording (bindable %s) gets conditional advice, never a distribution", async bind => {
+        const history = kassaHistory([[2610, null], [2610, null]]);
+        const { api, operations } = historyOperations({
+          rows: [salaryRow("Mari"), ...history.transactions], journals: history.journals, allowWrites: true, accounts: [payroll(2610, bind)],
+        });
+        const group = (await analyze(operations)).groups[0]!;
+        expect(group.apply_mode).toBe("review_only");
+        expect(group.suggested_booking.suggested_distribution).toBeUndefined();
+        expect(group.payroll_guidance).toMatchObject({ account_number: "2610", basis: "payroll_liability_history" });
+        expect(group.payroll_guidance!.owner_sentence_et).not.toContain("See on palgamakse");
+        expect(group.payroll_guidance!.owner_sentence_et).toContain("Kontrolli");
+        expect(JSON.stringify([group.suggested_booking.reason, group.review_guidance])).not.toMatch(FORBIDDEN);
+        await forcedApply(operations, group);
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(api.transactions.update).not.toHaveBeenCalled();
+      });
+
+      it("near-neighbour: a \"Palk\" row whose history is the cash account keeps its history distribution", async () => {
+        const history = kassaHistory([[1010, 391], [1010, 391]]);
+        const { api, operations } = historyOperations({
+          rows: [salaryRow("Palk", 19), ...history.transactions], journals: history.journals, allowWrites: true,
+          accounts: [...KASSA_ACCOUNTS, payroll(2610, true)],
+        });
+        const group = (await analyze(operations)).groups[0]!;
+        expect(group.apply_mode).toBe("account_distribution");
+        expect(group).not.toHaveProperty("payroll_guidance");
+        const classificationsJson = { groups: [group] };
+        const dry = await operations.applyClassifications({ classificationsJson });
+        if (!dry.ok) throw new Error("dry run failed");
+        const executed = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+        if (!executed.ok) throw new Error(executed.error.code);
+        expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+        expect(api.transactions.confirm.mock.calls[0]!.slice(0, 2)).toEqual([61, [{ related_table: "accounts", related_id: 1010, related_sub_id: 391, amount: 19 }]]);
+      });
+
+      it("near-neighbour: the same person's incoming history in the same counterparty group is not hidden", async () => {
+        const salaryHistory = kassaHistory([[2610, null], [2610, null]]);
+        const loan = historyRows("Mari Maasikas", "D", [1410, 901], ["2026-05-02", "2026-06-02"], 970);
+        loan.transactions.forEach(row => Object.assign(row, { clients_id: 77, bank_account_no: PERSON_IBAN }));
+        const incoming = { ...camtRow({ id: 63, amount: 10, date: "2026-10-21", direction: "CRDT", name: "Mari Maasikas", iban: PERSON_IBAN, description: "laen" }), clients_id: 77 };
+        const { operations } = historyOperations({
+          rows: [salaryRow(), incoming, ...salaryHistory.transactions, ...loan.transactions],
+          journals: [...salaryHistory.journals, ...loan.journals], allowWrites: true,
+          accounts: [payroll(2610, true), { id: 1410, name_est: "Laenunõuded", is_valid: true, transaction_in_bindable: true }],
+        });
+        const groups = (await analyze(operations)).groups;
+        const byRow = (id: number) => groups.find(group => group.transactions.some(row => row.id === id))!;
+        expect(byRow(61)).toMatchObject({ apply_mode: "review_only", payroll_guidance: { basis: "payroll_text" } });
+        expect(byRow(63)).toMatchObject({ apply_mode: "account_distribution", suggested_booking: { suggested_distribution: { related_id: 1410, related_sub_id: 901 } } });
+        expect(byRow(63)).not.toHaveProperty("payroll_guidance");
+      });
+
+      it("a renamed chart: history to 2625 \"Võlad töövõtjatele\" is vetoed, an unrelated 2610 is ordinary history", async () => {
+        const accounts = [payroll(2625, true), payroll(2610, true, "Muud võlad")];
+        const toPayroll = kassaHistory([[2625, null], [2625, null]]);
+        const vetoed = historyOperations({ rows: [salaryRow(), ...toPayroll.transactions], journals: toPayroll.journals, accounts });
+        expect((await analyze(vetoed.operations)).groups[0]).toMatchObject({ apply_mode: "review_only", payroll_guidance: { account_number: "2625" } });
+        const toOther = kassaHistory([[2610, null], [2610, null]]);
+        const ordinary = historyOperations({ rows: [salaryRow(), ...toOther.transactions], journals: toOther.journals, accounts });
+        const group = (await analyze(ordinary.operations)).groups[0]!;
+        expect(group.apply_mode).toBe("account_distribution");
+        expect(group).not.toHaveProperty("payroll_guidance");
+      });
+
+      it("stale apply: the chart names 2610 the payroll liability between preview and execute → nothing is confirmed", async () => {
+        const accounts = [payroll(2625, true), payroll(2610, true, "Muud võlad")];
+        const history = kassaHistory([[2610, null], [2610, null]]);
+        const { api, operations } = historyOperations({
+          rows: [salaryRow(), ...history.transactions], journals: history.journals, allowWrites: true, accounts,
+        });
+        const group = (await analyze(operations)).groups[0]!;
+        expect(group.apply_mode).toBe("account_distribution");
+        const classificationsJson = { groups: [group] };
+        const dry = await operations.applyClassifications({ classificationsJson });
+        if (!dry.ok) throw new Error("dry run failed");
+        expect(dry.value.results[0]!.status).toBe("dry_run_preview");
+        accounts[0]!.name_est = "Muud kohustused";
+        accounts[1]!.name_est = "Võlad töövõtjatele";
+        const executed = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+        expect(executed.ok ? executed.value.results[0]!.status : executed.error.code).toMatch(/^(plan_drift|skipped)$/);
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(api.transactions.update).not.toHaveBeenCalled();
+      });
     });
 
     it("A2: keeps consistent history on retained earnings review-only, even when the chart allows bank rows", async () => {

@@ -2,6 +2,32 @@ import type { Transaction } from "../types/api.js";
 import type { ClassificationApplyMode, TransactionClassificationCategory } from "../tools/receipt-extraction.js";
 import type { ReviewGuidance } from "../estonian-accounting-guidance.js";
 import type { CounterpartyHistoryResult, CounterpartyHistorySuggestion } from "../receipts/counterparty-booking-history.js";
+import type { PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
+
+/**
+ * B4: payroll guidance on a row whose booking history names the payroll liability. Such a row is review only: a salary
+ * payment is linked to the payroll calculation in e-arveldaja, never confirmed to the liability from history, never
+ * replaced by a journal or deleted. `basis` "payroll_text" is explicit salary evidence (definite guidance); the amount
+ * bases and "payroll_liability_history" (the history alone) are conditional advice.
+ */
+export interface ClassificationPayrollGuidance {
+  code: PayrollRemainderRoute["code"];
+  account_number: string;
+  basis: PayrollRemainderRoute["basis"] | "payroll_liability_history";
+  /** Present when the row's payroll guidance comes from the open payroll liability. */
+  open_balance_eur?: number;
+  owner_sentence_et: string;
+  next_action: string;
+}
+
+/** An apply refusal for a row that may pay salary: nothing was written for it. */
+export interface ClassificationPayrollReview {
+  code: PayrollRemainderRoute["code"];
+  account_number: string;
+  basis?: ClassificationPayrollGuidance["basis"];
+  owner_sentence_et: string;
+  next_action: string;
+}
 
 export interface TransactionGroup {
   normalized_counterparty: string;
@@ -41,6 +67,8 @@ export interface ClassifiedTransactionGroupResult {
   suggested_booking: ClassifiedTransactionSuggestion;
   reasons: string[];
   review_guidance?: ReviewGuidance;
+  /** B4: the row(s) may pay salary; their history to the payroll liability is evidence only. */
+  payroll_guidance?: ClassificationPayrollGuidance;
   /** An unreadable saved-rule file could decide this group (it is review-only until fixed). */
   rules_error?: string;
   transactions: Array<{

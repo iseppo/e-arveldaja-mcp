@@ -269,8 +269,8 @@ export function renderClassificationAnalysisCompact(
     unresolvedGroups.map(group => ({
       item_id: wrapUntrustedOcr(group.display_counterparty) ?? "",
       code: "needs_review",
-      // Unresolved bank history: the reason is server-authored (counts and account ids only).
-      message: `Group classified as ${group.category} needs manual review before booking (apply_mode ${group.apply_mode}).${group.suggested_booking.counterparty_history ? ` ${group.suggested_booking.reason}` : ""}${group.rules_error ? ` ${group.rules_error}` : ""}`,
+      // Unresolved bank history and payroll guidance: server-authored (counts and account ids only).
+      message: `Group classified as ${group.category} needs manual review before booking (apply_mode ${group.apply_mode}).${group.suggested_booking.counterparty_history ? ` ${group.suggested_booking.reason}` : ""}${group.payroll_guidance ? ` ${group.payroll_guidance.next_action}` : ""}${group.rules_error ? ` ${group.rules_error}` : ""}`,
     })),
     "the standard/full profile lists every group; or narrow date_from/date_to to see them here.",
   );
@@ -469,7 +469,7 @@ export function renderApplyClassificationsCompact(
         message: refusal.next_action,
         severity: "blocker",
         account_number: refusal.account_number,
-        upstream_detail: refusal.upstream_detail,
+        ...("upstream_detail" in refusal ? { upstream_detail: refusal.upstream_detail } : {}),
       });
     }
     for (const partial of group.partial_mutations ?? []) {

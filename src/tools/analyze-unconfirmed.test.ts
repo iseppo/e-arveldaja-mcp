@@ -1327,4 +1327,68 @@ describe("analyze_unconfirmed_transactions payroll remainder (owner run 2026-12-
     const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
     expect(payload.suggestions.find(s => s.transaction_id === 14000011)).toMatchObject({ suggested_action: "manual_review", reason: "No automatic match found" });
   });
+
+  // Astra high 2026-12-17 M3 (probe S): €100 open salary of client 77 and Wise draft #5 with the owner's "salary"
+  // answer; an open €100 purchase invoice #20 of the same person turned the analyzer to confirm_invoice at 55.
+  describe("M3: explicit salary evidence is checked before invoice ranking", () => {
+    const accrual = [{ id: 601, effective_date: "2026-03-01", registered: true, clients_id: 77, postings: [
+      { accounts_id: 5000, type: "D", amount: 100 }, { accounts_id: 2610, type: "C", amount: 100 }] }];
+    const salary = {
+      id: 5, status: "PROJECT", is_deleted: false, type: "C", date: "2026-03-20", amount: 100, clients_id: 77, cl_currencies_id: "EUR",
+      accounts_dimensions_id: 100, bank_account_name: "Mari Test",
+      description: "WISE:TRANSFER-123 [wise_reviewed] palk Mari Test [source_direction=OUT]",
+    };
+    const invoice20 = { id: 20, status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: 77, client_name: "Mari Test", gross_price: 100, number: "OST-20", cl_currencies_id: "EUR" };
+    const other21 = { id: 21, status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: 99, client_name: "Muu OÜ", gross_price: 340, number: "OST-21", cl_currencies_id: "EUR" };
+    const analyze = async (transactions: unknown[], purchases: unknown[]) => {
+      const handler = setupTool({ transactions, journals: accrual, accounts, bankAccounts: defaultBankAccounts, purchases });
+      return parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text).suggestions;
+    };
+
+    it.each([
+      ["only invoice #20", [invoice20]],
+      ["#20 before another invoice", [invoice20, other21]],
+      ["#20 after another invoice", [other21, invoice20]],
+    ])("routes the salary row to payroll review with the competing invoice as evidence only (%s)", async (_label, purchases) => {
+      const [suggestion] = await analyze([salary], purchases);
+      expect(suggestion).toMatchObject({
+        transaction_id: 5, suggested_action: "manual_review", code: "payroll_payment_link_in_e_arveldaja",
+        payroll_guidance: { basis: "payroll_text", account_number: "2610" },
+        candidate_invoices: [{ related_table: "purchase_invoices", related_id: 20 }],
+      });
+      expect(suggestion!.distribution).toBeUndefined();
+      expect(suggestion!.match_confidence).toBeUndefined();
+      expect(suggestion!.reason).toContain("Personal → Väljamaksete arvestus");
+      expect(suggestion!.reason).toContain("open purchase invoice 20");
+    });
+
+    it("without an invoice the salary row gets the same payroll review and no candidate list", async () => {
+      const [suggestion] = await analyze([salary], []);
+      expect(suggestion).toMatchObject({ suggested_action: "manual_review", code: "payroll_payment_link_in_e_arveldaja" });
+      expect(suggestion).not.toHaveProperty("candidate_invoices");
+    });
+
+    it("a payroll word in the reference alone (Wise verified.reference \"palk\") routes the same way before the invoice", async () => {
+      const [suggestion] = await analyze([{ ...salary, description: "WISE:TRANSFER-123 Mari Test [source_direction=OUT]", ref_number: "palk" }], [invoice20]);
+      expect(suggestion).toMatchObject({ code: "payroll_payment_link_in_e_arveldaja", payroll_guidance: { basis: "payroll_text" } });
+      expect(suggestion!.distribution).toBeUndefined();
+    });
+
+    it("near-neighbour: a real employee invoice without payroll wording stays matchable (amount alone never outranks it)", async () => {
+      const [suggestion] = await analyze([{ ...salary, description: "Kulude hüvitis OST-20 [source_direction=OUT]" }], [invoice20]);
+      expect(suggestion).toMatchObject({ suggested_action: "confirm_invoice", distribution: { related_table: "purchase_invoices", related_id: 20, amount: 100 } });
+      expect(suggestion).not.toHaveProperty("code");
+    });
+
+    it("near-neighbour: a supplier payment that only equals the open salary keeps its supplier match", async () => {
+      const supplierInvoice = { ...invoice20, id: 30, clients_id: 88, client_name: "Supplier OÜ", number: "S-30" };
+      const [suggestion] = await analyze([{ ...salary, clients_id: 88, bank_account_name: "Supplier OÜ", description: "Invoice payment S-30 [source_direction=OUT]" }], [supplierInvoice]);
+      expect(suggestion).toMatchObject({ suggested_action: "confirm_invoice", distribution: { related_table: "purchase_invoices", related_id: 30 } });
+    });
+
+    it("near-neighbour: the owner's advance_or_other answer is not salary, so the invoice match stays", async () => {
+      const [suggestion] = await analyze([{ ...salary, description: "WISE:TRANSFER-123 [wise_reviewed] Mari Test [source_direction=OUT]" }], [invoice20]);
+      expect(suggestion).toMatchObject({ suggested_action: "confirm_invoice", distribution: { related_id: 20 } });
+    });
+  });
 });

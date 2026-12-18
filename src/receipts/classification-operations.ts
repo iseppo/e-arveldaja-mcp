@@ -22,7 +22,7 @@ import { reportProgress } from "../progress.js";
 import { logAudit } from "../audit-log.js";
 import { createWithFollowUpAudit } from "../documents/purchase-creation-audit.js";
 import { isProjectTransaction } from "../transaction-status.js";
-import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
+import { bankTransactionDirection, signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { isNotFoundHttpError } from "../http-client.js";
 import { isLiveClient } from "../api/clients.api.js";
 import type { AccountDimension, BankAccount, Journal } from "../types/api.js";
@@ -79,7 +79,12 @@ import {
   type PartialClassificationStatus,
   type TransactionGroup,
   type ExistingInvoiceMatch,
+  type ClassificationPayrollGuidance,
+  type ClassificationPayrollReview,
 } from "./classification-types.js";
+import { PAYROLL_REMAINDER_ROUTE_CODE, payrollPaymentGuidance, payrollRemainderRoutes, type PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
+import { isPayrollLiabilityAccount, resolvePayrollLiability, salaryPaymentEvidence } from "../banking/salary-payment.js";
+import { SalaryPaymentRefusedError } from "../banking/salary-payment-guard.js";
 import {
   buildOwnerCounterpartySet,
   existingInvoiceMatch,
@@ -214,7 +219,7 @@ export interface ApplyClassificationGroupResult {
   partial_mutations?: PartialClassificationMutation[];
   creation_partial?: { attempted_transaction_id?: number; created_invoice_id?: number; cleanup: CreatedDraftCleanup; automatic_retry_forbidden: true };
   linked_pairs?: Array<{ transaction_id: number; invoice_id: number }>;
-  review_reasons?: Array<AccountBindingRefusal & { transaction_id: number }>;
+  review_reasons?: Array<(AccountBindingRefusal | ClassificationPayrollReview) & { transaction_id: number }>;
 }
 
 export interface ApplyClassificationsResult {
@@ -531,6 +536,75 @@ function splitGroupByHistory(
   return [...parts.values()].map(part => ({ group: groupTransactionsByCounterparty(part.rows)[0]!, history: part.history }));
 }
 
+/**
+ * B4: split a history part by the payroll guidance of its rows, so rows that may pay salary are reviewed on their own
+ * and the part's other rows keep their history suggestion.
+ */
+function splitGroupByPayrollGuidance(
+  part: { group: TransactionGroup; history?: CounterpartyHistorySuggestion },
+  payrollOf: (transaction: Transaction, history: CounterpartyHistorySuggestion) => ClassificationPayrollGuidance | undefined,
+): Array<{ group: TransactionGroup; history?: CounterpartyHistorySuggestion; payroll?: ClassificationPayrollGuidance }> {
+  const history = part.history;
+  if (!history) return [part];
+  const parts = new Map<string, { rows: Transaction[]; payroll?: ClassificationPayrollGuidance }>();
+  for (const transaction of part.group.transactions) {
+    const payroll = payrollOf(transaction, history);
+    const key = payroll ? JSON.stringify([payroll.basis, payroll.account_number, payroll.open_balance_eur ?? null]) : "";
+    const entry = parts.get(key) ?? { rows: [], ...(payroll ? { payroll } : {}) };
+    entry.rows.push(transaction);
+    parts.set(key, entry);
+  }
+  if (parts.size === 1) {
+    const only = [...parts.values()][0]!;
+    return [{ ...part, ...(only.payroll ? { payroll: only.payroll } : {}) }];
+  }
+  return [...parts.values()].map(entry => ({
+    group: groupTransactionsByCounterparty(entry.rows)[0]!, history, ...(entry.payroll ? { payroll: entry.payroll } : {}),
+  }));
+}
+
+/** The conditional advice when only the booking history names the payroll liability. */
+function payrollHistoryGuidance(accountNumber: string): { owner_sentence_et: string; next_action: string } {
+  return {
+    owner_sentence_et: `Varasemad maksed sellele saajale on kirjendatud kontole ${accountNumber} (palgavõlg), kuid selle makse tekst ei ütle, et see on palk. ` +
+      "Kontrolli saajat ja palgaarvestust. Kui see on palgamakse, jäta pangarida alles ja seo see e-arveldajas palgaarvestusega " +
+      `(Personal → Väljamaksete arvestus); ära kirjenda seda otse kontole ${accountNumber}. Kui see on muu makse, vali konto makse sisu järgi.`,
+    next_action: `Earlier bank rows of this counterparty were booked to the payroll liability ${accountNumber}, but nothing in this row says it is salary: ` +
+      "the history is evidence only. Ask the owner what this payment is. If it is salary, keep the draft and ask the owner to link it to the payroll " +
+      `calculation in e-arveldaja (Personal → Väljamaksete arvestus); do not confirm it to ${accountNumber}, do not book a journal for it and do not delete the row. ` +
+      "Otherwise choose the account from the payment's substance. This is a hint only: nothing is held or written.",
+  };
+}
+
+/**
+ * B4: a row that is not incoming and whose booking history names the chart's payroll liability is never confirmed there
+ * from history and gets no journal or deletion recipe; a salary payment is linked to the payroll calculation in
+ * e-arveldaja. The row's payroll guidance (`payrollRemainderRoutes`) or its explicit salary evidence (the owner's Wise
+ * "salary" answer, payroll wording in its text or reference) gives the definite route; the history alone gives
+ * conditional advice. Checked before chart bindability, at classification and again on apply.
+ */
+function historyPayrollGuidance(
+  accountId: number, transaction: Transaction, accounts: readonly Account[], routes: ReadonlyMap<number, PayrollRemainderRoute>,
+): ClassificationPayrollGuidance | undefined {
+  if (bankTransactionDirection(transaction) === "incoming") return undefined;
+  if (!isPayrollLiabilityAccount(resolvePayrollLiability(accounts), String(accountId))) return undefined;
+  const route = transaction.id !== undefined ? routes.get(transaction.id) : undefined;
+  if (route) return { ...route };
+  const account = String(accountId);
+  const code = PAYROLL_REMAINDER_ROUTE_CODE;
+  return salaryPaymentEvidence(transaction).explicitSalary
+    ? { code, account_number: account, basis: "payroll_text", ...payrollPaymentGuidance(account) }
+    : { code, account_number: account, basis: "payroll_liability_history", ...payrollHistoryGuidance(account) };
+}
+
+/** The apply refusal for a history row that may pay salary. */
+function payrollReview(payroll: ClassificationPayrollGuidance): ClassificationPayrollReview {
+  return {
+    code: payroll.code, account_number: payroll.account_number, basis: payroll.basis,
+    owner_sentence_et: payroll.owner_sentence_et, next_action: payroll.next_action,
+  };
+}
+
 /** The history lookup for a row the ledger partition left over (no own-transfer target was found). */
 function historyLookup(history: CounterpartyBookingHistory, transaction: Transaction) {
   return lookupCounterpartyHistory(history, {
@@ -616,6 +690,11 @@ function historyAccountBindingRefusal(accountId: number, transaction: Transactio
   }
   const account = accounts.find(candidate => candidate.id === accountId);
   const direction = trustedDirection(transaction);
+  if (isPayrollLiabilityAccount(resolvePayrollLiability(accounts), String(accountId))) {
+    // Payroll movements are settled in e-arveldaja's payroll calculation: never a journal-and-delete recipe (B4).
+    return `Account ${accountId} is the payroll liability; a bank row is never booked there from history, and no journal or deletion is proposed for it. ` +
+      "Payroll movements are settled in e-arveldaja's payroll calculation (Personal → Väljamaksete arvestus): check the payment with the owner.";
+  }
   const bindable = direction === "incoming"
     ? account?.transaction_in_bindable === true || (account?.transaction_in_user_bindable === true && account.transaction_in_user_bindable_set === true)
     : direction === "outgoing"
@@ -918,6 +997,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     ledgerBlocks: Map<number, { code: string; next_action: string }>;
     historyUnavailable: boolean;
     historyDistributions: Map<number, HistoryDistribution>;
+    payrollReviews: ReadonlyMap<number, ClassificationPayrollGuidance>;
     ruleDecided: ReadonlySet<number>;
     accounts: readonly Account[];
   }): Promise<ApplyClassificationGroupResult> {
@@ -946,6 +1026,13 @@ class ClassificationOperationsImpl implements ClassificationOperations {
       }
       if (input.ruleDecided.has(id)) {
         notes.push(`Transaction ${id} skipped — a saved booking rule or the statutory category treatment decides this counterparty, not its booking history; re-classify.`);
+        continue;
+      }
+      const payroll = input.payrollReviews.get(id);
+      if (payroll) {
+        // B4: never confirmed to the payroll liability from history, never replaced by a journal or deleted.
+        notes.push(`Transaction ${id} skipped — its counterparty's history books it to the payroll liability ${payroll.account_number}. ${payroll.next_action}`);
+        reviewReasons.push({ ...payrollReview(payroll), transaction_id: id });
         continue;
       }
       const distribution = historyDistributions.get(id);
@@ -1012,6 +1099,12 @@ class ClassificationOperationsImpl implements ClassificationOperations {
       } catch (error) {
         const refusal = accountBindingRefusal(error);
         if (refusal) reviewReasons.push({ ...refusal, transaction_id: id });
+        if (error instanceof SalaryPaymentRefusedError) {
+          reviewReasons.push({
+            code: PAYROLL_REMAINDER_ROUTE_CODE, account_number: String(error.refusal.account_number ?? ""),
+            owner_sentence_et: String(error.refusal.owner_sentence_et ?? ""), next_action: String(error.refusal.next_action ?? ""), transaction_id: id,
+          });
+        }
         const ambiguous = step !== "read" && isAmbiguousPostCreateFailure(error);
         const uncertainClient = ambiguous && step === "update";
         failures.push({
@@ -1122,7 +1215,14 @@ class ClassificationOperationsImpl implements ClassificationOperations {
       ? historyLookup(history, transaction)
       : undefined;
     const historyOf = (transaction: Transaction) => historyResultOf(transaction)?.suggestion;
-    const groups = groupTransactionsByCounterparty(classifiable).flatMap(group => splitGroupByHistory(group, historyOf));
+    // B4: payroll is checked before any history recommendation (reuses the journals already read).
+    const payrollRoutes = history && ledger
+      ? payrollRemainderRoutes({ transactions: classifiable, journals: ledger.journals, accounts })
+      : new Map<number, PayrollRemainderRoute>();
+    const groups = groupTransactionsByCounterparty(classifiable)
+      .flatMap(group => splitGroupByHistory(group, historyOf))
+      .flatMap(part => splitGroupByPayrollGuidance(part, (transaction, rowHistory) =>
+        historyPayrollGuidance(rowHistory.account_id, transaction, accounts, payrollRoutes)));
     const context = {
       purchaseInvoices,
       purchaseArticlesWithVat,
@@ -1130,7 +1230,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     };
     const classifiedGroups: ClassifiedTransactionGroupResult[] = [];
 
-    for (const { group, history } of groups) {
+    for (const { group, history, payroll } of groups) {
       const classification = categorizeTransactionGroup({
         normalized_counterparty: group.normalized_counterparty,
         display_counterparty: group.display_counterparty,
@@ -1175,6 +1275,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
       // Precedence: statutory category > saved rule > transaction history >
       // supplier-invoice history > keyword. History is review-only, never a rule.
       const fixedBySource = suggestion.source === "category_default" || suggestion.source === "local_rules";
+      const payrollGuidance = !fixedBySource ? payroll : undefined;
       const unresolvedHistory = history ? undefined : unresolvedGroupHistory(group.transactions.map(historyResultOf));
       const bindingRefusal = history
         ? group.transactions.map(transaction => historyAccountBindingRefusal(history.account_id, transaction, accounts)).find(reason => reason !== undefined)
@@ -1183,9 +1284,14 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         // A consistent history is offered for the plan-bound apply; anything
         // weaker (a recent run over a mixed past, a name-only or own-bank match)
         // stays a review-only hint.
-        const applicable = !bindingRefusal && group.transactions.every(transaction => historyApplicable(history, transaction, clients));
+        const applicable = !payrollGuidance && !bindingRefusal && group.transactions.every(transaction => historyApplicable(history, transaction, clients));
         suggestion = historyBookingSuggestion(history, accounts, applicable);
-        if (bindingRefusal) {
+        if (payrollGuidance) {
+          // B4: history is evidence only; checked before chart bindability.
+          delete suggestion.suggested_distribution;
+          suggestion.reason = `Earlier bank rows of this counterparty were booked to the payroll liability ${payrollGuidance.account_number}; ` +
+            `this payment is not confirmed there from history. ${payrollGuidance.next_action}`;
+        } else if (bindingRefusal) {
           delete suggestion.suggested_distribution;
           suggestion.reason = bindingRefusal;
         }
@@ -1222,7 +1328,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             ...(historyHint
               ? { history: { accountId: historyHint.account_id, dimensionId: historyHint.dimension_id, streak: historyHint.streak, historyTotal: historyHint.history_total } }
               : {}),
-            ...(suggestion.counterparty_history || (suggestion.source === "transaction_history" && bindingRefusal)
+            ...(suggestion.counterparty_history || (suggestion.source === "transaction_history" && (bindingRefusal || payrollGuidance))
               ? { historyReviewReason: suggestion.reason } : {}),
           })
         : undefined;
@@ -1245,6 +1351,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         suggested_booking: suggestion,
         reasons: classification.reasons,
         review_guidance: reviewGuidance,
+        ...(payrollGuidance && suggestion.source === "transaction_history" ? { payroll_guidance: payrollGuidance } : {}),
         transactions: group.transactions.map(transaction => ({
           id: transaction.id,
           type: transaction.type,
@@ -1332,6 +1439,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     // re-derived here from the fresh ledger; the caller's suggestion is ignored.
     const distributionRows = rowsOf(groups.filter(group => group.apply_mode === "account_distribution"));
     const historyDistributions = new Map<number, HistoryDistribution>();
+    // B4: history rows that may pay salary, re-derived from the fresh ledger (never from the caller's groups).
+    const payrollReviews = new Map<number, ClassificationPayrollGuidance>();
     const ruleDecided = new Set<number>();
     let historyCheck: Record<string, PlanData> | "unavailable" | null = null;
     const bookableRows = [
@@ -1377,14 +1486,20 @@ class ClassificationOperationsImpl implements ClassificationOperations {
                 for (const transaction of freshGroup.transactions) ruleDecided.add(transaction.id!);
               }
             }
+            const payrollRoutes = payrollRemainderRoutes({ transactions: distributionRows, journals: ledger.journals, accounts });
             for (const transaction of distributionRows) {
-              const distribution = existingInvoiceMatch(transaction, openSales, openPurchases, clients) || ruleDecided.has(transaction.id!)
+              const derived = existingInvoiceMatch(transaction, openSales, openPurchases, clients) || ruleDecided.has(transaction.id!)
                 ? undefined
                 : historyDistributionFor(history, transaction, clients);
+              const payroll = derived ? historyPayrollGuidance(derived.account_id, transaction, accounts, payrollRoutes) : undefined;
+              const distribution = payroll ? undefined : derived;
+              if (payroll) payrollReviews.set(transaction.id!, payroll);
               if (distribution) historyDistributions.set(transaction.id!, distribution);
-              historyCheck[String(transaction.id)] = distribution
-                ? { ...distribution, bank_row_bindable: historyAccountBindingRefusal(distribution.account_id, transaction, accounts) === undefined }
-                : null;
+              historyCheck[String(transaction.id)] = payroll
+                ? { payroll_review: payroll.basis, account_number: payroll.account_number }
+                : distribution
+                  ? { ...distribution, bank_row_bindable: historyAccountBindingRefusal(distribution.account_id, transaction, accounts) === undefined }
+                  : null;
             }
           }
         }
@@ -1506,7 +1621,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         if (group.apply_mode === "account_distribution") {
           results.push(await this.applyHistoryDistributions({
             group, transactionIds, freshTransactions, notes, dryRun, ledgerCheck, ledgerBlocks,
-            historyUnavailable: historyCheck === "unavailable", historyDistributions, ruleDecided, accounts,
+            historyUnavailable: historyCheck === "unavailable", historyDistributions, payrollReviews, ruleDecided, accounts,
           }));
           continue;
         }

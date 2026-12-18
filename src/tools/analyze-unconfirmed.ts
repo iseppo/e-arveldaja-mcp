@@ -78,7 +78,12 @@ interface Suggestion {
   /** Set on a review whose CAMT marker sig fails the checksum. */
   code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "source_iban_conflict" | "mirror_iban_conflict"
     | "payroll_payment_link_in_e_arveldaja";
-  /** With code payroll_payment_link_in_e_arveldaja: the row is a salary payment; link it to the payroll calculation in e-arveldaja (no journal, no booking to the liability). */
+  /**
+   * With code payroll_payment_link_in_e_arveldaja: link the payment to the payroll calculation in e-arveldaja (no journal, no
+   * booking to the liability). `basis` "payroll_text" (explicit salary evidence) is checked before invoice ranking and lists
+   * competing open invoices in `candidate_invoices` as evidence only; an amount-only basis is conditional advice given only
+   * when no invoice matched.
+   */
   payroll_guidance?: PayrollRemainderRoute;
 }
 
@@ -676,6 +681,31 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           }
         }
 
+        // Payroll first (M3): a row with explicit salary evidence (its text or reference names payroll, or the owner's
+        // Wise "salary" answer) is linked to the payroll calculation in e-arveldaja; a competing open invoice is shown as
+        // evidence only, never as a distribution. An amount-only payroll hint never outranks an invoice match (step 4).
+        const payrollRoute = payrollRoutes.get(tx.id!);
+        if (payrollRoute?.basis === "payroll_text") {
+          const competing = [...new Map(invoiceCandidates.map(c => [`${c.table}:${c.id}`, c])).values()];
+          const competingText = competing.map(c => `open ${c.table === "sale_invoices" ? "sale" : "purchase"} invoice ${c.id}`).join(", ");
+          suggestions.push({
+            transaction_id: tx.id!,
+            date: tx.date,
+            amount: tx.amount,
+            currency: tx.cl_currencies_id,
+            description: tx.description,
+            bank_account_name: tx.bank_account_name,
+            suggested_action: "manual_review",
+            code: "payroll_payment_link_in_e_arveldaja",
+            reason: payrollRoute.next_action + (competing.length > 0
+              ? ` The amount also matches ${competingText}: evidence only. Confirm it against an invoice only after the owner says this payment is not salary.`
+              : ""),
+            payroll_guidance: payrollRoute,
+            ...(competing.length > 0 ? { candidate_invoices: competing.map(c => ({ related_table: c.table, related_id: c.id })) } : {}),
+          });
+          continue;
+        }
+
         if (bestInvoiceMatch && isAmbiguousForeignInvoiceBase(invoiceCandidates)) {
           suggestions.push({
             transaction_id: tx.id!,
@@ -718,8 +748,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           continue;
         }
 
-        // --- 4. Payroll liability: link to the payroll calculation in e-arveldaja, never a journal ---
-        const payrollRoute = payrollRoutes.get(tx.id!);
+        // --- 4. Payroll liability (amount only, no invoice matched): conditional advice, never a journal ---
         if (payrollRoute) {
           suggestions.push({
             transaction_id: tx.id!,
