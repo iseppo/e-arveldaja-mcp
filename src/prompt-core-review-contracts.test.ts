@@ -434,6 +434,11 @@ describe("Astra high review 2026-12-17 workflow text (package I)", () => {
     expect(body).toContain("An amount basis alone is a coincidence: ask the owner first. Never try a write to provoke a refusal.");
     const next = profile === "standard" ? body.indexOf("- Small amounts (<1 EUR), not salary:") : body.indexOf("Route the other unmatched rows");
     expect(next).toBeGreaterThan(salary);
+    // Astra r2: before every approval and repair step too, including the earlier Auto mode.
+    for (const step of ["### Auto mode", "Show what would be confirmed. Ask user for approval.", "## Step 4: Inter-account transfers"]) {
+      expect(body.indexOf(step), step).toBeGreaterThan(salary);
+    }
+    expect(body).toContain("A `salary_payment` skip: keep the row as a draft");
     expect(body).not.toContain("- Small amounts (<1 EUR): likely bank fees");
   });
 
@@ -520,5 +525,21 @@ describe("Astra high review 2026-12-17 workflow text (package I)", () => {
     expect(body).toContain("These overrides are per call and prove nothing about an earlier refusal.");
     expect(body.indexOf("`document_field_mismatch`:")).toBeLessThan(body.indexOf("## Step 12: Confirm and report"));
     expect(render("book-invoice", "guided")).not.toContain("acknowledged_document_mismatches");
+  });
+});
+
+describe("astra r2: import repair instructions exclude salary rows", () => {
+  it.each(["import-wise", "import-camt"] as const)("%s puts the salary exception before the delete/invalidate repair on every profile", slug => {
+    for (const profile of ["standard", "guided"] as const) {
+      const body = render(slug, profile);
+      const exception = body.indexOf("Never invalidate or delete a salary row");
+      expect(exception, `${slug} ${profile}`).toBeGreaterThan(-1);
+      expect(body.indexOf("delete a draft (PROJECT) row"), `${slug} ${profile}`).toBeGreaterThan(exception);
+    }
+    expect(render(slug, "standard")).toContain("followed by `delete_transaction` for a CONFIRMED one (never for a salary row).");
+  });
+
+  it("the CAMT fallback delete excludes salary rows", () => {
+    expect(render("import-camt", "standard")).toContain("only when the cleanup tool is not available on this surface, and never for a salary row");
   });
 });
