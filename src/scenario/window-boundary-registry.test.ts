@@ -77,7 +77,7 @@ describe("S8 boundary registry", () => {
 
   /** Module-level copies that only quote the window in prose (no decision reads them), with the reason. Exact: a new one fails. */
   const TEXT_ONLY: Record<string, string> = {
-    "camt/projection.ts:374 TRANSFER_LEG_ACK_FILTER_WINDOW_DAYS":
+    "camt/projection.ts:382 TRANSFER_LEG_ACK_FILTER_WINDOW_DAYS":
       "the refusal text of transfer_leg_ack_date_filter_neighbour quotes the window; the decision (filterNeighbour) reads it at call time, and the S8 probe moves it there. Reported: the text would not follow a moved value.",
   };
 
