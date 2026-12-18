@@ -840,10 +840,14 @@ export class MovementGolden {
     return this.expected[id];
   }
 
-  /** In update mode, writes the outcomes seen (call from afterAll). */
+  /**
+   * In update mode, writes the outcomes seen (call from afterAll). Merges into the file as it is now: test files that
+   * share one golden file (bank-transfer-*, window-gap-sweep-*) each write their own scenarios.
+   */
   flush(): void {
     if (!UPDATE || this.seen.size === 0) return;
-    const merged = { ...this.expected, ...Object.fromEntries(this.seen) };
+    const current = existsSync(this.url) ? JSON.parse(readFileSync(this.url, "utf8")) as Record<string, MovementOutcome> : this.expected;
+    const merged = { ...current, ...Object.fromEntries(this.seen) };
     const sorted = Object.fromEntries(Object.keys(merged).sort().map(key => [key, merged[key]]));
     writeFileSync(this.url, `${JSON.stringify(sorted, null, 1)}\n`);
   }

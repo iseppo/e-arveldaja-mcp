@@ -32,6 +32,20 @@ const EXEMPT: Record<string, string> = {
     "EV3 I2/I3 constant boundaries (bank reference cap, EMTA freshness): each probe returns one function's decision (an instruction id, a cross-source outcome, a VAT status); the executor-level €500 tie is stated per movement in tools/bank-reconciliation.test.ts",
 };
 
+// Files whose scenario runs (the `.finish(` / `.checkMovements(` calls) live in a shared module of __fixtures__
+// rather than in the file itself; the file still states its golden and flushes it.
+const RUNS_IN: Record<string, string> = {
+  "bank-transfer-pair-lhv-a-to-wise.test.ts": "bank-transfer-scenarios.ts",
+  "bank-transfer-pair-wise-to-lhv-a.test.ts": "bank-transfer-scenarios.ts",
+  "bank-transfer-pair-lhv-a-to-lhv-b.test.ts": "bank-transfer-scenarios.ts",
+  "bank-transfer-pair-lhv-b-to-lhv-a.test.ts": "bank-transfer-scenarios.ts",
+  "window-gap-sweep.test.ts": "window-gap-sweep-probes.ts",
+  "window-gap-sweep-pair-wise.test.ts": "window-gap-sweep-probes.ts",
+  "window-gap-sweep-pair-lhv.test.ts": "window-gap-sweep-probes.ts",
+  "window-gap-sweep-journal.test.ts": "window-gap-sweep-probes.ts",
+  "window-gap-sweep-other.test.ts": "window-gap-sweep-probes.ts",
+};
+
 const dir = new URL("./", import.meta.url);
 const files = readdirSync(dir).filter(name => name.endsWith(".test.ts"));
 
@@ -40,7 +54,13 @@ describe("every scenario file states per-movement outcomes", () => {
     const source = readFileSync(new URL(name, dir), "utf8");
     expect(source, `${name} has no MovementGolden`).toMatch(/new MovementGolden\(new URL\("\.\/[\w.-]+\.movements\.json", import\.meta\.url\)\)/);
     expect(source, `${name} never flushes its golden`).toMatch(/afterAll\(\(\) => golden\.flush\(\)\)/);
-    expect(source, `${name} never compares the outcome`).toMatch(/\.finish\(|\.checkMovements\(/);
+    const runs = Object.hasOwn(RUNS_IN, name) ? readFileSync(new URL(`../__fixtures__/${RUNS_IN[name]}`, dir), "utf8") : source;
+    expect(runs, `${name} never compares the outcome`).toMatch(/\.finish\(|\.checkMovements\(/);
+  });
+
+  it("every file whose runs live in a fixture module names an existing file and module", () => {
+    for (const name of Object.keys(RUNS_IN)) expect(files, name).toContain(name);
+    for (const module of new Set(Object.values(RUNS_IN))) expect(() => readFileSync(new URL(`../__fixtures__/${module}`, dir)), module).not.toThrow();
   });
 
   it("every exemption names an existing file and a reason", () => {
