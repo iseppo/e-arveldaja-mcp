@@ -5,6 +5,9 @@ import type { WiseOperations } from "./operations.js";
 import { WiseOperationFailedError, type WiseRunInput } from "./executor.js";
 import { renderWiseFailure, renderWiseOperationFailure, wiseDigestInputRejection, type WiseImportRenderData } from "./presenter.js";
 import { isWiseTransferCandidate } from "./preflight.js";
+import { effectiveBankTransactionFields } from "../bank-transaction-create.js";
+import { canonicalRefNumber } from "../ref-number.js";
+import { withoutReviewedMarker } from "./activity-identity.js";
 
 export const activityInputs = {
   wise_activity: activitySchema.optional().describe("Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts. The activity list omits payment references: get each transfer's from Wise (search or transfer details) as verified.reference (stored as ref_number). A reference-less outgoing transfer to a payroll recipient is held until verified.reference or the owner's verified.payroll_recipient_purpose is given."),
@@ -20,12 +23,27 @@ export interface ActivityArgs {
   plan_handle?: string;
 }
 
-// Held rows with no fileless route: say how their amount is booked, so the Wise
-// balance difference they leave is not written off.
+// Held rows with no fileless route: say how a verified missing amount is booked.
+// An unsupported activity is never assumed absent from the books (Astra high
+// M7): a repeated selection or a hand journal may already book it, and no
+// ledger read backs this advice, so it asks for that check first.
+const CHECK_FIRST = "Check the Wise statement and the existing bank rows and journals on the Wise account first. " +
+  "If it is already booked, do nothing. Only if it is verified missing, book it once, after the owner's approval: ";
 const HELD_NOTES: Readonly<Record<string, string>> = {
-  asset_fee_not_supported: "A Wise balance asset fee (e.g. Wise Assets Europe fee) is not drafted from the activity list. Book it from the Wise CSV statement or by a journal (Wise fee expense / Wise bank account). Until then the Wise balance differs by this amount.",
-  interest_not_supported: "Wise interest is not drafted from the activity list. Book it by a journal (Wise bank account / interest income) with the amount Wise shows. Until then the Wise balance differs by this amount.",
+  asset_fee_not_supported: "A Wise balance asset fee (e.g. Wise Assets Europe fee) is not drafted from the activity list, and it may already be booked. " +
+    CHECK_FIRST + "from the Wise CSV statement, or by a journal (Wise fee expense / Wise bank account) with the amount Wise shows.",
+  interest_not_supported: "Wise interest is not drafted from the activity list, and it may already be booked. " +
+    CHECK_FIRST + "by a journal (Wise bank account / interest income) with the amount Wise shows.",
 };
+
+/** The ref_number (null: none) and description the write boundary stores for a draft, sandboxed. */
+function storedFields(payload: { ref_number?: string | null; description?: string | null }) {
+  const effective = effectiveBankTransactionFields(payload);
+  return {
+    stored_ref_number: effective.ref_number === undefined ? null : wrapUntrustedOcr(effective.ref_number),
+    stored_description: wrapUntrustedOcr(effective.description ?? ""),
+  };
+}
 
 function report(input: ActivityInput, dimension: number, held: ReturnType<typeof reviewActivity>["held"], data?: WiseImportRenderData) {
   const drafts = data?.commands.map(c => {
@@ -35,6 +53,11 @@ function report(input: ActivityInput, dimension: number, held: ReturnType<typeof
       wise_id: c.wise_id, booking_date: c.date, amount_eur: c.booked_amount, direction: c.source_direction,
       counterparty: wrapUntrustedOcr(verified.counterparty),
       ...(verified.reference ? { reference: wrapUntrustedOcr(verified.reference) } : {}),
+      // What the draft stores (Astra high B3): a reference over the 20-character ref_number cap keeps only its
+      // prefix there (null: none), its full or fitting text is in the description, and the row then gets no
+      // automatic invoice match: it is confirmed individually after checking the original transfer.
+      ...(c.action === "main_create" ? storedFields(c.create_payload) : {}),
+      ...(canonicalRefNumber(withoutReviewedMarker(verified.reference ?? "")).truncated ? { reference_clipped: true as const } : {}),
       ...(verified.payroll_recipient_purpose ? { payroll_recipient_purpose: verified.payroll_recipient_purpose } : {}),
       ...(verified.foreign_card_payment_settled_in_eur ? {
         original_amount: `${verified.foreign_amount} ${verified.foreign_currency}`, wise_fee: "not separated (included)",

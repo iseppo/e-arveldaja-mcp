@@ -77,6 +77,56 @@ function weaveRefBeforeTrailingMarker(current: string, fullRef: string): string 
   return current === "" ? fullRef : `${current} ${fullRef}`;
 }
 
+/** The `ref_number` and `description` a create payload is stored with (see {@link effectiveBankTransactionFields}). */
+export interface EffectiveBankTransactionFields {
+  ref_number: string | undefined;
+  description: string | undefined;
+  /** The reference was longer than `REF_NUMBER_MAX_LENGTH`: `ref_number` holds only its prefix. */
+  reference_clipped: boolean;
+}
+
+/**
+ * The fields the write boundary stores for a payload, PURE: the reference
+ * canonicalized to the cap and, when cut, the full reference woven into the
+ * description (when it fits and carries no marker text). Shared by
+ * `createBankTransaction`, the Wise stored-row precondition and the preview.
+ */
+export function effectiveBankTransactionFields(
+  payload: { ref_number?: string | null; description?: string | null },
+): EffectiveBankTransactionFields {
+  const canonicalRef = canonicalRefNumber(payload.ref_number);
+  const description = canonicalRef.truncated && canonicalRef.full
+    ? weaveFullRefIntoDescription(payload.description ?? undefined, canonicalRef.full, TRANSACTION_DESCRIPTION_MAX_LENGTH)
+    : payload.description ?? undefined;
+  return { ref_number: canonicalRef.value, description, reference_clipped: canonicalRef.truncated };
+}
+
+/**
+ * Whether a stored row's `ref_number` is only the prefix of a longer reference
+ * (Astra high B3, owner decision 2026-12-17): a cap-length reference that the
+ * description continues, as the write boundary weaves the full (or, for Wise,
+ * the fitting part of the) reference just before the trailing importer marker.
+ * Such a reference is not complete evidence: it never scores as a reference
+ * match nor satisfies an exact-match rule. No marker of its own: the weave is
+ * the evidence. A reference the text does not continue past the cap is never
+ * clipped.
+ */
+export function bankReferenceClipped(tx: { ref_number?: string | null; description?: string | null }): boolean {
+  const ref = (tx.ref_number ?? "").trim();
+  if (ref === "") return false;
+  const description = tx.description ?? "";
+  const marker = trailingImporterMarker(description);
+  const head = (marker ? description.slice(0, marker.index) : description).trimEnd();
+  for (let at = head.indexOf(ref); at >= 0; at = head.indexOf(ref, at + 1)) {
+    if (at > 0 && !/\s/.test(head[at - 1]!)) continue;
+    // The text from here is a longer reference whose cut is this ref_number (a
+    // cut that ended on a space is stored trimmed).
+    const continued = canonicalRefNumber(head.slice(at));
+    if (continued.truncated && continued.value?.trimEnd() === ref) return true;
+  }
+  return false;
+}
+
 export interface BankTransactionCreateApi {
   transactions: {
     create(payload: CreateBankTransactionPayload): Promise<ApiResponse>;
@@ -116,17 +166,12 @@ export function createBankTransaction(
   // Canonicalize the source reference to the backend cap. On truncation, weave
   // the full reference into the description (before any trailing direction
   // marker) so the complete value is still recoverable from the ledger.
-  const canonicalRef = canonicalRefNumber(payload.ref_number);
-  const nextRefNumber = canonicalRef.value;
-  let nextDescription = payload.description;
-  if (canonicalRef.truncated && canonicalRef.full) {
-    nextDescription = weaveFullRefIntoDescription(payload.description, canonicalRef.full, TRANSACTION_DESCRIPTION_MAX_LENGTH);
-  }
+  const effective = effectiveBankTransactionFields(payload);
 
   return api.transactions.create({
     ...payload,
-    ...(payload.ref_number !== undefined ? { ref_number: nextRefNumber } : {}),
-    ...(nextDescription !== undefined ? { description: nextDescription } : {}),
+    ...(payload.ref_number !== undefined ? { ref_number: effective.ref_number } : {}),
+    ...(effective.description !== undefined ? { description: effective.description } : {}),
     type,
   });
 }

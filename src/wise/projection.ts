@@ -22,7 +22,12 @@ import { roundMoney } from "../money.js";
 import { interAccountLaneBDates, type BookingGuard } from "../booking-guard.js";
 import type { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import { canonicalRefNumber } from "../ref-number.js";
-import { TRANSACTION_DESCRIPTION_MAX_LENGTH, weaveFullRefIntoDescription } from "../bank-transaction-create.js";
+import {
+  effectiveBankTransactionFields,
+  refNumberCarriesImporterMarker,
+  TRANSACTION_DESCRIPTION_MAX_LENGTH,
+  weaveFullRefIntoDescription,
+} from "../bank-transaction-create.js";
 import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
 import { bankReferenceLookupKey, journalDocumentReferenceKeys } from "../camt/duplicate-identity.js";
 import { reviewedFxNarrative, wiseActivityConflictKey, withoutReviewedMarker } from "./activity-identity.js";
@@ -122,11 +127,9 @@ export function createdTransactionMatchesApprovedPayload(
   // that exactly so the stored transaction still matches the approved payload for
   // an over-cap ref — otherwise a legitimate inter-account/fee confirm aborts
   // with a false "Stale created transaction precondition".
-  const canonicalRef = canonicalRefNumber(payload.ref_number);
-  const expectedRefNumber = canonicalRef.value;
-  const expectedDescription = canonicalRef.truncated && canonicalRef.full
-    ? weaveFullRefIntoDescription(payload.description ?? undefined, canonicalRef.full)
-    : payload.description;
+  const effective = effectiveBankTransactionFields(payload);
+  const expectedRefNumber = effective.ref_number;
+  const expectedDescription = effective.description;
   // `type` is not compared: the live API reads every transaction back as "C"
   // whatever was stored, so an incoming ("D") row would always look changed.
   // The direction is still pinned by the description, whose
@@ -458,6 +461,15 @@ function parseWiseTag(description?: string | null) {
   const kind = token.fee ? "fee" : "main";
   const tag = "WISE:" + (kind === "fee" ? "FEE:" : "") + id;
   return { id, kind, tag, exact: token.match === tag };
+}
+
+/**
+ * The row's Reference with any owner-reviewed marker removed: what the draft
+ * stores and what the payroll purpose question reads (Astra high N2), so a
+ * reference that is only the marker counts as no reference.
+ */
+export function wiseStoredReference(row: Pick<WiseRow, "reference">): string | undefined {
+  return withoutReviewedMarker(row.reference ?? "") || undefined;
 }
 
 /** The row's Reference as read and as stored (owner-reviewed marker removed, as `ref_number` is). */
@@ -1239,6 +1251,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // or 1360), "advance_or_other" as its tag, which suppresses the amount-only payroll hint (reviewedWisePayrollPurpose).
     if (input.reviewedActivity && row.reviewedPayrollPurpose === "salary") narrativeParts.push(WISE_PURPOSE_SALARY_WORD);
     if (input.reviewedActivity && row.reviewedPayrollPurpose === "advance_or_other") narrativeParts.push(WISE_PURPOSE_ADVANCE_OR_OTHER_TAG);
+    const mandatoryNarrative = narrativeParts.join(" ");
     const narrativeName = counterpartyName && withoutReviewedMarker(counterpartyName);
     const narrativeCategory = row.category && withoutReviewedMarker(row.category);
     if (narrativeName) narrativeParts.push(narrativeName);
@@ -1250,7 +1263,26 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     // Transactions.description maxLength is 150: trim only the narrative so the
     // WISE:{id} identity prefix and the trailing [source_direction=…] marker
     // always survive (mirrors CAMT's metadata-marker budget).
-    const narrativeBudget = TRANSACTION_DESCRIPTION_MAX_LENGTH - withWiseSourceDirection(wiseIdTag, sourceDirection).length - 1;
+    const fullNarrativeBudget = TRANSACTION_DESCRIPTION_MAX_LENGTH - withWiseSourceDirection(wiseIdTag, sourceDirection).length - 1;
+    // A reference over the ref_number cap is stored as its prefix and woven in
+    // full before the direction marker (Astra high B3). The optional narrative
+    // (name, category, FX note) gives way to it, so the description always shows
+    // the reference was cut: in full when it fits beside the mandatory markers,
+    // else its fitting part (still longer than the prefix). A reference that
+    // cannot be woven (marker text, or no room at all) stores no prefix: a cut
+    // reference never poses as a complete one.
+    const storedReference = wiseStoredReference(row);
+    const canonicalRef = canonicalRefNumber(storedReference);
+    const referenceRoom = fullNarrativeBudget - (mandatoryNarrative ? mandatoryNarrative.length + 1 : 0);
+    const wovenReference = !canonicalRef.truncated || !canonicalRef.full || refNumberCarriesImporterMarker(canonicalRef.full)
+      ? undefined
+      : canonicalRef.full.length <= referenceRoom ? canonicalRef.full
+      : canonicalRef.full.slice(0, Math.max(0, referenceRoom)).trimEnd();
+    // Woven only when longer than the stored prefix, so the stored row shows the cut (bankReferenceClipped).
+    const referenceWoven = wovenReference !== undefined && canonicalRefNumber(wovenReference).truncated;
+    const narrativeBudget = referenceWoven
+      ? Math.max(mandatoryNarrative.length, fullNarrativeBudget - wovenReference.length - 1)
+      : fullNarrativeBudget;
     const cappedNarrative = narrative.length > narrativeBudget
       ? narrative.slice(0, Math.max(0, narrativeBudget)).trimEnd()
       : narrative;
@@ -1310,12 +1342,11 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     } else {
       const clientResolution = clientResolutions?.get(row);
       // The CSV Reference is statement free text: it loses any owner-reviewed
-      // marker like the name and category do. An over-cap reference is woven
-      // into the description here, as the write boundary would, so the preview
-      // shows the description that is stored.
-      const refNumber = withoutReviewedMarker(row.reference ?? "") || undefined;
-      const canonicalRef = canonicalRefNumber(refNumber);
-      const storedDesc = canonicalRef.truncated && canonicalRef.full ? weaveFullRefIntoDescription(desc, canonicalRef.full) : desc;
+      // marker like the name and category do. The description is the one the
+      // write boundary stores (it then finds the reference already woven, or no
+      // room for more); a reference that cannot be woven is not sent at all.
+      const refNumber = canonicalRef.truncated && !referenceWoven ? undefined : storedReference;
+      const storedDesc = referenceWoven ? weaveFullRefIntoDescription(desc, wovenReference) : desc;
       const createPayload: TransactionCreatePayload = {
         accounts_dimensions_id,
         type,

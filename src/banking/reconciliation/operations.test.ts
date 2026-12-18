@@ -516,6 +516,56 @@ describe("BankReconciliationOperations", () => {
     expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
 
+  // Astra high B3 (owner decision 2026-12-17): a 20-character reference the description continues is the cut
+  // prefix of a longer one; it never satisfies ref_number_exact nor admits a row by any other rule.
+  describe("a bank reference cut at the 20-character cap", () => {
+    const CUT = "12345678901234567894";
+    const camtRow = (text: string, direction: "CRDT" | "DBIT") => withSignedCamtMarker({
+      ...matchingTx(), type: direction === "CRDT" ? "D" : "C", clients_id: null, cl_currencies_id: "EUR",
+      ref_number: CUT, description: text,
+    }, direction);
+    const purchase = () => ({
+      id: 601, number: "INV-2026-009", clients_id: 42, client_name: "Acme", gross_price: 100, base_gross_price: 100,
+      bank_ref_number: CUT, payment_status: "", status: "CONFIRMED", cl_currencies_id: "EUR", create_date: "2026-01-05",
+    });
+    function setupRow(row: ReturnType<typeof camtRow>, sales: unknown[], purchases: unknown[]) {
+      return setup({
+        transactions: {
+          invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([row]), get: vi.fn().mockResolvedValue(row),
+          update: vi.fn().mockResolvedValue({}), confirm: vi.fn().mockResolvedValue({}), delete: vi.fn().mockResolvedValue({}),
+        },
+        saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue(sales) },
+        purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue(purchases) },
+      });
+    }
+    const args = { minConfidence: undefined, blockOnDuplicate: undefined };
+
+    it("does not apply ref_number_exact to the prefix", async () => {
+      const { api, operations } = setupRow(camtRow(`${CUT}99`, "CRDT"), [{ ...refRuleSale(), bank_ref_number: CUT }], []);
+      const dry = await operations.prepareExactConfirm(args);
+      expect(dry.ok && dry.value.projection.confirms).toEqual([]);
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    });
+
+    it("holds the invoice the payment text names for individual confirmation", async () => {
+      const { api, operations } = setupRow(camtRow(`${CUT} Arve INV-2026-009`, "DBIT"), [], [purchase()]);
+      const dry = await operations.prepareExactConfirm(args);
+      if (!dry.ok) throw new Error("prepare failed");
+      expect(dry.value.projection.confirms).toEqual([]);
+      expect(dry.value.projection.skipped).toEqual([{ transaction_id: 1, reason: expect.stringMatching(/^reference_clipped: .*purchase_invoice #601/) }]);
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+    });
+
+    it("still confirms a complete reference and the text-named invoice (near-neighbours)", async () => {
+      const sale = setupRow(camtRow("Payment INV-1", "CRDT"), [{ ...refRuleSale(), bank_ref_number: CUT }], []);
+      const saleDry = await sale.operations.prepareExactConfirm(args);
+      expect(saleDry.ok && saleDry.value.projection.confirms.map(c => [c.invoiceId, c.autoConfirmRule])).toEqual([[501, "ref_number_exact"]]);
+      const named = setupRow(camtRow("Arve INV-2026-009", "DBIT"), [], [purchase()]);
+      const namedDry = await named.operations.prepareExactConfirm(args);
+      expect(namedDry.ok && namedDry.value.projection.confirms.map(c => c.invoiceId)).toEqual([601]);
+    });
+  });
+
   it("flags a differing payer for manual review on the read-only suggest surface", async () => {
     const { operations } = setupThirdPartyPayer();
     const outcome = await operations.suggestMatches({ minConfidence: 50, blockOnDuplicate: undefined });

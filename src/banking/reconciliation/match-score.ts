@@ -5,11 +5,13 @@ import { normalizeCompanyName } from "../../company-name.js";
 import { bankTransactionDirection, signedBankTransactionDirection } from "../../bank-transaction-direction.js";
 import { getComparableBaseInvoiceAmount } from "./invoice-index.js";
 import { reviewedFxOf } from "../../wise/activity-identity.js";
+import { bankReferenceClipped } from "../../bank-transaction-create.js";
 
 // ---------------------------------------------------------------------------
 // Candidate scoring / ranking. PURE: imports only ../../money,
 // ../../company-name, ../../bank-transaction-direction, and the sibling
-// invoice-index module, and the pure Wise reviewed-FX marker reader.
+// invoice-index module, the pure Wise reviewed-FX marker reader and the pure
+// clipped-reference reader of the write boundary.
 // No MCP/HTTP/fs/audit/env.
 // ---------------------------------------------------------------------------
 
@@ -224,8 +226,9 @@ export function matchScore(
     reasons.push("close_amount");
   }
 
-  // Reference number match
-  if (tx.ref_number && invoice.bank_ref_number && tx.ref_number === invoice.bank_ref_number) {
+  // Reference number match. A reference cut at the ref_number cap (the
+  // description continues it) is only a prefix: no reference points (B3).
+  if (tx.ref_number && invoice.bank_ref_number && tx.ref_number === invoice.bank_ref_number && !bankReferenceClipped(tx)) {
     confidence += 40;
     reasons.push("ref_number");
   }

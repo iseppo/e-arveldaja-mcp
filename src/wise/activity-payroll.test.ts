@@ -129,3 +129,93 @@ describe("reference-less Wise transfer to a payroll recipient", () => {
     await expectDraft(incoming);
   });
 });
+
+// Astra high N2: a reference that is only the reviewed marker is removed before storage, so it is no reference for
+// the purpose question either.
+describe("a reference that is only the owner-reviewed marker", () => {
+  it.each(["[wise_reviewed]", "[WISE_Reviewed]", "[wise_reviewed] [wise_reviewed]", " [wise_reviewed][WISE_REVIEWED] "])(
+    "asks salary or advance for %j and drafts nothing", async reference => {
+      const context = setup("TRANSFER-101", { reference });
+      context.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+      await expectPayrollHold(context);
+    });
+
+  it("drafts with the remaining useful text as the reference", async () => {
+    const context = setup("TRANSFER-101", { reference: "[wise_reviewed] palk märts" });
+    context.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+    expect(await expectDraft(context)).toMatchObject({ create_payload: { ref_number: "palk märts" } });
+  });
+
+  it.each(["salary", "advance_or_other"] as const)("drafts once the owner answered %s, storing no reference", async purpose => {
+    const context = setup("TRANSFER-101", { reference: "[wise_reviewed]", reviewedPayrollPurpose: purpose });
+    context.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+    expect(await expectDraft(context)).not.toHaveProperty("create_payload.ref_number", expect.anything());
+  });
+
+  it("does not ask for a card payment or an incoming transfer", async () => {
+    const card = setup("CARD_TRANSACTION-101", { reference: "[wise_reviewed]" });
+    card.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+    await expectDraft(card);
+    const incoming = setup("TRANSFER-101", { reference: "[wise_reviewed]", direction: "IN", sourceName: PERSON.name, targetName: "Example OÜ" });
+    incoming.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+    await expectDraft(incoming);
+  });
+});
+
+// Astra high N5: a repeat selection rebuilt from the activity list (no reference) of a transfer already drafted as
+// #9001 must skip it as imported before the purpose question, and still draft the other rows.
+describe("a staff transfer already stored as a reviewed draft", () => {
+  const storedDraft = (extra: Record<string, unknown> = {}) => ({
+    id: 9001, status: "PROJECT", accounts_dimensions_id: 5, amount: 30, cl_currencies_id: "EUR", date: "2026-03-01",
+    bank_account_name: PERSON.name, clients_id: PERSON.id, ref_number: "palk",
+    description: `WISE:TRANSFER-101 [wise_reviewed] ${PERSON.name} [source_direction=OUT]`, ...extra,
+  });
+  function staffSelection(order: "stored first" | "fresh first", fresh: Partial<WiseRow> = { reference: "arve 7" }) {
+    const context = setup();
+    context.api.clients.listAll.mockResolvedValue([{ ...PERSON, is_staff: true }]);
+    const first = context.input.reviewedActivity.rows[0]!;
+    const other = { ...first, id: "TRANSFER-102", sourceAmount: 40, targetAmount: 40, ...fresh };
+    context.input.reviewedActivity.rows = order === "stored first" ? [first, other] : [other, first];
+    context.input.reviewedActivity.rows.forEach((row, index) => { row.rowIndex = index; });
+    context.input.notOwnTransferIds = ["TRANSFER-101", "TRANSFER-102"];
+    return context;
+  }
+
+  it.each(["stored first", "fresh first"] as const)("skips it as already imported and drafts the fresh row (%s)", async order => {
+    const context = staffSelection(order);
+    context.api.transactions.listAll.mockResolvedValue([storedDraft()]);
+    const result = await context.operations.prepare(context.input);
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.value.skipped).toEqual(expect.arrayContaining([expect.objectContaining({ wise_id: "TRANSFER-101", kind: "already_imported" })]));
+    expect(result.value.commands.map(command => command.wise_id)).toEqual(["TRANSFER-102"]);
+    expect(context.api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it("still asks for a genuinely new reference-less staff row beside it", async () => {
+    const context = staffSelection("stored first", { reference: "" });
+    context.api.transactions.listAll.mockResolvedValue([storedDraft()]);
+    const result = await context.operations.prepare(context.input);
+    expect(!result.ok && result.error.message).toContain("payroll_recipient_salary_or_advance: ");
+    expect(!result.ok && result.error.message).toContain("index 1 (zero-based)");
+    expect(!result.ok && result.error.message).not.toContain("TRANSFER-101");
+  });
+
+  it.each([
+    ["a cent more", { amount: 30.01 }],
+    ["the other direction", { description: `WISE:TRANSFER-101 [wise_reviewed] ${PERSON.name} [source_direction=IN]` }],
+    ["another date", { date: "2026-03-02" }],
+  ])("holds a stored row that differs (%s) instead of skipping it", async (_label, extra) => {
+    const context = staffSelection("stored first");
+    context.api.transactions.listAll.mockResolvedValue([storedDraft(extra)]);
+    const result = await context.operations.prepare(context.input);
+    expect(!result.ok && result.error.message).toContain("a conflicting or similar ledger transaction");
+    expect(context.api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it("holds a duplicated stored tag", async () => {
+    const context = staffSelection("stored first");
+    context.api.transactions.listAll.mockResolvedValue([storedDraft(), storedDraft({ id: 9002 })]);
+    const result = await context.operations.prepare(context.input);
+    expect(!result.ok && result.error.message).toContain("a conflicting or similar ledger transaction");
+  });
+});

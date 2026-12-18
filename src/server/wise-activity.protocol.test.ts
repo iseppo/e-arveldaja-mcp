@@ -9,6 +9,7 @@ import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type { WiseActivityPayload } from "../wise/activity-handler.js";
 import type { WiseFailurePayload } from "../wise/presenter.js";
 import { setup } from "../__fixtures__/wise-operations.js";
+import { makeJournal, makePosting } from "../__fixtures__/accounting.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -129,7 +130,7 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
       const payload = parseToolPayload<WiseActivityPayload>((result.content as Array<{text: string}>)[0]!.text);
       expect(payload.drafts).toMatchObject([{ wise_id: "TRANSFER-2550505021", reference: expect.stringMatching(/UNTRUSTED_OCR_START[\s\S]*palk/) }]);
       expect(payload.held).toEqual([{ index: 1, reason: "asset_fee_not_supported" }]);
-      expect(payload.held_notes?.asset_fee_not_supported).toContain("Wise balance differs");
+      expect(payload.held_notes?.asset_fee_not_supported).toContain("If it is already booked, do nothing.");
 
       delete transfer.verified.reference;
       const held = await client.callTool({ name, arguments: { accounts_dimensions_id: 5, wise_activity: wiseActivity } });
@@ -137,6 +138,44 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
       const failure = parseToolPayload<WiseFailurePayload>((held.content as Array<{text: string}>)[0]!.text);
       expect(failure).toMatchObject({ code: "wise_activity_review_required", mutation_occurred: false });
       expect(failure.error).toContain("payroll_recipient_salary_or_advance");
+      expect(api.transactions.create).not.toHaveBeenCalled();
+    } finally {
+      await Promise.allSettled([client.close(), server.close()]);
+    }
+  });
+
+  // Astra high M7: an unsupported activity may already be booked (a repeated selection, a hand journal). The note
+  // must not assert a missing booking: check first, book once only when verified missing. No reads for advice.
+  it.each(["with", "without"])("advises checking for an existing booking of held interest and fees (%s a prior posting)", async prior => {
+    const { api, runtimeSafetyContext } = setup();
+    api.journals.listAllWithPostings.mockResolvedValue(prior === "with" ? [makeJournal("2026-03-02",
+      [{ ...makePosting(1010, "D", 0.21), accounts_dimensions_id: 5 }, makePosting(8400, "C", 0.21)],
+      { id: 701, document_number: "WISE:BALANCE_INTEREST-28338574", title: "Wise interest", registered: true })] : []);
+    const held = (id: string, type: string, resource: string) => ({
+      id, type, resource: { type: resource, id: "28338574" }, title: "Wise", status: "COMPLETED", primaryAmount: "0.21 EUR",
+      visibleOn: "2026-03-02T00:00:00Z",
+    });
+    const wiseActivity = { ...selection(), incomingIds: ["int1="], outgoingIds: ["fee1="],
+      activities: [held("int1=", "BALANCE_INTEREST", "BALANCE_INTEREST"), held("fee1=", "BALANCE_ASSET_FEE", "ACCRUAL_CHARGE")] };
+    const server = new McpServer({ name: "test", version: "1" });
+    const register = name === "process_bank_input" ? registerProcessBankInputTool : registerWiseImportTools;
+    register(server, api as never, runtimeSafetyContext);
+    const client = new Client({ name: "test", version: "1" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const result = await client.callTool({ name, arguments: { accounts_dimensions_id: 5, wise_activity: wiseActivity } });
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      const payload = parseToolPayload<WiseActivityPayload>((result.content as Array<{text: string}>)[0]!.text);
+      expect(payload.held).toEqual([{ index: 0, reason: "interest_not_supported" }, { index: 1, reason: "asset_fee_not_supported" }]);
+      for (const note of [payload.held_notes?.interest_not_supported, payload.held_notes?.asset_fee_not_supported]) {
+        expect(note).toContain("Check the Wise statement and the existing bank rows and journals on the Wise account first.");
+        expect(note).toContain("If it is already booked, do nothing.");
+        expect(note).toContain("Only if it is verified missing");
+        expect(note).not.toContain("Until then the Wise balance differs");
+      }
+      expect(payload.plan_handle).toBeUndefined();
+      expect(api.journals.listAllWithPostings).not.toHaveBeenCalled();
       expect(api.transactions.create).not.toHaveBeenCalled();
     } finally {
       await Promise.allSettled([client.close(), server.close()]);

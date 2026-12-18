@@ -17284,7 +17284,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17298,7 +17298,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17312,7 +17312,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17326,7 +17326,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17340,7 +17340,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17354,7 +17354,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17416,7 +17416,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17430,7 +17430,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17444,7 +17444,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17458,7 +17458,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17472,7 +17472,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }
@@ -17486,7 +17486,7 @@
    "L1": {
     "leg": "wise 2026-01-21 -45.00",
     "facts": [
-     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"wise_id\":\"{L1:wise}\"}"
+     "direct#1 wise:dry_run drafts[] {\"amount_eur\":45,\"booking_date\":\"2026-01-21\",\"counterparty\":\"Shop\",\"direction\":\"OUT\",\"stored_description\":\"WISE:{L1:wise} [wise_reviewed] Shop [source_direction=OUT]\",\"stored_ref_number\":null,\"wise_id\":\"{L1:wise}\"}"
     ],
     "writes": []
    }

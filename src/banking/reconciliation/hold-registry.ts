@@ -115,6 +115,7 @@ export type ExactMatchSkipCode =
   | "payment_text_names_other_invoice"
   | "fx_difference_review"
   | "currency_unproven"
+  | "reference_clipped"
   | "transaction_not_pending";
 
 /** `skipped` rows of the exact-match pass, by the code that starts their reason. */
@@ -133,6 +134,9 @@ export const EXACT_MATCH_SKIP_SPECS = {
     confirmByHand("The foreign-amount settlement cannot be proven: resolve the reason given, then confirm the transaction by hand.")),
   currency_unproven: exactMatch("currency_unproven",
     confirmByHand("The currency evidence is missing or conflicting: confirm the transaction by hand.")),
+  // Astra high B3: ref_number is the prefix of a longer reference (owner decision 2026-12-17: individual confirmation).
+  reference_clipped: exactMatch("reference_clipped",
+    confirmByHand("The bank reference was cut to 20 characters: check the original statement or transfer for the full reference, then confirm the transaction against the right invoice individually.")),
   // executor.ts limitProjectionToTransactions: a requested transaction_ids entry that is not pending.
   transaction_not_pending: exactMatch("transaction_not_pending", {
     kind: "not_a_hold",

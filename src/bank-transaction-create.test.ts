@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createBankTransaction, weaveFullRefIntoDescription } from "./bank-transaction-create.js";
+import { bankReferenceClipped, createBankTransaction, effectiveBankTransactionFields, weaveFullRefIntoDescription } from "./bank-transaction-create.js";
 import { bankTransactionDirection } from "./bank-transaction-direction.js";
 import { REF_NUMBER_MAX_LENGTH } from "./ref-number.js";
 import { extractCamtDescriptionMetadata } from "./tools/camt-import.js";
@@ -362,5 +362,32 @@ describe("bank transaction create — weave length budget (FIX B)", () => {
     const payload = create.mock.calls[0]![0] as { description: string; type: string };
     expect(payload).toMatchObject({ description: "Arve 17", type: "C" });
     expect(bankTransactionDirection(payload)).toBe("unknown");
+  });
+});
+
+// Astra high B3: whether a stored ref_number is the cut prefix of a longer reference, read from the weave alone.
+describe("bankReferenceClipped", () => {
+  const CUT = "12345678901234567894";
+  const marker = "[e-arveldaja-mcp:camt b=KUdEdAe48RG7TgYnsyTjlQ d=DBIT s=0123456789abcdef]";
+
+  it("reads every reference the write boundary cut as clipped", () => {
+    for (const full of [`${CUT} Arve nr XYZ-10`, `${CUT}99`, "1234567890123456789 ABC"]) {
+      for (const description of ["WISE:TRANSFER-1 [wise_reviewed] Vendor AS [source_direction=OUT]", `x\n${marker}`, undefined]) {
+        const effective = effectiveBankTransactionFields({ ref_number: full, description });
+        expect(effective.reference_clipped).toBe(true);
+        // The API may store a cut that ended on a space trimmed.
+        expect(bankReferenceClipped({ ref_number: effective.ref_number!.trim(), description: effective.description })).toBe(true);
+      }
+    }
+  });
+
+  it.each([
+    ["a complete cap-length reference the text does not continue", CUT, "WISE:TRANSFER-1 Vendor AS [source_direction=OUT]"],
+    ["a complete reference ending the text before the marker", CUT, `Payment ${CUT}\n${marker}`],
+    ["a short reference the text continues", "ABC", "ABC def ghi jkl mno pqr stu"],
+    ["a reference inside a longer token", CUT, `X${CUT}99 [source_direction=OUT]`],
+    ["no reference", null, `${CUT}99`],
+  ])("is not clipped: %s", (_label, ref, description) => {
+    expect(bankReferenceClipped({ ref_number: ref, description })).toBe(false);
   });
 });

@@ -19,6 +19,7 @@ import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { companyIdentityKey, normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint, storedBankAccountNo } from "../../camt/duplicate-identity.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
+import { bankReferenceClipped } from "../../bank-transaction-create.js";
 import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
@@ -53,6 +54,9 @@ export const INVOICE_CLIENT_MISSING_NEXT_ACTION =
   "The matched invoice has no client, so the receipt cannot be pinned to a client sub-ledger: set the client on "
   + "the invoice first (update_sale_invoice / update_purchase_invoice), then confirm_transaction <id> with "
   + "distributions [{related_table, related_id, amount}].";
+
+/** Exact-match skip code: the row's bank reference is only the prefix of a longer one (Astra high B3). */
+export const REFERENCE_CLIPPED = "reference_clipped";
 
 /**
  * Why a unique exact match must NOT be auto-confirmed, or `undefined` when the
@@ -593,6 +597,19 @@ export function computeExactMatchProjection(
       // Astra D1: one named number, not the match's own, that no invoice of the client carries yet.
       || unknownNamedNumber(namedNumbers, match.clients_id, match.type, readingPool, match.number, tx.ref_number) !== undefined) {
       skipped.push({ transaction_id: tx.id, reason: paymentTextHoldReason(payment, match, namedNumbers, readingPool) });
+      continue;
+    }
+
+    // Astra high B3 (owner decision 2026-12-17): a reference cut at the
+    // ref_number cap (the full or fitting text is in the description) is not
+    // complete evidence, so the row gets no automatic match by any rule; the
+    // contradiction checks above still report what the text names first.
+    if (bankReferenceClipped(tx)) {
+      skipped.push({
+        transaction_id: tx.id,
+        reason: `${REFERENCE_CLIPPED}: the bank reference was cut to its first 20 characters (the full reference is in the description), `
+          + `so ${match.type} #${match.id} is not confirmed automatically. Check the original statement or transfer, then confirm the right invoice individually.`,
+      });
       continue;
     }
 

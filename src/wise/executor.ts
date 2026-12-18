@@ -122,6 +122,7 @@ import {
   wiseRowNeedsClientResolution,
   wiseFeeHandBookingEvidence,
   wiseLegEvidence,
+  wiseStoredReference,
   wiseTransferPostedNearby,
   WISE_APPROVAL_DOMAIN,
   WISE_COMMAND_VERSION,
@@ -539,28 +540,33 @@ function manualDuplicateHold(row: WiseRow, lookalikes: Transaction[]) {
 // Activity is not a statement. Even a verified manual payment is draft-only.
 // The CSV path can tolerate a tag-only skip or an advisory lookalike. Here
 // require a unique, signed match; unlabelled lookalikes are manualLookalikes.
-function activityConflict(row: WiseRow, transactions: Transaction[], bank: AccountDimension, journals: Journal[]): boolean {
+// "stored": the one tagged main row (and fee leg) proves this movement is
+// already imported (bank, date, payee, currency, cents, signed direction,
+// status and registration all agree); the projection skips it as imported.
+type ActivityLedgerState = "absent" | "stored" | "conflict";
+function activityConflict(row: WiseRow, transactions: Transaction[], bank: AccountDimension, journals: Journal[]): ActivityLedgerState {
+  const state = (conflicting: boolean): ActivityLedgerState => conflicting ? "conflict" : "stored";
   const tagged = transactions.filter(tx => activityTagKey(tx) === row.id);
-  if (!tagged.length) return false;
+  if (!tagged.length) return "absent";
   const first = (tx: Transaction) => firstSpaceToken(tx.description);
   const main = tagged.filter(tx => first(tx) === `WISE:${row.id}`);
   // A foreign card payment the CSV booked as principal + Wise fee is this
   // EUR debit only when both legs together equal it exactly.
   const fees = row.reviewedFx ? tagged.filter(tx => first(tx) === `WISE:FEE:${row.id}`) : [];
-  if (main.length !== 1 || fees.length > 1 || main.length + fees.length !== tagged.length) return true;
+  if (main.length !== 1 || fees.length > 1 || main.length + fees.length !== tagged.length) return "conflict";
   const fee = fees[0];
-  if (!fee) return reviewedMovementConflicts(row, main[0]!, bank, journals).length > 0;
+  if (!fee) return state(reviewedMovementConflicts(row, main[0]!, bank, journals).length > 0);
   // The fee leg needs the same stored-state proof as the principal.
-  if (!isPositiveSafeInteger(fee.id) || !(main[0]!.amount > 0)) return true;
+  if (!isPositiveSafeInteger(fee.id) || !(main[0]!.amount > 0)) return "conflict";
   const feeRegistration = findRegistrationJournal(journals, fee.id);
   if (fee.status === "PROJECT" ? feeRegistration.length !== 0
     : fee.status !== "CONFIRMED" || feeRegistration.length !== 1 || feeRegistration[0]!.effective_date !== fee.date ||
       journalBankDirection(fee, feeRegistration, bank.accounts_id) !== "outgoing" ||
-      dimensionNetEurCents(feeRegistration[0]!, fee.accounts_dimensions_id) !== -Math.round(fee.amount * 100)) return true;
-  return fee.accounts_dimensions_id !== bank.id || (fee.cl_currencies_id ?? "EUR") !== "EUR" || fee.date !== main[0]!.date ||
+      dimensionNetEurCents(feeRegistration[0]!, fee.accounts_dimensions_id) !== -Math.round(fee.amount * 100)) return "conflict";
+  return state(fee.accounts_dimensions_id !== bank.id || (fee.cl_currencies_id ?? "EUR") !== "EUR" || fee.date !== main[0]!.date ||
     !(fee.amount > 0) || wiseDirectionMarker(fee.description, { caseSensitive: true, allowTrailingWhitespace: false }) !== "OUT" ||
     Math.round(main[0]!.amount * 100) + Math.round(fee.amount * 100) !== Math.round(row.sourceAmount * 100) ||
-    reviewedMovementConflicts({ ...row, sourceAmount: main[0]!.amount }, main[0]!, bank, journals, feeRegistration[0]).length > 0;
+    reviewedMovementConflicts({ ...row, sourceAmount: main[0]!.amount }, main[0]!, bank, journals, feeRegistration[0]).length > 0);
 }
 
 // A ledger row whose reference names this Wise ID is this payment, whatever
@@ -908,6 +914,9 @@ async function runWiseImport(
     eligible = eligible.filter(row => !fxDrafts.has(row.id));
     hintedRows = hintedRows.filter(row => !fxDrafts.has(row.id));
   }
+  // Rows whose stored main row proves them already imported (Astra high N5):
+  // they skip as imported and never raise the payroll purpose question.
+  const provenStoredActivityRows = new Set<WiseRow>();
   if (activity) {
     invoiceInfoSnapshot = await api.readonly.getInvoiceInfo();
     const legalName = invoiceInfoSnapshot.invoice_company_name ?? undefined;
@@ -919,9 +928,11 @@ async function runWiseImport(
       if (!wiseExternalEndpointIsForeign(row, identityDimensions, normalizeWiseCompanyName(legalName), legalName)) {
         return activityHold(row.rowIndex, "unverified third-party ownership");
       }
-      if (activityConflict(row, existingTx, wiseBank, journalSnapshot)) {
+      const ledgerState = activityConflict(row, existingTx, wiseBank, journalSnapshot);
+      if (ledgerState === "conflict") {
         return activityHold(row.rowIndex, "a conflicting or similar ledger transaction");
       }
+      if (ledgerState === "stored") provenStoredActivityRows.add(row);
       const referenced = referenceNamesWiseId(row, existingTx);
       if (referenced.length) {
         return activityHold(row.rowIndex, `a conflicting or similar ledger transaction (candidate_transaction_ids: ${describeIds(referenced).text}): its reference names ${row.id}`);
@@ -1169,8 +1180,9 @@ async function runWiseImport(
 
   if (activity && activityClients) {
     const payrollAccount = payrollLiabilityAccount(await api.readonly.getAccounts());
+    // The reference as the draft stores it (Astra high N2): one that is only the reviewed marker is no reference.
     const payrollRows = eligible.filter(row => row.id.startsWith("TRANSFER-") && row.direction === "OUT" &&
-      !row.reference && !row.reviewedPayrollPurpose &&
+      !wiseStoredReference(row) && !row.reviewedPayrollPurpose && !provenStoredActivityRows.has(row) &&
       isPayrollRecipient(clientResolutions.get(row)?.clients_id, activityClients, journalSnapshot, payrollAccount));
     if (payrollRows.length) return payrollRecipientHold(payrollRows, payrollAccount);
   }
