@@ -3075,4 +3075,110 @@ describe("package D r2 (Astra high 2026-12-18): party-bound VAT ids, label-bound
       expect(success(text).warnings).toEqual(expect.arrayContaining([expect.stringContaining("Check the full invoice number")]));
     });
   });
+
+  describe("astra final M1: an explicit party label on the VAT number's own line decides the party", () => {
+    const rc = (vatLines: string[], id: number) => run({
+      lines: [...HEAD, ...vatLines, "Total 100.00 EUR"],
+      items: [{ cl_purchase_articles_id: 45, custom_title: "Cloud service", purchase_accounts_id: 5230, total_net_price: 100, vat_rate_dropdown: "0", reversed_vat_id: id }],
+      supplier: { cl_code_country: "USA" }, args: { vat_price: 0, gross_price: 100 },
+    });
+    it.each([
+      [["Sold to:", "Näidis OÜ", "Supplier VAT: IE1234567T"]],
+      [["Sold to:", "Näidis OÜ", "VAT ID: EE123456789", "Supplier VAT: IE1234567T"]],
+      [["Sold to:", "Näidis OÜ", "Seller VAT: IE1234567T"]],
+      [["Sold to:", "Müüja KMKR: IE1234567T"]],
+      [["Customer VAT ID: EE123456789 Supplier VAT: IE1234567T"]],
+      [["Customer VAT ID: EE123456789   Supplier VAT: IE1234567T"]],
+    ])("%j: the supplier-labelled EU number decides — 1 created, 7 refused naming 1", async vatLines => {
+      const kept = await rc(vatLines, 1);
+      expect(kept.response.isError, kept.text).not.toBe(true);
+      expect(kept.creates[0]![0].items[0]!.reversed_vat_id).toBe(1);
+      const wrong = await rc(vatLines, 7);
+      expect(failure(wrong.text)).toMatchObject({ category: "reverse_charge_row_mismatch", mutation_occurred: false,
+        reverse_charge_mismatches: [{ given_reversed_vat_id: 7, suggested_reversed_vat_id: 1 }] });
+      expect(wrong.creates).toHaveLength(0);
+    });
+
+    it.each([
+      [["VAT: GB123456789", "Customer  VAT ID: IE1234567T"]],
+      [["VAT: GB123456789", "Kliendi KMKR: IE1234567T"]],
+    ])("%j: a buyer-labelled number never counts as supplier evidence — the supplier's GB number decides", async vatLines => {
+      const kept = await rc(vatLines, 7);
+      expect(kept.response.isError, kept.text).not.toBe(true);
+      expect(kept.creates[0]![0].items[0]!.reversed_vat_id).toBe(7);
+      const wrong = await rc(vatLines, 1);
+      expect(failure(wrong.text)).toMatchObject({ category: "reverse_charge_row_mismatch", reverse_charge_mismatches: [{ suggested_reversed_vat_id: 7 }] });
+      expect(wrong.creates).toHaveLength(0);
+    });
+  });
+
+  describe("astra final M2: a date heading row binds each date to its own column", () => {
+    const labels = ["Invoice date    Date paid", "20.03.2026    24.03.2026"];
+    const stale = { invoice_date: "2026-04-04", journal_date: "2026-04-04", gross_price: 124, vat_price: 24 };
+    it("a stale invoice date printed nowhere is refused on invoice_date, naming 20 March", async () => {
+      const { text, creates } = await run({ lines: [...HEAD.slice(0, 2), ...labels, ...TAIL], items: [domesticItem(100)], args: stale });
+      expect(mismatchFields(text)).toEqual(["invoice_date"]);
+      expect(failure(text).document_mismatches![0]).toMatchObject({ document: "2026-03-20" });
+      expect(creates).toHaveLength(0);
+    });
+
+    it("near neighbour: the issue date passes quietly, the payment-column date is created with the payment-date warning", async () => {
+      const lines = [...HEAD.slice(0, 2), ...labels, ...TAIL];
+      const issued = await run({ lines, items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+      expect(issued.creates).toHaveLength(1);
+      expect(success(issued.text).warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("payment date")]));
+      const paid = await run({ lines, items: [domesticItem(100)], args: { invoice_date: "2026-03-24", journal_date: "2026-03-24", gross_price: 124, vat_price: 24 } });
+      expect(paid.creates).toHaveLength(1);
+      expect(success(paid.text).warnings).toEqual(expect.arrayContaining([expect.stringMatching(/2026-03-24 is printed on the document only as the payment date.*reads 2026-03-20/)]));
+    });
+
+    it("the paid column may come first", async () => {
+      const lines = [...HEAD.slice(0, 2), "Date paid    Invoice date", "24.03.2026    20.03.2026", ...TAIL];
+      const { text, creates } = await run({ lines, items: [domesticItem(100)], args: stale });
+      expect(mismatchFields(text)).toEqual(["invoice_date"]);
+      expect(creates).toHaveLength(0);
+    });
+  });
+
+  describe("astra final M3: a minus before a currency symbol or a separated U+2212 keeps its sign", () => {
+    const usd = (net: number) => ({
+      cl_purchase_articles_id: 45, custom_title: "Cloud service", purchase_accounts_id: 5230, total_net_price: net,
+      vat_rate_dropdown: "0", reversed_vat_id: 7,
+    });
+    it.each(["Net \u2212 100.00", "Net: \u2212 100.00", "Net    \u2212 100.00"])("%j: the negative totals are created, positive totals refused", async netLine => {
+      const doc = [...HEAD, netLine, netLine.replace("Net", "VAT").replace("100.00", "24.00"), `${netLine.replace("Net", "Total").replace("100.00", "124.00")} EUR`];
+      const negative = await run({ lines: doc, items: [domesticItem(-100)], args: { gross_price: -124, vat_price: -24 } });
+      expect(negative.response.isError, negative.text).not.toBe(true);
+      expect(negative.creates).toHaveLength(1);
+      const positive = await run({ lines: doc, items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+      expect(mismatchFields(positive.text)).toEqual(["gross_price", "vat_price"]);
+      expect(positive.creates).toHaveLength(0);
+    });
+
+    it.each(["Total -$100.00 USD", "Total -\u20AC100.00", "Total -\u00A3100.00 GBP", "Total: -$ 100.00 USD"])("%j: a minus before the currency symbol keeps its sign", async totalLine => {
+      const args = { currency: "USD", currency_rate: 1.1, vat_price: 0 };
+      const negative = await run({ lines: [...HEAD, totalLine], items: [usd(-100)], supplier: { cl_code_country: "USA" }, args: { ...args, gross_price: -100 } });
+      expect(negative.response.isError, negative.text).not.toBe(true);
+      expect(negative.creates).toHaveLength(1);
+      const positive = await run({ lines: [...HEAD, totalLine], items: [usd(100)], supplier: { cl_code_country: "USA" }, args: { ...args, gross_price: 100 } });
+      expect(mismatchFields(positive.text)).toEqual(["gross_price"]);
+      expect(positive.creates).toHaveLength(0);
+    });
+
+    it("near neighbour: a dash after a word stays a separator with an ASCII hyphen, and a range stays a range", async () => {
+      for (const line of ["Coffee - 3.50", "Period 1 - 31 March", "Pages 10 \u2212 20"]) {
+        const { creates } = await run({ lines: [...HEAD, line, ...TAIL], items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+        expect(creates, line).toHaveLength(1);
+      }
+    });
+  });
+
+  describe("astra final N1: the cut-number warning knows every label the extractor reads", () => {
+    it.each(["Arve-saateleht nr", "Arve/tehingu nr", "Arve nr.", "Invoice #"])("%j followed by a number cut at the line break warns", async label => {
+      const { text, creates } = await run({ lines: ["Cloud Inc", `${label} CLOUD-2026-03-`, "123456789", "Invoice date 20.03.2026", ...TAIL],
+        items: [domesticItem(100)], args: { invoice_number: "CLOUD-2026-03-123456789", gross_price: 124, vat_price: 24 } });
+      expect(creates, text).toHaveLength(1);
+      expect(success(text).warnings).toEqual(expect.arrayContaining([expect.stringContaining("Check the full invoice number")]));
+    });
+  });
 });

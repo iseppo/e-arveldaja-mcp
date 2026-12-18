@@ -69,14 +69,30 @@ const BUYER_SECTION_RE = /\b(bill to|invoice to|sold to|arve saaja|klient|client
 
 // A party word in an identifier's own label ("Customer VAT ID", "Buyer VAT", "Kliendi KMKR"): the number is the buyer's.
 const CUSTOMER_LABEL_RE =
-  /(?<![\p{L}\d])(?:customer|client|buyer|purchaser|klien(?:t|di)|ostja|bill\s*to|sold\s*to|invoice\s*to|arve\s*saaja)(?![\p{L}\d])/iu;
+  /(?<![\p{L}\d])(?:customer|client|buyer|purchaser|klien(?:t|di)|ostja|bill\s*to|sold\s*to|invoice\s*to|arve\s*saaja)(?![\p{L}\d])/giu;
+// ... or ("Supplier VAT", "Seller VAT", "Müüja KMKR") the supplier's.
+const SUPPLIER_LABEL_RE =
+  /(?<![\p{L}\d])(?:supplier|seller|vendor|merchant|müüja|tarnija|teenusepakkuja)(?![\p{L}\d])/giu;
 
-/** The labelled match's own label span (its line's text since the last column gap) names the customer. */
-function customerLabelledMatch(text: string, match: RegExpMatchArray): boolean {
+/**
+ * Which party the labelled match's own label names, read from its line only: the
+ * last party word of the label span (the text since the last column gap, or a
+ * party word directly before the label whatever the spacing: "Customer  VAT ID")
+ * decides, so "Customer VAT ID: EE1 Supplier VAT: IE2" reads each number by its
+ * own word. An explicit label outranks a buyer-section heading above it.
+ */
+function labelledParty(text: string, match: RegExpMatchArray): "customer" | "supplier" | undefined {
   const index = match.index ?? 0;
   const lineStart = text.lastIndexOf("\n", index - 1) + 1;
-  const labelSpan = text.slice(lineStart, index).split(/[ \u00a0]{2,}|\t|[;|]/).pop() ?? "";
-  return CUSTOMER_LABEL_RE.test(labelSpan);
+  const span = text.slice(lineStart, index).split(/[;|]/).pop() ?? "";
+  const lastParty = (value: string, requireAdjacent: boolean) => {
+    const found = [
+      ...[...value.matchAll(CUSTOMER_LABEL_RE)].map(word => ({ party: "customer" as const, end: (word.index ?? 0) + word[0].length })),
+      ...[...value.matchAll(SUPPLIER_LABEL_RE)].map(word => ({ party: "supplier" as const, end: (word.index ?? 0) + word[0].length })),
+    ].sort((a, b) => a.end - b.end).pop();
+    return found && (!requireAdjacent || /^(?:['\u2019]s)?[\s:.,-]*$/u.test(value.slice(found.end))) ? found.party : undefined;
+  };
+  return lastParty(span.split(/[ \u00a0]{2,}|\t/).pop() ?? "", false) ?? lastParty(span, true);
 }
 
 export function normalizeVatValue(value: string | null | undefined): string | undefined {
@@ -805,8 +821,13 @@ function resolveVatNo(
   });
   // A number whose own label names the customer is the buyer's wherever it is printed:
   // never supplier evidence, at most a buyer-section reading.
-  const customerLabelled = labeledVatFiltered.filter(match => customerLabelledMatch(text, match));
+  const customerLabelled = labeledVatFiltered.filter(match => labelledParty(text, match) === "customer");
   labeledVatFiltered = labeledVatFiltered.filter(match => !customerLabelled.includes(match));
+  // A number whose own label names the supplier is supplier-side wherever it is printed:
+  // a "Sold to" heading above it does not turn it into the buyer's.
+  const supplierLabelled = labeledVatFiltered.filter(match => labelledParty(text, match) === "supplier");
+  const supplierSideMatch = (match: RegExpExecArray) =>
+    (match.index ?? Number.MAX_SAFE_INTEGER) < buyerSectionIndex || supplierLabelled.includes(match);
 
   let buyerSectionFallback: string | undefined = customerLabelled[0]?.[1] && labeledVatFiltered.length === 0
     ? normalizeVatCandidate(customerLabelled[0][1])
@@ -814,7 +835,7 @@ function resolveVatNo(
 
   if (labeledVatFiltered.length > 0) {
     if (buyerSectionIndex >= 0) {
-      const supplierSide = labeledVatFiltered.find(m => (m.index ?? Number.MAX_SAFE_INTEGER) < buyerSectionIndex);
+      const supplierSide = labeledVatFiltered.find(supplierSideMatch);
       if (supplierSide?.[1]) {
         value = normalizeVatCandidate(supplierSide[1]);
         selectedOccurrenceIndex = candidateOccurrenceIndex(text, value, matchValueIndex(text, supplierSide, supplierSide[1]));
@@ -887,10 +908,10 @@ function resolveVatNo(
   }
 
   const labeled = (buyerSectionIndex >= 0 && rationale === "labeled"
-    ? labeledVatFiltered.filter(match => (match.index ?? 0) < buyerSectionIndex)
+    ? labeledVatFiltered.filter(supplierSideMatch)
     : labeledVatFiltered).map(match => normalizeVatCandidate(match[1]!));
   const supplierSideLabeled = (buyerSectionIndex >= 0
-    ? labeledVatFiltered.filter(match => (match.index ?? 0) < buyerSectionIndex)
+    ? labeledVatFiltered.filter(supplierSideMatch)
     : labeledVatFiltered).map(match => normalizeVatCandidate(match[1]!));
   return { value, rationale, selectedOccurrenceIndex, candidates, rejected, labeled, supplierSideLabeled };
 }

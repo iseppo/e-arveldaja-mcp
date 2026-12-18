@@ -665,18 +665,22 @@ const APOSTROPHE_DIGIT_AFTER_RE = /^\s?['’‘ʼ′´`]\s?\d/;
 
 // A minus printed before an amount token the token regex does not take: the
 // minus sign U+2212 or a minus directly before the currency ("−124.00",
-// "-€124.00", "−EUR 124.00"), after the line start, a space, ":", "=", "(" or
-// "€". A minus with one space before the number or currency ("- 124.00") is a
+// "-€124.00", "-$100.00", "−EUR 124.00"), after the line start, a space, ":", "=", "(" or
+// a currency symbol. An ASCII minus with one space before the number or currency ("- 124.00") is a
 // sign only after the line start, a currency ("€ - 124.00"), a colon
 // ("Total: - 124.00") or a column gap ("Kokku    - 124.00"): after a word and
-// one space it separates an item from its price ("Coffee - 3.50"). After a
-// digit a dash is a range or a date ("1 - 31", "10−20").
-const ATTACHED_MINUS_BEFORE_RE = /(?:^|[\s:=(€])[-\u2212](?:(?:€|EUR)[ \u00a0]?)?$/u;
-const SPACED_MINUS_BEFORE_RE =
-  /(?:^[ \u00a0\t]*|(?:€|(?<![\p{L}\d])EUR)[ \u00a0]?|:[ \u00a0\t]*|[ \u00a0]{2,}|\t)[-\u2212][ \u00a0](?:(?:€|EUR)[ \u00a0]?)?$/u;
-const RANGE_DASH_BEFORE_RE = /\d[ \u00a0]*[-\u2212][ \u00a0]?(?:(?:€|EUR)[ \u00a0]?)?$/u;
+// one space it separates an item from its price ("Coffee - 3.50"). The minus sign
+// U+2212 is never a separator, so "Net − 100.00" keeps its sign after a word too.
+// After a digit a dash is a range or a date ("1 - 31", "10−20").
+const MINUS_CURRENCY_SOURCE = String.raw`(?:€|\$|£|(?<![\p{L}\d])EUR)`;
+const ATTACHED_MINUS_BEFORE_RE = new RegExp(String.raw`(?:^|[\s:=(€$£])[-\u2212](?:${MINUS_CURRENCY_SOURCE}[ \u00a0]?)?$`, "u");
+const SPACED_MINUS_BEFORE_RE = new RegExp(
+  String.raw`(?:^[ \u00a0\t]*|${MINUS_CURRENCY_SOURCE}[ \u00a0]?|:[ \u00a0\t]*|[ \u00a0]{2,}|\t)[-\u2212][ \u00a0](?:${MINUS_CURRENCY_SOURCE}[ \u00a0]?)?$`, "u");
+const SPACED_MATH_MINUS_BEFORE_RE = new RegExp(String.raw`\u2212[ \u00a0](?:${MINUS_CURRENCY_SOURCE}[ \u00a0]?)?$`, "u");
+const RANGE_DASH_BEFORE_RE = new RegExp(String.raw`\d[ \u00a0]*[-\u2212][ \u00a0]?(?:${MINUS_CURRENCY_SOURCE}[ \u00a0]?)?$`, "u");
 function printedMinusBefore(before: string): boolean {
-  return (ATTACHED_MINUS_BEFORE_RE.test(before) || SPACED_MINUS_BEFORE_RE.test(before)) && !RANGE_DASH_BEFORE_RE.test(before);
+  return (ATTACHED_MINUS_BEFORE_RE.test(before) || SPACED_MINUS_BEFORE_RE.test(before) || SPACED_MATH_MINUS_BEFORE_RE.test(before)) &&
+    !RANGE_DASH_BEFORE_RE.test(before);
 }
 
 /** extractAmountsFromLine before de-duplication: one value per amount token. */
@@ -3468,6 +3472,15 @@ export function extractInvoiceNumber(text: string, fileName: string): string {
 }
 
 /**
+ * The invoice-number labels the extractor reads ("Invoice no", "Arve nr", "Arve/tehingu nr",
+ * "Arve-saateleht nr", "Dokumendi nr", "Receipt number"). "arve" must not be the tail of
+ * another word ("Arveldusarve nr" is a bank account); only the cash/sales/purchase invoice
+ * compounds qualify. The cut-number warning of the direct create check reads the same labels.
+ */
+export const INVOICE_NUMBER_LABEL_SOURCE =
+  String.raw`(?<![A-Za-zÀ-ž])(?:sularaha|kassa|müügi|ostu)?arve(?:\/tehingu)?(?:-saateleht)?\s*(?:nr|number|no\.?)|invoice\s*(?:nr|number|no\.?)|dokumendi\s*nr|receipt\s*(?:nr|number|no\.?)`;
+
+/**
  * The invoice number and whether the winning label tier offers another,
  * different number: a wrong number can skip a real invoice as a duplicate, so
  * a conflict is held for review instead of guessed. A candidate whose own
@@ -3489,7 +3502,7 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
     [
       // "arve" must not be the tail of another word ("Arveldusarve nr" is a
       // bank account); only the cash/sales/purchase invoice compounds qualify.
-      /(?:(?<![A-Za-zÀ-ž])(?:sularaha|kassa|müügi|ostu)?arve(?:\/tehingu)?(?:-saateleht)?\s*(?:nr|number|no\.?)|invoice\s*(?:nr|number|no\.?)|dokumendi\s*nr|receipt\s*(?:nr|number|no\.?))[:#\t .-]*([A-Z0-9/_-]{3,})/i,
+      new RegExp(String.raw`(?:${INVOICE_NUMBER_LABEL_SOURCE})[:#\t .-]*([A-Z0-9/_-]{3,})`, "i"),
       /\b(?:invoice|(?:sularaha|kassa)?arve(?:-saateleht)?|receipt)[ \t]+(?!date\b|number\b|nr\b|no\.?\b)([A-Z0-9][A-Z0-9/_-]*\d[A-Z0-9/_-]*)\b/i,
       // "Invoice: #80832991-167194467", "Arve: 10000479": a colon label with a
       // token of at least five digits.
@@ -3630,7 +3643,8 @@ export function hasNonInvoiceHeading(text: string): boolean {
     .some(line => NON_INVOICE_HEADING_RE.test(line.split(/\t|[ \u00a0]{2,}/)[0]!.trim()));
 }
 
-export function extractDates(text: string): { invoice_date?: string; due_date?: string; invoice_date_unlabelled?: true; invoice_date_ambiguous?: true } {
+export function extractDates(rawText: string): { invoice_date?: string; due_date?: string; invoice_date_unlabelled?: true; invoice_date_ambiguous?: true } {
+  const text = bindPaymentDateColumns(rawText);
   const dateValue = `(${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})`;
   // Ranked: explicit invoice-date labels first, then receipt/purchase/paid
   // dates, then a generic "date"/"kuupäev" that is NOT the tail of a due /
@@ -3718,6 +3732,40 @@ const PAYMENT_DATE_LABEL_RE =
 // A word that starts another date's label ("Invoice date", "Due", "Kuupäev").
 const DATE_LABEL_WORD_RE = /(?<![\p{L}\d])(?:date|kuupäev|kpv|issued|due|tähtaeg)(?![\p{L}\d])/iu;
 
+const PAYMENT_LABEL_CELL_RE = new RegExp(PAYMENT_DATE_LABEL_RE.source, "iu");
+const DATE_CELL_RE = new RegExp(`^(?:${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})$`, "iu");
+// One column cell: words joined by single spaces; two or more spaces, a tab or a no-break space end it.
+const COLUMN_CELL_RE = /(?:\S| (?=\S))+/g;
+
+/**
+ * A heading row naming a payment column ("Invoice date    Date paid") over a row of
+ * dates ("20.03.2026    24.03.2026") is rewritten as one "label date" line per column, so
+ * each date keeps its own label and only the payment column's date is a payment date.
+ * Dates go to the heading of their column (the same position when both rows have as many
+ * cells, else the heading starting nearest to the date). Any other text is returned unchanged.
+ */
+function bindPaymentDateColumns(text: string): string {
+  const lines = text.split("\n");
+  const bound: string[] = [];
+  for (let index = 0; index < lines.length; index++) {
+    const headings = [...(lines[index] ?? "").matchAll(COLUMN_CELL_RE)];
+    const values = [...(lines[index + 1] ?? "").matchAll(COLUMN_CELL_RE)];
+    if (headings.length >= 2 && values.length > 0 && headings.some(cell => PAYMENT_LABEL_CELL_RE.test(cell[0])) &&
+      !headings.some(cell => /\d/.test(cell[0])) && values.every(cell => DATE_CELL_RE.test(cell[0].trim()))) {
+      for (const [position, value] of values.entries()) {
+        const heading = headings.length === values.length
+          ? headings[position]!
+          : headings.reduce((best, cell) => Math.abs((cell.index ?? 0) - (value.index ?? 0)) < Math.abs((best.index ?? 0) - (value.index ?? 0)) ? cell : best);
+        bound.push(`${heading[0]} ${value[0]}`);
+      }
+      index++;
+      continue;
+    }
+    bound.push(lines[index] ?? "");
+  }
+  return bound.join("\n");
+}
+
 /**
  * Dates printed only as payment dates, in ISO form: the first date after a
  * payment label, directly after it (also on the next line: "Date paid" /
@@ -3725,7 +3773,8 @@ const DATE_LABEL_WORD_RE = /(?<![\p{L}\d])(?:date|kuupäev|kpv|issued|due|tähta
  * ("Paid by card on 24.03.2026"). Another date on the same line
  * ("Invoice date 20.03.2026    Date paid 24.03.2026") keeps its own label.
  */
-export function paymentOnlyDateValues(text: string): Set<string> {
+export function paymentOnlyDateValues(rawText: string): Set<string> {
+  const text = bindPaymentDateColumns(rawText);
   const dates = [...text.matchAll(new RegExp(`\\b(${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})\\b`, "giu"))];
   const bound = new Set<RegExpMatchArray>();
   for (const label of text.matchAll(PAYMENT_DATE_LABEL_RE)) {
