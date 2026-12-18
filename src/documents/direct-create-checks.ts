@@ -89,13 +89,44 @@ export interface DocumentFieldMismatch {
 const sameSignedAmount = (a: number, b: number) => Math.abs(a - b) < 0.005;
 const sameMagnitude = (a: number, b: number) => sameSignedAmount(Math.abs(a), Math.abs(b));
 
-/** A printed invoice number cut at a line break after a delimiter ("Invoice no CLOUD-2026-03-" / "123456789"). */
+// An invoice-number label whose value ends its line with a delimiter ("Invoice no CLOUD-2026-03-").
+const CUT_INVOICE_NUMBER_RE =
+  /(?<![\p{L}\d])(?:(?:sularaha|kassa|müügi|ostu)?arve|invoice|receipt|dokumendi)(?:\s*(?:nr|number|no)\.?)?(?![\p{L}\d])[:#\t .-]+([A-Z0-9][A-Z0-9/._-]*[-/._])$/iu;
+const numberCore = (value: string) => value.replace(/[-/._]+$/, "").toUpperCase();
+
+/**
+ * The invoice number printed at its label and cut at a line break after a
+ * delimiter ("Invoice no CLOUD-2026-03-" / "123456789"), as printed. Only the
+ * labelled number counts, never another line ending alike.
+ */
+function labelledInvoiceNumberCut(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    const value = CUT_INVOICE_NUMBER_RE.exec(line.trimEnd())?.[1];
+    if (value && numberCore(value) !== "" && lines.slice(index + 1).some(next => next.trim() !== "")) return value;
+  }
+  return undefined;
+}
+
+/** `read` is the labelled number cut at a line break (the reading stops at the cut). */
 function invoiceNumberCutAtLineBreak(read: string, text: string): boolean {
-  const core = read.replace(/[-/._]+$/, "").toUpperCase();
-  return core !== "" && text.split(/\r?\n/).some(line => {
-    const trimmed = line.trimEnd();
-    return /[-/._]$/.test(trimmed) && trimmed.replace(/[-/._]+$/, "").toUpperCase().endsWith(core);
+  const cut = labelledInvoiceNumberCut(text);
+  return cut !== undefined && numberCore(read) !== "" && numberCore(read) === numberCore(cut);
+}
+
+/**
+ * The lines up to the last one printing the gross total (all lines when it is
+ * not read or not found): a credit word in the footer below the totals
+ * ("Refund policy applies") does not make the document a credit note.
+ */
+function beforeFooter(text: string, gross: number | undefined): string[] {
+  const lines = text.split(/\r?\n/);
+  if (gross === undefined) return lines;
+  let last = -1;
+  lines.forEach((line, index) => {
+    if (printedAmountValues(line).some(amount => sameMagnitude(amount, gross))) last = index;
   });
+  return last < 0 ? lines : lines.slice(0, last + 1);
 }
 
 /** Upper-case letters and digits only; I/L → 1, O → 0, S → 5 (owner rule: such glyph slips never refuse). */
@@ -124,8 +155,9 @@ function withinOneEdit(a: string, b: string): boolean {
  * `given` carries the effective totals (the caller's headers, else the totals
  * the items produce). Amounts keep their sign: a negative total against a
  * document without a credit word is a mismatch unless that negative amount is
- * printed; on a credit note (a credit word) only the magnitude counts, so an
- * unsigned credit note can be booked with negative totals.
+ * printed; on a credit note (a credit word above the footer) only the magnitude
+ * counts, so an unsigned credit note can be booked with negative totals. A
+ * reading held for consistency still refuses the opposite sign of its amount.
  */
 export function documentFieldMismatches(
   extracted: ExtractedReceiptFields,
@@ -136,20 +168,25 @@ export function documentFieldMismatches(
   if (options.ocrDominant) return [];
   const mismatches: DocumentFieldMismatch[] = [];
   const amountsTrusted = !extracted.total_gross_conflict && (extracted.amount_consistency_issues?.length ?? 0) === 0;
-  const creditDocument = creditWordHits(text.split(/\r?\n/).map((line, index) => ({ id: String(index), text: line })), CREDIT_WORDS).length > 0;
+  const creditDocument = creditWordHits(beforeFooter(text, extracted.total_gross).map((line, index) => ({ id: String(index), text: line })), CREDIT_WORDS).length > 0;
   const sameAmount = creditDocument ? sameMagnitude : sameSignedAmount;
   let printedAmounts: number[] | undefined;
   const amountPrinted = (value: number) => (printedAmounts ??= printedAmountValues(text, { signed: !creditDocument }))
     .some(amount => sameAmount(amount, value));
+  // A reading held only for its consistency (a negative document is held) still decides the
+  // sign of an amount it agrees with in magnitude: never book a printed −124 as +124.
+  const differs = (value: number, read: number) => amountsTrusted
+    ? !sameAmount(value, read)
+    : !creditDocument && !extracted.total_gross_conflict && sameMagnitude(value, read) && !sameSignedAmount(value, read);
 
-  if (amountsTrusted && given.gross_price !== undefined && extracted.total_gross !== undefined &&
-    !sameAmount(given.gross_price, extracted.total_gross) && !amountPrinted(given.gross_price)) {
+  if (given.gross_price !== undefined && extracted.total_gross !== undefined &&
+    differs(given.gross_price, extracted.total_gross) && !amountPrinted(given.gross_price)) {
     mismatches.push({ field: "gross_price", given: given.gross_price, document: extracted.total_gross });
   }
   // A VAT of 0 is a booking choice (folded VAT, gross-cost entertainment, reverse charge), never a reading.
-  if (amountsTrusted && given.vat_price !== undefined && !sameAmount(given.vat_price, 0) &&
+  if (given.vat_price !== undefined && !sameAmount(given.vat_price, 0) &&
     extracted.total_vat !== undefined && extracted.vat_explicit === true &&
-    !sameAmount(given.vat_price, extracted.total_vat) && !amountPrinted(given.vat_price)) {
+    differs(given.vat_price, extracted.total_vat) && !amountPrinted(given.vat_price)) {
     mismatches.push({ field: "vat_price", given: given.vat_price, document: extracted.total_vat });
   }
 
@@ -189,8 +226,9 @@ export function documentFieldWarnings(
   if (options.ocrDominant) return [];
   const warnings: string[] = [];
   const read = extracted.invoice_number?.trim();
-  if (read && !/^AUTO-/i.test(read) && invoiceNumberCutAtLineBreak(read, text)) {
-    warnings.push(`The document prints the invoice number ${wrapUntrustedOcr(read) ?? ""} ending with a delimiter at a line break, so the server could not read the full number. Check the full invoice number on the document before booking (given: "${given.invoice_number ?? ""}").`);
+  const cut = labelledInvoiceNumberCut(text);
+  if (cut !== undefined && (!read || /^AUTO-/i.test(read) || invoiceNumberCutAtLineBreak(read, text))) {
+    warnings.push(`The document prints the invoice number ${wrapUntrustedOcr(cut) ?? ""} ending with a delimiter at a line break, so the server could not read the full number. Check the full invoice number on the document before booking (given: "${given.invoice_number ?? ""}").`);
   }
   const paymentOnly = paymentOnlyDateValues(text);
   if (given.invoice_date && paymentOnly.has(given.invoice_date)) {

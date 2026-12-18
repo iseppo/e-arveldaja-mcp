@@ -2934,3 +2934,145 @@ describe("package D (Astra high 2026-12-17): the direct PDF checks use the value
     });
   });
 });
+
+describe("package D r2 (Astra high 2026-12-18): party-bound VAT ids, label-bound payment dates, printed minus, labelled cut numbers", () => {
+  const HEAD = ["Cloud Inc", "Invoice no AB1234", "Invoice date 20.03.2026"];
+  const TAIL = ["Net 100.00", "VAT 24.00", "Total 124.00 EUR"];
+  const domesticItem = (total_net_price: number) => ({
+    cl_purchase_articles_id: 45, custom_title: "Cloud service", purchase_accounts_id: 5230, total_net_price,
+    vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1,
+  });
+
+  async function run(options: { lines: string[]; items: Array<Record<string, unknown>>; supplier?: Record<string, unknown>; args?: Record<string, unknown> }) {
+    mockedParseDocument.mockResolvedValue(parseOfLines(options.lines));
+    const filePath = createTempInvoiceFile("r2.pdf", "%PDF-pdf-bytes");
+    mockedResolveFileInput.mockResolvedValue({ path: filePath });
+    const tool = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
+      clients: { get: vi.fn().mockResolvedValue({ id: 7, name: "Cloud Inc", cl_code_country: "EST", ...options.supplier }) },
+    });
+    const response = await tool.handler({
+      supplier_client_id: 7, invoice_number: "AB1234", invoice_date: "2026-03-20", journal_date: "2026-03-20", term_days: 14,
+      items: JSON.stringify(options.items), file_path: filePath, source_sha256: sha256Hex(Buffer.from("%PDF-pdf-bytes")),
+      ...options.args,
+    });
+    const creates = tool.api.purchaseInvoices.createAndSetTotals.mock.calls as Array<[{ items: Array<{ reversed_vat_id?: number | null }> }, number | undefined, number | undefined]>;
+    expect(tool.api.purchaseInvoices.uploadDocument.mock.calls.length).toBe(creates.length);
+    return { response, creates, text: response.content[0]!.text };
+  }
+  const failure = (text: string) => parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(text);
+  const success = (text: string) => parseToolPayload<CreatePurchaseInvoiceFromPdfPayload>(text);
+  const mismatchFields = (text: string) => failure(text).document_mismatches?.map(m => m.field);
+
+  describe("M4: a VAT number whose label names the customer is never supplier evidence", () => {
+    const rc = (vatLines: string[], id: number) => run({
+      lines: [...HEAD, ...vatLines, "Total 100.00 EUR"],
+      items: [{ cl_purchase_articles_id: 45, custom_title: "Cloud service", purchase_accounts_id: 5230, total_net_price: 100, vat_rate_dropdown: "0", reversed_vat_id: id }],
+      supplier: { cl_code_country: "USA" }, args: { vat_price: 0, gross_price: 100 },
+    });
+    it.each([
+      [["VAT: GB123456789", "Customer VAT ID: IE1234567T"]],
+      [["VAT: GB123456789", "Customer's VAT no. IE1234567T"]],
+      [["VAT: GB123456789", "Sold to:", "VAT ID: IE1234567T"]],
+      [["Customer VAT ID: IE1234567T", "VAT: GB123456789"]],
+    ])("%j: the supplier's non-EU number decides — 7 created, 1 refused naming 7", async vatLines => {
+      const kept = await rc(vatLines, 7);
+      expect(kept.response.isError, kept.text).not.toBe(true);
+      expect(kept.creates[0]![0].items[0]!.reversed_vat_id).toBe(7);
+      const wrong = await rc(vatLines, 1);
+      expect(failure(wrong.text)).toMatchObject({ category: "reverse_charge_row_mismatch", mutation_occurred: false,
+        reverse_charge_mismatches: [{ given_reversed_vat_id: 1, suggested_reversed_vat_id: 7 }] });
+      expect(wrong.creates).toHaveLength(0);
+    });
+
+    it.each(["Client VAT: IE1234567T", "Buyer VAT: IE1234567T"])("%j opens the buyer check: neither option is written", async vatLine => {
+      for (const id of [1, 7]) {
+        const { text, creates } = await rc(["VAT: GB123456789", vatLine], id);
+        expect(failure(text)).toMatchObject({ category: "buyer_not_active_company", mutation_occurred: false });
+        expect(creates).toHaveLength(0);
+      }
+    });
+
+    it("near neighbour: a supplier number on a line after an unrelated customer-service heading stays supplier evidence", async () => {
+      const eu = await rc(["VAT: GB123456789", "Customer service", "VAT ID: IE1234567T"], 1);
+      expect(eu.response.isError, eu.text).not.toBe(true);
+      expect(eu.creates[0]![0].items[0]!.reversed_vat_id).toBe(1);
+      expect(failure((await rc(["VAT: GB123456789", "Supplier VAT: IE1234567T"], 7)).text))
+        .toMatchObject({ category: "reverse_charge_row_mismatch", reverse_charge_mismatches: [{ suggested_reversed_vat_id: 1 }] });
+    });
+  });
+
+  describe("N6: only the date bound to a payment label is a payment date", () => {
+    const stale = { invoice_date: "2026-04-04", journal_date: "2026-04-04", gross_price: 124, vat_price: 24 };
+    it.each([
+      "Invoice date 20.03.2026    Date paid 24.03.2026",
+      "Invoice date 20.03.2026    Paid",
+      "Date paid 24.03.2026    Invoice date 20.03.2026",
+    ])("%j: a date printed nowhere is refused on invoice_date", async dateLine => {
+      const { text, creates } = await run({ lines: ["Cloud Inc", "Invoice no AB1234", dateLine, ...TAIL], items: [domesticItem(100)], args: stale });
+      expect(mismatchFields(text)).toEqual(["invoice_date"]);
+      expect(failure(text).document_mismatches![0]).toMatchObject({ document: "2026-03-20" });
+      expect(creates).toHaveLength(0);
+    });
+
+    it("near neighbour: on the same line the invoice date passes and the paid date is created with a warning naming the invoice date", async () => {
+      const lines = ["Cloud Inc", "Invoice no AB1234", "Invoice date 20.03.2026    Date paid 24.03.2026", ...TAIL];
+      const issued = await run({ lines, items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+      expect(issued.creates).toHaveLength(1);
+      expect(success(issued.text).warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("payment date")]));
+      const paid = await run({ lines, items: [domesticItem(100)], args: { invoice_date: "2026-03-24", journal_date: "2026-03-24", gross_price: 124, vat_price: 24 } });
+      expect(paid.creates).toHaveLength(1);
+      expect(success(paid.text).warnings).toEqual(expect.arrayContaining([expect.stringMatching(/2026-03-24 is printed on the document only as the payment date.*reads 2026-03-20/)]));
+    });
+  });
+
+  describe("M6: a printed minus keeps its sign", () => {
+    const signedDoc = (sign: string) => [...HEAD, `Net${sign}100.00`, `VAT${sign}24.00`, `Total${sign}124.00 EUR`];
+    it.each([" \u2212", " -€", " -", " € -", ": - ", " € - ", "    - "])("%j: the correct negative totals are created, positive totals refused on both", async sign => {
+      const negative = await run({ lines: signedDoc(sign), items: [domesticItem(-100)], args: { gross_price: -124, vat_price: -24 } });
+      expect(negative.response.isError, negative.text).not.toBe(true);
+      expect(negative.creates).toHaveLength(1);
+      const positive = await run({ lines: signedDoc(sign), items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+      expect(mismatchFields(positive.text)).toEqual(["gross_price", "vat_price"]);
+      expect(positive.creates).toHaveLength(0);
+    });
+
+    it("a credit term in a footer does not make a positive invoice a credit note", async () => {
+      const { text, creates } = await run({ lines: [...HEAD, ...TAIL, "Refund policy applies"], items: [domesticItem(-100)], args: { gross_price: -124, vat_price: -24 } });
+      expect(mismatchFields(text)).toEqual(["gross_price", "vat_price"]);
+      expect(creates).toHaveLength(0);
+    });
+
+    it("near neighbour: a dash after a word and one space separates, it is no minus", async () => {
+      const lines = [...HEAD, "Cloud service - 100.00", "Net 100.00", "VAT 24.00", "Total 124.00 EUR"];
+      const { creates, response } = await run({ lines, items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+      expect(response.isError).not.toBe(true);
+      expect(creates).toHaveLength(1);
+    });
+
+    it("near neighbour: an unsigned credit note still books negative totals; a hyphenated range is no minus", async () => {
+      const credit = await run({ lines: ["Credit note", ...HEAD, ...TAIL], items: [domesticItem(-100)], args: { gross_price: -124, vat_price: -24 } });
+      expect(credit.creates).toHaveLength(1);
+      const range = await run({ lines: [...HEAD, "Period 1 - 31 March", ...TAIL], items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+      expect(range.creates).toHaveLength(1);
+    });
+  });
+
+  describe("N6 (MINOR): the cut-number warning follows the labelled invoice number", () => {
+    it("a complete number is not cut by another line ending in a similar suffix", async () => {
+      const lines = [...HEAD, ...TAIL, "Please quote payment reference PAY-AB1234."];
+      const stale = await run({ lines, items: [domesticItem(100)], args: { invoice_number: "CD9876", gross_price: 124, vat_price: 24 } });
+      expect(mismatchFields(stale.text)).toEqual(["invoice_number"]);
+      expect(stale.creates).toHaveLength(0);
+      const ok = await run({ lines, items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+      expect(ok.creates).toHaveLength(1);
+      expect(success(ok.text).warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("Check the full invoice number")]));
+    });
+
+    it.each(["CLOUD.2026.", "CLOUD-2026-03.", "CLOUD/2026/03/"])("near neighbour: %s split at the label's line break warns", async prefix => {
+      const { text, creates } = await run({ lines: ["Cloud Inc", `Invoice no ${prefix}`, "123456789", "Invoice date 20.03.2026", ...TAIL],
+        items: [domesticItem(100)], args: { invoice_number: `${prefix}123456789`, gross_price: 124, vat_price: 24 } });
+      expect(creates).toHaveLength(1);
+      expect(success(text).warnings).toEqual(expect.arrayContaining([expect.stringContaining("Check the full invoice number")]));
+    });
+  });
+});

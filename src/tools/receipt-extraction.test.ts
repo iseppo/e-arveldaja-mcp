@@ -5786,6 +5786,26 @@ describe("ordinal dates and payment-date lines (Astra high N6)", () => {
     expect(paymentOnlyDateValues("Invoice date 24.03.2026\nDate paid March 24, 2026")).toEqual(new Set());
   });
 
+  it("paymentOnlyDateValues binds only the date after the payment label (astra r2)", () => {
+    expect(paymentOnlyDateValues("Invoice date 20.03.2026    Date paid 24.03.2026")).toEqual(new Set(["2026-03-24"]));
+    expect(paymentOnlyDateValues("Invoice date 20.03.2026    Paid")).toEqual(new Set());
+    expect(paymentOnlyDateValues("Date paid 24.03.2026    Invoice date 20.03.2026")).toEqual(new Set(["2026-03-24"]));
+    expect(paymentOnlyDateValues("Date paid\nMarch 24, 2026")).toEqual(new Set(["2026-03-24"]));
+    expect(paymentOnlyDateValues("Paid by card on 24.03.2026")).toEqual(new Set(["2026-03-24"]));
+    expect(paymentOnlyDateValues("Paid\nDue date 30.03.2026")).toEqual(new Set());
+  });
+
+  it("a printed minus before the token keeps the sign: U+2212, before the currency, one space (astra r2)", () => {
+    for (const line of ["Total \u2212124.00 EUR", "Total -€124.00", "Total € -124.00", "Total \u2212EUR 124.00", "Total: -124.00",
+      "Total: - 124.00", "€ - 124.00", "- 124.00", "Kokku    - 124.00", "Kokku\t- 124,00"]) {
+      expect(printedAmountValues(line, { signed: true }), line).toContain(-124);
+    }
+    // A dash after a word and one space separates an item from its price; after a digit it is a range or a date.
+    for (const line of ["Coffee - 3.50", "Kohv - 3,50", "Item name - 12.00", "Period 1 - 31 March", "Pages 10\u221220", "Total 124.00 EUR"]) {
+      expect(printedAmountValues(line, { signed: true }).filter(amount => amount < 0), line).toEqual([]);
+    }
+  });
+
   it("printedAmountValues keeps signs on request", () => {
     expect(printedAmountValues("Total 124.00\nDiscount -10.00", { signed: true })).toEqual(expect.arrayContaining([124, -10]));
     expect(printedAmountValues("Total 124.00\nDiscount -10.00")).toEqual(expect.arrayContaining([124, 10]));
