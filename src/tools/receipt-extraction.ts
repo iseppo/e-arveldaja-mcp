@@ -457,8 +457,12 @@ interface LayoutColumn {
 // Internal helper functions
 // ---------------------------------------------------------------------------
 
+const COLUMN_GAP_MINUS_RE = /(?<![\d.,\s])(?:[ \u00a0]{2,}|\t)([-\u2212])[ \u00a0](?=(?:€|EUR)?[ \u00a0]?\d)/gu;
 function clampTextLine(line: string): string {
-  return line.replace(/\s+/g, " ").trim();
+  // A minus after a column gap ("Kokku    - 124.00") is a sign: it stays
+  // attached when the gap collapses, so it is not read as "Kokku - 124.00",
+  // where the dash separates an item from its price.
+  return line.replace(COLUMN_GAP_MINUS_RE, " $1").replace(/\s+/g, " ").trim();
 }
 
 function normalizeForCompare(value?: string | null): string {
@@ -660,14 +664,19 @@ const APOSTROPHE_DIGIT_BEFORE_RE = /\d\s?['’‘ʼ′´`]\s?$/;
 const APOSTROPHE_DIGIT_AFTER_RE = /^\s?['’‘ʼ′´`]\s?\d/;
 
 // A minus printed before an amount token the token regex does not take: the
-// minus sign U+2212, a minus before the currency ("-€124.00", "−EUR 124.00")
-// or one space before the number ("- 124.00", "€ - 124.00"). It starts the
-// line or follows a space, colon, "=", "(" or "€"; after a digit it is a range
-// or a date ("1 - 31", "10−20").
-const PRINTED_MINUS_BEFORE_RE = /(?:^|[\s:=(€])[-\u2212][ \u00a0]?(?:(?:€|EUR)[ \u00a0]?)?$/u;
+// minus sign U+2212 or a minus directly before the currency ("−124.00",
+// "-€124.00", "−EUR 124.00"), after the line start, a space, ":", "=", "(" or
+// "€". A minus with one space before the number or currency ("- 124.00") is a
+// sign only after the line start, a currency ("€ - 124.00"), a colon
+// ("Total: - 124.00") or a column gap ("Kokku    - 124.00"): after a word and
+// one space it separates an item from its price ("Coffee - 3.50"). After a
+// digit a dash is a range or a date ("1 - 31", "10−20").
+const ATTACHED_MINUS_BEFORE_RE = /(?:^|[\s:=(€])[-\u2212](?:(?:€|EUR)[ \u00a0]?)?$/u;
+const SPACED_MINUS_BEFORE_RE =
+  /(?:^[ \u00a0\t]*|(?:€|(?<![\p{L}\d])EUR)[ \u00a0]?|:[ \u00a0\t]*|[ \u00a0]{2,}|\t)[-\u2212][ \u00a0](?:(?:€|EUR)[ \u00a0]?)?$/u;
 const RANGE_DASH_BEFORE_RE = /\d[ \u00a0]*[-\u2212][ \u00a0]?(?:(?:€|EUR)[ \u00a0]?)?$/u;
 function printedMinusBefore(before: string): boolean {
-  return PRINTED_MINUS_BEFORE_RE.test(before) && !RANGE_DASH_BEFORE_RE.test(before);
+  return (ATTACHED_MINUS_BEFORE_RE.test(before) || SPACED_MINUS_BEFORE_RE.test(before)) && !RANGE_DASH_BEFORE_RE.test(before);
 }
 
 /** extractAmountsFromLine before de-duplication: one value per amount token. */

@@ -5796,11 +5796,12 @@ describe("ordinal dates and payment-date lines (Astra high N6)", () => {
   });
 
   it("a printed minus before the token keeps the sign: U+2212, before the currency, one space (astra r2)", () => {
-    for (const line of ["Total \u2212124.00 EUR", "Total -€124.00", "Total - 124.00", "Total € -124.00", "Total \u2212EUR 124.00", "Total: -124.00"]) {
+    for (const line of ["Total \u2212124.00 EUR", "Total -€124.00", "Total € -124.00", "Total \u2212EUR 124.00", "Total: -124.00",
+      "Total: - 124.00", "€ - 124.00", "- 124.00", "Kokku    - 124.00", "Kokku\t- 124,00"]) {
       expect(printedAmountValues(line, { signed: true }), line).toContain(-124);
     }
-    // A dash after a digit is a range or a date, never a sign.
-    for (const line of ["Period 1 - 31 March", "Pages 10\u221220", "Total 124.00 EUR"]) {
+    // A dash after a word and one space separates an item from its price; after a digit it is a range or a date.
+    for (const line of ["Coffee - 3.50", "Kohv - 3,50", "Item name - 12.00", "Period 1 - 31 March", "Pages 10\u221220", "Total 124.00 EUR"]) {
       expect(printedAmountValues(line, { signed: true }).filter(amount => amount < 0), line).toEqual([]);
     }
   });

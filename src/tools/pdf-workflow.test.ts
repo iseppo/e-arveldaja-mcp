@@ -3026,8 +3026,8 @@ describe("package D r2 (Astra high 2026-12-18): party-bound VAT ids, label-bound
   });
 
   describe("M6: a printed minus keeps its sign", () => {
-    const signedDoc = (sign: string) => [...HEAD, `Net ${sign}100.00`, `VAT ${sign}24.00`, `Total ${sign}124.00 EUR`];
-    it.each(["\u2212", "-€", "- ", "€ -", "-"])("%j: the correct negative totals are created, positive totals refused on both", async sign => {
+    const signedDoc = (sign: string) => [...HEAD, `Net${sign}100.00`, `VAT${sign}24.00`, `Total${sign}124.00 EUR`];
+    it.each([" \u2212", " -€", " -", " € -", ": - ", " € - ", "    - "])("%j: the correct negative totals are created, positive totals refused on both", async sign => {
       const negative = await run({ lines: signedDoc(sign), items: [domesticItem(-100)], args: { gross_price: -124, vat_price: -24 } });
       expect(negative.response.isError, negative.text).not.toBe(true);
       expect(negative.creates).toHaveLength(1);
@@ -3040,6 +3040,13 @@ describe("package D r2 (Astra high 2026-12-18): party-bound VAT ids, label-bound
       const { text, creates } = await run({ lines: [...HEAD, ...TAIL, "Refund policy applies"], items: [domesticItem(-100)], args: { gross_price: -124, vat_price: -24 } });
       expect(mismatchFields(text)).toEqual(["gross_price", "vat_price"]);
       expect(creates).toHaveLength(0);
+    });
+
+    it("near neighbour: a dash after a word and one space separates, it is no minus", async () => {
+      const lines = [...HEAD, "Cloud service - 100.00", "Net 100.00", "VAT 24.00", "Total 124.00 EUR"];
+      const { creates, response } = await run({ lines, items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+      expect(response.isError).not.toBe(true);
+      expect(creates).toHaveLength(1);
     });
 
     it("near neighbour: an unsigned credit note still books negative totals; a hyphenated range is no minus", async () => {
