@@ -1,70 +1,22 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { booked, deletedMirror, draft, MovementGolden } from "../__fixtures__/scenario-movements.js";
-import { addDays, COMPANY, createWorld, LHV_A, LHV_B, WISE, type Leg, type LhvFormat, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
+import { addDays, COMPANY, LHV_A, LHV_B, WISE, type Leg } from "../__fixtures__/bank-scenario-world.js";
+import {
+  coveredByRegistrationOf, duplicateOf, importLeg, lhvFormatOf, newLegId, newScenarioRun, period, restoreAllowedPathsAfterEach, SKIPPED, transfer,
+} from "../__fixtures__/bank-transfer-scenarios.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
-let previousAllowed: string | undefined;
-beforeEach(() => { previousAllowed = process.env.EARVELDAJA_ALLOWED_PATHS; });
-afterEach(() => {
-  if (previousAllowed === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
-  else process.env.EARVELDAJA_ALLOWED_PATHS = previousAllowed;
-});
+restoreAllowedPathsAfterEach();
 
 // Every scenario's per-movement outcome (writes and reported facts per leg),
 // stated before the runs; finish() compares it and runs the checker mutants.
+// The one-pair matrix per route is in bank-transfer-pair-*.test.ts (shared code: __fixtures__/bank-transfer-scenarios.ts).
 const golden = new MovementGolden(new URL("./bank-transfer-scenarios.movements.json", import.meta.url));
 afterAll(() => golden.flush());
 
-// Last-import decisions, as the tests declare them.
-const SKIPPED = ["skipped"];
-const duplicateOf = (leg: Leg) => (name: (leg: Leg) => string) => [`duplicate_transaction_ids tx:${name(leg)}`, "skipped"];
-const coveredByRegistrationOf = (leg: Leg, ...codes: string[]) => (name: (leg: Leg) => string) =>
-  [...codes, `journal_ids J:reg(tx:${name(leg)})`, "skipped"];
-
-let nextLegId = 1;
-function transfer(from: WorldBank, to: WorldBank, outDate: string, inDate: string, amount: number, options: { inFee?: number; outFee?: number } = {}): [Leg, Leg] {
-  const out: Leg = { id: nextLegId++, bank: from, date: outDate, amount: -amount, ...(options.outFee ? { fee: options.outFee } : {}), counterparty: { name: COMPANY, iban: to.iban }, text: "Oma kontode vaheline ülekanne" };
-  const incoming: Leg = { id: nextLegId++, bank: to, date: inDate, amount: amount - (options.inFee ?? 0), ...(options.inFee ? { fee: options.inFee } : {}), counterparty: { name: COMPANY, iban: from.iban }, text: "Oma kontode vaheline ülekanne" };
-  return [out, incoming];
-}
-
-function newRun(label: string, banks: WorldBank[]) {
-  const world = createWorld(banks);
-  process.env.EARVELDAJA_ALLOWED_PATHS = world.folder;
-  return new ScenarioRun(world, label, { golden });
-}
-
-const period = (legs: Leg[]) => {
-  const dates = legs.map(leg => leg.date).sort();
-  return { from: dates[0]!, to: dates[dates.length - 1]! };
-};
-
-const lhvFormatOf = (bank: WorldBank): LhvFormat => bank.key === LHV_B.key ? "lhv_mcp" : "camt";
-
-async function importLeg(run: ScenarioRun, leg: Leg) {
-  await run.importStatement(leg.bank, [leg], period([leg]), lhvFormatOf(leg.bank));
-}
-
-// Monday, Thursday and Friday starts: gaps 0..7 cross one or two weekends.
-const START_DATES = ["2026-01-19", "2026-01-22", "2026-01-23"];
-const GAPS = [0, 1, 2, 3, 4, 5, 6, 7];
-const ROUTES: Array<[WorldBank, WorldBank]> = [[LHV_A, WISE], [WISE, LHV_A], [LHV_A, LHV_B], [LHV_B, LHV_A]];
-
-const pairCases = ROUTES.flatMap(([from, to]) => START_DATES.flatMap(start => GAPS.flatMap(gap =>
-  (["out_first", "in_first"] as const).map(order => ({ from, to, start, gap, order })))));
-
-describe("own-account transfer, one pair, leg gap 0..7 days", () => {
-  it.each(pairCases)("$from.key → $to.key, out $start, gap $gap, $order", async ({ from, to, start, gap, order }) => {
-    const run = newRun(`${from.key}->${to.key} ${start}+${gap} ${order}`, [from, to]);
-    const [out, inc] = transfer(from, to, start, addDays(start, gap), 500);
-    for (const leg of order === "out_first" ? [out, inc] : [inc, out]) await importLeg(run, leg);
-    await run.finish();
-    expect(run.violations).toEqual([]);
-  });
-});
+const newRun = (label: string, banks: Parameters<typeof newScenarioRun>[2]) => newScenarioRun(golden, label, banks);
 
 const feeCases = [0, 1, 2, 3].flatMap(gap => [
   { label: "LHV → Wise, Wise deducts 0.50 from the incoming leg", from: LHV_A, to: WISE, gap, fee: { inFee: 0.5 } },
@@ -322,8 +274,8 @@ describe("equal movements told apart only by payer or mirror", () => {
     const bank = format === "camt" ? LHV_A : LHV_B;
     run.world.ledger.addClient("Maksja Üks OÜ");
     run.world.ledger.addClient("Maksja Kaks OÜ");
-    const first: Leg = { id: nextLegId++, bank, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Üks OÜ", iban: "EE382200221020145685" }, text: "Arve 101" };
-    const second: Leg = { id: nextLegId++, bank, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Kaks OÜ", iban: "EE342200221020145686" }, text: "Arve 102" };
+    const first: Leg = { id: newLegId(), bank, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Üks OÜ", iban: "EE382200221020145685" }, text: "Arve 101" };
+    const second: Leg = { id: newLegId(), bank, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Kaks OÜ", iban: "EE342200221020145686" }, text: "Arve 102" };
     // Each payment is its own draft with its own payer (CAMT matches the client by name; LHV MCP leaves it to
     // invoice matching), and a re-import names each one's own row, never the other's.
     const payer = (name: string) => format === "camt" ? name : null;
@@ -339,7 +291,7 @@ describe("equal movements told apart only by payer or mirror", () => {
   it.each(["third_party", "own_iban"] as const)("a fee-free transfer with two candidate mirrors on the receiving account (%s)", async other => {
     const run = newRun(`two mirrors ${other}`, [LHV_A, LHV_B]);
     const [out, inc] = transfer(LHV_A, LHV_B, "2026-01-21", "2026-01-21", 300);
-    const rival: Leg = { id: nextLegId++, bank: LHV_B, date: "2026-01-21", amount: 300,
+    const rival: Leg = { id: newLegId(), bank: LHV_B, date: "2026-01-21", amount: 300,
       counterparty: other === "own_iban" ? { name: COMPANY, iban: LHV_A.iban } : { name: "Võõras AS", iban: "EE382200221020145685" }, text: other === "own_iban" ? "Oma kontode vaheline ülekanne" : "Arve 9" };
     if (other === "third_party") {
       // Only the row naming LHV A is the mirror: it is deleted, the third party's payment stays a draft.
