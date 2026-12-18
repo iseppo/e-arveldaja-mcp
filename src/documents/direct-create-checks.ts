@@ -3,7 +3,7 @@ import type { SupplierFacts } from "../limited-vat.js";
 import { CREDIT_WORDS } from "../document-reading-check.js";
 import { creditWordHits } from "../document-reading-tokens.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
-import { paymentOnlyDateValues, printedAmountValues, printedDateValues, type ExtractedReceiptFields } from "../tools/receipt-extraction.js";
+import { INVOICE_NUMBER_LABEL_SOURCE, paymentOnlyDateValues, printedAmountValues, printedDateValues, type ExtractedReceiptFields } from "../tools/receipt-extraction.js";
 
 /**
  * Checks for `create_purchase_invoice_from_pdf` called with caller-typed
@@ -89,9 +89,10 @@ export interface DocumentFieldMismatch {
 const sameSignedAmount = (a: number, b: number) => Math.abs(a - b) < 0.005;
 const sameMagnitude = (a: number, b: number) => sameSignedAmount(Math.abs(a), Math.abs(b));
 
-// An invoice-number label whose value ends its line with a delimiter ("Invoice no CLOUD-2026-03-").
-const CUT_INVOICE_NUMBER_RE =
-  /(?<![\p{L}\d])(?:(?:sularaha|kassa|müügi|ostu)?arve|invoice|receipt|dokumendi)(?:\s*(?:nr|number|no)\.?)?(?![\p{L}\d])[:#\t .-]+([A-Z0-9][A-Z0-9/._-]*[-/._])$/iu;
+// An invoice-number label whose value ends its line with a delimiter ("Invoice no CLOUD-2026-03-"):
+// every label the extractor reads, plus the bare "Invoice" / "Arve" / "Receipt" / "Dokumendi" heading.
+const CUT_INVOICE_NUMBER_RE = new RegExp(
+  String.raw`(?:${INVOICE_NUMBER_LABEL_SOURCE}|(?<![\p{L}\d])(?:(?:sularaha|kassa|müügi|ostu)?arve|invoice|receipt|dokumendi)(?:\s*(?:nr|number|no)\.?)?(?![\p{L}\d]))[:#\t .-]+([A-Z0-9][A-Z0-9/._-]*[-/._])$`, "iu");
 const numberCore = (value: string) => value.replace(/[-/._]+$/, "").toUpperCase();
 
 /**

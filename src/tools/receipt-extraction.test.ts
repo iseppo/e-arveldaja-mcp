@@ -5810,4 +5810,26 @@ describe("ordinal dates and payment-date lines (Astra high N6)", () => {
     expect(printedAmountValues("Total 124.00\nDiscount -10.00", { signed: true })).toEqual(expect.arrayContaining([124, -10]));
     expect(printedAmountValues("Total 124.00\nDiscount -10.00")).toEqual(expect.arrayContaining([124, 10]));
   });
+
+  it("keeps the sign of a minus before a currency symbol and of a separated U+2212 (astra final M3)", () => {
+    for (const line of ["Total -$100.00 USD", "Total -\u20AC100.00", "Total -\u00A3100.00 GBP", "Total: -$ 100.00", "Net \u2212 100.00", "Total \u2212 124.00 EUR"]) {
+      const [printed] = printedAmountValues(line, { signed: true });
+      expect(printed, line).toBeLessThan(0);
+    }
+    expect(printedAmountValues("Coffee - 3.50", { signed: true })).toEqual([3.5]);
+    expect(printedAmountValues("Pages 10 \u2212 20", { signed: true })).not.toContain(-20);
+  });
+
+  it("binds each date of a two-column heading row to its own column (astra final M2)", () => {
+    const paidSecond = "Invoice date    Date paid\n20.03.2026    24.03.2026";
+    expect(paymentOnlyDateValues(paidSecond)).toEqual(new Set(["2026-03-24"]));
+    expect(extractDates(paidSecond).invoice_date).toBe("2026-03-20");
+    const paidFirst = "Date paid    Invoice date\n24.03.2026    20.03.2026";
+    expect(paymentOnlyDateValues(paidFirst)).toEqual(new Set(["2026-03-24"]));
+    expect(extractDates(paidFirst).invoice_date).toBe("2026-03-20");
+    // fewer value cells than headings: the date goes to the heading starting nearest to it (here the issue date)
+    expect(paymentOnlyDateValues("Invoice date    Date paid\n20.03.2026")).toEqual(new Set());
+    // not a heading over dates: the reading is unchanged
+    expect(paymentOnlyDateValues("Date paid    Reference\nAB1234    24.03.2026")).toEqual(new Set());
+  });
 });

@@ -1658,3 +1658,30 @@ describe("supplier VAT labels and attributable candidates (Astra high M4)", () =
     expect(buyer.supplier_vat_candidates).toBeUndefined();
   });
 });
+
+describe("extractIdentifiers — explicit party label decides (astra final M1)", () => {
+  const head = "Cloud Inc\nInvoice no AB1234\n";
+  it("a supplier-labelled VAT number after a buyer heading stays supplier evidence", () => {
+    for (const vat of ["Sold to:\nNäidis OÜ\nSupplier VAT: IE1234567T", "Sold to:\nNäidis OÜ\nSeller VAT: IE1234567T", "Sold to:\nMüüja KMKR: IE1234567T", "Bill to: Näidis OÜ\nSupplier VAT ID: IE1234567T"]) {
+      const ids = extractIdentifiers(`${head}${vat}\nTotal 100.00 EUR`);
+      expect(ids.vat_no, vat).toBe("IE1234567T");
+      expect(ids.vat_no_rationale, vat).toBe("labeled");
+    }
+  });
+
+  it("each number on one line is read by its own party word, whatever the spacing", () => {
+    for (const gap of [" ", "   "]) {
+      const ids = extractIdentifiers(`${head}Customer VAT ID: EE123456789${gap}Supplier VAT: IE1234567T`);
+      expect(ids.vat_no).toBe("IE1234567T");
+    }
+  });
+
+  it("a buyer label separated by any spacing from VAT is never supplier evidence", () => {
+    for (const label of ["Customer VAT ID", "Customer  VAT ID", "Customer   VAT ID", "Kliendi KMKR", "Buyer  VAT"]) {
+      const ids = extractIdentifiers(`${head}VAT: GB123456789\n${label}: IE1234567T`);
+      expect(ids.vat_no, label).toBe("GB123456789");
+      expect(ids.supplier_vat_candidates, label).toBeUndefined();
+    }
+  });
+});
+
