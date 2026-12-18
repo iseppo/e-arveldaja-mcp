@@ -422,3 +422,103 @@ describe("Astra review 2026-12-11 safety sentences", () => {
     expect(render("classify-unmatched", "guided")).toContain("report each `transaction_not_booked` warning");
   });
 });
+
+describe("Astra high review 2026-12-17 workflow text (package I)", () => {
+  it.each(["standard", "guided"] as const)("checks salary first, including a €0.01 remainder, before any reconcile option on %s", profile => {
+    const body = render("reconcile-bank", profile);
+    const salary = body.indexOf("**Salary first.**");
+    expect(salary).toBeGreaterThan(-1);
+    expect(body).toContain("even a 0.01 EUR remainder");
+    expect(body).toContain("Personal → Väljamaksete arvestus");
+    expect(body).toContain("Never confirm it to the payroll liability, book it as a fee, invoice payment or journal, or delete it.");
+    expect(body).toContain("An amount basis alone is a coincidence: ask the owner first. Never try a write to provoke a refusal.");
+    const next = profile === "standard" ? body.indexOf("- Small amounts (<1 EUR), not salary:") : body.indexOf("Route the other unmatched rows");
+    expect(next).toBeGreaterThan(salary);
+    expect(body).not.toContain("- Small amounts (<1 EUR): likely bank fees");
+  });
+
+  it("409 2625 / 5230: replaces a row by a journal only on an actual non-payroll journal_recipe", () => {
+    const body = render("reconcile-bank", "standard");
+    expect(body).toContain("when `confirm_transaction` refuses with `account_not_bank_bindable`");
+    expect(body).toContain("and returns a `journal_recipe` (never for the payroll liability), follow that recipe");
+    expect(body).toContain("only then delete the bank row after the owner separately approves");
+    expect(body).not.toContain("follow its journal recipe: book the journal");
+    expect(body.indexOf("**Salary first.**")).toBeLessThan(body.indexOf("One exception: when `confirm_transaction` refuses"));
+  });
+
+  it("inline next action: a clipped bank reference is confirmed individually, never automatically", () => {
+    const body = render("reconcile-bank", "standard");
+    expect(body).toContain("A `reference_clipped` skip: the bank reference was cut to 20 characters");
+    expect(body).toContain("so it never confirms an invoice automatically");
+  });
+
+  it.each(["standard", "guided"] as const)("salary history: a payroll-history group is review only before every other option on %s", profile => {
+    const body = render("classify-unmatched", profile);
+    const payroll = body.indexOf("- A group with `payroll_guidance`");
+    expect(payroll).toBeGreaterThan(-1);
+    expect(body).toContain("`basis: \"payroll_liability_history\"` or an amount basis is not: ask the owner what the payment is");
+    expect(body).toContain("Never confirm such a row to the payroll liability from history, never book a journal for it and never delete it.");
+    const recipe = body.indexOf("- When the history account cannot be used on a bank row in e-arveldaja (any account other than the payroll liability");
+    expect(recipe).toBeGreaterThan(payroll);
+  });
+
+  it("salary history: an already-booked row and a history confirm are checked for salary first", () => {
+    const body = render("classify-unmatched", "standard");
+    expect(body).toContain("Only a row that is not a salary payment can then be deleted (`delete_transaction`, after approval)");
+    expect(body).not.toContain("Verify that journal, then the PROJECT row can be deleted");
+    expect(body).toContain("Only for such a review-only group without `payroll_guidance`: after the user confirms the substance");
+    expect(render("classify-unmatched", "guided")).toContain("a hint to the payroll liability follows the payroll bullet above instead");
+  });
+
+  it.each(["standard", "guided"] as const)("CAMT keeps an older salary draft for linking before offering confirmation on %s", profile => {
+    const body = render("import-camt", profile);
+    const salary = body.indexOf("if the older match is PROJECT (unconfirmed), first check whether it pays salary");
+    expect(salary).toBeGreaterThan(-1);
+    expect(body.indexOf("Otherwise present its current state")).toBeGreaterThan(salary);
+    expect(body).toContain("A create the API rejected (HTTP 4xx, not a timeout) wrote nothing and holds nothing.");
+    expect(body).toContain("The suggested execute arguments never carry an inline statement (`camt_inline_source`)");
+    expect(body).toContain("a call without it fails with `source_invalid` and uses up the plan");
+  });
+
+  it("CAMT reports failed, unknown-outcome and untouched commands apart", () => {
+    expect(render("import-camt", "standard")).toContain("`failed_count` (not created: stopped by a check or rejected by the API, nothing written), `indeterminate_count`");
+    expect(render("import-camt", "guided")).toContain("`failed` (not created: stopped by a check or rejected by the API, nothing written), `indeterminate`");
+    expect(render("import-camt", "standard")).toContain("It also covers a same-day twin");
+  });
+
+  it.each(["standard", "guided"] as const)("month-end reads payroll guidance before routing a bank row on %s", profile => {
+    const body = render("month-end-close", profile);
+    const payroll = body.indexOf("- Transactions: first read each row's `payroll_guidance`.");
+    expect(payroll).toBeGreaterThan(-1);
+    expect(body.indexOf("Reconcile Bank", payroll)).toBeGreaterThan(payroll);
+    expect(body).toContain("only a row the owner says is not salary goes on");
+  });
+
+  it.each(["standard", "guided"] as const)("real draft salary / advance and repeated interest on %s", profile => {
+    const entry = PROMPT_REGISTRY.find(item => item.name === "import-wise")!;
+    const body = buildWorkflowPromptSourceText(entry.slug, { source: "wise_drafts" }, entry.variants, {
+      toolProfile: profile, toolExposure: NORMAL_EXPOSURE, setupMode: false,
+    }).split("Canonical workflow source:")[1]!;
+    expect(body).toContain("(a bare `[wise_reviewed]` counts as none)");
+    expect(body).toContain("An already drafted transfer is skipped (`already_imported`), not asked again.");
+    expect(body).toContain("never confirm it to the payroll liability, journal or delete it");
+    expect(body).toContain("is cut to 20 in the reference field (`reference_clipped`): no automatic invoice match");
+    expect(body).toContain("`stored_ref_number`, `stored_description`, `reference_clipped`");
+    expect(body).toContain("and may already be booked: check first and book only a verified missing amount, once, after approval");
+    expect(body).not.toContain("`held_notes` says how to book them");
+  });
+
+  it("pdf guard: effective option, signed totals, field-specific exits and cleared overrides", () => {
+    const body = render("book-invoice", "standard");
+    expect(body).toContain("option 1 is written as 2 and 7 as 8");
+    expect(body).toContain("Net / VAT / gross amounts with their signs");
+    expect(body).toContain("a date printed only as the payment date (\"Date paid\") is not the invoice date");
+    expect(body).toContain("`reverse_charge_row_mismatch` (a fully VAT-registered company)");
+    expect(body).toContain("a number read only from the buyer section never sets the region");
+    expect(body).toContain("naming `gross_price` alone leaves `vat_price` refused");
+    expect(body).toContain("Clear both `reverse_charge_row_acknowledged` and `acknowledged_document_mismatches` whenever the document, supplier, items or amounts change");
+    expect(body).toContain("These overrides are per call and prove nothing about an earlier refusal.");
+    expect(body.indexOf("`document_field_mismatch`:")).toBeLessThan(body.indexOf("## Step 12: Confirm and report"));
+    expect(render("book-invoice", "guided")).not.toContain("acknowledged_document_mismatches");
+  });
+});
