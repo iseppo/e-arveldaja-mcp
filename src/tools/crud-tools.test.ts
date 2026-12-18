@@ -509,6 +509,17 @@ describe("parsePurchaseInvoiceItems", () => {
   it("throws when custom_title missing", () => {
     expect(() => parsePurchaseInvoiceItems('[{"cl_purchase_articles_id":1}]')).toThrow("custom_title");
   });
+
+  it("accepts only reverse-charge options 1-9; a whole-digit string becomes its number (Astra high N1)", () => {
+    const item = (reversed_vat_id: unknown) => JSON.stringify([{ cl_purchase_articles_id: 45, custom_title: "X", reversed_vat_id }]);
+    for (const option of [1, 4, 5, 6, 9]) expect(parsePurchaseInvoiceItems(item(option))[0]!.reversed_vat_id).toBe(option);
+    expect(parsePurchaseInvoiceItems(item(" 7 "))[0]!.reversed_vat_id).toBe(7);
+    expect(parsePurchaseInvoiceItems(item(null))[0]!.reversed_vat_id).toBeNull();
+    expect(parsePurchaseInvoiceItems('[{"cl_purchase_articles_id":45,"custom_title":"X"}]')[0]!.reversed_vat_id).toBeUndefined();
+    for (const option of [99, 7.5, "7x", 0, -1, "", "1e0", true]) {
+      expect(() => parsePurchaseInvoiceItems(item(option)), JSON.stringify(option)).toThrow(/item 1 field "reversed_vat_id" must be a reverse-charge option 1-9/);
+    }
+  });
 });
 
 describe("parseSaleInvoiceItems", () => {

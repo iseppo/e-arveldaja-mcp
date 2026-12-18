@@ -128,6 +128,13 @@ interface ExtractedIdentifiers {
    * proof: one may be the buyer's. The value is kept; the receipt is held.
    */
   supplier_identifier_ambiguous?: true;
+  /**
+   * Every VAT number attributable to the supplier when there are two or more:
+   * the chosen one plus the other labelled ones, without own, buyer-section or
+   * buyer-column numbers (e.g. a UK and an EU registration). The KMD-row region
+   * uses them; the supplier identity still uses `vat_no` alone.
+   */
+  supplier_vat_candidates?: string[];
 }
 
 interface ExtractIdentifiersOptions {
@@ -252,8 +259,10 @@ function hasKnownForeignFormat(normalized: string): boolean {
   const format = FOREIGN_VAT_FORMATS[FOREIGN_VAT_PREFIX_ALIASES[prefix] ?? prefix];
   return format !== undefined && format.test(value.slice(2));
 }
+// "VAT no. IE 1234567T": a known foreign prefix, one space, then the number.
+const SPACED_FOREIGN_VAT_SHAPE = String.raw`(?:${FOREIGN_VAT_PREFIXES.join("|")})[ \t](?=[0-9A-Z]*\d)[0-9A-Z]{6,}`;
 export const VAT_LABEL_RE = new RegExp(
-  String.raw`(?:KMKR(?:\s*(?:nr|number|no\.?))?|VAT(?:\s*(?:nr|number|no\.?))?|KM(?:\s*(?:Reg\.?\s*)?(?:nr|number|no\.?))?|KM-number|Tax\s*ID)\.?[:\s]*((?:EE[ \t]*\d(?:[ \t]*\d){8}(?![0-9A-Z]))|(?:${FOREIGN_VAT_SHAPE}))`,
+  String.raw`(?:KMKR(?:\s*(?:nr|number|no\.?))?|VAT(?:[ \t-]*ID)?(?:\s*(?:nr|number|no\.?))?|KM(?:\s*(?:Reg\.?\s*)?(?:nr|number|no\.?))?|KM-number|Tax\s*ID)\.?[:\s]*((?:EE[ \t]*\d(?:[ \t]*\d){8}(?![0-9A-Z]))|(?:${FOREIGN_VAT_SHAPE})|(?:${SPACED_FOREIGN_VAT_SHAPE}))`,
   "gi",
 );
 
@@ -635,6 +644,8 @@ interface IdentifierResolutionResult<Rationale extends RegCodeRationale | VatNoR
    * before the anchor compete.
    */
   labeled: string[];
+  /** Labelled, not own, valid values outside the buyer section (all of them when no buyer section is found). */
+  supplierSideLabeled?: string[];
 }
 
 function resolveRegCode(
@@ -860,7 +871,10 @@ function resolveVatNo(
   const labeled = (buyerSectionIndex >= 0 && rationale === "labeled"
     ? labeledVatFiltered.filter(match => (match.index ?? 0) < buyerSectionIndex)
     : labeledVatFiltered).map(match => normalizeVatCandidate(match[1]!));
-  return { value, rationale, selectedOccurrenceIndex, candidates, rejected, labeled };
+  const supplierSideLabeled = (buyerSectionIndex >= 0
+    ? labeledVatFiltered.filter(match => (match.index ?? 0) < buyerSectionIndex)
+    : labeledVatFiltered).map(match => normalizeVatCandidate(match[1]!));
+  return { value, rationale, selectedOccurrenceIndex, candidates, rejected, labeled, supplierSideLabeled };
 }
 
 /** Vertical tolerance (in layout units) for treating two items as same-row. */
@@ -1017,6 +1031,7 @@ export function extractIdentifiers(text: string, options?: ExtractIdentifiersOpt
   let vat_no_rationale = vatNo.rationale;
   let regSupplierSide = false;
   let vatSupplierSide = false;
+  let supplierSideVatLabeled = vatNo.supplierSideLabeled ?? [];
 
   if (options?.textItems && options.textItems.length > 0) {
     const textItems = options.textItems;
@@ -1050,6 +1065,8 @@ export function extractIdentifiers(text: string, options?: ExtractIdentifiersOpt
       vat_no = reclassifiedVatNo.value;
       vat_no_rationale = reclassifiedVatNo.rationale;
       vatSupplierSide = reclassifiedVatNo.supplierSide === true;
+      supplierSideVatLabeled = supplierSideVatLabeled.filter(candidate =>
+        classifyCandidateOccurrence(textItems, candidate, markers).side !== "buyer");
     }
   }
 
@@ -1071,6 +1088,9 @@ export function extractIdentifiers(text: string, options?: ExtractIdentifiersOpt
   const supplierIdentifierAmbiguous =
     contested(reg_code, reg_code_rationale, regCode.labeled, regSupplierSide) ||
     contested(vat_no, vat_no_rationale, vatNo.labeled, vatSupplierSide);
+  const supplierVatCandidates = vat_no !== undefined && vat_no_rationale !== "buyer_section_only"
+    ? [...new Set([vat_no, ...supplierSideVatLabeled])]
+    : [];
 
   return {
     reg_code,
@@ -1083,5 +1103,6 @@ export function extractIdentifiers(text: string, options?: ExtractIdentifiersOpt
     ...(vat_no_rationale ? { vat_no_rationale } : {}),
     rejected_candidates: rejectedCandidates,
     ...(supplierIdentifierAmbiguous ? { supplier_identifier_ambiguous: true as const } : {}),
+    ...(supplierVatCandidates.length >= 2 ? { supplier_vat_candidates: supplierVatCandidates } : {}),
   };
 }

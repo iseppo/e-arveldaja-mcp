@@ -6,6 +6,8 @@ import { computeTermDays } from "../receipts/term-days.js";
 import {
   normalizeDate,
   extractDates,
+  paymentOnlyDateValues,
+  printedAmountValues,
   extractInvoiceNumber,
   extractPaymentReferences,
   extractOrderReferences,
@@ -5762,5 +5764,30 @@ describe("apostrophe thousands marks (2'000)", () => {
     ];
     const result = extractReceiptFieldsFromText("Näidis OÜ\nKokku: 2'000 EUR", "arve.pdf", { textItems: items });
     expect(result.total_gross).toBeUndefined();
+  });
+});
+
+describe("ordinal dates and payment-date lines (Astra high N6)", () => {
+  it("reads English ordinal days", () => {
+    expect(normalizeDate("March 20th, 2026")).toBe("2026-03-20");
+    expect(normalizeDate("20th March 2026")).toBe("2026-03-20");
+    expect(normalizeDate("March 1st 2026")).toBe("2026-03-01");
+    expect(normalizeDate("March 32nd, 2026")).toBeUndefined();
+  });
+
+  it("an invoice-date label wins over a payment date, in either order", () => {
+    const lines = ["Invoice date March 20th, 2026", "Date paid March 24, 2026"];
+    expect(extractDates(lines.join("\n")).invoice_date).toBe("2026-03-20");
+    expect(extractDates([...lines].reverse().join("\n")).invoice_date).toBe("2026-03-20");
+  });
+
+  it("paymentOnlyDateValues lists dates printed only on payment-date lines", () => {
+    expect(paymentOnlyDateValues("Invoice date March 20th, 2026\nDate paid March 24, 2026")).toEqual(new Set(["2026-03-24"]));
+    expect(paymentOnlyDateValues("Invoice date 24.03.2026\nDate paid March 24, 2026")).toEqual(new Set());
+  });
+
+  it("printedAmountValues keeps signs on request", () => {
+    expect(printedAmountValues("Total 124.00\nDiscount -10.00", { signed: true })).toEqual(expect.arrayContaining([124, -10]));
+    expect(printedAmountValues("Total 124.00\nDiscount -10.00")).toEqual(expect.arrayContaining([124, 10]));
   });
 });

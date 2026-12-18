@@ -71,6 +71,14 @@ it.each(["failed", "unknown", "deleted"] as const)("audits the known CRUD creati
   expect(JSON.stringify(entries)).not.toMatch(/private upstream text|Supplier OÜ|INV-1023/);
 });
 
+it("create_purchase_invoice refuses an unsupported reverse-charge option before any write (Astra high N1)", async () => {
+  const w = harness([]);
+  await expect(w.create(createArgs({ vat_price: 0, gross_price: 193.55,
+    items: [{ cl_purchase_articles_id: 45, custom_title: "Service", total_net_price: 193.55, vat_rate_dropdown: "0", reversed_vat_id: 99 }] })))
+    .rejects.toThrow(/reversed_vat_id" must be a reverse-charge option 1-9/);
+  expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+});
+
 describe("create_purchase_invoice duplicate guard (Astra D2)", () => {
   it("holds a numbered invoice against an earlier blank even with an override", async () => {
     const w = harness([{ ...LEDGER_INVOICE, number: " ", cl_currencies_id: "eur" }]);

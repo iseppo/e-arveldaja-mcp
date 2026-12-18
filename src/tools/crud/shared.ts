@@ -321,6 +321,18 @@ export function parsePurchaseInvoiceItems(input: unknown): PurchaseInvoiceItem[]
     "purchase_accounts_id", "purchase_accounts_dimensions_id",
     "cl_vat_articles_id", "project_no_vat_gross_price", "cl_fringe_benefits_id",
   ]);
+  items.forEach((item, index) => {
+    const option = item.reversed_vat_id;
+    if (option === undefined || option === null) return;
+    // RIK's reverse-charge options are the whole numbers 1-9 (4-6 included). A
+    // whole-digit string is taken once as that number; anything else (99, 7.5,
+    // "7x", "") is refused here, before any VAT default could zero the row.
+    const value = typeof option === "string" && /^\s*[1-9]\s*$/.test(option) ? Number(option) : option;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 9) {
+      throw new Error(`"items" item ${index + 1} field "reversed_vat_id" must be a reverse-charge option 1-9, got ${JSON.stringify(option)}. Correct the item and send again.`);
+    }
+    item.reversed_vat_id = value;
+  });
   return items as unknown as PurchaseInvoiceItem[];
 }
 

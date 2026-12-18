@@ -15,6 +15,8 @@ import { registerPurchaseInvoiceTools, type PurchaseInvoiceDuplicateRefusalPaylo
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { issuePurchaseInvoiceConfirmPlan } from "../purchase-invoice-confirm-plan.js";
 import { readingApi, SUPPLIER_ID } from "../__fixtures__/document-reading/verified-draft.js";
+import { parseDocument } from "../document-parser.js";
+import { parseOfLines } from "../__fixtures__/document-reading/text-hazard-parses.js";
 
 vi.mock("../audit-log.js", async importOriginal => ({ ...await importOriginal<typeof import("../audit-log.js")>(), logAudit: vi.fn() }));
 // The stub PDF bytes are not a real PDF: the create's page-coverage parse (#65) sees a complete document.
@@ -132,6 +134,38 @@ describe("actual public PDF create → reviewed confirm registration", () => {
       expect(payload(drift)).toMatchObject({ category: "draft_changed" });
       expect(fake.registers()).toHaveLength(1);
     } finally { await Promise.all([first.close(), second.close()]); }
+  });
+});
+
+describe("direct PDF create compares the totals it would write (Astra high M6), through the public schema", () => {
+  const DOCUMENT = ["Synthetic Supplier", "Invoice no PDF-M6-1", "Invoice date 15.03.2026", "Total 100.00 EUR"];
+  const call = async (net: number) => {
+    const fake = fakeEarveldaja();
+    vi.stubGlobal("fetch", fetchAdapter(fake));
+    vi.mocked(parseDocument).mockResolvedValueOnce(parseOfLines(DOCUMENT));
+    const server = await connect("standard");
+    try {
+      const args: Record<string, unknown> = sourceArgs("PDF-M6-1");
+      delete args.gross_price;
+      delete args.require_confirm_plan;
+      args.items = [{ ...(args.items as Array<Record<string, unknown>>)[0], total_net_price: net }];
+      return { response: await server.client.callTool({ name: "create_purchase_invoice_from_pdf", arguments: args }), fake };
+    } finally { await server.close(); }
+  };
+
+  it("an omitted gross that the items make 200 is refused against the printed 100 with zero writes", async () => {
+    const { response, fake } = await call(200);
+    expect(response.isError).toBe(true);
+    expect(payload(response)).toMatchObject({ category: "document_field_mismatch", mutation_occurred: false,
+      document_mismatches: [{ field: "gross_price", given: 200, document: 100 }] });
+    expect(fake.writes()).toHaveLength(0);
+  });
+
+  it("items that make the printed 100 are created and uploaded once", async () => {
+    const { response, fake } = await call(100);
+    expect(response.isError, JSON.stringify(payload(response))).not.toBe(true);
+    expect(fake.posts()).toHaveLength(1);
+    expect(fake.writes().filter(write => write.method === "PUT")).toHaveLength(1);
   });
 });
 

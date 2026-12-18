@@ -2719,11 +2719,13 @@ describe("A-S2: direct create_purchase_invoice_from_pdf runs the KMD-row and doc
     });
 
     it("refuses a gross and VAT the document does not show", async () => {
-      const { response, api } = await domestic({ gross_price: 136.4, vat_price: 36.4 });
+      // The items agree with the given totals (otherwise the totals check refuses first).
+      const { response, api } = await run({ cl_code_country: "EST" }, { vat_price: 26.4, gross_price: 136.4 },
+        { reversed_vat_id: undefined, total_net_price: 110, vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 });
       const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
       expect(payload.document_mismatches).toEqual([
         { field: "gross_price", given: 136.4, document: 124 },
-        { field: "vat_price", given: 36.4, document: 24 },
+        { field: "vat_price", given: 26.4, document: 24 },
       ]);
       expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
     });
@@ -2735,6 +2737,200 @@ describe("A-S2: direct create_purchase_invoice_from_pdf runs the KMD-row and doc
       const other = await domestic({ invoice_date: "2026-03-21", journal_date: "2026-03-21", acknowledged_document_mismatches: ["gross_price"] });
       expect(other.response.isError).toBe(true);
       expect(other.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("package D (Astra high 2026-12-17): the direct PDF checks use the values that would be written", () => {
+  const RC_HEAD = ["Cloud Inc", "Invoice no AB1234", "Invoice date 20.03.2026"];
+  const rcItem = (reversed_vat_id: unknown, vat_rate_dropdown = "0") => ({
+    cl_purchase_articles_id: 45, custom_title: "Cloud service", purchase_accounts_id: 5230, total_net_price: 100, vat_rate_dropdown, reversed_vat_id,
+  });
+  const domesticItem = (total_net_price: number) => ({
+    cl_purchase_articles_id: 45, custom_title: "Cloud service", purchase_accounts_id: 5230, total_net_price,
+    vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1,
+  });
+  const DOMESTIC = [...RC_HEAD, "Net 100.00", "VAT 24.00", "Total 124.00 EUR"];
+
+  async function run(options: {
+    lines: string[];
+    items: Array<Record<string, unknown>>;
+    supplier?: Record<string, unknown>;
+    args?: Record<string, unknown>;
+  }) {
+    mockedParseDocument.mockResolvedValue(parseOfLines(options.lines));
+    const filePath = createTempInvoiceFile("d.pdf", "%PDF-pdf-bytes");
+    mockedResolveFileInput.mockResolvedValue({ path: filePath });
+    const tool = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
+      clients: { get: vi.fn().mockResolvedValue({ id: 7, name: "Cloud Inc", cl_code_country: "EST", ...options.supplier }) },
+    });
+    // An input error is thrown by the handler (the server turns it into a tool error).
+    const response = await tool.handler({
+      supplier_client_id: 7, invoice_number: "AB1234", invoice_date: "2026-03-20", journal_date: "2026-03-20", term_days: 14,
+      items: JSON.stringify(options.items), file_path: filePath, source_sha256: sha256Hex(Buffer.from("%PDF-pdf-bytes")),
+      ...options.args,
+    }).catch((error: unknown) => ({ isError: true, content: [{ text: error instanceof Error ? error.message : String(error) }] }));
+    const creates = tool.api.purchaseInvoices.createAndSetTotals.mock.calls as Array<[{ items: Array<{ reversed_vat_id?: number | null }> }, number | undefined, number | undefined]>;
+    expect(tool.api.purchaseInvoices.uploadDocument.mock.calls.length).toBe(creates.length);
+    return { response, creates, text: response.content[0]!.text };
+  }
+  const failure = (text: string) => parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(text);
+  const success = (text: string) => parseToolPayload<CreatePurchaseInvoiceFromPdfPayload>(text);
+  const rc = (supplier: Record<string, unknown>, vatLine: string, id: unknown, args: Record<string, unknown> = {}, dropdown = "0") =>
+    run({ lines: [...RC_HEAD, vatLine, "Total 100.00 EUR"], items: [rcItem(id, dropdown)], supplier, args: { vat_price: 0, gross_price: 100, ...args } });
+
+  describe("N1: an unsupported reverse-charge option is refused before any default", () => {
+    it.each([99, 7.5, "7x", 0, ""])("refuses reversed_vat_id %j, even with the row acknowledgement", async id => {
+      for (const args of [{}, { reverse_charge_row_acknowledged: true }]) {
+        const { response, creates } = await rc({ cl_code_country: "GRC" }, "VAT: EL123456789", id, args);
+        expect(response.isError).toBe(true);
+        expect(response.content[0]!.text).toContain("reversed_vat_id");
+        expect(response.content[0]!.text).toContain("item 1");
+        expect(creates).toHaveLength(0);
+      }
+    });
+
+    it("keeps the special options 4-6 and reads a whole-digit string once as its number", async () => {
+      for (const id of [4, 5, 6]) {
+        const { creates } = await rc({ cl_code_country: "GRC" }, "VAT: EL123456789", id);
+        expect(creates[0]![0].items[0]!.reversed_vat_id, String(id)).toBe(id);
+      }
+      const { creates } = await rc({ cl_code_country: "GRC" }, "VAT: EL123456789", "1");
+      expect(creates[0]![0].items[0]!.reversed_vat_id).toBe(1);
+    });
+  });
+
+  describe("M4: the region follows every attributable supplier VAT number", () => {
+    it.each([
+      ["GRC", "VAT: GR123456789"],
+      ["GRC", "VAT: EL123456789"],
+      ["USA", "VAT ID: IE1234567T"],
+      ["USA", "VAT no. IE 1234567T"],
+      ["USA", "VAT: IE1234567T"],
+      ["USA", "VAT: GB123456789\nEU VAT: IE1234567T"],
+      ["USA", "EU VAT: IE1234567T\nVAT: GB123456789"],
+    ])("%s with %j: option 1 is created, option 7 refused naming 1", async (country, vatLine) => {
+      const eu = await rc({ cl_code_country: country }, vatLine, 1);
+      expect(eu.response.isError, eu.text).not.toBe(true);
+      expect(eu.creates[0]![0].items[0]!.reversed_vat_id).toBe(1);
+      const wrong = await rc({ cl_code_country: country }, vatLine, 7);
+      expect(failure(wrong.text)).toMatchObject({ category: "reverse_charge_row_mismatch", mutation_occurred: false,
+        reverse_charge_mismatches: [{ given_reversed_vat_id: 7, suggested_reversed_vat_id: 1 }] });
+      expect(wrong.creates).toHaveLength(0);
+      // The owner-confirmed exit still keeps the given row.
+      const kept = await rc({ cl_code_country: country }, vatLine, 7, { reverse_charge_row_acknowledged: true });
+      expect(kept.creates[0]![0].items[0]!.reversed_vat_id).toBe(7);
+    });
+
+    it("a non-EU number alone keeps the non-EU row: 7 created, 1 refused naming 7", async () => {
+      expect((await rc({ cl_code_country: "USA" }, "VAT: GB123456789", 7)).creates).toHaveLength(1);
+      const wrong = await rc({ cl_code_country: "USA" }, "VAT: GB123456789", 1);
+      expect(failure(wrong.text)).toMatchObject({ category: "reverse_charge_row_mismatch", reverse_charge_mismatches: [{ suggested_reversed_vat_id: 7 }] });
+    });
+  });
+
+  describe("M5: the approval describes the option that is written", () => {
+    const US = "VAT: US1234567";
+    it("raw 1 with the legacy 9% rate is described as written 2 and the suggestion keeps the reduced rate (8)", async () => {
+      const { text, creates } = await rc({ cl_code_country: "USA" }, US, 1, {}, "9");
+      expect(failure(text)).toMatchObject({ category: "reverse_charge_row_mismatch",
+        reverse_charge_mismatches: [{ given_reversed_vat_id: 1, effective_reversed_vat_id: 2, suggested_reversed_vat_id: 8 }] });
+      expect(failure(text).error).toContain("(written as 2) → 8");
+      expect(creates).toHaveLength(0);
+    });
+
+    it("the acknowledgement sends exactly the described 2; choosing 8 sends 8", async () => {
+      expect((await rc({ cl_code_country: "USA" }, US, 1, { reverse_charge_row_acknowledged: true }, "9")).creates[0]![0].items[0]!.reversed_vat_id).toBe(2);
+      expect((await rc({ cl_code_country: "USA" }, US, 8, {}, "9")).creates[0]![0].items[0]!.reversed_vat_id).toBe(8);
+    });
+
+    it("raw 7 with 9% is written as 8 and says so", async () => {
+      const { text, creates } = await rc({ cl_code_country: "USA" }, US, 7, {}, "9");
+      expect(creates[0]![0].items[0]!.reversed_vat_id).toBe(8);
+      expect(success(text).warnings).toEqual(expect.arrayContaining(["Item 1: reversed_vat_id 7 is written as 8 (vat_rate_dropdown 9 keeps the reduced rate)."]));
+    });
+
+    it("canonical 2/8 at dropdown 0 and several lines are checked as written", async () => {
+      expect(failure((await rc({ cl_code_country: "USA" }, US, 2)).text))
+        .toMatchObject({ reverse_charge_mismatches: [{ given_reversed_vat_id: 2, suggested_reversed_vat_id: 8 }] });
+      expect((await rc({ cl_code_country: "USA" }, US, 8)).creates).toHaveLength(1);
+      const several = await run({ lines: [...RC_HEAD, US, "Total 200.00 EUR"], items: [rcItem(7, "9"), rcItem(1, "9")],
+        supplier: { cl_code_country: "USA" }, args: { vat_price: 0, gross_price: 200 } });
+      expect(failure(several.text)).toMatchObject({ reverse_charge_mismatches: [{ item: 2, given_reversed_vat_id: 1, effective_reversed_vat_id: 2, suggested_reversed_vat_id: 8 }] });
+    });
+  });
+
+  describe("M6: the document check compares the totals that would be written, with their sign", () => {
+    it.each([
+      ["both headers omitted", {}],
+      ["gross omitted", { vat_price: 48 }],
+      ["VAT omitted", { gross_price: 248 }],
+      ["both explicit", { gross_price: 248, vat_price: 48 }],
+    ])("a stale 200 net with %s is refused on gross and VAT before any write", async (_label, args) => {
+      const { text, creates } = await run({ lines: DOMESTIC, items: [domesticItem(200)], args });
+      expect(failure(text)).toMatchObject({ category: "document_field_mismatch", mutation_occurred: false,
+        document_mismatches: [{ field: "gross_price", given: 248, document: 124 }, { field: "vat_price", given: 48, document: 24 }] });
+      if (!("gross_price" in args)) expect(failure(text).error).toContain("gross_price given 248 (computed from the items)");
+      expect(creates).toHaveLength(0);
+    });
+
+    it("acknowledging gross alone leaves VAT refused; both names lift both", async () => {
+      const gross = await run({ lines: DOMESTIC, items: [domesticItem(200)], args: { acknowledged_document_mismatches: ["gross_price"] } });
+      expect(failure(gross.text).document_mismatches!.map(m => m.field)).toEqual(["vat_price"]);
+      expect(gross.creates).toHaveLength(0);
+      const both = await run({ lines: DOMESTIC, items: [domesticItem(200)], args: { acknowledged_document_mismatches: ["gross_price", "vat_price"] } });
+      expect(both.creates).toHaveLength(1);
+    });
+
+    it("matching items with omitted headers create the document's totals", async () => {
+      const { creates, response } = await run({ lines: DOMESTIC, items: [domesticItem(100)] });
+      expect(response.isError).not.toBe(true);
+      expect(creates).toHaveLength(1);
+    });
+
+    it("a negative invoice against a positive document is refused on both totals", async () => {
+      const { text, creates } = await run({ lines: DOMESTIC, items: [domesticItem(-100)], args: { gross_price: -124, vat_price: -24 } });
+      expect(failure(text).document_mismatches!.map(m => m.field)).toEqual(["gross_price", "vat_price"]);
+      expect(creates).toHaveLength(0);
+    });
+
+    it("an unsigned credit note can still be booked with negative totals", async () => {
+      const { creates } = await run({ lines: ["Credit note", ...DOMESTIC], items: [domesticItem(-100)], args: { gross_price: -124, vat_price: -24 } });
+      expect(creates).toHaveLength(1);
+    });
+  });
+
+  describe("N6: cut invoice numbers warn, payment dates do not decide", () => {
+    const SPLIT = ["Cloud Inc", "Invoice no CLOUD-2026-03-", "123456789", "Invoice date 20.03.2026", "Net 100.00", "VAT 24.00", "Total 124.00 EUR"];
+    it.each(["CLOUD-2026-03-123456789", "CLOUD-2026-03-"])("number %s split over a line break is created with a warning to check the full number", async invoice_number => {
+      const { text, creates } = await run({ lines: SPLIT, items: [domesticItem(100)], args: { invoice_number, gross_price: 124, vat_price: 24 } });
+      expect(creates).toHaveLength(1);
+      expect(success(text).warnings).toEqual(expect.arrayContaining([expect.stringContaining("Check the full invoice number")]));
+    });
+
+    const US = ["Cloud Inc", "Invoice no AB1234", "Invoice date March 20th, 2026", "Date paid March 24, 2026", "Net 100.00", "VAT 24.00", "Total 124.00 EUR"];
+    it("the ordinal invoice date passes without an override, in either label order", async () => {
+      for (const lines of [US, [US[0]!, US[1]!, US[3]!, US[2]!, ...US.slice(4)]]) {
+        const { text, creates } = await run({ lines, items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+        expect(creates).toHaveLength(1);
+        expect(success(text).warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("payment date")]));
+      }
+    });
+
+    it("the payment date is created with a warning naming the document's invoice date", async () => {
+      const { text, creates } = await run({ lines: US, items: [domesticItem(100)],
+        args: { invoice_date: "2026-03-24", journal_date: "2026-03-24", gross_price: 124, vat_price: 24 } });
+      expect(creates).toHaveLength(1);
+      expect(success(text).warnings).toEqual(expect.arrayContaining([expect.stringMatching(/2026-03-24 is printed on the document only as the payment date.*reads 2026-03-20/)]));
+    });
+
+    it("a date printed nowhere is still refused; US slash and timestamp dates still pass", async () => {
+      const wrong = await run({ lines: US, items: [domesticItem(100)], args: { invoice_date: "2026-03-21", journal_date: "2026-03-21", gross_price: 124, vat_price: 24 } });
+      expect(failure(wrong.text).document_mismatches!.map(m => m.field)).toEqual(["invoice_date"]);
+      for (const dateLine of ["Invoice date 03/20/2026", "Invoice date 2026-03-20T13:00"]) {
+        const ok = await run({ lines: ["Cloud Inc", "Invoice no AB1234", dateLine, "Net 100.00", "VAT 24.00", "Total 124.00 EUR"], items: [domesticItem(100)], args: { gross_price: 124, vat_price: 24 } });
+        expect(ok.creates, dateLine).toHaveLength(1);
+      }
     });
   });
 });

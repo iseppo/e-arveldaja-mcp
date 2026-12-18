@@ -1,6 +1,9 @@
 import { reverseChargeSuggestion } from "../reverse-charge.js";
 import type { SupplierFacts } from "../limited-vat.js";
-import { printedAmountValues, printedDateValues, type ExtractedReceiptFields } from "../tools/receipt-extraction.js";
+import { CREDIT_WORDS } from "../document-reading-check.js";
+import { creditWordHits } from "../document-reading-tokens.js";
+import { wrapUntrustedOcr } from "../mcp-json.js";
+import { paymentOnlyDateValues, printedAmountValues, printedDateValues, type ExtractedReceiptFields } from "../tools/receipt-extraction.js";
 
 /**
  * Checks for `create_purchase_invoice_from_pdf` called with caller-typed
@@ -12,33 +15,63 @@ import { printedAmountValues, printedDateValues, type ExtractedReceiptFields } f
 export interface ReverseChargeRowMismatch {
   /** 1-based item position in the caller's items. */
   item: number;
+  /** The option the caller sent. */
   given_reversed_vat_id: number;
+  /** The option that would be written (the legacy 9% rate moves 1 → 2 and 7 → 8); present only when it differs. */
+  effective_reversed_vat_id?: number;
   suggested_reversed_vat_id: number;
   reason: string;
 }
 
 /**
+ * The VAT numbers on the document that the KMD-row region may use: every
+ * number attributable to the supplier (own numbers excluded at extraction), never a
+ * number read only from the buyer section.
+ */
+export function attributableSupplierVatNumbers(extracted: ExtractedReceiptFields | undefined): string[] {
+  if (!extracted) return [];
+  if (extracted.supplier_vat_candidates && extracted.supplier_vat_candidates.length > 0) return extracted.supplier_vat_candidates;
+  return extracted.supplier_vat_no && extracted.vat_no_rationale !== "buyer_section_only" ? [extracted.supplier_vat_no] : [];
+}
+
+/**
  * Items whose reverse-charge option disagrees with the supplier region the
  * suggestion paths use (EU → 1/2/3, KMD row 6; non-EU → 7/8/9, KMD row 7).
- * An unknown region never disagrees; its note is returned for the caller.
+ * `items` are the rows exactly as they will be written (after the purchase VAT
+ * defaults); `givenItems`, the caller's rows in the same order, name what the
+ * caller sent when the defaults changed the option. An unknown region never
+ * disagrees; its note is returned for the caller, as is a note for every
+ * option the defaults changed.
  */
 export function reverseChargeRowCheck(
-  items: ReadonlyArray<{ reversed_vat_id?: unknown }>,
+  items: ReadonlyArray<{ reversed_vat_id?: number | null }>,
   supplier: SupplierFacts | null | undefined,
-  documentVatNo: string | undefined,
+  documentVatNos: string | readonly string[] | undefined,
+  givenItems: ReadonlyArray<{ reversed_vat_id?: number | null }> = items,
 ): { mismatches: ReverseChargeRowMismatch[]; notes: string[] } {
   const mismatches: ReverseChargeRowMismatch[] = [];
   const notes = new Set<string>();
   items.forEach((item, index) => {
-    if (item.reversed_vat_id === undefined || item.reversed_vat_id === null || item.reversed_vat_id === "") return;
-    const given = Number(item.reversed_vat_id);
-    if (!Number.isInteger(given)) return;
-    const suggestion = reverseChargeSuggestion(given, supplier, documentVatNo);
-    if (suggestion.id !== given) {
-      mismatches.push({ item: index + 1, given_reversed_vat_id: given, suggested_reversed_vat_id: suggestion.id, reason: suggestion.note });
-    } else if (suggestion.note.includes("region is unknown")) {
-      notes.add(suggestion.note);
+    const effective = item.reversed_vat_id;
+    if (effective === undefined || effective === null) return;
+    const given = givenItems[index]?.reversed_vat_id ?? effective;
+    const changed = given !== effective
+      ? `reversed_vat_id ${given} is written as ${effective} (vat_rate_dropdown 9 keeps the reduced rate)`
+      : undefined;
+    const documentVatList = typeof documentVatNos === "string" ? [documentVatNos] : documentVatNos ?? [];
+    const suggestion = reverseChargeSuggestion(effective, supplier, documentVatList);
+    if (suggestion.id !== effective) {
+      const several = documentVatList.length > 1
+        ? ` The document shows the supplier VAT numbers ${documentVatList.join(", ")}; an EU number decides — if the supplier's other registration applies, the owner confirms the given row.`
+        : "";
+      mismatches.push({
+        item: index + 1, given_reversed_vat_id: given, ...(changed ? { effective_reversed_vat_id: effective } : {}),
+        suggested_reversed_vat_id: suggestion.id, reason: `${changed ? `${changed}. ` : ""}${suggestion.note}${several}`,
+      });
+      return;
     }
+    if (changed) notes.add(`Item ${index + 1}: ${changed}.`);
+    if (suggestion.note.includes("region is unknown")) notes.add(suggestion.note);
   });
   return { mismatches, notes: [...notes] };
 }
@@ -53,7 +86,17 @@ export interface DocumentFieldMismatch {
   document: string | number;
 }
 
-const sameAmount = (a: number, b: number) => Math.abs(Math.abs(a) - Math.abs(b)) < 0.005;
+const sameSignedAmount = (a: number, b: number) => Math.abs(a - b) < 0.005;
+const sameMagnitude = (a: number, b: number) => sameSignedAmount(Math.abs(a), Math.abs(b));
+
+/** A printed invoice number cut at a line break after a delimiter ("Invoice no CLOUD-2026-03-" / "123456789"). */
+function invoiceNumberCutAtLineBreak(read: string, text: string): boolean {
+  const core = read.replace(/[-/._]+$/, "").toUpperCase();
+  return core !== "" && text.split(/\r?\n/).some(line => {
+    const trimmed = line.trimEnd();
+    return /[-/._]$/.test(trimmed) && trimmed.replace(/[-/._]+$/, "").toUpperCase().endsWith(core);
+  });
+}
 
 /** Upper-case letters and digits only; I/L → 1, O → 0, S → 5 (owner rule: such glyph slips never refuse). */
 function foldInvoiceNumber(value: string): string {
@@ -75,7 +118,14 @@ function withinOneEdit(a: string, b: string): boolean {
  * server's reading has a confident value, it differs, and the caller's value
  * is printed nowhere in the document text. Anything less (no reading, a held
  * reading, a value printed elsewhere, an OCR document, a one-glyph invoice
- * number difference) is no mismatch.
+ * number difference, a number cut at a line break, a date read only from a
+ * payment-date line) is no mismatch.
+ *
+ * `given` carries the effective totals (the caller's headers, else the totals
+ * the items produce). Amounts keep their sign: a negative total against a
+ * document without a credit word is a mismatch unless that negative amount is
+ * printed; on a credit note (a credit word) only the magnitude counts, so an
+ * unsigned credit note can be booked with negative totals.
  */
 export function documentFieldMismatches(
   extracted: ExtractedReceiptFields,
@@ -86,8 +136,11 @@ export function documentFieldMismatches(
   if (options.ocrDominant) return [];
   const mismatches: DocumentFieldMismatch[] = [];
   const amountsTrusted = !extracted.total_gross_conflict && (extracted.amount_consistency_issues?.length ?? 0) === 0;
+  const creditDocument = creditWordHits(text.split(/\r?\n/).map((line, index) => ({ id: String(index), text: line })), CREDIT_WORDS).length > 0;
+  const sameAmount = creditDocument ? sameMagnitude : sameSignedAmount;
   let printedAmounts: number[] | undefined;
-  const amountPrinted = (value: number) => (printedAmounts ??= printedAmountValues(text)).some(amount => sameAmount(amount, value));
+  const amountPrinted = (value: number) => (printedAmounts ??= printedAmountValues(text, { signed: !creditDocument }))
+    .some(amount => sameAmount(amount, value));
 
   if (amountsTrusted && given.gross_price !== undefined && extracted.total_gross !== undefined &&
     !sameAmount(given.gross_price, extracted.total_gross) && !amountPrinted(given.gross_price)) {
@@ -102,7 +155,8 @@ export function documentFieldMismatches(
 
   const read = extracted.invoice_number?.trim();
   const givenNumber = given.invoice_number?.trim();
-  if (givenNumber && read && !/^AUTO-/i.test(read) && extracted.invoice_number_ambiguous !== true) {
+  if (givenNumber && read && !/^AUTO-/i.test(read) && extracted.invoice_number_ambiguous !== true &&
+    !invoiceNumberCutAtLineBreak(read, text)) {
     const foldedGiven = foldInvoiceNumber(givenNumber);
     const foldedRead = foldInvoiceNumber(read);
     const printed = foldedGiven.length > 0 && text.split(/\r?\n/).some(line => foldInvoiceNumber(line).includes(foldedGiven));
@@ -113,8 +167,36 @@ export function documentFieldMismatches(
 
   if (given.invoice_date && extracted.invoice_date && extracted.invoice_date_unlabelled !== true &&
     extracted.invoice_date_ambiguous !== true && given.invoice_date !== extracted.invoice_date &&
+    !paymentOnlyDateValues(text).has(extracted.invoice_date) &&
     !printedDateValues(text).has(given.invoice_date)) {
     mismatches.push({ field: "invoice_date", given: given.invoice_date, document: extracted.invoice_date });
   }
   return mismatches;
+}
+
+/**
+ * Warnings for the owner where the document check cannot decide: an invoice
+ * number printed cut at a line break after a delimiter (the full number is
+ * not read; owner decision 2026-12-17: warn, never join lines), and an
+ * invoice date that the document prints only as its payment date.
+ */
+export function documentFieldWarnings(
+  extracted: ExtractedReceiptFields,
+  text: string,
+  given: { invoice_number?: string; invoice_date?: string },
+  options: { ocrDominant: boolean },
+): string[] {
+  if (options.ocrDominant) return [];
+  const warnings: string[] = [];
+  const read = extracted.invoice_number?.trim();
+  if (read && !/^AUTO-/i.test(read) && invoiceNumberCutAtLineBreak(read, text)) {
+    warnings.push(`The document prints the invoice number ${wrapUntrustedOcr(read) ?? ""} ending with a delimiter at a line break, so the server could not read the full number. Check the full invoice number on the document before booking (given: "${given.invoice_number ?? ""}").`);
+  }
+  const paymentOnly = paymentOnlyDateValues(text);
+  if (given.invoice_date && paymentOnly.has(given.invoice_date)) {
+    const issued = extracted.invoice_date && extracted.invoice_date !== given.invoice_date && !paymentOnly.has(extracted.invoice_date)
+      ? ` The document's invoice date reads ${extracted.invoice_date}.` : "";
+    warnings.push(`invoice_date ${given.invoice_date} is printed on the document only as the payment date (e.g. "Date paid"), not as the invoice date.${issued} Verify the invoice date before booking.`);
+  }
+  return warnings;
 }

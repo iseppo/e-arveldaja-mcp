@@ -46,12 +46,14 @@ import { COLUMN_MARK, LEADER_RUN_RE, lineCells, lostValueLeaders } from "../docu
 const WEEKDAY_PREFIX_SOURCE =
   String.raw`(?:(?:esmaspäev|teisipäev|kolmapäev|neljapäev|reede|laupäev|pühapäev|monday|tuesday|wednesday|thursday|friday|saturday|sunday),\s*)?`;
 const TEXTUAL_MONTH_SOURCE = String.raw`[A-Za-zÀ-ž]{3,12}`;
+// English ordinal days ("March 20th, 2026", "20th March 2026") are read as the plain day.
+const ORDINAL_SUFFIX_SOURCE = String.raw`(?:st|nd|rd|th)?`;
 const DATE_VALUE_SOURCE =
-  String.raw`(?:\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{2,4}|\d{1,2}\.?\s+` +
+  String.raw`(?:\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{2,4}|\d{1,2}` + ORDINAL_SUFFIX_SOURCE + String.raw`\.?\s+` +
   TEXTUAL_MONTH_SOURCE +
   String.raw`\s+\d{4}|` +
   TEXTUAL_MONTH_SOURCE +
-  String.raw`\s+\d{1,2},?\s+\d{4})`;
+  String.raw`\s+\d{1,2}` + ORDINAL_SUFFIX_SOURCE + String.raw`,?\s+\d{4})`;
 
 // "kokku" must not match "kokkuvõte" (summary / billing-period heading).
 // "Brutosumma", "Arve summa", "Tasumiseks" and "Tasumisele kuulub" label the
@@ -315,6 +317,8 @@ export interface ExtractedReceiptFields {
   supplier_from_footer_block?: boolean;
   /** Two or more different labelled supplier registry codes / VAT numbers compete; the chosen one has no positional proof. */
   supplier_identifier_ambiguous?: boolean;
+  /** Two or more VAT numbers attributable to the supplier (own and buyer-side ones left out); the KMD-row region reads them. */
+  supplier_vat_candidates?: string[];
   /** No invoice-date or due-date label matched: the dates are the first dates on the page. */
   invoice_date_unlabelled?: boolean;
   /** E-M3: the invoice date is a slash date that could be month-first (both parts ≤ 12, differ, order not proven). */
@@ -1336,7 +1340,8 @@ function detectUnsupportedCurrencyCode(
 export function normalizeDate(raw: string): string | undefined {
   const trimmed = raw
     .trim()
-    .replace(/^(?:esmaspäev|teisipäev|kolmapäev|neljapäev|reede|laupäev|pühapäev|monday|tuesday|wednesday|thursday|friday|saturday|sunday),\s*/i, "");
+    .replace(/^(?:esmaspäev|teisipäev|kolmapäev|neljapäev|reede|laupäev|pühapäev|monday|tuesday|wednesday|thursday|friday|saturday|sunday),\s*/i, "")
+    .replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/i, "$1");
 
   const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
   if (iso) {
@@ -2601,7 +2606,7 @@ export function computeMinOcrConfidence(textItems: readonly LayoutTextItem[] | u
 export function extractPdfIdentifiers(
   text: string,
   options?: ExtractReceiptFieldsOptions,
-): Pick<ExtractedReceiptFields, "supplier_reg_code" | "supplier_vat_no" | "supplier_iban" | "ref_number" | "all_vat_candidates" | "all_reg_code_candidates" | "reg_code_rationale" | "vat_no_rationale" | "rejected_candidates" | "supplier_identifier_ambiguous"> {
+): Pick<ExtractedReceiptFields, "supplier_reg_code" | "supplier_vat_no" | "supplier_iban" | "ref_number" | "all_vat_candidates" | "all_reg_code_candidates" | "reg_code_rationale" | "vat_no_rationale" | "rejected_candidates" | "supplier_identifier_ambiguous" | "supplier_vat_candidates"> {
   const ids = extractIdentifiers(text, {
     excludeVat: options?.ownCompanyVat,
     excludeRegCode: options?.ownCompanyRegistryCode,
@@ -2619,6 +2624,7 @@ export function extractPdfIdentifiers(
     ...(ids.vat_no_rationale ? { vat_no_rationale: ids.vat_no_rationale } : {}),
     rejected_candidates: ids.rejected_candidates,
     ...(ids.supplier_identifier_ambiguous ? { supplier_identifier_ambiguous: true } : {}),
+    ...(ids.supplier_vat_candidates ? { supplier_vat_candidates: ids.supplier_vat_candidates } : {}),
   };
 }
 
@@ -3677,9 +3683,25 @@ export function printedDateValues(text: string): Set<string> {
   return dates;
 }
 
-/** Every amount printed on any line of the text (absolute values; a check "is this amount printed?"). */
-export function printedAmountValues(text: string): number[] {
-  return [...new Set(text.split(/\r?\n/).flatMap(line => extractAmountsFromLine(line, text, { includeZero: true }).map(Math.abs)))];
+/**
+ * Every amount printed on any line of the text (a check "is this amount printed?"): absolute
+ * values, or with `signed` each amount with the sign it is printed with.
+ */
+export function printedAmountValues(text: string, options: { signed?: boolean } = {}): number[] {
+  return [...new Set(text.split(/\r?\n/).flatMap(line => extractAmountsFromLine(line, text, { includeZero: true })
+    .map(amount => options.signed === true ? amount : Math.abs(amount))))];
+}
+
+// A payment-date label ("Date paid", "Paid on", "Makstud"): its date is when the invoice was paid, not issued.
+const PAYMENT_DATE_LINE_RE =
+  /(?<![\p{L}\d])(?:date\s*paid|paid(?:\s*on)?|payment\s*date|makstud|tasutud|maksekuupäev|makse\s*kuupäev|tasumise\s*kuupäev|tasumiskuupäev)(?![\p{L}\d])/iu;
+
+/** Dates printed only on payment-date lines ("Date paid March 24, 2026"), in ISO form. */
+export function paymentOnlyDateValues(text: string): Set<string> {
+  const lines = text.split(/\r?\n/);
+  const elsewhere = printedDateValues(lines.filter(line => !PAYMENT_DATE_LINE_RE.test(line)).join("\n"));
+  const paid = printedDateValues(lines.filter(line => PAYMENT_DATE_LINE_RE.test(line)).join("\n"));
+  return new Set([...paid].filter(date => !elsewhere.has(date)));
 }
 
 function normalizeProvenanceSearchValue(value: string): string {

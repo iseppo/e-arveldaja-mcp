@@ -1623,3 +1623,38 @@ describe("extractIdentifiers — competing labelled supplier ids (supplier_ident
     expect(vat.supplier_identifier_ambiguous).toBe(true);
   });
 });
+
+describe("supplier VAT labels and attributable candidates (Astra high M4)", () => {
+  const head = "Cloud Inc\nInvoice no AB1234\nInvoice date 20.03.2026\n";
+  it.each([
+    ["VAT ID: IE1234567T", "IE1234567T"],
+    ["VAT-ID IE1234567T", "IE1234567T"],
+    ["VAT no. IE 1234567T", "IE1234567T"],
+    ["VAT: IE1234567T", "IE1234567T"],
+    ["VAT: GR123456789", "GR123456789"],
+  ])("reads %s", (line, expected) => {
+    expect(extractIdentifiers(`${head}${line}\nTotal 100.00 EUR`, { excludeVat: "EE123456789" }).vat_no).toBe(expected);
+  });
+
+  it("a spaced form needs a known country prefix; ordinary words are not VAT numbers", () => {
+    expect(extractIdentifiers(`${head}VAT no. is 1234567\nTotal 100.00 EUR`).vat_no).toBeUndefined();
+    expect(extractIdentifiers(`${head}VAT 24% 100.00\nTotal 124.00 EUR`).vat_no).toBeUndefined();
+  });
+
+  it("lists every supplier-side number when there are two, in either order; the identity hold stays", () => {
+    for (const lines of ["VAT: GB123456789\nEU VAT: IE1234567T", "EU VAT: IE1234567T\nVAT: GB123456789"]) {
+      const ids = extractIdentifiers(`${head}${lines}\nTotal 100.00 EUR`, { excludeVat: "EE123456789" });
+      expect(new Set(ids.supplier_vat_candidates)).toEqual(new Set(["GB123456789", "IE1234567T"]));
+      expect(ids.supplier_identifier_ambiguous).toBe(true);
+    }
+  });
+
+  it("own and buyer-section numbers are never supplier candidates; one number lists none", () => {
+    const own = extractIdentifiers(`${head}VAT: IE1234567T\nVAT: EE100931558\nTotal 100.00 EUR`, { excludeVat: "EE100931558" });
+    expect(own.supplier_vat_candidates).toBeUndefined();
+    expect(own.vat_no).toBe("IE1234567T");
+    const buyer = extractIdentifiers(`${head}VAT: GB123456789\nBill to: Testija OÜ\nVAT: IE1234567T\nTotal 100.00 EUR`);
+    expect(buyer.vat_no).toBe("GB123456789");
+    expect(buyer.supplier_vat_candidates).toBeUndefined();
+  });
+});
