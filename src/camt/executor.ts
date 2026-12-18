@@ -1070,6 +1070,9 @@ export async function executeCamtImport(
  */
 export const CAMT_RECHECK_MARGIN_DAYS = 35;
 
+/** Astra r2 B2: a whole re-read did not list a record a window read of the run had listed. */
+const CAMT_LEDGER_READS_DISAGREE = "ledger_reads_disagree";
+
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 function shiftIsoDay(day: string, days: number): string {
   const shifted = new Date(toUtcDay(day) + days * 86_400_000);
@@ -1117,6 +1120,7 @@ const CAMT_STOP_REASONS: Readonly<Record<string, string>> = {
   journal_coverage_appeared: "A journal that may book this movement appeared after the preview.",
   camt_lossy_identity_ambiguous: "Another statement row now shares this movement's shortened identity.",
   journal_snapshot_unavailable: "The journals could not be read before this write.",
+  [CAMT_LEDGER_READS_DISAGREE]: "The whole ledger read before this write did not list a row or journal the date-range read had just listed: the lists disagree, so the closing balance cannot rule out a replay. Nothing was written for this row; run a fresh dry run.",
   camt_bank_account_unresolved: "The bank account of the dimension could not be resolved before this write.",
   preparation_failed: "The check before this write failed.",
   mutation_outcome_unknown: "The create was sent but ended without a confirmed outcome: the row may exist. Do not create it by hand. No created id came back, so the days within the settlement window stay held for the rest of this server session, even once a matching row is listed; check the ledger and settle it before a new session and a fresh dry run.",
@@ -1290,6 +1294,18 @@ async function executeLockedCamtImport(
   /** The latest journal read of the re-check (whole read merged with the window), for the balance gate. */
   let latestJournals: readonly Journal[] | undefined;
   /**
+   * Astra r2 B2: the ids a window read of this run listed. The merged reads
+   * become the run's whole read after every refresh, so a lagging whole list
+   * cannot drop a record a window read saw; a whole read that does not list
+   * one stops the write (the lists disagree).
+   */
+  const windowSeenTransactionIds = new Set<number>();
+  const windowSeenJournalIds = new Set<number>();
+  const unlistedWindowSeen = (seen: ReadonlySet<number>, fresh: readonly { id?: number }[], own: ReadonlySet<number | undefined> = new Set()) => {
+    const freshIds = new Set(fresh.map(record => record.id));
+    return [...seen].some(id => !freshIds.has(id) && !own.has(id));
+  };
+  /**
    * `whole` (Astra high B2): read the whole ledger and journal lists again,
    * not only the window, and make them the run's whole read. Used before a
    * create that relies on the closing balance to rule out a replay: a row
@@ -1301,12 +1317,22 @@ async function executeLockedCamtImport(
     api.transactions.invalidateListCache();
     // O-S4: within the statement window a fresh read; outside it the run's
     // whole read (no row of it can match or hold a statement row).
-    const listed = (recheckWindow !== undefined && wholeReads.ledger !== undefined
-      ? whole
-        ? mergeRecheckWindow(wholeReads.ledger, await api.transactions.listAll(), () => true)
-        : mergeRecheckWindow(wholeReads.ledger, await api.transactions.listAll(recheckWindow), row => inRecheckWindow(row.date))
-      : await api.transactions.listAll()).filter(isNonVoidTransaction);
-    if (whole && wholeReads.ledger !== undefined) wholeReads.ledger = listed;
+    let merged: Transaction[];
+    if (recheckWindow !== undefined && wholeReads.ledger !== undefined) {
+      const fresh = whole ? await api.transactions.listAll() : await api.transactions.listAll(recheckWindow);
+      if (whole) {
+        if (unlistedWindowSeen(windowSeenTransactionIds, fresh, new Set(createdThisRun.map(row => row.id)))) {
+          return { error_code: CAMT_LEDGER_READS_DISAGREE };
+        }
+      } else {
+        for (const row of fresh) if (row.id !== undefined && inRecheckWindow(row.date)) windowSeenTransactionIds.add(row.id);
+      }
+      merged = mergeRecheckWindow(wholeReads.ledger, fresh, whole ? () => true : row => inRecheckWindow(row.date));
+      wholeReads.ledger = merged;
+    } else {
+      merged = await api.transactions.listAll();
+    }
+    const listed = merged.filter(isNonVoidTransaction);
     latestListed = listed;
     const listedIds = new Set(listed.map(row => row.id));
     // A create without a usable id (-1) is listed when a row of its payload
@@ -1343,23 +1369,28 @@ async function executeLockedCamtImport(
     const partial = new Set(entries.filter((_, index) => partialFresh.has(freshEntries[index]!)));
     api.journals.invalidateListCache();
     let snapshot: CamtJournalSnapshot;
+    let journalsDisagree = false;
     try {
       // Read after the transactions (the balance gate's order, O-S2).
       const wholeJournals = wholeReads.journals;
       snapshot = await loadCamtJournalSnapshot(
         api, accountsDimensionsId, projection.descriptors.some(descriptor => descriptor.counterparty_iban_omitted === true),
         recheckWindow !== undefined && wholeJournals !== undefined
-          ? whole
-            ? async () => mergeRecheckWindow(wholeJournals, await api.journals.listAllWithPostings(), () => true)
-            : async () => mergeRecheckWindow(wholeJournals, await api.journals.listAllWithPostings(recheckWindow), journal => inRecheckWindow(journal.effective_date))
+          ? async () => {
+            const fresh = whole ? await api.journals.listAllWithPostings() : await api.journals.listAllWithPostings(recheckWindow);
+            if (whole) journalsDisagree = unlistedWindowSeen(windowSeenJournalIds, fresh);
+            else for (const journal of fresh) if (journal.id !== undefined && inRecheckWindow(journal.effective_date)) windowSeenJournalIds.add(journal.id);
+            return mergeRecheckWindow(wholeJournals, fresh, whole ? () => true : journal => inRecheckWindow(journal.effective_date));
+          }
           : undefined,
       );
       latestJournals = snapshot.journals;
-      if (whole && wholeJournals !== undefined) wholeReads.journals = snapshot.journals;
+      if (wholeJournals !== undefined) wholeReads.journals = snapshot.journals;
     } catch (error) {
       if (error instanceof CamtJournalSnapshotError) return { error_code: error.code };
       throw error;
     }
+    if (journalsDisagree) return { error_code: CAMT_LEDGER_READS_DISAGREE };
     const coverageContext = buildCamtJournalCoverageContext({
       snapshot,
       dimensionId: accountsDimensionsId,
@@ -1580,7 +1611,22 @@ async function executeLockedCamtImport(
     dateTo,
   ), projection);
 
-  // provisional_row_ids: report as created only the listed rows this run wrote.
+  const unwritten = camtUnwrittenRows(projection.descriptors, executionReport, stopReasons);
+  // provisional_row_ids: report as created only the listed rows this run wrote,
+  // and each other listed row by what happened to its command (astra r2 N3).
+  const unwrittenStatus = new Map(unwritten.flatMap(row => row.bank_reference !== undefined ? [[row.bank_reference, row.status] as const] : []));
+  const optInNotCreatedReason = (reference: string): string => {
+    switch (unwrittenStatus.get(reference)) {
+      case "indeterminate":
+        return `${reference} was listed in provisional_row_ids and approved; its create was sent but the outcome is unknown: the row may exist. Do not create it by hand; check the ledger before a new session and a fresh dry run.`;
+      case "not_attempted":
+        return `${reference} was listed in provisional_row_ids and approved but this run did not send it (not attempted): nothing was written for it.`;
+      case "failed":
+        return `${reference} was listed in provisional_row_ids and approved but this run did not create it: a check stopped it or the API rejected it, and nothing was written for it.`;
+      default:
+        return `${reference} was listed in provisional_row_ids and approved but is not among the rows this run created; see the execution report.`;
+    }
+  };
   const optIn = projection.statementMetadata.provisional_row_opt_in;
   const writtenOptIn = createdIndices.map(index => projection.descriptors[index]!)
     .filter(descriptor => isProvisionalOptInCreate(descriptor, loaded)).map(descriptor => descriptor.entry.bank_reference!);
@@ -1595,7 +1641,7 @@ async function executeLockedCamtImport(
           ...optIn.held,
           ...(optIn.created ?? []).filter(reference => !writtenOptIn.includes(reference)).map(reference => ({
             bank_reference: reference,
-            reason: `${reference} was listed in provisional_row_ids and approved but this run did not create it (not created, outcome unknown or not attempted); see the execution report.`,
+            reason: optInNotCreatedReason(reference),
           })),
         ],
       },
@@ -1612,7 +1658,7 @@ async function executeLockedCamtImport(
       errorCount: projection.descriptors.length - completedIndices.size,
       workflowArgs: {},
       executionReport,
-      unwritten: camtUnwrittenRows(projection.descriptors, executionReport, stopReasons),
+      unwritten,
       ...(statementBalanceCheck ? { statementBalanceCheck } : {}),
     },
   };

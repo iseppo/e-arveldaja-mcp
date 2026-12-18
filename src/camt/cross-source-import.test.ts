@@ -28,6 +28,7 @@ import {
 } from "../__fixtures__/lhv-statement.js";
 import { todayInTallinn } from "../local-date.js";
 import { runWithToolProfile } from "../tool-profile.js";
+import { registerProcessBankInputTool } from "../guided/process-bank-input.js";
 import { preflightLhvStatementJson } from "../lhv/statement-adapter.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { preflightCamt053Xml } from "./parser.js";
@@ -324,6 +325,47 @@ describe("two identical payments on one day (owner run 2026-12-17, O-S1)", () =>
       const again = await env.importOnce(env.lhvOf(PERIOD_10_11, A, B), PERIOD_10_11);
       expect(again.created).toBe(1);
       expect(env.ledger.map(row => row.amount)).toEqual([100, 100]);
+    });
+
+    // Astra r2 B1: 502 came in from a CAMT file as one entry BANK123 on 11 March
+    // split into legs of €40 and €60 (l=0/2, l=1/2; #9002, #9003).
+    const prepareSplit = async (legAmounts: readonly string[], bankMovement: CrossSourceMovement) => {
+      const env = setup();
+      expect((await env.importOnce(env.lhvOf(DAY_10, A), DAY_10)).created).toBe(1);
+      resetPendingCamtWritesForTests();
+      const camt = setup();
+      const total = legAmounts.reduce((sum, amount) => sum + Math.round(Number(amount) * 100), 0);
+      const split = {
+        ...movementAsCamtEntry(B), amount: (total / 100).toFixed(2), ref: "BANK123", date: PERIOD_10_11.to, dtime: undefined,
+        legs: legAmounts.map(amount => ({ amount, text: "Subscription", counterparty: BUYER })),
+      };
+      expect((await camt.importOnce(camt.camtFor([split], split.date, split.date, [bankMovement]))).created).toBe(legAmounts.length);
+      for (const row of camt.ledger) env.land(row);
+      resetPendingCamtWritesForTests();
+      return env;
+    };
+
+    it("a complete signed split of the twin's amount holds it, naming both legs; nothing is created (astra r2 B1)", async () => {
+      const env = await prepareSplit(["40.00", "60.00"], B);
+      env.record([missingOpening]);
+      const again = await env.importOnce(env.lhvOf(PERIOD_10_11, A, B), PERIOD_10_11);
+      expect(again.created).toBe(0);
+      expect(env.ledger.map(row => row.id)).toEqual([9001, 9002, 9003]);
+      expect(again.skipped.map(row => [lhvRef(row), row.skip_code, row.duplicate_transaction_ids])).toEqual([
+        ["LHVT501", undefined, [9001]],
+        ["LHVT502", "cross_source_ambiguous", [9002, 9003]],
+      ]);
+      expect(again.skipped[1]!.reason).toMatch(/9002/);
+      expect(again.skipped[1]!.reason).toMatch(/9003/);
+    });
+
+    it("near-neighbour: a split of another amount (a separate €90 receipt) is no twin veto; the twin is created when the books reconcile", async () => {
+      const separate: CrossSourceMovement = { ...A, id: 503, amount: 90, dtime: "2026-03-11T08:00:00Z" };
+      const env = await prepareSplit(["40.00", "50.00"], separate);
+      const again = await env.importOnce(env.lhvOf(PERIOD_10_11, A, B, separate), PERIOD_10_11);
+      expect(again.created).toBe(1);
+      expect(again.skipped.find(row => lhvRef(row) === "LHVT502")).toBeUndefined();
+      expect(env.ledger.map(row => row.amount)).toEqual([100, 40, 50, 100]);
     });
 
     it("near-neighbour: a CAMT row one cent off is no twin veto; the strict balance gate still stops the create", async () => {
@@ -1378,6 +1420,52 @@ describe("pre-write re-check and pending writes (§3.6, §3.10)", () => {
       expect((result.execution.errors as unknown as Array<Record<string, unknown>>).map(row => row.code)).toEqual(["cross_source_balance_gate"]);
     });
 
+    it.each([
+      ["transactions", "ledger_reads_disagree"],
+      ["journals", "ledger_reads_disagree"],
+      ["none", "cross_source_balance_gate"],
+    ] as const)("a record only the window read has seen is not dropped by a lagging whole re-read (astra r2 B2, whole read lags: %s)", async (lag, code) => {
+      // The receipt is already booked from a CAMT file dated 11 March (#9001),
+      // but the unfiltered lists lag: the preview and the run's first whole
+      // read do not list it. The locked date-range read does; the whole
+      // re-read before the create may miss it (or a journal) once more.
+      const env = setup();
+      const other = setup();
+      await other.importOnce(other.camtOf({ ...B, dtime: "2026-03-11T00:00:05Z" }));
+      resetPendingCamtWritesForTests();
+      env.land(other.ledger[0]!);
+      const real = env.api.transactions.listAll.getMockImplementation() as (filter?: { start_date?: string }) => Promise<unknown[]>;
+      let windowRead = false;
+      let hidden = false;
+      env.api.transactions.listAll.mockImplementation(async (filter?: { start_date?: string }) => {
+        if (filter?.start_date !== undefined) windowRead = true;
+        else if (!windowRead || (lag === "transactions" && !hidden)) {
+          hidden = windowRead;
+          return [];
+        }
+        return real(filter);
+      });
+      // An unrelated journal of 5 March (no bank posting) that only the window read lists.
+      env.api.journals.listAllWithPostings.mockImplementation(async (filter?: { start_date?: string }) =>
+        lag === "journals" && filter?.start_date === undefined ? [] : [{
+          id: 7201, operation_type: "ENTRY", registered: true, is_deleted: false, effective_date: "2026-03-05", title: "Accrual", clients_id: null,
+          postings: [
+            { accounts_id: 5000, accounts_dimensions_id: null, type: "D", amount: 10, base_amount: 10, is_deleted: false },
+            { accounts_id: 2000, accounts_dimensions_id: null, type: "C", amount: 10, base_amount: 10, is_deleted: false },
+          ],
+        }]);
+      const statement = env.lhvOf(PERIOD_10_11, B);
+      const dry = await env.dryRun(statement, PERIOD_10_11);
+      expect(dry.payload.result.created_count).toBe(1);
+      const result = (await env.execute(statement, PERIOD_10_11, dry.payload.result.plan_handle!)).payload.result;
+      expect(result.created_count).toBe(0);
+      expect(env.ledger.map(row => row.id)).toEqual([9001]);
+      // A whole read that misses a record the window read listed stops the
+      // write (the lists disagree); one that lists it leaves it to the gate.
+      expect((result.execution.errors as unknown as Array<Record<string, unknown>>).map(row => [row.amount, row.status, row.code]))
+        .toEqual([[100, "failed", code]]);
+    });
+
     it("near-neighbour: without a residual row of either movement both rows are created and no whole re-read is made", async () => {
       const clean = setup();
       const lhv = clean.lhvOf(PERIOD_10_11, M1, B);
@@ -1698,6 +1786,29 @@ describe("an inline statement's approval asks for it again (Astra high N4)", () 
     expect(summary.warnings?.[0]).toMatchObject({ code: "camt_inline_source" });
     expect(summary.warnings?.[0]!.message).toMatch(/same unchanged inline file_path/);
     expect(text.includes(statement)).toBe(false);
+  });
+
+  it("guided process_bank_input: an omitted inline statement fails without using up the plan, and the warning says so (astra r2 N4)", async () => {
+    const env = setup();
+    const server = createMockToolServer();
+    registerProcessBankInputTool(server, env.api, createTestRuntimeSafetyContext());
+    const handler = getRegisteredToolHandler(server, "process_bank_input");
+    type GuidedResult = { summary?: { plan_handle?: string; warnings?: Array<{ code: string; message: string }>; counts?: { created?: number } }; category?: string };
+    const call = async (args: Record<string, unknown>) =>
+      parseToolPayload<GuidedResult>((await runWithToolProfile("guided", () => handler(args))).content[0]!.text);
+    const file_path = env.lhvOf(DAY_10, M1, M2);
+    const base = { accounts_dimensions_id: DIMENSION, statement_period: DAY_10 };
+    const dry = await call({ ...base, mode: "prepare", file_path });
+    const warning = dry.summary!.warnings!.find(item => item.code === "camt_inline_source")!;
+    expect(warning.message).toMatch(/same unchanged inline file_path/);
+    expect(warning.message).toMatch(/process_camt053 .*uses up the plan/);
+    expect(warning.message).toMatch(/process_bank_input .*plan stays usable/);
+    const executeArgs = { ...base, mode: "execute", plan_handle: dry.summary!.plan_handle };
+    await call(executeArgs);
+    expect(env.ledger).toHaveLength(0);
+    expect((await call({ ...executeArgs, file_path })).summary!.counts!.created).toBe(2);
+    expect((await call({ ...executeArgs, file_path })).category).toBe("plan_handle_consumed");
+    expect(env.ledger).toHaveLength(2);
   });
 
   it("a stopped run's fresh-preview advice asks to reattach the inline statement", async () => {
@@ -2260,6 +2371,22 @@ describe("statement_period.provisional_row_ids: an outgoing payment of today, cr
     const summary = executed.payload.result.workflow.summary;
     expect(summary).not.toContain("created although today is not over");
     expect(summary).toContain("LHVT501 was listed in provisional_row_ids and approved but this run did not create it");
+    expect(summary).toContain("LHVT501 was listed in provisional_row_ids and approved but this run did not create it: a check stopped it or the API rejected it, and nothing was written for it.");
+  });
+
+  it("a listed row whose create answer is lost is an unknown outcome, never 'did not create it' (astra r2 N3)", async () => {
+    const env = setup();
+    const statement = todayStatement([PAID]);
+    env.api.transactions.create.mockImplementationOnce(async (payload: Record<string, unknown>) => {
+      env.land(payload);
+      throw new Error("socket hang up");
+    });
+    const outcome = await env.importOnce(statement, withIds(DAY, ["501"]));
+    expect(env.ledger).toHaveLength(1);
+    const summary = parseToolPayload<Envelope>(outcome.executeText!).result.workflow.summary;
+    expect(summary).not.toContain("did not create it");
+    expect(summary).toContain("LHVT501 was listed in provisional_row_ids and approved; its create was sent but the outcome is unknown: the row may exist. Do not create it by hand");
+    expect(summary).not.toContain("created although today is not over");
   });
 
   it("a stored LHV row taking a listed row's bank reference with another amount during the run stops it (Neon #2)", async () => {

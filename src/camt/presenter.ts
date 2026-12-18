@@ -513,9 +513,12 @@ interface CamtImportRenderInput {
  * complete. Said on the approval card, the recommended action and the guided
  * next step (never the statement itself).
  */
+/** astra r2 N4: what an execute without the inline statement does, true for both tools that render it. */
+const CAMT_INLINE_OMISSION_EFFECT = "a call without it fails: on process_camt053 it also uses up the plan (then run a fresh dry run); " +
+  "on process_bank_input the plan stays usable for a call that passes the statement";
 const CAMT_INLINE_EXECUTE_NOTE = " The statement was passed inline, so it is not repeated in these arguments: " +
   "on the first execute call, pass the same unchanged inline file_path you sent to this dry run together with them " +
-  "(a call without it fails with source_invalid and uses up the plan). Never echo the statement in a reply.";
+  `(${CAMT_INLINE_OMISSION_EFFECT}). Never echo the statement in a reply.`;
 const CAMT_INLINE_DRY_RUN_NOTE = " The statement was passed inline, so it is not repeated in these arguments: " +
   "pass the same unchanged inline file_path with this dry run. Never echo the statement in a reply.";
 
@@ -1092,7 +1095,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     // First, so a warning budget never drops it.
     warnings.unshift({ code: "camt_inline_source", message: dryRun
       ? "The statement was passed inline and is not repeated here: on the first execute call pass the same unchanged inline file_path you sent to this preview, with the plan_handle " +
-        "(a call without it fails with source_invalid and uses up the plan). Never echo the statement in a reply."
+        `(${CAMT_INLINE_OMISSION_EFFECT}). Never echo the statement in a reply.`
       : "The statement was passed inline: pass the same unchanged inline file_path with the fresh preview. Never echo the statement in a reply." });
   }
   if (truncatedCount > 0) {

@@ -496,9 +496,36 @@ export function findCrossSourceMatches(input: {
     const key = entryKey(entry);
     return consumedEntryKeys.has(key) || (rowsByKey.get(key) ?? []).some(row => input.consumed.has(row.id));
   };
+  // Astra r2 B1: the twin's movement may also be booked as one split CAMT
+  // entry: a complete group of signed legs (`l=i/n`, every index once, one
+  // entry by its settlement second, else its bank reference) whose sum is the
+  // twin's amount. Legs of different entries never add up to a twin.
+  const splitGroups = new Map<string, Array<Transaction & { id: number }>>();
+  for (const row of input.ledger) {
+    if (!isLiveRow(row, input.dimension) || accounted.has(row.id)) continue;
+    const { leg, time, source_direction, bank_ref_number, bank_ref_hash, poisoned } = extractCamtDescriptionMetadata(row.description);
+    const entryIdentity = time !== undefined ? `t\0${time}` : (bank_ref_number ?? bank_ref_hash) !== undefined ? `r\0${bank_ref_number ?? bank_ref_hash}` : undefined;
+    if (leg === undefined || source_direction === undefined || poisoned || entryIdentity === undefined) continue;
+    const key = [row.date, source_direction, row.cl_currencies_id ?? "EUR", leg.split("/")[1], entryIdentity].join("\0");
+    splitGroups.set(key, [...splitGroups.get(key) ?? [], row]);
+  }
+  const completeSplitsOf = (entry: ParsedCamtEntry): number[] => [...splitGroups.values()].flatMap(rows => {
+    const [first] = rows;
+    const count = Number(extractCamtDescriptionMetadata(first?.description).leg?.split("/")[1]);
+    const indices = new Set(rows.map(row => extractCamtDescriptionMetadata(row.description).leg?.split("/")[0]));
+    if (first === undefined || rows.length !== count || indices.size !== count) return [];
+    if (extractCamtDescriptionMetadata(first.description).source_direction !== entry.direction) return [];
+    if ((first.cl_currencies_id ?? "EUR") !== entry.currency || !withinSettlementWindow(first.date, entry.date)) return [];
+    if (entry.source !== "lhv" && rowSource(first) !== "lhv") return [];
+    const total = rows.reduce((sum, row) => sum + Math.round(row.amount * 100), 0);
+    return total === Math.round(entry.amount * 100) ? rows.map(row => row.id) : [];
+  });
   for (const entry of input.entries) {
     if (entry.duplicate || entry.hold !== undefined || matches.has(entry) || !released(entry)) continue;
-    const residual = [...claimants].filter(([, claiming]) => claiming.includes(entry)).map(([id]) => id);
+    const residual = [
+      ...[...claimants].filter(([, claiming]) => claiming.includes(entry)).map(([id]) => id),
+      ...completeSplitsOf(entry),
+    ];
     if (residual.length === 0) continue;
     const prior = ambiguous.get(entry);
     if (prior !== undefined && prior.kind !== "possible_duplicate" && prior.kind !== "opposite_replays") continue;
