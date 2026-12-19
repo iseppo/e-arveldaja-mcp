@@ -8,6 +8,7 @@ import {
   renderCamtImportPayload,
   renderCamtImportSlim,
   renderCamtParsePayload,
+  camtHoldWarningText,
   type CamtImportRenderData,
   type CamtParsePayload,
 } from "./presenter.js";
@@ -549,6 +550,28 @@ describe("renderCamtImportCompact — zero-create dry run", () => {
     const gate = warnings.find(warning => warning.code === "cross_source_balance_gate")!.message;
     expect(gate).toContain("held cross_source_balance_gate");
     expect(gate).toMatch(/Rows: 2026-02-07 -\d+\.\d{2} <<UNTRUSTED_OCR_START:[0-9a-f]{32}>>\nSynthetic Payee OÜ\n/);
+  });
+
+  it("keeps each hold code's count and reason with 200+ held rows, listing what fits and pointing to narrower dates", () => {
+    const counterparty = (index: number) => `Some Counterparty Name ${index} OÜ`;
+    const held = (code: "cross_source_ambiguous" | "cross_source_possible_duplicate", count: number, offset: number) =>
+      Array.from({ length: count }, (_, i): CamtImportProjection["skipped"][number] => ({
+        date: "2026-11-21", amount: offset + i, duplicate_transaction_ids: [14534330 + offset + i], reason: "r",
+        skip_code: code, direction: "DBIT" as const, counterparty: counterparty(i),
+      }));
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate([
+      ...held("cross_source_ambiguous", 200, 100), ...held("cross_source_possible_duplicate", 150, 1000),
+    ]) });
+    expect(mcpPayloadBytes(summary)).toBeLessThan(RESPONSE_BUDGETS.batch.target);
+    expect(summary.warnings?.some(w => w.code === "warnings_truncated")).toBe(false);
+    for (const [code, count] of [["cross_source_ambiguous", 200], ["cross_source_possible_duplicate", 150]] as const) {
+      const message = summary.warnings?.find(w => w.code === code)?.message ?? "";
+      expect(message.startsWith(`${count} ${camtHoldWarningText(code)}`)).toBe(true);
+      expect(message).toContain("date_from/date_to");
+    }
+    const ambiguous = summary.warnings?.find(w => w.code === "cross_source_ambiguous")?.message ?? "";
+    expect(ambiguous).toContain("2026-11-21 -100.00");
+    expect(ambiguous).toMatch(/; \d+ more not listed; /);
   });
 
   it("names every held row of every hold code, uncapped, since no plan can be paged (live smoke 2026-12-19)", () => {

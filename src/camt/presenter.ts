@@ -964,6 +964,13 @@ function detailItemCount(data: CamtImportRenderData): number {
   return data.executionReport?.command_partitions === undefined ? data.results.length : data.results.length + (data.unwritten?.length ?? 0);
 }
 
+/**
+ * Characters of held-row listing a zero-write compact preview inlines across all
+ * hold codes: about half the batch summary target (16 KB), so the count and
+ * reason of every code stay visible; the rest is reached with narrower dates.
+ */
+const ZERO_WRITE_HELD_LIST_CHARS = 8_000;
+
 /** " (transaction 1, 2; journal 3)": the booked rows a held row was compared against. */
 function heldRowComparedClause(row: CamtSkippedRow): string {
   const parts = [
@@ -1095,24 +1102,38 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     code: "camt_transfer_leg_acknowledgement_unused",
     message: `acknowledged_transfer_legs entry for journal ${ack.journal_id} (movement_identity ${ack.movement_identity}) was not applied: no entry of this statement is held for that movement and journal.`,
   })), moreHint));
+  let heldListChars = ZERO_WRITE_HELD_LIST_CHARS;
   for (const code of CAMT_HOLD_SKIP_CODES) {
     if (code === CAMT_CLIENT_CODE_AMBIGUOUS) {
       warnings.push(...cappedWarnings(code, heldRows.filter(row => row.skip_code === code).map(row => ({
         code,
         message: `${row.date} ${row.amount} held. Registry code ${wrapUntrustedOcr(row.registry_code) ?? "unknown"}, candidate client IDs: ${row.candidate_client_ids?.join(", ") || "unavailable"}. ${row.reason}`,
-      })), moreHint, zeroWrite ? Number.POSITIVE_INFINITY : undefined));
+      })), moreHint));
       continue;
     }
     const rows = heldRows.filter(row => row.skip_code === code);
     if (rows.length === 0) continue;
     // The gate's reason carries the measured balance difference: show it once.
     const detail = code === CROSS_SOURCE_BALANCE_GATE ? ` ${rows[0]!.reason}` : "";
-    // A zero-write preview issues no plan to page, so every held row of every
-    // hold code is named here, with the booked rows it was compared against.
-    const shown = zeroWrite ? rows : rows.slice(0, 3);
-    const listed = zeroWrite || CAMT_HELD_NEW_ROW_CODES.includes(code)
-      ? ` Rows: ${shown.map(row => `${row.date} ${row.direction === "DBIT" ? "-" : ""}${row.amount.toFixed(2)}${row.counterparty ? ` ${wrapUntrustedOcr(row.counterparty)}` : ""}${zeroWrite ? heldRowComparedClause(row) : ""}`).join("; ")}${rows.length > shown.length ? `; ${moreHint}` : "."}`
-      : "";
+    // A zero-write preview issues no plan to page, so the held rows of every
+    // hold code are named here, with the booked rows they were compared
+    // against, up to one listing budget shared by all codes: one warning per
+    // code keeps its count and reason when the summary budget prunes warnings.
+    const texts = rows.map(row => `${row.date} ${row.direction === "DBIT" ? "-" : ""}${row.amount.toFixed(2)}${row.counterparty ? ` ${wrapUntrustedOcr(row.counterparty)}` : ""}${zeroWrite ? heldRowComparedClause(row) : ""}`);
+    let shownCount = Math.min(3, texts.length);
+    if (zeroWrite) {
+      shownCount = 0;
+      while (shownCount < texts.length && texts[shownCount]!.length + 2 <= heldListChars) {
+        heldListChars -= texts[shownCount]!.length + 2;
+        shownCount += 1;
+      }
+    }
+    const notListed = rows.length - shownCount;
+    const listed = !zeroWrite && !CAMT_HELD_NEW_ROW_CODES.includes(code)
+      ? ""
+      : shownCount === 0
+        ? ` ${notListed} row(s) not listed (response size); ${moreHint}`
+        : ` Rows: ${texts.slice(0, shownCount).join("; ")}${notListed > 0 ? `; ${zeroWrite ? `${notListed} more not listed; ` : ""}${moreHint}` : "."}`;
     warnings.push({ code, message: `${rows.length} ${camtHoldWarningText(code)}${detail}${listed}` });
   }
   if (data.inlineSource === true && ((dryRun && data.planHandle !== undefined) || (!dryRun && (data.unwritten?.length ?? 0) > 0))) {

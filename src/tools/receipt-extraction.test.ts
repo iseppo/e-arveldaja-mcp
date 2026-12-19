@@ -4688,9 +4688,10 @@ describe("row triples and layout amount tokens (WP2)", () => {
 
     it("a \"%\" item beyond the gap threshold leaves the number counted (held)", () => {
       const result = extractLayout(rateRow(30));
-      // The rate 24 read as the VAT is above any rate's share of 62, so it is dropped; the conflict still holds.
-      expect(result.total_vat).not.toBe(24);
-      expect((result.amount_consistency_issues ?? []).length).toBeGreaterThan(0);
+      // The rate 24 read as the layout VAT is above any rate's share of 62, so it
+      // is dropped and the printed 12 is read; the layout conflict still holds the file.
+      expect(result).toMatchObject({ total_net: 50, total_vat: 12, total_gross: 62 });
+      expect(result.amount_consistency_issues).toEqual(["explicit_trio_mismatch", "explicit_vat_overridden"]);
     });
   });
 
@@ -5873,5 +5874,8 @@ describe("VAT above any rate's share of the gross (live smoke 2026-12-19, LOI-NV
     expect([hungarian.total_net, hungarian.total_vat, hungarian.total_gross]).toEqual([100, 27, 127]);
     expect(amountConsistencyIssues({ total_net: 50, total_vat: 70.45, total_gross: 120.45 })).toContain("vat_above_any_rate_share");
     expect(amountConsistencyIssues({ total_net: 100, total_vat: 24, total_gross: 124 })).not.toContain("vat_above_any_rate_share");
+    // Rounding slack: a 0.09 receipt with VAT 0.02 and summed per-line roundings stay plausible.
+    expect(amountConsistencyIssues({ total_net: 0.07, total_vat: 0.02, total_gross: 0.09 })).not.toContain("vat_above_any_rate_share");
+    expect(amountConsistencyIssues({ total_net: 0.7, total_vat: 0.2, total_gross: 0.9 })).not.toContain("vat_above_any_rate_share");
   });
 });

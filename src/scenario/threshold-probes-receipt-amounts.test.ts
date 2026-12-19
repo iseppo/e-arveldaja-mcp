@@ -69,12 +69,18 @@ describe("EV3 receipt amount adjudication: EUR 0.02 trio tolerance", () => {
     expect(pairs(reach)).toEqual(["positive single"]);
   });
 
-  it("receipt_vat_rate_share_cap: on a gross of EUR 1,270.00 a VAT of 270.00 (27 % of 1,000.00) is plausible, 270.01 is not", async () => {
-    const above = (module: Adjudication, cents: number) => ({ above: module.vatAboveAnyRateShare(cents / 100, 1270) });
-    const reach = await assertConstantBoundary("receipt_vat_rate_share_cap", edgeProbes<Adjudication>("VAT cents", [
-      [27_000, 1, "inside", { above: false }], [27_001, 1, "outside", { above: true }],
-    ], above));
-    expect(pairs(reach)).toEqual(["positive single"]);
+  // EUR 100.00 before VAT: 27 % is 27.00, plus 2 cents of slack.
+  const vatOn100 = (module: Adjudication, cents: number) => ({ above: module.vatAboveAnyRateShare(cents / 100, (10_000 + cents) / 100) });
+  const vatShareEdge = edgeProbes<Adjudication>("VAT cents on 100.00 net", [
+    [2_702, 1, "inside", { above: false }], [2_703, 1, "outside", { above: true }],
+  ], vatOn100);
+
+  it("receipt_vat_rate_share_cap: with EUR 100.00 before VAT, a VAT of 27.02 (27 % + slack) is plausible, 27.03 is not", async () => {
+    expect(pairs(await assertConstantBoundary("receipt_vat_rate_share_cap", vatShareEdge))).toEqual(["positive single"]);
+  });
+
+  it("receipt_vat_rate_share_slack: the same edge moves by one cent with the slack", async () => {
+    expect(pairs(await assertConstantBoundary("receipt_vat_rate_share_slack", vatShareEdge))).toEqual(["positive single"]);
   });
 });
 

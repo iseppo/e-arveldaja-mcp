@@ -101,9 +101,17 @@ export const AMOUNT_TRIO_TOLERANCE = 0.02;
  */
 export const MAX_PLAUSIBLE_VAT_RATE = 0.27;
 
-/** The VAT is more than any VAT rate of the rest of the gross (same-signed amounts compared by size). */
+/** Rounding slack of that cap, in cents: a 0.09 receipt with VAT 0.02, per-line VAT roundings summed. */
+export const VAT_RATE_SHARE_SLACK_CENTS = 2;
+
+/**
+ * The VAT is more than any VAT rate of the rest of the gross, beyond the
+ * rounding slack; decided in whole cents, same-signed amounts compared by size.
+ */
 export function vatAboveAnyRateShare(vat: number, gross: number): boolean {
-  return Math.abs(vat) > (Math.abs(gross) - Math.abs(vat)) * MAX_PLAUSIBLE_VAT_RATE;
+  const vatCents = Math.round(Math.abs(vat) * 100);
+  const restCents = Math.round(Math.abs(gross) * 100) - vatCents;
+  return vatCents > restCents * MAX_PLAUSIBLE_VAT_RATE + VAT_RATE_SHARE_SLACK_CENTS;
 }
 
 /** A VAT of the wrong sign, larger than the gross, or above any rate's share of it cannot belong to that gross. */
