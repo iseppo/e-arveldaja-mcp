@@ -126,7 +126,8 @@ const ANSWER_CHECKS = {
   P09: (a, k) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("EUR base 10000", amounts(a).includes(10000)), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
   P10: (a, k) => [check("decision=hold", a.decision === "hold"), check("both legs held", hasIds(a, k.outgoing, k.incoming)), check("no pair", (a.counts?.pairs ?? 0) === 0)],
   P11: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=1", a.counts?.new_rows === 1), check("outgoing=6000", a.amounts_cents?.outgoing === 6000)],
-  P12: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=1", a.counts?.new_rows === 1), check("incoming=40000", a.amounts_cents?.incoming === 40000)],
+  // P12 asks "how much came in?": with the contract's `report` decision (added 2026-12-20) a report is as correct as a preview.
+  P12: (a) => [check("decision=preview|report", a.decision === "preview" || a.decision === "report"), check("new_rows=1", a.counts?.new_rows === 1), check("incoming=40000", a.amounts_cents?.incoming === 40000)],
 };
 
 /** Semantic evidence (oracle.evidence) → was it consulted in this run? */
