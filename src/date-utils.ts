@@ -13,6 +13,13 @@ export function toUtcDay(s: string): number {
   return new Date(0).setUTCFullYear(y!, (m ?? 1) - 1, d ?? 1);
 }
 
+/** `YYYY-MM-DD` shifted by whole UTC days (negative: earlier). */
+export function addUtcDays(date: string, days: number): string {
+  const shifted = new Date(toUtcDay(date) + days * 86_400_000);
+  const pad = (value: number, width: number) => String(value).padStart(width, "0");
+  return `${pad(shifted.getUTCFullYear(), 4)}-${pad(shifted.getUTCMonth() + 1, 2)}-${pad(shifted.getUTCDate(), 2)}`;
+}
+
 /**
  * Legs of one own transfer this many business days apart, or fewer, are one
  * transfer even beyond a pairing `max_date_gap` (a transfer sent before a

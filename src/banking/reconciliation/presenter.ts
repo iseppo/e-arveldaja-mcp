@@ -41,6 +41,7 @@ import type {
 } from "./types.js";
 import type { ReconFailure } from "./executor.js";
 import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, PAYMENT_TEXT_NAMES_VOIDED_INVOICE } from "./document-reference.js";
+import { SALARY_PAYMENT } from "./duplicate-policy.js";
 
 // --- Wire payload types ------------------------------------------------------
 //
@@ -148,6 +149,21 @@ export type ReconExactMatchError = {
   accounting_status?: string;
 };
 
+/** A `salary_payment` skip: kept as a draft for the payroll routes its reason names. */
+export type ReconSalaryPaymentRow = {
+  transaction_id?: number;
+  reason: string;
+  owner_sentence_et: string;
+};
+
+const SALARY_PAYMENT_OWNER_SENTENCE_ET = "See on palgamakse: jäta pangarida kinnitamata ja ära seo seda arvega. Seo makse e-arveldajas palgaarvestusega " +
+  "(Personal → Väljamaksete arvestus, ava arvestus; seotud makse on plokis „Tasumised”) või, kui palk läks muud teed (nt Wise'i kaudu omanikule), " +
+  "kinnita rida kontole 1360 (aruandev isik), vajuta arvestusel „Tühista väljamakse kanded”, märgi „Märgi makstuks” koos maksva konto ja kuupäevaga ning kinnita uuesti.";
+
+function isSalaryPaymentSkip(row: { reason: string }): boolean {
+  return row.reason.startsWith(`${SALARY_PAYMENT}:`);
+}
+
 export type ReconExactMatchSummary = {
   total_unconfirmed: number;
   auto_confirmed: number;
@@ -164,12 +180,14 @@ export type ReconExactMatchPayload = {
   skipped: number;
   results: ReconExactMatchResultRow[];
   errors: ReconExactMatchError[];
+  /** Rows with explicit salary evidence: not errors, booked through the payroll calculation (item 5, live 2026-12-19). */
+  salary_payment_rows: ReconSalaryPaymentRow[];
   third_party_payer_reviews: ThirdPartyPayerReview[];
   ledger_checks?: ExactConfirmLedgerChecks;
   accounting_status?: "needs_review" | "unverified";
   mutation_occurred?: true;
   automatic_retry_forbidden?: true;
-  execution: BatchExecutionContract<ReconExactMatchResultRow, unknown, ReconExactMatchError, ThirdPartyPayerReview>;
+  execution: BatchExecutionContract<ReconExactMatchResultRow, ReconSalaryPaymentRow, ReconExactMatchError, ThirdPartyPayerReview>;
   warnings?: string[];
   duplicate_scan_note?: string;
   plan_handle?: string;
@@ -442,7 +460,9 @@ export function renderExactMatchPayload(input: {
     });
   }
 
-  const errors: ReconExactMatchError[] = projection.skipped.map(row => ({ ...row }));
+  const salaryPaymentRows: ReconSalaryPaymentRow[] = projection.skipped.filter(isSalaryPaymentSkip)
+    .map(row => ({ ...row, owner_sentence_et: SALARY_PAYMENT_OWNER_SENTENCE_ET }));
+  const errors: ReconExactMatchError[] = projection.skipped.filter(row => !isSalaryPaymentSkip(row)).map(row => ({ ...row }));
   if (!dryRun && input.executionReport) {
     for (const descriptor of projection.confirms) {
       if (!completedIds.has(reconInvoiceConfirmCommandId(descriptor.transactionId))) {
@@ -496,6 +516,7 @@ export function renderExactMatchPayload(input: {
     skipped: summary.skipped,
     results,
     errors,
+    salary_payment_rows: salaryPaymentRows,
     third_party_payer_reviews: thirdPartyPayerReviews,
     ...(input.ledgerChecks !== undefined ? { ledger_checks: input.ledgerChecks } : {}),
     ...(input.ledgerChecks?.failures.length ? {accounting_status: "needs_review", mutation_occurred: true, automatic_retry_forbidden: true} : input.ledgerChecks?.unverified?.length || input.ledgerChecks?.warnings?.length ? {accounting_status: "unverified", automatic_retry_forbidden: true} : {}),
@@ -503,6 +524,7 @@ export function renderExactMatchPayload(input: {
       mode,
       summary,
       results,
+      skipped: salaryPaymentRows,
       errors,
       needs_review: thirdPartyPayerReviews,
       ...(input.executionReport !== undefined ? { execution_report: input.executionReport } : {}),
@@ -855,6 +877,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   const ambiguousCandidates = projection.skipped.filter(row => row.reason.startsWith("ambiguous_invoice_candidates:"));
   const documentReviews = projection.skipped.filter(row => row.reason.startsWith("document_reference_review:"));
   const paymentTextConflicts = projection.skipped.filter(row => row.reason.startsWith(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}:`));
+  const salaryPayments = projection.skipped.filter(isSalaryPaymentSkip);
 
   const counts = {
     total_unconfirmed: projection.totalUnconfirmed,
@@ -870,6 +893,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     document_reference_review: documentReviews.length,
     fx_difference_review: fxReviews.length,
     [PAYMENT_TEXT_NAMES_OTHER_INVOICE]: paymentTextConflicts.length,
+    [SALARY_PAYMENT]: salaryPayments.length,
     third_party_payer_reviews: projection.thirdPartyPayerReviews.length,
     blocked_duplicates: projection.blockedDuplicateSuspects.length,
     duplicates: duplicateCount,
@@ -925,6 +949,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     ["document_reference_review", documentReviews],
     ["fx_difference_review", fxReviews],
     [PAYMENT_TEXT_NAMES_OTHER_INVOICE, paymentTextConflicts],
+    [SALARY_PAYMENT, salaryPayments],
     ["transaction_not_pending", notPending],
   ] as const) {
     warnings.push(...cappedWarnings(code, rows.map(row => ({

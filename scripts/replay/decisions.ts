@@ -230,7 +230,7 @@ function interAccount(result: Obj): Decisions {
 // --- Exact-match confirmation -------------------------------------------------
 //
 // `results` holds would_confirm rows AND blocked_duplicate_suspect rows (a
-// hold); `errors` holds the dry run's skipped rows; third_party_payer_reviews is
+// hold); `errors` and `salary_payment_rows` hold the dry run's skipped rows; third_party_payer_reviews is
 // the review list (execution.needs_review repeats it and is not read).
 
 function exactMatch(result: Obj): Decisions {
@@ -260,7 +260,7 @@ function exactMatch(result: Obj): Decisions {
   return {
     counts: { create: num(summary.auto_confirmed), skip: num(summary.skipped), hold: num(summary.third_party_payer_reviews) + blocked },
     creates,
-    skips: arr(result.errors).map(row => `${str(row.transaction_id)} :: ${fields(row, ["journal_id", "accounting_status"])} ${str(row.reason)}`.trim()),
+    skips: [...arr(result.errors), ...arr(result.salary_payment_rows)].map(row => `${str(row.transaction_id)} :: ${fields(row, ["journal_id", "accounting_status"])} ${str(row.reason)}`.trim()),
     holds,
   };
 }

@@ -2140,7 +2140,17 @@ describe("cross-source closing evidence", () => {
     const incomplete = { ...loaded.value, statement_metadata: { ...loaded.value.statement_metadata,
       incomplete_day: { date: DAY_10.to, reason: "early_creation" as const, message: "Synthetic: generated before the day ended." } } };
     const gate = await crossSourceBalanceGate(env.api, incomplete, DIMENSION, []);
-    expect(gate).toEqual({ pass: false, reason: expect.stringContaining("Synthetic: generated before the day ended.") });
+    // Item 7 (live 2026-12-19): says plainly nothing was created, why this file is gated, and both ways out.
+    expect(gate).toEqual({
+      pass: false,
+      reason: "Nothing was created. This CAMT file was saved before 2026-03-10 ended, so its closing balance is provisional and later transactions of that day may be missing. " +
+        "LHV MCP rows are booked on this account within 7 days of this statement, so new rows can only be created against a final closing balance. " +
+        "Ways out: fetch the same dates through LHV MCP (get_account_statement with balances, a complete past range ending yesterday, " +
+        "starting at least 7 days before the first missing row) and preview it with process_bank_input; " +
+        "or download a new CAMT statement after 2026-03-10 has ended and preview that.",
+      owner_sentence_et: expect.stringMatching(/^Midagi ei loodud: see CAMT-fail salvestati enne, kui 2026-03-10 lõppes.*LHV MCP kaudu.*uus CAMT-väljavõte\.$/),
+    });
+    expect(gate.pass === false && gate.reason).not.toContain("You can import the listed rows");
     expect(env.api.readonly.getAccountDimensions).not.toHaveBeenCalled();
   });
 
@@ -2303,6 +2313,8 @@ describe("one booked row on the closing day whose twin lies after the close (rev
     expect(out.created).toBe(0);
     expect(out.skipped.map(row => [row.date, row.skip_code, row.duplicate_transaction_ids, row.quiet_cross_source]))
       .toEqual([["2026-03-31", "cross_source_possible_duplicate", [9001], undefined]]);
+    // The row lies inside this statement's period: no earlier-start step.
+    expect(out.skipped[0]!.reason).not.toContain("start the statement period");
     const needsReview = (await env.dryRun(env.lhvOf(march, a), march)).payload.result.workflow.needs_review;
     expect((needsReview as Array<Record<string, unknown>>).map(row => [row.date, row.skip_code, row.duplicate_transaction_ids]))
       .toEqual([["2026-03-31", "cross_source_possible_duplicate", [9001]]]);
@@ -2312,6 +2324,9 @@ describe("one booked row on the closing day whose twin lies after the close (rev
     expect(next.created).toBe(0);
     expect(next.skipped.map(row => [row.date, row.skip_code, row.duplicate_transaction_ids, row.quiet_cross_source]))
       .toEqual([["2026-04-01", "cross_source_possible_duplicate", [9001], undefined]]);
+    // Item 6 (live 2026-12-19): the hold stays and names the exit that resolved it live.
+    expect(next.skipped[0]!.reason).toContain("Transaction 9001 is dated before this statement starts (2026-04-01). " +
+      "Next step: start the statement period at least 7 days earlier (from 2026-03-25 or before) so that row is inside the period, and preview again.");
     expect(env.ledger.map(row => String(row.description).split("\n")[0])).toEqual(["Synthetic late payment"]);
   });
 });

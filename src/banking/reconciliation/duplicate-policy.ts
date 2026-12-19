@@ -404,8 +404,11 @@ export function computeExactMatchProjection(
       skipped.push({
         transaction_id: tx.id,
         reason: `${SALARY_PAYMENT}: this row carries salary evidence (the owner's answer or payroll wording), so it is not matched to an invoice automatically. ` +
-          "Keep the draft and ask the owner to link it to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus); " +
-          "only after the owner says it is not salary, confirm the right invoice individually.",
+          "Keep the draft; it is booked through the payroll calculation in e-arveldaja, which the API cannot reach. Either the owner links this bank payment " +
+          "to the payroll calculation (Personal → Väljamaksete arvestus, open the calculation; a linked payment shows under „Tasumised”), or, when the salary " +
+          "went another way (e.g. through Wise to the owner's own account), the row is confirmed to 1360 (aruandev isik) and the owner presses " +
+          "„Tühista väljamakse kanded” on the calculation, ticks „Märgi makstuks” with the paying account and date, and re-confirms. " +
+          "Never confirm it to the payroll liability. Only after the owner says it is not salary, confirm the right invoice individually.",
       });
       continue;
     }

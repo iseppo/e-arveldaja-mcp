@@ -589,6 +589,22 @@ describe("renderExactMatchCompact document_reference_exact and ambiguous_invoice
 });
 
 describe("renderExactMatchPayload", () => {
+  // Item 5 (live 2026-12-19): a salary row is not an error; the skip itself is unchanged.
+  it("lists salary_payment skips in their own field with the payroll routes, not under errors", () => {
+    const salary = { transaction_id: 14658587, reason: "salary_payment: this row carries salary evidence. Keep the draft." };
+    const other = { transaction_id: 7, reason: "direction_unproven: no signed direction." };
+    const projection = makeExactProjection(0, { skipped: [salary, other] });
+    const payload = renderExactMatchPayload({ mode: "DRY_RUN", projection, planHandle: "P" });
+    expect(payload.errors).toEqual([other]);
+    expect(payload.salary_payment_rows).toEqual([{ ...salary, owner_sentence_et: expect.stringContaining("Märgi makstuks") }]);
+    expect(payload.salary_payment_rows[0]!.owner_sentence_et).toContain("1360");
+    expect(payload.execution.skipped).toEqual(payload.salary_payment_rows);
+    expect(payload.execution.errors).toEqual([other]);
+    expect(payload.summary).toMatchObject({ skipped: 2, error_count: 1 });
+    const { summary } = renderExactMatchCompact({ mode: "DRY_RUN", projection, planHandle: "P" });
+    expect(summary.warnings).toContainEqual({ item_id: "14658587", code: "salary_payment", message: salary.reason });
+  });
+
   it("renders third-party-payer reviews with a wrapped invoice number and counts them in the summary", () => {
     const projection = makeExactProjection(0, { thirdPartyPayerReviews: [thirdPartyReview] });
     const payload = renderExactMatchPayload({ mode: "DRY_RUN", projection, planHandle: "P" });

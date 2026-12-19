@@ -138,6 +138,7 @@ export type CamtHeldRowReviewItem = {
   bank_reference?: string;
   duplicate_transaction_ids: number[];
   review_note: string;
+  owner_sentence_et?: string;
 };
 
 export type CamtImportReviewItem = CamtPossibleDuplicatePayload | CamtJournalReviewItem | CamtBatchReviewItem | CamtHeldRowReviewItem | CamtNotWrittenReviewItem;
@@ -650,6 +651,7 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     ...(row.bank_reference !== undefined ? { bank_reference: row.bank_reference } : {}),
     duplicate_transaction_ids: row.duplicate_transaction_ids,
     review_note: row.reason,
+    ...(row.owner_sentence_et !== undefined ? { owner_sentence_et: row.owner_sentence_et } : {}),
   }]);
   // Execute: the plan's rows this run did not write, with the stop reason.
   const unwritten = dryRun ? [] : (input.unwritten ?? []).map(row => ({ ...row, bank_reference: wrapUntrustedOcr(row.bank_reference) }));
@@ -778,6 +780,7 @@ export type CamtSlimSkippedRow = {
   direction?: "CRDT" | "DBIT";
   counterparty?: string;
   reason: string;
+  owner_sentence_et?: string;
   skip_code?: string;
   review_code?: string;
   review_note?: string;
@@ -841,6 +844,7 @@ export function renderCamtImportSlim(input: CamtImportRenderInput): CamtImportSl
       ...(row.direction !== undefined ? { direction: row.direction } : {}),
       ...(row.counterparty !== undefined ? { counterparty: wrapUntrustedOcr(row.counterparty) } : {}),
       reason: row.reason,
+      ...(row.owner_sentence_et !== undefined ? { owner_sentence_et: row.owner_sentence_et } : {}),
       ...(row.skip_code !== undefined ? { skip_code: row.skip_code } : {}),
       ...(row.review_code !== undefined ? { review_code: row.review_code } : {}),
       ...(row.review_note !== undefined ? { review_note: row.review_note } : {}),

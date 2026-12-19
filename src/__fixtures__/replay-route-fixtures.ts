@@ -8,7 +8,7 @@ import { desandboxAllStrings } from "../external-text-renderer.js";
 import { parseMcpResponse, toMcpJson } from "../mcp-json.js";
 import { camtPossibleDuplicateRow, camtResultRow, renderCamtImportPayload, renderCamtImportSlim } from "../camt/presenter.js";
 import { CAMT_CLIENT_CODE_AMBIGUOUS, CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT } from "../camt/projection.js";
-import { CROSS_SOURCE_AMBIGUOUS, CROSS_SOURCE_POSSIBLE_DUPLICATE, PROVISIONAL_DAY } from "../camt/day-reconciliation.js";
+import { CROSS_SOURCE_AMBIGUOUS, CROSS_SOURCE_BALANCE_GATE, CROSS_SOURCE_POSSIBLE_DUPLICATE, PROVISIONAL_DAY } from "../camt/day-reconciliation.js";
 import { CAMT_REVIEW_ACKNOWLEDGED, type CamtAckRefusalCode, type CamtAcknowledgeableReviewCode } from "../camt/review-acknowledgement.js";
 import type { CamtCreateDescriptor, CamtImportProjection, CamtSkippedRow, CamtStatementMetadata, ParsedCamtEntry } from "../camt/types.js";
 import { remapHiddenGranularWorkflowResult } from "../workflow-response.js";
@@ -198,6 +198,8 @@ function camtRenderInputs(): Array<Parameters<typeof renderCamtImportPayload>[0]
     { date: "2026-03-05", amount: 40, duplicate_transaction_ids: [3006], reason: "held", skip_code: CROSS_SOURCE_POSSIBLE_DUPLICATE, direction: "DBIT", counterparty: SUPPLIER.name,
       bank_reference: "SYNTH-REF-6", currency: "EUR" },
     { date: "2026-03-05", amount: 45, duplicate_transaction_ids: [], reason: "quiet", skip_code: CROSS_SOURCE_AMBIGUOUS, quiet_cross_source: true, journal_ids: [502] },
+    { date: "2026-03-06", amount: 55, duplicate_transaction_ids: [], reason: "Nothing was created. Provisional close.", owner_sentence_et: "Midagi ei loodud.",
+      skip_code: CROSS_SOURCE_BALANCE_GATE, direction: "CRDT" },
     { date: "2026-03-05", amount: 60, duplicate_transaction_ids: [], reason: "acknowledged", skip_code: CAMT_REVIEW_ACKNOWLEDGED, journal_ids: [503],
       acknowledged_review: { review_code: "camt_journal_identity_stale", journal_ids: [503] } },
     { date: "2026-03-06", amount: 70, duplicate_transaction_ids: [], reason: "other side kept", skip_code: CAMT_INTER_ACCOUNT_OTHER_SIDE_KEPT, inter_account_transfer: { counterparty_dimension_id: 102 } },
@@ -306,7 +308,7 @@ function exactPresenterAnswer(): unknown {
     mode: "DRY_RUN",
     planHandle: SYNTHETIC_PLAN_HANDLE,
     projection: {
-      totalUnconfirmed: 4, confirms: [confirm], skipped: [{ transaction_id: 1002, reason: "Below the confidence threshold." }],
+      totalUnconfirmed: 4, confirms: [confirm], skipped: [{ transaction_id: 1002, reason: "Below the confidence threshold." }, { transaction_id: 1005, reason: "salary_payment: this row carries salary evidence." }],
       thirdPartyPayerReviews: [{ transaction_id: 1003, date: "2026-03-04", amount: 20, currency: "EUR", invoice_type: "purchase_invoice", invoice_id: 12, invoice_number: "OST-1",
         transaction_clients_id: 8, invoice_clients_id: 9, confidence: 95, reason: "third_party_payer", next_action: "Ask the owner who paid." }],
       paymentTextNotes: [{ transaction_id: 1001, message: "The text also names voided invoice ARV-8." }],

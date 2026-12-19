@@ -140,7 +140,7 @@ export const EXACT_MATCH_SKIP_SPECS = {
     confirmByHand("The bank reference was cut to 20 characters: check the original statement or transfer for the full reference, then confirm the transaction against the right invoice individually.")),
   // Astra r2 (M3): explicit salary evidence; linked to the payroll calculation in the e-arveldaja UI (no API route).
   salary_payment: exactMatch("salary_payment",
-    confirmByHand("The row says it is a salary payment: the owner links it to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus); only a payment the owner says is not salary is confirmed against its invoice individually.")),
+    confirmByHand("The row says it is a salary payment (listed in salary_payment_rows, not errors): the owner links it to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus), or, for salary paid another way (Wise money to 1360), confirms the row to 1360 and marks the calculation paid („Märgi makstuks”); only a payment the owner says is not salary is confirmed against its invoice individually.")),
   // executor.ts limitProjectionToTransactions: a requested transaction_ids entry that is not pending.
   transaction_not_pending: exactMatch("transaction_not_pending", {
     kind: "not_a_hold",
