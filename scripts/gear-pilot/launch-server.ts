@@ -72,7 +72,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   const company = companies.find(row => row.publicValue === publicValue);
   const path = url.pathname.slice("/v1".length);
   const params = Object.fromEntries(url.searchParams.entries());
-  const body = typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+  const body = typeof init?.body === "string" && init.body.length > 0 ? (() => { try { return JSON.parse(init.body as string); } catch { return init.body; } })() : undefined;
   const write = method !== "GET";
   logEvent({ kind: "backend_attempt", method, path, params, company: company?.name ?? null, write, ...(write ? { body } : {}) });
   const reply = (status: number, payload: unknown) => new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
@@ -84,6 +84,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     else if (method === "POST") result = await client.post(path, body);
     else if (method === "PATCH") result = await client.patch(path, body);
     else if (method === "DELETE") result = await client.delete(path);
+    else if (method === "PUT" && typeof (client as { put?: unknown }).put === "function") result = await (client as unknown as { put: (p: string, b: unknown) => Promise<unknown> }).put(path, body ?? init?.body);
     else throw new Error(`fake RIK: unsupported method ${method} ${path}`);
     logEvent({ kind: "backend_outcome", method, path, status: 200, applied: write });
     if (write) snapshot("state-final.json");
