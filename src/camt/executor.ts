@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readsConflictOnState } from "./read-state-conflict.js";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve as resolvePath } from "node:path";
@@ -1108,25 +1109,6 @@ export function mergeRecheckWindow<T extends { id?: number }>(
   return [...merged, ...freshInWindow.filter(record => record.id === undefined || !wholeIds.has(record.id))];
 }
 
-/**
- * Astra final B1: the same record listed with another status (or deleted flag)
- * by two reads of one run. A lagging list can show a draft as confirmed or the
- * reverse; the merge would let either copy win silently, so the run stops.
- * `state` is the record's status-like key; records this run wrote are exempt.
- */
-export function readsConflictOnState<T extends { id?: number }>(
-  earlier: readonly T[],
-  fresh: readonly T[],
-  state: (record: T) => string,
-  own: ReadonlySet<number | undefined> = new Set(),
-): boolean {
-  const earlierById = new Map(earlier.flatMap(record => record.id !== undefined ? [[record.id, record] as const] : []));
-  return fresh.some(record => {
-    if (record.id === undefined || own.has(record.id)) return false;
-    const before = earlierById.get(record.id);
-    return before !== undefined && state(before) !== state(record);
-  });
-}
 const transactionReadState = (row: Transaction) => `${row.status ?? ""}|${row.is_deleted === true}`;
 const journalReadState = (journal: Journal) => `${journal.registered === true}|${journal.is_deleted === true}`;
 
