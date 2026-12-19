@@ -59,7 +59,7 @@ function makeSuggestions(rows: number, extraRows: SuggestMatchRow[] = []): Recon
     matched: matches.length,
     unmatched: 0,
     matches,
-    compact: { matchedTotalsByCurrency: { EUR: total }, accountLabels: ["7"], dateFrom: "2026-03-01", dateTo: "2026-03-15" },
+    compact: { matchedTotals: [{ currency: "EUR", direction: "incoming", amount: total }], accountLabels: ["7"], dateFrom: "2026-03-01", dateTo: "2026-03-15" },
   };
 }
 
@@ -242,7 +242,8 @@ describe("renderSuggestCompact", () => {
     expect(summary.counts?.duplicates).toBe(0);
     expect(summary.counts?.needs_review).toBe(0);
     // financial totals with currencies
-    expect(Number(summary.totals?.EUR)).toBeGreaterThan(0);
+    expect(summary.totals?.incoming_eur).toBeGreaterThan(0);
+    expect(summary.totals?.display).toMatch(/^Bank rows with a suggested invoice match \(nothing confirmed\): money in [\d.]+ EUR, money out 0\.00 EUR$/);
     // scope: connection + affected account + date range
     const scope = summary.scope as Record<string, unknown>;
     expect(scope.connection).toBe("Näidis");
@@ -334,7 +335,8 @@ describe("renderExactMatchCompact", () => {
     expect(summary.counts?.skipped).toBe(0);
     expect(summary.counts?.duplicates).toBe(0);
     expect(summary.counts?.errors).toBe(0);
-    expect(Number(summary.totals?.EUR)).toBeGreaterThan(0);
+    expect(summary.totals?.outgoing_eur).toBeGreaterThan(0);
+    expect(summary.totals?.display).toMatch(/^Bank rows this run would confirm against invoices: money in 0\.00 EUR, money out [\d.]+ EUR$/);
     const scope = summary.scope as Record<string, unknown>;
     expect(scope.connection).toBe("Näidis");
     expect(scope.account).toBe("7");
@@ -715,7 +717,8 @@ describe("renderInterAccountCompact", () => {
     expect(summary.counts?.needs_review_ambiguous_refless).toBe(0);
     expect(summary.counts?.needs_review_cross_currency).toBe(0);
     expect(summary.counts?.errors).toBe(0);
-    expect(Number(summary.totals?.EUR)).toBeGreaterThan(0);
+    expect(summary.totals?.transferred_eur).toBeGreaterThan(0);
+    expect(summary.totals?.display).toMatch(/^Transfers between your own accounts this run would confirm: [\d.]+ EUR$/);
     const scope = summary.scope as Record<string, unknown>;
     expect(scope.connection).toBe("Näidis");
     expect(scope.company).toBe("Näidis OÜ");

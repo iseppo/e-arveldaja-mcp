@@ -3618,7 +3618,7 @@ describe("amountConsistencyIssues", () => {
     { name: "negative net", amounts: { total_net: -3.11, total_vat: 13.1, total_gross: 9.99, invoice_date: "2026-08-05" }, codes: ["net_negative", "vat_exceeds_gross", "net_nonpositive_with_vat"] },
     { name: "negative VAT", amounts: { total_net: 105, total_vat: -5, total_gross: 100, invoice_date: "2026-03-01" }, codes: ["vat_negative"] },
     { name: "VAT above gross", amounts: { total_net: 0, total_vat: 120, total_gross: 100, invoice_date: "2026-03-01" }, codes: ["vat_exceeds_gross", "net_nonpositive_with_vat", "trio_mismatch"] },
-    { name: "0 / 100 / 100", amounts: { total_net: 0, total_vat: 100, total_gross: 100, invoice_date: "2026-03-01" }, codes: ["net_nonpositive_with_vat"] },
+    { name: "0 / 100 / 100", amounts: { total_net: 0, total_vat: 100, total_gross: 100, invoice_date: "2026-03-01" }, codes: ["vat_above_any_rate_share", "net_nonpositive_with_vat"] },
     { name: "a trio off by more than 0.02", amounts: { total_net: 100, total_vat: 24, total_gross: 124.05, invoice_date: "2026-03-01" }, codes: ["trio_mismatch"] },
     { name: "a trio off by 0.02", amounts: { total_net: 100, total_vat: 24, total_gross: 124.02, invoice_date: "2026-03-01" }, codes: [] },
     { name: "an implausible rate", amounts: { total_net: 100, total_vat: 17, total_gross: 117, invoice_date: "2026-03-01" }, codes: ["vat_rate_implausible"] },
@@ -4688,8 +4688,10 @@ describe("row triples and layout amount tokens (WP2)", () => {
 
     it("a \"%\" item beyond the gap threshold leaves the number counted (held)", () => {
       const result = extractLayout(rateRow(30));
-      expect(result.total_vat).toBe(24);
-      expect((result.amount_consistency_issues ?? []).length).toBeGreaterThan(0);
+      // The rate 24 read as the layout VAT is above any rate's share of 62, so it
+      // is dropped and the printed 12 is read; the layout conflict still holds the file.
+      expect(result).toMatchObject({ total_net: 50, total_vat: 12, total_gross: 62 });
+      expect(result.amount_consistency_issues).toEqual(["explicit_trio_mismatch", "explicit_vat_overridden"]);
     });
   });
 
@@ -5499,9 +5501,9 @@ describe("reverse-charge footnote body does not bind a footer amount below it (o
       item("Summa km-ta", 52, 100, 60), item("100,00", 300, 100, 30),
       item("Teenus", 52, 116, 60), item("0%", 250, 116, 13), item("[1]", 264, 115, 5, 7),
       item("Kokku", 52, 132, 40), item("124,00", 300, 132, 30),
-      item("[1] Tax to be paid on reverse charge basis", 52, 160, 180), item("48,00", 300, 160, 30),
+      item("[1] Tax to be paid on reverse charge basis", 52, 160, 180), item("20,00", 300, 160, 30),
     ];
-    expect(extractAmountsFromLayout(items)?.total_vat).toBe(48);
+    expect(extractAmountsFromLayout(items)?.total_vat).toBe(20);
   });
 
   // The real conflicts stay.
@@ -5546,11 +5548,11 @@ describe("reverse-charge footnote body does not bind a footer amount below it (o
     ])).toMatchObject({ total_net: 20, total_vat: 0, total_gross: 20 });
   });
 
-  it("a `VAT (reverse charge)` column header binds the 48 below it and keeps the conflict and hold", () => {
+  it("a `VAT (reverse charge)` column header binds the 20 below it and keeps the conflict and hold", () => {
     const result = withText([
       item("Näidis OÜ", 52, 40, 60),
       item("Summa km-ta", 52, 100, 60), item("VAT (reverse charge)", 200, 100, 90), item("Kokku", 350, 100, 40),
-      item("100,00", 52, 116, 30), item("48,00", 200, 116, 30), item("124,00", 350, 116, 30),
+      item("100,00", 52, 116, 30), item("20,00", 200, 116, 30), item("124,00", 350, 116, 30),
     ]);
     expect(result.amount_consistency_issues).toEqual(
       expect.arrayContaining(["explicit_trio_mismatch", "explicit_net_overridden"]),
@@ -5841,5 +5843,39 @@ describe("ordinal dates and payment-date lines (Astra high N6)", () => {
     expect(paymentOnlyDateValues("Invoice date    Date paid\n20.03.2026")).toEqual(new Set());
     // not a heading over dates: the reading is unchanged
     expect(paymentOnlyDateValues("Date paid    Reference\nAB1234    24.03.2026")).toEqual(new Set());
+  });
+});
+
+describe("VAT above any rate's share of the gross (live smoke 2026-12-19, LOI-NVM-140-44658)", () => {
+  it("text path: a VAT label reading 154,88 on a gross of 220,45 (70 %) is never used", () => {
+    const extracted = extractReceiptFieldsFromText("Näidis Kaubad OÜ\nArve nr A-1001\nKuupäev 13.12.2026\nKäibemaks 154,88\nKokku 220,45 EUR\n", "a.pdf");
+    expect(extracted.total_gross).toBe(220.45);
+    expect(extracted.total_vat).toBeUndefined();
+    expect(extracted.total_net).toBeUndefined();
+    expect(extracted.amount_consistency_issues).toContain("explicit_vat_overridden");
+  });
+
+  it("layout path: an item price under a 'VAT (%)' column heading is not bound as the VAT", () => {
+    const item = (text: string, x: number, y: number): LayoutTextItem => ({ text, x, y, width: 40, height: 10, pageNum: 1 } as LayoutTextItem);
+    const amounts = extractAmountsFromLayout([
+      item("Item", 30, 100), item("Price", 300, 100), item("VAT", 360, 100), item("Amount", 420, 100),
+      item("EUR", 300, 112), item("(%)", 360, 112), item("EUR", 420, 112),
+      item("Webcam", 30, 130), item("154.88", 300, 130), item("0%", 360, 130), item("154.88", 420, 130),
+      item("Total:", 360, 200), item("220.45", 420, 200),
+    ]);
+    expect(amounts?.total_gross).toBe(220.45);
+    expect(amounts?.total_vat).toBeUndefined();
+    expect(amounts?.explicit_amount_conflicts).toContain("explicit_vat_overridden");
+  });
+
+  it("keeps a VAT at the highest EU rate, and flags a derived one above it", () => {
+    // 27 % (Hungary): 100.00 + 27.00 = 127.00 stays.
+    const hungarian = extractReceiptFieldsFromText("Minta Kft\nInvoice no. HU-77\nDate 13.12.2026\nNet 100,00\nVAT 27,00\nTotal 127,00 EUR\n", "hu.pdf");
+    expect([hungarian.total_net, hungarian.total_vat, hungarian.total_gross]).toEqual([100, 27, 127]);
+    expect(amountConsistencyIssues({ total_net: 50, total_vat: 70.45, total_gross: 120.45 })).toContain("vat_above_any_rate_share");
+    expect(amountConsistencyIssues({ total_net: 100, total_vat: 24, total_gross: 124 })).not.toContain("vat_above_any_rate_share");
+    // Rounding slack: a 0.09 receipt with VAT 0.02 and summed per-line roundings stay plausible.
+    expect(amountConsistencyIssues({ total_net: 0.07, total_vat: 0.02, total_gross: 0.09 })).not.toContain("vat_above_any_rate_share");
+    expect(amountConsistencyIssues({ total_net: 0.7, total_vat: 0.2, total_gross: 0.9 })).not.toContain("vat_above_any_rate_share");
   });
 });

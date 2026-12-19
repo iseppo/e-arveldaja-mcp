@@ -251,7 +251,16 @@ export type CamtParsedEntryPayload = Omit<ParsedCamtEntry, "legacy_identities" |
 };
 
 /** The parse_camt053 envelope. */
-export type CamtParsePayload = Pick<CamtParseResult, "summary" | "statement_metadata"> & { entries: CamtParsedEntryPayload[] };
+/** The parse summary as an assistant reads it: counts and totals by direction, totals per currency (`camtStatementTotals`). */
+export interface CamtParseSummaryPayload {
+  entry_count: number;
+  incoming_count: number;
+  outgoing_count: number;
+  duplicate_count: number;
+  totals: CamtStatementTotals;
+}
+
+export type CamtParsePayload = Pick<CamtParseResult, "statement_metadata"> & { summary: CamtParseSummaryPayload; entries: CamtParsedEntryPayload[] };
 
 // OUTPUT layer. This is the only CAMT module that shapes MCP envelopes and
 // applies the OCR/untrusted-text sandbox (wrapUntrustedOcr). The pure
@@ -955,6 +964,22 @@ function detailItemCount(data: CamtImportRenderData): number {
   return data.executionReport?.command_partitions === undefined ? data.results.length : data.results.length + (data.unwritten?.length ?? 0);
 }
 
+/**
+ * Characters of held-row listing a zero-write compact preview inlines across all
+ * hold codes: about half the batch summary target (16 KB), so the count and
+ * reason of every code stay visible; the rest is reached with narrower dates.
+ */
+const ZERO_WRITE_HELD_LIST_CHARS = 8_000;
+
+/** " (transaction 1, 2; journal 3)": the booked rows a held row was compared against. */
+function heldRowComparedClause(row: CamtSkippedRow): string {
+  const parts = [
+    ...(row.duplicate_transaction_ids.length > 0 ? [`transaction ${row.duplicate_transaction_ids.join(", ")}`] : []),
+    ...((row.journal_ids?.length ?? 0) > 0 ? [`journal ${row.journal_ids!.join(", ")}`] : []),
+  ];
+  return parts.length > 0 ? ` (${parts.join("; ")})` : "";
+}
+
 interface CamtCompactInput {
   readonly mode: "DRY_RUN" | "EXECUTED";
   readonly data: CamtImportRenderData;
@@ -1077,6 +1102,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     code: "camt_transfer_leg_acknowledgement_unused",
     message: `acknowledged_transfer_legs entry for journal ${ack.journal_id} (movement_identity ${ack.movement_identity}) was not applied: no entry of this statement is held for that movement and journal.`,
   })), moreHint));
+  let heldListChars = ZERO_WRITE_HELD_LIST_CHARS;
   for (const code of CAMT_HOLD_SKIP_CODES) {
     if (code === CAMT_CLIENT_CODE_AMBIGUOUS) {
       warnings.push(...cappedWarnings(code, heldRows.filter(row => row.skip_code === code).map(row => ({
@@ -1089,9 +1115,25 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     if (rows.length === 0) continue;
     // The gate's reason carries the measured balance difference: show it once.
     const detail = code === CROSS_SOURCE_BALANCE_GATE ? ` ${rows[0]!.reason}` : "";
-    const listed = CAMT_HELD_NEW_ROW_CODES.includes(code)
-      ? ` Rows: ${rows.slice(0, 3).map(row => `${row.date} ${row.direction === "DBIT" ? "-" : ""}${row.amount.toFixed(2)}${row.counterparty ? ` ${wrapUntrustedOcr(row.counterparty)}` : ""}`).join("; ")}${rows.length > 3 ? `; ${moreHint}` : "."}`
-      : "";
+    // A zero-write preview issues no plan to page, so the held rows of every
+    // hold code are named here, with the booked rows they were compared
+    // against, up to one listing budget shared by all codes: one warning per
+    // code keeps its count and reason when the summary budget prunes warnings.
+    const texts = rows.map(row => `${row.date} ${row.direction === "DBIT" ? "-" : ""}${row.amount.toFixed(2)}${row.counterparty ? ` ${wrapUntrustedOcr(row.counterparty)}` : ""}${zeroWrite ? heldRowComparedClause(row) : ""}`);
+    let shownCount = Math.min(3, texts.length);
+    if (zeroWrite) {
+      shownCount = 0;
+      while (shownCount < texts.length && texts[shownCount]!.length + 2 <= heldListChars) {
+        heldListChars -= texts[shownCount]!.length + 2;
+        shownCount += 1;
+      }
+    }
+    const notListed = rows.length - shownCount;
+    const listed = !zeroWrite && !CAMT_HELD_NEW_ROW_CODES.includes(code)
+      ? ""
+      : shownCount === 0
+        ? ` ${notListed} row(s) not listed (response size); ${moreHint}`
+        : ` Rows: ${texts.slice(0, shownCount).join("; ")}${notListed > 0 ? `; ${zeroWrite ? `${notListed} more not listed; ` : ""}${moreHint}` : "."}`;
     warnings.push({ code, message: `${rows.length} ${camtHoldWarningText(code)}${detail}${listed}` });
   }
   if (data.inlineSource === true && ((dryRun && data.planHandle !== undefined) || (!dryRun && (data.unwritten?.length ?? 0) > 0))) {
@@ -1135,7 +1177,8 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     date: row.date,
     amount: row.amount,
     currency: row.currency,
-    type: row.type,
+    // In words: a bare `type: "D"` reads as a ledger debit (money out), but D is money in.
+    direction: row.type === "D" ? "money in" : "money out",
     // Display-only in the compact surface; identity/dedup operate on the raw
     // entry.bank_reference upstream, so wrapping here is safe. (The full
     // envelope keeps bank_reference raw, unchanged, for byte-compatibility.)
@@ -1225,7 +1268,15 @@ function wrapUnlessShape(value: string | undefined, shape: RegExp, stripWhitespa
  */
 export function renderCamtParsePayload(parsed: CamtParseResult): CamtParsePayload {
   return {
-    summary: parsed.summary,
+    // credit_total / debit_total were bare numbers: 400 was read as 4 € (GEAR
+    // P12) and CRDT/DBIT got swapped with ledger debit/credit.
+    summary: {
+      entry_count: parsed.summary.entry_count,
+      incoming_count: parsed.summary.credit_count,
+      outgoing_count: parsed.summary.debit_count,
+      duplicate_count: parsed.summary.duplicate_count,
+      totals: camtStatementTotals(parsed.entries, "Whole statement (parsed only, nothing created)"),
+    },
     // statement_id and bank_name originate from the uploaded XML and
     // are attacker-controllable at the same layer as the entries.
     statement_metadata: {

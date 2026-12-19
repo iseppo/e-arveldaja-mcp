@@ -10,7 +10,7 @@ import {
   type RenderedDuplicatePostingSuspect,
   renderDuplicatePostingSuspects,
 } from "../../bank-posting-duplicate-guard.js";
-import { roundMoney } from "../../money.js";
+import { directionTotals, roundMoney } from "../../money.js";
 import { cappedWarnings, createOperationSummary, type OperationSummaryV1 } from "../../operation-summary.js";
 import { currentToolProfile, isToolVisibleForProfile } from "../../tool-profile.js";
 import type { CompactReviewItem, CompactWarning } from "../../operation-outcome.js";
@@ -722,7 +722,7 @@ export function renderSuggestCompact(
     duplicates: duplicateRows.length,
     needs_review: reviewRows.length,
   };
-  const totals: Record<string, number> = { ...(data.compact?.matchedTotalsByCurrency ?? {}) };
+  const totals = directionTotals(data.compact?.matchedTotals ?? [], "Bank rows with a suggested invoice match (nothing confirmed)");
 
   // Unresolved review items + a degraded duplicate scan surface as warnings —
   // never dropped from the lean surface.
@@ -945,10 +945,14 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     errors: errorCount,
   };
 
-  const totals: Record<string, number> = {};
-  for (const descriptor of projection.confirms) {
-    totals[descriptor.currency] = roundMoney((totals[descriptor.currency] ?? 0) + descriptor.amount);
-  }
+  const totals = directionTotals(
+    projection.confirms.map(descriptor => ({
+      currency: descriptor.currency,
+      direction: descriptor.direction === "D" ? "incoming" as const : "outgoing" as const,
+      amount: descriptor.amount,
+    })),
+    dryRun ? "Bank rows this run would confirm against invoices" : "Bank rows this run planned to confirm against invoices (counts say how many were confirmed)",
+  );
 
   const warnings: CompactWarning[] = [];
   const moreHint = dryRun && input.planHandle !== undefined
@@ -1235,10 +1239,16 @@ export function renderInterAccountCompact(input: InterAccountCompactInput): Reco
     errors: errorCount,
   };
 
-  const totals: Record<string, number> = {};
+  // Money moved between the company's own accounts: neither in nor out of the
+  // company, so one `transferred_<ccy>` sum per currency, labelled like the
+  // other bank totals.
+  const totals: Record<string, number | string> = {};
   for (const action of m.confirmActions) {
-    totals[action.confirmedCurrency] = roundMoney((totals[action.confirmedCurrency] ?? 0) + action.confirmedNominalAmount);
+    const key = `transferred_${(action.confirmedCurrency || "UNKNOWN").toLowerCase()}`;
+    totals[key] = roundMoney(((totals[key] as number | undefined) ?? 0) + action.confirmedNominalAmount);
   }
+  const transferred = Object.entries(totals).map(([key, amount]) => `${(amount as number).toFixed(2)} ${key.slice("transferred_".length).toUpperCase()}`);
+  totals.display = `${dryRun ? "Transfers between your own accounts this run would confirm" : "Transfers between your own accounts this run planned to confirm (counts say how many were confirmed)"}: ${transferred.length > 0 ? transferred.join("; ") : "none"}`;
 
   // Ambiguous / cross-currency / unresolved rows surface as warnings — never
   // dropped from the lean surface.
