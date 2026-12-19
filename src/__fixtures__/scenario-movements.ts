@@ -470,6 +470,8 @@ function agreementWithRow(nested: Record<string, unknown>, row: Record<string, u
 }
 
 /** Legs an object names through one of its own scalar fields. */
+// Changing what this reads (or buildNames) can make the S7 scan cache drift from the uncached path:
+// rerun `npm run test:movement-parity` after any such change.
 function legsNamedBy(object: Record<string, unknown>, names: Names): string[] {
   const legs = new Set<string>();
   const visit = (key: string, value: unknown) => {

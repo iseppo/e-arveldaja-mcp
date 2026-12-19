@@ -6,7 +6,6 @@ on:
   push:
     branches:
       - master
-      - chore/test-speed
 
 concurrency:
   group: ci-${{ github.ref }}

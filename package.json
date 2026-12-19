@@ -61,6 +61,7 @@
     "test:fast": "vitest run --project fast",
     "test:slow": "vitest run --project slow",
     "test:manifest": "node scripts/check-test-lanes.mjs",
+    "test:movement-parity": "node scripts/check-movement-parity.mjs",
     "test:watch": "vitest",
     "test:integration": "npm run build && vitest run --config vitest.integration.config.ts"
   },
