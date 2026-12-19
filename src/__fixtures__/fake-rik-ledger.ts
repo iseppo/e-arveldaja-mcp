@@ -5,9 +5,13 @@ import { PurchaseInvoicesApi } from "../api/purchase-invoices.api.js";
 import { ReferenceDataApi } from "../api/readonly.api.js";
 import { SaleInvoicesApi } from "../api/sale-invoices.api.js";
 import { TransactionsApi } from "../api/transactions.api.js";
-import { HttpError, type HttpClient } from "../http-client.js";
+import { type HttpClient, type RequestOptions } from "../http-client.js";
 import type { ApiContext } from "../tools/crud/shared.js";
-import type { Account, AccountDimension, BankAccount, Client, Journal, Posting, Transaction, TransactionDistribution } from "../types/api.js";
+import { checkDimension, conflict, requireRow, success, type Method, type Row } from "./fake-rik-common.js";
+import { checkRoute, injectFault, type FakeFault } from "./fake-rik-transport.js";
+import { FakeInvoices } from "./fake-rik-invoices.js";
+import { FakeReference } from "./fake-rik-reference.js";
+import type { ApiFile, Account, AccountDimension, BankAccount, Client, Journal, Posting, Transaction, TransactionDistribution } from "../types/api.js";
 
 // A SYNTHETIC, stateful, in-memory fake of the RIK e-arveldaja REST surface the
 // bank flows use. It sits BELOW the real API classes (TransactionsApi,
@@ -24,13 +28,12 @@ import type { Account, AccountDimension, BankAccount, Client, Journal, Posting, 
 // - ref_number is capped at 20 characters (409 otherwise).
 // - list pages carry no total_items; a page past the end is
 //   {current_page: N+1, total_pages: 1, items: []}.
-// - the journal list omits postings (listAllWithPostings fetches each one).
+// - journal lists include postings in the recorded snapshots. The cache
+//   tests also exercise the compact variant with an extra GET per journal.
 // - confirmed item readback uses relation_table "accounts" with the native
 //   composite relation_id `${accounts_id}${accounts_dimensions_id}`.
 
 const PAGE_SIZE = 100;
-
-type Row = Record<string, unknown>;
 
 export interface FakeBankAccountSpec {
   dimensionId: number;
@@ -42,6 +45,11 @@ export interface FakeBankAccountSpec {
 
 export interface FakeLedgerOptions {
   companyName?: string;
+  faults?: FakeFault[];
+  timestamp?: string;
+  omitJournalPostings?: boolean;
+  /** Shared demo rule in reference_register_no_docnumber. Own-bank fixtures allow distinct dimensions. */
+  rejectSameAccount?: boolean;
   bankAccounts: FakeBankAccountSpec[];
   /** Extra chart accounts (id = account number); dimensions optional. */
   accounts?: Array<{ id: number; name: string; type?: string; dimensions?: Array<{ id: number; title: string }> }>;
@@ -49,7 +57,7 @@ export interface FakeLedgerOptions {
 }
 
 export interface FakeMutation {
-  method: "POST" | "PATCH" | "DELETE";
+  method: Exclude<Method, "GET">;
   path: string;
   body?: unknown;
   /** The id a successful create answered with (the scenario movement check maps writes through it). */
@@ -65,10 +73,6 @@ interface StoredTransaction extends Row {
 let fakeLedgerCount = 0;
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
-
-function conflict(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, message: string): HttpError {
-  return new HttpError(`HTTP 409 ${method} ${path}`, 409, method, path, { upstream_detail: message });
-}
 
 export class FakeRikLedger {
   readonly transactions = new Map<number, StoredTransaction>();
@@ -87,6 +91,14 @@ export class FakeRikLedger {
   private nextClientId = 7001;
   readonly client: HttpClient;
   readonly api: ApiContext;
+  readonly invoices: FakeInvoices;
+  readonly reference: FakeReference;
+  readonly userDocuments = new Map<string, ApiFile>();
+  readonly faults: FakeFault[];
+  readonly timestamp: string;
+  private readonly rejectSameAccount: boolean;
+  private readonly omitJournalPostings: boolean;
+  private nextAttachmentId = 90001;
 
   constructor(options: FakeLedgerOptions) {
     this.companyName = options.companyName ?? "Synthetic Own OÜ";
@@ -108,22 +120,26 @@ export class FakeRikLedger {
       ...bankAccountIds.map(id => chartAccount(id, `Pank ${id}`, "Varad", "D")),
       ...(options.accounts ?? []).map(account => chartAccount(account.id, account.name, account.type ?? "Kulud", account.type === "Varad" || (account.type ?? "Kulud") === "Kulud" ? "D" : "C")),
     ];
-    this.companyClientId = this.addClient(this.companyName);
+    for (const account of this.accounts) account.allows_dimensions = this.dimensions.some(d => d.accounts_id === account.id);
     for (const client of options.clients ?? []) this.clients.set(client.id, liveClient(client.id, client.name, client.code));
 
-    const namespace = `fake-rik-${++fakeLedgerCount}-${Math.random().toString(16).slice(2)}`;
+    this.companyClientId = this.addClient(this.companyName);
+    this.faults = structuredClone(options.faults ?? []);
+    this.timestamp = options.timestamp ?? "2026-12-20T12:00:00";
+    this.rejectSameAccount = options.rejectSameAccount ?? false;
+    this.omitJournalPostings = options.omitJournalPostings ?? false;
+    this.reference = new FakeReference(this);
+    this.invoices = new FakeInvoices(this);
+    const namespace = `fake-rik-${++fakeLedgerCount}`;
     const client = {
       cacheNamespace: namespace,
       connectionFingerprint: namespace,
       apiBaseUrl: `https://${namespace}.invalid/v1`,
-      get: async (path: string, params?: Record<string, unknown>) => this.get(path, params),
-      post: async (path: string, body: unknown) => this.write("POST", path, body),
-      patch: async (path: string, body: unknown) => this.write("PATCH", path, body),
-      delete: async (path: string) => this.write("DELETE", path, undefined),
-      request: async (path: string, init: { method?: string; body?: unknown }) => {
-        if (init.method === "GET" || init.method === undefined) return this.get(path, undefined);
-        return this.write(init.method as "POST" | "PATCH" | "DELETE", path, init.body);
-      },
+      get: (path: string, params?: Row) => this.request("GET", path, undefined, params),
+      post: (path: string, body: unknown) => this.request("POST", path, body),
+      patch: (path: string, body: unknown) => this.request("PATCH", path, body),
+      delete: (path: string) => this.request("DELETE", path),
+      request: (path: string, init: RequestOptions = {}) => this.request(init.method ?? "GET", path, init.body, init.params),
     } as unknown as HttpClient;
     this.client = client;
     this.api = {
@@ -138,6 +154,7 @@ export class FakeRikLedger {
   }
 
   addClient(name: string, code?: string): number {
+    while (this.clients.has(this.nextClientId)) this.nextClientId++;
     const id = this.nextClientId++;
     this.clients.set(id, liveClient(id, name, code));
     return id;
@@ -150,13 +167,13 @@ export class FakeRikLedger {
     return dimension.accounts_id;
   }
 
-  /** A hand-made, registered GENERAL journal (as entered in the e-arveldaja UI). */
+  /** A hand-made, registered ENTRY journal (as entered in the e-arveldaja UI). */
   seedManualJournal(input: { date: string; postings: Array<{ accounts_id: number; accounts_dimensions_id?: number | null; type: "D" | "C"; amount: number }>; title?: string; document_number?: string | null }): number {
     const id = this.nextJournalId++;
     this.seeded.journals.push(id);
     this.journals.set(id, {
       id, number: id, title: input.title ?? "Manual transfer", effective_date: input.date, registered: true, is_deleted: false,
-      operation_type: "GENERAL", document_number: input.document_number ?? null, cl_currencies_id: "EUR", clients_id: null,
+      operation_type: "ENTRY", document_number: input.document_number ?? null, cl_currencies_id: "EUR", clients_id: null,
       postings: input.postings.map((posting, index) => ({ id: id * 10 + index, journals_id: id, ...posting, base_amount: posting.amount, cl_currencies_id: "EUR", is_deleted: false })),
     } as Journal & { id: number });
     return id;
@@ -212,210 +229,341 @@ export class FakeRikLedger {
   // ---------------------------------------------------------------- reads
 
   private readTransaction(row: StoredTransaction): Transaction {
-    const { stored_type: _stored, ...rest } = row;
-    return structuredClone({ ...rest, type: "C" }) as unknown as Transaction;
+    const { stored_type: _stored, is_deleted: _deleted, ...rest } = row;
+    return { ...rest, type: "C" } as unknown as Transaction;
   }
 
-  private page(items: unknown[], params?: Record<string, unknown>) {
-    const requested = Number(params?.page ?? 1);
-    const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
-    if (requested > totalPages) return { current_page: requested, total_pages: 1, items: [] };
-    return { current_page: requested, total_pages: totalPages, items: items.slice((requested - 1) * PAGE_SIZE, requested * PAGE_SIZE) };
+  allocateJournalId(): number {
+    return this.nextJournalId++;
   }
 
-  private async get(rawPath: string, params?: Record<string, unknown>): Promise<unknown> {
-    const path = rawPath.split("?")[0]!;
-    let match: RegExpExecArray | null;
-    switch (path) {
-      case "/transactions":
-        return this.page(this.liveTransactions().sort((a, b) => a.id - b.id).map(row => this.readTransaction(row)), params);
-      case "/journals":
-        return this.page([...this.journals.values()].sort((a, b) => a.id - b.id).map(journal => {
-          const { postings: _postings, ...rest } = structuredClone(journal);
-          return rest;
-        }), params);
-      case "/clients":
-        return this.page([...this.clients.values()].map(client => structuredClone(client)), params);
-      case "/sale_invoices":
-      case "/purchase_invoices":
-      case "/products":
-        return this.page([], params);
-      case "/bank_accounts": return structuredClone(this.bankAccounts);
-      case "/account_dimensions": return structuredClone(this.dimensions);
-      case "/accounts": return structuredClone(this.accounts);
-      case "/currencies": return [{ id: "EUR" }, { id: "USD" }];
-      case "/purchase_articles":
-      case "/sale_articles":
-      case "/templates":
-      case "/projects":
-      case "/invoice_series":
-        return [];
-      case "/invoice_info": return { invoice_company_name: this.companyName };
-      case "/vat_info": return { vat_number: null, tax_refnumber: null };
+  private collection(root: string): Map<number, object> | undefined {
+    switch (root) {
+      case "transactions": return this.transactions;
+      case "journals": return this.journals;
+      case "clients": return this.clients;
+      case "products": return this.reference.products;
+      case "sale_invoices": return this.invoices.sales;
+      case "purchase_invoices": return this.invoices.purchases;
     }
-    if ((match = /^\/transactions\/(\d+)$/.exec(path))) {
-      const row = this.transactions.get(Number(match[1]));
-      if (!row || row.is_deleted === true) throw new HttpError(`HTTP 404 GET ${path}`, 404, "GET", path);
-      return this.readTransaction(row);
-    }
-    if ((match = /^\/journals\/(\d+)$/.exec(path))) {
-      const journal = this.journals.get(Number(match[1]));
-      if (!journal) throw new HttpError(`HTTP 404 GET ${path}`, 404, "GET", path);
-      return structuredClone(journal);
-    }
-    if ((match = /^\/clients\/(\d+)$/.exec(path))) {
-      const client = this.clients.get(Number(match[1]));
-      if (!client) throw new HttpError(`HTTP 404 GET ${path}`, 404, "GET", path);
-      return structuredClone(client);
-    }
-    throw new Error(`fake RIK: unexpected GET ${path}`);
   }
 
-  // --------------------------------------------------------------- writes
-
-  private async write(method: "POST" | "PATCH" | "DELETE", rawPath: string, body: unknown): Promise<unknown> {
-    const path = rawPath.split("?")[0]!;
-    const mutation: FakeMutation = { method, path, ...(body !== undefined ? { body: structuredClone(body) } : {}) };
-    this.mutations.push(mutation);
-    const result = await this.applyWrite(method, path, body);
-    const created = (result as { created_object_id?: unknown } | undefined)?.created_object_id;
-    if (typeof created === "number") mutation.created_id = created;
-    return result;
+  private listPage(root: string, rows: object[], params: Row) {
+    const requested = Number(params.page ?? 1);
+    const since = params.modified_since;
+    if (!Number.isSafeInteger(requested) || requested < 1) throw conflict("GET", "/" + root, "Invalid page.");
+    if (since != null && !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(String(since))) {
+      throw conflict("GET", "/" + root, "Invalid modified_since.");
+    }
+    const dateField = { journals: "effective_date", transactions: "date", purchase_invoices: "create_date", sale_invoices: "journal_date" }[root];
+    const filtered = (rows as Row[]).filter(row => {
+      if (row.is_deleted && root !== "clients" && !(root === "journals" && row.operation_type === "TRANSACTION")) return false;
+      // The fixture clock is frozen for all records, including trusted seeds.
+      if (since && String(since) > this.timestamp) return false;
+      if (dateField) {
+        const date = String(row[dateField] ?? row.create_date);
+        if (params.start_date && date < String(params.start_date)) return false;
+        if (params.end_date && date > String(params.end_date)) return false;
+      }
+      if (root === "journals") return !params.operation_type || row.operation_type === params.operation_type;
+      if (!dateField) return true;
+      if (params.status && row.status !== params.status) return false;
+      if (params.clients_id != null && String(row.clients_id) !== String(params.clients_id)) return false;
+      // src/tools/crud/transactions.ts: live ignores the type filter too.
+      if (root === "transactions") return true;
+      return !params.payment_status || (row.payment_status || "NOT_PAID") === params.payment_status;
+    }).sort((a, b) => Number(a.id) - Number(b.id));
+    const items = filtered.slice((requested - 1) * PAGE_SIZE, requested * PAGE_SIZE).map(row => {
+      const item = { ...row };
+      if (root === "transactions") {
+        delete item.stored_type;
+        delete item.items;
+        item.type = "C";
+      }
+      if (root === "journals" && this.omitJournalPostings) delete item.postings;
+      if (root.endsWith("_invoices")) {
+        for (const key of ["journals", "transactions", "credit_invoices", "deliveries", "settlements"]) delete item[key];
+        delete item.items;
+      }
+      return item;
+    });
+    // reference_rik_api_readback_quirks: even a full last page announces one more.
+    return { current_page: requested, total_pages: items.length ? Math.floor(filtered.length / PAGE_SIZE) + 1 : 1, items };
   }
 
-  private async applyWrite(method: "POST" | "PATCH" | "DELETE", path: string, body: unknown): Promise<unknown> {
-    let match: RegExpExecArray | null;
-    if (method === "POST" && path === "/transactions") return this.createTransaction(body as Row);
-    if (method === "POST" && path === "/clients") {
-      const id = this.addClient(String((body as Row).name ?? "Client"), (body as Row).code as string | undefined);
-      return { code: 200, created_object_id: id, messages: [] };
+  private document(method: Method, path: string, parent: Row, body: Row) {
+    const key = path.startsWith("/transactions/") ? "uploaded_files_id" : "base_document_files_id";
+    if (method === "PUT") {
+      const { name, contents } = body;
+      if (typeof name !== "string" || !name || typeof contents !== "string" || !contents ||
+          Buffer.from(contents, "base64").toString("base64") !== contents) throw conflict(method, path, "Invalid file.");
+      this.userDocuments.set(path, { name, contents });
+      parent[key] = this.nextAttachmentId++;
+      return success();
     }
-    if (method === "PATCH" && (match = /^\/transactions\/(\d+)\/register$/.exec(path))) {
-      return this.register(Number(match[1]), body as TransactionDistribution[], path);
-    }
-    if (method === "PATCH" && (match = /^\/transactions\/(\d+)\/invalidate$/.exec(path))) {
-      return this.invalidate(Number(match[1]), path);
-    }
-    if (method === "PATCH" && (match = /^\/transactions\/(\d+)$/.exec(path))) {
-      const row = this.liveRow(Number(match[1]), method, path);
-      if (row.status !== "PROJECT") throw conflict(method, path, "Confirmed transaction cannot be changed.");
-      const patch = { ...(body as Row) };
-      delete patch.type;
-      Object.assign(row, patch);
-      return { code: 200, messages: [] };
-    }
-    if (method === "DELETE" && (match = /^\/transactions\/(\d+)$/.exec(path))) {
-      const row = this.liveRow(Number(match[1]), method, path);
-      if (row.status !== "PROJECT") throw conflict(method, path, "Confirmed transaction cannot be deleted.");
-      row.is_deleted = true;
-      return { code: 200, messages: [] };
-    }
-    if (method === "POST" && path === "/journals") {
-      const input = body as Journal;
-      const id = this.nextJournalId++;
-      this.journals.set(id, {
-        ...structuredClone(input), id, number: id, registered: false, is_deleted: false, operation_type: "GENERAL",
-        postings: (input.postings ?? []).map((posting, index) => ({ ...posting, id: id * 10 + index, journals_id: id, is_deleted: false })),
-      } as Journal & { id: number });
-      return { code: 200, created_object_id: id, messages: [] };
-    }
-    if (method === "PATCH" && (match = /^\/journals\/(\d+)\/register$/.exec(path))) {
-      const journal = this.journals.get(Number(match[1]));
-      if (!journal || journal.is_deleted) throw conflict(method, path, "No such object.");
-      journal.registered = true;
-      return { code: 200, messages: [] };
-    }
-    throw new Error(`fake RIK: unexpected ${method} ${path}`);
+    const file = this.userDocuments.get(path);
+    if (!file) throw conflict(method, path, "No file found.");
+    if (method === "GET") return file;
+    this.userDocuments.delete(path);
+    parent[key] = null;
+    return success();
   }
 
-  private liveRow(id: number, method: "PATCH" | "DELETE", path: string): StoredTransaction {
-    const row = this.transactions.get(id);
-    if (!row || row.is_deleted === true) throw conflict(method, path, "No such object.");
-    return row;
+  private async request(method: Method, rawPath: string, body?: unknown, params?: Row): Promise<unknown> {
+    const [path, query] = rawPath.split("?");
+    checkRoute(method, path);
+    injectFault(this.faults, method, path);
+    const mutation: FakeMutation | undefined = method === "GET" ? undefined :
+      { method, path, ...(body !== undefined ? { body: structuredClone(body) } : {}) };
+    if (mutation) this.mutations.push(mutation);
+    const result = method === "GET"
+      ? await this.get(path, { ...Object.fromEntries(new URLSearchParams(query)), ...params })
+      : await this.applyWrite(method, path, structuredClone(body));
+    if (method === "DELETE" && /^\/[a-z_]+\/\d+$/.test(path)) this.userDocuments.delete(path + "/document_user");
+    const created = (result as Row)?.created_object_id;
+    if (mutation && typeof created === "number") mutation.created_id = created;
+    return structuredClone(result);
   }
 
-  private createTransaction(body: Row): unknown {
-    const path = "/transactions";
-    if (typeof body.ref_number === "string" && body.ref_number.length > 20) throw conflict("POST", path, "ref_number is too long");
-    const type = body.type === "D" ? "D" : "C";
-    const dimension = this.dimensions.find(row => row.id === body.accounts_dimensions_id);
+  // Keep the original get/applyWrite seams for case-specific GEAR ledgers.
+  private async get(path: string, params: Row = {}): Promise<unknown> {
+    const method = "GET";
+    const [, root, rawId, action] = path.split("/");
+    const id = Number(rawId);
+    const rows = this.collection(root);
+    if (!rawId) {
+      if (rows) return this.listPage(root, [...rows.values()], params);
+      if (root === "projects") return this.listPage(root, this.reference.projects, params);
+    }
+    if (rows && rawId && !action) {
+      // Soft-deleted registration journals remain available to listAllWithPostings.
+      const journal = root === "journals" && this.journals.get(id);
+      if (journal && journal.operation_type === "TRANSACTION") return journal;
+      const row = requireRow(rows, id, method, path);
+      return root === "transactions" ? this.readTransaction(row as StoredTransaction) : row;
+    }
+    if (rows && action === "document_user") return this.document(method, path, requireRow(rows, id, method, path) as Row, {});
+    if (root === "sale_invoices") return this.invoices.handle(method, path, {});
+    return this.reference.handle(method, path, {});
+  }
+
+  private async applyWrite(method: Exclude<Method, "GET">, path: string, input: unknown): Promise<unknown> {
+    const [, root, rawId, action] = path.split("/");
+    const id = Number(rawId);
+    const rows = this.collection(root);
+    if (root === "transactions" && action === "register") return this.register(id, input as TransactionDistribution[], path);
+    if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input))) throw conflict(method, path, "Expected an object.");
+    const body = (input ?? {}) as Row;
+    if (rows && action === "document_user") return this.document(method, path, requireRow(rows, id, method, path) as Row, body);
+    if (root === "journals") return this.journal(method, path, id, action, body);
+    if (root.endsWith("_invoices")) return this.invoices.handle(method, path, body);
+    if (root !== "transactions") return this.reference.handle(method, path, body);
+    if (method === "POST") return this.createTransaction(body);
+    if (action === "invalidate") return this.invalidate(id, path);
+    const row = requireRow(this.transactions, id, method, path);
+    if (row.status !== "PROJECT") throw conflict(method, path, "Confirmed transaction cannot be changed or deleted.");
+    if (method === "DELETE") row.is_deleted = true;
+    else {
+      const fields = this.transactionFields({ ...row, type: row.stored_type, ...body }, method, path);
+      // Metadata edits must preserve the bank's own EUR value, even if it
+      // disagrees with a quoted rate (GEAR P10).
+      const unchanged = row.amount === fields.amount && row.currency_rate === fields.currency_rate &&
+        row.cl_currencies_id === fields.cl_currencies_id;
+      Object.assign(row, fields, { base_amount: unchanged ? row.base_amount : fields.base_amount });
+    }
+    return success();
+  }
+
+  private journal(method: Method, path: string, id: number, action: string | undefined, body: Row) {
+    const current = method === "POST" ? undefined : requireRow(this.journals, id, method, path);
+    if (current && !["ENTRY", "INITIAL"].includes(current.operation_type ?? "")) {
+      throw conflict(method, path, "Cannot edit this type of journal entry.");
+    }
+    if (current && action === "invalidate") {
+      if (!current.registered) throw conflict(method, path, "Journal is not registered.");
+      current.registered = false;
+      delete current.register_date;
+      return success();
+    }
+    if (current?.registered && (method === "DELETE" || action || Object.keys(body).some(k => k !== "title" && k !== "document_number"))) {
+      throw conflict(method, path, "Journal is already registered.");
+    }
+    if (current && method === "DELETE") {
+      current.is_deleted = true;
+      return success();
+    }
+    if (current && action === "register") {
+      const postings = current.postings;
+      if (!postings.length || postings.reduce((sum, p) => sum + (p.type === "D" ? 1 : -1) * Math.round((p.base_amount ?? p.amount) * 100), 0)) {
+        throw conflict(method, path, "Debit and credit sums differ.");
+      }
+      current.registered = true;
+      current.register_date = this.timestamp.slice(0, 10);
+      return success();
+    }
+    const fields = Object.fromEntries(["clients_id", "subclients_id", "effective_date", "title", "document_number", "cl_currencies_id", "currency_rate", "postings"]
+      .filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
+    const journal = { cl_currencies_id: "EUR", base_document_files_id: null, operation_type: "ENTRY",
+      registered: false, is_deleted: false, ...current, ...fields } as Journal;
+    if (!journal.effective_date || !Array.isArray(journal.postings) || !journal.postings.length) throw conflict(method, path, "Missing date or postings.");
+    if ((journal.title?.length ?? 0) > 100) throw conflict(method, path, "Title is too long.");
+    if (journal.clients_id != null) requireRow(this.clients, journal.clients_id, method, path);
+    if (!current || body.postings !== undefined || body.currency_rate !== undefined || body.cl_currencies_id !== undefined) {
+      journal.postings = journal.postings.map((posting, index) => {
+        if (!posting || !Number.isFinite(posting.amount) || (posting.type !== "C" && posting.type !== "D")) {
+          throw conflict(method, path, "Invalid posting.");
+        }
+        checkDimension(this, posting.accounts_id, posting.accounts_dimensions_id, method, path);
+        const currency = posting.cl_currencies_id ?? journal.cl_currencies_id;
+        const rate = currency === "EUR" ? 1 : journal.currency_rate;
+        if (!rate || rate <= 0) throw conflict(method, path, "Missing exchange rate.");
+        const parent = current?.id ?? this.nextJournalId;
+        return { ...posting, id: parent * 1000 + index, journals_id: parent, is_deleted: false,
+          cl_currencies_id: currency, base_amount: round2(posting.amount / rate) };
+      });
+    }
+    const journalId = current?.id ?? this.allocateJournalId();
+    this.journals.set(journalId, { ...journal, id: journalId, number: current?.number ?? journalId });
+    return success(current ? undefined : journalId);
+  }
+
+  private transactionFields(body: Row, method: Method, path: string) {
+    for (const [field, max] of [["ref_number", 20], ["description", 150], ["bank_account_name", 100]] as const) {
+      const value = body[field];
+      if (value != null && (typeof value !== "string" || value.length > max)) throw conflict(method, path, field + " is invalid or too long.");
+    }
+    const dimension = this.dimensions.find(row => row.id === body.accounts_dimensions_id && !row.is_deleted);
     if (!dimension || !this.bankAccounts.some(bank => bank.accounts_dimensions_id === dimension.id)) {
-      throw conflict("POST", path, "Bank account not found.");
+      throw conflict(method, path, "Bank account not found.");
     }
-    const id = this.nextTransactionId++;
-    const currency = typeof body.cl_currencies_id === "string" ? body.cl_currencies_id : "EUR";
-    const amount = Number(body.amount);
-    const rate = typeof body.currency_rate === "number" ? body.currency_rate : null;
-    const row: StoredTransaction = {
-      bank_ref_number: null, bank_account_no: null, bank_account_name: null, ref_number: null, description: null, clients_id: null,
-      ...structuredClone(body),
-      id, stored_type: type, status: "PROJECT", is_deleted: false, accounts_id: dimension.accounts_id, cl_currencies_id: currency,
-      base_amount: currency === "EUR" ? amount : rate ? round2(amount / rate) : amount,
-    };
-    delete row.type;
-    this.transactions.set(id, row);
-    return { code: 200, created_object_id: id, messages: [] };
+    if (body.clients_id != null) requireRow(this.clients, Number(body.clients_id), method, path);
+    const { type, amount, cl_currencies_id: currency, date } = body;
+    if ((type !== "C" && type !== "D") || typeof amount !== "number" || !Number.isFinite(amount) || Math.abs(amount) > 1e7 ||
+        typeof currency !== "string" || currency.length !== 3 || typeof date !== "string" || !/^\d{4}-\d\d-\d\d$/.test(date)) {
+      throw conflict(method, path, "Invalid transaction fields.");
+    }
+    const rate = currency === "EUR" ? 1 : body.currency_rate;
+    if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) throw conflict(method, path, "Missing exchange rate.");
+    return {
+      stored_type: type, accounts_dimensions_id: dimension.id, accounts_id: dimension.accounts_id, date, amount,
+      cl_currencies_id: currency, currency_rate: rate, base_amount: round2(amount / rate),
+      bank_account_name: body.bank_account_name ?? null,
+      description: body.description ?? null, clients_id: body.clients_id ?? null, ref_number: body.ref_number ?? null,
+      transactions_files_id: body.transactions_files_id ?? null, export_format: body.export_format ?? null,
+    } as const;
   }
 
-  private register(id: number, distributions: TransactionDistribution[], path: string): unknown {
-    const row = this.liveRow(id, "PATCH", path);
+  private createTransaction(body: Row) {
+    const fields = this.transactionFields(body, "POST", "/transactions");
+    const id = this.nextTransactionId++;
+    this.transactions.set(id, { ...fields, id, status: "PROJECT", is_deleted: false, uploaded_files_id: null,
+      bank_ref_number: null, bank_account_no: null, bank_accounts_id: null, bank_code: null, bank_subtype: null, operation_type: null, items: [] });
+    return success(id);
+  }
+
+  private register(id: number, distributions: TransactionDistribution[], path: string) {
+    const row = requireRow(this.transactions, id, "PATCH", path);
     if (row.status !== "PROJECT") throw conflict("PATCH", path, "Transaction is already registered.");
-    if (row.clients_id == null) throw conflict("PATCH", path, "Buyer or supplier is missing.");
-    if (!Array.isArray(distributions) || distributions.length === 0) throw conflict("PATCH", path, "Distribution is missing.");
-    const total = distributions.reduce((sum, dist) => sum + Math.round(dist.amount * 100), 0);
-    const baseCents = Math.round(Number(row.base_amount ?? row.amount) * 100);
-    if (total !== baseCents && total !== Math.round(Number(row.amount) * 100)) throw conflict("PATCH", path, "Distribution sum differs from the transaction amount.");
+    const client = this.clients.get(Number(row.clients_id));
+    if (!client || client.is_deleted || client.is_active === false) {
+      throw conflict("PATCH", path, "Incoming/outgoing payment cannot be confirmed, the buyer or supplier is missing.");
+    }
+    if (!Array.isArray(distributions) || !distributions.length || distributions.some(d => !d || !Number.isFinite(d.amount))) {
+      throw conflict("PATCH", path, "Distribution is missing.");
+    }
+    const total = distributions.reduce((sum, d) => sum + Math.round(d.amount * 100), 0);
+    const baseCents = Math.round(Number(row.base_amount) * 100);
+    // transactions.api.ts allocationFits: same foreign currency uses face units,
+    // cross-currency settlements and own-bank GL transfers use EUR.
+    const foreign = row.cl_currencies_id !== "EUR";
+    const invoiceCurrencies = new Set(distributions.flatMap(d => {
+      if (d.related_table !== "purchase_invoices" && d.related_table !== "sale_invoices") return [];
+      const invoices = d.related_table === "purchase_invoices" ? this.invoices.purchases : this.invoices.sales;
+      return [requireRow(invoices, Number(d.related_id), "PATCH", path).cl_currencies_id];
+    }));
+    const nominal = foreign && invoiceCurrencies.has(row.cl_currencies_id);
+    if ((foreign && [...invoiceCurrencies].some(c => c !== (nominal ? row.cl_currencies_id : "EUR"))) ||
+        total !== (nominal ? Math.round(Number(row.amount) * 100) : baseCents)) {
+      throw conflict("PATCH", path, "Distribution sum differs from the transaction amount.");
+    }
+    let remaining = baseCents;
+    const amounts = distributions.map((dist, index) => {
+      const cents = index === distributions.length - 1 ? remaining :
+        Math.round(dist.amount * 100 / (nominal ? Number(row.currency_rate) : 1));
+      remaining -= cents;
+      return cents / 100;
+    });
     const cashSide = row.stored_type;
-    const otherSide = cashSide === "D" ? "C" : "D";
-    const journalId = this.nextJournalId++;
+    const title = `${cashSide === "D" ? "Laekumine" : "Tasumine"} nr ${id}, ${client.name}`;
+    const journalId = this.nextJournalId;
     const postings: Posting[] = [{
-      id: journalId * 10, journals_id: journalId, accounts_id: Number(row.accounts_id), accounts_dimensions_id: Number(row.accounts_dimensions_id),
+      id: journalId * 1000, journals_id: journalId, accounts_id: Number(row.accounts_id), accounts_dimensions_id: Number(row.accounts_dimensions_id),
       type: cashSide, amount: baseCents / 100, base_amount: baseCents / 100, cl_currencies_id: "EUR", is_deleted: false,
     }];
-    const items: Row[] = [];
-    distributions.forEach((dist, index) => {
-      if (dist.related_table !== "accounts") throw conflict("PATCH", path, `fake RIK supports only account distributions (got ${dist.related_table}).`);
-      const account = this.accounts.find(row => row.id === dist.related_id);
-      if (!account) throw conflict("PATCH", path, `Account ID=${dist.related_id} not found.`);
-      const dims = this.dimensions.filter(row => row.accounts_id === account.id);
-      if (dims.length > 0 && dist.related_sub_id === undefined) throw conflict("PATCH", path, `Entry cannot be made directly to the account ${account.id} since it has dimensions`);
-      if (dist.related_sub_id !== undefined && !dims.some(row => row.id === dist.related_sub_id)) throw conflict("PATCH", path, `Dimension ID=${dist.related_sub_id} not found.`);
-      if (dist.related_sub_id === row.accounts_dimensions_id) throw conflict("PATCH", path, "Cannot register a transaction against its own bank account.");
-      postings.push({
-        id: journalId * 10 + index + 1, journals_id: journalId, accounts_id: account.id, accounts_dimensions_id: dist.related_sub_id ?? null,
-        type: otherSide, amount: dist.amount, base_amount: dist.amount, cl_currencies_id: "EUR", is_deleted: false,
-      });
-      items.push({
-        id: journalId * 10 + index + 1, relation_table: "accounts", accounts_id: account.id, accounts_dimensions_id: dist.related_sub_id ?? null,
-        relation_id: dist.related_sub_id !== undefined ? Number(`${account.id}${dist.related_sub_id}`) : account.id,
-        amount: dist.amount, base_amount: dist.amount, cl_currencies_id: "EUR",
-      });
+    const payments = new Map<string, ReturnType<FakeInvoices["preparePayment"]>>();
+    const items = distributions.map((dist, index) => {
+      const { related_table: table, related_id: target } = dist;
+      let accountId: number;
+      let dimensionId: number | null;
+      let relationId: number;
+      let linked: Row = {};
+      if (table === "accounts") {
+        accountId = Number(target);
+        dimensionId = dist.related_sub_id ?? null;
+        if (dimensionId == null && this.dimensions.some(d => d.accounts_id === accountId && !d.is_deleted)) {
+          throw conflict("PATCH", path, `Entry cannot be made directly to the account ${accountId} since it has dimensions`);
+        }
+        checkDimension(this, target, dimensionId, "PATCH", path);
+        if (dimensionId === row.accounts_dimensions_id || (this.rejectSameAccount && accountId === row.accounts_id)) {
+          throw conflict("PATCH", path, "Cannot register a transaction against its own bank account.");
+        }
+        relationId = dimensionId == null ? accountId : Number(`${accountId}${dimensionId}`);
+      } else if (table === "purchase_invoices" || table === "sale_invoices") {
+        const key = table + ":" + target;
+        relationId = Number(target);
+        if (!payments.has(key)) {
+          const amount = distributions.reduce((sum, d, i) =>
+            d.related_table === table && d.related_id === target ? sum + Math.round(amounts[i]! * 100) : sum, 0) / 100;
+          payments.set(key, this.invoices.preparePayment(table, relationId, row, amount, path));
+        }
+        ({ accountId, dimensionId } = payments.get(key)!);
+        const invoice = (table === "purchase_invoices" ? this.invoices.purchases : this.invoices.sales).get(relationId)!;
+        linked = { clients_id: invoice.clients_id, client_name: invoice.client_name, item_number: invoice.number,
+          item_date: invoice.create_date, item_sum: invoice.gross_price };
+      } else throw conflict("PATCH", path, "Unknown distribution type.");
+      const line = { id: journalId * 1000 + index + 1, accounts_id: accountId, accounts_dimensions_id: dimensionId,
+        amount: Math.abs(amounts[index]!), base_amount: Math.abs(amounts[index]!), cl_currencies_id: "EUR" };
+      postings.push({ ...line, journals_id: journalId, type: dist.amount < 0 ? cashSide : cashSide === "D" ? "C" : "D", is_deleted: false });
+      return { ...line, amount: dist.amount, base_amount: amounts[index], cl_currencies_id: nominal ? row.cl_currencies_id : "EUR",
+        currency_rate: nominal ? row.currency_rate : 1, relation_table: table, relation_id: relationId, journals_title: title, ...linked };
     });
-    const client = this.clients.get(Number(row.clients_id));
+    // No side effects before every distribution has passed.
+    this.allocateJournalId();
+    for (const payment of payments.values()) payment.apply();
     this.journals.set(journalId, {
-      id: journalId, number: journalId, title: `${cashSide === "D" ? "Laekumine" : "Tasumine"} nr ${id}, ${client?.name ?? ""}`,
+      id: journalId, number: journalId, title, register_date: this.timestamp.slice(0, 10),
       effective_date: String(row.date), registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: id,
       document_number: null, cl_currencies_id: "EUR", clients_id: Number(row.clients_id), postings,
     });
     row.status = "CONFIRMED";
     row.items = items;
-    // RIK answers the register call without the journal id.
-    return { code: 200, messages: [] };
+    return success();
   }
 
   private invalidate(id: number, path: string): unknown {
-    const row = this.liveRow(id, "PATCH", path);
+    const row = requireRow(this.transactions, id, "PATCH", path);
     if (row.status !== "CONFIRMED") throw conflict("PATCH", path, "Transaction is not registered.");
     for (const journal of this.journals.values()) {
       if (journal.operation_type === "TRANSACTION" && journal.operations_id === id) journal.is_deleted = true;
     }
+    this.invoices.undoPayments(id);
     row.status = "PROJECT";
     row.items = [];
-    return { code: 200, messages: [] };
+    return success();
   }
 }
 
-function chartAccount(id: number, name: string, typeEst: string, balance: "D" | "C"): Account {
+export function chartAccount(id: number, name: string, typeEst: string, balance: "D" | "C"): Account {
   return {
     id, name_est: name, name_eng: name, balance_type: balance, account_type_est: typeEst, account_type_eng: typeEst,
     is_valid: true, allows_deactivation: false, is_vat_account: false, is_fixed_asset: false,
