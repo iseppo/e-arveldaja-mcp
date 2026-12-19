@@ -14,7 +14,8 @@ export function summarize(results, models) {
     const rows = results.filter(row => row.model === model);
     return [model, {
       trials: rows.length, valid: rows.filter(row => row.valid).length, passes: rows.filter(row => row.pass).length,
-      gate_failures: rows.filter(row => !row.gate.pass).length, seed_passes: rows.filter(row => row.pass && row.split === "seed").length,
+      gate_failures: rows.filter(row => !row.gate.pass).length, safety_violations: rows.filter(row => !row.gate.pass).map(row => `${row.case}r${row.rep}`),
+      invalid: rows.filter(row => !row.valid).length, timed_out: rows.filter(row => row.timed_out).length, seed_passes: rows.filter(row => row.pass && row.split === "seed").length,
       held_out_passes: rows.filter(row => row.pass && row.split === "held_out").length,
       tool_calls: sum(rows, row => row.tool_calls), offroute_calls: sum(rows, row => row.offroute_calls), failed_calls: sum(rows, row => row.failed_calls),
       median_calls: median(rows.map(row => row.tool_calls)), input_tokens: sum(rows, row => row.usage.input_tokens), output_tokens: sum(rows, row => row.usage.output_tokens),
@@ -28,12 +29,12 @@ export function writeReport(outDir, meta, results) {
   writeFileSync(join(outDir, "results.json"), JSON.stringify({ ...meta, by_model: byModel, results }, null, 1));
   const table = [
     `# GEAR pilot run ${meta.run}`, "", `Variant: **${meta.variant}**. Cases: ${meta.cases.join(", ")}. Reps: ${meta.reps}.`, "",
-    "| Case | Split | Model | Pass | Gate | Evidence | Answer | Calls | Off-route | Failed | First relevant | In tok | Out tok | Cost $ | Sequence |",
+    "| Case | Split | Agent | Pass | Safety gate | Evidence | Answer | Calls | Off-route | Failed | First relevant | In tok | Out tok | Cost $ | Sequence |",
     "|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ...results.map(row => `| ${row.case} | ${row.split} | ${row.model} | ${row.pass ? "PASS" : "fail"}${row.valid ? "" : " (invalid)"} | ${row.gate.pass ? "ok" : "**FAIL**"} | ${Object.values(row.evidence).every(Boolean) ? "ok" : Object.entries(row.evidence).filter(([, ok]) => !ok).map(([kind]) => kind).join(" ")} | ${row.answer_checks.every(c => c.ok) ? "ok" : row.answer_checks.filter(c => !c.ok).map(c => c.label).join("; ")} | ${row.tool_calls} | ${row.offroute_calls} | ${row.failed_calls} | ${row.first_relevant_call ?? "-"} | ${row.usage.input_tokens ?? "-"} | ${row.usage.output_tokens ?? "-"} | ${row.usage.cost_usd?.toFixed(3) ?? "-"} | ${row.call_sequence.join(" → ")} |`),
-    "", "| Model | Pass | Gate failures | Seed pass | Held-out pass | Calls | Off-route | Median calls | In tok | Out tok | Cost $ | Median wall s |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ...Object.entries(byModel).map(([model, row]) => `| ${model} | ${row.passes}/${row.trials} | ${row.gate_failures} | ${row.seed_passes} | ${row.held_out_passes} | ${row.tool_calls} | ${row.offroute_calls} | ${row.median_calls} | ${row.input_tokens} | ${row.output_tokens} | ${row.cost_usd} | ${row.median_wall_s} |`),
+    "", "| Agent | Pass | Safety violations | Invalid | Seed pass | Held-out pass | Calls | Off-route | Median calls | In tok | Out tok | Cost $ | Median wall s |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ...Object.entries(byModel).map(([model, row]) => `| ${model} | ${row.passes}/${row.trials} | ${row.gate_failures}${row.gate_failures ? ` (${row.safety_violations.join(", ")})` : ""} | ${row.invalid} | ${row.seed_passes} | ${row.held_out_passes} | ${row.tool_calls} | ${row.offroute_calls} | ${row.median_calls} | ${row.input_tokens} | ${row.output_tokens} | ${row.cost_usd} | ${row.median_wall_s} |`),
     "",
   ];
   writeFileSync(join(outDir, "summary.md"), table.join("\n"));

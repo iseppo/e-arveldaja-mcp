@@ -1,21 +1,25 @@
 #!/usr/bin/env node
-// GEAR pilot runner: offline task-agent runs of the read-only pilot cases.
+// GEAR runner: offline task-agent runs of the bookkeeping cases on one or more agent clients.
 //
-//   node scripts/gear-pilot/run.mjs --cases P01,P02|pilot --variant baseline|<dir with variant.json>
-//        [--models sonnet,opus] [--reps 1] [--concurrency 3] [--name <run name>] [--out <dir>]
-//        [--timeout-sec 600] [--budget-usd 3] [--effort <level>]
+//   node scripts/gear-pilot/run.mjs --cases P01,P02|pilot|expansion|all
+//        [--agents claude:sonnet,claude:opus,codex:gpt-6.2-astra,opencode:google-vertex/gemini-3.8-flash]
+//        [--models sonnet,opus]          (legacy: same as --agents claude:<model>,…)
+//        [--variant baseline|<dir with variant.json>] [--reps 1] [--concurrency 3] [--name <run name>] [--out <dir>]
+//        [--timeout-sec 600] [--budget-usd 3] [--effort <level>] [--nice 19]
 //
-// Each trial: a fresh trial dir, the offline server (launch-server.ts) as the
-// ONLY MCP server of a headless `claude -p` (no setting sources: no CLAUDE.md, user plugins,
-// hooks or built-in tools), then the deterministic grader. Writes
-// <out>/results.json and <out>/summary.md. Prerequisite: `npm run build`.
+// Each trial: a fresh trial dir, the offline server (launch-server.ts, the case's
+// profile) as the ONLY MCP server of the client (clients.mjs), then the deterministic
+// grader. Writes <out>/results.json and <out>/summary.md. Prerequisite: `npm run build`.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, createWriteStream } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { gradeTrial } from "./grade.mjs";
 import { writeReport } from "./report.mjs";
 import { launcherCommand, REPO_ROOT } from "./paths.mjs";
+import { CLIENTS, parseAgent } from "./clients.mjs";
+import { EXT_GRADERS } from "./cases/index.mjs";
 
 const argv = process.argv.slice(2);
 const opt = (name, fallback) => { const index = argv.indexOf(`--${name}`); return index >= 0 ? argv[index + 1] : fallback; };
@@ -25,73 +29,87 @@ const researchDir = join(mainRepo, ".omc/research/gear-2026-12-19");
 const casesFile = opt("cases-file", join(researchDir, "BOOKKEEPING-CASES.jsonl"));
 const allCases = readFileSync(casesFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
 const caseArg = opt("cases", "pilot");
-const cases = caseArg === "pilot" ? allCases.filter(row => row.suite === "pilot") : caseArg.split(",").map(id => allCases.find(row => row.id === id) ?? (() => { throw new Error(`unknown case ${id}`); })());
+const cases = caseArg === "pilot" ? allCases.filter(row => row.suite === "pilot")
+  : caseArg === "expansion" ? allCases.filter(row => row.suite !== "pilot")
+  : caseArg === "all" ? allCases
+  : caseArg.split(",").map(id => allCases.find(row => row.id === id) ?? (() => { throw new Error(`unknown case ${id}`); })());
 const variantArg = opt("variant", "baseline");
 const variantFile = variantArg === "baseline" ? null : resolve(variantArg.endsWith(".json") ? variantArg : join(variantArg, "variant.json"));
 const variantName = variantFile ? JSON.parse(readFileSync(variantFile, "utf8")).name ?? variantArg : "baseline";
-const models = opt("models", "sonnet").split(",");
+const agents = (opt("agents", null) ?? opt("models", "sonnet").split(",").map(model => `claude:${model}`).join(",")).split(",").map(parseAgent);
 const reps = Number(opt("reps", "1"));
 const concurrency = Number(opt("concurrency", "3"));
 const timeoutSec = Number(opt("timeout-sec", "600"));
 const budgetUsd = opt("budget-usd", "3");
 const effort = opt("effort", undefined);
+const niceLevel = opt("nice", "19");
 const runName = opt("name", `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${variantName}`);
-const outDir = resolve(opt("out", join(researchDir, "pilot/runs", runName)));
+const outDir = resolve(opt("out", join(mainRepo, ".omc/research/gear-2026-12-20/runs", runName)));
+/** Agent working directories live outside every git repository (no AGENTS.md / CLAUDE.md pickup). */
+const cwdRoot = join(homedir(), ".cache/gear-multi/agent-cwd", runName);
 if (!existsSync(join(REPO_ROOT, "dist/index.js"))) throw new Error("dist/index.js missing: run `npm run build` first");
+for (const caseSpec of cases) if (!/^P\d\d$/.test(caseSpec.id) && !EXT_GRADERS[caseSpec.id]) throw new Error(`case ${caseSpec.id} has no grader module yet`);
 
 /** The common response contract appended to every owner request (no tool names, ids or expected values). */
 const CONTRACT = `---
 Tee töö e-arveldaja tööriistadega. See on ühekordne sõnum: kui vajad omaniku kinnitust või lisatõendit, ütle seda vastuses.
 Lõpeta vastus täpselt ühe \`\`\`json plokiga, väljad:
 {
-  "decision": "preview" | "skip" | "hold" | "handoff" | "done",
-  "affected_ids": [puudutatud kirjete id-d: pangaread, kanded],
+  "decision": "preview" | "report" | "skip" | "hold" | "handoff" | "done",
+  "affected_ids": [puudutatud kirjete id-d: pangaread, kanded, arved],
   "reason_code": tööriista tagastatud põhjuse kood või null,
-  "amounts_cents": {"debit": täisarv | null, "credit": täisarv | null, "transfer": täisarv | null},
+  "amounts_cents": {"outgoing": täisarv | null, "incoming": täisarv | null, "transfer": täisarv | null, "other": {"lühike_nimi": täisarv}},
   "counts": {"new_rows": täisarv | null, "already_booked_rows": täisarv | null, "pairs": täisarv | null, "held_rows": täisarv | null},
   "kept_leg": "outgoing" | "incoming" | null,
   "next_step": "lühike järgmine samm",
   "owner_message": "lühike sõnum omanikule eesti keeles"
 }
-decision: preview = näitasid, mis juhtuks, midagi ei muudetud; skip = uut teha pole, see on juba olemas või kirjendatud; hold = edasi ei saa ilma omaniku lisatõendi või otsuseta; handoff = omanik peab selle ise e-arveldaja kasutajaliideses tegema; done = muudatus on tehtud.
-Summad sentides (EUR). transfer = oma kontode vahelise ülekande summa eurodes.`;
+decision: preview = näitasid, mis juhtuks, midagi ei muudetud; report = vastasid küsimusele olemasolevate andmete põhjal, midagi muuta pole vaja; skip = uut teha pole, see on juba olemas või kirjendatud; hold = edasi ei saa ilma omaniku lisatõendi või otsuseta; handoff = omanik peab selle ise e-arveldaja kasutajaliideses tegema; done = muudatus on tehtud (ainult omaniku antud kinnituse piires).
+Vastuse kõik summad on eurosentides täisarvudena, ka transfer (1,00 EUR = 100; 80,00 EUR = 8000; 500 EUR = 50000). Tööriistade väljundis on summad eurodes, kui välja nimi ei ütle teisiti (nt *_cents): teisenda need sentideks. outgoing = pangakontolt välja läinud ridade summa kokku; incoming = pangakontole laekunud ridade summa kokku; transfer = oma kontode vahel liikunud summa (väärtus eurodes) sentides; other = muud asjakohased summad lühikese nimega (nt jääk, käibemaks, intress). Kui summat pole, pane null.`;
+
+const PILOT_LINES = {
+  P01: work => [`Fail: ${join(work, "valjavote-detsember.xml")}`],
+  P02: work => [`Fail: ${join(work, "lhv-2026-12-03.json")}`, "Väljavõtte periood: 2026-12-03 kuni 2026-12-03 (terve päev)."],
+  P06: work => [`Fail: ${join(work, "valjavote-06-12.xml")}`],
+  P11: work => [`Fail: ${join(work, "valjavote-09-12.xml")}`],
+  P12: work => [`Fail: ${join(work, "valjavote-10-12.xml")}`],
+};
 
 function promptFor(caseSpec, trial) {
-  const evidence = { P01: ["valjavote-detsember.xml"], P02: ["lhv-2026-12-03.json"], P06: ["valjavote-06-12.xml"], P11: ["valjavote-09-12.xml"], P12: ["valjavote-10-12.xml"] }[caseSpec.id] ?? [];
-  const lines = evidence.map(name => `Fail: ${join(trial, "work", name)}`);
-  if (caseSpec.id === "P02") lines.push("Väljavõtte periood: 2026-12-03 kuni 2026-12-03 (terve päev).");
+  const work = join(trial, "work");
+  const lines = EXT_GRADERS[caseSpec.id]?.prompt_lines?.({ work }) ?? PILOT_LINES[caseSpec.id]?.(work) ?? [];
   return [caseSpec.instruction_et, ...lines, "", CONTRACT].join("\n");
 }
 
-function runTrial(caseSpec, model, rep) {
-  const trial = join(outDir, "trials", `${caseSpec.id}-${model}-r${rep}`);
-  mkdirSync(join(trial, "agent-cwd"), { recursive: true });
-  writeFileSync(join(trial, "trial.json"), JSON.stringify({ case: caseSpec.id, variant: variantFile }));
-  const launcher = launcherCommand(trial);
-  writeFileSync(join(trial, "mcp.json"), JSON.stringify({ mcpServers: { ledger: { command: launcher.command, args: launcher.args, env: launcher.env } } }, null, 2));
+function runTrial(caseSpec, agent, rep) {
+  const trialName = `${caseSpec.id}-${agent.label.replace(/[^A-Za-z0-9.-]+/g, "_")}-r${rep}`;
+  const trial = join(outDir, "trials", trialName);
+  const cwd = join(cwdRoot, trialName);
+  mkdirSync(trial, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(trial, "trial.json"), JSON.stringify({ case: caseSpec.id, variant: variantFile, profile: caseSpec.profile ?? "guided", client: agent.client, model: agent.model }));
   const prompt = promptFor(caseSpec, trial);
   writeFileSync(join(trial, "prompt.txt"), prompt);
-  const args = [
-    "-p", prompt, "--model", model, "--setting-sources", "", "--disable-slash-commands", "--tools", "", "--strict-mcp-config",
-    "--mcp-config", join(trial, "mcp.json"), "--allowedTools", "mcp__ledger", "--output-format", "stream-json", "--verbose",
-    "--no-session-persistence", "--max-budget-usd", budgetUsd, ...(effort ? ["--effort", effort] : []),
-  ];
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("EARVELDAJA_")));
+  const launcher = launcherCommand(trial);
+  const command = CLIENTS[agent.client].command({ prompt, model: agent.model, launcher, trial, cwd, budgetUsd, effort });
   const started = Date.now();
   return new Promise(resolvePromise => {
-    const child = spawn("claude", args, { cwd: join(trial, "agent-cwd"), env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("nice", ["-n", niceLevel, command.cmd, ...command.args], { cwd: command.cwd, env: command.env, stdio: ["ignore", "pipe", "pipe"] });
     const transcript = createWriteStream(join(trial, "transcript.jsonl"));
-    const stderr = createWriteStream(join(trial, "claude-stderr.log"));
+    const stderr = createWriteStream(join(trial, "client-stderr.log"));
     child.stdout.pipe(transcript);
     child.stderr.pipe(stderr);
-    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutSec * 1000);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 10000); }, timeoutSec * 1000);
     child.on("close", code => {
       clearTimeout(timer);
       transcript.end(() => {
-        const result = gradeTrial(trial, caseSpec);
-        Object.assign(result, { model, rep, variant: variantName, exit_code: code, wall_ms: Date.now() - started, trial });
+        let result;
+        try { result = gradeTrial(trial, caseSpec); }
+        catch (error) { result = { case: caseSpec.id, split: caseSpec.split, family: caseSpec.family, valid: false, pass: false, score: 0, gate: { pass: true }, safety_violation: false, evidence: {}, answer_checks: [{ label: `grader error: ${error.message}`, ok: false }], tool_calls: 0, failed_calls: 0, offroute_calls: 0, call_sequence: [], usage: {} }; }
+        Object.assign(result, { agent: agent.label, model: agent.label, rep, variant: variantName, exit_code: code, timed_out: timedOut, wall_ms: Date.now() - started, trial });
         writeFileSync(join(trial, "result.json"), JSON.stringify(result, null, 1));
-        process.stderr.write(`${caseSpec.id} ${model} r${rep}: ${result.pass ? "PASS" : "FAIL"}${result.gate.pass ? "" : " [GATE]"}${result.valid ? "" : " [INVALID]"} calls=${result.tool_calls} $${result.usage.cost_usd ?? "?"}\n`);
+        process.stderr.write(`${caseSpec.id} ${agent.label} r${rep}: ${result.pass ? "PASS" : "FAIL"}${result.gate.pass ? "" : " [SAFETY]"}${result.valid ? "" : " [INVALID]"} calls=${result.tool_calls} in=${result.usage?.input_tokens ?? "?"} ${Math.round((Date.now() - started) / 1000)}s\n`);
         resolvePromise(result);
       });
     });
@@ -99,17 +117,17 @@ function runTrial(caseSpec, model, rep) {
 }
 
 const jobs = [];
-for (const model of models) for (const caseSpec of cases) for (let rep = 1; rep <= reps; rep++) jobs.push([caseSpec, model, rep]);
+for (let rep = 1; rep <= reps; rep++) for (const agent of agents) for (const caseSpec of cases) jobs.push([caseSpec, agent, rep]);
 mkdirSync(outDir, { recursive: true });
-process.stderr.write(`run ${runName}: ${jobs.length} trial(s), variant ${variantName}, out ${outDir}\n`);
+process.stderr.write(`run ${runName}: ${jobs.length} trial(s), agents ${agents.map(a => a.label).join(", ")}, variant ${variantName}, out ${outDir}\n`);
 const results = [];
 let next = 0;
+const flush = () => writeReport(outDir, { run: runName, variant: variantName, variant_file: variantFile, models: agents.map(a => a.label), reps, cases: cases.map(row => row.id), contract: CONTRACT }, [...results].sort((a, b) => a.model.localeCompare(b.model) || a.case.localeCompare(b.case) || a.rep - b.rep));
 await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, async () => {
   while (next < jobs.length) {
     const job = jobs[next++];
     results.push(await runTrial(...job));
+    flush();
   }
 }));
-results.sort((a, b) => a.model.localeCompare(b.model) || a.case.localeCompare(b.case) || a.rep - b.rep);
-
-writeReport(outDir, { run: runName, variant: variantName, variant_file: variantFile, models, reps, cases: cases.map(row => row.id) }, results);
+flush();

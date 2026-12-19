@@ -29,7 +29,7 @@ import type { CompanySpec } from "./fixtures.js";
 const trial: string = process.env.GEAR_PILOT_TRIAL ?? "";
 if (!trial) throw new Error("GEAR_PILOT_TRIAL is not set");
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const spec = JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")) as { case: string; variant: string | null };
+const spec = JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")) as { case: string; variant: string | null; profile?: string };
 const dirs = {
   home: join(trial, "server-home"), config: join(trial, "server-config"), rules: join(trial, "server-rules"),
   cwd: join(trial, "server-cwd"), work: join(trial, "work"), setup: join(trial, "setup"),
@@ -46,7 +46,7 @@ for (const key of Object.keys(process.env)) {
 Object.assign(process.env, {
   HOME: dirs.home, XDG_CONFIG_HOME: join(dirs.home, ".config"), XDG_DATA_HOME: join(dirs.home, ".local/share"), XDG_STATE_HOME: join(dirs.home, ".local/state"),
   EARVELDAJA_CONFIG_DIR: dirs.config, EARVELDAJA_RULES_DIR: join(dirs.rules, "accounting-rules"),
-  EARVELDAJA_ALLOWED_PATHS: `${dirs.work}:${dirs.setup}`, EARVELDAJA_SERVER: "demo", EARVELDAJA_PROFILE: "guided",
+  EARVELDAJA_ALLOWED_PATHS: `${dirs.work}:${dirs.setup}`, EARVELDAJA_SERVER: "demo", EARVELDAJA_PROFILE: spec.profile ?? "guided",
   EARVELDAJA_DISABLE_PROGRESS: "1",
 });
 process.chdir(dirs.cwd);
@@ -107,6 +107,10 @@ ledgerState = fixtures.ledgerState;
 const built = await fixtures.buildCase(spec.case, dirs.work, dirs.setup);
 companies = built.companies;
 process.env.EARVELDAJA_ALLOWED_PATHS = dirs.work;
+for (const [key, value] of Object.entries(built.env ?? {})) {
+  if (/API_KEY|PASSWORD|PUBLIC_VALUE|CONFIG_DIR|RULES_|ALLOWED_PATHS|SERVER$|PROFILE/.test(key)) throw new Error(`case env may not set ${key}`);
+  process.env[key] = value;
+}
 const [primary, ...others] = companies;
 writeFileSync(join(dirs.config, ".env"), [
   "EARVELDAJA_SERVER=demo", "EARVELDAJA_API_KEY_ID=pilot-key-a", `EARVELDAJA_API_PUBLIC_VALUE=${primary!.publicValue}`, "EARVELDAJA_API_PASSWORD=pilot-password-a",
@@ -118,7 +122,7 @@ writeFileSync(join(dirs.config, ".env"), [
 snapshot("state-initial.json");
 snapshot("state-final.json");
 writeFileSync(join(trial, "keys.json"), JSON.stringify(built.keys));
-logEvent({ kind: "setup_done", case: spec.case, companies: companies.map(row => row.name), keys: built.keys });
+logEvent({ kind: "setup_done", case: spec.case, profile: process.env.EARVELDAJA_PROFILE, companies: companies.map(row => row.name), keys: built.keys });
 
 // ---- 5. variant (outgoing stream only)
 interface Replacement { from: string; to: string }
