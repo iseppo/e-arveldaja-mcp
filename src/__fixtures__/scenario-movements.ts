@@ -1,4 +1,7 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { deepStrictEqual, strictEqual } from "node:assert/strict";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { afterEach } from "vitest";
 import { isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { camtRef, wiseId, type Leg } from "./bank-scenario-world.js";
 import type { FakeMutation } from "./fake-rik-ledger.js";
@@ -196,22 +199,56 @@ const SOURCE_MARKER = /\[e-arveldaja-mcp:camt [^\]\n]*\]/g;
 const MARKER_SIGNATURE = /(\s(?:sig|s)=)([0-9a-f]{16,})(?=[\s\]])/g;
 const DIGEST_TEXT = new RegExp(`(${SOURCE_MARKER.source})|${DIGEST_SPAN.source}`, "g");
 
-function buildNames(rec: ScenarioRecording): Names {
+// Only the baseline recording fills these tables. Never store a numbered digest
+// or a mutant's response. Each private copy gets its own, short-lived tables.
+interface IdentityScan {
+  response: unknown;
+  digests: Set<string>;
+  identities: Array<[string, string[]]>;
+}
+
+function namingCache(rec: ScenarioRecording) {
+  return {
+    references: JSON.stringify(rec.legs.map(legReferences)),
+    literals: new Map<string, string>(),
+    inputs: new Map<string, Set<string>>(),
+    txLeg: undefined as string | undefined,
+    scans: new Map<number, IdentityScan>(),
+  };
+}
+type NamingCache = ReturnType<typeof namingCache>;
+
+function buildNames(rec: ScenarioRecording, cache?: NamingCache, changedCall?: number): Names {
+  const fill = cache?.txLeg === undefined ? cache : undefined;
+  if (cache && !fill && cache.references !== JSON.stringify(rec.legs.map(legReferences))) cache = undefined;
   const legNames = rec.legs.map((_, index) => `L${index + 1}`);
   const patterns = rec.legs.flatMap((leg, index) => {
     const references = legReferences(leg);
     return SOURCE_KINDS.map(kind => [referencePattern(kind, references[kind]), `{${legNames[index]}:${kind}}`] as [RegExp, string]);
   });
-  const byCall = new Map<string, Set<string>>();
+  const byCall = fill?.inputs ?? new Map<string, Set<string>>();
   const renderedBy = (call: ToolCallRecord | undefined) => {
     if (call?.input === undefined) return undefined;
-    return byCall.get(call.input) ?? byCall.set(call.input, renderedReferences(call.input, rec.legs)).get(call.input)!;
+    return cache?.inputs.get(call.input) ?? byCall.get(call.input) ??
+      byCall.set(call.input, renderedReferences(call.input, rec.legs)).get(call.input)!;
   };
   const rendered = new Set(rec.calls.flatMap(call => [...renderedBy(call) ?? []]));
   const digests = new Map<string, string>();
-  const digestName = (digest: string) => digests.get(digest) ?? digests.set(digest, `#h${digests.size + 1}`).get(digest)!;
+  let scan: IdentityScan | undefined;
+  const digestName = (digest: string) => {
+    // Include even earlier calls' digests. A mutant can remove their first visit.
+    scan?.digests.add(digest);
+    return digests.get(digest) ?? digests.set(digest, `#h${digests.size + 1}`).get(digest)!;
+  };
+  const literal = (text: string) => {
+    const saved = cache?.literals.get(text);
+    if (saved !== undefined) return saved;
+    const result = patterns.reduce((out, [pattern, name]) => out.replace(pattern, name), escapeLiteral(text));
+    fill?.literals.set(text, result);
+    return result;
+  };
   const replaceLegIds = (text: string, key?: string) => key !== undefined && DIGEST_KEY.test(key) && DIGEST_VALUE.test(text) ? digestName(text)
-    : patterns.reduce((out, [pattern, name]) => out.replace(pattern, name), escapeLiteral(text))
+    : literal(text)
       // One left-to-right pass, so digests are named in order of appearance.
       .replace(DIGEST_TEXT, (_: string, marker: string | undefined, prefix: string | undefined, digest: string | undefined) => marker !== undefined
         ? marker.replace(MARKER_SIGNATURE, (_, key: string, signature: string) => `${key}${digestName(signature)}`)
@@ -243,19 +280,36 @@ function buildNames(rec: ScenarioRecording): Names {
     (seededJournals.has(value) || registrations.has(value) ? journal(value) : clientKey.has(value) ? client(value) : value);
   const names: Names = { legNames, replaceLegIds, rendered, renderedBy, tx, txLeg, journal, client, id, identityLegs: new Map(), entities: stableJson([[...clientKey], [...registrations]]), digests };
   // Movement identities the run's rows report: evidence outside a row that names one belongs to that row's legs.
-  for (const call of rec.calls) {
+  const addIdentity = (identity: string, legs: string[]) => {
+    const known = names.identityLegs.get(identity) ?? [];
+    names.identityLegs.set(identity, [...new Set([...known, ...legs])].sort());
+  };
+  // legsNamedBy only reads the ordered references, txLeg and response scalars.
+  // Rebuild both maps in call order. Check in-place AND replacement edits.
+  const rows = cache && JSON.stringify([...txLeg]);
+  if (fill) fill.txLeg = rows;
+  for (const [index, call] of rec.calls.entries()) {
+    const saved = cache && rows === cache.txLeg && index !== changedCall ? cache.scans.get(index) : undefined;
+    if (saved && saved.response === call.response) {
+      for (const digest of saved.digests) digestName(digest);
+      for (const [identity, legs] of saved.identities) addIdentity(identity, legs);
+      continue;
+    }
+    if (fill) scan = { response: call.response, digests: new Set(), identities: [] };
     const visit = (value: unknown): void => {
       if (Array.isArray(value)) { value.forEach(visit); return; }
       if (value === null || typeof value !== "object") return;
       const object = value as Record<string, unknown>;
       const legs = legsNamedBy(object, names);
       if (legs.length > 0 && typeof object.movement_identity === "string") {
-        const known = names.identityLegs.get(object.movement_identity) ?? [];
-        names.identityLegs.set(object.movement_identity, [...new Set([...known, ...legs])].sort());
+        scan?.identities.push([object.movement_identity, legs]);
+        addIdentity(object.movement_identity, legs);
       }
       Object.values(object).forEach(visit);
     };
     visit(call.response);
+    if (scan) fill!.scans.set(index, scan);
+    scan = undefined;
   }
   return names;
 }
@@ -517,8 +571,8 @@ interface OutcomeParts {
  * `reuse` only when they cannot differ from a fresh computation: same call (not `changedCall`), same naming context
  * and the very same digests named, in the same order, before it (a digest's `#hN` depends on what was named first).
  */
-function outcomeParts(rec: ScenarioRecording, reuse?: OutcomeParts, changedCall?: number): OutcomeParts {
-  const names = buildNames(rec);
+function outcomeParts(rec: ScenarioRecording, reuse?: OutcomeParts, changedCall?: number, cache?: NamingCache): OutcomeParts {
+  const names = buildNames(rec, cache, changedCall);
   const movements: Record<string, MovementRecord> = {};
   rec.legs.forEach((leg, index) => { movements[names.legNames[index]!] = { leg: legDescriptor(leg), facts: [], writes: [] }; });
   const unmapped: string[] = [];
@@ -832,7 +886,7 @@ export class MovementGolden {
     if (!expected) return [`S6: no stated per-movement outcome for ${id} in ${this.url.pathname} (SCENARIO_GOLDEN_UPDATE=1 writes it; review the diff)`];
     const problems = diffOutcome(expected, actual).map(problem => `S6 ${id}: ${problem}`);
     if (problems.length > 0) return problems;
-    return survivingMutants(rec, expected, extraCheck).map(name => `S7 ${id}: checker mutant survived: ${name}`);
+    return survivingMutants(rec, expected, extraCheck, [basename(this.url.pathname), id]).map(name => `S7 ${id}: checker mutant survived: ${name}`);
   }
 
   /** The stated outcome of `id` (undefined when none is stated). */
@@ -1318,6 +1372,8 @@ function arrayVariants(value: unknown[]): unknown[][] {
   return out;
 }
 
+type ExtraCheck = (mutant: ScenarioRecording) => string[];
+
 /**
  * Names of the mutants the comparison does not reject. `expected` is the
  * stated outcome; `extra` an optional further check (declarations). Each
@@ -1325,27 +1381,76 @@ function arrayVariants(value: unknown[]): unknown[][] {
  * from the original keeps a changed digest's own ordinal and so rejects a
  * change a fresh comparison accepts (Astra EV4 E2).
  */
-export function survivingMutants(rec: ScenarioRecording, expected: MovementOutcome, extra?: (mutant: ScenarioRecording) => string[]): string[] {
+export function survivingMutants(rec: ScenarioRecording, expected: MovementOutcome, extra?: ExtraCheck, source?: [string, string]): string[] {
+  const survivors: string[] = [];
+  for (const result of comparisons(rec, expected, extra, true)) if (result.survives) survivors.push(result.name);
+  if (parityLog) {
+    const snapshot = structuredClone(rec);
+    pending.push(() => verifyParity(snapshot, expected, extra, survivors, source));
+  }
+  return survivors;
+}
+
+// Keep only one mutant outcome live per checker, including in the oracle.
+function* comparisons(rec: ScenarioRecording, expected: MovementOutcome, extra: ExtraCheck | undefined, optimized: boolean) {
   // Response mutants change a private copy of the responses in place and undo it.
   const own: ScenarioRecording = { ...rec, calls: rec.calls.map(call => ({ ...call, response: clone(call.response) })) };
-  const ownParts = outcomeParts(own);
-  const parts = outcomeParts(rec);
-  const outcome = (mutated: ScenarioRecording, reuse: OutcomeParts, changedCall?: number) => {
-    const mutatedParts = outcomeParts(mutated, reuse, changedCall);
-    return assemble(mutatedParts, mutatedParts.callFacts);
+  const baseline = (recording: ScenarioRecording) => {
+    const cache = optimized ? namingCache(recording) : undefined;
+    const parts = outcomeParts(recording, undefined, undefined, cache);
+    if (parityLog) deepStrictEqual(assemble(parts, parts.callFacts), movementOutcome(recording));
+    return { parts, cache };
   };
-  const survivors: string[] = [];
+  const ownBase = baseline(own);
+  const base = baseline(rec);
+  const compare = (mutant: CheckerMutant, mutated: ScenarioRecording, reuse: typeof base, changedCall?: number) => {
+    const parts = outcomeParts(mutated, reuse.parts, changedCall, reuse.cache);
+    const outcome = assemble(parts, parts.callFacts);
+    const survives = sameOutcome(expected, outcome) && (extra?.(mutated).length ?? 0) === 0;
+    return { name: mutant.name, kind: mutant.kind, outcome, survives };
+  };
   for (const mutant of checkerMutants(rec)) {
     if (mutant.callIndex !== undefined && mutant.applyInPlace) {
       const index = mutant.callIndex;
       const undo = mutant.applyInPlace(own.calls[index]!.response);
       try {
-        if (sameOutcome(expected, outcome(own, ownParts, index)) && (extra?.(own).length ?? 0) === 0) survivors.push(mutant.name);
+        yield compare(mutant, own, ownBase, index);
       } finally { undo(); }
       continue;
     }
-    const mutated = mutant.rec();
-    if (sameOutcome(expected, outcome(mutated, parts)) && (extra?.(mutated).length ?? 0) === 0) survivors.push(mutant.name);
+    yield compare(mutant, mutant.rec(), base);
   }
-  return survivors;
+}
+
+// The opt-in oracle has a separate hook budget. Normal tests, including their
+// timeouts and checks on the live recording above, run unchanged.
+const parityLog = process.env.MOVEMENT_PARITY_LOG;
+const pending: Array<() => void> = [];
+if (parityLog) afterEach(() => {
+  for (const check of pending.splice(0)) check();
+}, 600_000);
+
+function verifyParity(rec: ScenarioRecording, expected: MovementOutcome, extra: ExtraCheck | undefined,
+  survivors: string[], source?: [string, string]) {
+  const old = comparisons(rec, expected, extra, false);
+  const candidate = comparisons(rec, expected, extra, true);
+  const counts: Record<string, number> = {};
+  const reference: string[] = [];
+  const mutants = checkerMutants(rec);
+  for (const mutant of mutants) {
+    const before = old.next();
+    const after = candidate.next();
+    strictEqual(before.done, false);
+    deepStrictEqual(after, before, mutant.name);
+    strictEqual(before.value.kind, mutant.kind);
+    strictEqual(before.value.name, mutant.name);
+    // Independent of both the in-place edits and the pre-existing call-fact reuse.
+    deepStrictEqual(before.value.outcome, movementOutcome(mutant.rec()), mutant.name);
+    if (before.value.survives) reference.push(mutant.name);
+    counts[mutant.kind] = (counts[mutant.kind] ?? 0) + 1;
+  }
+  strictEqual(old.next().done, true);
+  strictEqual(candidate.next().done, true);
+  deepStrictEqual(survivors, reference);
+  appendFileSync(parityLog!, JSON.stringify({ source, counts, mutants: mutants.length, survivors: reference.length }) + "\n");
 }

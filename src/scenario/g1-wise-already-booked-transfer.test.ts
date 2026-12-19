@@ -166,7 +166,7 @@ describe("G1 owner exit with an all-digit Wise reference: one changed digit of r
     // The generated checker mutants, each compared as a new recording, include this change and kill it.
     const lastDigitMutant = checkerMutants(rec).filter(mutant => mutant.name.includes(`"${stored}" → "${stored.slice(0, -1)}`));
     expect(lastDigitMutant.length).toBeGreaterThan(0);
-    expect(survivingMutants(rec, stated!)).toEqual([]);
+    expect(survivingMutants(rec, stated!, undefined, ["direct G1", label])).toEqual([]);
   });
 
 });
@@ -205,7 +205,7 @@ describe("G1 owner exit: the approval decision of the released dry run is part o
     const names = checkerMutants(rec).map(mutant => mutant.name);
     expect(names).toContain("direct#2 wise:dry_run workflow.recommended_next_action.approval_required: true → false");
     expect(names).toContain(`direct#2 wise:dry_run workflow.approval_previews.0.execute_args.accounts_dimensions_id: ${WISE.dimensionId} → ${WISE.dimensionId + 0.01}`);
-    expect(survivingMutants(rec, stated!)).toEqual([]);
+    expect(survivingMutants(rec, stated!, undefined, ["direct G1", label])).toEqual([]);
   });
 });
 
