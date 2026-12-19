@@ -205,12 +205,20 @@ const DRY_RUN_WORKFLOW_EMPTY = ["workflow.done", "workflow.needs_decision"];
 const WISE_EXECUTE_ONLY = [...EXECUTION_REPORT, "inter_account_reconciliation", "results[].api_id", "execution.results[].api_id",
   ...["skipped", "errors"].flatMap(list => ["draft_id", "outcome_unknown", "transaction_id", "review_reason", "auto_match"].map(key => `execution.${list}[].${key}`))];
 /**
+ * src/banking/reconciliation/presenter.ts reconExecutionStatus: the executed run's status, and an incomplete item's
+ * execution_status / failure_code (reconItemOutcome), come only from an execution report (execute only);
+ * execution.summary follows summary (withContractLinks).
+ */
+const RECON_EXECUTION_OUTCOME = ["status", "summary.status",
+  ...["errors[]", "execution.errors[]"].flatMap(list => ["execution_status", "failure_code"].map(key => `${list}.${key}`))];
+/**
  * src/banking/reconciliation/presenter.ts renderExactMatchPayload: ledger_checks and the status keys come only
  * with input.ledgerChecks, which src/tools/bank-reconciliation.ts passes only on execute; a dry-run error row is
  * a projection skip ({ transaction_id?, reason }, src/banking/reconciliation/types.ts ExactMatchProjection.skipped).
  */
 const EXACT_EXECUTE_ONLY = [
-  ...EXECUTION_REPORT, "ledger_checks", "accounting_status", "mutation_occurred", "automatic_retry_forbidden",
+  ...EXECUTION_REPORT, "ledger_checks", "accounting_status", "mutation_occurred", "automatic_retry_forbidden", ...RECON_EXECUTION_OUTCOME,
+  ...["results[]", "execution.results[]"].map(list => `${list}.failure_code`),
   ...["errors[]", "execution.errors[]"].flatMap(list => ["journal_id", "mutation_occurred", "automatic_retry_forbidden", "accounting_status"].map(key => `${list}.${key}`)),
 ];
 /**
@@ -220,7 +228,8 @@ const EXACT_EXECUTE_ONLY = [
  * code and reason only.
  */
 const INTER_EXECUTE_ONLY = [
-  ...EXECUTION_REPORT,
+  ...EXECUTION_REPORT, ...RECON_EXECUTION_OUTCOME,
+  ...["pairs[]", "one_sided[]", "execution.results[]"].map(list => `${list}.failure_code`),
   ...["pairs[]", "execution.results[]"].flatMap(list => ["registration_journal_id", "linkage_evidence", "incoming_note"].map(key => `${list}.${key}`)),
   ...["already_handled[]", "execution.skipped[]"].map(list => `${list}.mirror_deleted`),
   ...["errors[]", "execution.errors[]"].flatMap(list => ["journal_id", "account_number", "upstream_detail"].map(key => `${list}.${key}`)),
@@ -251,6 +260,8 @@ const LIGHTYEAR_TRADES_EXECUTE_ONLY = [...LIGHTYEAR_EXECUTE_ONLY, "mixed_summary
  * src/tool-profile.ts projectActionForProfile blocked on a guided profile; replay runs profile full.
  */
 const BLOCKED_WORKFLOW = ["status", "blocker", "proposal", "blocked_proposals", "safe_action_context", "action_proposals"].map(key => `workflow.${key}`);
+/** src/tools/bank-reconciliation.ts lifts the delegated result's execute-only status to the envelope. */
+const RECON_WRAPPER_EXECUTE_ONLY = ["status"];
 /** src/tools/bank-reconciliation.ts: tips only in suggest mode. */
 const RECON_SUGGEST_ONLY = ["tips"];
 /**
@@ -643,14 +654,14 @@ const reconExactRoute = refined(emptyArrayPaths(omitPaths(reconcileExactMatchWra
   mode: z.literal("dry_run_auto_confirm"),
   delegated_tool: z.literal("auto_confirm_exact_matches"),
   result: exactInner,
-}), [...BLOCKED_WORKFLOW, ...RECON_SUGGEST_ONLY, ...RECON_WORKFLOW_IMPOSSIBLE]), RECON_WORKFLOW_EMPTY),
+}), [...BLOCKED_WORKFLOW, ...RECON_SUGGEST_ONLY, ...RECON_WORKFLOW_IMPOSSIBLE, ...RECON_WRAPPER_EXECUTE_ONLY]), RECON_WORKFLOW_EMPTY),
 payload => [...delegatedDryRun(false)(payload), ...workflowLinks("result")(payload)]);
 
 const reconInterRoute = refined(emptyArrayPaths(omitPaths(reconcileInterAccountWrapperSchema.extend({
   mode: z.literal("inter_account_dry_run"),
   delegated_tool: z.literal("reconcile_inter_account_transfers"),
   result: interInner,
-}), [...BLOCKED_WORKFLOW, ...RECON_SUGGEST_ONLY, ...RECON_WORKFLOW_IMPOSSIBLE]), RECON_WORKFLOW_EMPTY),
+}), [...BLOCKED_WORKFLOW, ...RECON_SUGGEST_ONLY, ...RECON_WORKFLOW_IMPOSSIBLE, ...RECON_WRAPPER_EXECUTE_ONLY]), RECON_WORKFLOW_EMPTY),
 payload => [...delegatedDryRun(false)(payload), ...workflowLinks("result")(payload)]);
 
 export const ROUTES: Readonly<Record<RouteId, ReplayRoute>> = {

@@ -577,7 +577,7 @@ const WiseInvoiceCurrencyFixesSchema = z.strictObject({
 const WiseImportResultRowSchema = z.strictObject({
   api_id: z.number().optional(),
   clients_id: z.number().optional(),
-  client_match: z.enum(["exact_name", "confirmed_history"]).optional(),
+  client_match: z.enum(["exact_name", "confirmed_history", "wise_client"]).optional(),
   status: z.string(),
   date: z.string(),
   amount: z.number(),
@@ -791,6 +791,7 @@ const ReconExactMatchSummarySchema = z.strictObject({
   skipped: z.number(),
   third_party_payer_reviews: z.number(),
   error_count: z.number(),
+  status: z.enum(["completed", "partial"]).optional(),
 });
 
 const RenderedFxDifferenceSchema = z.strictObject({
@@ -830,7 +831,8 @@ const ReconExactMatchConfirmRowSchema = z.strictObject({
   matched_document_reference: z.string().optional(),
 }),
   fx_difference: RenderedFxDifferenceSchema.optional(),
-  status: z.enum(["confirmed", "would_confirm", "not_confirmed"]),
+  status: z.enum(["would_confirm", "confirmed", "failed", "indeterminate", "not_attempted"]),
+  failure_code: z.string().optional(),
   possible_duplicate_postings: z.array(RenderedDuplicatePostingSuspectSchema).optional(),
 });
 
@@ -845,6 +847,8 @@ const ReconExactMatchBlockedRowSchema = z.strictObject({
 const ReconExactMatchErrorSchema = z.strictObject({
   transaction_id: z.number().optional(),
   reason: z.string(),
+  execution_status: z.enum(["failed", "indeterminate", "not_attempted"]).optional(),
+  failure_code: z.string().optional(),
   journal_id: z.number().optional(),
   mutation_occurred: z.boolean().optional(),
   automatic_retry_forbidden: z.boolean().optional(),
@@ -908,6 +912,7 @@ const ExactMatchExecutionContractSchema = z.strictObject({
 
 const ReconExactMatchPayloadSchema = z.strictObject({
   mode: z.enum(["DRY_RUN", "EXECUTED"]),
+  status: z.enum(["completed", "partial"]).optional(),
   summary: ReconExactMatchSummarySchema,
   total_unconfirmed: z.number(),
   auto_confirmed: z.number(),
@@ -934,11 +939,13 @@ const ReconInterAccountSummarySchema = z.strictObject({
   needs_review_ambiguous_refless: z.number(),
   needs_review_cross_currency: z.number(),
   error_count: z.number(),
+  status: z.enum(["completed", "partial"]).optional(),
   mirror_deletions_planned: z.number().optional(),
 });
 
 const ReconInterAccountPairSchema = z.strictObject({
   status: z.string(),
+  failure_code: z.string().optional(),
   amount: z.number(),
   match_reasons: z.array(z.string()),
   registration_journal_id: z.number().optional(),
@@ -974,6 +981,7 @@ const AmbiguousPairResultSchema = z.strictObject({
 
 const ReconInterAccountOneSidedSchema = z.strictObject({
   status: z.string(),
+  failure_code: z.string().optional(),
   date: z.string(),
   amount: z.number(),
   currency: z.string(),
@@ -1045,8 +1053,10 @@ const CrossCurrencyRowSchema = z.strictObject({
 const InterAccountErrorRowSchema = z.strictObject({
   journal_id: z.number().optional(),
   transaction_ids: z.array(z.number()),
-  code: z.enum(["account_not_bank_bindable", "one_sided_amount_invalid", "one_sided_currency_invalid", "one_sided_base_amount_invalid", "one_sided_currency_rate_invalid", "one_sided_eur_amount_missing", "one_sided_eur_amount_conflict"]).optional(),
+  code: z.enum(["account_not_bank_bindable", "execution_incomplete", "one_sided_amount_invalid", "one_sided_currency_invalid", "one_sided_base_amount_invalid", "one_sided_currency_rate_invalid", "one_sided_eur_amount_missing", "one_sided_eur_amount_conflict"]).optional(),
   reason: z.string(),
+  execution_status: z.enum(["failed", "indeterminate", "not_attempted"]).optional(),
+  failure_code: z.string().optional(),
   account_number: z.string().optional(),
   upstream_detail: z.string().optional(),
 });
@@ -1065,6 +1075,7 @@ const InterAccountExecutionContractSchema = z.strictObject({
 
 const ReconInterAccountPayloadSchema = z.strictObject({
   mode: z.enum(["DRY_RUN", "EXECUTED"]),
+  status: z.enum(["completed", "partial"]).optional(),
   summary: ReconInterAccountSummarySchema,
   company_name: z.string().nullable().optional(),
   total_unconfirmed: z.number(),
@@ -1096,6 +1107,7 @@ const ReconcileExactMatchWrapperSchema = z.strictObject({
   mode: z.enum(["inter_account_dry_run", "suggest", "dry_run_auto_confirm", "execute_auto_confirm", "execute_inter_account"]),
   delegated_tool: z.enum(["reconcile_transactions", "auto_confirm_exact_matches", "reconcile_inter_account_transfers"]),
   delegated_args: JsonRecordSchema,
+  status: z.enum(["completed", "partial"]).optional(),
   workflow: RemappedWorkflowEnvelopeSchema.optional(),
   result: ReconExactMatchPayloadSchema,
   tips: z.array(LhvMcpTipSchema).optional(),
@@ -1106,6 +1118,7 @@ const ReconcileInterAccountWrapperSchema = z.strictObject({
   mode: z.enum(["inter_account_dry_run", "suggest", "dry_run_auto_confirm", "execute_auto_confirm", "execute_inter_account"]),
   delegated_tool: z.enum(["reconcile_transactions", "auto_confirm_exact_matches", "reconcile_inter_account_transfers"]),
   delegated_args: JsonRecordSchema,
+  status: z.enum(["completed", "partial"]).optional(),
   workflow: RemappedWorkflowEnvelopeSchema.optional(),
   result: ReconInterAccountPayloadSchema,
   tips: z.array(LhvMcpTipSchema).optional(),

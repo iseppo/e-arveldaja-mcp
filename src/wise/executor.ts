@@ -79,6 +79,7 @@ import {
   isJarTransfer,
   isPositiveSafeInteger,
   isWiseClientName,
+  isWiseCounterpartyName,
   isWiseTransferCandidate,
   normalizeWiseCompanyName,
   normalizeWiseDirection,
@@ -1136,6 +1137,7 @@ async function runWiseImport(
   const clientResolutionsByName = new Map<string, WiseClientResolution>();
   const activityClients = activity ? await api.clients.listAll() : undefined;
   const historyCandidates = new Map<WiseRow, number>();
+  const wiseCounterpartyRows: WiseRow[] = [];
   for (const row of eligible) {
     if (!wiseRowNeedsClientResolution(transferDecisions.get(row))) continue;
     // Only the counterparty endpoint names the client: the recipient of an
@@ -1159,6 +1161,13 @@ async function runWiseImport(
     if (activity && resolution.ambiguous && !resolution.weak) {
       return activityHold(row.rowIndex, "ambiguous client identity");
     }
+    // Wise itself as the counterparty (an ACCRUAL_CHARGE asset fee paid to
+    // "TransferWise") with no client of that name: the row takes the Wise client
+    // the fee rows use, else the API refuses to confirm it (H5, live 2026-12-19).
+    if (resolution.clients_id === undefined && resolution.ambiguous !== true && isWiseCounterpartyName(name)) {
+      wiseCounterpartyRows.push(row);
+      continue;
+    }
     // No exact-name client (and no exact-name ambiguity): an outgoing card row
     // may take the client its earlier confirmed payments to the merchant
     // consistently carry. Per row, never cached by name: it depends on the
@@ -1174,6 +1183,15 @@ async function runWiseImport(
       }
     }
     clientResolutions.set(row, resolution);
+  }
+  if (wiseCounterpartyRows.length > 0) {
+    const currentClients = activityClients ?? await api.clients.listAll();
+    const wiseClient = currentClients.find(c => isWiseClientName(c.name) && isLiveClient(c));
+    for (const row of wiseCounterpartyRows) {
+      clientResolutions.set(row, wiseClient?.id !== undefined
+        ? { clients_id: wiseClient.id, match_type: "wise_client", matched_client_name: wiseClient.name, matched_client_code: wiseClient.code ?? null }
+        : {});
+    }
   }
   // The historical client must still be live: read the clients fresh (preview
   // and execute alike) and leave a missing, deleted or deactivated one unset.

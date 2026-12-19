@@ -37,7 +37,7 @@ export class HttpError extends Error {
     why: string;
   }>;
   /** `"auth_cooldown"`: refused locally by the per-server consecutive-401 brake, nothing sent. */
-  readonly code?: "auth_cooldown" | "account_not_bank_bindable";
+  readonly code?: "auth_cooldown" | "account_not_bank_bindable" | "transaction_client_missing";
   readonly cooldown_seconds_remaining?: number;
   /** On `auth_cooldown`: distinct connections to this server whose 401s tripped the brake. */
   readonly distinct_connections_401?: number;
@@ -52,7 +52,7 @@ export class HttpError extends Error {
       recovery_hint?: string;
       upstream_not_found?: boolean;
       next_actions?: Array<{ tool: string; args?: Record<string, unknown>; why: string }>;
-      code?: "auth_cooldown";
+      code?: "auth_cooldown" | "transaction_client_missing";
       cooldown_seconds_remaining?: number;
       distinct_connections_401?: number;
     },

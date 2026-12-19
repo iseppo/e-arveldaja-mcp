@@ -290,6 +290,25 @@ describe("TransactionsApi.confirm", () => {
     expect(patchCalls).toEqual([{ path: "/transactions/1/register", body: distribution }]);
   });
 
+  it("H5: says plainly that a row without a client cannot be confirmed instead of a raw 409", async () => {
+    const detail = wrapUntrustedOcr("Incoming/outgoing payment cannot be confirmed, the buyer or supplier is missing.");
+    const { client, patchCalls } = makeClient({
+      getById: () => ({ id: 14658615, status: "PROJECT", clients_id: null }),
+      patchHandler: () => { throw new HttpError("HTTP 409", 409, "PATCH", "/transactions/14658615/register", { upstream_detail: detail }); },
+    });
+    const distribution = [{ related_table: "accounts" as const, related_id: 8610, related_sub_id: 12637379, amount: 0.21 }];
+    const failure = await new TransactionsApi(client).confirm(14658615, distribution).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(HttpError);
+    expect(failure).toMatchObject({
+      message: expect.stringContaining("Transaction 14658615 has no client (buyer or supplier)"),
+      status: 409, code: "transaction_client_missing", upstream_detail: detail,
+      recovery_hint: expect.stringContaining("the Wise client"),
+      next_actions: expect.arrayContaining([expect.objectContaining({ tool: "confirm_transaction", args: { id: 14658615, clients_id: "<client id>" } })]),
+      register_attempted: true, registration: "rejected", mutation_occurred: false,
+    });
+    expect(patchCalls).toEqual([{ path: "/transactions/14658615/register", body: distribution }]);
+  });
+
   it("carries the bank-row journal recipe from the freshly read row on the thrown refusal", async () => {
     const detail = wrapUntrustedOcr("The account 5230 has not been allowed to be reconciled ([1010, 1020])!");
     const row = {

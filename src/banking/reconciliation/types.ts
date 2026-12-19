@@ -1,4 +1,5 @@
 import type { PlanExecutionReport } from "../../plan-execution.js";
+import type { RECON_EXECUTION_INCOMPLETE, ReconItemStatus } from "../../tools/bank-reconciliation-plan.js";
 import type { BankTransactionMaterialSnapshot, LinkedInvoiceMaterialSnapshot } from "../transaction-material-snapshot.js";
 import type {
   DuplicatePostingCandidate,
@@ -256,7 +257,10 @@ export interface PairResult {
   description_in?: string | null;
   confidence: number;
   match_reasons: string[];
+  /** would_confirm (dry run); executed: a ReconItemStatus (confirmed / failed / indeterminate / not_attempted). */
   status: string;
+  /** Executed, not confirmed: the failing step's code, or the code the run stopped on. */
+  failure_code?: string;
   /** The deleted (or to-be-deleted) leg's action; with `kept_side: "incoming"` the incoming leg is confirmed instead. */
   incoming_action?: "deleted" | "orphan" | "would_delete_duplicate" | "would_confirm" | "confirmed" | "not_confirmed";
   incoming_note?: string;
@@ -308,7 +312,10 @@ export interface OneSidedResult {
   counterparty_name?: string | null;
   confidence: number;
   match_reasons: string[];
+  /** would_confirm (dry run); executed: a ReconItemStatus (confirmed / failed / indeterminate / not_attempted). */
   status: string;
+  /** Executed, not confirmed: the failing step's code, or the code the run stopped on. */
+  failure_code?: string;
 }
 
 export interface SkippedAlreadyHandledRow {
@@ -351,7 +358,10 @@ export interface CrossCurrencyRow {
 
 export interface InterAccountErrorRow {
   journal_id?: number;
-  transaction_ids: number[]; code?: OneSidedEurAmountErrorCode | "account_not_bank_bindable"; reason: string;
+  transaction_ids: number[]; code?: OneSidedEurAmountErrorCode | "account_not_bank_bindable" | typeof RECON_EXECUTION_INCOMPLETE; reason: string;
+  /** code "execution_incomplete": the planned item's outcome and the failing (or stopping) step's code. */
+  execution_status?: Exclude<ReconItemStatus, "confirmed">;
+  failure_code?: string;
   account_number?: string;
   upstream_detail?: string;
 }

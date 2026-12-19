@@ -78,6 +78,9 @@ describe("execute-time one-sided transfer verification", () => {
 
     expect(mocks.readonly.getBankAccounts).toHaveBeenCalledTimes(3);
     expect(mocks.transactions.confirm).not.toHaveBeenCalled();
-    expect(result.ok && result.data.match.matchedOneSided[0]!.status).toBe("not_confirmed");
+    expect(result.ok && result.data.match.matchedOneSided[0]!.status).toBe("failed");
+    expect(result.ok && result.data.match.errors).toEqual([expect.objectContaining({
+      transaction_ids: [7], code: "execution_incomplete", execution_status: "failed",
+    })]);
   });
 });

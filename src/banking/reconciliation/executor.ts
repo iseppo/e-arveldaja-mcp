@@ -14,6 +14,7 @@ import { decodeInvoiceStatusCritical } from "../../api/critical-codecs.js";
 import { logAudit } from "../../audit-log.js";
 import { reportProgress } from "../../progress.js";
 import { MutationIndeterminateError } from "../../mutation-outcome.js";
+import { HttpError } from "../../http-client.js";
 import { accountBindingRefusal } from "../account-binding-refusal.js";
 import {
   LinkedInvoiceClientMismatchError,
@@ -50,7 +51,11 @@ import {
   RECON_DELETE_DUPLICATE_CATEGORY,
   RECON_DELETE_PROPOSED_MIRROR_CATEGORY,
   RECON_UPDATE_CLIENT_CATEGORY,
+  reconItemOutcome,
+  RECON_EXECUTION_INCOMPLETE,
   type ReconciliationExecutionCommand,
+  type ReconItemOutcome,
+  type ReconItemStatus,
 } from "../../tools/bank-reconciliation-plan.js";
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
@@ -152,6 +157,7 @@ function confirmRefusalErrorCode(err: unknown): string {
     || err instanceof LinkedInvoiceClientsAmbiguousError) {
     return err.category;
   }
+  if (err instanceof HttpError && err.code === "transaction_client_missing") return err.code;
   return "confirm_failed";
 }
 
@@ -2894,10 +2900,29 @@ export async function executeInterAccount(
     });
   }
 
+  const errorsBeforeExecution = match.errors.length;
   const executionReport = await executeReconciliationCommands(commands);
   const completedIds = new Set(executionReport.command_partitions.completed.map(item => item.command_id));
+  // Every planned item ends confirmed or as an error row naming its outcome, so
+  // error_count can never read 0 for a run that stopped part-way (H6, live 2026-12-19).
+  // A row the confirm itself already reported (account_not_bank_bindable) is not repeated.
+  const reportedDuringExecution = new Set(match.errors.slice(errorsBeforeExecution).flatMap(row => row.transaction_ids));
+  const recordIncomplete = (transactionIds: number[], outcome: ReconItemOutcome, reason = outcome.reason!) => {
+    if (transactionIds.some(id => reportedDuringExecution.has(id))) return;
+    match.errors.push({ transaction_ids: transactionIds, code: RECON_EXECUTION_INCOMPLETE, reason,
+      execution_status: outcome.status as Exclude<ReconItemStatus, "confirmed">,
+      ...(outcome.code !== undefined ? { failure_code: outcome.code } : {}) });
+  };
+  const transferOutcome = (transactionId: number) => reconItemOutcome(executionReport, transactionId,
+    [reconClientUpdateCommandId(transactionId), reconTransferConfirmCommandId(transactionId)]);
   for (const row of match.skippedAlreadyHandled) {
     if (completedIds.has(reconDeleteProposedMirrorCommandId(row.transaction_id))) row.mirror_deleted = true;
+  }
+  for (const action of match.mirrorDeleteActions ?? []) {
+    const outcome = reconItemOutcome(executionReport, action.transactionId, [reconDeleteProposedMirrorCommandId(action.transactionId)]);
+    if (outcome.status === "confirmed") continue;
+    recordIncomplete([action.transactionId], outcome,
+      `Proposed mirror row ${action.transactionId} was not deleted (${outcome.status}${outcome.code !== undefined ? `: ${outcome.code}` : ""}). Re-read it and run a fresh dry run before retrying.`);
   }
   for (const pair of match.matchedPairs) {
     // keep_side "incoming" (#11) confirms the incoming leg and deletes the outgoing one.
@@ -2907,9 +2932,14 @@ export async function executeInterAccount(
     const action=match.confirmActions.find(action=>action.confirmedTxId===confirmedId);
     if(action?.registrationJournalId!=null)pair.registration_journal_id=action.registrationJournalId;
     if(action?.linkageEvidence)pair.linkage_evidence=action.linkageEvidence;
-    const confirmed = completedIds.has(reconTransferConfirmCommandId(confirmedId));
+    const outcome = transferOutcome(confirmedId);
+    const confirmed = outcome.status === "confirmed";
     const deleted = completedIds.has(reconDeleteDuplicateCommandId(deletedId));
-    pair.status = confirmed ? "confirmed" : "not_confirmed";
+    pair.status = outcome.status;
+    if (!confirmed) {
+      if (outcome.code !== undefined) pair.failure_code = outcome.code;
+      recordIncomplete([pair.outgoing_transaction_id, pair.incoming_transaction_id], outcome);
+    }
     if (keptIncoming) {
       pair.incoming_action = confirmed ? "confirmed" : "not_confirmed";
       pair.outgoing_action = deleted ? "deleted" : confirmed ? "orphan" : "would_delete_duplicate";
@@ -2930,7 +2960,11 @@ export async function executeInterAccount(
     }
   }
   for (const single of match.matchedOneSided) {
-    single.status = completedIds.has(reconTransferConfirmCommandId(single.transaction_id)) ? "confirmed" : "not_confirmed";
+    const outcome = transferOutcome(single.transaction_id);
+    single.status = outcome.status;
+    if (outcome.status === "confirmed") continue;
+    if (outcome.code !== undefined) single.failure_code = outcome.code;
+    recordIncomplete([single.transaction_id], outcome);
   }
 
   return { ok: true, data: { match, executionReport } };

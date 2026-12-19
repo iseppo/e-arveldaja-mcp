@@ -2,6 +2,7 @@ import {
   type PlanExecutionCommandSpec,
   type PlanReviewCommand,
 } from "./plan-module-core.js";
+import type { PlanExecutionReport } from "../plan-execution.js";
 
 // The plan domain string that binds a reviewed reconciliation dry run to its
 // execute. Both the exact-invoice-match confirm path and the inter-account
@@ -30,6 +31,49 @@ export function reconDeleteDuplicateCommandId(transactionId: number): string {
 }
 export function reconDeleteProposedMirrorCommandId(transactionId: number): string {
   return `recon-delete-proposed-mirror-tx-${transactionId}`;
+}
+
+/** Executed-run outcome of one planned item (a confirm with its client update, a mirror delete). */
+export type ReconItemStatus = "confirmed" | "failed" | "indeterminate" | "not_attempted";
+/** Error-row code of a planned item that did not complete (its outcome is in `execution_status`). */
+export const RECON_EXECUTION_INCOMPLETE = "execution_incomplete";
+/** Top-level outcome of an executed reconciliation run. */
+export type ReconExecutionStatus = "completed" | "partial";
+
+export interface ReconItemOutcome {
+  readonly status: ReconItemStatus;
+  /** The failing step's code (failed / indeterminate), or the code the run stopped on (not_attempted). */
+  readonly code?: string;
+  /** Plain reason, set for every status but confirmed. */
+  readonly reason?: string;
+}
+
+/**
+ * One planned item's outcome from the execution report. `commandIds` are the
+ * item's commands in plan order, the item's own write last (e.g. client update,
+ * then confirm): the item counts as done only when that last command completed.
+ */
+export function reconItemOutcome(report: PlanExecutionReport, transactionId: number, commandIds: readonly string[]): ReconItemOutcome {
+  const partitions = report.command_partitions;
+  const last = commandIds[commandIds.length - 1];
+  if (partitions.completed.some(item => item.command_id === last)) return { status: "confirmed" };
+  for (const id of commandIds) {
+    const failed = partitions.failed.find(item => item.command_id === id);
+    if (failed) {
+      const code = failed.code ?? "failed";
+      return { status: "failed", code,
+        reason: `Transaction ${transactionId} was not booked: step ${failed.command_id} failed (${code}). It is still unconfirmed; run a fresh dry run before retrying.` };
+    }
+    const unknown = partitions.indeterminate.find(item => item.command_id === id);
+    if (unknown) {
+      const code = unknown.code ?? "mutation_outcome_unknown";
+      return { status: "indeterminate", code,
+        reason: `Transaction ${transactionId}: the outcome of step ${unknown.command_id} is unknown (${code}). Re-read the transaction and its journals before anything else; do not retry automatically.` };
+    }
+  }
+  const stop = report.stop_reason;
+  return { status: "not_attempted", ...(stop ? { code: stop.code } : {}),
+    reason: `Transaction ${transactionId} was not attempted${stop ? `: the run stopped earlier at ${stop.command_id} (${stop.code})` : ""}. It is still unconfirmed; run a fresh dry run before retrying.` };
 }
 
 export type ReconciliationReviewCommand = PlanReviewCommand;
