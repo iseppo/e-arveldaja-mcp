@@ -434,6 +434,41 @@ export function summarizeEntries(entries: ParsedCamtEntry[]): CamtParseResult["s
 }
 
 /**
+ * Statement totals as an assistant reads them: per currency, with the
+ * direction from the account holder's view and the scope spelled out. A bare
+ * `credit_total: 400` was read as 400 cents (GEAR P12) and CRDT/DBIT got
+ * swapped with ledger debit/credit (P01). Currency comes from the summed
+ * entries themselves, never from a sample or a default.
+ */
+export type CamtStatementTotals =
+  & { readonly display: string }
+  & { readonly [key: `incoming_${string}` | `outgoing_${string}`]: number };
+
+export function camtStatementTotals(entries: readonly ParsedCamtEntry[]): CamtStatementTotals {
+  const byCurrency = new Map<string, { incoming: number; outgoing: number }>();
+  for (const entry of entries) {
+    const currency = entry.currency || "UNKNOWN";
+    const sums = byCurrency.get(currency) ?? { incoming: 0, outgoing: 0 };
+    if (entry.direction === "CRDT") sums.incoming += entry.amount;
+    else sums.outgoing += entry.amount;
+    byCurrency.set(currency, sums);
+  }
+  const currencies = [...byCurrency.keys()].sort((left, right) =>
+    Number(right === "EUR") - Number(left === "EUR") || left.localeCompare(right));
+  const totals: Record<string, number | string> = {};
+  const parts: string[] = [];
+  for (const currency of currencies) {
+    const incoming = roundMoney(byCurrency.get(currency)!.incoming);
+    const outgoing = roundMoney(byCurrency.get(currency)!.outgoing);
+    totals[`incoming_${currency.toLowerCase()}`] = incoming;
+    totals[`outgoing_${currency.toLowerCase()}`] = outgoing;
+    parts.push(`money in ${incoming.toFixed(2)} ${currency}, money out ${outgoing.toFixed(2)} ${currency}`);
+  }
+  totals.display = `Whole statement incl. rows not created: ${parts.length > 0 ? parts.join("; ") : "no entries"}`;
+  return totals as CamtStatementTotals;
+}
+
+/**
  * Number of CAMT.053 `<Stmt>` statements in the XML, read with the same parser
  * and path the import uses; undefined when the XML cannot be parsed at all.
  */

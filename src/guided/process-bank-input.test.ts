@@ -13,6 +13,8 @@ import {
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { parseMcpResponse } from "../mcp-json.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import type { CamtImportCompactPayload } from "../camt/presenter.js";
 import { createConnectionDefaultsStore } from "../connection-defaults-store.js";
 import { assertNoSecretFields, type ElicitField, type ElicitOutcome, type Elicitor } from "../elicitation.js";
 
@@ -95,6 +97,19 @@ describe("process_bank_input", () => {
     expect(text).not.toContain("parse_camt053");
     expect(text).not.toContain("import_wise_transactions");
     expect(text).not.toContain("delegated_tool");
+  });
+
+  // GEAR P12: an unlabelled `credit_total` was read as cents. The preview the
+  // assistant sees names the unit, the direction and the scope of each total.
+  it("labels the preview totals with EUR, direction and whole-statement scope", async () => {
+    const { handler } = setup();
+    const result = await handler({ mode: "prepare", file_path: inlineXml(fixtureCamtXml()) });
+    const { summary } = parseToolPayload<CamtImportCompactPayload>(result.content[0]!.text);
+    expect(summary.totals).toEqual({
+      incoming_eur: 0,
+      outgoing_eur: 10,
+      display: "Whole statement incl. rows not created: money in 0.00 EUR, money out 10.00 EUR",
+    });
   });
 
   it("keeps the CAMT incomplete-day warning through preparation and execution of known rows", async () => {

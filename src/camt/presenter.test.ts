@@ -119,7 +119,7 @@ describe("renderCamtImportCompact", () => {
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: makeData(500) });
     expect(summary.samples).toHaveLength(3);
     expect(summary.plan_handle).toBe("PLAN-HANDLE-XYZ");
-    expect(summary.totals?.credit_total).toBeGreaterThan(0);
+    expect(summary.totals?.incoming_eur).toBeGreaterThan(0);
     expect(summary.counts?.would_create).toBe(500);
   });
 
@@ -144,6 +144,59 @@ describe("renderCamtImportCompact", () => {
     expect(summary.blockers?.[0]!.severity).toBe("blocker");
     expect(summary.details?.tool).toBe("get_operation_result_page");
     expect(summary.details?.args.operation_handle).toBe("op-handle-123");
+  });
+});
+
+// GEAR P12: `credit_total: 400` was told to the owner as "4,00 €" (read as
+// cents) in 3/3 trials, and P01 swapped CRDT/DBIT with ledger debit/credit.
+// The totals now carry the unit, the direction and the scope.
+describe("renderCamtImportCompact — labelled statement totals", () => {
+  function withEntries(entries: ParsedCamtEntry[]): CamtImportRenderData {
+    const data = makeData(0);
+    data.projection.parsed.entries = entries;
+    return data;
+  }
+
+  it("labels a 400 EUR incoming row as EUR money in over the whole statement (P12)", () => {
+    const data = withEntries([cleanEntry(390)]);
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data });
+    expect(summary.totals).toEqual({
+      incoming_eur: 400,
+      outgoing_eur: 0,
+      display: "Whole statement incl. rows not created: money in 400.00 EUR, money out 0.00 EUR",
+    });
+    expect(summary.totals).not.toHaveProperty("credit_total");
+  });
+
+  it("keeps CRDT as money in and DBIT as money out (P01)", () => {
+    const data = withEntries([
+      { ...cleanEntry(290), direction: "CRDT" },
+      { ...cleanEntry(70), direction: "DBIT" },
+    ]);
+    const { summary } = renderCamtImportCompact({ mode: "EXECUTED", data });
+    expect(summary.totals?.incoming_eur).toBe(300);
+    expect(summary.totals?.outgoing_eur).toBe(80);
+    expect(summary.totals?.display).toContain("money in 300.00 EUR, money out 80.00 EUR");
+  });
+
+  it("totals each currency on its own and never labels foreign rows EUR", () => {
+    const data = withEntries([
+      { ...cleanEntry(0), amount: 25, currency: "USD", direction: "DBIT" },
+      { ...cleanEntry(1), amount: 12.5, currency: "EUR" },
+    ]);
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data });
+    expect(summary.totals).toEqual({
+      incoming_eur: 12.5,
+      outgoing_eur: 0,
+      incoming_usd: 0,
+      outgoing_usd: 25,
+      display: "Whole statement incl. rows not created: money in 12.50 EUR, money out 0.00 EUR; money in 0.00 USD, money out 25.00 USD",
+    });
+  });
+
+  it("says so when the statement has no entries", () => {
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: withEntries([]) });
+    expect(summary.totals).toEqual({ display: "Whole statement incl. rows not created: no entries" });
   });
 });
 

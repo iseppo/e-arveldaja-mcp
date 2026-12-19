@@ -62,7 +62,7 @@ import {
   classifyCamtJournalCoverage,
   type CamtJournalSnapshot,
 } from "./journal-coverage.js";
-import { camtDateDay, camtTallinnDay, closeExclusiveMidnight, preflightCamt053Xml } from "./parser.js";
+import { camtDateDay, camtStatementTotals, camtTallinnDay, closeExclusiveMidnight, preflightCamt053Xml } from "./parser.js";
 import { centsKey, toCents } from "../money-cents.js";
 import {
   LhvStatementRefusedError,
@@ -824,10 +824,7 @@ export function issueCamtPlan(
       skipped: projection.skipped.length,
       possible_duplicates: possibleDuplicateCount,
     },
-    totals: {
-      credit_total: projection.parsed.summary.credit_total,
-      debit_total: projection.parsed.summary.debit_total,
-    },
+    totals: camtStatementTotals(projection.parsed.entries),
     exclusions: projection.skipped.map(row => stripUndefinedDeep({
       date: row.date,
       amount: row.amount,

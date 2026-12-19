@@ -21,7 +21,7 @@ import {
 } from "./duplicate-identity.js";
 import type { StatementBalanceCheck } from "../statement-balance-check.js";
 import { CAMT_REVIEW_ACKNOWLEDGED, type CamtReviewAcknowledgementCandidate } from "./review-acknowledgement.js";
-import { CAMT_SETTLEMENT_TIME_UNREADABLE } from "./parser.js";
+import { CAMT_SETTLEMENT_TIME_UNREADABLE, camtStatementTotals, type CamtStatementTotals } from "./parser.js";
 import type { CamtSkipCode } from "./hold-registry.js";
 import { unroutedHoldCode } from "../hold-spec.js";
 import type {
@@ -234,9 +234,11 @@ export type CamtCompactSample = {
  * OperationSummaryV1 types loosely (renderCamtImportCompact narrows with `as`).
  */
 export type CamtImportCompactPayload = {
-  summary: Omit<OperationSummaryV1, "scope" | "samples"> & {
+  summary: Omit<OperationSummaryV1, "scope" | "samples" | "totals"> & {
     scope?: OperationSummaryV1["scope"] & { statement_id?: string };
     samples?: CamtCompactSample[];
+    /** Whole-statement totals per currency, labelled with direction and unit. */
+    totals?: CamtStatementTotals;
   };
   /** Presentation-only LHV MCP pointer, added by the guided façade on prepare. */
   tips?: LhvMcpTip[];
@@ -998,10 +1000,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     ...(acknowledgedTransferLegs.length > 0 ? { acknowledged_transfer_legs: acknowledgedTransferLegs.length } : {}),
     ...(interAccountTransferCount(data.projection) > 0 ? { inter_account_transfers: interAccountTransferCount(data.projection) } : {}),
   };
-  const totals = {
-    credit_total: data.projection.parsed.summary.credit_total,
-    debit_total: data.projection.parsed.summary.debit_total,
-  };
+  const totals = camtStatementTotals(data.projection.parsed.entries);
 
   // Rows skipped quietly as booked by another source's confirmed row are named
   // whenever the closing balance was not verified, so a difference can be traced.
