@@ -639,9 +639,11 @@ describe("checkReading: document-level holds", () => {
     expect(keysOf({ values: { currency: "SEK" } })).toContain("non_eur_currency:currency");
   });
 
-  it("T-CU-dollar: any currency symbol other than € holds", () => {
-    expect(codesOf({ lines: withLines({}, ["Paid with $ card"]) })).toContain("foreign_currency_marker");
-    expect(codesOf({ lines: withLines({}, ["Hind £"]) })).toContain("foreign_currency_marker");
+  it("T-CU-dollar: a currency symbol other than € next to a number holds; a doubled symbol or one without a number does not", () => {
+    expect(codesOf({ lines: withLines({}, ["Paid with $ 12.00 card"]) })).toContain("foreign_currency_marker");
+    expect(codesOf({ lines: withLines({}, ["Hind 5,00 £"]) })).toContain("foreign_currency_marker");
+    expect(codesOf({ lines: withLines({}, ["Hind £"]) })).not.toContain("foreign_currency_marker");
+    expect(codesOf({ lines: withLines({}, ["QR: $$123456"]) })).not.toContain("foreign_currency_marker");
   });
 
   it("T-CU-not-stated: no EUR/€ token anywhere holds currency_not_stated; € anywhere states it", () => {

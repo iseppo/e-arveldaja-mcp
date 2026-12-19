@@ -3404,7 +3404,7 @@ ${entryXml}
     await mkdir(folder, { recursive: true });
     await writeFile(path, "%PDF-1.7 original");
     const answered = ownerExpenseBookingItem();
-    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Pileti nr 241028846820", "Lux Express Estonia AS"]));
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Bolt Taxi", "Makseviis: kaart"]));
     const server = createMockToolServer();
     const runtime = createTestRuntimeSafetyContext();
     const api = createAccountingWorkflowApi({ accounts: ownerExpenseBookingAccounts,
@@ -3460,7 +3460,7 @@ ${entryXml}
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, "ticket.pdf"), "%PDF-1.7 original");
     const answered = ownerExpenseBookingItem();
-    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Pileti nr 241028846820", "Lux Express Estonia AS"]));
+    mockedParseDocument.mockResolvedValue(twoPageParse("ok", ["Bolt Taxi", "Makseviis: kaart"]));
     const server = createMockToolServer();
     const runtime = createTestRuntimeSafetyContext({ fileReferenceStore: { maxActive: mode === "full" ? 1 : mode === "priority" ? 2 : 8 } });
     const api = createAccountingWorkflowApi({ accounts: ownerExpenseBookingAccounts,

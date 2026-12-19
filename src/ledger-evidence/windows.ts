@@ -146,6 +146,10 @@ export const EVIDENCE_POLICIES = {
     value: 7, unit: "calendar_days",
     question: "How far from a receipt's date may an invoice with an attachment and a gross within EUR 0.02 be and still be checked as already booked?",
   },
+  receipt_company_payment: {
+    value: 7, unit: "calendar_days",
+    question: "How far from a travel ticket's date may the one company bank payment of its exact amount to its supplier be dated and still prove the company paid it (card settlement lag; a ticket bought days before the trip it is dated by)?",
+  },
   receipt_attachment_priority: {
     value: 7, unit: "calendar_days",
     question: "Within how many days of an owner receipt is a same-total purchase invoice's attachment compared first (all are compared)?",
@@ -195,6 +199,7 @@ export const PURCHASE_INVOICE_SAME_AMOUNT_GROSS_TOLERANCE = EVIDENCE_POLICIES.pu
 export const READING_MARKER_WINDOW_DAYS = EVIDENCE_POLICIES.reading_indeterminate_marker.value;
 export const READING_MARKER_GROSS_TOLERANCE = EVIDENCE_POLICIES.reading_indeterminate_marker_gross.value;
 export const RECEIPT_SAME_GROSS_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_same_gross.value;
+export const RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_company_payment.value;
 export const RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_attachment_priority.value;
 export const LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_legacy_distribution.value;
 export const LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_cross_source_trade.value;

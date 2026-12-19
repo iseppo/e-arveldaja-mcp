@@ -655,6 +655,8 @@ export function isWholeToken(text: string, start: number, length: number): boole
   return (before === undefined || !ALNUM_RE.test(before)) && (after === undefined || !ALNUM_RE.test(after));
 }
 
+const NUMBER_CORE_RE = /^\d+(?:[.,]\d+)*$/;
+
 export function currencyScan(lines: ReadonlyArray<TokenLine>, lists: CurrencyScanLists): CurrencyScanResult {
   const iso = new Set(lists.isoCodes);
   const wordLike = new Set(lists.wordLikeCodes);
@@ -664,10 +666,21 @@ export function currencyScan(lines: ReadonlyArray<TokenLine>, lists: CurrencySca
   let eurStated = false;
   for (const line of lines) {
     if (line.text.includes("\u20AC")) eurStated = true;
-    for (const symbol of line.text.match(/\p{Sc}/gu) ?? []) {
-      if (symbol !== "\u20AC") hits.push({ line: line.id, kind: "symbol", text: symbol });
-    }
     const tokens = lineTokens(line);
+    // A symbol counts only within 2 words of a number in its cell (its own word included: `$12`, `US$ 5`,
+    // `12,00 £`). A run of the same symbol (`$$123456`, a ticket's QR payload) is never a price.
+    for (const match of line.text.matchAll(/\p{Sc}/gu)) {
+      const symbol = match[0];
+      const at = match.index!;
+      if (symbol === "\u20AC" || line.text[at - 1] === symbol || line.text[at + 1] === symbol) continue;
+      const word = tokens.words.find((candidate) => at >= candidate.start && at < candidate.end);
+      if (word === undefined) continue;
+      const inCell = tokens.words.filter((candidate) => candidate.cell === word.cell);
+      const wordIndex = inCell.indexOf(word);
+      const nearNumber = inCell.some((candidate, index) =>
+        Math.abs(index - wordIndex) <= 2 && NUMBER_CORE_RE.test(wordCore(candidate).core));
+      if (nearNumber) hits.push({ line: line.id, kind: "symbol", text: symbol });
+    }
     for (const cell of tokens.cells) {
       const inCell = tokens.words.filter((word) => word.cell === cell.index);
       for (const match of cell.text.matchAll(/\p{L}+/gu)) {
