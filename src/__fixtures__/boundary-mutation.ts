@@ -220,6 +220,7 @@ export const BOUNDARY_REGISTRY: Record<EvidencePolicyName, BoundaryCoverage> = {
   reading_indeterminate_marker: { harness: "documents/reading-operations-create.test.ts" },
   reading_indeterminate_marker_gross: { harness: "documents/reading-operations-create.test.ts" },
   receipt_same_gross: { harness: "scenario/window-boundary-probes.test.ts" },
+  receipt_company_payment: { harness: "scenario/window-boundary-probes.test.ts" },
   receipt_attachment_priority: { harness: "scenario/window-boundary-probes.test.ts" },
   lightyear_legacy_distribution: { harness: "scenario/window-boundary-probes.test.ts" },
   lightyear_cross_source_trade: { harness: "scenario/window-boundary-probes.test.ts" },

@@ -270,6 +270,21 @@ describe("document-reading tokens: document-level scanners", () => {
     expect(currencyScan(linesOf("x", "€"), lists).eurStated).toBe(true);
   });
 
+  it("T-TOK-currency-symbol: a symbol counts only next to a money amount, never doubled", () => {
+    const lists = { isoCodes: ["USD"], wordLikeCodes: [], letterSymbols: [] };
+    const symbols = (...lines: string[]) => currencyScan(linesOf(...lines), lists).hits.map((hit) => hit.text);
+    // A ticket's QR payload and a price heading are no foreign amount.
+    expect(symbols("QR: $$123456", "Kokku 16.00 €")).toEqual([]);
+    expect(symbols("Price ($)")).toEqual([]);
+    expect(symbols("Pay with $ at the counter")).toEqual([]);
+    // Real foreign amounts still count.
+    expect(symbols("Total $12.00")).toEqual(["$"]);
+    expect(symbols("QR: $$123456", "Total $ 12.00")).toEqual(["$"]);
+    expect(symbols("Kokku 12,00 £")).toEqual(["£"]);
+    expect(symbols("Amount due US$ 5")).toEqual(["$"]);
+    expect(symbols("Subtotal: -$3.50")).toEqual(["$"]);
+  });
+
   it("T-TOK-currency-bic-branch: N1 exempts a label-bound BIC branch XXX only with EUR stated and no other marker", () => {
     const lists = { isoCodes: ["XXX", "USD"], wordLikeCodes: [], letterSymbols: [] };
     const scan = (...texts: string[]) => currencyScan(linesOf(...texts), lists);

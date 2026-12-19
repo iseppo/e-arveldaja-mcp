@@ -5470,6 +5470,16 @@ describe("reverse-charge footnote body does not bind a footer amount below it (o
     expect(isHeld(run([...rateHeader, lineAmount, ...totals, footnote(), footer()]))).toBe(true);
   });
 
+  it("a marker after a space in the rate's own item (`0% [1]`, under a Tax header) also identifies the footnote body", () => {
+    // Live 2026-12-19: the parser returned the rate and its marker as one item `0% [1]`, so the footnote body
+    // was read as a VAT label and the leading digit of the footer's invoice id below it was bound as the VAT.
+    const spaced = header.map(entry => entry.text === "0%" ? { ...entry, text: "0% [1]", width: 19 } : entry);
+    const result = run([...spaced, lineAmount, ...totals, footnote(), footer()]);
+    expect(result).toMatchObject({ total_net: 90, total_vat: 0, total_gross: 90 });
+    expect(result.amount_consistency_issues ?? []).toEqual([]);
+    expect(isHeld(run([...header, lineAmount, ...totals, footnote(), footer()]))).toBe(true);
+  });
+
   it("binds 90 / 0 / 90 with a footer that has no numeric identifier", () => {
     const result = run([...header, marker, lineAmount, ...totals, footnote(), footer("€90.00 due October 20, 2026")]);
     expect(result).toMatchObject({ total_net: 90, total_vat: 0, total_gross: 90 });

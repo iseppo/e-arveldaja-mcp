@@ -24,12 +24,13 @@ import type { TradeCommand } from "../lightyear/trade-projection.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import { findAttachedInvoice, newAttachmentCheckBudget } from "../receipts/already-booked.js";
 import { receiptAttachmentDigestStore, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
+import { companyPaidTicketDecision } from "../receipts/company-paid-ticket.js";
 import { ownerPurchaseHold } from "../receipts/owner-booking.js";
 import { registerAnalyzeUnconfirmedTools } from "../tools/analyze-unconfirmed.js";
 import { registerBankReconciliationTools } from "../tools/bank-reconciliation.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import { registerTransactionTools } from "../tools/crud/transactions.js";
-import type { AccountDimension, BankAccount, Journal, Posting, PurchaseInvoice } from "../types/api.js";
+import type { AccountDimension, BankAccount, Client, Journal, Posting, PurchaseInvoice, Transaction } from "../types/api.js";
 import { decideWiseInvoiceFixes } from "../wise/invoice-decisions.js";
 import { preflightWiseCsv } from "../wise/preflight.js";
 import { buildWiseSideJournalIndex, wiseLegEvidence } from "../wise/projection.js";
@@ -386,6 +387,19 @@ describe("S8 module-level boundary probes", () => {
     expect(await attached(7)()).toBe(5);
     expect(await attached(8)()).toBeNull();
     both(await reached("receipt_same_gross", [at("widen", "invoice +8", attached(8)), at("narrow", "invoice +7", attached(7))]));
+  });
+
+  it("receipt_company_payment: a company payment dated within ±7 days of a payerless ticket proves the company paid it", async () => {
+    const paid = (gap: number) => () => companyPaidTicketDecision({
+      supplier: { id: 7, name: "Näidis Buss AS" } as Client,
+      purchaseInvoices: [{ id: 2, clients_id: 7, status: "CONFIRMED" }] as PurchaseInvoice[],
+      bankTransactions: [{ id: 41, status: "PROJECT", amount: 14.4, cl_currencies_id: "EUR", date: addDays("2026-12-01", gap),
+        bank_account_name: "Näidis Buss", description: "[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" } as Transaction],
+      consumedTransactionIds: new Set(), gross: 14.4, currency: "EUR", date: "2026-12-01",
+    }).kind;
+    expect(paid(-7)()).toBe("company_paid");
+    expect(paid(8)()).toBe("no_evidence");
+    both(await reached("receipt_company_payment", [at("widen", "payment +8", paid(8)), at("narrow", "payment -7", paid(-7))]));
   });
 
   // The window only orders the candidates (a likely match first); every

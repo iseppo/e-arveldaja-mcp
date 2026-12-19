@@ -1760,7 +1760,7 @@ function layoutRowText(row: LayoutRow): string {
 /**
  * Okt 2026 finding 3: a row is a reverse-charge footnote BODY only when all
  * hold: it starts with a `[n]` marker that an earlier row references (a
- * standalone superscript item `[n]` or one attached to a value, `0%[n]`), it
+ * standalone superscript item `[n]` or one following a value in its item, `0%[n]` / `0% [n]`), it
  * states reverse charge, it carries no amount of its own, and at least four
  * words follow the marker (a sentence, not a column header). Such a row is no
  * label for the column below it (a footer repeating the amount due).
@@ -1783,7 +1783,8 @@ function isReverseChargeFootnoteBody(row: LayoutRow, rows: readonly LayoutRow[])
     !FOOTNOTE_BODY_RE.test(layoutRowText(other)) &&
     other.items.some(item => {
       const text = clampTextLine(item.text);
-      return text.trim() === markerToken || text.includes(markerToken) && /\S/.test(text.slice(0, text.indexOf(markerToken)).slice(-1));
+      // Standalone (`[1]`), attached (`0%[1]`) or after a space in the value's own item (`0% [1]`).
+      return text.trim() === markerToken || text.includes(markerToken) && text.slice(0, text.indexOf(markerToken)).trim() !== "";
     }));
 }
 
@@ -4360,17 +4361,40 @@ export function looksLikeOfferDocument(text: string): boolean {
   return invoiceIndex < 0 || offerIndex < invoiceIndex;
 }
 
+const SALES_INVOICE_KEYWORDS_RE = /\b(müügiarve|sale invoice)\b/i;
+const INVOICE_KEYWORDS_RE = /\b(arve|invoice|ostuarve|bill to)\b/i;
+const RECEIPT_KEYWORDS_RE = /\b(receipt|kviitung|tšekk|tsekk|card slip|terminal)\b/i;
+const EXPENSE_KEYWORDS_RE = /\b(bolt|wolt|uber|forus|taxi|parking|fuel|restaurant|cafe)\b/i;
+const TRAVEL_TICKET_KEYWORDS_RE = /\b(pileti nr|ticket no|reisija nimi|reisi kokkuvõte|lux express)\b/i;
+const ORDER_RECEIPT_KEYWORDS_RE = /\b(order details|your order has been received|payment method)\b/i;
+const NON_INVOICE_CONFIRMATION_KEYWORDS_RE =
+  /\b(see ei ole arve|this is not an invoice|tehingu kinnitus|order summary|sinu tellimuse kokkuvõte)\b/i;
+const CARD_TERMINAL_RECEIPT_KEYWORDS_RE = /\b(kaarditerminal|card terminal|maksemeetod|makseviis)\b/i;
+
+/**
+ * A travel ticket that says nothing about its payer: travel-ticket words and none of the other classification
+ * words (no invoice word, no receipt/card/payment-method line, no expense or confirmation word). Classified
+ * owner-paid because the payer is unknown; receipt_batch may treat it as the company's purchase only on company
+ * bank evidence (src/receipts/company-paid-ticket.ts).
+ */
+export function isPayerlessTravelTicket(text: string, fileName: string): boolean {
+  const combined = `${text}\n${fileName}`;
+  return TRAVEL_TICKET_KEYWORDS_RE.test(combined) && ![
+    SALES_INVOICE_KEYWORDS_RE, INVOICE_KEYWORDS_RE, RECEIPT_KEYWORDS_RE, EXPENSE_KEYWORDS_RE,
+    ORDER_RECEIPT_KEYWORDS_RE, NON_INVOICE_CONFIRMATION_KEYWORDS_RE, CARD_TERMINAL_RECEIPT_KEYWORDS_RE,
+  ].some(pattern => pattern.test(combined)) && !looksLikeOfferDocument(text);
+}
+
 export function classifyReceiptDocument(text: string, fileName: string, ownCompanyName?: string): ReceiptClassification {
   const combined = `${text}\n${fileName}`;
-  const hasSalesInvoiceKeywords = /\b(müügiarve|sale invoice)\b/i.test(combined);
-  const hasInvoiceKeywords = /\b(arve|invoice|ostuarve|bill to)\b/i.test(combined);
-  const hasReceiptKeywords = /\b(receipt|kviitung|tšekk|tsekk|card slip|terminal)\b/i.test(combined);
-  const hasExpenseKeywords = /\b(bolt|wolt|uber|forus|taxi|parking|fuel|restaurant|cafe)\b/i.test(combined);
-  const hasTravelTicketKeywords = /\b(pileti nr|ticket no|reisija nimi|reisi kokkuvõte|lux express)\b/i.test(combined);
-  const hasOrderReceiptKeywords = /\b(order details|your order has been received|payment method)\b/i.test(combined);
-  const hasNonInvoiceConfirmationKeywords =
-    /\b(see ei ole arve|this is not an invoice|tehingu kinnitus|order summary|sinu tellimuse kokkuvõte)\b/i.test(combined);
-  const hasCardTerminalReceiptKeywords = /\b(kaarditerminal|card terminal|maksemeetod|makseviis)\b/i.test(combined);
+  const hasSalesInvoiceKeywords = SALES_INVOICE_KEYWORDS_RE.test(combined);
+  const hasInvoiceKeywords = INVOICE_KEYWORDS_RE.test(combined);
+  const hasReceiptKeywords = RECEIPT_KEYWORDS_RE.test(combined);
+  const hasExpenseKeywords = EXPENSE_KEYWORDS_RE.test(combined);
+  const hasTravelTicketKeywords = TRAVEL_TICKET_KEYWORDS_RE.test(combined);
+  const hasOrderReceiptKeywords = ORDER_RECEIPT_KEYWORDS_RE.test(combined);
+  const hasNonInvoiceConfirmationKeywords = NON_INVOICE_CONFIRMATION_KEYWORDS_RE.test(combined);
+  const hasCardTerminalReceiptKeywords = CARD_TERMINAL_RECEIPT_KEYWORDS_RE.test(combined);
   // "Makseviis: Seppo oü kaart": paid with the active company's own card, so a purchase to book, not an owner's
   // expense to reimburse. The value before the card word must be exactly this company's name (a bank's "Swedbank AS
   // kaart", a seller's name or another company of the owner never counts).
