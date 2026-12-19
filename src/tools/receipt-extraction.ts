@@ -1,6 +1,6 @@
 import { basename, extname } from "path";
 import {
-  adjudicateTextAmounts, AMOUNT_TRIO_TOLERANCE, explicitAmountConflictsOf, MAX_RECEIPT_FALLBACK_AMOUNT,
+  adjudicateTextAmounts, AMOUNT_TRIO_TOLERANCE, explicitAmountConflictsOf, MAX_RECEIPT_FALLBACK_AMOUNT, vatAboveAnyRateShare,
   type AmountField, type AmountProvenanceMetadata, type ExplicitAmountSnapshot, type ExtractedAmountsWithMetadata,
   type FieldProvenance, type ReceiptAmountCandidate, type TextAmountCandidates,
 } from "../receipts/amount-adjudication.js";
@@ -1997,7 +1997,9 @@ export function reconcileLayoutAmounts(bindings: ReadonlyMap<AmountField, Layout
   // otherwise self-consistent but impossible trio (100 - -5 = 105), so a
   // later mismatch-only guard would never run. Drop it before it can derive
   // an inflated net; text extraction may still supply a valid VAT afterwards.
-  if (totalVat !== undefined && (totalVat < 0 || totalVat > totalGross)) {
+  // A VAT above any rate's share of the gross (an item price under a VAT
+  // heading) is dropped the same way.
+  if (totalVat !== undefined && (totalVat < 0 || totalVat > totalGross || vatAboveAnyRateShare(totalVat, totalGross))) {
     totalVat = undefined;
     vatMetadata = undefined;
   }
@@ -2194,7 +2196,8 @@ export function mergeLayoutAmounts(layoutAmounts: ExtractedAmountsWithMetadata, 
     textAmounts.vat_explicit === true &&
     totalGross !== undefined &&
     textAmounts.total_vat >= 0 &&
-    textAmounts.total_vat <= totalGross;
+    textAmounts.total_vat <= totalGross &&
+    !vatAboveAnyRateShare(textAmounts.total_vat, totalGross);
   if (vatValuesDisagree && textVatIsPlausible) {
     extractionNotes.push(`layout_total_vat_${totalVat}_disagreed_with_text_total_vat_${textAmounts.total_vat}_text_preferred`);
     dropProvenance("total_vat");
@@ -2216,7 +2219,7 @@ export function mergeLayoutAmounts(layoutAmounts: ExtractedAmountsWithMetadata, 
       // Only re-derive net when the VAT is within [0, gross]; otherwise drop the
       // stale layout net+vat so the text fallbacks below supply consistent
       // values.
-      if (totalVat >= 0 && totalVat <= totalGross) {
+      if (totalVat >= 0 && totalVat <= totalGross && !vatAboveAnyRateShare(totalVat, totalGross)) {
         totalNet = roundMoney(totalGross - totalVat);
         dropProvenance("total_net");
         mergedProvenance.unshift({
@@ -2241,7 +2244,8 @@ export function mergeLayoutAmounts(layoutAmounts: ExtractedAmountsWithMetadata, 
     addTextField("total_net", totalNet);
   }
 
-  if (totalVat === undefined && textAmounts.total_vat !== undefined && totalGross !== undefined && textAmounts.total_vat <= totalGross) {
+  if (totalVat === undefined && textAmounts.total_vat !== undefined && totalGross !== undefined && textAmounts.total_vat <= totalGross &&
+    !vatAboveAnyRateShare(textAmounts.total_vat, totalGross)) {
     totalVat = textAmounts.total_vat;
     addTextField("total_vat", totalVat);
   }
@@ -4614,7 +4618,7 @@ const MIXED_VAT_EXPLAINED_CODES = new Set(["explicit_trio_mismatch", "explicit_n
 /**
  * Plausibility of the FINAL extracted totals (a receipt SOURCE check, never
  * applied to operator-reviewed booking totals). Codes:
- * net_negative, vat_negative, vat_exceeds_gross, net_nonpositive_with_vat,
+ * net_negative, vat_negative, vat_exceeds_gross, vat_above_any_rate_share (a VAT above 27 % of gross minus VAT), net_nonpositive_with_vat,
  * trio_mismatch (|net + vat - gross| > 0.02) and vat_rate_implausible (vat/net
  * matches no rate in force on invoice_date; skipped without a valid date).
  */
@@ -4626,6 +4630,7 @@ export function amountConsistencyIssues(
   if (net !== undefined && net < 0) issues.push("net_negative");
   if (vat !== undefined && vat < 0) issues.push("vat_negative");
   if (vat !== undefined && gross !== undefined && vat > gross) issues.push("vat_exceeds_gross");
+  else if (vat !== undefined && gross !== undefined && vatAboveAnyRateShare(vat, gross)) issues.push("vat_above_any_rate_share");
   if (net !== undefined && vat !== undefined && net <= 0 && vat > 0) issues.push("net_nonpositive_with_vat");
   if (net !== undefined && vat !== undefined && gross !== undefined &&
     !readAmountsWithinCents(roundMoney(net + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))) {

@@ -68,6 +68,14 @@ describe("EV3 receipt amount adjudication: EUR 0.02 trio tolerance", () => {
     ], picked));
     expect(pairs(reach)).toEqual(["positive single"]);
   });
+
+  it("receipt_vat_rate_share_cap: on a gross of EUR 1,270.00 a VAT of 270.00 (27 % of 1,000.00) is plausible, 270.01 is not", async () => {
+    const above = (module: Adjudication, cents: number) => ({ above: module.vatAboveAnyRateShare(cents / 100, 1270) });
+    const reach = await assertConstantBoundary("receipt_vat_rate_share_cap", edgeProbes<Adjudication>("VAT cents", [
+      [27_000, 1, "inside", { above: false }], [27_001, 1, "outside", { above: true }],
+    ], above));
+    expect(pairs(reach)).toEqual(["positive single"]);
+  });
 });
 
 type Extraction = typeof import("../tools/receipt-extraction.js");
