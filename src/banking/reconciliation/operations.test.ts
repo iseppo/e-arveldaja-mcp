@@ -110,6 +110,64 @@ it("rechecks a paid sales invoice named by the payment before executing its earl
   expect(confirm).not.toHaveBeenCalled();
 });
 
+// --- invoice detail reads (live smoke 2026-12-19: RIK 429 on per-invoice GETs) -----
+describe("exact-confirm invoice detail reads", () => {
+  // 40 paid purchase invoices of history (list rows have no notes), one open purchase invoice.
+  const paidHistory = Array.from({ length: 40 }, (_, index) => ({
+    id: 7000 + index, number: `P-${index}`, clients_id: 77, gross_price: 10 + index, payment_status: "PAID", status: "CONFIRMED", cl_currencies_id: "EUR",
+  }));
+  const openPurchase = { id: 8000, number: "P-OPEN", clients_id: 77, gross_price: 999, payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR" };
+  const base = { minConfidence: undefined, blockOnDuplicate: undefined };
+  const txs = (row: Record<string, unknown>) => ({
+    invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([row]), get: vi.fn().mockResolvedValue(row),
+    update: vi.fn().mockResolvedValue({}), confirm: vi.fn().mockResolvedValue({}), delete: vi.fn().mockResolvedValue({}),
+  });
+
+  it("a dry run that confirms nothing reads only the invoices the list does not show as paid", async () => {
+    const unmatched = { ...matchingTx(), ref_number: "NO-SUCH-REF", amount: 33.33, base_amount: 33.33 };
+    const { api, operations } = setup({
+      transactions: txs(unmatched),
+      saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([{ ...matchingSale(), payment_status: "PAID" }]) },
+      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([...paidHistory, openPurchase]) },
+    });
+    const preview = await operations.prepareExactConfirm(base);
+    expect(preview.ok && preview.value.projection.confirms).toEqual([]);
+    // Before: 41 purchase + 1 sale detail GETs; now only the open purchase invoice.
+    expect(api.purchaseInvoices.get.mock.calls.map((call: unknown[]) => call[0])).toEqual([8000]);
+    expect(api.saleInvoices.get).not.toHaveBeenCalled();
+  });
+
+  it("a dry run that would confirm reads every invoice in full, so a paid invoice's order reference still holds the row", async () => {
+    const { api, operations } = setup({
+      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue(paidHistory) },
+    });
+    const preview = await operations.prepareExactConfirm(base);
+    expect(preview.ok && preview.value.projection.confirms.map(item => item.invoiceId)).toEqual([501]);
+    expect(api.purchaseInvoices.get).toHaveBeenCalledTimes(40);
+    expect(api.saleInvoices.get).toHaveBeenCalledTimes(1);
+
+    // A paid invoice whose detail notes carry the cart number the payment text names holds the outgoing row
+    // that would otherwise confirm the open purchase invoice by reference and amount.
+    const payable = { id: 8001, number: "P-PAY", clients_id: 42, gross_price: 100, base_gross_price: 100, bank_ref_number: "REF9", payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR" };
+    const outgoing = (description: string) => withSignedCamtMarker({ ...matchingTx(), ref_number: "REF9", description }, "DBIT");
+    const purchases = vi.fn(async (id: number) => ({ ...[...paidHistory, payable].find(inv => inv.id === id)!, ...(id === 7003 ? { notes: "Ostukorvi/tellimuse nr: CART-778899" } : {}) }));
+    const plain = setup({
+      transactions: txs(outgoing("Payment")),
+      saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },
+      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([...paidHistory, payable]), get: purchases },
+    });
+    const plainPreview = await plain.operations.prepareExactConfirm(base);
+    expect(plainPreview.ok && plainPreview.value.projection.confirms.map(item => item.invoiceId)).toEqual([8001]);
+    const held = setup({
+      transactions: txs(outgoing("Tellimus CART-778899")),
+      saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },
+      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([...paidHistory, payable]), get: purchases },
+    });
+    const heldPreview = await held.operations.prepareExactConfirm(base);
+    expect(heldPreview.ok && heldPreview.value.projection.confirms).toEqual([]);
+  });
+});
+
 // --- transaction_ids: limit a run to named bank rows (live 2026-12-14 R1) -----
 describe("transaction_ids limit", () => {
   // Two independent exact matches: tx 1 → sale 501, tx 2 → sale 502.

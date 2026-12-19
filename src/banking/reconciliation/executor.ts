@@ -1139,21 +1139,37 @@ async function loadExactMatchProjection(
   // an already-settled invoice would enter the open set and could be
   // auto-confirmed against a transaction a second time. This is the MUTATING
   // path, so it needs the guard at least as much as the advisory one.
-  const allSales = await Promise.all((await api.saleInvoices.listAll()).map(inv => api.saleInvoices.get(inv.id!)));
-  const openSales = allSales.filter((inv: SaleInvoice) => {
-    const critical = decodeInvoiceStatusCritical(inv);
-    return critical.payment_status !== "PAID" && critical.status === "CONFIRMED";
-  });
-  const allPurchases = await Promise.all((await api.purchaseInvoices.listAll()).map(inv => api.purchaseInvoices.get(inv.id!)));
-  const openPurchases = allPurchases.filter((inv: PurchaseInvoice) => {
-    const critical = decodeInvoiceStatusCritical(inv);
-    return critical.payment_status !== "PAID" && critical.status === "CONFIRMED";
-  });
+  //
+  // The list rows lack the detail fields (notes, base amounts, rate), so each
+  // invoice is read by id — but one by one over the whole history that trips
+  // RIK's 429 throttle. First only the invoices the list does not show as paid
+  // are read (every open, draft or partly paid one, and any malformed status);
+  // a paid invoice can then only be missing its notes' order references, which
+  // can only hold a row, never admit one. So when that projection confirms
+  // nothing it stands; when it confirms anything, every remaining invoice is
+  // read too and the projection is computed again exactly as before.
+  const listedPaid = (inv: SaleInvoice | PurchaseInvoice) => decodeInvoiceStatusCritical(inv).payment_status === "PAID";
+  const listedSales = await api.saleInvoices.listAll();
+  let allSales = await Promise.all(listedSales.map(inv => listedPaid(inv) ? inv : api.saleInvoices.get(inv.id!)));
+  const listedPurchases = await api.purchaseInvoices.listAll();
+  let allPurchases = await Promise.all(listedPurchases.map(inv => listedPaid(inv) ? inv : api.purchaseInvoices.get(inv.id!)));
 
   // The document rule searches every purchase invoice: a paid or draft
   // invoice naming the same reference makes an open one ambiguous.
   const fxAccount = await resolveFxLineAccount(api, unconfirmed, opts?.fresh === true);
-  const projection = computeExactMatchProjection(unconfirmed, openSales, openPurchases, threshold, allPurchases, allSales, fxAccount);
+  const project = () => {
+    const isOpen = (inv: SaleInvoice | PurchaseInvoice) => {
+      const critical = decodeInvoiceStatusCritical(inv);
+      return critical.payment_status !== "PAID" && critical.status === "CONFIRMED";
+    };
+    return computeExactMatchProjection(unconfirmed, allSales.filter(isOpen), allPurchases.filter(isOpen), threshold, allPurchases, allSales, fxAccount);
+  };
+  let projection = project();
+  if (projection.confirms.length > 0) {
+    allSales = await Promise.all(listedSales.map((inv, index) => listedPaid(inv) ? api.saleInvoices.get(inv.id!) : allSales[index]!));
+    allPurchases = await Promise.all(listedPurchases.map((inv, index) => listedPaid(inv) ? api.purchaseInvoices.get(inv.id!) : allPurchases[index]!));
+    projection = project();
+  }
   if (input.transactionIds !== undefined) limitProjectionToTransactions(projection, input.transactionIds, unconfirmed);
   await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed);
   return { projection, threshold, purchases: allPurchases };
