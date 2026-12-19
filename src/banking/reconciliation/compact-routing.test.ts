@@ -113,7 +113,9 @@ describe("reconciliation compact profile routing", () => {
       // The envelope says when the handle lapses (ISO), so an expired plan is re-run, not guessed at.
       expect(payload.summary.plan_handle_expires_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
       expect(payload.summary.counts!.would_confirm).toBe(1);
-      expect(Number(payload.summary.totals!.EUR)).toBeGreaterThan(0);
+      // A sale invoice payment: money in, labelled with its currency.
+      expect(payload.summary.totals!.incoming_eur).toBeGreaterThan(0);
+      expect(payload.summary.totals!.outgoing_eur).toBe(0);
     });
   });
 

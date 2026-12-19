@@ -135,6 +135,7 @@ import type {
   PairResult,
   AmbiguousPairResult,
   OneSidedResult,
+  ReconciliationSuggestCompact,
   ReconciliationSuggestions,
   SuggestMatchRow,
   DocumentReferenceCandidateRow,
@@ -362,7 +363,7 @@ export async function runSuggestMatches(
   const results: SuggestMatchRow[] = [];
   // Compact-only aggregates (guided surface). The FULL envelope ignores these,
   // so standard/full output stays byte-identical.
-  const matchedTotalsByCurrency: Record<string, number> = {};
+  const matchedTotals: ReconciliationSuggestCompact["matchedTotals"] = [];
   const matchedAccountIds = new Set<number>();
   let matchedDateFrom: string | undefined;
   let matchedDateTo: string | undefined;
@@ -719,8 +720,11 @@ export async function runSuggestMatches(
           ? { manual_review_required: manualReviewNotes.join(" ") }
           : {}),
       });
-      const matchCurrency = transactionCurrency(tx);
-      matchedTotalsByCurrency[matchCurrency] = roundMoney((matchedTotalsByCurrency[matchCurrency] ?? 0) + tx.amount);
+      matchedTotals.push({
+        currency: transactionCurrency(tx),
+        direction: bankPostingSideForInvoiceMatch(tx, bestMatch.type) === "D" ? "incoming" : "outgoing",
+        amount: tx.amount,
+      });
       if (tx.accounts_dimensions_id != null) matchedAccountIds.add(tx.accounts_dimensions_id);
       if (tx.date) {
         if (matchedDateFrom === undefined || tx.date < matchedDateFrom) matchedDateFrom = tx.date;
@@ -738,7 +742,7 @@ export async function runSuggestMatches(
     ...(documentReferenceCandidates.length > 0 ? { documentReferenceCandidates } : {}),
     ...(suggestBankDimsResult.scanAvailable ? {} : { duplicateScanNote: suggestBankDimsResult.scanNote }),
     compact: {
-      matchedTotalsByCurrency,
+      matchedTotals,
       accountLabels: [...matchedAccountIds].map(String),
       ...(matchedDateFrom !== undefined ? { dateFrom: matchedDateFrom } : {}),
       ...(matchedDateTo !== undefined ? { dateTo: matchedDateTo } : {}),

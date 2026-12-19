@@ -251,7 +251,16 @@ export type CamtParsedEntryPayload = Omit<ParsedCamtEntry, "legacy_identities" |
 };
 
 /** The parse_camt053 envelope. */
-export type CamtParsePayload = Pick<CamtParseResult, "summary" | "statement_metadata"> & { entries: CamtParsedEntryPayload[] };
+/** The parse summary as an assistant reads it: counts and totals by direction, totals per currency (`camtStatementTotals`). */
+export interface CamtParseSummaryPayload {
+  entry_count: number;
+  incoming_count: number;
+  outgoing_count: number;
+  duplicate_count: number;
+  totals: CamtStatementTotals;
+}
+
+export type CamtParsePayload = Pick<CamtParseResult, "statement_metadata"> & { summary: CamtParseSummaryPayload; entries: CamtParsedEntryPayload[] };
 
 // OUTPUT layer. This is the only CAMT module that shapes MCP envelopes and
 // applies the OCR/untrusted-text sandbox (wrapUntrustedOcr). The pure
@@ -1147,7 +1156,8 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     date: row.date,
     amount: row.amount,
     currency: row.currency,
-    type: row.type,
+    // In words: a bare `type: "D"` reads as a ledger debit (money out), but D is money in.
+    direction: row.type === "D" ? "money in" : "money out",
     // Display-only in the compact surface; identity/dedup operate on the raw
     // entry.bank_reference upstream, so wrapping here is safe. (The full
     // envelope keeps bank_reference raw, unchanged, for byte-compatibility.)
@@ -1237,7 +1247,15 @@ function wrapUnlessShape(value: string | undefined, shape: RegExp, stripWhitespa
  */
 export function renderCamtParsePayload(parsed: CamtParseResult): CamtParsePayload {
   return {
-    summary: parsed.summary,
+    // credit_total / debit_total were bare numbers: 400 was read as 4 € (GEAR
+    // P12) and CRDT/DBIT got swapped with ledger debit/credit.
+    summary: {
+      entry_count: parsed.summary.entry_count,
+      incoming_count: parsed.summary.credit_count,
+      outgoing_count: parsed.summary.debit_count,
+      duplicate_count: parsed.summary.duplicate_count,
+      totals: camtStatementTotals(parsed.entries, "Whole statement (parsed only, nothing created)"),
+    },
     // statement_id and bank_name originate from the uploaded XML and
     // are attacker-controllable at the same layer as the entries.
     statement_metadata: {

@@ -198,6 +198,34 @@ describe("renderCamtImportCompact — labelled statement totals", () => {
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: withEntries([]) });
     expect(summary.totals).toEqual({ display: "Whole statement incl. rows not created: no entries" });
   });
+
+  it("says each sample row's direction in words, not as a bare D/C type", () => {
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: makeData(1) });
+    const sample = summary.samples?.[0] as Record<string, unknown>;
+    expect(sample.direction).toBe("money in");
+    expect(sample).not.toHaveProperty("type");
+  });
+
+  it("parse_camt053's summary labels its totals and counts the same way", () => {
+    const parsed = withEntries([
+      { ...cleanEntry(290), direction: "CRDT" },
+      { ...cleanEntry(70), direction: "DBIT" },
+    ]).projection.parsed;
+    parsed.summary = { entry_count: 2, credit_count: 1, credit_total: 300, debit_count: 1, debit_total: 80, duplicate_count: 0 };
+    const payload = renderCamtParsePayload(parsed as never);
+    expect(payload.summary).toEqual({
+      entry_count: 2,
+      incoming_count: 1,
+      outgoing_count: 1,
+      duplicate_count: 0,
+      totals: {
+        incoming_eur: 300,
+        outgoing_eur: 80,
+        display: "Whole statement (parsed only, nothing created): money in 300.00 EUR, money out 80.00 EUR",
+      },
+    });
+    expect(payload.summary).not.toHaveProperty("credit_total");
+  });
 });
 
 describe("CAMT incomplete EUR comparison", () => {
