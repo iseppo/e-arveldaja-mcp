@@ -4374,12 +4374,13 @@ const CARD_TERMINAL_RECEIPT_KEYWORDS_RE = /\b(kaarditerminal|card terminal|makse
 /**
  * A travel ticket that says nothing about its payer: travel-ticket words and none of the other classification
  * words (no invoice word, no receipt/card/payment-method line, no expense or confirmation word). Classified
- * owner-paid because the payer is unknown; receipt_batch may treat it as the company's purchase only on company
+ * owner-paid or unclassifiable because the payer is unknown. A plain Sõidupilet without other
+ * cues stays unclassifiable outside the batch. receipt_batch may treat it as the company's purchase only on company
  * bank evidence (src/receipts/company-paid-ticket.ts).
  */
 export function isPayerlessTravelTicket(text: string, fileName: string): boolean {
   const combined = `${text}\n${fileName}`;
-  return TRAVEL_TICKET_KEYWORDS_RE.test(combined) && ![
+  return (TRAVEL_TICKET_KEYWORDS_RE.test(combined) || /\bsõidupilet\b/iu.test(text.normalize("NFC"))) && ![
     SALES_INVOICE_KEYWORDS_RE, INVOICE_KEYWORDS_RE, RECEIPT_KEYWORDS_RE, EXPENSE_KEYWORDS_RE,
     ORDER_RECEIPT_KEYWORDS_RE, NON_INVOICE_CONFIRMATION_KEYWORDS_RE, CARD_TERMINAL_RECEIPT_KEYWORDS_RE,
   ].some(pattern => pattern.test(combined)) && !looksLikeOfferDocument(text);

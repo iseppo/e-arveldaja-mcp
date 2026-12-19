@@ -135,6 +135,16 @@ By default these rules are stored as an [Open Knowledge Format](https://github.c
 
 The bundle is also browsable as MCP resources under `earveldaja://accounting_knowledge`. When several MCP clients share one bundle directory, concurrent rule writes are serialized with a lock file so the index never drifts out of sync with the concepts.
 
+**Reading familiar invoices and tickets.** The server ships [document layouts](knowledge/ee-documents) with notes in Estonian. Look for `document_knowledge` on a receipt batch file or under `summary.extraction` in a standard `process_accounting_document` prepare preview. The hint explains the layout and what to check for the buyer’s VAT status. It never sets a payer, supplier, amount, deduction or KMD row. A ticket in a receipt batch requires independent bank evidence even when its heading says “Sõidupilet/Arve”. Import the bank statement first.
+
+To narrow guidance for one company, put an array like this in `ee-documents.json` in the active accounting-rules bundle. Copy the exact `connectionIdentity` from that company’s existing stamped record, for example in `limited-vat.json`. Use the shipped filename without `.md` as the id.
+
+```json
+[{"connectionIdentity":"company:REPLACE_WITH_COMPANY_KEY","id":"anthropic","action":"review_limited"}]
+```
+
+Use `review_full`, `review_limited` or `review_none` for manual VAT review in just that status. Use `disable` to hide the whole hint. This local file is read on each operation, has a 16 KiB limit and is outside company data transfer. Invalid configuration suppresses hints. Legacy single-file rules use the shipped defaults.
+
 To move a company's saved rules and local state (statement balances, receipt digests, CAMT acknowledgements, limited-VAT settings, Lightyear USD pool) to another machine, use `accounting_data_transfer` (`file_path` must be an absolute path): `mode: "export"` writes one JSON file (no credentials); `mode: "import"` on the target shows a dry run, refuses another company's file, never overwrites existing state unless you name it, and writes only after your approval. The default rules store follows the company, not the API key: the server finds the company's registry code once from public registers (EMTA's VAT-number query, or the business register by the exact company name when there is no VAT number) and keeps rules and records in a per-company folder, so a new API key for the same company keeps them. When the code cannot be found for certain, the store stays tied to the key.
 
 If an import reports `usd_pool_identity_conflict`, the affected Lightyear store stays on hold. Other eligible files can still be imported. Review the competing histories and prepare a reconciled company export. Preview it with `replace_state_stores: ["lightyear-usd-pool.json"]`. Before approval, check the selected history, the archive filename and any pending journal attempts. Replacement archives the previous company records in the rules directory and retains unresolved attempts. A conflicting pending attempt keeps the store on hold.

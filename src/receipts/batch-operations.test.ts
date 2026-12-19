@@ -11,6 +11,7 @@ import {
 } from "../tools/receipt-extraction.js";
 import { summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
 import { resolveSupplierInternal } from "../tools/supplier-resolution.js";
+import * as receiptMatching from "../tools/receipt-inbox-matching.js";
 import { HttpError } from "../http-client.js";
 import type { HttpClient } from "../http-client.js";
 import { ReferenceDataApi, readonlyCache } from "../api/readonly.api.js";
@@ -4397,6 +4398,113 @@ describe("a payerless travel ticket is the company's purchase only on company ba
     expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
     expect(dry.value.results[0]!.company_payment_evidence).toBeUndefined();
     expect(dry.value.results[0]!.notes.join(" ")).toContain("Who paid it is not proven");
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  const knownTickets = [
+    { id: "lux-express", supplier: "Lux Express Estonia AS", code: "10092807",
+      text: "Pileti nr 2603200001\nReisi kokkuvõte: A - B\nVedaja/Teenuse pakkuja: Lux Express Estonia AS\n" +
+        "Ostukorvi nr: 2603209999\nKokku: 124.00 EUR\nReg. nr. 10092807" },
+    { id: "elron", supplier: "Eesti Liinirongid AS", code: "10520953",
+      text: "Sõidupilet/Arve 2603200001\nOstukorvi number: 2603209999\nQR: $$123456\nHind kokku 124.00 €\n" +
+        "Hind käibemaksuta 100.00 €\nKäibemaks 24% 24.00 €\nEesti Liinirongid AS\nReg. nr: 10520953" },
+  ];
+  async function primeKnownTicket(ticket: typeof knownTickets[number]) {
+    const actual = await vi.importActual<typeof import("../tools/receipt-extraction.js")>("../tools/receipt-extraction.js");
+    vi.mocked(classifyReceiptDocument).mockImplementation(actual.classifyReceiptDocument);
+    vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
+      supplier_name: ticket.supplier, supplier_reg_code: ticket.code, invoice_number: "2603200001", invoice_date: "2026-03-20",
+      total_net: 100, total_vat: 24, total_gross: 124, currency: "EUR", description: "Pilet", raw_text: ticket.text,
+    });
+    vi.mocked(resolveSupplierInternal).mockResolvedValue({
+      found: true, created: false, match_type: "registry_code", client: { ...SUPPLIER, name: ticket.supplier, code: ticket.code },
+    });
+  }
+
+  const plainTicket = { ...knownTickets[1]!, text: knownTickets[1]!.text.replace("/Arve", "") };
+
+  it("does not approve a different high-scoring bank row for a proven ticket", async () => {
+    await primeKnownTicket(plainTicket);
+    const { api } = ticketApi(() => [bankRow(41, { bank_account_name: plainTicket.supplier }), bankRow(42)]);
+    const scorer = vi.spyOn(receiptMatching, "findBestTransactionMatch").mockReturnValue({
+      candidate: { transaction_id: 42, amount: 124, date: "2026-03-20", reasons: ["exact_amount"], confidence: 100 },
+      ambiguous: false, tiedCount: 1, topConfidence: 100,
+    });
+    try {
+      const { ops, context } = makeOperationsWithContext(api);
+      const issue = vi.spyOn(context.planStore, "issue");
+      const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error(dry.error.code);
+      expect(dry.value.results[0]?.bank_match).toBeUndefined();
+      expect(dry.value.results[0]?.notes.join(" ")).toContain("differs from the ticket payment");
+      for (const [, plan] of issue.mock.calls) {
+        expect(plan.reviews).toMatchObject([{ company_payment_transaction_id: 41, bank_confirmation: null }]);
+      }
+    } finally {
+      scorer.mockRestore();
+    }
+  });
+
+  it("a row marked salary cannot prove payment even with the ticket basket number", async () => {
+    await primeKnownTicket(plainTicket);
+    const { api } = ticketApi(() => [bankRow(41, { ref_number: "palk", description: "2603209999\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" })]);
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.results[0]?.status).toBe("needs_review");
+    expect(dry.value.results[0]?.company_payment_evidence).toBeUndefined();
+    expect(dry.value.results[0]?.notes.join(" ")).toContain("salary");
+  });
+
+  it.each([...knownTickets, plainTicket])("$id needs actual evidence even with a known layout", async ticket => {
+    await primeKnownTicket(ticket);
+    const { api } = ticketApi(() => [bankRow(41, { bank_account_name: ticket.supplier })]);
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.results[0]).toMatchObject({
+      status: "dry_run_preview", document_knowledge: { id: ticket.id }, company_payment_evidence: { transaction_id: 41 },
+    });
+  });
+
+  it.each([
+    ...knownTickets,
+    plainTicket,
+    { ...knownTickets[0]!, text: "Arve\nPileti: nr 2603200001\nOstukorvi: nr 2603209999\nLux Express Estonia AS" },
+    { ...knownTickets[1]!, text: knownTickets[1]!.text.normalize("NFD") },
+  ])("$id layout supplies guidance but cannot prove a company payment", async ticket => {
+    await primeKnownTicket(ticket);
+    const { api, spies } = ticketApi(() => []);
+    const ops = makeOperations(api);
+    const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error(dry.error.code);
+    const result = dry.value.results[0]!;
+    expect(result).toMatchObject({
+      classification: "purchase_invoice", status: "needs_review", document_knowledge: { id: ticket.id, kind: "travel_ticket" },
+    });
+    expect(result.company_payment_evidence).toBeUndefined();
+    expect(result.notes.join(" ")).toContain("no unmatched company bank payment");
+    const run = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false,
+      approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create });
+    expect(run.ok && run.value.results[0]?.status).toBe("needs_review");
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it.each(knownTickets)("$id layout and the ticket's own bank row cannot remove a duplicate hold", async ticket => {
+    await primeKnownTicket(ticket);
+    const { api, spies } = ticketApi(() => [bankRow(41, { bank_account_name: ticket.supplier, description: "2603209999\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" })]);
+    (api as unknown as TicketApi).purchaseInvoices.listAll.mockResolvedValue([
+      { ...HISTORY, client_name: ticket.supplier, create_date: "2026-03-20", journal_date: "2026-03-20", gross_price: 124 },
+    ]);
+    const ops = makeOperations(api);
+    const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.results[0]).toMatchObject({
+      status: "needs_review", document_knowledge: { id: ticket.id },
+      duplicate_match: { invoice_id: HISTORY.id, reason: "supplier_amount_date_other_number" },
+    });
+    expect(dry.value.results[0]!.notes.join(" ")).toContain("bank transaction 41");
+    const run = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false,
+      approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create });
+    expect(run.ok && run.value.results[0]?.duplicate_match?.invoice_id).toBe(HISTORY.id);
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
   });
 

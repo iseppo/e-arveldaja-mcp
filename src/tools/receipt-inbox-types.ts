@@ -1,4 +1,5 @@
 import type { Account, Client, PurchaseInvoice } from "../types/api.js";
+import type { DocumentKnowledge } from "../ee-documents.js";
 import type { InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import type { BookingSuggestion, ExtractedReceiptFields, ReceiptClassification } from "./receipt-extraction.js";
 import type { SupplierResolution } from "./supplier-resolution.js";
@@ -132,6 +133,8 @@ export interface ReceiptBatchFileResult {
   classification: ReceiptClassification;
   status: ReceiptBatchStatus;
   extracted?: ExtractedReceiptFields;
+  /** Optional layout and VAT guidance, added after booking decisions. */
+  document_knowledge?: DocumentKnowledge;
   llm_fallback?: InvoiceExtractionFallback;
   supplier_resolution?: SupplierResolution;
   booking_suggestion?: BookingSuggestion;

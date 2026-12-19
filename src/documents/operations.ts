@@ -54,6 +54,7 @@ import {
 } from "../tools/purchase-vat-defaults.js";
 import { parsePurchaseInvoiceItems, tagNotes } from "../tools/crud/shared.js";
 import { isCompanyVatRegistered } from "../company-vat-status.js";
+import { previewDocumentKnowledge } from "../ee-documents.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
 import { previewPurchaseInvoiceTotals } from "../purchase-invoice-totals.js";
 import { purchaseRegistrationRefusal } from "../purchase-invoice-policy.js";
@@ -758,8 +759,11 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         else if (ecbCheck?.status === "unavailable") warnings.push({ code: "ecb_rate_check_skipped", message: ecbCheck.note });
       }
 
+      // Outside the approval projection. A layout match never resolves a supplier or changes a blocker.
+      const knowledge = await previewDocumentKnowledge(this.api, extracted);
       const preview: AccountingDocumentPreview = {
         extraction: {
+          ...(knowledge ? { document_knowledge: knowledge } : {}),
           source_sha256: material.source_sha256,
           page_count: parsedDocument.pageCount,
           ...(isInvoiceImage(parsedDocument, material.fileName) ? { image_source: true as const } : {}),

@@ -77,6 +77,23 @@ afterEach(() => { vi.clearAllMocks(); });
 beforeEach(() => { mockedParseDocument.mockResolvedValue(docWithRegCode()); });
 
 describe("AccountingDocumentOperations.prepare", () => {
+  it("recognises a service layout without resolving the supplier or authorising creation", async () => {
+    mockedParseDocument.mockResolvedValue(parseOfLines([
+      "Invoice", "Invoice number 9ABC-123", "Anthropic Ireland, Limited", "Date of issue March 1, 2026",
+      "Team plan 0% [1] €10", "Total €10", "[1] Tax to be paid on reverse charge basis", "9ABC-123",
+    ]));
+    const { path } = writeTempPdf();
+    const { ops, api } = setup({ clientRows: [], purchaseInvoiceRows: [] });
+    api.readonly.getVatInfo.mockResolvedValue({});
+    const outcome = await ops.prepare({ source: { file_path: path } });
+    if (!outcome.ok) throw new Error(outcome.error.message);
+    expect(outcome.value.extraction.document_knowledge).toMatchObject({
+      id: "anthropic", vat: "check_registration", advisory_only: true,
+    });
+    expect(outcome.value.supplierResolution.status).not.toBe("resolved");
+    expect(outcome.value.planHandle).toBeUndefined();
+  });
+
   it("R7-DOC: document review uses printed Irish VAT when a USA supplier has no stored VAT", async () => {
     mockedParseDocument.mockResolvedValue(parseOfLines([
       "ACME OÜ", "Reg. nr 17487472", "VAT IE1234567T", "Arve INV-1", "Total EUR 100.00", "Reverse charge applies",

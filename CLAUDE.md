@@ -178,6 +178,12 @@ company's own store gets a warning note listing the rule files. The import is
 not atomic (files are written one by one); every import answer says to rerun the
 dry run to see what is in place after an interruption.
 
+### Document interpretation
+
+Maintain one Markdown file per layout under `knowledge/ee-documents/` and one synthetic case in `src/ee-document-layouts.test.ts`. The strict JSON header between `---` lines is validated by `src/ee-documents.ts`. Set `registry_code` to a verified Estonian registry code or null. Use alternative literal names and mandatory literal markers. The body explains the reading in Estonian. Only fixed review hints reach MCP output. VAT guidance uses the active status and defers uncertain dates to review. See README for the company override format.
+
+Batch ticket payment proof also covers plain Sõidupilet and ticket layouts classified as invoices, including Sõidupilet/Arve. This guard runs independently of the files. A salary row cannot establish ticket payment. A different bank candidate cannot be linked in its place. Keep QR and footnote disambiguation in the generic reader so changing or disabling a layout never removes a hold.
+
 ### Opening balances (algbilanss)
 
 e-arveldaja's REST API exposes "Algbilansi kanded" as `operation_type=INITIAL`.
