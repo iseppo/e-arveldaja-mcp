@@ -8637,6 +8637,35 @@ describe("Wise transfer to a third party is imported as an ordinary payment (okt
     expect(executed.results.find(result => result.wise_id === "TRANSFER-900001")).toMatchObject({ clients_id: 1968132, status: "created" });
   });
 
+  it("H5 (live 2026-12-19): an ACCRUAL_CHARGE row paid to TransferWise gets the Wise client the fee rows use", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([buildM04Values({
+      id: "ACCRUAL_CHARGE-28338574", direction: "OUT", date: "2026-10-15", sourceName: COMPANY, targetName: "TransferWise",
+      sourceAmount: "0.21", category: "Bills",
+    })]));
+    const setup = setupWiseTool([], undefined, options({
+      clients: [{ id: 2201006, name: "Wise" }, { id: 1968132, name: "Indrek Seppo" }],
+    }));
+    const { dry, executed } = await runApprovedWiseImport(setup, args);
+
+    const main = dry.execution.commands.find(command => command.action === "main_create");
+    expect(main?.create_payload?.clients_id).toBe(2201006);
+    expect(dry.results.find(result => result.wise_id === "ACCRUAL_CHARGE-28338574"))
+      .toMatchObject({ clients_id: 2201006, client_match: "wise_client", matched_client_name: expect.stringMatching(wrapped("Wise")) });
+    expect(setup.api.transactions.create.mock.calls[0][0]).toMatchObject({ amount: 0.21, type: "C", clients_id: 2201006 });
+    expect(executed.execution.errors).toEqual([]);
+  });
+
+  it("H5: with no Wise client the ACCRUAL_CHARGE row stays without a client (never another client by substring)", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([buildM04Values({
+      id: "ACCRUAL_CHARGE-28338574", direction: "OUT", date: "2026-10-15", sourceName: COMPANY, targetName: "TransferWise",
+      sourceAmount: "0.21", category: "Bills",
+    })]));
+    const setup = setupWiseTool([], undefined, options({ clients: [{ id: 5, name: "Wise Ltd Consulting" }] }));
+    const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    const main = dry.execution.commands.find(command => command.action === "main_create");
+    expect(main?.create_payload).not.toHaveProperty("clients_id");
+  });
+
   it("live 2026-10-30 #2: several clients matching the counterparty leave clients_id null with a note", async () => {
     mockedReadFile.mockResolvedValue(buildCsvRows([personOut()]));
     const setup = setupWiseTool([], undefined, options({

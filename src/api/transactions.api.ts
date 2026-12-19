@@ -12,6 +12,7 @@ import type { CreateBankTransactionPayload, UpdateBankTransactionRequest } from 
 import { classifyMutationFailure, isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
 import { BaseResource, cache } from "./base-resource.js";
 import { afterRegistration } from "../banking/confirmation-outcome.js";
+import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import { resolvePayrollLiability, type PayrollLiabilityResolution } from "../banking/salary-payment.js";
 import {
@@ -330,6 +331,29 @@ const confirmLocks = new Map<string, Promise<void>>();
 interface GuardState { release?: () => void; payrollLiability?: PayrollLiabilityResolution }
 // Confirm locks the current async call chain holds, so confirm() inside withConfirmLock() does not wait on itself.
 const heldConfirmLocks = new AsyncLocalStorage<ReadonlySet<string>>();
+
+/**
+ * RIK's 409 for a payment registered without a buyer or supplier ("Incoming/outgoing payment cannot
+ * be confirmed, the buyer or supplier is missing."; live 2026-12-19, a Wise ACCRUAL_CHARGE row),
+ * said plainly instead of as a raw conflict. Nothing was registered.
+ */
+function clientMissingRejection(error: unknown, id: number): HttpError | undefined {
+  if (!(error instanceof HttpError) || error.status !== 409 || !error.upstream_detail
+    || !/buyer or supplier is missing/i.test(unwrapUntrustedOcr(error.upstream_detail))) return undefined;
+  return new HttpError(
+    `Transaction ${id} has no client (buyer or supplier), and e-arveldaja confirms a payment only with one. Nothing was confirmed.`,
+    error.status, error.method, error.path, {
+      upstream_detail: error.upstream_detail,
+      code: "transaction_client_missing",
+      recovery_hint: "Set the counterparty's client on the transaction and confirm again (confirm_transaction with clients_id). "
+        + "For a Wise fee, interest or charge row use the Wise client (named \"Wise\" or \"TransferWise\").",
+      next_actions: [
+        { tool: "list_clients", why: "Find the counterparty's client id (for a Wise fee, interest or charge row: the Wise client)." },
+        { tool: "confirm_transaction", args: { id, clients_id: "<client id>" }, why: "Confirm with the same distributions and the client set." },
+      ],
+    },
+  );
+}
 
 export class TransactionsApi extends BaseResource<Transaction> {
   constructor(client: HttpClient) {
@@ -688,7 +712,8 @@ export class TransactionsApi extends BaseResource<Transaction> {
 
     const refusal = body.some(row => row.related_table === "accounts")
       ? accountBindingRefusal(error, tx ?? options?.expectedTransaction, equityLock.payrollLiability, body) : undefined;
-    const rejection = refusal && error instanceof HttpError ? new AccountNotBankBindableError(error, refusal) : error;
+    const rejection = refusal && error instanceof HttpError ? new AccountNotBankBindableError(error, refusal)
+      : clientMissingRejection(error, id) ?? error;
     if (clientWrite && baseline) {
       cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
       const fresh = await this.get(id).catch(() => undefined);

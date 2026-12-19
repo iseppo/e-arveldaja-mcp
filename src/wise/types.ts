@@ -178,7 +178,7 @@ export interface WiseTransferTreatedAsPayment {
  * payments to the same merchant consistently carry (resolveWiseCardClientFromHistory). */
 export interface WiseClientResolution {
   clients_id?: number;
-  match_type?: "exact_name" | "confirmed_history";
+  match_type?: "exact_name" | "confirmed_history" | "wise_client";
   matched_client_name?: string;
   /** Internal identity evidence for activity approval, never copied into a payment payload. */
   matched_client_code?: string | null;
@@ -352,8 +352,9 @@ export interface WiseCreatedEntry {
   eur_amount?: number;
   /** The client set on the created row (create_payload.clients_id). */
   clients_id?: number;
-  /** Dry run: how clients_id was found (counterparty name, or earlier confirmed card payments to the merchant). */
-  client_match?: "exact_name" | "confirmed_history";
+  /** Dry run: how clients_id was found (counterparty name, earlier confirmed card payments to the merchant,
+   * or Wise itself as the counterparty: the Wise client the fee rows use). */
+  client_match?: "exact_name" | "confirmed_history" | "wise_client";
   matched_client_name?: string;
   /** Several clients have exactly the counterparty name: the row is created without
    * a client and needs one before it can be confirmed. */

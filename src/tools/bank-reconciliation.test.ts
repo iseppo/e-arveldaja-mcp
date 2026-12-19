@@ -1342,6 +1342,28 @@ describe("bank_reconciliation plan binding", () => {
     expect(api.transactions.confirm).toHaveBeenCalledTimes(2);
   });
 
+  it("H6: a confirm failing mid-batch is failed, every later confirm not_attempted, and both count as errors", async () => {
+    const txs = [1, 2, 3].map(id => ({ id, status: "PROJECT", is_deleted: false, type: "D", amount: 100 * id, date: "2026-03-20", clients_id: 20 + id, ref_number: `RF${id}` }));
+    const { handler, api } = setupAutoConfirmTool({
+      transactions: txs,
+      sales: [1, 2, 3].map(id => ({ id: 10 + id, status: "CONFIRMED", payment_status: "NOT_PAID", number: `ARV-${10 + id}`, clients_id: 20 + id, gross_price: 100 * id, bank_ref_number: `RF${id}` })),
+    });
+    api.transactions.confirm.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("register rejected"));
+    const handle = await issueAutoConfirmPlanHandle(handler, {});
+    const res = parseToolPayload<ReconExactMatchPayload>((await handler({ execute: true, plan_handle: handle })).content[0]!.text);
+
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(2);
+    const statuses = res.results.map(row => [row.transaction_id, row.status]);
+    expect(statuses).toEqual([[1, "confirmed"], [2, "failed"], [3, "not_attempted"]]);
+    expect(res.results[1]).toMatchObject({ failure_code: "confirm_failed" });
+    expect(res.errors).toEqual([
+      expect.objectContaining({ transaction_id: 2, execution_status: "failed", failure_code: "confirm_failed" }),
+      expect.objectContaining({ transaction_id: 3, execution_status: "not_attempted", reason: expect.stringContaining("was not attempted") }),
+    ]);
+    expect(res.summary).toMatchObject({ auto_confirmed: 1, error_count: 2, status: "partial" });
+    expect(res.status).toBe("partial");
+  });
+
   describe("keep_side (#11)", () => {
     const pair = (incomingDescription: string) => [
       { id: 40, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE222", clients_id: 99 },
@@ -1589,6 +1611,74 @@ describe("reconcile_inter_account_transfers", () => {
     })]));
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
     expect(api.transactions.delete).not.toHaveBeenCalled();
+  });
+
+  describe("H6 (live 2026-12-19): a run that stops part-way never reads as success", () => {
+    // Two one-sided own transfers (the live 375 / 1800 Wise → LHV pair of rows).
+    const oneSidedRows = () => [
+      { id: 109, status: "PROJECT", is_deleted: false, type: "C", amount: 375, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T109 Transfer to SEB [source_direction=OUT]" },
+      { id: 111, status: "PROJECT", is_deleted: false, type: "C", amount: 1800, date: "2026-03-23", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T111 Transfer to SEB [source_direction=OUT]" },
+    ];
+
+    it("a failed preparation of the first transfer marks it failed, the second not_attempted, and counts both as errors", async () => {
+      const { handler, api } = setupInterAccountTool({ transactions: oneSidedRows(), bankAccounts });
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false })).content[0]!.text);
+      expect(dry.one_sided.map(row => row.transaction_id).sort()).toEqual([109, 111]);
+      expect(dry).not.toHaveProperty("status");
+      const [first, second] = dry.one_sided.map(row => row.transaction_id);
+      // The live sequence: the company-client update completed, then the confirm's own
+      // pre-write check threw (preparation_failed).
+      const get = api.transactions.get.getMockImplementation()!;
+      api.transactions.get.mockImplementation(async (id: number) => {
+        if (id === first && api.transactions.update.mock.calls.some(([updated]: [number]) => updated === first)) throw new Error("read failed");
+        return get(id);
+      });
+      const done = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: true, plan_handle: dry.plan_handle })).content[0]!.text);
+
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(done.execution.execution_report!.command_partitions.completed).toEqual([expect.objectContaining({ command_id: `recon-update-client-tx-${first}` })]);
+      expect(done.execution.execution_report!.command_partitions.failed).toEqual([expect.objectContaining({ code: "preparation_failed" })]);
+      const byId = new Map(done.one_sided.map(row => [row.transaction_id, row]));
+      expect(byId.get(first!)).toMatchObject({ status: "failed", failure_code: "preparation_failed" });
+      expect(byId.get(second!)).toMatchObject({ status: "not_attempted", failure_code: "preparation_failed" });
+      expect(done.errors).toEqual([
+        expect.objectContaining({ transaction_ids: [first], code: "execution_incomplete", execution_status: "failed", failure_code: "preparation_failed" }),
+        expect.objectContaining({ transaction_ids: [second], code: "execution_incomplete", execution_status: "not_attempted",
+          reason: expect.stringContaining("was not attempted") }),
+      ]);
+      expect(done.summary.error_count).toBe(2);
+      expect(done.status).toBe("partial");
+      expect(done.summary.status).toBe("partial");
+      expect(done.execution.errors).toHaveLength(2);
+    });
+
+    it("a rejected confirm mid-batch keeps the confirmed item and marks the rest", async () => {
+      const { handler, api } = setupInterAccountTool({ transactions: oneSidedRows(), bankAccounts });
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false })).content[0]!.text);
+      const [first, second] = dry.one_sided.map(row => row.transaction_id);
+      const confirm = api.transactions.confirm.getMockImplementation()!;
+      api.transactions.confirm.mockImplementation(async (id: number, ...rest: unknown[]) => {
+        if (id === second) throw new Error("register rejected");
+        return confirm(id, ...rest);
+      });
+      const done = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: true, plan_handle: dry.plan_handle })).content[0]!.text);
+
+      const byId = new Map(done.one_sided.map(row => [row.transaction_id, row]));
+      expect(byId.get(first!)).toMatchObject({ status: "confirmed" });
+      expect(byId.get(first!)).not.toHaveProperty("failure_code");
+      expect(byId.get(second!)).toMatchObject({ status: "failed", failure_code: "confirm_failed" });
+      expect(done.errors).toEqual([expect.objectContaining({ transaction_ids: [second], execution_status: "failed" })]);
+      expect(done.summary.error_count).toBe(1);
+      expect(done.status).toBe("partial");
+    });
+
+    it("a run where every transfer is confirmed reports completed", async () => {
+      const { handler } = setupInterAccountTool({ transactions: oneSidedRows(), bankAccounts });
+      const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+      expect(done.one_sided.map(row => row.status)).toEqual(["confirmed", "confirmed"]);
+      expect(done.summary.error_count).toBe(0);
+      expect(done.status).toBe("completed");
+    });
   });
 
   it("matches a C↔D pair with same amount, same date, and counterparty IBAN matching own account", async () => {

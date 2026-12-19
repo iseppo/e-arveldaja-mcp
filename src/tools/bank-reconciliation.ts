@@ -12,7 +12,7 @@ import { buildWorkflowEnvelope, remapHiddenGranularWorkflowEnvelope, type Remapp
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { createBankReconciliationOperations } from "../banking/reconciliation/operations.js";
 import { currentToolProfile, isGuidedProfile } from "../tool-profile.js";
-import { BANK_RECONCILIATION_PLAN_DOMAIN } from "./bank-reconciliation-plan.js";
+import { BANK_RECONCILIATION_PLAN_DOMAIN, type ReconExecutionStatus } from "./bank-reconciliation-plan.js";
 import type { PlanExecutionReport } from "../plan-execution.js";
 import type { OperationResultStatus, PublicOperationResultDetail } from "../operation-result-store.js";
 import {
@@ -59,6 +59,8 @@ export type ReconcileBankTransactionsPayload<R extends ReconcileBankTransactions
   mode: ReconcileBankTransactionsMode;
   delegated_tool: "reconcile_transactions" | "auto_confirm_exact_matches" | "reconcile_inter_account_transfers";
   delegated_args: Record<string, unknown>;
+  /** Execute modes: the run's outcome, lifted from `result.status` ("partial" when any planned item did not complete). */
+  status?: ReconExecutionStatus;
   workflow?: RemappedWorkflowEnvelope;
   result: R;
   /** Presentation-only LHV MCP pointer (suggest mode only). */
@@ -484,6 +486,7 @@ export function registerBankReconciliationTools(
             mode: selectedMode,
             delegated_tool: delegatedTool,
             delegated_args: delegatedArgs,
+            ...("status" in result && result.status !== undefined ? { status: result.status } : {}),
             ...(workflow ? { workflow: remapHiddenGranularWorkflowEnvelope(workflow) } : {}),
             result,
             ...(tips !== undefined ? { tips } : {}),

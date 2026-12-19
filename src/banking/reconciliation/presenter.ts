@@ -19,9 +19,13 @@ import { stripUndefinedDeep } from "../../plan-canonicalization.js";
 import {
   reconClientUpdateCommandId,
   reconInvoiceConfirmCommandId,
+  reconItemOutcome,
   RECON_UPDATE_CLIENT_CATEGORY,
   RECON_CONFIRM_INVOICE_CATEGORY,
   type ReconciliationReviewCommand,
+  type ReconExecutionStatus,
+  type ReconItemOutcome,
+  type ReconItemStatus,
 } from "../../tools/bank-reconciliation-plan.js";
 import type {
   AmbiguousPairResult,
@@ -91,9 +95,21 @@ export type ReconExactMatchConfirmRow = {
   };
   /** The confirm's rows when the payment settles a foreign-currency invoice in full. */
   fx_difference?: RenderedFxDifference;
-  status: "would_confirm" | "confirmed" | "not_confirmed";
+  status: "would_confirm" | ReconItemStatus;
+  /** Executed, not confirmed: the failing step's code, or the code the run stopped on. */
+  failure_code?: string;
   possible_duplicate_postings?: RenderedDuplicatePostingSuspect[];
 };
+
+/** Executed only: one exact-match confirm's outcome (client update, then the confirm). */
+function exactConfirmOutcome(report: PlanExecutionReport, transactionId: number): ReconItemOutcome {
+  return reconItemOutcome(report, transactionId, [reconClientUpdateCommandId(transactionId), reconInvoiceConfirmCommandId(transactionId)]);
+}
+
+/** Executed only: "completed" only when every command ran and `errorCount` (the errors that count) is 0. */
+function reconExecutionStatus(report: PlanExecutionReport | undefined, errorCount: number): ReconExecutionStatus {
+  return report?.status === "completed" && errorCount === 0 ? "completed" : "partial";
+}
 
 /** The invoice row (EUR base) and the exchange-difference row of one confirm. */
 export type RenderedFxDifference = {
@@ -143,6 +159,9 @@ export type ReconExactMatchResultRow = ReconExactMatchConfirmRow | ReconExactMat
 export type ReconExactMatchError = {
   transaction_id?: number;
   reason: string;
+  /** A planned confirm that did not complete: its outcome and the failing (or stopping) step's code. */
+  execution_status?: Exclude<ReconItemStatus, "confirmed">;
+  failure_code?: string;
   journal_id?: number;
   mutation_occurred?: boolean;
   automatic_retry_forbidden?: boolean;
@@ -169,11 +188,16 @@ export type ReconExactMatchSummary = {
   auto_confirmed: number;
   skipped: number;
   third_party_payer_reviews: number;
+  /** Includes every planned confirm that failed, has an unknown outcome or was not attempted. */
   error_count: number;
+  /** Executed only. */
+  status?: ReconExecutionStatus;
 };
 
 export type ReconExactMatchPayload = {
   mode: "DRY_RUN" | "EXECUTED";
+  /** Executed only: "partial" whenever a planned confirm did not complete or a post-confirm ledger check failed. */
+  status?: ReconExecutionStatus;
   summary: ReconExactMatchSummary;
   total_unconfirmed: number;
   auto_confirmed: number;
@@ -213,13 +237,18 @@ export type ReconInterAccountSummary = {
   skipped_already_handled: number;
   needs_review_ambiguous_refless: number;
   needs_review_cross_currency: number;
+  /** Includes every planned transfer or mirror delete that failed, has an unknown outcome or was not attempted. */
   error_count: number;
+  /** Executed only. */
+  status?: ReconExecutionStatus;
   /** Dry run only: proposed mirror rows this plan deletes (delete_proposed_mirrors). */
   mirror_deletions_planned?: number;
 };
 
 export type ReconInterAccountPayload = {
   mode: "DRY_RUN" | "EXECUTED";
+  /** Executed only: "partial" whenever any planned item did not complete or an error is listed. */
+  status?: ReconExecutionStatus;
   summary: ReconInterAccountSummary;
   company_name?: string | null;
   total_unconfirmed: number;
@@ -427,10 +456,12 @@ export function renderExactMatchPayload(input: {
 }): ReconExactMatchPayload {
   const { projection, mode } = input;
   const dryRun = mode === "DRY_RUN";
-  const completedIds = new Set(input.executionReport?.command_partitions.completed.map(item => item.command_id) ?? []);
 
+  const outcomes = new Map(input.executionReport && !dryRun
+    ? projection.confirms.map(descriptor => [descriptor.transactionId, exactConfirmOutcome(input.executionReport!, descriptor.transactionId)] as const)
+    : []);
   const results: ReconExactMatchResultRow[] = projection.confirms.map<ReconExactMatchResultRow>(descriptor => {
-    const confirmed = completedIds.has(reconInvoiceConfirmCommandId(descriptor.transactionId));
+    const outcome = outcomes.get(descriptor.transactionId);
     return {
       transaction_id: descriptor.transactionId,
       amount: descriptor.amount,
@@ -441,7 +472,8 @@ export function renderExactMatchPayload(input: {
         ...(descriptor.matchedDocumentReference !== undefined ? { matched_document_reference: wrapUntrustedOcr(descriptor.matchedDocumentReference) ?? "" } : {}),
       },
       ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
-      status: dryRun ? "would_confirm" : confirmed ? "confirmed" : "not_confirmed",
+      status: dryRun ? "would_confirm" : outcome?.status ?? "not_attempted",
+      ...(outcome?.code !== undefined && outcome.status !== "confirmed" ? { failure_code: outcome.code } : {}),
       ...(descriptor.possibleDuplicatePostings && descriptor.possibleDuplicatePostings.length > 0
         ? { possible_duplicate_postings: renderDuplicatePostingSuspects(descriptor.possibleDuplicatePostings) }
         : {}),
@@ -465,9 +497,10 @@ export function renderExactMatchPayload(input: {
   const errors: ReconExactMatchError[] = projection.skipped.filter(row => !isSalaryPaymentSkip(row)).map(row => ({ ...row }));
   if (!dryRun && input.executionReport) {
     for (const descriptor of projection.confirms) {
-      if (!completedIds.has(reconInvoiceConfirmCommandId(descriptor.transactionId))) {
-        errors.push({ transaction_id: descriptor.transactionId, reason: `Confirmation not completed for transaction ${descriptor.transactionId}; see execution_report.` });
-      }
+      const outcome = outcomes.get(descriptor.transactionId)!;
+      if (outcome.status === "confirmed") continue;
+      errors.push({ transaction_id: descriptor.transactionId, reason: outcome.reason!, execution_status: outcome.status,
+        ...(outcome.code !== undefined ? { failure_code: outcome.code } : {}) });
     }
   }
   // A broken post-confirm ledger invariant is an ERROR on a batch that
@@ -495,6 +528,9 @@ export function renderExactMatchPayload(input: {
     skipped: projection.skipped.length,
     third_party_payer_reviews: thirdPartyPayerReviews.length,
     error_count: errors.length,
+    // Rows the plan left for review (projection.skipped) were never planned: they keep counting as
+    // errors as before, but only an incomplete confirm or a broken ledger makes the run partial.
+    ...(!dryRun ? { status: reconExecutionStatus(input.executionReport, errors.length - projection.skipped.length) } : {}),
   };
   const confirmedTransactionIds = new Set(projection.confirms.map(descriptor => descriptor.transactionId));
   const duplicateWarnings = [
@@ -510,6 +546,7 @@ export function renderExactMatchPayload(input: {
 
   return {
     mode,
+    ...(summary.status !== undefined ? { status: summary.status } : {}),
     summary,
     total_unconfirmed: summary.total_unconfirmed,
     auto_confirmed: summary.auto_confirmed,
@@ -553,6 +590,7 @@ export function buildInterAccountPayload(input: {
     needs_review_ambiguous_refless: m.ambiguousRefless.length,
     needs_review_cross_currency: m.crossCurrencyPairs.length,
     error_count: m.errors.length,
+    ...(input.mode === "EXECUTED" ? { status: reconExecutionStatus(input.executionReport, m.errors.length) } : {}),
     ...(input.mode === "DRY_RUN" && (m.mirrorDeleteActions?.length ?? 0) > 0 ? { mirror_deletions_planned: m.mirrorDeleteActions!.length } : {}),
   };
   // Wrap the RAW transaction descriptions here (the sole sandbox site), once
@@ -572,6 +610,7 @@ export function buildInterAccountPayload(input: {
   }));
   return {
     mode: input.mode,
+    ...(summary.status !== undefined ? { status: summary.status } : {}),
     summary,
     company_name: m.invoiceInfo.invoice_company_name,
     total_unconfirmed: summary.total_unconfirmed,
@@ -797,12 +836,9 @@ export function buildReconExactResultDetailItems(
   projection: ExactMatchProjection,
   executionReport?: PlanExecutionReport,
 ): PublicOperationResultDetail[] {
-  const completedIds = new Set(executionReport?.command_partitions.completed.map(item => item.command_id) ?? []);
   return projection.confirms.map((descriptor, index) => createPublicOperationResultDetail({
     i: index,
-    status: executionReport
-      ? (completedIds.has(reconInvoiceConfirmCommandId(descriptor.transactionId)) ? "confirmed" : "not_confirmed")
-      : "would_confirm",
+    status: executionReport ? exactConfirmOutcome(executionReport, descriptor.transactionId).status : "would_confirm",
     ...(descriptor.date !== undefined ? { date: descriptor.date } : {}),
     amount: descriptor.amount,
     id: descriptor.transactionId,
@@ -1041,7 +1077,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),
     },
     ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
-    status: dryRun ? "would_confirm" : (completedIds.has(reconInvoiceConfirmCommandId(descriptor.transactionId)) ? "confirmed" : "not_confirmed"),
+    status: dryRun ? "would_confirm" : input.executionReport ? exactConfirmOutcome(input.executionReport, descriptor.transactionId).status : "not_attempted",
   }));
 
   const accountLabels = [...new Set(
