@@ -81,4 +81,10 @@ All of it is technical data. None of it is bookkeeping content.
 
 ## Receiving side
 
-An endpoint on the developer's Cloudflare Workers account, the same account that hosts seppo.ai. It accepts only the schema above and stores the reports for review.
+**Chosen: a Cloudflare Worker** on the developer's account, the same account that hosts seppo.ai. It accepts only the schema above, rate-limits per install id, and stores the reports in D1 or KV. It may forward a summary as an issue to a **private** GitHub repo, keeping the GitHub token server-side.
+
+**Considered instead:**
+- **GitHub issues opened directly from the MCP.** Rejected for these reasons:
+  - It would need a GitHub token shipped in the npm package. Anyone could extract it and spam the repo, or worse.
+  - The repo is public, so reports would be public.
+- **A pre-filled GitHub "new issue" link** that the user opens and submits with their own account. This needs no backend and stays useful as a manual fallback. It cannot support "Saada alati küsimata", needs a GitHub account, and the issue is public.
