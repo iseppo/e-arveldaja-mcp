@@ -1,3 +1,4 @@
+import { deepStrictEqual } from "node:assert/strict";
 import { describe, expect, it } from "vitest";
 import { buildCamtDescriptionWithMetadata } from "../camt/duplicate-identity.js";
 import { extractCamtDescriptionMetadata } from "../camt/marker-identity.js";
@@ -48,6 +49,42 @@ function failuresOver(descriptions: readonly string[]): string[] {
   return descriptions.flatMap(description => codecDifferences(description).map(diff => `${JSON.stringify(description)} ${diff}`));
 }
 
+// Either assertion can run first or alone. Retain the failures, never the reader objects.
+function once<T>(compute: () => T) {
+  let result: T | undefined;
+  return () => result ??= compute();
+}
+
+const parity = process.env.TEST_PURE_PARITY === "1";
+const descriptions = Object.freeze(syntheticMarkerDescriptions());
+const secondSeed = Object.freeze(fuzzDescriptions(3000, 0xc0dec));
+const corpus = Object.freeze([...descriptions, ...secondSeed]);
+if (parity) deepStrictEqual(corpus, [...syntheticMarkerDescriptions(), ...fuzzDescriptions(3000, 0xc0dec)]);
+
+function compareViews(values: readonly string[]) {
+  return once(() => {
+    const all: string[] = [];
+    const parse: string[] = [];
+    for (const description of values) {
+      const checks = viewChecks(description);
+      const differences = codecDifferences(description, checks);
+      for (const diff of differences) all.push(`${JSON.stringify(description)} ${diff}`);
+      for (const [name, kind, oracle, codec] of checks) {
+        if (kind === "parse" && JSON.stringify(oracle ?? null) !== JSON.stringify(codec ?? null)) {
+          parse.push(`${JSON.stringify(description)} ${name}`);
+        }
+      }
+      if (parity) {
+        deepStrictEqual(differences, codecDifferences(description));
+        deepStrictEqual(checks, viewChecks(description));
+      }
+    }
+    return { all, parse };
+  });
+}
+const chunks = sweepChunks(descriptions, 3000).map(({ start, end, values }) => ({ start, end, compare: compareViews(values) }));
+const second = { start: descriptions.length, end: corpus.length, compare: compareViews(secondSeed) };
+
 describe("description codec: byte identity", () => {
   it.each(Object.keys(V1_GOLDEN).filter(name => V1_GOLDEN[name] !== null))("V1 golden %s round-trips", (name) => {
     const description = V1_GOLDEN[name]!;
@@ -64,23 +101,22 @@ describe("description codec: byte identity", () => {
     }
   });
 
-  const descriptions = syntheticMarkerDescriptions();
   it("the synthetic, adversarial and fuzzed corpus contains over 3000 descriptions", () => {
     expect(descriptions.length).toBeGreaterThan(3000);
   });
 
-  for (const { start, end, values } of sweepChunks(descriptions, 3000)) {
+  for (const { start, end, compare } of chunks) {
     it(`descriptions [${start}, ${end}) round-trip and every reader view equals its oracle`, () => {
-      expect(failuresOver(values)).toEqual([]);
+      expect(compare().all).toEqual([]);
     });
   }
 
   it("a second fuzz seed agrees too", () => {
-    expect(failuresOver(fuzzDescriptions(3000, 0xc0dec))).toEqual([]);
+    expect(second.compare().all).toEqual([]);
   });
 
   it("CAMT metadata is delegated unchanged to marker-identity", () => {
-    for (const description of syntheticMarkerDescriptions()) {
+    for (const description of descriptions) {
       const camt = parseDescription(description).camt;
       if (camt) expect(camt.metadata).toEqual(extractCamtDescriptionMetadata(description));
     }
@@ -120,7 +156,7 @@ describe("description codec: parts", () => {
     const keysOf = (description: string) => parseDescription(description).camt?.tokens.map(token => token.key ?? "?").join(" ");
     expect(keysOf(V1_GOLDEN.issue_example!)).toBe("br iban dir sig"); // C0
     expect(keysOf(V1_GOLDEN.long_non_hex_ref!)).toBe("h i d s"); // H
-    const forms = new Set(syntheticMarkerDescriptions().map(keysOf));
+    const forms = new Set(descriptions.map(keysOf));
     for (const form of [
       "br iban dir sig", "br iban dir instr sig", "br i d s", "b i d s", "h i d s", "b x d s", "br x d s",
       "br iban dir src t sig", "br iban dir src r sig", "br iban dir l sig", "b i d l s", "brh iban dir sig",
@@ -423,17 +459,24 @@ describe("description codec: reader disagreements (findings)", () => {
 });
 
 describe("description codec: parse parts against the readers", () => {
-  const corpus = () => [...syntheticMarkerDescriptions(), ...fuzzDescriptions(3000, 0xc0dec)];
+  const parts = once(() => {
+    const unexpected: string[] = [];
+    const seen = new Set<string>();
+    for (const description of corpus) {
+      const result = parsePartDivergences(description);
+      if (parity) deepStrictEqual(result, parsePartDivergences(description));
+      for (const diff of result.unexpected) unexpected.push(`${JSON.stringify(description)} ${diff}`);
+      for (const item of result.findings) seen.add(item.finding);
+    }
+    return { unexpected, seen: [...seen].sort() };
+  });
 
   it("every parse part agrees with its readers except the recorded findings", () => {
-    const unexpected = corpus().flatMap(description =>
-      parsePartDivergences(description).unexpected.map(diff => `${JSON.stringify(description)} ${diff}`));
-    expect(unexpected).toEqual([]);
+    expect(parts().unexpected).toEqual([]);
   });
 
   it("every recorded finding occurs in the corpus, so none of the allow-list entries is dead", () => {
-    const seen = new Set(corpus().flatMap(description => parsePartDivergences(description).findings.map(item => item.finding)));
-    expect([...seen].sort()).toEqual(["F1", "F11", "F12", "F13", "F14", "F15", "F16", "F2", "F3", "F6"]);
+    expect(parts().seen).toEqual(["F1", "F11", "F12", "F13", "F14", "F15", "F16", "F2", "F3", "F6"]);
   });
 
   it("the set of reader shims is unchanged", () => {
@@ -449,12 +492,9 @@ describe("description codec: parse parts against the readers", () => {
     ].sort());
   });
 
-  for (const { start, end, values } of sweepChunks(corpus(), 3000)) {
+  for (const { start, end, compare } of [...chunks, second]) {
     it(`each parse view agrees with its oracle for descriptions [${start}, ${end})`, () => {
-      const failing = values.flatMap(description => viewChecks(description)
-        .filter(([, kind, oracle, codec]) => kind === "parse" && JSON.stringify(oracle ?? null) !== JSON.stringify(codec ?? null))
-        .map(([name]) => `${JSON.stringify(description)} ${name}`));
-      expect(failing).toEqual([]);
+      expect(compare().parse).toEqual([]);
     });
   }
 });

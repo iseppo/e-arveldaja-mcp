@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { immutableGrid } from "./__fixtures__/amount-grid.js";
 import { loadMutant } from "./__fixtures__/boundary-mutation.js";
 import type { Transaction } from "./types/api.js";
 
@@ -21,11 +22,11 @@ const DATE = "2026-10-07";
  * with its 24 % VAT (rounded) and gross. From EUR 5.00 the VAT is at least EUR 1.20, so no offset makes a figure
  * zero or two figures equal (below that the triple and VAT readings are ambiguous for other reasons).
  */
-const nets = (count: number, from = 500, to = 80_000) => Array.from({ length: count }, (_, i) => {
+const nets = immutableGrid((count, from, to) => Array.from({ length: count }, (_, i) => {
   const net = from + Math.floor(i * (to - from) / Math.max(1, count - 1));
   const vat = Math.round(net * 24 / 100);
   return { net, vat, gross: net + vat };
-});
+}));
 type Trio = ReturnType<typeof nets>[number];
 
 const candidates = (fallback: number, net?: number, vat?: number, componentAmounts: number[] = []): Parameters<Adjudication["adjudicateTextAmounts"]>[0] => ({
@@ -142,7 +143,7 @@ const SITES: Record<string, Site> = {
 const load = async (module: Site["module"]) => await import(`./${module.replace(/\.ts$/, ".js")}`) as Modules;
 const misjudged = (module: Modules, site: Site, limit = Infinity) => {
   const wrong: string[] = [];
-  for (const trio of nets(site.count)) {
+  for (const trio of nets(site.count, 500, 80_000)) {
     for (const d of site.inside) if (!site.decide(module, trio, d)) wrong.push(`${trio.net} in ${d}`);
     for (const d of site.outside) if (site.decide(module, trio, d)) wrong.push(`${trio.net} out ${d}`);
     if (wrong.length >= limit) break;

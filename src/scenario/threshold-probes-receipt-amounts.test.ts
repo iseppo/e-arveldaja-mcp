@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { immutableGrid } from "../__fixtures__/amount-grid.js";
 import { sweepChunks } from "../__fixtures__/sweep-chunks.js";
 import { assertConstantBoundary, edgeProbes, loadMutant } from "../__fixtures__/boundary-mutation.js";
 
@@ -180,11 +181,11 @@ const SITE_MODULE = (site: keyof typeof TRIO_SITES) => site.startsWith("mixed_va
 const eur = (cents: number) => cents / 100;
 const text = (cents: number) => eur(cents).toFixed(2).replace(".", ",");
 /** Whole-cent grosses `from`..`to` cents, each split into net = 80 % (floored) and VAT = the rest. */
-const trios = (count: number, from = 3, to = 100_000) => Array.from({ length: count }, (_, i) => {
+const trios = immutableGrid((count, from, to) => Array.from({ length: count }, (_, i) => {
   const gross = from + Math.floor(i * (to - from) / Math.max(1, count - 1));
   const net = Math.floor(gross * 0.8);
   return { gross, net, vat: gross - net };
-});
+}));
 type Trio = ReturnType<typeof trios>[number];
 type AnyModule = Adjudication & Extraction;
 /** Per site: is the figure `offset` cents away still inside the EUR 0.02 tolerance? */

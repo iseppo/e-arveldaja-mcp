@@ -310,8 +310,8 @@ export function viewChecks(description: string): Array<[string, ViewKind, unknow
 }
 
 /** Round trip and every reader view against its oracle: the checks that differ, with both values. Empty = agreement. */
-export function codecDifferences(description: string): string[] {
-  return viewChecks(description).filter(([, , oracle, codec]) => !same(oracle, codec))
+export function codecDifferences(description: string, checks = viewChecks(description)): string[] {
+  return checks.filter(([, , oracle, codec]) => !same(oracle, codec))
     .map(([name, , oracle, codec]) => `${name}: oracle ${JSON.stringify(oracle ?? null)} codec ${JSON.stringify(codec ?? null)}`);
 }
 
