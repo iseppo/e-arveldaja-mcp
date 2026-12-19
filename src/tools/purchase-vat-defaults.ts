@@ -38,6 +38,7 @@ export function clearAllVatWarnings(): void {
 }
 
 type PurchaseArticleWithVat = PurchaseArticle & {
+  dimensions__id?: number | null;
   vat_accounts_id?: number | null;
   cl_vat_articles_id?: number | null;
   vat_rate_dropdown?: string | null;
@@ -309,12 +310,30 @@ export async function applyPurchaseVatDefaultsAndValidateDimensions(
 ): Promise<{ items: PurchaseInvoiceItem[]; dimErrors: string[]; accounts: Account[] }> {
   const lineGross = isVatRegistered ? { items: rawItems } : nonVatLineGross(rawItems, options);
   const items = lineGross.items.map(item => applyPurchaseVatDefaults(purchaseArticles, item, isVatRegistered, options));
+  // purchase_accounts_id is readOnly in the OpenAPI PurchaseInvoicesItems
+  // schema: when omitted, RIK derives it from the article, and the draft
+  // read-back (exact per row) would then fail after the POST and leave the
+  // draft behind. Take the article's account here so the chart checks below
+  // see it before any write; an article without an account is refused.
+  const articleAccountErrors: string[] = [];
+  items.forEach((item, index) => {
+    if (item.purchase_accounts_id != null) return;
+    const article = purchaseArticles.find(candidate => candidate.id === item.cl_purchase_articles_id);
+    const accountId = toNumber(article?.accounts_id);
+    if (accountId === undefined) {
+      articleAccountErrors.push(`Item ${index + 1} has no purchase_accounts_id and its purchase article has no account to take it from. Give the item its purchase_accounts_id.`);
+      return;
+    }
+    item.purchase_accounts_id = accountId;
+    const dimensionId = toNumber(article?.dimensions__id);
+    if (dimensionId !== undefined) item.purchase_accounts_dimensions_id ??= dimensionId;
+  });
   const freshChart = !isVatRegistered && items.some(hasVatAccountFields);
   const [accounts, accountDimensions] = await Promise.all([
     freshChart ? api.readonly.getAccounts({ fresh: true }) : api.readonly.getAccounts(),
     api.readonly.getAccountDimensions(),
   ]);
-  const dimErrors = validateItemDimensions(items, accounts, accountDimensions);
+  const dimErrors = [...articleAccountErrors, ...validateItemDimensions(items, accounts, accountDimensions)];
   if (lineGross.error) dimErrors.push(lineGross.error);
   if (!isVatRegistered && classifyNonVatInvoiceForm(items, accounts) === "unproven") {
     dimErrors.push("Non-VAT items carrying a VAT account must all be the non-deductible form: VAT account and dimension = the item's cost account and dimension " +

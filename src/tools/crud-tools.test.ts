@@ -242,6 +242,7 @@ describe("M21 create_purchase_invoice non-VAT boundary", () => {
     const getVatInfo = vi.fn().mockResolvedValue({ vat_number: null });
     const getPurchaseArticles = vi.fn().mockResolvedValue([{
       id: 45,
+      accounts_id: 5000,
       name_est: "Sisendkäibemaks",
       name_eng: "Input VAT",
       vat_accounts_id: 1510,
@@ -258,7 +259,7 @@ describe("M21 create_purchase_invoice non-VAT boundary", () => {
           name_est: "Sisendkäibemaks",
           allows_dimensions: false,
           is_valid: true,
-        }]),
+        }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -304,7 +305,7 @@ describe("M21 create_purchase_invoice non-VAT boundary", () => {
 
   it("M21 accepts the same deductible input for a live VAT-registered company", async () => {
     const getVatInfo = vi.fn().mockResolvedValue({ vat_number: "EE123456789" });
-    const getPurchaseArticles = vi.fn().mockResolvedValue([]);
+    const getPurchaseArticles = vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "Kulu", name_eng: "Cost" }]);
     const createAndSetTotals = vi.fn().mockResolvedValue({ id: 72 });
     const { handler } = getCrudToolHarness("create_purchase_invoice", {
       readonly: {
@@ -315,7 +316,7 @@ describe("M21 create_purchase_invoice non-VAT boundary", () => {
           name_est: "Sisendkäibemaks",
           allows_dimensions: false,
           is_valid: true,
-        }]),
+        }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -2673,7 +2674,7 @@ describe("H04 confirmed accounting record update boundaries", () => {
   it("H04 draft purchase invoice forwards journal date and caller items exactly", async () => {
     const patch = {
       journal_date: "2026-07-15",
-      items: [{ custom_title: "Hosting", cl_purchase_articles_id: 66, total_net_price: 10, amount: 2, cl_fringe_benefits_id: 1, vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+      items: [{ custom_title: "Hosting", cl_purchase_articles_id: 66, purchase_accounts_id: 7910, total_net_price: 10, amount: 2, cl_fringe_benefits_id: 1, vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
     };
     const { api, handler } = getCrudToolHarness("update_purchase_invoice", {
       readonly: purchaseUpdateReadonly(),
@@ -3176,8 +3177,8 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     const { handler } = getCrudToolHarness("create_purchase_invoice", {
       readonly: {
         getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
-        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
-        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }]),
+        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
+        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -3234,8 +3235,8 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     const { handler } = getCrudToolHarness("create_purchase_invoice", {
       readonly: {
         getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
-        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
-        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }]),
+        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
+        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -3260,8 +3261,8 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     const { handler } = getCrudToolHarness("create_purchase_invoice", {
       readonly: {
         getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
-        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
-        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }]),
+        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
+        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
