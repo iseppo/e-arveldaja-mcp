@@ -1995,6 +1995,21 @@ describe("update_transaction", () => {
     expect(api.transactions.update).not.toHaveBeenCalled();
   });
 
+  it("refuses bank_account_no: readOnly in the spec, a PATCH answers 200 with a null readback (live 2026-12-15)", async () => {
+    const { api, handler } = getCrudToolHarness("update_transaction");
+
+    const result = await handler({
+      id: 1,
+      data: '{"bank_account_no":"EE382200221020145685","description":"x"}',
+    }) as { isError?: boolean; content: Array<{ text: string }> };
+
+    expect(result.isError).toBe(true);
+    const payload = parseMcpResponse(result.content[0]!.text) as { error: string; details: string[] };
+    expect(payload.error).toBe("Transaction metadata validation failed");
+    expect(payload.details.join(" ")).toMatch(/"bank_account_no" is read-only/);
+    expect(api.transactions.update).not.toHaveBeenCalled();
+  });
+
   it("allows safe metadata enrichment fields", async () => {
     const { api, handler } = getCrudToolHarness("update_transaction", {
       transactions: {
@@ -4727,7 +4742,7 @@ describe("M1 update_transaction preserves importer markers", () => {
     const marker = camtStored().description.split("\n").pop()!;
     expect(reimportIds(applied(camtStored(), { description: `Invoice 5 (paid)\n${marker}`, bank_ref_number: "BREF-1" }))).toEqual([]);
     for (const data of [
-      { description: "Invoice 5 (paid)" }, { description: null }, { ref_number: "RF18" }, { bank_account_name: "Other" }, { bank_account_no: "EE382200221020145685" },
+      { description: "Invoice 5 (paid)" }, { description: null }, { ref_number: "RF18" }, { bank_account_name: "Other" },
     ]) {
       const { handler, update } = harness(camtStored());
       const result = await handler({ id: 9, data }) as { isError?: boolean; content: Array<{ text: string }> };
