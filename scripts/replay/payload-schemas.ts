@@ -171,6 +171,7 @@ const CamtSkippedRowSchema = z.strictObject({
   counterparty: z.string().optional(),
   duplicate_transaction_ids: z.array(z.number()),
   reason: z.string(),
+  owner_sentence_et: z.string().optional(),
   review_note: z.string().optional(),
   journal_ids: z.array(z.number()).optional(),
   review_code: z.enum(["camt_journal_conflict", "camt_journal_posting_review", "camt_journal_inconsistent_amounts", "camt_journal_identity_stale", "camt_journal_direction_conflict", "camt_journal_transfer_leg_review", "camt_duplicate_journal_conflict"]).optional(),
@@ -262,6 +263,7 @@ const CamtHeldRowReviewItemSchema = z.strictObject({
   bank_reference: z.string().optional(),
   duplicate_transaction_ids: z.array(z.number()),
   review_note: z.string(),
+  owner_sentence_et: z.string().optional(),
 });
 
 const CamtUnwrittenStatusSchema = z.enum(["failed", "indeterminate", "not_attempted"]);
@@ -851,6 +853,12 @@ const ReconExactMatchErrorSchema = z.strictObject({
   accounting_status: z.string().optional(),
 });
 
+const ReconSalaryPaymentRowSchema = z.strictObject({
+  transaction_id: z.number().optional(),
+  reason: z.string(),
+  owner_sentence_et: z.string(),
+});
+
 const ThirdPartyPayerReviewSchema = z.strictObject({
   transaction_id: z.number(),
   date: z.string().optional(),
@@ -899,7 +907,7 @@ const ExactMatchExecutionContractSchema = z.strictObject({
   mode: z.enum(["DRY_RUN", "EXECUTED"]),
   summary: JsonRecordSchema,
   results: z.array(z.union([ReconExactMatchConfirmRowSchema, ReconExactMatchBlockedRowSchema])),
-  skipped: z.array(z.unknown()),
+  skipped: z.array(ReconSalaryPaymentRowSchema),
   errors: z.array(ReconExactMatchErrorSchema),
   needs_review: z.array(ThirdPartyPayerReviewSchema),
   audit_reference: BatchAuditReferenceSchema,
@@ -914,6 +922,7 @@ const ReconExactMatchPayloadSchema = z.strictObject({
   skipped: z.number(),
   results: z.array(z.union([ReconExactMatchConfirmRowSchema, ReconExactMatchBlockedRowSchema])),
   errors: z.array(ReconExactMatchErrorSchema),
+  salary_payment_rows: z.array(ReconSalaryPaymentRowSchema),
   third_party_payer_reviews: z.array(ThirdPartyPayerReviewSchema),
   ledger_checks: ExactConfirmLedgerChecksSchema.optional(),
   accounting_status: z.enum(["needs_review", "unverified"]).optional(),

@@ -1,7 +1,7 @@
-import { TRANSFER_LEG_ACK_FILTER_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import { CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS, TRANSFER_LEG_ACK_FILTER_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { CamtSkipCode } from "./hold-registry.js";
 import { centsKey } from "../money-cents.js";
-import { toUtcDay } from "../date-utils.js";
+import { addUtcDays, toUtcDay } from "../date-utils.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { normalizeIban } from "../resolution/bank-account-resolution.js";
 import { summarizeEntries } from "./parser.js";
@@ -581,6 +581,24 @@ function settleProvisionalOptIn(
   return { requested: optIn.requested, created, held };
 }
 
+/**
+ * Item 6 (live 2026-12-19): a held entry that names a booked row dated before
+ * the statement's first day. The hold stays (no statement row can account for
+ * that row); a statement starting the settlement window earlier puts the row
+ * inside the period and its opening balance, which resolved it live.
+ */
+function earlierStartNote(ids: readonly number[], ledgerById: ReadonlyMap<number | undefined, Transaction>, statementFrom: string | undefined): string {
+  if (statementFrom === undefined) return "";
+  const earlier = ids.filter(id => {
+    const date = ledgerById.get(id)?.date;
+    return date !== undefined && date < statementFrom;
+  });
+  if (earlier.length === 0) return "";
+  const start = addUtcDays(statementFrom, -CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS);
+  return ` Transaction ${earlier.join(", ")} is dated before this statement starts (${statementFrom}). Next step: start the statement period at least ` +
+    `${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} days earlier (from ${start} or before) so that row is inside the period, and preview again.`;
+}
+
 export async function computeCamtImportProjection(input: CamtProjectionInput): Promise<CamtImportProjection> {
   const { loaded, accountsDimensionsId, dateFrom, dateTo, ledgerTransactions, resolveClient, reportProgress } = input;
   // §3: the exact match and (executor) the balance gate apply only when the
@@ -770,7 +788,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         ...heldRowParty(entry),
         duplicate_transaction_ids: ambiguity.ids,
         movement_identity: camtMovementIdentity(entry),
-        reason: ambiguity.kind === "possible_duplicate"
+        reason: (ambiguity.kind === "possible_duplicate"
           ? `The books already hold a row of ${heldRowDates(entry, ambiguity.ids, ledgerById)} with this amount and direction (transaction ${list || "without an id yet"}) that no statement row was matched to. ` +
             "It may be this movement imported from the other statement source, so this row was not created, whatever the closing balance. " +
             "Compare it with the bank statement; if it is a separate payment, create it by hand."
@@ -789,7 +807,9 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
             ? `The books hold split legs of a CAMT entry on ${entry.date} (transaction ${list}); this movement may be their total, which never matches a leg. Not created or counted as booked; compare the day with the bank statement.`
             : `No unique verified match for this statement row${list ? ` (transaction ${list})` : ""}.` +
               unflaggedReferenceNote(ambiguity.ids, ledgerById, journalCoverage) +
-              " Not created or counted as booked; compare it with the bank statement.",
+              " Not created or counted as booked; compare it with the bank statement.") +
+          (ambiguity.kind === "split_entry" || ambiguity.kind === "split_legs" || ambiguity.kind === "after_close"
+            ? "" : earlierStartNote(ambiguity.ids, ledgerById, metadata.period.from?.slice(0, 10))),
         skip_code: ambiguity.kind === "split_entry" ? CAMT_SPLIT_ENTRY_DAY
           : ambiguity.kind === "possible_duplicate" ? CROSS_SOURCE_POSSIBLE_DUPLICATE : CROSS_SOURCE_AMBIGUOUS,
       });

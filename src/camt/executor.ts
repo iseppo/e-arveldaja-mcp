@@ -18,7 +18,7 @@ import { checkStatementClosingBalance } from "../statement-balance-check.js";
 import { EurValuationError } from "../account-postings.js";
 import { HttpError } from "../http-client.js";
 import { roundMoney } from "../money.js";
-import { CROSS_SOURCE_BALANCE_GATE, dayHoldFor, isCrossSourceSituation } from "./day-reconciliation.js";
+import { CROSS_SOURCE_BALANCE_GATE, CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS, dayHoldFor, isCrossSourceSituation } from "./day-reconciliation.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import {
@@ -520,10 +520,10 @@ export async function crossSourceBalanceGate(
   transactions?: readonly Transaction[],
   /** The journal read made after `transactions` (execute: the pre-write re-check); else the gate reads it. */
   journals?: readonly Journal[],
-): Promise<{ readonly pass: true } | { readonly pass: false; readonly reason: string }> {
+): Promise<{ readonly pass: true } | { readonly pass: false; readonly reason: string; readonly owner_sentence_et?: string }> {
   // A statement generated before its last day ended has a provisional close.
   const incomplete = loaded.statement_metadata.incomplete_day;
-  if (incomplete) return { pass: false, reason: `${incomplete.message} New rows cannot be checked against a provisional closing balance. Not created.` };
+  if (incomplete) return provisionalCloseGate(loaded.statement_metadata.source, incomplete);
   const closing = loaded.statement_metadata.closing_balance;
   if (!closing || !closing.date) {
     return { pass: false, reason: "The statement has no closing balance (its range ends today or the bank gave none), so new rows cannot be checked against it. Not created; import a closed period." };
@@ -581,8 +581,44 @@ export async function crossSourceBalanceGate(
   }
 }
 
+/**
+ * The gate's answer for a statement saved before its last day ended (item 7,
+ * live 2026-12-19): nothing is created, why this statement is gated, and the
+ * two ways out.
+ */
+function provisionalCloseGate(
+  source: CamtStatementMetadata["source"],
+  incomplete: NonNullable<CamtStatementMetadata["incomplete_day"]>,
+): { readonly pass: false; readonly reason: string; readonly owner_sentence_et: string } {
+  const { date } = incomplete;
+  const lhv = source === "lhv_mcp";
+  const file = lhv ? "This LHV MCP statement" : "This CAMT file";
+  const saved = incomplete.reason === "early_creation"
+    ? `${file} was saved${incomplete.created_at !== undefined ? ` on ${incomplete.created_at},` : ""} before ${date} ended`
+    : incomplete.reason === "invalid_creation_time"
+      ? `${file}'s creation time cannot be verified, so ${date} may not have ended when it was saved`
+      : `${file} does not cover ${date} to its end`;
+  const lead = `Nothing was created. ${saved}, so its closing balance is provisional and later transactions of that day may be missing. ` +
+    (lhv
+      ? "New LHV MCP rows can only be created against a final closing balance. "
+      : `LHV MCP rows are booked on this account within ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} days of this statement, so new rows can only be created against a final closing balance. `);
+  const exit = lhv
+    ? `Way out: after ${date} has ended, fetch the same dates again through LHV MCP (get_account_statement with balances, a complete past range ending yesterday) and preview it with process_bank_input.`
+    : "Ways out: fetch the same dates through LHV MCP (get_account_statement with balances, a complete past range ending yesterday, " +
+      `starting at least ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} days before the first missing row) and preview it with process_bank_input; ` +
+      `or download a new CAMT statement after ${date} has ended and preview that.`;
+  const owner_sentence_et = lhv
+    ? `Midagi ei loodud: see LHV MCP väljavõte salvestati enne, kui ${date} lõppes, seega selle lõppsaldo on esialgne. ` +
+      `Pärast ${date} lõppu too samad päevad LHV MCP kaudu uuesti (lõpeb eilsega) ja vaata need process_bank_input eelvaates üle.`
+    : `Midagi ei loodud: see CAMT-fail salvestati enne, kui ${date} lõppes, seega selle lõppsaldo on esialgne, ` +
+      `ja kontol on ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} päeva sees LHV MCP kaudu tulnud ridu, mistõttu saab uusi ridu luua ainult lõpliku lõppsaldo vastu. ` +
+      `Edasi: too samad päevad LHV MCP kaudu (vahemik lõpeb eilsega ja algab vähemalt ${CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS} päeva enne esimest puuduvat rida) ` +
+      `ja vaata need process_bank_input eelvaates üle, või laadi pärast ${date} lõppu alla uus CAMT-väljavõte.`;
+  return { pass: false, reason: lead + exit, owner_sentence_et };
+}
+
 /** Moves every create of a projection that failed the balance gate to review. */
-function applyCrossSourceBalanceGate(projection: CamtImportProjection, reason: string): CamtImportProjection {
+function applyCrossSourceBalanceGate(projection: CamtImportProjection, reason: string, ownerSentenceEt?: string): CamtImportProjection {
   return {
     ...projection,
     descriptors: [],
@@ -595,6 +631,7 @@ function applyCrossSourceBalanceGate(projection: CamtImportProjection, reason: s
         ...heldRowParty(descriptor.entry),
         duplicate_transaction_ids: [],
         reason,
+        ...(ownerSentenceEt !== undefined ? { owner_sentence_et: ownerSentenceEt } : {}),
         skip_code: CROSS_SOURCE_BALANCE_GATE,
       })),
     ],
@@ -654,7 +691,7 @@ export async function buildImportProjection(
   if (!projection.crossSourceMode || gated.length === 0) return projection;
   const gate = await crossSourceBalanceGate(api, loaded, accountsDimensionsId, gated);
   if (gate.pass) return projection;
-  const held = applyCrossSourceBalanceGate({ ...projection, descriptors: gated }, gate.reason);
+  const held = applyCrossSourceBalanceGate({ ...projection, descriptors: gated }, gate.reason, gate.owner_sentence_et);
   return { ...held, descriptors: projection.descriptors.filter(descriptor => !gated.includes(descriptor)) };
 }
 

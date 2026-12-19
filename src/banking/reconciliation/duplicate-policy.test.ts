@@ -1134,6 +1134,9 @@ describe("computeExactMatchProjection: explicit salary evidence", () => {
     );
     expect(projection.confirms).toEqual([]);
     expect(projection.skipped).toEqual([expect.objectContaining({ transaction_id: 5, reason: expect.stringMatching(/^salary_payment: /) })]);
+    // Both documented routes are named (item 5): the linked payroll payment, and 1360 + "Märgi makstuks".
+    expect(projection.skipped[0]!.reason).toContain("Väljamaksete arvestus");
+    expect(projection.skipped[0]!.reason).toMatch(/confirmed to 1360 .*„Märgi makstuks”/);
     // At the lowest permitted threshold too.
     expect(computeExactMatchProjection([salaryRow("Palk märts [source_direction=OUT]")], [], [purchase()], 50).confirms).toEqual([]);
   });

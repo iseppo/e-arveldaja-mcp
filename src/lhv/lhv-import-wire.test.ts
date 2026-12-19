@@ -157,6 +157,10 @@ describe("LHV MCP statement through process_camt053", () => {
     expect(dry.payload.result.created_count).toBe(0);
     expect(dry.text).toContain("cross_source_balance_gate");
     expect(dry.text).toContain("before 2026-03-10 ended");
+    // Item 7: the held rows name the way out, also in Estonian.
+    expect(dry.text).toContain("Nothing was created.");
+    expect(dry.text).toContain("fetch the same dates again through LHV MCP");
+    expect(dry.text).toContain("Midagi ei loodud: see LHV MCP väljavõte salvestati enne, kui 2026-03-10 lõppes");
     // Saved after midnight: imported as usual.
     const late = new Date(tallinnInstant("2026-03-11", "00:05:00.000"));
     utimesSync(path, late, late);

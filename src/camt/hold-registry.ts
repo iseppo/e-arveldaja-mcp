@@ -114,7 +114,8 @@ export const CAMT_SKIP_SPECS = {
   }),
   cross_source_balance_gate: camt("cross_source_balance_gate", "blocks_write", {
     kind: "clears_when",
-    evidence: "The statement's closing balance reconciles to the cent with the books plus the proposed creates (import the missing rows of the other source, or a range with a signed closing balance).",
+    evidence: "The statement's closing balance reconciles to the cent with the books plus the proposed creates (import the missing rows of the other source, or a range with a signed closing balance). " +
+      "A statement saved before its last day ended has a provisional close: fetch the same dates through LHV MCP (a complete past range ending yesterday, starting at least 7 days before the first missing row) or download a new CAMT after that day.",
   }),
   cross_source_possible_duplicate: camt("cross_source_possible_duplicate", "review", {
     kind: "none",

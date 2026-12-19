@@ -1,12 +1,12 @@
 import type { HttpClient } from "../http-client.js";
 import { appendPage, PaginationMetadataError, UnstablePageError, validatePage, validateRequestedPage, verifyPageReset } from "./pagination.js";
 import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
-import { Cache } from "../cache.js";
+import { cache } from "./resource-cache.js";
 import { log } from "../logger.js";
 import { reportProgress } from "../progress.js";
 import { resourceWriter, rikReader, type RikReader } from "./rik-write.js";
 
-export const cache = new Cache(300);
+export { cache };
 
 export interface ListParams {
   page?: number;

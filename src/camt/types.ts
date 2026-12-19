@@ -279,6 +279,8 @@ export interface CamtSkippedRow {
   counterparty?: string;
   duplicate_transaction_ids: number[];
   reason: string;
+  /** The owner's sentence in Estonian, for holds that carry one (the provisional-close balance gate). Fixed text. */
+  owner_sentence_et?: string;
   /** Set when the row needs a human look instead of being created or skipped
    * as a duplicate. Fixed text; never carries file content. */
   review_note?: string;

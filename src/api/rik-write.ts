@@ -5,6 +5,7 @@ import {
   type MutationOperation, type MutationFailureClass,
 } from "../mutation-outcome.js";
 import type { ApiResponse, SaleInvoiceDeliveryRequest, TransactionDistribution } from "../types/api.js";
+import { journalPostingsAfterWrite } from "./journal-postings-cache.js";
 
 /** Callers retain the read surface. Only this module dispatches writes. */
 export type RikReader = Pick<HttpClient, "get" | "cacheNamespace" | "apiBaseUrl" | "connectionFingerprint">;
@@ -74,10 +75,14 @@ async function attempt(client: HttpClient, wire: WireRequest, invalidate: Invali
     }
   } catch (error) {
     const status = classifyMutationFailure(error);
-    if (status === "indeterminate") caches.forEach(invalidate);
+    if (status === "indeterminate") {
+      caches.forEach(invalidate);
+      journalPostingsAfterWrite(client.cacheNamespace, wire.path);
+    }
     return { status, error };
   }
   caches.forEach(invalidate);
+  journalPostingsAfterWrite(client.cacheNamespace, wire.path);
   return { status: "success", response };
 }
 

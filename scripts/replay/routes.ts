@@ -225,9 +225,8 @@ const INTER_EXECUTE_ONLY = [
   ...["already_handled[]", "execution.skipped[]"].map(list => `${list}.mirror_deleted`),
   ...["errors[]", "execution.errors[]"].flatMap(list => ["journal_id", "account_number", "upstream_detail"].map(key => `${list}.${key}`)),
 ];
-/** buildBatchExecutionContract gets no needs_review from buildInterAccountPayload and no skipped from renderExactMatchPayload. */
+/** buildBatchExecutionContract gets no needs_review from buildInterAccountPayload; renderExactMatchPayload's skipped are its salary_payment_rows. */
 const INTER_EMPTY = ["execution.needs_review"];
-const EXACT_EMPTY = ["execution.skipped"];
 /**
  * src/tools/lightyear-investments.ts render*Payload: execution_report only with input.executionReport, usd_pool_notes only
  * from historyNotes (both passed by the EXECUTED renders only).
@@ -381,10 +380,11 @@ const interInner = refined(withContractLinks(emptyArrayPaths(omitPaths(reconInte
     ...planAnchor(() => true)(payload)]);
 
 type ExactFull = z.infer<typeof reconExactMatchPayloadSchema>;
-const exactInner = refined(withContractLinks(emptyArrayPaths(omitPaths(reconExactMatchPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), EXACT_EXECUTE_ONLY), EXACT_EMPTY),
+const exactInner = refined(withContractLinks(omitPaths(reconExactMatchPayloadSchema.extend({ mode: z.literal("DRY_RUN") }), EXACT_EXECUTE_ONLY),
   { workflowNeedsReview: false }), (payload: ExactFull) => [
+  ...canonicalJson(payload.execution.skipped) === canonicalJson(payload.salary_payment_rows) ? [] : [{ message: "execution.skipped is not salary_payment_rows", path: ["execution", "skipped"] }],
   ...equalCount("summary.auto_confirmed", payload.summary.auto_confirmed, payload.results.filter(row => row.status === "would_confirm").length, ["summary", "auto_confirmed"]),
-  ...equalCount("summary.skipped", payload.summary.skipped, payload.errors.length, ["summary", "skipped"]),
+  ...equalCount("summary.skipped", payload.summary.skipped, payload.errors.length + payload.salary_payment_rows.length, ["summary", "skipped"]),
   ...equalCount("summary.third_party_payer_reviews", payload.summary.third_party_payer_reviews, payload.third_party_payer_reviews.length, ["summary", "third_party_payer_reviews"]),
   ...equalCount("auto_confirmed", payload.auto_confirmed, payload.summary.auto_confirmed, ["auto_confirmed"]),
   ...equalCount("skipped", payload.skipped, payload.summary.skipped, ["skipped"]),

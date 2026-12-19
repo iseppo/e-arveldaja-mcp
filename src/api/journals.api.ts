@@ -3,6 +3,7 @@ import type { Journal, ApiResponse } from "../types/api.js";
 import type { CreateJournalRequest, UpdateJournalRequest } from "../types/mutations.js";
 import { BaseResource, cache } from "./base-resource.js";
 import { HttpError, type HttpMethod } from "../http-client.js";
+import { cachedJournalWithPostings, rememberJournalWithPostings } from "./journal-postings-cache.js";
 
 /** Backend limit: POST/PATCH /journals answers 409 for a longer title. */
 export const JOURNAL_TITLE_MAX_LENGTH = 100;
@@ -52,7 +53,10 @@ export class JournalsApi extends BaseResource<Journal> {
   /**
    * Load all journals with postings guaranteed to be populated.
    * The list endpoint may omit postings; this method fetches individual
-   * journals as needed and caches the enriched result for 120s.
+   * journals as needed and caches the enriched result for 120s. A journal
+   * fetched earlier is reused while its list row is unchanged
+   * (`journal-postings-cache.ts`): after a write the list is read again, but
+   * only new or changed journals are fetched one by one.
    * `range`: only journals whose effective_date lies in it (filtered
    * server-side by `/journals`); callers filter again by date.
    */
@@ -65,13 +69,17 @@ export class JournalsApi extends BaseResource<Journal> {
 
     const gen = cache.generation;
     const all = await this.listAll(range);
+    const namespace = this.client.cacheNamespace;
 
-    // Identify which journals need individual fetch (missing postings)
+    // Identify which journals need individual fetch (missing postings, not fetched for this list row before)
     const fetchIndices: number[] = [];
     for (let i = 0; i < all.length; i++) {
       const journal = all[i]!;
       if (!journal.postings || journal.postings.length === 0) {
-        if (journal.id != null) fetchIndices.push(i);
+        if (journal.id == null) continue;
+        const known = cachedJournalWithPostings(namespace, journal);
+        if (known) all[i] = known;
+        else fetchIndices.push(i);
       }
     }
 
@@ -79,8 +87,10 @@ export class JournalsApi extends BaseResource<Journal> {
     const batchSize = 5;
     for (let i = 0; i < fetchIndices.length; i += batchSize) {
       const batch = fetchIndices.slice(i, i + batchSize);
+      const batchGen = cache.generation;
       const results = await Promise.all(batch.map(idx => this.get(all[idx]!.id!)));
       for (let j = 0; j < batch.length; j++) {
+        rememberJournalWithPostings(namespace, all[batch[j]!]!, results[j]!, batchGen);
         all[batch[j]!] = results[j]!;
       }
     }
