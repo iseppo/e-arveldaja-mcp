@@ -11,6 +11,7 @@ import {
   viewChecks,
 } from "../__fixtures__/marker-descriptions.js";
 import { ORACLES } from "../__fixtures__/marker-reader-oracles.js";
+import { sweepChunks } from "../__fixtures__/sweep-chunks.js";
 import {
   camtMarkerLine,
   exactWiseTag,
@@ -63,11 +64,16 @@ describe("description codec: byte identity", () => {
     }
   });
 
-  it("every synthetic, adversarial and fuzzed description round-trips and every reader view equals its oracle", () => {
-    const descriptions = syntheticMarkerDescriptions();
+  const descriptions = syntheticMarkerDescriptions();
+  it("the synthetic, adversarial and fuzzed corpus contains over 3000 descriptions", () => {
     expect(descriptions.length).toBeGreaterThan(3000);
-    expect(failuresOver(descriptions)).toEqual([]);
   });
+
+  for (const { start, end, values } of sweepChunks(descriptions, 3000)) {
+    it(`descriptions [${start}, ${end}) round-trip and every reader view equals its oracle`, () => {
+      expect(failuresOver(values)).toEqual([]);
+    });
+  }
 
   it("a second fuzz seed agrees too", () => {
     expect(failuresOver(fuzzDescriptions(3000, 0xc0dec))).toEqual([]);
@@ -430,7 +436,7 @@ describe("description codec: parse parts against the readers", () => {
     expect([...seen].sort()).toEqual(["F1", "F11", "F12", "F13", "F14", "F15", "F16", "F2", "F3", "F6"]);
   });
 
-  it("parse views carry the proof: each oracle check of a parse view agrees", () => {
+  it("the set of reader shims is unchanged", () => {
     const kinds = viewChecks("WISE:TRANSFER-1 x [source_direction=IN]").map(([name, kind]) => `${kind}:${name}`);
     expect(kinds.filter(kind => kind.startsWith("shim:")).sort()).toEqual([
       "shim:camtPresentSnapshot", "shim:firstSpaceToken", "shim:lenientWiseTag", "shim:mainWiseTagStart",
@@ -441,11 +447,16 @@ describe("description codec: parse parts against the readers", () => {
       "shim:mentionsImporterMarker", "shim:startsWithWiseFeeCs", "shim:wiseActivityConflictKey", "shim:wiseActivityConflictKeyToken",
       "shim:wiseFeeTagOf", "shim:wiseSnapshot", "shim:wiseSnapshotDecoded", "shim:wiseTagIdPart", "shim:withoutReviewedMarker",
     ].sort());
-    const failing = corpus().flatMap(description => viewChecks(description)
-      .filter(([, kind, oracle, codec]) => kind === "parse" && JSON.stringify(oracle ?? null) !== JSON.stringify(codec ?? null))
-      .map(([name]) => `${JSON.stringify(description)} ${name}`));
-    expect(failing).toEqual([]);
   });
+
+  for (const { start, end, values } of sweepChunks(corpus(), 3000)) {
+    it(`each parse view agrees with its oracle for descriptions [${start}, ${end})`, () => {
+      const failing = values.flatMap(description => viewChecks(description)
+        .filter(([, kind, oracle, codec]) => kind === "parse" && JSON.stringify(oracle ?? null) !== JSON.stringify(codec ?? null))
+        .map(([name]) => `${JSON.stringify(description)} ${name}`));
+      expect(failing).toEqual([]);
+    });
+  }
 });
 
 describe("Wise journal label helpers (bank-row journal recipe)", () => {

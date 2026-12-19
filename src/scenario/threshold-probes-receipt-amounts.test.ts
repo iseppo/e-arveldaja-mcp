@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sweepChunks } from "../__fixtures__/sweep-chunks.js";
 import { assertConstantBoundary, edgeProbes, loadMutant } from "../__fixtures__/boundary-mutation.js";
 
 type Adjudication = typeof import("../receipts/amount-adjudication.js");
@@ -241,9 +242,9 @@ const SWEEP: Record<keyof typeof TRIO_SITES, number> = {
 const SITE_NAMES = Object.keys(TRIO_SITES) as Array<keyof typeof TRIO_SITES>;
 const sweepCases = (site: keyof typeof TRIO_SITES) =>
   site === "mixed_vat_explains_nets" ? trios(SWEEP[site], 1_000, 99_000) : trios(SWEEP[site], 3, 100_000);
-const misjudged = (module: AnyModule, site: keyof typeof TRIO_SITES, limit = Infinity) => {
+const misjudged = (module: AnyModule, site: keyof typeof TRIO_SITES, cases: readonly Trio[], limit = Infinity) => {
   const wrong: string[] = [];
-  for (const trio of sweepCases(site)) {
+  for (const trio of cases) {
     for (const d of [2, -2]) if (!INSIDE[site](module, trio, d)) wrong.push(`${trio.gross} ${d}`);
     for (const d of [3, -3]) if (INSIDE[site](module, trio, d)) wrong.push(`${trio.gross} ${d}`);
     if (wrong.length >= limit) break;
@@ -271,13 +272,15 @@ describe("EV3-AMOUNT-TRIO-CENT fixed: the EUR 0.02 trio tolerance in integer cen
   });
 
   for (const site of SITE_NAMES) {
-    it(`${site}: for every swept amount a figure two cents off is inside and three cents off is outside (${SWEEP[site]} amounts)`, async () => {
-      expect(misjudged(await moduleFor(site), site)).toEqual([]);
+    const cases = sweepCases(site);
+    const size = site === "mixed_vat_explains_nets" ? 250 : SWEEP[site];
+    it.each(sweepChunks(cases, size))(`${site}: two cents inside, three cents outside [$start, $end)`, async ({ values }) => {
+      expect(misjudged(await moduleFor(site), site, values)).toEqual([]);
     });
 
     it(`${site}: the sweep kills the float comparison it replaced`, async () => {
       const reverted = await loadMutant<AnyModule>(SITE_MODULE(site), TRIO_SITES[site], FLOAT_FORMS[site]);
-      expect(misjudged(reverted, site, 1).length).toBeGreaterThan(0);
+      expect(misjudged(reverted, site, cases, 1).length).toBeGreaterThan(0);
     });
   }
 });

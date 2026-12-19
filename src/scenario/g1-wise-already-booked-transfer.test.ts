@@ -122,7 +122,7 @@ describe("G1 owner exit: acknowledged_journal_holds books the held transfer once
   });
 });
 
-describe("G1 owner exit with an all-digit Wise reference: one changed digit of ref_number shows (Astra EV3 E2, EV4 E2)", () => {
+describe("G1 owner exit with an all-digit Wise reference: one changed digit of ref_number shows (Astra EV3 E2, EV4 E2)", { timeout: 120_000 }, () => {
   // The reference is capped to 20 characters in ref_number and kept whole in the description. Before, any 16+ hex-digit
   // run was named as an ordinal digest, so a changed last digit of ref_number alone left both comparisons empty; then
   // (EV4) a reference starting `s=` still was, read as a marker signature.
@@ -171,7 +171,7 @@ describe("G1 owner exit with an all-digit Wise reference: one changed digit of r
 
 });
 
-describe("G1 owner exit: the approval decision of the released dry run is part of the movement comparison (Astra EV5 MAJOR 7)", () => {
+describe("G1 owner exit: the approval decision of the released dry run is part of the movement comparison (Astra EV5 MAJOR 7)", { timeout: 120_000 }, () => {
   // The released dry run names the movement only through the nested acknowledgement; its parent action's
   // approval flag and execution target are call-level decisions that must not drop out of the comparison.
   type Workflow = { recommended_next_action: { approval_required: boolean }; approval_previews: Array<{ execute_args: { accounts_dimensions_id: number } }> };

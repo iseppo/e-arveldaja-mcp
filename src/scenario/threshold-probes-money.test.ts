@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sweepChunks } from "../__fixtures__/sweep-chunks.js";
 import { assertConstantBoundary, edgeProbes, loadMutant } from "../__fixtures__/boundary-mutation.js";
 import { wiseEcbDeps, wiseEcbFetch } from "../__fixtures__/wise-ecb.js";
 import { BASE_LINES, buildCase } from "../__fixtures__/document-reading/invoice.js";
@@ -317,10 +318,10 @@ describe("EV3 fixed float edges at inclusive bounds", () => {
     }
   });
 
-  it("EV3-RECEIPT-LEDGER-CENT: for every amount EUR 0.03–1,000.00 a one-cent leg agrees and a two-cent leg mismatches (bank and invoice legs)", async () => {
+  it.each(sweepChunks(LEDGER_AMOUNTS, 10_000))("EV3-RECEIPT-LEDGER-CENT: bank and invoice legs ±1/2 cents [$start, $end)", async ({ values }) => {
     const real = await import("../banking/receipt-ledger-check.js");
     const wrong: string[] = [];
-    for (const amount of LEDGER_AMOUNTS) {
+    for (const amount of values) {
       for (const cents of [1, -1]) {
         if (!ledgerOk(real, amount, off(amount, cents))) wrong.push(`bank ${amount} ${cents}`);
         if (!ledgerOk(real, amount, amount, off(amount, cents))) wrong.push(`invoice ${amount} ${cents}`);

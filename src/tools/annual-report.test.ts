@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { sweepChunks } from "../__fixtures__/sweep-chunks.js";
 import type { Account, AccountDimension, Journal } from "../types/api.js";
 
 import type { ApiContext } from "./crud-tools.js";
@@ -3249,9 +3250,9 @@ describe("year-end and balance-sheet cent comparisons in integer cents", () => {
     makeJournal("2025-12-31", [makePosting(9000, "D", eur(entry)), makePosting(2970, "C", eur(entry))], { id: 2003, registered: true }),
     ...(transfer === undefined ? [] : [makeJournal("2026-01-01", [makePosting(2970, "D", eur(transfer)), makePosting(2960, "C", eur(transfer))], { id: 2004, registered: true })]),
   ];
-  const sweep = async (decide: (cents: number, offset: number) => Promise<boolean>, inside: number[], outside: number[], limit = Infinity) => {
+  const sweep = async (decide: (cents: number, offset: number) => Promise<boolean>, inside: number[], outside: number[], limit = Infinity, profits = PROFITS) => {
     const wrong: string[] = [];
-    for (const cents of PROFITS) {
+    for (const cents of profits) {
       for (const d of inside) if (!await decide(cents, d)) wrong.push(`${cents} in ${d}`);
       for (const d of outside) if (await decide(cents, d)) wrong.push(`${cents} out ${d}`);
       if (wrong.length >= limit) break;
@@ -3260,22 +3261,27 @@ describe("year-end and balance-sheet cent comparisons in integer cents", () => {
   };
   const mutant = <M,>(module: string, site: string, float: string) => loadMutant<M>(module, site, float);
 
-  it("result entry: booked equal to the profit to the cent exists, a cent off is a mismatch, for every swept profit", async () => {
-    const decide = (module: AnnualReport) => async (cents: number, d: number) =>
-      (await prepare(module, closeJournals(cents, cents + d))).close_status.result_entry === "exists";
-    expect(await sweep(decide(annualReport), [0], [1, -1])).toEqual([]);
+  const chunks = sweepChunks(PROFITS, 200);
+  const resultExists = (module: AnnualReport) => async (cents: number, d: number) =>
+    (await prepare(module, closeJournals(cents, cents + d))).close_status.result_entry === "exists";
+  it.each(chunks)("result entry: exact profit matches and a cent off does not [$start, $end)", async ({ values }) => {
+    expect(await sweep(resultExists(annualReport), [0], [1, -1], Infinity, values)).toEqual([]);
+  });
+  it("result entry: the profit sweep kills the old float comparison", async () => {
     const reverted = await mutant<AnnualReport>("tools/annual-report.ts",
       "!eurosWithinTolerance(bookedResult, netProfit, 0)", "Math.abs(bookedResult - netProfit) >= 0.01");
-    expect((await sweep(decide(reverted), [0], [1, -1], 1)).length).toBeGreaterThan(0);
+    expect((await sweep(resultExists(reverted), [0], [1, -1], 1)).length).toBeGreaterThan(0);
   });
 
-  it("retained transfer: a next-day transfer equal to the result to the cent exists, a cent off does not", async () => {
-    const decide = (module: AnnualReport) => async (cents: number, d: number) =>
-      (await prepare(module, closeJournals(cents, cents, cents + d))).close_status.retained_transfer_entry === "exists";
-    expect(await sweep(decide(annualReport), [0], [1, -1])).toEqual([]);
+  const transferExists = (module: AnnualReport) => async (cents: number, d: number) =>
+    (await prepare(module, closeJournals(cents, cents, cents + d))).close_status.retained_transfer_entry === "exists";
+  it.each(chunks)("retained transfer: exact next-day transfer matches and a cent off does not [$start, $end)", async ({ values }) => {
+    expect(await sweep(transferExists(annualReport), [0], [1, -1], Infinity, values)).toEqual([]);
+  });
+  it("retained transfer: the profit sweep kills the old float comparison", async () => {
     const reverted = await mutant<AnnualReport>("tools/annual-report.ts",
       "eurosWithinTolerance(amount, expectedTransfer, 0)", "Math.abs(amount - expectedTransfer) < 0.01");
-    expect((await sweep(decide(reverted), [0], [1, -1], 1)).length).toBeGreaterThan(0);
+    expect((await sweep(transferExists(reverted), [0], [1, -1], 1)).length).toBeGreaterThan(0);
   });
 
   it("balance sheet: balanced only when assets equal liabilities + equity to the cent", async () => {

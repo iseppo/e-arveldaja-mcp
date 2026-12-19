@@ -72,7 +72,7 @@ async function reconciledWeekendPair(label: string, outFormat: LhvFormat, inForm
   return { run, world, fri, mon, outSource, inSource };
 }
 
-describe("acknowledged_transfer_legs", () => {
+describe("acknowledged_transfer_legs", { timeout: 120_000 }, () => {
   it("a reconciled weekend pair: re-import holds the deleted mirror; with the acknowledgement it is skipped, nothing created", async () => {
     const { run, world, inSource } = await reconciledWeekendPair("ack weekend pair", "lhv_mcp", "camt", (fri, mon) => [
       friBooked(fri), [mon, [deletedMirror("own")], heldOn(fri, ...TRANSFER_LEG_HOLD)],

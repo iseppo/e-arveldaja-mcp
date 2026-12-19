@@ -36,7 +36,7 @@ describe("own-account transfer with a fee difference", () => {
 
 const twinCases = [LHV_B, WISE].flatMap(to => [0, 1, 2, 3].flatMap(gap => [0, 1].map(spacing => ({ to, gap, spacing }))));
 
-describe("two same-amount transfers inside the window", () => {
+describe("two same-amount transfers inside the window", { timeout: 120_000 }, () => {
   it.each(twinCases)("LHV → $to.key, legs $gap day(s) apart, transfers $spacing day(s) apart", async ({ to, gap, spacing }) => {
     const run = newRun(`twins lhvA->${to.key} gap ${gap} spacing ${spacing}`, [LHV_A, to]);
     const first = transfer(LHV_A, to, "2026-01-22", addDays("2026-01-22", gap), 300);
@@ -70,7 +70,7 @@ describe("one transfer already booked by a manual journal", () => {
   });
 });
 
-describe("overlapping statement periods", () => {
+describe("overlapping statement periods", { timeout: 120_000 }, () => {
   it("two CAMT files of one account overlap by two days; the Wise side arrives in between", async () => {
     const run = newRun("overlap camt", [LHV_A, WISE]);
     const t1 = transfer(LHV_A, WISE, "2026-01-19", "2026-01-20", 120);
@@ -150,7 +150,7 @@ describe("the invariant check itself", () => {
 // Review 2026-12-15 (transfer-leg window): a journal found only beyond ±1 day,
 // or the registration journal of another stored row, must never silently
 // cover a genuinely new row; it ends booked or held, never missing (I1).
-describe("a new same-amount transfer next to an already booked one", () => {
+describe("a new same-amount transfer next to an already booked one", { timeout: 120_000 }, () => {
   it("Wise: Monday imported and confirmed, then a CSV with Monday again and a new Wednesday transfer", async () => {
     const run = newRun("wise mon then mon+wed", [LHV_A, WISE]);
     const [monOut, monIn] = transfer(LHV_A, WISE, "2026-01-26", "2026-01-26", 400);

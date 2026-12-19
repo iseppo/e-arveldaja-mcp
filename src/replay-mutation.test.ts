@@ -312,11 +312,14 @@ function routeSwaps(route: ReplayRoute, payload: unknown, all: readonly RouteFix
 
 let fixtures: RouteFixture[] = [];
 let toolRuns: RouteFixture[] = [];
+// Register one test per Wise fixture before the async fixture builders run.
+const wiseFixtureNames = ["wise first import", "wise presenter 1", "wise presenter 2", "wise presenter 3"];
 const counts = new Map<RouteId, { mutants: number; invalid: number; differing: number; exemptIdentical: number; exemptInvalid: number; swaps: number; renames: number; anchors: number }>();
 
 beforeAll(async () => {
   toolRuns = [...await toolRunFixtures(), ...await lightyearFixtures()];
   fixtures = [...toolRuns, ...presenterFixtures(toolRuns)];
+  expect(fixtures.filter(fixture => fixture.route === "import_wise_transactions").map(fixture => fixture.name)).toEqual(wiseFixtureNames);
 }, 120_000);
 
 afterAll(() => {
@@ -328,14 +331,16 @@ afterAll(() => {
 });
 
 describe("generated replay mutants", () => {
-  it.each(ROUTE_IDS)("%s: every mutant fails validation or differs; every exempt mutant passes identical", id => {
+  function checkRoute(id: RouteId, index?: number) {
     const route = ROUTES[id];
     const own = fixtures.filter(fixture => fixture.route === id);
+    // Null substitutions still draw from every fixture on this route, in order.
     const sampleAt = samples(own.map(fixture => fixture.payload));
     const survivors: string[] = [];
     const falseFailures: string[] = [];
-    const tally = { mutants: 0, invalid: 0, differing: 0, exemptIdentical: 0, exemptInvalid: 0, swaps: 0, renames: 0, anchors: 0 };
-    for (const fixture of own) {
+    const tally = counts.get(id) ?? { mutants: 0, invalid: 0, differing: 0, exemptIdentical: 0, exemptInvalid: 0, swaps: 0, renames: 0, anchors: 0 };
+    const before = { ...tally };
+    for (const fixture of index === undefined ? own : own.slice(index, index + 1)) {
       const base = validateRoute(route, fixture.payload);
       if (!base.ok) throw new Error(`${fixture.name}: base fixture fails its route: ${base.problems[0]}`);
       const links = EXEMPTION_LINKS.filter(link => link.routes.includes(id)).map(link => ({ link, members: linkMembers(link, base.payload) }));
@@ -413,10 +418,21 @@ describe("generated replay mutants", () => {
     counts.set(id, tally);
     expect(survivors.slice(0, 20)).toEqual([]);
     expect(falseFailures.slice(0, 20)).toEqual([]);
-    expect(tally.mutants).toBeGreaterThan(0);
-    // Every route has a plan-issuing fixture, so its anchor mutants exist.
-    expect(tally.anchors).toBeGreaterThan(0);
-  }, 300_000);
+    // Check each chunk independently while retaining the per-route totals.
+    expect(tally.mutants).toBeGreaterThan(before.mutants);
+    expect(tally.anchors).toBeGreaterThan(before.anchors);
+  }
+
+  for (const id of ROUTE_IDS) {
+    const title = `${id}: every mutant fails validation or differs; every exempt mutant passes identical`;
+    if (id === "import_wise_transactions") {
+      wiseFixtureNames.forEach((name, index) => {
+        it(`${title} [${index + 1}/${wiseFixtureNames.length}: ${name}]`, () => checkRoute(id, index), 120_000);
+      });
+    } else {
+      it(title, () => checkRoute(id), 300_000);
+    }
+  }
 
   it("every generated malformed handle is one the plan store refuses as plan_handle_invalid; the rename handle is canonical", () => {
     const store = new ExecutionPlanStore({ getActiveScope: () => { throw new Error("scope is read only after the handle check"); } });

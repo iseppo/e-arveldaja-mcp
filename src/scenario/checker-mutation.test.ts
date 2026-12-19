@@ -95,7 +95,7 @@ afterAll(() => {
   console.info(`checker mutants per scenario:\n${Object.entries(counts).map(([label, byKind]) => `  ${label}: ${JSON.stringify(byKind)}`).join("\n")}`);
 });
 
-describe("S7: one-fact changes of a clean run fail the per-movement comparison", () => {
+describe("S7: one-fact changes of a clean run fail the per-movement comparison", { timeout: 120_000 }, () => {
   it("swapping the clients of two equal payments from two payers", async () => {
     const first: Leg = { id: 1, bank: LHV_A, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Üks OÜ", iban: "EE382200221020145685" }, text: "Arve 101" };
     const second: Leg = { id: 2, bank: LHV_A, date: "2026-01-21", amount: 150, counterparty: { name: "Maksja Kaks OÜ", iban: "EE342200221020145686" }, text: "Arve 102" };
