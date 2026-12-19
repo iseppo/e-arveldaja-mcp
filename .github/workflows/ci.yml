@@ -6,10 +6,70 @@ on:
   push:
     branches:
       - master
+      - chore/test-speed
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  unit:
+    name: Unit tests (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    # Each successful matrix leg publishes its own key. The aggregate result
+    # alone cannot tell the gate whether an index was omitted from the matrix.
+    outputs:
+      shard_1: ${{ steps.tests.outputs.shard_1 }}
+      shard_2: ${{ steps.tests.outputs.shard_2 }}
+      shard_3: ${{ steps.tests.outputs.shard_3 }}
+      shard_4: ${{ steps.tests.outputs.shard_4 }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run unit shard
+        id: tests
+        shell: bash
+        run: |
+          ./node_modules/.bin/vitest run --shard=${{ matrix.shard }}/4
+          echo "shard_${{ matrix.shard }}=passed" >> "$GITHUB_OUTPUT"
+
+  all-shards-passed:
+    name: All shards passed
+    needs: unit
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all four successful shard reports
+        env:
+          RESULT: ${{ needs.unit.result }}
+          SHARD_1: ${{ needs.unit.outputs.shard_1 }}
+          SHARD_2: ${{ needs.unit.outputs.shard_2 }}
+          SHARD_3: ${{ needs.unit.outputs.shard_3 }}
+          SHARD_4: ${{ needs.unit.outputs.shard_4 }}
+        shell: bash
+        run: |
+          for index in 1 2 3 4; do
+            key="SHARD_$index"
+            if [[ "${!key}" != passed ]]; then
+              echo "::error::Missing successful result for unit shard $index/4"
+              exit 1
+            fi
+          done
+          test "$RESULT" = success
+
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -41,8 +101,8 @@ jobs:
       - name: Report response fixture sizes and deltas
         run: npm run measure:responses
 
-      - name: Unit tests
-        run: npm test
+      - name: Verify unit projects and shard coverage
+        run: npm run test:manifest
 
       - id: tessdata
         uses: ./.github/actions/prepare-tessdata
@@ -61,6 +121,7 @@ jobs:
   # Packed runtime smoke on the lowest Node.js the package supports (package.json engines).
   package-smoke-node-floor:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
