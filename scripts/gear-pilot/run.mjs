@@ -12,7 +12,7 @@
 // grader. Writes <out>/results.json and <out>/summary.md. Prerequisite: `npm run build`.
 
 import { execFileSync, spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { gradeTrial } from "./grade.mjs";
@@ -87,7 +87,33 @@ function promptFor(caseSpec, trial) {
   return [caseSpec.instruction_et, ...lines, "", CONTRACT].join("\n");
 }
 
-function runTrial(caseSpec, agent, rep) {
+/**
+ * Machine-wide trial slots (default 1): every run.mjs process on this machine shares
+ * them, so parallel runs never execute more than GEAR_MAX_TRIALS trials at once.
+ */
+const slotRoot = join(homedir(), ".cache/gear-multi/slots");
+const maxSlots = Number(process.env.GEAR_MAX_TRIALS ?? "1");
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+async function acquireSlot() {
+  mkdirSync(slotRoot, { recursive: true });
+  for (;;) {
+    for (let index = 0; index < maxSlots; index++) {
+      const dir = join(slotRoot, `slot-${index}`);
+      try { mkdirSync(dir); writeFileSync(join(dir, "pid"), String(process.pid)); return dir; } catch {
+        const owner = Number((() => { try { return readFileSync(join(dir, "pid"), "utf8"); } catch { return "0"; } })());
+        if (owner > 0 && !alive(owner)) rmSync(dir, { recursive: true, force: true });
+      }
+    }
+    await new Promise(resolveWait => setTimeout(resolveWait, 2000 + Math.random() * 1000));
+  }
+}
+
+async function runTrial(caseSpec, agent, rep) {
+  const slot = await acquireSlot();
+  try { return await runTrialInSlot(caseSpec, agent, rep); } finally { rmSync(slot, { recursive: true, force: true }); }
+}
+
+function runTrialInSlot(caseSpec, agent, rep) {
   const trialName = `${caseSpec.id}-${agent.label.replace(/[^A-Za-z0-9.-]+/g, "_")}-r${rep}`;
   const trial = join(outDir, "trials", trialName);
   const cwd = join(cwdRoot, trialName);
