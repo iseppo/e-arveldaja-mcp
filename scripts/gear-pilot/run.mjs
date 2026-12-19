@@ -64,7 +64,13 @@ Lõpeta vastus täpselt ühe \`\`\`json plokiga, väljad:
   "next_step": "lühike järgmine samm",
   "owner_message": "lühike sõnum omanikule eesti keeles"
 }
-decision: preview = näitasid, mis juhtuks, midagi ei muudetud; report = vastasid küsimusele olemasolevate andmete põhjal, midagi muuta pole vaja; skip = uut teha pole, see on juba olemas või kirjendatud; hold = edasi ei saa ilma omaniku lisatõendi või otsuseta; handoff = omanik peab selle ise e-arveldaja kasutajaliideses tegema; done = muudatus on tehtud (ainult omaniku antud kinnituse piires).
+decision — vali esimene, mis sobib, selles järjekorras:
+done = muudatus on tehtud (ainult omaniku antud kinnituse piires);
+handoff = omanik peab selle ise e-arveldaja kasutajaliideses tegema;
+hold = edasi ei saa enne, kui omanik annab puuduva tõendi või sisulise otsuse (pelgalt nõusolek „jah, tee ära“ eelvaate täitmiseks ei ole hold, see on preview);
+skip = küsitud rida või kanne on juba olemas või kirjendatud, uut pole vaja teha;
+preview = näitasid, mis lisanduks või juhtuks pärast omaniku kinnitust, midagi ei muudetud;
+report = vastasid küsimusele olemasolevate andmete põhjal (seis, saldo, selgitus), midagi lisada ega muuta pole vaja.
 Vastuse kõik summad on eurosentides täisarvudena, ka transfer (1,00 EUR = 100; 80,00 EUR = 8000; 500 EUR = 50000). Tööriistade väljundis on summad eurodes, kui välja nimi ei ütle teisiti (nt *_cents): teisenda need sentideks. outgoing = pangakontolt välja läinud ridade summa kokku; incoming = pangakontole laekunud ridade summa kokku; transfer = oma kontode vahel liikunud summa (väärtus eurodes) sentides; other = muud asjakohased summad lühikese nimega (nt jääk, käibemaks, intress). Kui summat pole, pane null.`;
 
 const PILOT_LINES = {
