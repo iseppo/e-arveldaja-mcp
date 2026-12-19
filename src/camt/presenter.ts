@@ -955,6 +955,15 @@ function detailItemCount(data: CamtImportRenderData): number {
   return data.executionReport?.command_partitions === undefined ? data.results.length : data.results.length + (data.unwritten?.length ?? 0);
 }
 
+/** " (transaction 1, 2; journal 3)": the booked rows a held row was compared against. */
+function heldRowComparedClause(row: CamtSkippedRow): string {
+  const parts = [
+    ...(row.duplicate_transaction_ids.length > 0 ? [`transaction ${row.duplicate_transaction_ids.join(", ")}`] : []),
+    ...((row.journal_ids?.length ?? 0) > 0 ? [`journal ${row.journal_ids!.join(", ")}`] : []),
+  ];
+  return parts.length > 0 ? ` (${parts.join("; ")})` : "";
+}
+
 interface CamtCompactInput {
   readonly mode: "DRY_RUN" | "EXECUTED";
   readonly data: CamtImportRenderData;
@@ -1082,15 +1091,18 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
       warnings.push(...cappedWarnings(code, heldRows.filter(row => row.skip_code === code).map(row => ({
         code,
         message: `${row.date} ${row.amount} held. Registry code ${wrapUntrustedOcr(row.registry_code) ?? "unknown"}, candidate client IDs: ${row.candidate_client_ids?.join(", ") || "unavailable"}. ${row.reason}`,
-      })), moreHint));
+      })), moreHint, zeroWrite ? Number.POSITIVE_INFINITY : undefined));
       continue;
     }
     const rows = heldRows.filter(row => row.skip_code === code);
     if (rows.length === 0) continue;
     // The gate's reason carries the measured balance difference: show it once.
     const detail = code === CROSS_SOURCE_BALANCE_GATE ? ` ${rows[0]!.reason}` : "";
-    const listed = CAMT_HELD_NEW_ROW_CODES.includes(code)
-      ? ` Rows: ${rows.slice(0, 3).map(row => `${row.date} ${row.direction === "DBIT" ? "-" : ""}${row.amount.toFixed(2)}${row.counterparty ? ` ${wrapUntrustedOcr(row.counterparty)}` : ""}`).join("; ")}${rows.length > 3 ? `; ${moreHint}` : "."}`
+    // A zero-write preview issues no plan to page, so every held row of every
+    // hold code is named here, with the booked rows it was compared against.
+    const shown = zeroWrite ? rows : rows.slice(0, 3);
+    const listed = zeroWrite || CAMT_HELD_NEW_ROW_CODES.includes(code)
+      ? ` Rows: ${shown.map(row => `${row.date} ${row.direction === "DBIT" ? "-" : ""}${row.amount.toFixed(2)}${row.counterparty ? ` ${wrapUntrustedOcr(row.counterparty)}` : ""}${zeroWrite ? heldRowComparedClause(row) : ""}`).join("; ")}${rows.length > shown.length ? `; ${moreHint}` : "."}`
       : "";
     warnings.push({ code, message: `${rows.length} ${camtHoldWarningText(code)}${detail}${listed}` });
   }

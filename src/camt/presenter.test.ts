@@ -523,6 +523,25 @@ describe("renderCamtImportCompact — zero-create dry run", () => {
     expect(gate).toMatch(/Rows: 2026-02-07 -\d+\.\d{2} <<UNTRUSTED_OCR_START:[0-9a-f]{32}>>\nSynthetic Payee OÜ\n/);
   });
 
+  it("names every held row of every hold code, uncapped, since no plan can be paged (live smoke 2026-12-19)", () => {
+    const ambiguous = [1, 2, 3, 4].map((index): CamtImportProjection["skipped"][number] => ({
+      date: `2026-11-2${index}`, amount: 200 + index, duplicate_transaction_ids: [14534330 + index], reason: "r",
+      skip_code: "cross_source_ambiguous", direction: "DBIT" as const,
+    }));
+    const possible = { date: "2026-12-15", amount: 100, duplicate_transaction_ids: [14645123], reason: "r", skip_code: "cross_source_possible_duplicate" as const, direction: "DBIT" as const };
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate([...ambiguous, possible]) });
+    const message = summary.warnings?.find(w => w.code === "cross_source_ambiguous")?.message ?? "";
+    for (const index of [1, 2, 3, 4]) expect(message).toContain(`2026-11-2${index} -${200 + index}.00 (transaction ${14534330 + index})`);
+    expect(message).not.toContain("date_from/date_to");
+    expect(summary.warnings?.find(w => w.code === "cross_source_possible_duplicate")?.message).toContain("2026-12-15 -100.00 (transaction 14645123)");
+
+    // With a plan to page, the listing stays capped and names no transactions.
+    const data = makeData(1);
+    const withPlan = { ...data, projection: { ...data.projection, skipped: ambiguous } };
+    const planned = renderCamtImportCompact({ mode: "DRY_RUN", data: withPlan }).summary;
+    expect(planned.warnings?.find(w => w.code === "cross_source_ambiguous")?.message).not.toContain("Rows:");
+  });
+
   it("is needs_review with a partial-legacy row", () => {
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate([
       { date: "2026-02-04", amount: 95, duplicate_transaction_ids: [], reason: "r", review_note: "partial legacy" },
