@@ -1,0 +1,15 @@
+{
+  "name": "rrsi1-b",
+  "source": "propose.mjs (opus), deterministic screen + critic allow, round 1",
+  "rationale": "Names classify as the entry mode, which could cut the recommend_workflow and search calls seen before it in the payroll runs. It also sends statement and inter-account requests to the right tools. It adds no rule exceptions, and execute_apply approval stays as stated in the rest of the description.",
+  "tools": {
+    "classify_bank_transactions": {
+      "replace": [
+        {
+          "from": "Merged unmatched-bank classification.",
+          "to": "For unmatched bank rows still needing an account, start with classify; statement files belong to process_bank_input:prepare, and invoice or inter-account matching to reconcile_bank_transactions."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "h1-ledger-lead",
+  "source": "Human edit proposed in GEAR-ANALYSIS.md section 6 (replaces the first sentence only).",
+  "tools": {
+    "reconcile_bank_transactions": {
+      "replace": [
+        { "from": "Merged bank reconciliation entry point.", "to": "For transactions already in the bank ledger, use suggest for invoice matches or inter_account_dry_run for transfers between your own accounts." }
+      ]
+    }
+  }
+}

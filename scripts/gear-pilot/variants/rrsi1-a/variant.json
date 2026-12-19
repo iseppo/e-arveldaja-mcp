@@ -1,0 +1,15 @@
+{
+  "name": "rrsi1-a",
+  "source": "propose.mjs (opus), deterministic screen + critic allow, round 1",
+  "rationale": "Keeps the tool's scope (unmatched bank rows, grouped by classify) and points statement uploads and transfer-pair requests to the tools that passed those families. This avoids misrouting without claiming any payroll booking behaviour.",
+  "tools": {
+    "classify_bank_transactions": {
+      "replace": [
+        {
+          "from": "Merged unmatched-bank classification.",
+          "to": "Groups already-imported bank transactions that remain unmatched; import statements with process_bank_input, and match invoices or own-account transfer pairs with reconcile_bank_transactions."
+        }
+      ]
+    }
+  }
+}
