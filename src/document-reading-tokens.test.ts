@@ -273,10 +273,14 @@ describe("document-reading tokens: document-level scanners", () => {
   it("T-TOK-currency-symbol: a symbol counts only next to a money amount, never doubled", () => {
     const lists = { isoCodes: ["USD"], wordLikeCodes: [], letterSymbols: [] };
     const symbols = (...lines: string[]) => currencyScan(linesOf(...lines), lists).hits.map((hit) => hit.text);
-    // A ticket's QR payload and a price heading are no foreign amount.
+    // A ticket's QR payload and a symbol in running text are no foreign amount.
     expect(symbols("QR: $$123456", "Kokku 16.00 €")).toEqual([]);
-    expect(symbols("Price ($)")).toEqual([]);
     expect(symbols("Pay with $ at the counter")).toEqual([]);
+    expect(symbols("QR: ($$)", "[$$123456]")).toEqual([]);
+    // Review 0.54.0 MINOR-3: a lone symbol in a header-like position still counts (bracketed, or the whole cell).
+    expect(symbols("Amount ($)")).toEqual(["$"]);
+    expect(symbols("Price [£]")).toEqual(["£"]);
+    expect(symbols("$")).toEqual(["$"]);
     // Real foreign amounts still count.
     expect(symbols("Total $12.00")).toEqual(["$"]);
     expect(symbols("QR: $$123456", "Total $ 12.00")).toEqual(["$"]);

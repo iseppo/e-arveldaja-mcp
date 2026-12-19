@@ -843,7 +843,8 @@ async function analyzeYearEndClose(
 ): Promise<YearEndCloseAnalysis | { error: string; details: string[] }> {
   const [accounts, { journals: allJournals }, allTransactions, allSales, allPurchases] = await Promise.all([
     api.readonly.getAccounts({ fresh }),
-    loadJournalsWithOpeningBalance(api),
+    // Drafts count (existing close entries): their postings are read past the postings store.
+    loadJournalsWithOpeningBalance(api, { fresh }),
     api.transactions.listAll(),
     api.saleInvoices.listAll(),
     api.purchaseInvoices.listAll(),

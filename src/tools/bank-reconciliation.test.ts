@@ -15,6 +15,7 @@ import { buildCamtDescriptionWithMetadata, isTrustedCamtDescriptionMetadata } fr
 import { getComparableBaseInvoiceAmount } from "../banking/reconciliation/invoice-index.js";
 import { runWithToolProfile } from "../tool-profile.js";
 import { HttpError } from "../http-client.js";
+import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { weaveFullRefIntoDescription } from "../bank-transaction-create.js";
@@ -1364,6 +1365,25 @@ describe("bank_reconciliation plan binding", () => {
     expect(res.status).toBe("partial");
   });
 
+  it("owner request: a confirm refused with HttpError 409 carries its status, code and wrapped upstream message, and audits it", async () => {
+    const { handler, api } = setupAutoConfirmTool({
+      transactions: [{ id: 1, status: "PROJECT", is_deleted: false, type: "D", amount: 100, date: "2026-03-20", clients_id: 21, ref_number: "RF1" }],
+      sales: [{ id: 11, status: "CONFIRMED", payment_status: "NOT_PAID", number: "ARV-11", clients_id: 21, gross_price: 100, bank_ref_number: "RF1" }],
+    });
+    api.transactions.confirm.mockRejectedValueOnce(new HttpError("API request failed: PATCH /transactions/1/register → 409", 409, "PATCH",
+      "/transactions/1/register", { upstream_detail: wrapUntrustedOcr("Buyer or supplier is missing"), code: "transaction_client_missing" }));
+    const handle = await issueAutoConfirmPlanHandle(handler, {});
+    mockedLogAudit.mockClear();
+    const res = parseToolPayload<ReconExactMatchPayload>((await handler({ execute: true, plan_handle: handle })).content[0]!.text);
+
+    const detail = { http_status: 409, error_code: "transaction_client_missing", upstream_detail: expect.stringContaining("Buyer or supplier is missing") };
+    expect(res.results[0]).toMatchObject({ status: "failed", failure_code: "transaction_client_missing", failure_detail: detail });
+    expect(res.errors).toEqual([expect.objectContaining({ transaction_id: 1, failure_detail: expect.objectContaining(detail) })]);
+    const audit = mockedLogAudit.mock.calls.map(([entry]) => entry).find(entry => entry.action === "CONFIRM_FAILED");
+    expect(audit).toMatchObject({ tool: "auto_confirm_exact_matches", entity_id: 1,
+      details: { failure_code: "transaction_client_missing", http_status: 409, upstream_message: "Buyer or supplier is missing" } });
+  });
+
   describe("keep_side (#11)", () => {
     const pair = (incomingDescription: string) => [
       { id: 40, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE222", clients_id: 99 },
@@ -1650,6 +1670,35 @@ describe("reconcile_inter_account_transfers", () => {
       expect(done.status).toBe("partial");
       expect(done.summary.status).toBe("partial");
       expect(done.execution.errors).toHaveLength(2);
+    });
+
+    it("owner request: an HttpError 409 thrown in prepare keeps its status, code and wrapped message on the item and the audit entry", async () => {
+      const { handler, api } = setupInterAccountTool({ transactions: oneSidedRows(), bankAccounts });
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false })).content[0]!.text);
+      const [first] = dry.one_sided.map(row => row.transaction_id);
+      const get = api.transactions.get.getMockImplementation()!;
+      api.transactions.get.mockImplementation(async (id: number) => {
+        if (id === first && api.transactions.update.mock.calls.some(([updated]: [number]) => updated === first)) {
+          throw new HttpError(`API request failed: GET /transactions/${first} → 409`, 409, "GET", `/transactions/${first}?token=secret`, {
+            upstream_detail: wrapUntrustedOcr("No such object."), upstream_not_found: true,
+          });
+        }
+        return get(id);
+      });
+      mockedLogAudit.mockClear();
+      const done = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: true, plan_handle: dry.plan_handle })).content[0]!.text);
+
+      const detail = { http_status: 409, error_code: "upstream_not_found", upstream_detail: expect.stringMatching(/UNTRUSTED_OCR_START[\s\S]*No such object\./),
+        message: `API request failed: GET /transactions/${first} → 409` };
+      expect(done.one_sided.find(row => row.transaction_id === first)).toMatchObject({ status: "failed", failure_code: "preparation_failed", failure_detail: detail });
+      expect(done.errors[0]).toMatchObject({ transaction_ids: [first], failure_code: "preparation_failed", failure_detail: detail });
+      expect(done.execution.execution_report!.command_partitions.failed).toEqual([expect.objectContaining({ code: "preparation_failed", failure_detail: detail })]);
+      // The local audit log gets the same cause as plain text (no sandbox markers).
+      const audit = mockedLogAudit.mock.calls.map(([entry]) => entry).find(entry => entry.action === "PREPARE_FAILED");
+      expect(audit).toMatchObject({ tool: "reconcile_inter_account_transfers", entity_id: first,
+        details: { http_status: 409, error_code: "upstream_not_found", upstream_message: "No such object." } });
+      expect(audit!.summary).toContain("HTTP 409, upstream_not_found, No such object.");
+      expect(JSON.stringify(audit)).not.toMatch(/UNTRUSTED_OCR|token=secret/);
     });
 
     it("a rejected confirm mid-batch keeps the confirmed item and marks the rest", async () => {
@@ -2958,10 +3007,35 @@ describe("reconcile_inter_account_transfers", () => {
     expect(payload.pairs[0]!.incoming_action).toBe("orphan");
     expect(payload.pairs[0]!.incoming_note).toMatch(/row 22 was retained/);
     expect(payload.errors).toHaveLength(1);
+    // Review 0.54.0 MINOR-2: recorded like a mirror delete (code, the delete's outcome and step code).
+    expect(payload.errors[0]).toMatchObject({ transaction_ids: [21, 22], code: "execution_incomplete", execution_status: "failed", failure_code: "delete_failed" });
     expect(payload.summary.error_count).toBe(1);
     // Outgoing stays confirmed — no rollback on delete failure; the journal is correct.
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
     expect(api.transactions.confirm).toHaveBeenCalledWith(21, expect.any(Array), expect.objectContaining({ autoFixClientsId: false, expectedTransaction: expect.objectContaining({contract: "bank_transaction_material_v1"}), expectedLinkedInvoices: expect.any(Object) }));
+  });
+
+  it("an indeterminate duplicate-leg delete is an error row naming the unknown outcome, never 'retained'", async () => {
+    const { handler, api } = setupInterAccountTool({
+      transactions: [
+        { id: 21, status: "PROJECT", is_deleted: false, type: "C", amount: 300, date: "2026-03-21", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432" },
+        camtSigned({ id: 22, status: "PROJECT", is_deleted: false, type: "D", description: "[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]", amount: 300, date: "2026-03-21", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678" }),
+      ],
+      bankAccounts,
+    });
+    api.transactions.delete.mockRejectedValueOnce(new MutationIndeterminateError({
+      operation: "delete", entity: "transaction", businessKey: "transaction:22", affectedCaches: [],
+      cause: new Error("socket hang up"), nextAction: "Re-read transaction 22",
+    }));
+
+    const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+
+    expect(payload.pairs[0]!.incoming_action).toBe("orphan");
+    expect(payload.pairs[0]!.incoming_note).toMatch(/outcome of deleting row 22 is unknown/);
+    expect(payload.errors).toEqual([expect.objectContaining({
+      transaction_ids: [21, 22], code: "execution_incomplete", execution_status: "indeterminate", failure_code: "mutation_outcome_unknown",
+    })]);
+    expect(payload.summary.status).toBe("partial");
   });
 
   it("does not double-match a transaction", async () => {

@@ -667,8 +667,9 @@ export function currencyScan(lines: ReadonlyArray<TokenLine>, lists: CurrencySca
   for (const line of lines) {
     if (line.text.includes("\u20AC")) eurStated = true;
     const tokens = lineTokens(line);
-    // A symbol counts only within 2 words of a number in its cell (its own word included: `$12`, `US$ 5`,
-    // `12,00 £`). A run of the same symbol (`$$123456`, a ticket's QR payload) is never a price.
+    // A symbol counts within 2 words of a number in its cell (its own word included: `$12`, `US$ 5`,
+    // `12,00 £`), or alone in a header-like position: the whole bracketed word (`Amount ($)`, `Price [£]`)
+    // or the whole cell. A run of the same symbol (`$$123456`, a ticket's QR payload) is never a price.
     for (const match of line.text.matchAll(/\p{Sc}/gu)) {
       const symbol = match[0];
       const at = match.index!;
@@ -679,7 +680,8 @@ export function currencyScan(lines: ReadonlyArray<TokenLine>, lists: CurrencySca
       const wordIndex = inCell.indexOf(word);
       const nearNumber = inCell.some((candidate, index) =>
         Math.abs(index - wordIndex) <= 2 && NUMBER_CORE_RE.test(wordCore(candidate).core));
-      if (nearNumber) hits.push({ line: line.id, kind: "symbol", text: symbol });
+      const header = /^(?:\(\p{Sc}\)|\[\p{Sc}\])$/u.test(word.text) || tokens.cells.find((cell) => cell.index === word.cell)?.text.trim() === symbol;
+      if (nearNumber || header) hits.push({ line: line.id, kind: "symbol", text: symbol });
     }
     for (const cell of tokens.cells) {
       const inCell = tokens.words.filter((word) => word.cell === cell.index);

@@ -1144,13 +1144,14 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // Two concurrent executions must not spend the same § 157 headroom: hold
       // one per-connection lock from the fresh ledger read through the create
       // (lock order: this per-connection lock, then createJournalOnce's per-key lock).
-      const checkAndBook = async () => {
+      const checkAndBook = async (fresh = false) => {
         // Preload journals once for the duplicate pre-check and both legality
         // checks. Load API journals including INITIAL exactly once here;
         // both checks compute account-level equity with no
         // client filter, so the opening balance correctly feeds the lg1 ceiling
         // and the lg 3 net-assets floor.
-        const { opening, journals: allJournals } = await loadJournalsWithOpeningBalance(api);
+        // Execute reads drafts (commitments, pre-report drafts) past the postings store.
+        const { opening, journals: allJournals } = await loadJournalsWithOpeningBalance(api, { fresh });
 
         // e-arveldaja's own close titles name the financial year. They are read
         // for a HOLD only; no amount is ever derived from a closing journal.
@@ -1709,7 +1710,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       }
       return withBookingKeyLock(lockScope, { ns: "DIV", id: "__headroom__" }, async () => {
         api.journals.invalidateListCache();
-        return checkAndBook();
+        return checkAndBook(true);
       });
     }
   );

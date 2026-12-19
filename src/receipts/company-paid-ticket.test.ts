@@ -59,6 +59,60 @@ describe("companyPaidTicketDecision", () => {
   });
 });
 
+describe("companyPaidTicketDecision: a row another live invoice may already claim (review 0.54.0 MAJOR-1)", () => {
+  const earlier = (overrides: Partial<PurchaseInvoice> = {}) => ({
+    id: 30, clients_id: 7, status: "PROJECT", number: "T-1", create_date: "2026-11-24", gross_price: 14.4, cl_currencies_id: "EUR",
+    payment_status: "NOT_PAID", ...overrides,
+  }) as PurchaseInvoice;
+  const withEarlier = (...invoices: PurchaseInvoice[]) => ({ purchaseInvoices: [...HISTORY, ...invoices], invoiceNumber: "T-2" });
+
+  it("an unpaid same-supplier invoice of the same gross dated within the window of the row claims it", () => {
+    expect(decide([row(41)], withEarlier(earlier()))).toEqual({ kind: "claimed", transaction_id: 41, invoice_ids: [30] });
+    // Also when it is paid but linked to this row.
+    expect(decide([row(41)], withEarlier(earlier({ payment_status: "PAID", transactions: [41] }))).kind).toBe("claimed");
+  });
+
+  it("no claim from a paid invoice, another gross, currency or supplier, an invoice outside the window, an invalidated one or the ticket itself", () => {
+    for (const other of [
+      earlier({ payment_status: "PAID" }), earlier({ gross_price: 14.5 }), earlier({ cl_currencies_id: "USD" }), earlier({ clients_id: 8 }),
+      earlier({ create_date: "2026-11-23" }), earlier({ status: "INVALIDATED" }), earlier({ is_deleted: true }), earlier({ number: "t 2" }),
+    ]) {
+      expect(decide([row(41)], withEarlier(other)).kind).toBe("company_paid");
+    }
+  });
+
+  it("a row naming an identifier printed on this ticket is this ticket's own, never claimed", () => {
+    const linkRow = row(41, { bank_account_name: null, description: `2612009999${OUT}` });
+    expect(decide([linkRow], { ...withEarlier(earlier()), documentText: "Ostukorvi nr: 2612009999" }).kind).toBe("company_paid");
+  });
+});
+
+describe("companyPaidTicketDecision: party identifiers never tie a row to one ticket (review 0.54.0 MINOR-4)", () => {
+  const linkRow = (description: string) => row(41, { bank_account_name: "Muu Saaja", description: `${description}${OUT}` });
+  it("a registry code, VAT number, IBAN, personal code or phone number printed on the ticket does not name it", () => {
+    const cases: Array<[string, string]> = [
+      ["Reg. kood 10000001", "10000001"],
+      ["KMKR EE100000005", "EE100000005"],
+      ["IBAN EE382200221020145685", "EE382200221020145685"],
+      ["Reisija isikukood 37605030299", "37605030299"],
+      ["Info +372 5551234567", "5551234567"],
+      ["Tel: 6731234567", "6731234567"],
+      ["Klienditugi 3725551234", "3725551234"],
+    ];
+    for (const [documentText, description] of cases) {
+      expect(decide([linkRow(description)], { documentText }).kind, documentText).toBe("no_evidence");
+    }
+  });
+
+  it("basket and ticket numbers still match (live: basket 261201241979, ticket 261201694495)", () => {
+    const documentText = "Pileti nr 261201694495\nOstukorvi nr 261201241979\nReg. kood 10000001";
+    expect(decide([linkRow("261201241979")], { documentText }).kind).toBe("company_paid");
+    expect(decide([linkRow("261201694495")], { documentText }).kind).toBe("company_paid");
+    // An 11-digit number without a valid personal-code check digit stays an identifier.
+    expect(decide([linkRow("37605030298")], { documentText: "Tellimus 37605030298" }).kind).toBe("company_paid");
+  });
+});
+
 describe("isPayerlessTravelTicket", () => {
   it("a ticket with no invoice word and no payment line", () => {
     expect(isPayerlessTravelTicket("Pileti nr 2612000001\nReisija nimi: Näidis\nSumma: 14,40 EUR", "pilet.pdf")).toBe(true);

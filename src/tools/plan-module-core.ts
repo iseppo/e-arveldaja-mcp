@@ -2,6 +2,7 @@ import {
   runPlanCommands,
   type MutateCommandResult,
   type PlanExecutionReport,
+  type PlanFailureDetail,
   type PrepareCommandResult,
 } from "../plan-execution.js";
 import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js";
@@ -75,8 +76,10 @@ export interface PlanExecutionCommandSpec {
  */
 export async function executePlanCommandSpecs(
   commands: readonly PlanExecutionCommandSpec[],
+  options: { describeFailure?: (error: unknown) => PlanFailureDetail | undefined } = {},
 ): Promise<PlanExecutionReport> {
   return runPlanCommands({
+    ...(options.describeFailure ? { describeFailure: options.describeFailure } : {}),
     commands: commands.map(command => ({
       id: command.id,
       category: command.category,

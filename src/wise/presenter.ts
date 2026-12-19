@@ -90,7 +90,7 @@ export type WiseImportResultRow = Omit<WiseCreatedEntry, "description" | "source
 };
 
 const WISE_CLIENT_AMBIGUOUS_MESSAGE =
-  "Several clients have exactly this counterparty name, so the row is created without a client. It cannot be confirmed until it has one: pass clients_id when confirming (or set it on the transaction first).";
+  "Several clients have exactly this counterparty name (for a Wise fee or interest row: several Wise clients, and earlier Wise fee rows do not show which one is used), so the row is created without a client. It cannot be confirmed until it has one: pass clients_id when confirming (or set it on the transaction first).";
 
 /** A skipped / errored row with its reason sandbox-wrapped (kind and record_id stay internal). */
 export type WiseImportSkippedRow = Omit<WiseSkippedEntry, "kind" | "record_id" | "reviewed_draft_conflict_id" | "failed_step">;

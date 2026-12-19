@@ -59,11 +59,16 @@ export class JournalsApi extends BaseResource<Journal> {
    * only new or changed journals are fetched one by one.
    * `range`: only journals whose effective_date lies in it (filtered
    * server-side by `/journals`); callers filter again by date.
+   * `fresh`: re-read the list and GET every journal without postings, past both
+   * caches. A draft's postings can be edited outside this process without
+   * changing its list row, so draft-reading checks ask for this; the fetched
+   * journals still refresh the postings store.
    */
-  async listAllWithPostings(range?: { start_date: string; end_date: string }): Promise<Journal[]> {
+  async listAllWithPostings(range?: { start_date: string; end_date: string }, options: { fresh?: boolean } = {}): Promise<Journal[]> {
     const cacheKey = this.cacheKey(range === undefined
       ? `${this.basePath}:allWithPostings`
       : `${this.basePath}:allWithPostings:${range.start_date}:${range.end_date}`);
+    if (options.fresh) this.invalidateListCache();
     const cached = cache.get<Journal[]>(cacheKey);
     if (cached) return cached;
 
@@ -77,7 +82,7 @@ export class JournalsApi extends BaseResource<Journal> {
       const journal = all[i]!;
       if (!journal.postings || journal.postings.length === 0) {
         if (journal.id == null) continue;
-        const known = cachedJournalWithPostings(namespace, journal);
+        const known = options.fresh ? undefined : cachedJournalWithPostings(namespace, journal);
         if (known) all[i] = known;
         else fetchIndices.push(i);
       }

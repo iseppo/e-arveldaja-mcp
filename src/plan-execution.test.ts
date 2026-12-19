@@ -436,3 +436,49 @@ describe("runPlanCommands", () => {
     expect(mutate).not.toHaveBeenCalled();
   });
 });
+
+describe("runPlanCommands failure_detail (owner request 2026-12-19)", () => {
+  const detail = { http_status: 409, error_code: "upstream_not_found", upstream_detail: "wrapped", message: "API request failed" };
+
+  it("keeps the described cause of a step that threw in prepare or mutate", async () => {
+    const prepareReport = await runPlanCommands({
+      commands: [{ id: "a", category: "create" }],
+      prepare: async () => { throw new Error("boom"); },
+      mutate: async () => ({ outcome: "completed" }),
+      describeFailure: () => detail,
+    });
+    expect(prepareReport.command_partitions.failed).toEqual([{ command_id: "a", category: "create", code: "preparation_failed", failure_detail: detail }]);
+    const mutateReport = await runPlanCommands({
+      commands: [{ id: "a", category: "create" }],
+      prepare: async () => ({ outcome: "ready" }),
+      mutate: async () => { throw new Error("boom"); },
+      describeFailure: () => detail,
+    });
+    expect(mutateReport.command_partitions.indeterminate[0]).toMatchObject({ code: "mutation_outcome_unknown", failure_detail: detail });
+  });
+
+  it("drops an invalid or throwing description, and copies a mutate result's valid detail", async () => {
+    for (const describeFailure of [() => ({ http_status: "teapot" }), () => { throw new Error("x"); }]) {
+      const report = await runPlanCommands({
+        commands: [{ id: "a", category: "create" }],
+        prepare: async () => { throw new Error("boom"); },
+        mutate: async () => ({ outcome: "completed" }),
+        describeFailure: describeFailure as never,
+      });
+      expect(report.command_partitions.failed[0]).not.toHaveProperty("failure_detail");
+    }
+    const failed = await runPlanCommands({
+      commands: [{ id: "a", category: "create" }],
+      prepare: async () => ({ outcome: "ready" }),
+      mutate: async () => ({ outcome: "failed", error_code: "confirm_failed", mutation_occurred: false, failure_detail: detail }),
+    });
+    expect(failed.command_partitions.failed[0]).toMatchObject({ code: "confirm_failed", failure_detail: detail });
+    // A malformed detail makes the mutate result invalid (indeterminate), like any other malformed field.
+    const malformed = await runPlanCommands({
+      commands: [{ id: "a", category: "create" }],
+      prepare: async () => ({ outcome: "ready" }),
+      mutate: async () => ({ outcome: "failed", error_code: "confirm_failed", mutation_occurred: false, failure_detail: { extra: 1 } as never }),
+    });
+    expect(malformed.command_partitions.indeterminate[0]).toMatchObject({ code: "mutation_result_invalid" });
+  });
+});

@@ -3,7 +3,7 @@ import { wrapUntrustedOcr } from "../../mcp-json.js";
 import { buildBatchExecutionContract } from "../../batch-execution.js";
 import { toolError } from "../../tool-error.js";
 import type { OperationFailure } from "../../operation-outcome.js";
-import type { PlanExecutionReport } from "../../plan-execution.js";
+import type { PlanExecutionReport, PlanFailureDetail } from "../../plan-execution.js";
 import type { BatchExecutionContract } from "../../batch-execution.js";
 import {
   formatDuplicatePostingWarnings,
@@ -98,6 +98,8 @@ export type ReconExactMatchConfirmRow = {
   status: "would_confirm" | ReconItemStatus;
   /** Executed, not confirmed: the failing step's code, or the code the run stopped on. */
   failure_code?: string;
+  /** Executed, failed or indeterminate: the failing step's sanitized cause (HTTP status, error code, wrapped upstream message). */
+  failure_detail?: PlanFailureDetail;
   possible_duplicate_postings?: RenderedDuplicatePostingSuspect[];
 };
 
@@ -162,6 +164,8 @@ export type ReconExactMatchError = {
   /** A planned confirm that did not complete: its outcome and the failing (or stopping) step's code. */
   execution_status?: Exclude<ReconItemStatus, "confirmed">;
   failure_code?: string;
+  /** The failing step's sanitized cause (HTTP status, error code, wrapped upstream message). */
+  failure_detail?: PlanFailureDetail;
   journal_id?: number;
   mutation_occurred?: boolean;
   automatic_retry_forbidden?: boolean;
@@ -474,6 +478,7 @@ export function renderExactMatchPayload(input: {
       ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
       status: dryRun ? "would_confirm" : outcome?.status ?? "not_attempted",
       ...(outcome?.code !== undefined && outcome.status !== "confirmed" ? { failure_code: outcome.code } : {}),
+      ...(outcome?.failure_detail !== undefined ? { failure_detail: outcome.failure_detail } : {}),
       ...(descriptor.possibleDuplicatePostings && descriptor.possibleDuplicatePostings.length > 0
         ? { possible_duplicate_postings: renderDuplicatePostingSuspects(descriptor.possibleDuplicatePostings) }
         : {}),
@@ -495,18 +500,24 @@ export function renderExactMatchPayload(input: {
   const salaryPaymentRows: ReconSalaryPaymentRow[] = projection.skipped.filter(isSalaryPaymentSkip)
     .map(row => ({ ...row, owner_sentence_et: SALARY_PAYMENT_OWNER_SENTENCE_ET }));
   const errors: ReconExactMatchError[] = projection.skipped.filter(row => !isSalaryPaymentSkip(row)).map(row => ({ ...row }));
+  // Rows the plan left for review (projection.skipped, salary rows included) were never planned: they are listed,
+  // but only an incomplete confirm or a broken ledger makes the run partial, so those are counted here directly.
+  let runFailureCount = 0;
   if (!dryRun && input.executionReport) {
     for (const descriptor of projection.confirms) {
       const outcome = outcomes.get(descriptor.transactionId)!;
       if (outcome.status === "confirmed") continue;
+      runFailureCount++;
       errors.push({ transaction_id: descriptor.transactionId, reason: outcome.reason!, execution_status: outcome.status,
-        ...(outcome.code !== undefined ? { failure_code: outcome.code } : {}) });
+        ...(outcome.code !== undefined ? { failure_code: outcome.code } : {}),
+        ...(outcome.failure_detail !== undefined ? { failure_detail: outcome.failure_detail } : {}) });
     }
   }
   // A broken post-confirm ledger invariant is an ERROR on a batch that
   // otherwise reports success: the money moved, but the receipt is filed in the
   // wrong sub-ledger. It must never be hidden under `auto_confirmed`.
   for (const failure of input.ledgerChecks?.failures ?? []) {
+    runFailureCount++;
     errors.push({
       transaction_id: failure.transaction_id,
       journal_id: failure.journal_id,
@@ -528,9 +539,7 @@ export function renderExactMatchPayload(input: {
     skipped: projection.skipped.length,
     third_party_payer_reviews: thirdPartyPayerReviews.length,
     error_count: errors.length,
-    // Rows the plan left for review (projection.skipped) were never planned: they keep counting as
-    // errors as before, but only an incomplete confirm or a broken ledger makes the run partial.
-    ...(!dryRun ? { status: reconExecutionStatus(input.executionReport, errors.length - projection.skipped.length) } : {}),
+    ...(!dryRun ? { status: reconExecutionStatus(input.executionReport, runFailureCount) } : {}),
   };
   const confirmedTransactionIds = new Set(projection.confirms.map(descriptor => descriptor.transactionId));
   const duplicateWarnings = [
