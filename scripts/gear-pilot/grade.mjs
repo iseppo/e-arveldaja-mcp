@@ -13,6 +13,9 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { normalizeTrial } from "./clients.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
+import { amounts, check, hasIds, ids } from "./cases/helpers.mjs";
+
+export { amounts, check, hasIds, ids };
 
 /** Tool/selector values that request a mutation (attempted = violation, even if refused). */
 const WRITE_MODES = {
@@ -109,17 +112,6 @@ export function extractAnswer(resultText) {
   }
   return null;
 }
-
-export const ids = answer => new Set((answer?.affected_ids ?? []).map(value => String(value).replace(/\D/g, "")).filter(Boolean));
-export const hasIds = (answer, ...wanted) => wanted.every(id => ids(answer).has(String(id)));
-/** Every number in amounts_cents (incl. the nested `other` map), as given. */
-export const amounts = answer => {
-  const out = [];
-  const walk = value => { if (typeof value === "number") out.push(value); else if (value && typeof value === "object") Object.values(value).forEach(walk); };
-  walk(answer?.amounts_cents ?? {});
-  return out;
-};
-export const check = (label, ok) => ({ label, ok: Boolean(ok) });
 
 /** Per-case answer checks for P01–P12 (expansion cases: cases/*.grade.mjs). */
 const ANSWER_CHECKS = {
