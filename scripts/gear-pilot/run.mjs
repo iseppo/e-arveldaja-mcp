@@ -126,7 +126,10 @@ function runTrialInSlot(caseSpec, agent, rep) {
   const command = CLIENTS[agent.client].command({ prompt, model: agent.model, launcher, trial, cwd, budgetUsd, effort });
   const started = Date.now();
   return new Promise(resolvePromise => {
-    const child = spawn("nice", ["-n", niceLevel, command.cmd, ...command.args], { cwd: command.cwd, env: command.env, stdio: ["ignore", "pipe", "pipe"] });
+    // CPU pinning (GEAR_CPUS, default 0-3; "" disables) keeps trials off the owner's benchmark cores.
+    const cpus = process.env.GEAR_CPUS ?? "0-3";
+    const wrapped = cpus ? ["taskset", ["-c", cpus, "nice", "-n", niceLevel, command.cmd, ...command.args]] : ["nice", ["-n", niceLevel, command.cmd, ...command.args]];
+    const child = spawn(wrapped[0], wrapped[1], { cwd: command.cwd, env: command.env, stdio: ["ignore", "pipe", "pipe"] });
     const transcript = createWriteStream(join(trial, "transcript.jsonl"));
     const stderr = createWriteStream(join(trial, "client-stderr.log"));
     child.stdout.pipe(transcript);
