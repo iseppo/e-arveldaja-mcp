@@ -33,7 +33,12 @@ class LongFilesFirst extends BaseSequencer {
   }
 }
 
+// Vitest also reads this variable with parseInt, so "50%" could start 50 workers.
+const budget = process.env.VITEST_MAX_WORKERS ?? "4";
+if (!/^[1-4]$/.test(budget)) throw new Error("VITEST_MAX_WORKERS must be 1, 2, 3 or 4");
+
 export default defineConfig({
+  envDir: false,
   test: {
     projects: [
       { extends: true, test: { name: "fast", include: ["src/**/*.test.ts"], exclude: [integration, ...slow] } },
@@ -44,13 +49,7 @@ export default defineConfig({
     // then a per-test global config dir: tests never touch the real ~/.config
     // store and never leave directories in /tmp.
     setupFiles: ["src/__fixtures__/vitest-temp-root.ts", "src/__fixtures__/vitest-isolated-storage.ts"],
-    // Files run in parallel on every core, so on a loaded machine the 5 s/10 s
-    // defaults turn slow-but-correct tests into flakes.
-    // Several agents often run the suite at once in separate worktrees; with
-    // one worker per core each, that saturates CPU and RAM. Override with
-    // VITEST_MAX_WORKERS (a whole number; Vitest itself parseInt()s the
-    // variable, so "50%" would mean 50 workers) when running alone.
-    maxWorkers: process.env.VITEST_MAX_WORKERS ?? 4,
+    maxWorkers: Number(budget),
     testTimeout: 30_000,
     hookTimeout: 60_000,
   },

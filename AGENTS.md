@@ -28,7 +28,11 @@ Do not treat `/home/seppo/Dokumendid/e_arveldaja` as the repo root for git, test
 
 ## Verification
 
-For normal code changes, run:
+Local and agent lanes run targeted files or `VITEST_MAX_WORKERS=2 npm run test:fast`.
+Use 1–2 workers per lane and at most four across concurrent lanes. Use
+`VITEST_MAX_WORKERS=1 npm test -- src/scenario/movement-coverage.test.ts`
+for a focused slow file. Run the full suite once after merge (four workers by default).
+For normal code changes, the combined checks are
 
 ```bash
 npm test

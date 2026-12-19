@@ -1094,8 +1094,14 @@ presenter/tool module) in the same commit, so producer types appear where output
 
 Before splitting a test file, reduce its existing `ANY` and `UNTYPED_PAYLOAD` counts where nonzero. Extracted files must need zero new allowances.
 
-Unit tests use **vitest**:
+Unit tests use **vitest**. Local and agent lanes run targeted files or `test:fast`
+with 1–2 workers each (four total across lanes). Run the full suite once after merge.
+Set `VITEST_MAX_WORKERS` to an integer from 1 to 4. The default is 4.
 ```bash
+VITEST_MAX_WORKERS=1 npm test -- src/scenario/movement-coverage.test.ts
+VITEST_MAX_WORKERS=2 npm run test:fast
+npm run test:slow         # all slow files
+npm run test:manifest     # verify disjoint, complete unit discovery
 npm run test              # vitest run (all unit tests)
 npm run test:watch        # vitest in watch mode
 ```
