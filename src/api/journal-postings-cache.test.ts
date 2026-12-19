@@ -5,6 +5,7 @@ import { clearConnectionCaches, clearRuntimeCaches } from "../cache-control.js";
 import type { Journal } from "../types/api.js";
 import { cachedJournalWithPostings, rememberJournalWithPostings } from "./journal-postings-cache.js";
 import { cache } from "./resource-cache.js";
+import { loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -127,6 +128,24 @@ describe("journal postings cache (item 8)", () => {
     journals = await api.journals.listAllWithPostings();
     expect(journals.find(journal => journal.id === seeded.id)!.postings[0]!.amount).toBe(55);
     expect(gets.journalById - before).toBe(SEEDED_JOURNALS + 1);
+  });
+
+  it("a fresh read bypasses the postings store: a draft edited elsewhere with an unchanged list row (review 0.54.0 MINOR-1)", async () => {
+    const { ledger, gets } = ledgerWithJournals();
+    const api = ledger.api;
+    await api.journals.listAllWithPostings();
+    const draft = ledger.journals.get(ledger.seeded.journals[0]!)!;
+    draft.postings[0]!.amount = 42;
+    api.journals.invalidateListCache();
+    // A cached read keeps the stored postings (the list row did not change) ...
+    expect((await api.journals.listAllWithPostings()).find(journal => journal.id === draft.id)!.postings[0]!.amount).toBe(1);
+    // ... a fresh read GETs every journal again and sees the edit, also through the opening-balance loader.
+    const before = gets.journalById;
+    expect((await api.journals.listAllWithPostings(undefined, { fresh: true })).find(journal => journal.id === draft.id)!.postings[0]!.amount).toBe(42);
+    expect(gets.journalById - before).toBe(SEEDED_JOURNALS);
+    draft.postings[0]!.amount = 43;
+    const { journals } = await loadJournalsWithOpeningBalance(api as never, { fresh: true });
+    expect(journals.find(journal => journal.id === draft.id)!.postings[0]!.amount).toBe(43);
   });
 
   it("clear_cache and a connection switch drop the postings", async () => {

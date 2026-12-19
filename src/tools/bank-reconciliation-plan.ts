@@ -2,7 +2,7 @@ import {
   type PlanExecutionCommandSpec,
   type PlanReviewCommand,
 } from "./plan-module-core.js";
-import type { PlanExecutionReport } from "../plan-execution.js";
+import type { PlanExecutionReport, PlanFailureDetail } from "../plan-execution.js";
 
 // The plan domain string that binds a reviewed reconciliation dry run to its
 // execute. Both the exact-invoice-match confirm path and the inter-account
@@ -46,6 +46,8 @@ export interface ReconItemOutcome {
   readonly code?: string;
   /** Plain reason, set for every status but confirmed. */
   readonly reason?: string;
+  /** failed / indeterminate: the failing step's sanitized cause (HTTP status, error code, wrapped upstream message). */
+  readonly failure_detail?: PlanFailureDetail;
 }
 
 /**
@@ -62,13 +64,15 @@ export function reconItemOutcome(report: PlanExecutionReport, transactionId: num
     if (failed) {
       const code = failed.code ?? "failed";
       return { status: "failed", code,
-        reason: `Transaction ${transactionId} was not booked: step ${failed.command_id} failed (${code}). It is still unconfirmed; run a fresh dry run before retrying.` };
+        reason: `Transaction ${transactionId} was not booked: step ${failed.command_id} failed (${code}). It is still unconfirmed; run a fresh dry run before retrying.`,
+        ...(failed.failure_detail ? { failure_detail: failed.failure_detail } : {}) };
     }
     const unknown = partitions.indeterminate.find(item => item.command_id === id);
     if (unknown) {
       const code = unknown.code ?? "mutation_outcome_unknown";
       return { status: "indeterminate", code,
-        reason: `Transaction ${transactionId}: the outcome of step ${unknown.command_id} is unknown (${code}). Re-read the transaction and its journals before anything else; do not retry automatically.` };
+        reason: `Transaction ${transactionId}: the outcome of step ${unknown.command_id} is unknown (${code}). Re-read the transaction and its journals before anything else; do not retry automatically.`,
+        ...(unknown.failure_detail ? { failure_detail: unknown.failure_detail } : {}) };
     }
   }
   const stop = report.stop_reason;

@@ -299,11 +299,19 @@ const BatchAuditReferenceSchema = z.strictObject({
   note: z.string(),
 });
 
+const PlanFailureDetailSchema = z.strictObject({
+  http_status: z.union([z.number(), z.literal("network")]).optional(),
+  error_code: z.string().optional(),
+  upstream_detail: z.string().optional(),
+  message: z.string().optional(),
+});
+
 const CommandPartitionItemSchema = z.strictObject({
   command_id: z.string(),
   category: z.string(),
   code: z.string().optional(),
   mutation_occurred: z.boolean().optional(),
+  failure_detail: PlanFailureDetailSchema.optional(),
 });
 
 const CommandPartitionsSchema = z.strictObject({
@@ -835,6 +843,7 @@ const ReconExactMatchConfirmRowSchema = z.strictObject({
   fx_difference: RenderedFxDifferenceSchema.optional(),
   status: z.enum(["would_confirm", "confirmed", "failed", "indeterminate", "not_attempted"]),
   failure_code: z.string().optional(),
+  failure_detail: PlanFailureDetailSchema.optional(),
   possible_duplicate_postings: z.array(RenderedDuplicatePostingSuspectSchema).optional(),
 });
 
@@ -851,6 +860,7 @@ const ReconExactMatchErrorSchema = z.strictObject({
   reason: z.string(),
   execution_status: z.enum(["failed", "indeterminate", "not_attempted"]).optional(),
   failure_code: z.string().optional(),
+  failure_detail: PlanFailureDetailSchema.optional(),
   journal_id: z.number().optional(),
   mutation_occurred: z.boolean().optional(),
   automatic_retry_forbidden: z.boolean().optional(),
@@ -955,6 +965,7 @@ const ReconInterAccountSummarySchema = z.strictObject({
 const ReconInterAccountPairSchema = z.strictObject({
   status: z.string(),
   failure_code: z.string().optional(),
+  failure_detail: PlanFailureDetailSchema.optional(),
   amount: z.number(),
   match_reasons: z.array(z.string()),
   registration_journal_id: z.number().optional(),
@@ -991,6 +1002,7 @@ const AmbiguousPairResultSchema = z.strictObject({
 const ReconInterAccountOneSidedSchema = z.strictObject({
   status: z.string(),
   failure_code: z.string().optional(),
+  failure_detail: PlanFailureDetailSchema.optional(),
   date: z.string(),
   amount: z.number(),
   currency: z.string(),
@@ -1066,6 +1078,7 @@ const InterAccountErrorRowSchema = z.strictObject({
   reason: z.string(),
   execution_status: z.enum(["failed", "indeterminate", "not_attempted"]).optional(),
   failure_code: z.string().optional(),
+  failure_detail: PlanFailureDetailSchema.optional(),
   account_number: z.string().optional(),
   upstream_detail: z.string().optional(),
 });

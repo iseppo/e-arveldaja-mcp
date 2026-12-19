@@ -30,16 +30,32 @@ export interface KnownObjectResult {
   readonly outcome: KnownObjectOutcome;
 }
 
+/**
+ * The sanitized cause of a failed step, for the operator: HTTP status, a stable
+ * error code, the upstream message (already sandbox-wrapped by the caller) and
+ * the error's own top line. Never credentials or URLs.
+ */
+export interface PlanFailureDetail {
+  readonly http_status?: number | "network";
+  readonly error_code?: string;
+  readonly upstream_detail?: string;
+  readonly message?: string;
+}
+
 export type MutateCommandResult =
   | { readonly outcome: "completed"; readonly known_objects?: readonly KnownObjectResult[] }
-  | { readonly outcome: "failed"; readonly error_code: string; readonly mutation_occurred: boolean; readonly known_objects?: readonly KnownObjectResult[] }
-  | { readonly outcome: "indeterminate"; readonly error_code: string; readonly known_objects?: readonly KnownObjectResult[] };
+  | { readonly outcome: "failed"; readonly error_code: string; readonly mutation_occurred: boolean; readonly known_objects?: readonly KnownObjectResult[];
+      readonly failure_detail?: PlanFailureDetail }
+  | { readonly outcome: "indeterminate"; readonly error_code: string; readonly known_objects?: readonly KnownObjectResult[];
+      readonly failure_detail?: PlanFailureDetail };
 
 export interface CommandPartitionItem {
   readonly command_id: string;
   readonly category: string;
   readonly code?: string;
   readonly mutation_occurred?: boolean;
+  /** A failed or indeterminate step's sanitized cause, when the step reported one. */
+  readonly failure_detail?: PlanFailureDetail;
 }
 
 export interface KnownObjectId extends KnownObjectResult {
@@ -187,6 +203,28 @@ function validateKnownObjects(value: unknown): readonly KnownObjectResult[] | un
   return Object.freeze(output);
 }
 
+const FAILURE_DETAIL_TEXT_MAX = 2_000;
+
+function validateFailureDetail(value: unknown): PlanFailureDetail | undefined {
+  const record = plainDataRecord(value);
+  if (!record) return undefined;
+  const text = (field: unknown) => typeof field === "string" && field.length <= FAILURE_DETAIL_TEXT_MAX;
+  const valid = Object.keys(record).every(key => ["http_status", "error_code", "upstream_detail", "message"].includes(key)) &&
+    (record.http_status === undefined || record.http_status === "network" ||
+      (typeof record.http_status === "number" && Number.isSafeInteger(record.http_status))) &&
+    (record.error_code === undefined || isCode(record.error_code)) &&
+    (record.upstream_detail === undefined || text(record.upstream_detail)) &&
+    (record.message === undefined || text(record.message));
+  return valid ? Object.freeze({ ...record }) as PlanFailureDetail : undefined;
+}
+
+/** The optional `failure_detail` of a mutate result: absent, or a valid detail (else the result is invalid). */
+function mutationFailureDetail(record: Record<string, unknown>): { ok: boolean; detail?: PlanFailureDetail } {
+  if (record.failure_detail === undefined) return { ok: true };
+  const detail = validateFailureDetail(record.failure_detail);
+  return detail ? { ok: true, detail } : { ok: false };
+}
+
 function validateMutation(value: unknown): MutateCommandResult | undefined {
   const record = plainDataRecord(value);
   if (!record || typeof record.outcome !== "string") return undefined;
@@ -196,19 +234,21 @@ function validateMutation(value: unknown): MutateCommandResult | undefined {
     if (!knownObjects) return undefined;
     return Object.freeze({ outcome: "completed", ...(knownObjects.length ? { known_objects: knownObjects } : {}) });
   }
-  if (record.outcome === "failed" && keys.every(key => ["outcome", "error_code", "mutation_occurred", "known_objects"].includes(key)) &&
+  if (record.outcome === "failed" && keys.every(key => ["outcome", "error_code", "mutation_occurred", "known_objects", "failure_detail"].includes(key)) &&
     keys.length >= 3 && isCode(record.error_code) && typeof record.mutation_occurred === "boolean") {
     const knownObjects = validateKnownObjects(record.known_objects);
-    if (!knownObjects || (knownObjects.length > 0 && record.mutation_occurred !== true)) return undefined;
+    const detail = mutationFailureDetail(record);
+    if (!knownObjects || !detail.ok || (knownObjects.length > 0 && record.mutation_occurred !== true)) return undefined;
     return Object.freeze({ outcome: "failed", error_code: record.error_code, mutation_occurred: record.mutation_occurred,
-      ...(knownObjects.length ? { known_objects: knownObjects } : {}) });
+      ...(knownObjects.length ? { known_objects: knownObjects } : {}), ...(detail.detail ? { failure_detail: detail.detail } : {}) });
   }
-  if (record.outcome === "indeterminate" && keys.every(key => ["outcome", "error_code", "known_objects"].includes(key)) &&
+  if (record.outcome === "indeterminate" && keys.every(key => ["outcome", "error_code", "known_objects", "failure_detail"].includes(key)) &&
     keys.length >= 2 && isCode(record.error_code)) {
     const knownObjects = validateKnownObjects(record.known_objects);
-    if (!knownObjects) return undefined;
+    const detail = mutationFailureDetail(record);
+    if (!knownObjects || !detail.ok) return undefined;
     return Object.freeze({ outcome: "indeterminate", error_code: record.error_code,
-      ...(knownObjects.length ? { known_objects: knownObjects } : {}) });
+      ...(knownObjects.length ? { known_objects: knownObjects } : {}), ...(detail.detail ? { failure_detail: detail.detail } : {}) });
   }
   return undefined;
 }
@@ -260,7 +300,18 @@ export async function runPlanCommands<TCommand extends PlanExecutionCommand>(opt
   readonly commands: readonly TCommand[];
   readonly prepare: (command: TCommand, index: number) => Promise<PrepareCommandResult>;
   readonly mutate: (command: TCommand, index: number) => Promise<MutateCommandResult>;
+  /** The sanitized cause of a step that threw, kept on its failed/indeterminate item (invalid details are dropped). */
+  readonly describeFailure?: (error: unknown) => PlanFailureDetail | undefined;
 }): Promise<PlanExecutionReport> {
+  const thrownDetail = (error: unknown): { failure_detail?: PlanFailureDetail } => {
+    let detail: PlanFailureDetail | undefined;
+    try {
+      detail = validateFailureDetail(options.describeFailure?.(error));
+    } catch {
+      detail = undefined;
+    }
+    return detail ? { failure_detail: detail } : {};
+  };
   const commands = validateCommands(options.commands);
   const completed: CommandPartitionItem[] = [];
   const skipped: CommandPartitionItem[] = [];
@@ -272,13 +323,15 @@ export async function runPlanCommands<TCommand extends PlanExecutionCommand>(opt
   for (let index = 0; index < commands.length; index += 1) {
     const command = commands[index]!;
     let prepared: PrepareCommandResult | undefined;
+    let prepareCause: { failure_detail?: PlanFailureDetail } = {};
     try {
       prepared = validatePrepare(await options.prepare(command, index));
-    } catch {
+    } catch (error) {
       prepared = undefined;
+      prepareCause = thrownDetail(error);
     }
     if (!prepared) {
-      failed.push(commandItem(command, { code: "preparation_failed" }));
+      failed.push(commandItem(command, { code: "preparation_failed", ...prepareCause }));
       return buildReport({ commands, completed, skipped, failed, indeterminate, knownObjectIds,
         stoppedAt: index, stopKind: "mutation_failed", stopCode: "preparation_failed", mutationMayHaveOccurred });
     }
@@ -295,8 +348,8 @@ export async function runPlanCommands<TCommand extends PlanExecutionCommand>(opt
     let mutation: MutateCommandResult | undefined;
     try {
       mutation = validateMutation(await options.mutate(command, index));
-    } catch {
-      indeterminate.push(commandItem(command, { code: "mutation_outcome_unknown" }));
+    } catch (error) {
+      indeterminate.push(commandItem(command, { code: "mutation_outcome_unknown", ...thrownDetail(error) }));
       return buildReport({ commands, completed, skipped, failed, indeterminate, knownObjectIds,
         stoppedAt: index, stopKind: "mutation_indeterminate", stopCode: "mutation_outcome_unknown", mutationMayHaveOccurred: true });
     }
@@ -327,7 +380,8 @@ export async function runPlanCommands<TCommand extends PlanExecutionCommand>(opt
       for (const known of mutation.known_objects ?? []) {
         knownObjectIds.push(Object.freeze({ command_id: command.id, ...known }));
       }
-      indeterminate.push(commandItem(command, { code: mutation.error_code }));
+      indeterminate.push(commandItem(command, { code: mutation.error_code,
+        ...(mutation.failure_detail ? { failure_detail: mutation.failure_detail } : {}) }));
       return buildReport({ commands, completed, skipped, failed, indeterminate, knownObjectIds,
         stoppedAt: index, stopKind: "mutation_indeterminate", stopCode: mutation.error_code, mutationMayHaveOccurred: true });
     }
@@ -335,7 +389,8 @@ export async function runPlanCommands<TCommand extends PlanExecutionCommand>(opt
     for (const known of mutation.known_objects ?? []) {
       knownObjectIds.push(Object.freeze({ command_id: command.id, ...known }));
     }
-    failed.push(commandItem(command, { code: mutation.error_code, mutation_occurred: mutation.mutation_occurred }));
+    failed.push(commandItem(command, { code: mutation.error_code, mutation_occurred: mutation.mutation_occurred,
+      ...(mutation.failure_detail ? { failure_detail: mutation.failure_detail } : {}) }));
     return buildReport({ commands, completed, skipped, failed, indeterminate, knownObjectIds,
       stoppedAt: index, stopKind: "mutation_failed", stopCode: mutation.error_code, mutationMayHaveOccurred });
   }

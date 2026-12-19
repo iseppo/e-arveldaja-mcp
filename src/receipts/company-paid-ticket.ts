@@ -1,8 +1,9 @@
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { normalizeCompanyName } from "../company-name.js";
+import { isValidEeRegistryCode, isValidIban } from "../document-identifiers.js";
 import { RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { readAmountsWithinCents } from "../money-cents.js";
-import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
+import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import type { Client, PurchaseInvoice, Transaction } from "../types/api.js";
 import { dayDiff } from "./term-days.js";
@@ -18,13 +19,57 @@ export type CompanyPaidTicketDecision =
   | { kind: "company_paid"; evidence: CompanyPaymentEvidence }
   /** Several rows fit: the paying row is not proven. */
   | { kind: "ambiguous"; transaction_ids: number[] }
+  /**
+   * The one fitting row may already pay another live purchase invoice of this supplier (same gross and currency,
+   * dated within the window of the row, unpaid or linked to the row): an earlier run's ticket left the row PROJECT.
+   */
+  | { kind: "claimed"; transaction_id: number; invoice_ids: number[] }
   | { kind: "no_evidence"; reason: "no_supplier_history" | "no_bank_row" };
 
 const nameWords = (text?: string | null) => normalizeCompanyName(text, { stripNonAlphanumeric: true }).split(" ").filter(Boolean);
 
+// An EU (or UK / Swiss) VAT number: country prefix directly followed by digits.
+const VAT_NUMBER_RE = /^(?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI|GB|CHE)\d/i;
+// A phone label, or an international "+", right before the number on its line.
+const PHONE_CONTEXT_RE = /(?:\+\s*|(?:tel|telefon|phone|mob|mobiil|gsm)\.?\s*:?\s*\+?\s*)(?:\d{1,4}[\s-]+)?$/i;
+
+/** An Estonian personal code (isikukood): 11 digits, century/sex digit 1-6, mod-11 check digit. */
+function isEstonianPersonalCode(token: string): boolean {
+  if (!/^[1-6]\d{10}$/.test(token)) return false;
+  const digits = [...token].map(Number);
+  const checkWith = (weights: number[]) => weights.reduce((sum, weight, index) => sum + weight * digits[index]!, 0) % 11;
+  let check = checkWith([1, 2, 3, 4, 5, 6, 7, 8, 9, 1]);
+  if (check === 10) check = checkWith([3, 4, 5, 6, 7, 8, 9, 1, 2, 3]) % 10;
+  return check === digits[10];
+}
+
+/**
+ * A token that identifies a party or an account, not a ticket: an Estonian registry code, a VAT number, an IBAN,
+ * a personal code or a phone number (372-prefixed, or after "+" or a phone label). The supplier prints these on
+ * every ticket, so they never tie a bank row to one ticket.
+ */
+function isPartyIdentifier(token: string, before: string): boolean {
+  return isValidEeRegistryCode(token) || VAT_NUMBER_RE.test(token) ||
+    (/^[A-Z]{2}\d{2}/i.test(token) && isValidIban(token)) || isEstonianPersonalCode(token) ||
+    /^372\d{7,8}$/.test(token) || PHONE_CONTEXT_RE.test(before);
+}
+
 /** Identifier-like tokens (at least 6 digits): a ticket's basket or order number in a bank-link payment's text. */
-const identifierTokens = (text?: string | null) =>
-  (text ?? "").match(/[\p{L}\p{N}]+/gu)?.filter(token => (token.match(/\d/g)?.length ?? 0) >= 6) ?? [];
+function identifierTokens(text?: string | null): string[] {
+  const source = text ?? "";
+  const tokens: string[] = [];
+  for (const match of source.matchAll(/[\p{L}\p{N}]+/gu)) {
+    const token = match[0];
+    if ((token.match(/\d/g)?.length ?? 0) < 6) continue;
+    const before = source.slice(Math.max(0, match.index - 24), match.index).split("\n").pop() ?? "";
+    if (!isPartyIdentifier(token, before)) tokens.push(token);
+  }
+  return tokens;
+}
+
+/** The row's description or reference carries an identifier printed on this ticket. */
+const rowNamesTicket = (transaction: Transaction, documentTokens: ReadonlySet<string>) =>
+  [transaction.description, transaction.ref_number].some(text => identifierTokens(text).some(token => documentTokens.has(token)));
 
 /**
  * The row names the supplier or this ticket: its client is the supplier; its counterparty name or description
@@ -34,7 +79,7 @@ const identifierTokens = (text?: string | null) =>
  */
 function rowNamesSupplier(transaction: Transaction, supplier: Client, documentTokens: ReadonlySet<string>): boolean {
   if (supplier.id !== undefined && transaction.clients_id === supplier.id) return true;
-  if ([transaction.description, transaction.ref_number].some(text => identifierTokens(text).some(token => documentTokens.has(token)))) return true;
+  if (rowNamesTicket(transaction, documentTokens)) return true;
   const key = nameWords(supplier.name).slice(0, 2);
   if (key.length === 0 || key.join(" ").length < 4) return false;
   return [transaction.bank_account_name, transaction.description].some(text => {
@@ -49,7 +94,12 @@ function rowNamesSupplier(transaction: Transaction, supplier: Client, documentTo
  * company and (b) exactly one unmatched (PROJECT) outgoing row of the batch's company bank account, not used by an
  * earlier file, has the ticket's exact gross and currency, names the supplier or an identifier printed on the ticket
  * and is dated within
- * RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS of the ticket. Two or more such rows, or none, prove nothing.
+ * RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS of the ticket. Two or more such rows, or none, prove nothing. The one row is
+ * `claimed` (held) when another live purchase invoice of the supplier with the same gross and currency, dated within
+ * that window of the row, is not paid or is linked to it: an earlier run's ticket created on the row left it PROJECT, so
+ * one payment would back two invoices. An invoice with this ticket's own number is not a claimant (a re-run of the
+ * same ticket reaches the duplicate check), and a row naming an identifier printed on this ticket is never claimed
+ * (it pays this ticket; two online tickets of one week each have their own bank-link row).
  */
 export function companyPaidTicketDecision(input: {
   supplier: Client;
@@ -61,6 +111,8 @@ export function companyPaidTicketDecision(input: {
   date: string;
   /** The ticket's text: identifiers printed on it (ticket, basket or order number). */
   documentText?: string;
+  /** The ticket's own number: an invoice carrying it is this ticket, not another claimant of the row. */
+  invoiceNumber?: string;
 }): CompanyPaidTicketDecision {
   const { supplier } = input;
   const hasHistory = supplier.id !== undefined && input.purchaseInvoices.some(invoice =>
@@ -78,6 +130,22 @@ export function companyPaidTicketDecision(input: {
     rowNamesSupplier(transaction, supplier, documentTokens));
   if (rows.length === 0) return { kind: "no_evidence", reason: "no_bank_row" };
   if (rows.length > 1) return { kind: "ambiguous", transaction_ids: rows.map(row => row.id!).sort((a, b) => a - b) };
-  const [row] = rows;
-  return { kind: "company_paid", evidence: { transaction_id: row!.id!, date: row!.date, amount: row!.amount } };
+  const row = rows[0]!;
+  // A row naming an identifier printed on this ticket (a bank-link payment's basket number) is this ticket's own.
+  if (rowNamesTicket(row, documentTokens)) {
+    return { kind: "company_paid", evidence: { transaction_id: row.id!, date: row.date, amount: row.amount } };
+  }
+  const ownNumber = normalizeInvoiceNumberForComparison(input.invoiceNumber);
+  const claimants = input.purchaseInvoices.filter(invoice =>
+    invoice.id !== undefined && invoice.clients_id === supplier.id && !isInvalidatedPurchaseInvoice(invoice) &&
+    (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase() === currency &&
+    invoice.gross_price !== undefined && readAmountsWithinCents(invoice.gross_price, input.gross, 0) &&
+    (dayDiff(invoice.create_date, row.date) ?? Infinity) <= RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS &&
+    !(ownNumber && normalizeInvoiceNumberForComparison(invoice.number) === ownNumber) &&
+    // Not PAID (unpaid, partly paid or no status) is open; a PAID one counts only when it is linked to this row.
+    (invoice.payment_status !== "PAID" || invoice.transactions?.includes(row.id!) === true));
+  if (claimants.length > 0) {
+    return { kind: "claimed", transaction_id: row.id!, invoice_ids: claimants.map(invoice => invoice.id!).sort((a, b) => a - b) };
+  }
+  return { kind: "company_paid", evidence: { transaction_id: row.id!, date: row.date, amount: row.amount } };
 }

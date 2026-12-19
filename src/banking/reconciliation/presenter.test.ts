@@ -605,6 +605,29 @@ describe("renderExactMatchPayload", () => {
     expect(summary.warnings).toContainEqual({ item_id: "14658587", code: "salary_payment", message: salary.reason });
   });
 
+  // Review 0.54.0 MAJOR-2: the run status counts only incomplete confirms and broken ledgers, never salary skips.
+  describe("run status with a salary row", () => {
+    const salary = { transaction_id: 14658587, reason: "salary_payment: this row carries salary evidence. Keep the draft." };
+    it("a clean run with a salary row is completed", () => {
+      const payload = renderExactMatchPayload({ mode: "EXECUTED", projection: makeExactProjection(1, { skipped: [salary] }), executionReport: executionReport([0]) });
+      expect(payload.summary.status).toBe("completed");
+    });
+    it("a salary row plus a ledger failure is partial", () => {
+      const payload = renderExactMatchPayload({ mode: "EXECUTED", projection: makeExactProjection(1, { skipped: [salary] }),
+        executionReport: executionReport([0]), ledgerChecks });
+      expect(payload.summary.status).toBe("partial");
+    });
+    it("a salary row plus a confirm the prepare step skipped is partial", () => {
+      const report: PlanExecutionReport = { ...executionReport([0]), command_partitions: {
+        completed: [{ command_id: reconInvoiceConfirmCommandId(0), category: "reconcile_confirm_invoice" }],
+        skipped: [{ command_id: reconInvoiceConfirmCommandId(1), category: "reconcile_confirm_invoice" }],
+        failed: [], indeterminate: [], not_attempted: [],
+      } };
+      const payload = renderExactMatchPayload({ mode: "EXECUTED", projection: makeExactProjection(2, { skipped: [salary] }), executionReport: report });
+      expect(payload.summary.status).toBe("partial");
+    });
+  });
+
   it("renders third-party-payer reviews with a wrapped invoice number and counts them in the summary", () => {
     const projection = makeExactProjection(0, { thirdPartyPayerReviews: [thirdPartyReview] });
     const payload = renderExactMatchPayload({ mode: "DRY_RUN", projection, planHandle: "P" });

@@ -112,7 +112,8 @@ import {
   interAccountFingerprint,
 } from "./projection.js";
 import { exactMatchReviewCommands } from "./presenter.js";
-import type { PlanExecutionReport } from "../../plan-execution.js";
+import type { PlanExecutionReport, PlanFailureDetail } from "../../plan-execution.js";
+import { unwrapUntrustedOcr, wrapUntrustedOcr } from "../../mcp-json.js";
 import { ecbRateHoldNote, type InvoiceRateCheckInput } from "../../fx/invoice-rate-check.js";
 import type { FxOutcome } from "../../fx/ecb-rates.js";
 import type {
@@ -151,6 +152,80 @@ import type {
  * category so the report says why the register was refused, not a generic
  * `confirm_failed`.
  */
+/**
+ * The sanitized cause of a reconciliation step that threw (owner request 2026-12-19: a live
+ * `preparation_failed` lost its cause): `detail` for the MCP item (upstream message and any
+ * non-HTTP error text sandbox-wrapped), `plain` (unwrapped) for the local audit log. Only the
+ * HTTP status, a stable code and error top lines: URLs and query strings are cut out.
+ */
+function reconFailureCause(error: unknown): { detail: PlanFailureDetail; plain: Record<string, unknown> } {
+  const http = error instanceof HttpError ? error : undefined;
+  const category = isRecord(error) && typeof error.category === "string" && /^[a-z][a-z0-9_.-]{0,127}$/.test(error.category)
+    ? error.category : undefined;
+  const errorCode = http?.code ?? (http?.upstream_not_found ? "upstream_not_found" : undefined) ?? category;
+  const rawMessage = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+  const message = rawMessage?.split("\n")[0]!.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[url]").replace(/\?\S*/g, "").slice(0, 300) || undefined;
+  const upstreamPlain = http?.upstream_detail !== undefined ? unwrapUntrustedOcr(http.upstream_detail) : undefined;
+  const status = http?.status;
+  return {
+    detail: {
+      ...(status !== undefined ? { http_status: status } : {}),
+      ...(errorCode !== undefined ? { error_code: errorCode } : {}),
+      ...(http?.upstream_detail !== undefined ? { upstream_detail: http.upstream_detail } : {}),
+      // An HttpError's message is the server's own top line; any other error text may echo external data.
+      ...(message !== undefined ? { message: http ? message : wrapUntrustedOcr(message) ?? message } : {}),
+    },
+    plain: {
+      ...(status !== undefined ? { http_status: status } : {}),
+      ...(errorCode !== undefined ? { error_code: errorCode } : {}),
+      ...(upstreamPlain !== undefined ? { upstream_message: upstreamPlain } : {}),
+      ...(message !== undefined ? { message } : {}),
+    },
+  };
+}
+
+/** One line for the audit summary: the plain cause. */
+function plainCauseText(plain: Record<string, unknown>): string {
+  return [plain.http_status !== undefined ? `HTTP ${String(plain.http_status)}` : undefined, plain.error_code, plain.upstream_message ?? plain.message]
+    .filter(part => part !== undefined && part !== "").join(", ");
+}
+
+/**
+ * Run the reviewed commands; a step that throws in its prepare is recorded in the
+ * local audit log with its plain cause and keeps the sanitized cause on its item.
+ */
+function runReconCommands(commands: ReconciliationExecutionCommand[], tool: string): Promise<PlanExecutionReport> {
+  return executeReconciliationCommands(commands.map(command => ({
+    ...command,
+    prepare: async () => {
+      try {
+        return await command.prepare();
+      } catch (error) {
+        const { plain } = reconFailureCause(error);
+        const transactionId = /-tx-(\d+)$/.exec(command.id)?.[1];
+        logAudit({
+          tool, action: "PREPARE_FAILED", entity_type: "transaction",
+          ...(transactionId !== undefined ? { entity_id: Number(transactionId) } : {}),
+          summary: `Check before ${command.id} failed: ${plainCauseText(plain) || "unknown error"}. Nothing was written by this step.`,
+          details: { command_id: command.id, category: command.category, ...plain },
+        });
+        throw error;
+      }
+    },
+  })), { describeFailure: error => reconFailureCause(error).detail });
+}
+
+/** A confirm that threw: audit entry with the plain cause; the sanitized cause for the item. */
+function confirmFailureDetail(error: unknown, tool: string, transactionId: number, errorCode: string): PlanFailureDetail {
+  const { detail, plain } = reconFailureCause(error);
+  logAudit({
+    tool, action: "CONFIRM_FAILED", entity_type: "transaction", entity_id: transactionId,
+    summary: `Confirm of transaction ${transactionId} failed (${errorCode}): ${plainCauseText(plain) || "unknown error"}`,
+    details: { failure_code: errorCode, ...plain },
+  });
+  return detail;
+}
+
 function confirmRefusalErrorCode(err: unknown): string {
   if (err instanceof TransactionMaterialDriftError) return err.category;
   if (err instanceof LinkedInvoiceClientMismatchError
@@ -884,13 +959,16 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
           });
           return { outcome: "completed", known_objects: [{ entity_type: "transaction", entity_id: descriptor.transactionId, outcome: "confirmed" }] };
         } catch (err) {
-          if (err instanceof TransactionMaterialDriftError) return {outcome: "failed", error_code: err.category, mutation_occurred: err.mutation_occurred, known_objects: err.known_objects};
-          if (err instanceof MutationIndeterminateError) return { outcome: "indeterminate", error_code: "mutation_outcome_unknown" };
+          const failed = (code: string) => confirmFailureDetail(err, "auto_confirm_exact_matches", descriptor.transactionId, code);
+          if (err instanceof TransactionMaterialDriftError) return {outcome: "failed", error_code: err.category, mutation_occurred: err.mutation_occurred, known_objects: err.known_objects,
+            failure_detail: failed(err.category)};
+          if (err instanceof MutationIndeterminateError) return { outcome: "indeterminate", error_code: "mutation_outcome_unknown", failure_detail: failed("mutation_outcome_unknown") };
           // A differing payer leaves `confirms` as a third-party-payer review,
           // so the api guard should never fire here. Mapped anyway: if the
           // ledger changed between projection and mutate, the reason the
           // register was refused must reach the report, not a generic failure.
-          return { outcome: "failed", error_code: confirmRefusalErrorCode(err), mutation_occurred: false };
+          const code = confirmRefusalErrorCode(err);
+          return { outcome: "failed", error_code: code, mutation_occurred: false, failure_detail: failed(code) };
         }
       },
     });
@@ -1188,7 +1266,7 @@ export async function executeExactConfirm(
     return { ok: false, failure: { kind: "plan_drift", category: "plan_drift", message: "The reconciliation arguments changed since the plan was reviewed." } };
   }
 
-  const executionReport = await executeReconciliationCommands(buildExactMatchCommands(api, projection));
+  const executionReport = await runReconCommands(buildExactMatchCommands(api, projection), "auto_confirm_exact_matches");
   const ledgerChecks = await runPostConfirmLedgerChecks(api, projection, executionReport);
   return { ok: true, data: { projection, executionReport, threshold, ledgerChecks } };
 }
@@ -2739,11 +2817,15 @@ export async function executeInterAccount(
           if (refusal) {
             match.errors.push({ transaction_ids: [action.confirmedTxId], code: refusal.code,
               account_number: refusal.account_number, upstream_detail: refusal.upstream_detail, reason: refusal.next_action });
-            return { outcome: "failed", error_code: refusal.code, mutation_occurred: false };
+            return { outcome: "failed", error_code: refusal.code, mutation_occurred: false,
+              failure_detail: confirmFailureDetail(err, "reconcile_inter_account_transfers", action.confirmedTxId, refusal.code) };
           }
-          if (err instanceof TransactionMaterialDriftError) return {outcome: "failed", error_code: err.category, mutation_occurred: err.mutation_occurred, known_objects: err.known_objects};
-          if (err instanceof MutationIndeterminateError) return { outcome: "indeterminate", error_code: "mutation_outcome_unknown" };
-          return { outcome: "failed", error_code: confirmRefusalErrorCode(err), mutation_occurred: false };
+          const failed = (code: string) => confirmFailureDetail(err, "reconcile_inter_account_transfers", action.confirmedTxId, code);
+          if (err instanceof TransactionMaterialDriftError) return {outcome: "failed", error_code: err.category, mutation_occurred: err.mutation_occurred, known_objects: err.known_objects,
+            failure_detail: failed(err.category)};
+          if (err instanceof MutationIndeterminateError) return { outcome: "indeterminate", error_code: "mutation_outcome_unknown", failure_detail: failed("mutation_outcome_unknown") };
+          const code = confirmRefusalErrorCode(err);
+          return { outcome: "failed", error_code: code, mutation_occurred: false, failure_detail: failed(code) };
         }
       },
     });
@@ -2901,7 +2983,7 @@ export async function executeInterAccount(
   }
 
   const errorsBeforeExecution = match.errors.length;
-  const executionReport = await executeReconciliationCommands(commands);
+  const executionReport = await runReconCommands(commands, "reconcile_inter_account_transfers");
   const completedIds = new Set(executionReport.command_partitions.completed.map(item => item.command_id));
   // Every planned item ends confirmed or as an error row naming its outcome, so
   // error_count can never read 0 for a run that stopped part-way (H6, live 2026-12-19).
@@ -2911,7 +2993,8 @@ export async function executeInterAccount(
     if (transactionIds.some(id => reportedDuringExecution.has(id))) return;
     match.errors.push({ transaction_ids: transactionIds, code: RECON_EXECUTION_INCOMPLETE, reason,
       execution_status: outcome.status as Exclude<ReconItemStatus, "confirmed">,
-      ...(outcome.code !== undefined ? { failure_code: outcome.code } : {}) });
+      ...(outcome.code !== undefined ? { failure_code: outcome.code } : {}),
+      ...(outcome.failure_detail !== undefined ? { failure_detail: outcome.failure_detail } : {}) });
   };
   const transferOutcome = (transactionId: number) => reconItemOutcome(executionReport, transactionId,
     [reconClientUpdateCommandId(transactionId), reconTransferConfirmCommandId(transactionId)]);
@@ -2938,23 +3021,34 @@ export async function executeInterAccount(
     pair.status = outcome.status;
     if (!confirmed) {
       if (outcome.code !== undefined) pair.failure_code = outcome.code;
+      if (outcome.failure_detail !== undefined) pair.failure_detail = outcome.failure_detail;
       recordIncomplete([pair.outgoing_transaction_id, pair.incoming_transaction_id], outcome);
     }
+    // The confirm went through but the duplicate leg's delete did not (failed, indeterminate or not attempted):
+    // an error row with the delete's outcome, recorded like a mirror delete's.
+    const recordOrphan = () => {
+      const deleteOutcome = reconItemOutcome(executionReport, deletedId, [reconDeleteDuplicateCommandId(deletedId)]);
+      pair.incoming_note = deleteOutcome.status === "indeterminate"
+        ? `Transaction ${confirmedId} was confirmed; the outcome of deleting row ${deletedId} is unknown (it may be deleted). Re-read both transactions and the registration journal before any correction; do not retry automatically.`
+        : `Transaction ${confirmedId} was confirmed; row ${deletedId} was retained. Re-read both transactions and the registration journal for manual review before any correction. See execution_report for the stop reason.`;
+      match.errors.push({ transaction_ids: [pair.outgoing_transaction_id, pair.incoming_transaction_id],
+        ...(action?.registrationJournalId != null ? { journal_id: action.registrationJournalId } : {}),
+        code: RECON_EXECUTION_INCOMPLETE, reason: pair.incoming_note,
+        execution_status: deleteOutcome.status as Exclude<ReconItemStatus, "confirmed">,
+        ...(deleteOutcome.code !== undefined ? { failure_code: deleteOutcome.code } : {}),
+        ...(deleteOutcome.failure_detail !== undefined ? { failure_detail: deleteOutcome.failure_detail } : {}) });
+    };
     if (keptIncoming) {
       pair.incoming_action = confirmed ? "confirmed" : "not_confirmed";
       pair.outgoing_action = deleted ? "deleted" : confirmed ? "orphan" : "would_delete_duplicate";
-      if (confirmed && !deleted) {
-        pair.incoming_note = `Transaction ${confirmedId} was confirmed; row ${deletedId} was retained. Re-read both transactions and the registration journal for manual review before any correction. See execution_report for the stop reason.`;
-        match.errors.push({ transaction_ids: [pair.outgoing_transaction_id, pair.incoming_transaction_id], ...(action?.registrationJournalId!=null?{journal_id:action.registrationJournalId}:{}), reason: pair.incoming_note });
-      }
+      if (confirmed && !deleted) recordOrphan();
       continue;
     }
     if (deleted) {
       pair.incoming_action = "deleted";
     } else if (confirmed) {
       pair.incoming_action = "orphan";
-      pair.incoming_note = `Transaction ${pair.outgoing_transaction_id} was confirmed; row ${pair.incoming_transaction_id} was retained. Re-read both transactions and the registration journal for manual review before any correction. See execution_report for the stop reason.`;
-      match.errors.push({ transaction_ids: [pair.outgoing_transaction_id, pair.incoming_transaction_id], ...(action?.registrationJournalId!=null?{journal_id:action.registrationJournalId}:{}), reason: pair.incoming_note });
+      recordOrphan();
     } else {
       pair.incoming_action = "would_delete_duplicate";
     }
@@ -2964,6 +3058,7 @@ export async function executeInterAccount(
     single.status = outcome.status;
     if (outcome.status === "confirmed") continue;
     if (outcome.code !== undefined) single.failure_code = outcome.code;
+    if (outcome.failure_detail !== undefined) single.failure_detail = outcome.failure_detail;
     recordIncomplete([single.transaction_id], outcome);
   }
 

@@ -8666,6 +8666,42 @@ describe("Wise transfer to a third party is imported as an ordinary payment (okt
     expect(main?.create_payload).not.toHaveProperty("clients_id");
   });
 
+  // Review 0.54.0 MAJOR-3: only Wise's own activity rows (accrual charge, fee, interest, charge) take the Wise client.
+  it("a transfer to a company whose name starts with 'Wise' never gets the Wise client", async () => {
+    mockedReadFile.mockResolvedValue(buildCsvRows([personOut({ targetName: "Wise Media OÜ" })]));
+    const setup = setupWiseTool([], undefined, options({ clients: [{ id: 2201006, name: "Wise" }] }));
+    const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    const main = dry.execution.commands.find(command => command.action === "main_create");
+    expect(main?.create_payload).not.toHaveProperty("clients_id");
+    expect(dry.results.find(result => result.wise_id === "TRANSFER-900001")).not.toHaveProperty("client_match");
+  });
+
+  // Review 0.54.0 MINOR-5: several live Wise clients.
+  const accrual = () => buildCsvRows([buildM04Values({
+    id: "ACCRUAL_CHARGE-28338574", direction: "OUT", date: "2026-10-15", sourceName: COMPANY, targetName: "TransferWise",
+    sourceAmount: "0.21", category: "Bills",
+  })]);
+  const twoWiseClients = [{ id: 2201006, name: "Wise" }, { id: 2201007, name: "WISE" }];
+  it("several live Wise clients: the accrual row takes the one earlier Wise fee rows of this account carry", async () => {
+    mockedReadFile.mockResolvedValue(accrual());
+    const feeRow = { id: 700, status: "CONFIRMED", is_deleted: false, type: "C", amount: 0.5, cl_currencies_id: "EUR", date: "2026-09-01",
+      accounts_dimensions_id: 5, clients_id: 2201007, description: "WISE:FEE:TRANSFER-555 Wise fee [source_direction=OUT]" };
+    const setup = setupWiseTool([feeRow], undefined, options({ clients: twoWiseClients }));
+    const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    const main = dry.execution.commands.find(command => command.action === "main_create");
+    expect(main?.create_payload?.clients_id).toBe(2201007);
+  });
+
+  it("several live Wise clients and no fee history: the accrual row stays without a client, with a note", async () => {
+    mockedReadFile.mockResolvedValue(accrual());
+    const setup = setupWiseTool([], undefined, options({ clients: twoWiseClients }));
+    const dry = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    const main = dry.execution.commands.find(command => command.action === "main_create");
+    expect(main?.create_payload).not.toHaveProperty("clients_id");
+    expect(dry.results.find(result => result.wise_id === "ACCRUAL_CHARGE-28338574"))
+      .toMatchObject({ client_ambiguous: true, client_note: expect.stringContaining("several Wise clients") });
+  });
+
   it("live 2026-10-30 #2: several clients matching the counterparty leave clients_id null with a note", async () => {
     mockedReadFile.mockResolvedValue(buildCsvRows([personOut()]));
     const setup = setupWiseTool([], undefined, options({

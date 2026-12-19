@@ -1,4 +1,4 @@
-import type { PlanExecutionReport } from "../../plan-execution.js";
+import type { PlanExecutionReport, PlanFailureDetail } from "../../plan-execution.js";
 import type { RECON_EXECUTION_INCOMPLETE, ReconItemStatus } from "../../tools/bank-reconciliation-plan.js";
 import type { BankTransactionMaterialSnapshot, LinkedInvoiceMaterialSnapshot } from "../transaction-material-snapshot.js";
 import type {
@@ -261,6 +261,8 @@ export interface PairResult {
   status: string;
   /** Executed, not confirmed: the failing step's code, or the code the run stopped on. */
   failure_code?: string;
+  /** Executed, failed or indeterminate: the failing step's sanitized cause (HTTP status, error code, wrapped upstream message). */
+  failure_detail?: PlanFailureDetail;
   /** The deleted (or to-be-deleted) leg's action; with `kept_side: "incoming"` the incoming leg is confirmed instead. */
   incoming_action?: "deleted" | "orphan" | "would_delete_duplicate" | "would_confirm" | "confirmed" | "not_confirmed";
   incoming_note?: string;
@@ -316,6 +318,8 @@ export interface OneSidedResult {
   status: string;
   /** Executed, not confirmed: the failing step's code, or the code the run stopped on. */
   failure_code?: string;
+  /** Executed, failed or indeterminate: the failing step's sanitized cause (HTTP status, error code, wrapped upstream message). */
+  failure_detail?: PlanFailureDetail;
 }
 
 export interface SkippedAlreadyHandledRow {
@@ -362,6 +366,8 @@ export interface InterAccountErrorRow {
   /** code "execution_incomplete": the planned item's outcome and the failing (or stopping) step's code. */
   execution_status?: Exclude<ReconItemStatus, "confirmed">;
   failure_code?: string;
+  /** The failing step's sanitized cause (HTTP status, error code, wrapped upstream message). */
+  failure_detail?: PlanFailureDetail;
   account_number?: string;
   upstream_detail?: string;
 }

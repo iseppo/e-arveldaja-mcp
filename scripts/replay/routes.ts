@@ -210,7 +210,7 @@ const WISE_EXECUTE_ONLY = [...EXECUTION_REPORT, "inter_account_reconciliation", 
  * execution.summary follows summary (withContractLinks).
  */
 const RECON_EXECUTION_OUTCOME = ["status", "summary.status",
-  ...["errors[]", "execution.errors[]"].flatMap(list => ["execution_status", "failure_code"].map(key => `${list}.${key}`))];
+  ...["errors[]", "execution.errors[]"].flatMap(list => ["execution_status", "failure_code", "failure_detail"].map(key => `${list}.${key}`))];
 /**
  * src/banking/reconciliation/presenter.ts renderExactMatchPayload: ledger_checks and the status keys come only
  * with input.ledgerChecks, which src/tools/bank-reconciliation.ts passes only on execute; a dry-run error row is
@@ -218,7 +218,7 @@ const RECON_EXECUTION_OUTCOME = ["status", "summary.status",
  */
 const EXACT_EXECUTE_ONLY = [
   ...EXECUTION_REPORT, "ledger_checks", "accounting_status", "mutation_occurred", "automatic_retry_forbidden", ...RECON_EXECUTION_OUTCOME,
-  ...["results[]", "execution.results[]"].map(list => `${list}.failure_code`),
+  ...["results[]", "execution.results[]"].flatMap(list => ["failure_code", "failure_detail"].map(key => `${list}.${key}`)),
   ...["errors[]", "execution.errors[]"].flatMap(list => ["journal_id", "mutation_occurred", "automatic_retry_forbidden", "accounting_status"].map(key => `${list}.${key}`)),
 ];
 /**
@@ -229,7 +229,7 @@ const EXACT_EXECUTE_ONLY = [
  */
 const INTER_EXECUTE_ONLY = [
   ...EXECUTION_REPORT, ...RECON_EXECUTION_OUTCOME,
-  ...["pairs[]", "one_sided[]", "execution.results[]"].map(list => `${list}.failure_code`),
+  ...["pairs[]", "one_sided[]", "execution.results[]"].flatMap(list => ["failure_code", "failure_detail"].map(key => `${list}.${key}`)),
   ...["pairs[]", "execution.results[]"].flatMap(list => ["registration_journal_id", "linkage_evidence", "incoming_note"].map(key => `${list}.${key}`)),
   ...["already_handled[]", "execution.skipped[]"].map(list => `${list}.mirror_deleted`),
   ...["errors[]", "execution.errors[]"].flatMap(list => ["journal_id", "account_number", "upstream_detail"].map(key => `${list}.${key}`)),

@@ -47,6 +47,12 @@ export function isWiseCounterpartyName(value?: string | null): boolean {
   return isWiseClientName(value) || /^WISE(?![\p{L}\p{N}])/u.test((value ?? "").trim().toUpperCase());
 }
 
+/** Wise's own activity row by its Wise ID: an accrual charge, a fee, interest or another charge (never a transfer
+ * or a card payment, whose counterparty is a third party even when its name starts with "Wise"). */
+export function isWiseOwnActivityRow(row: Pick<WiseRow, "id">): boolean {
+  return /^[A-Z_]*(?:ACCRUAL|FEE|INTEREST|CHARGE)[A-Z_]*-/.test(row.id.toUpperCase());
+}
+
 export function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }

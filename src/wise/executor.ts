@@ -8,6 +8,7 @@ import {
   startsWithReviewedTag,
   startsWithWiseTag,
   wiseDirectionMarker,
+  wiseTagIdentity,
 } from "../ledger-markers/description-codec.js";
 import { createHash } from "node:crypto";
 import type { AccountDimension, BankAccount, Client, Journal, Transaction } from "../types/api.js";
@@ -80,6 +81,7 @@ import {
   isPositiveSafeInteger,
   isWiseClientName,
   isWiseCounterpartyName,
+  isWiseOwnActivityRow,
   isWiseTransferCandidate,
   normalizeWiseCompanyName,
   normalizeWiseDirection,
@@ -1161,10 +1163,12 @@ async function runWiseImport(
     if (activity && resolution.ambiguous && !resolution.weak) {
       return activityHold(row.rowIndex, "ambiguous client identity");
     }
-    // Wise itself as the counterparty (an ACCRUAL_CHARGE asset fee paid to
-    // "TransferWise") with no client of that name: the row takes the Wise client
-    // the fee rows use, else the API refuses to confirm it (H5, live 2026-12-19).
-    if (resolution.clients_id === undefined && resolution.ambiguous !== true && isWiseCounterpartyName(name)) {
+    // Wise's own activity row (an ACCRUAL_CHARGE asset fee, a fee, interest or
+    // charge paid to "TransferWise") with no client of that name: the row takes
+    // the Wise client the fee rows use, else the API refuses to confirm it (H5,
+    // live 2026-12-19). A transfer or card payment to a company whose name only
+    // starts with "Wise" (Wise Media OÜ) keeps the history lookup below.
+    if (resolution.clients_id === undefined && resolution.ambiguous !== true && isWiseOwnActivityRow(row) && isWiseCounterpartyName(name)) {
       wiseCounterpartyRows.push(row);
       continue;
     }
@@ -1186,11 +1190,16 @@ async function runWiseImport(
   }
   if (wiseCounterpartyRows.length > 0) {
     const currentClients = activityClients ?? await api.clients.listAll();
-    const wiseClient = currentClients.find(c => isWiseClientName(c.name) && isLiveClient(c));
+    const wiseClients = currentClients.filter(c => c.id !== undefined && isWiseClientName(c.name) && isLiveClient(c));
+    // Several live Wise clients: the one earlier Wise fee rows of this account carry, else none (with a note).
+    const feeRowClients = new Set(existingTx.filter(tx => tx.accounts_dimensions_id === accounts_dimensions_id && tx.is_deleted !== true &&
+      wiseTagIdentity(tx.description)?.leg === "fee").map(tx => tx.clients_id));
+    const usedByFees = wiseClients.filter(c => feeRowClients.has(c.id));
+    const wiseClient = wiseClients.length === 1 ? wiseClients[0] : usedByFees.length === 1 ? usedByFees[0] : undefined;
     for (const row of wiseCounterpartyRows) {
       clientResolutions.set(row, wiseClient?.id !== undefined
         ? { clients_id: wiseClient.id, match_type: "wise_client", matched_client_name: wiseClient.name, matched_client_code: wiseClient.code ?? null }
-        : {});
+        : wiseClients.length > 1 ? { ambiguous: true } : {});
     }
   }
   // The historical client must still be live: read the clients fresh (preview
