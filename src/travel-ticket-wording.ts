@@ -34,7 +34,7 @@ const ESTONIAN_TICKET_LABEL_RE = /(?<![\p{L}])(?:sõidu|bussi|rongi)?pileti?[: \
 // A clear service invoice: an invoice heading and a line billing a maintenance or support service by the hour
 // ("Tööjaama hooldus 1 h"). Its "Pileti nr" is a support case's number.
 const INVOICE_HEADING_RE = /(?<![\p{L}])(?:arve|invoice)(?![\p{L}])/iu;
-const SERVICE_WORD_RE = /(?<![\p{L}])\p{L}*(?:hooldus|kasutajatugi|kasutajatoe|tugiteenus|teenindus|remont|maintenance|support|helpdesk|servicing)\p{L}*(?![\p{L}])/iu;
+const SERVICE_WORD_RE = /(?<![\p{L}])\p{L}*(?:hooldus|kasutajatugi|kasutajatoe|tugiteenus|teenindus|remont|arendus|konsultatsioon|programmeerimine|maintenance|support|helpdesk|servicing|development|consulting)\p{L}*(?![\p{L}])/iu;
 const HOURS_RE = /(?<![\p{L}\p{N}])\d+(?:[.,]\d+)?[ \t]*(?:h|t|tund|tundi|tunnid|hour|hours|hr|hrs)\.?(?![\p{L}\p{N}])/iu;
 // An explicit IT-support phrase on its own: "IT tugi", "IT kasutajatugi", "IT support", "Kasutajatoe kuutasu",
 // "Tugiteenus", "Helpdesk" (Astra round 5 R5-M1). "IT" is matched in capitals only ("it" is an English word).
@@ -45,7 +45,7 @@ const TICKET_WORD_RE = /(?<![\p{L}])(?:pilet|pileti|piletid|ticket|tickets)(?![\
 // Travel context: a departure, arrival, trip or passenger line, a seat with its number, a basket, or from/to lines that
 // name places (not companies) together with a time or a route.
 const TRIP_WORD_RE = /(?<![\p{L}])(?:väljumine|väljub|saabumine|saabub|reis|reisi|reisija|marsruut|departure|arrival|journey|passenger)(?![\p{L}])/iu;
-const SEAT_RE = /(?<![\p{L}])(?:istekoht|iste|koht|seat)(?:[ \t]*(?:nr|no))?\.?[ \t]*[:#]?[ \t]*\d{1,3}[A-Z]?(?![\p{L}\p{N}])/iu;
+const SEAT_RE = /(?<![\p{L}])(?:istekoht|iste|seat)(?:[ \t]*(?:nr|no))?\.?[ \t]*[:#]?[ \t]*\d{1,3}[A-Z]?(?![\p{L}\p{N}])/iu;
 const FROM_LINE_RE = /^[ \t]*(?:from|kust|lähtekoht)[ \t]*:[ \t]*(.*)$/imu;
 const TO_LINE_RE = /^[ \t]*(?:to|kuhu|sihtkoht)[ \t]*:[ \t]*(.*)$/imu;
 const BASKET_RE = new RegExp(String.raw`(?<![\p{L}])(?:ostukorvi[: \t]*(?:nr|number)|basket[ \t]*(?:no|nr|number))`, "iu");

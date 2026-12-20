@@ -781,7 +781,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       return await withTicketCheckedCreate(api, documentUpload.source_sha256, {
       ownerHold: hold => toolError({ category: hold.code, error: hold.message, retry: "never", mutation_occurred: false } satisfies CreatePurchaseInvoiceFromPdfFailurePayload),
       preflight: async () => ({ context: undefined }),
-      // Under the lock too: this tool passes ordinary documents only (a ticket's payer rule lives elsewhere).
+      // The create boundary's ticket step: the same parsed upload as above (no re-read); this tool passes ordinary documents only.
       ticket: async () => {
         return !isTravelTicketDocument(parsed.text, documentUpload.fileName) ? { pass: true as const } : { stop: toolError({
           category: TRAVEL_TICKET_CODES.needsPrepare, error: TRAVEL_TICKET_PDF_REFUSAL_MESSAGE, retry: "never", mutation_occurred: false,

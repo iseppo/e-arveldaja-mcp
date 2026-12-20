@@ -45,6 +45,18 @@ describe("travel ticket detection is independent of the classification and the f
   });
 });
 
+// Independent review (round 7) MINOR-2: a concert seat ("Koht 12") is no travel context, and development work billed
+// by the hour is a service invoice whose "Pileti nr" is a case number.
+describe("ordinary documents that mention a ticket or a case number", () => {
+  it.each([
+    ["a concert ticket with row and seat", "Näidis Kontsert OÜ\nPilet\nRida 5 Koht 12\nKokku 25,00 EUR"],
+    ["development work billed by the hour", "Näidis Arendus OÜ\nArve nr 2026-18\nPileti nr 4521\nArendustöö 10 h\nKokku 600,00 EUR"],
+    ["consulting billed by the hour", "Example Consulting Ltd\nInvoice 2026-19\nPileti nr 4522\nKonsultatsioon 2 h\nKokku 200,00 EUR"],
+  ])("%s is not a travel ticket", (_name, text) => {
+    expect(isTravelTicketDocument(text, "arve.pdf")).toBe(false);
+  });
+});
+
 // Astra round 2 B2: one set of ticket label spellings for extraction and detection; route or seat context counts.
 describe("travel ticket wording: label spellings and travel context", () => {
   it.each([
