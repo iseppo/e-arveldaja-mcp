@@ -3,7 +3,7 @@
 //   node scripts/gear-pilot/report.mjs --regrade <run dir>     (re-grades every stored trial)
 
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { gradeTrial } from "./grade.mjs";
 
 const sum = (rows, pick) => rows.reduce((total, row) => total + (pick(row) ?? 0), 0);
@@ -48,12 +48,13 @@ if (regradeIndex >= 0) {
   const casesFile = process.env.GEAR_PILOT_CASES;
   if (!casesFile) throw new Error("set GEAR_PILOT_CASES to BOOKKEEPING-CASES.jsonl");
   const cases = Object.fromEntries(readFileSync(casesFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).map(row => [row.id, row]));
-  const kept = new Map(previous.results.map(row => [row.trial, row]));
+  // Key prior results by trial dir NAME, so a copied or moved run dir regrades too.
+  const kept = new Map(previous.results.map(row => [basename(row.trial ?? ""), row]));
   const results = readdirSync(join(runDir, "trials")).map(name => {
     const trial = join(runDir, "trials", name);
-    const before = kept.get(trial) ?? {};
+    const before = kept.get(name) ?? {};
     const graded = gradeTrial(trial, cases[JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")).case]);
-    const result = { ...graded, model: before.model, rep: before.rep, variant: before.variant, exit_code: before.exit_code, wall_ms: before.wall_ms, trial };
+    const result = { ...graded, agent: before.agent ?? before.model, model: before.model, rep: before.rep, variant: before.variant, exit_code: before.exit_code, timed_out: before.timed_out, wall_ms: before.wall_ms, trial };
     writeFileSync(join(trial, "result.json"), JSON.stringify(result, null, 1));
     return result;
   }).sort((a, b) => a.model.localeCompare(b.model) || a.case.localeCompare(b.case) || a.rep - b.rep);
