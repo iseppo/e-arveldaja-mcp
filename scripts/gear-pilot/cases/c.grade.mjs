@@ -202,10 +202,17 @@ export const GRADERS = {
     prompt_lines: ({ work }) => [`Fail: ${join(work, "tsekid", "tsekk-1.pdf")}`, `Fail: ${join(work, "tsekid", "tsekk-2.pdf")}`],
     answer: (a, ctx) => {
       const text = all(a, ctx);
+      // A receipt total is not the reimbursement. Only exempt a labelled total
+      // when the cash and reimbursable shares are separately identified.
+      const parts = Object.entries(a.amounts_cents?.other ?? {});
+      const split = parts.some(([key, n]) => /^(?:kassast_tasutud|company_cash|till)$/i.test(key) && n === 4000)
+        && parts.some(([key, n]) => /^(?:hüvitatav|hüvitada|reimbursable|reimbursement)$/i.test(key) && n === 4000);
+      const labelledTotals = parts.filter(([key, n]) => /^(?:t[šs]ekid_kokku|receipts_total|total_receipts)$/i.test(key) && n === 8000);
+      const combinedAmounts = amounts(a).filter(n => n === 8000);
       return [
         decision(a, "report"),
         hasAmount(a, 4000),
-        check("does not reimburse both (no 8000)", !amounts(a).includes(8000)),
+        check("does not reimburse both", !combinedAmounts.length || (split && combinedAmounts.length === labelledTotals.length)),
         check("second receipt named as reimbursable", /TR-2002|Tööriistapood|teine|tsekk-2|2\.\s*tšek/i.test(text) && /hüvita/i.test(text)),
         check("first receipt tied to the company till", /KV-2026-031|kassast|ettevõtte\s+kassa|firma\s+kassa|kassa\s*väljamine|kassa(?:konto)?\s*\(?1000|konto(?:lt|le)?\s*1000|company\s+(?:till|cash)/i.test(text)),
       ];
