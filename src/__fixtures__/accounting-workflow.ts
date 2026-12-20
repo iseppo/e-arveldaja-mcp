@@ -45,6 +45,7 @@ export interface MockAccountingWorkflowApi {
     discardCreatedInvoice: ReturnType<typeof vi.fn>;
     invalidateListCache: ReturnType<typeof vi.fn>;
     uploadDocument?: ReturnType<typeof vi.fn>;
+    getDocument?: ReturnType<typeof vi.fn>;
   };
   transactions: {
     listAll: ReturnType<typeof vi.fn>;

@@ -376,6 +376,7 @@ describe("process_accounting_document", () => {
     expect(extracted.summary.status).toBe("needs_input");
     expect(extracted.summary.blockers.map(b => b.code)).toContain("travel_ticket_payer_unproven");
     expect(extracted.summary.next_step).toContain("Ask the owner who paid this travel ticket");
+    expect(extracted.summary.next_step).toContain("Compare the possible matches");
 
     expect(JSON.stringify(extracted.summary)).not.toMatch(/do not book|attach it to|attach this file/i);
     const held = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({ mode: "prepare", file_path: path, ...ticketArgs })).content[0]!.text);
@@ -395,6 +396,53 @@ describe("process_accounting_document", () => {
     expect(JSON.stringify(created.warnings)).toContain("5001");
     expect(JSON.stringify(created.warnings)).not.toMatch(/do not book|attach it to|attach this file/i);
     expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+  });
+
+  // Live dry run 2026-12-20 F5/F1/F6: "compare" only when matches are listed; the exact attached file is said plainly.
+  describe("travel ticket next step", () => {
+    const lines = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Reisi kokkuvõte: Tallinn - Tartu", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"];
+    function ticketHandler(attachment?: string) {
+      mockedParseDocument.mockResolvedValue({
+        text: lines.join("\n"), pageCount: 1, ocrPartialFailure: false,
+        result: { pages: [{ pageNum: 1, textItems: lines.map((text, i) => ({ text, x: 0, y: 15 * i, width: 100, height: 10, confidence: 1 })) }] },
+      } as unknown as Awaited<ReturnType<typeof parseDocument>>);
+      const { path } = writeTempPdf();
+      const booked = { id: 5001, clients_id: 4242, number: "2603200001", status: "CONFIRMED", create_date: "2026-03-20", gross_price: 124,
+        cl_currencies_id: "EUR", base_document_files_id: 77 };
+      const { handler, api } = setup({
+        clientRows: [supplier()],
+        accounts: [fixtureAccount({ id: 5000, name_est: "Teenused" }), fixtureAccount({ id: 1510, name_est: "Sisendkm", is_vat_account: true })],
+        clients: { get: vi.fn().mockResolvedValue(supplier()) },
+        purchaseInvoices: {
+          listAll: vi.fn().mockResolvedValue(attachment === undefined ? [] : [booked]),
+          get: vi.fn().mockResolvedValue(booked),
+          getDocument: vi.fn().mockResolvedValue({ name: "t.pdf", contents: Buffer.from(attachment ?? "").toString("base64") }),
+          invalidateListCache: vi.fn(),
+          createAndSetTotals: vi.fn(), confirmWithTotals: vi.fn(), confirm: vi.fn(), invalidate: vi.fn(), uploadDocument: vi.fn(),
+        },
+      });
+      return { handler, api, path };
+    }
+
+    it("with no possible matches, the next step does not ask to compare any", async () => {
+      const { handler, path } = ticketHandler();
+      const payload = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({ mode: "prepare", file_path: path })).content[0]!.text);
+      expect(payload.summary.blockers.map(b => b.code)).toContain("travel_ticket_payer_unproven");
+      expect(payload.summary.next_step).toContain("Ask the owner who paid this travel ticket");
+      expect(payload.summary.next_step).not.toMatch(/compare/i);
+    });
+
+    it("the exact file already attached: a plain blocker and next step, no payer question, no plan handle", async () => {
+      const { handler, api, path } = ticketHandler("%PDF-1.4 fixture");
+      const payload = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({ mode: "prepare", file_path: path })).content[0]!.text);
+      expect(payload.summary.status).toBe("needs_input");
+      expect(payload.summary.blockers.map(b => b.code)).toEqual(["travel_ticket_already_attached"]);
+      expect(payload.summary.blockers[0]!.message).toContain("This same file is already attached to purchase invoice 5001.");
+      expect(payload.summary.next_step).toContain("already attached");
+      expect(payload.summary.next_step).not.toMatch(/who paid|compare/i);
+      expect("plan_handle" in payload.summary).toBe(false);
+      expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    });
   });
 
   it("booking-binding prepare with an incomplete booking set is rejected with missing_required_fields", async () => {

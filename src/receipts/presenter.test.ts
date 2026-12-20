@@ -184,7 +184,7 @@ describe("renderReceiptBatchCompact — totals currency", () => {
 
 describe("renderReceiptBatchCompact — dry_run", () => {
   it("keeps the ticket payer question and comparison lead in the guided warning", () => {
-    const note = "Travel ticket: no proof yet of who paid it. Possible match, not proven to be this ticket: journal 30110931 (reference search hit in the title). Ask the owner who paid.";
+    const note = "Travel ticket: no proof yet of who paid it. Possible match, not proven to be this ticket: journal 30110931 (a number printed on this ticket appears in its title). Ask the owner who paid.";
     const held = fileResult(1, "needs_review", { notes: ["other note", note] });
     const { summary } = renderReceiptBatchCompact(compactInput(makeBatch(0, { extraRows: [held] })));
     expect(summary.warnings).toContainEqual(expect.objectContaining({ code: "travel_ticket_payer_unproven", message: note }));

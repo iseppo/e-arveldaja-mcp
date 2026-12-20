@@ -21,6 +21,7 @@ import { failureResponsePayload } from "../operation-outcome.js";
 import { formatDuplicatePostingWarnings } from "../bank-posting-duplicate-guard.js";
 import { formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import { TRAVEL_TICKET_CODES } from "../receipts/company-paid-ticket.js";
+import { ticketAdviceListsMatches } from "../receipts/ticket-existing-booking.js";
 import type { AccountingDocumentPreview } from "../documents/types.js";
 import type { Resolution } from "../resolution/types.js";
 import type { SupplierRef } from "../resolution/supplier-default-resolution.js";
@@ -219,8 +220,13 @@ function renderPreview(preview: AccountingDocumentPreview) {
               : source ? "Check the document text against the extracted values. "
               : "For printed lines or references, repeat prepare with include_source_text=true. ") +
             "For a booking plan, repeat prepare with the file and reviewed supplier_client_id, invoice_number, invoice_date, journal_date, term_days, items, exact totals and payment details."
+          : preview.blockers.some(blocker => blocker.code === TRAVEL_TICKET_CODES.alreadyAttached)
+            ? "This exact file is already attached to the purchase invoice the blocker names. There is nothing to book: do not book it or attach it again."
           : preview.blockers.some(blocker => blocker.code === TRAVEL_TICKET_CODES.payerUnproven)
-            ? "Ask the owner who paid this travel ticket. Compare possible matches before proceeding. If the owner confirms the company paid and the ticket still needs booking, repeat mode='prepare' with the reviewed booking fields and company_paid_ticket_confirmed=true. If the owner paid, review it as an owner expense."
+            ? "Ask the owner who paid this travel ticket. " +
+              (preview.blockers.some(blocker => blocker.code === TRAVEL_TICKET_CODES.payerUnproven && ticketAdviceListsMatches(blocker.message))
+                ? "Compare the possible matches before proceeding. " : "") +
+              "If the owner confirms the company paid and the ticket still needs booking, repeat mode='prepare' with the reviewed booking fields and company_paid_ticket_confirmed=true. If the owner paid, review it as an owner expense."
           : preview.blockers.some(blocker => blocker.code === "supplier_identifier_ambiguous")
             ? "Resolve the flagged items (supplier/validation) before booking. supplier_identifier_ambiguous: when the operator confirms the supplier is the client whose registry code or VAT number this document prints, call mode='prepare' again with the final booking fields and that client's supplier_client_id — it acknowledges the contested identifier (recorded in booking_review.supplier_identifier_acknowledged). A client matching none of the printed identifiers keeps the blocker."
             : "Resolve the flagged items (supplier/validation) before booking.",
