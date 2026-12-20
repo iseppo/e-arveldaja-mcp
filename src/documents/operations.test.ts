@@ -1689,6 +1689,37 @@ describe("AccountingDocumentOperations.create", () => {
       expect(typeof preview.value.planHandle).toBe("string");
     });
 
+    // Astra round 5 R5-M1: clear IT support invoices without travel evidence get a plan, with no bank read.
+    it.each([
+      ["IT tugi", ["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "IT tugi", "Pileti nr 2603200001", "IT tugi 1 h", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["IT kasutajatugi", ["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "IT kasutajatugi", "Pileti nr 2603200001", "Kasutajatoe kuutasu 1 tk", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+    ])("an unpaid '%s' invoice with a case label gets a plan and no bank read", async (_name, lines) => {
+      const { api, ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(lines));
+      const dir = mkdtempSync(join(tmpdir(), "doc-op-it-support-"));
+      tempDirs.push(dir);
+      const path = join(dir, "arve.pdf");
+      writeFileSync(path, "%PDF-1.4 it support");
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(typeof preview.value.planHandle).toBe("string");
+      expect(api.transactions.listAll).not.toHaveBeenCalled();
+    });
+
+    // Astra round 5 R5-B1: a labelled basket that looks like money is kept; with a supplier-only rival nothing is bound.
+    it("a basket payment 'Order No 123456.01' plus a supplier-only row: no plan, and never row 42 on the supplier alone", async () => {
+      const lines = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Reisi kokkuvõte: Tallinn - Tartu", "Ostukorvi nr: 123456.01",
+        "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"];
+      const basketRow = { ...companyRow, bank_account_name: null, description: "Order No 123456.01\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" };
+      const { path, ops } = ticketSetup([basketRow, { ...companyRow, id: 42 }]);
+      mockedParseDocument.mockResolvedValue(parseOfLines(lines));
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.find(entry => entry.code === "travel_ticket_payer_unproven")?.message).toContain("Bank transactions 41, 42");
+      expect(preview.value.planHandle).toBeUndefined();
+    });
+
     // MINOR 9: an unidentified supplier is not called a supplier without history.
     it("an unidentified supplier is said to be unidentified", async () => {
       const { path, api, ops } = ticketSetup();
@@ -1807,6 +1838,30 @@ describe("AccountingDocumentOperations.create", () => {
       expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
       if (!created.ok) expect(created.error.message).toContain("a plan from an earlier version");
       expectNoWrites(api);
+    });
+
+    // Astra round 5 R5-B5: create compares the fresh reading's printed ticket and amounts with the bound ones.
+    it.each([
+      ["the printed ticket number changed", (line: string) => line.replace("Pileti nr 2603160001", "Pileti nr 2603160002")],
+      ["the printed total changed", (line: string) => line.replace("Kokku: 124.00 EUR", "Kokku: 125.00 EUR")],
+    ])("%s between review and create: plan drift, zero writes", async (_name, edit) => {
+      const named = { ...row41, description: "ACME OÜ Pilet 2603160001\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" };
+      const { api, ops, files } = worldSetup(() => [named]);
+      const handle = await prepared(ops, files.A, TICKETS.A);
+      mockedParseDocument.mockImplementation(async () => parseOfLines(TICKETS.A.lines.map(edit)));
+      const created = await ops.create(createInput(files.A, TICKETS.A, handle));
+      expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+      expectNoWrites(api);
+    });
+
+    it("an unrelated OCR change between review and create needs no new review", async () => {
+      const named = { ...row41, description: "ACME OÜ Pilet 2603160001\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" };
+      const { api, ops, files } = worldSetup(() => [named]);
+      const handle = await prepared(ops, files.A, TICKETS.A);
+      mockedParseDocument.mockImplementation(async () => parseOfLines(TICKETS.A.lines.map(line => line.replace("Tallinn - Tartu", "Tallinn - Tartu."))));
+      const created = await ops.create(createInput(files.A, TICKETS.A, handle));
+      expect(created.ok).toBe(true);
+      expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
     });
 
     // Astra round 2 B1: the second reading slips one glyph ("PiIeti nr") and no longer reads as a ticket. The plan's
