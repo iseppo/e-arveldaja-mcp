@@ -336,7 +336,7 @@ describe("CAMT journal-review acknowledgements in the projection (#10b)", () => 
     expect(slim.execution.held.find(row => row.skip_code === "camt_review_acknowledged")!.acknowledged_review)
       .toEqual({ review_code: "camt_journal_posting_review", journal_ids: [901] });
     const compact = renderCamtImportCompact({ mode: "DRY_RUN", data });
-    expect(compact.summary.counts).toMatchObject({ journal_reviews: 1, acknowledged_reviews: 1 });
+    expect(compact.summary.counts).toMatchObject({ journal_reviews: 1, held_for_review: 1, acknowledged_reviews: 1 });
   });
 });
 

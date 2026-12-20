@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+**A skipped bank row can still need your decision.** The bank statement summary now counts unresolved journal matches and partial imports among the rows held for review. Each row counts once even if it has several warnings. Confirm whether the entry covers the same movement before treating it as booked.
+
 **The assistant now shows which bank payments still need a decision.** A payment from another payer or a blocked duplicate counts toward the review total. If every row needs review, the summary no longer offers to run an empty confirmation. Brief bank rows show available payroll links and flag salary drafts for checking. Sale drafts prompt a readback. For unclear invoice lines, the assistant can request the printed text during extraction without creating a booking plan. The default preview stays compact.
 
 The tool descriptions and workflow suggestions are shorter. Salary and depreciation questions now point to ledger checks. Invoice validation explains malformed VAT rate fields and separates signed total checks from other reasons to review the amounts. The approval, duplicate and posting checks still apply.

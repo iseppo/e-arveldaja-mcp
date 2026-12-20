@@ -1010,6 +1010,8 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   // Neither created nor skipped as duplicates: each needs a human look.
   const heldRows = data.projection.skipped.filter(row => row.skip_code !== undefined && CAMT_HOLD_SKIP_CODES.includes(row.skip_code));
   const allocationReviews = data.projection.skipped.filter(row => row.allocation_unverified);
+  // These filters retain the same row objects. A row can have multiple warnings.
+  const heldCount = new Set([...journalReviews, ...partialLegacy, ...heldRows, ...allocationReviews]).size;
   const truncatedCount = data.results.filter(row => row.description_truncated !== undefined).length;
   const ibanOmittedCount = data.results.filter(row => row.counterparty_iban_omitted === true).length;
   const counts = {
@@ -1021,7 +1023,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     possible_duplicates: possibleDuplicateCount,
     journal_reviews: journalReviews.length,
     auto_matched: nativeMatches.length,
-    held_for_review: heldRows.length + allocationReviews.length,
+    held_for_review: heldCount,
     errors: data.errorCount,
     ...(!dryRun && (data.unwritten?.length ?? 0) > 0 ? (() => {
       const incomplete = camtIncompleteCounts(data.unwritten!);
@@ -1197,14 +1199,15 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     : dryRun
     ? `CAMT dry run would create ${data.createdCount} bank transaction(s), skip ${data.projection.skipped.length}, flag ${possibleDuplicateCount} possible duplicate(s), and report ${data.errorCount} error(s).`
     : `CAMT import created ${data.createdCount} bank transaction(s), skipped ${data.projection.skipped.length}, flagged ${possibleDuplicateCount} possible duplicate(s), and reported ${data.errorCount} error(s).`) +
-    provisionalDayClause(meta, dryRun);
+    provisionalDayClause(meta, dryRun) +
+    (heldCount ? ` ${heldCount} skipped ${heldCount === 1 ? "row needs" : "rows need"} review. Verify each match with the owner before treating it as booked.` : "");
 
   // Journal reviews are skipped rows: they do not block approving the rows a
   // preview creates.
   const status = compactImportStatus({
     dryRun,
     zeroWrite,
-    reviews: journalReviews.length + partialLegacy.length + heldRows.length + allocationReviews.length > 0
+    reviews: heldCount > 0
       || data.statementBalanceCheck?.comparisonUnavailable === true,
     reviewsBlockApproval: false,
     failed: data.errorCount > 0,

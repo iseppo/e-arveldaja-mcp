@@ -411,7 +411,7 @@ describe("CAMT journal reviews and automatic matches in the compact summary", ()
       },
     ];
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: { ...data, projection: { ...data.projection, skipped } } });
-    expect(summary.counts).toMatchObject({ skipped: 6, journal_reviews: 5, auto_matched: 1, possible_duplicates: 0 });
+    expect(summary.counts).toMatchObject({ skipped: 6, journal_reviews: 5, held_for_review: 5, auto_matched: 1, possible_duplicates: 0 });
     expect(summary.warnings?.slice(0, 4).map(w => w.code)).toEqual([
       "camt_duplicate_journal_conflict", "camt_journal_direction_conflict", "camt_journal_posting_review", "camt_journal_review_more",
     ]);
@@ -531,6 +531,8 @@ describe("renderCamtImportCompact — zero-create dry run", () => {
     }));
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate(reviews) });
     expect(summary.status).toBe("needs_review");
+    expect(summary.counts?.held_for_review).toBe(4);
+    expect(summary.message).toContain("4 skipped rows need review");
     const more = summary.warnings?.find(w => w.code === "camt_journal_review_more")?.message ?? "";
     expect(more).toContain("date_from/date_to");
     expect(more).not.toContain("get_execution_plan_page");
