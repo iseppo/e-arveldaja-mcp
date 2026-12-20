@@ -97,6 +97,7 @@ import {
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { einvoiceSupplierInvoiceIds } from "./einvoice-supplier.js";
 import { withTicketCheckedCreate } from "./ticket-payer.js";
 import { isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE } from "../receipts/company-paid-ticket.js";
 export { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
@@ -170,6 +171,8 @@ export interface VerifyDocumentResult {
   paymentReferenceNote?: string;
   /** The owner card (present when nothing blocks). */
   card?: ReadingCard;
+  /** The supplier's recent confirmed invoices that came in as e-invoices: advisory, shown before approval. */
+  einvoiceInvoiceIds?: number[];
   /** The date was lost: no booking is built until the owner types it; this is what create will book (DeferredBookingBasis). */
   bookingBasis?: DeferredBookingBasis;
   /** §5.2a: an earlier create of a matching document may still complete; the owner checks e-arveldaja, then releases it. */
@@ -294,6 +297,20 @@ export function readingHeuristic(parsed: ParsedDocument, fileName: string, own: 
     },
     extracted,
   };
+}
+
+/**
+ * The supplier's recent confirmed e-invoices (session 2026-12-20), from the purchase list the duplicate scan just
+ * read (cached, no extra request). Advisory only: an unreadable list or no supplier gives nothing, never a hold.
+ */
+async function readingEinvoiceInvoiceIds(api: ApiContext, supplierClientId: number | undefined): Promise<number[] | undefined> {
+  if (supplierClientId === undefined) return undefined;
+  try {
+    const ids = einvoiceSupplierInvoiceIds(await api.purchaseInvoices.listAll(), supplierClientId);
+    return ids.length > 0 ? ids : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The §3.6 duplicate set over the union keys, plus the journal-reference scan (fail closed: unavailable holds). */
@@ -821,6 +838,8 @@ export type CreateReadingResult =
       readbackMismatch?: string[];
       /** The date was lost at verify: the booking create computed on the owner's date (review it before confirm). */
       bookingComputedAtCreate?: PlanRecord;
+      /** The supplier's recent confirmed invoices that came in as e-invoices (fresh list): advisory before confirm. */
+      einvoiceInvoiceIds?: number[];
     };
 
 export interface ConfirmReadingInput { planHandle: string; invoiceId?: number; clientName?: string }
@@ -968,6 +987,7 @@ class ReadingDocumentOperations {
         supplierClientId: heuristicResolution?.status === "resolved" ? heuristicResolution.value.client.id ?? null : null,
       };
       holds.push(...(await readingDuplicateHolds(this.api, values, supplierClient?.id, heuristicKeys, { uncached })).map(holdOf));
+      const einvoiceInvoiceIds = await readingEinvoiceInvoiceIds(this.api, supplierClient?.id);
 
       const ownCompany = { name: own?.ownCompanyName ?? null, reg: own?.ownCompanyRegistryCode ?? null, vat: own?.ownCompanyVat ?? null };
       let booking: ReadingBookingResult | undefined;
@@ -1046,6 +1066,7 @@ class ReadingDocumentOperations {
         ...(supplierClient?.id !== undefined && (!itemsSource || dimensionChoiceRequired.length) ? { bookingItemsRequired: true as const } : {}),
         ...(paymentReferenceNote !== undefined ? { paymentReferenceNote } : {}),
         ...(marker ? { indeterminateMarker: marker.id } : {}),
+        ...(einvoiceInvoiceIds ? { einvoiceInvoiceIds } : {}),
       };
       const itemTitleReason = itemsSource !== undefined && "template" in itemsSource && input.booking?.itemTitle === undefined
         ? itemTitleHasDate(itemsSource.template.custom_title) ? "dated" as const
@@ -1265,6 +1286,7 @@ class ReadingDocumentOperations {
         }
         // Every §3.6 scan on the final values with every list cache dropped; journal references fail closed.
         holds.push(...(await readingDuplicateHolds(this.api, final, plan.supplier_client_id, plan.heuristic_keys, { uncached: true })).map(holdOf));
+        const einvoiceInvoiceIds = await readingEinvoiceInvoiceIds(this.api, plan.supplier_client_id);
         if (booking?.effective && (plan.booking === null
           ? plan.booking_basis === undefined || deferredBookingDrift(plan.booking_basis, booking.effective.fingerprint, answered.correctedFields)
           : bookingDrift(plan.booking, booking.effective.fingerprint, answered.correctedFields))) {
@@ -1377,6 +1399,7 @@ class ReadingDocumentOperations {
           ...(confirmPlan ? { confirmPlan } : {}),
           ...(readbackMismatch ? { readbackMismatch } : {}),
           ...(plan.booking === null ? { bookingComputedAtCreate: booking.effective.fingerprint } : {}),
+          ...(einvoiceInvoiceIds ? { einvoiceInvoiceIds } : {}),
         });
       },
     });

@@ -1506,6 +1506,24 @@ describe("pdf workflow tools", () => {
       expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
     });
 
+    it("a supplier whose recent invoices came in as e-invoices is advisory: the draft is created with einvoice_supplier and a warning", async () => {
+      const filePath = createTempInvoiceFile("einvoice.pdf", "%PDF-pdf-bytes");
+      mockedResolveFileInput.mockResolvedValue({ path: filePath });
+      const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
+        purchaseInvoices: { listAll: vi.fn().mockResolvedValue([
+          { id: 1, clients_id: 7, status: "CONFIRMED", create_date: "2026-02-15", number: "EA-1", gross_price: 50, payment_type: "E-arve" },
+        ]) },
+      });
+      const response = await handler(baseArgs(filePath));
+      const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfPayload>(response.content[0]!.text);
+      expect(response.isError).not.toBe(true);
+      expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+      expect(payload.einvoice_supplier).toMatchObject({ code: "supplier_sends_einvoices", einvoice_invoice_ids: [1] });
+      expect(payload.einvoice_supplier?.owner_sentence_et).toContain("e-arvena");
+      expect(payload.einvoice_supplier?.next_action).toContain(`delete draft ${payload.result.id}`);
+      expect(payload.warnings?.[0]).toContain("supplier_sends_einvoices");
+    });
+
     it("a journal already referencing the invoice number is advisory: created even with block_on_duplicate=true, ids-only warning", async () => {
       const filePath = createTempInvoiceFile("referenced.pdf", "%PDF-pdf-bytes");
       mockedResolveFileInput.mockResolvedValue({ path: filePath });

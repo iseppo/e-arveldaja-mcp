@@ -70,6 +70,7 @@ import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice } from
 import { normalizeVatValue } from "../document-identifiers.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
 import { planConfirmDuplicateRefusal, purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { einvoiceSupplierInvoiceIds, einvoiceSupplierSignal } from "./einvoice-supplier.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
 import { checkInvoiceEcbRate, creationRateCheckInput } from "../fx/invoice-rate-check.js";
@@ -682,6 +683,13 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       if (supplierResolution.status === "ambiguous") {
         warnings.push({ code: "supplier_ambiguous", message: "The supplier is ambiguous; resolve it before booking." });
       }
+      // Session 2026-12-20: a supplier whose recent invoices came in as e-invoices. Advisory only (the owner may
+      // know the supplier stopped sending them); from the list already read, so it adds no request.
+      const einvoiceSupplier = einvoiceSupplierSignal(
+        einvoiceSupplierInvoiceIds(allPurchases, input.booking?.supplierClientId ?? resolvedClientId));
+      if (einvoiceSupplier) {
+        warnings.push({ code: einvoiceSupplier.code, message: einvoiceSupplier.next_action, owner_sentence_et: einvoiceSupplier.owner_sentence_et });
+      }
       if (Array.isArray(proposedBooking?.dimension_notes) && proposedBooking.dimension_notes.length > 0) {
         warnings.push({ code: "ambiguous_dimension", message: "A historical account maps to more than one dimension; confirm the dimension." });
       }
@@ -1114,6 +1122,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         ...(duplicateScan.suspects.length > 0 ? { possibleDuplicatePostings: duplicateScan.suspects } : {}),
         journalReferenceScan,
         ...(stored.ticket_payer ? { travelTicket: true as const } : {}),
+        ...(duplicates.einvoiceInvoiceIds ? { einvoiceInvoiceIds: duplicates.einvoiceInvoiceIds } : {}),
         ...(duplicates.invoiceIds.length > 0
           ? { duplicateInvoiceAcknowledged: { kind: duplicates.kind as "number" | "amount_date_other_number", existingInvoiceIds: duplicates.invoiceIds } }
           : {}),

@@ -432,6 +432,18 @@ describe("compute_account_balance tool", () => {
       expect(data.unregistered_drafts).toBeUndefined();
     });
 
+    it("each entry names its source: a TRANSACTION registration carries the bank transaction id, a manual journal none", async () => {
+      const handler = setupWithDimensions([
+        journal({ id: 5, operation_type: "TRANSACTION", operations_id: 14000077, postings: [{ ...posting(ACCOUNT_ID, "D", 12.5), accounts_dimensions_id: WISE }] }),
+        journal({ id: 6, postings: [{ ...posting(ACCOUNT_ID, "C", 2.5), accounts_dimensions_id: WISE }] }),
+      ]);
+      const data = parse((await handler({ account_id: ACCOUNT_ID, accounts_dimensions_id: WISE, include_entries: true })).content[0]!.text);
+      const entries = data.entries as Array<Record<string, unknown>>;
+      expect(entries.find(e => e.journal_id === 5)).toMatchObject({ operation_type: "TRANSACTION", operations_id: 14000077 });
+      expect(entries.find(e => e.journal_id === 6)).not.toHaveProperty("operation_type");
+      expect(entries.find(e => e.journal_id === 6)).not.toHaveProperty("operations_id");
+    });
+
     it("still returns the whole-account total without the filter", async () => {
       const handler = setupWithDimensions(journals);
       const data = parse((await handler({ account_id: ACCOUNT_ID })).content[0]!.text);

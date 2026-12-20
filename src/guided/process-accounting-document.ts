@@ -33,6 +33,7 @@ import { createReadingDocumentOperations, type VerifyDocumentResult } from "../d
 import type { BlankLeaderProof } from "../documents/lost-value-ocr.js";
 import type { ReadingCard } from "../document-reading-card.js";
 import { desandboxText } from "../external-text-renderer.js";
+import { einvoiceSupplierSignal, einvoiceSupplierWarning } from "../documents/einvoice-supplier.js";
 
 // GUIDED FAÇADE. `process_accounting_document` unifies the single-document
 // purchase-invoice booking flow (extract → validate → resolve supplier → check
@@ -369,8 +370,13 @@ export interface ReadToReadPayload {
 export const BOOKING_AFTER_TYPED_DATE_NOTE =
   "The document's date was lost from the text, so the booking is computed when the owner types it. The VAT rate, the journal date and the payment term follow from that date; for a non-VAT company so does the non-VAT form. For a VAT-registered company the VAT account, VAT dimension and VAT article are the ones shown here (from the supplier's template or the items); one shown as null is filled from the purchase-article defaults for the rate in force on the typed date. Create holds when anything shown here differs, and returns the computed booking as booking_computed_at_create; review it before confirm.";
 
+/** Verified reading: the e-invoice advisory goes before the owner's approval of the create. */
+const EINVOICE_BEFORE_APPROVAL_STEP = "First show einvoice_supplier.owner_sentence_et to the owner and ask whether this invoice is waiting in the e-arveldaja e-invoice inbox; if it is, do not create it here (accept the e-invoice in the e-arveldaja web UI).";
+
 function renderVerify(result: VerifyDocumentResult) {
+  const einvoiceSupplier = einvoiceSupplierSignal(result.einvoiceInvoiceIds);
   return {
+    ...(einvoiceSupplier ? { einvoice_supplier: einvoiceSupplier, warnings: [einvoiceSupplierWarning(einvoiceSupplier)] } : {}),
     status: result.status,
     source_sha256: result.sourceSha256,
     packet_digest: result.packetDigest,
@@ -394,7 +400,7 @@ function renderVerify(result: VerifyDocumentResult) {
     ...(result.releasedMarker ? { released_marker: result.releasedMarker } : {}),
     ...(result.planHandle ? { plan_handle: result.planHandle } : {}),
     next_step: result.status === "ready"
-      ? "Review all booking_review.decision_notes with the card and exact booking model. Show the payable account (payable_account); when payable_account.departs_from_history is true, name the history account and get the owner's explicit choice before approval. Show look_here and every card row to the operator and ask each question. After explicit approval, call mode='create' with this plan_handle, the same file and owner_answers for every row (an empty object when there are no rows)."
+      ? (einvoiceSupplier ? `${EINVOICE_BEFORE_APPROVAL_STEP} ` : "") + "Review all booking_review.decision_notes with the card and exact booking model. Show the payable account (payable_account); when payable_account.departs_from_history is true, name the history account and get the owner's explicit choice before approval. Show look_here and every card row to the operator and ask each question. After explicit approval, call mode='create' with this plan_handle, the same file and owner_answers for every row (an empty object when there are no rows)."
       : result.releasedMarker
         ? "The marker is released. Call mode='verify' again with the same file and objects, without release_indeterminate: the duplicate scans re-run uncached before a plan_handle is issued."
       : result.indeterminateMarker
@@ -621,18 +627,20 @@ export function registerProcessAccountingDocumentTool(
           }, true);
         }
         const created = outcome.value;
+        const createdEinvoiceSupplier = einvoiceSupplierSignal(created.einvoiceInvoiceIds, { stage: "draft_created", draftId: created.createdInvoiceId });
         return textResult({
           result: { created_invoice_id: created.createdInvoiceId, document_uploaded: created.documentUploaded, status: "PROJECT" },
+          ...(createdEinvoiceSupplier ? { einvoice_supplier: createdEinvoiceSupplier, warnings: [einvoiceSupplierWarning(createdEinvoiceSupplier)] } : {}),
           corrected_fields: created.correctedFields,
           ...(created.readbackMismatch ? { draft_readback_mismatch: created.readbackMismatch } : {}),
           ...(created.bookingComputedAtCreate ? { booking_computed_at_create: wrapBookingReview(created.bookingComputedAtCreate) } : {}),
-          note: created.readbackMismatch
+          note: (createdEinvoiceSupplier ? "Before any confirm, show einvoice_supplier.owner_sentence_et to the owner: if the e-invoice is waiting in the inbox, delete this draft instead of confirming it. " : "") + (created.readbackMismatch
             ? "Purchase invoice created as DRAFT, but the draft read back differs from the approved booking in the fields listed in draft_readback_mismatch, so no confirm handle was issued: review the draft in e-arveldaja."
             : created.confirmPlan
             ? created.bookingComputedAtCreate
               ? "Purchase invoice created as DRAFT from the verified reading and the source document uploaded. The booking was computed from the owner's typed date: show booking_computed_at_create to the owner; only after the owner approves it and confirmation, call mode='confirm' with confirm_plan; confirm registers only if the draft is unchanged."
               : "Purchase invoice created as DRAFT from the verified reading and the source document uploaded. When the owner's approval covers confirmation, call mode='confirm' with confirm_plan; confirm registers only if the draft is unchanged."
-            : "Purchase invoice created as DRAFT from the verified reading and the source document uploaded. The draft could not be read back, so no confirm handle was issued: review and confirm it in e-arveldaja.",
+            : "Purchase invoice created as DRAFT from the verified reading and the source document uploaded. The draft could not be read back, so no confirm handle was issued: review and confirm it in e-arveldaja."),
           ...(created.confirmPlan ? { confirm_plan: { plan_handle: created.confirmPlan.planHandle, invoice_id: created.confirmPlan.invoiceId } } : {}),
           mutation_occurred: true,
         });
@@ -877,6 +885,8 @@ export function registerProcessAccountingDocumentTool(
         warnings.push(...formatJournalReferenceWarnings(execution.journalReferenceScan));
       }
       const referencingJournalIds = execution.journalReferenceScan.hits.map(hit => hit.journal_id);
+      const einvoiceSupplier = einvoiceSupplierSignal(execution.einvoiceInvoiceIds, { stage: "draft_created", draftId: execution.createdInvoiceId });
+      if (einvoiceSupplier) warnings.unshift(einvoiceSupplierWarning(einvoiceSupplier));
       return textResult({
         result: {
           created_invoice_id: execution.createdInvoiceId,
@@ -896,6 +906,7 @@ export function registerProcessAccountingDocumentTool(
             }
           : {}),
         ...(referencingJournalIds.length > 0 ? { referencing_journal_ids: referencingJournalIds } : {}),
+        ...(einvoiceSupplier ? { einvoice_supplier: einvoiceSupplier } : {}),
         ...(execution.duplicateInvoiceAcknowledged
           ? {
               duplicate_invoice_number_acknowledged: {

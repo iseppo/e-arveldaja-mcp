@@ -487,3 +487,16 @@ describe("process_bank_input — capability-aware elicitation + persisted defaul
     expect(payload.choices[0].label).toContain("UNTRUSTED_OCR_START");
   });
 });
+
+describe("fileless Wise activity keys in mode='show_details' (Astra 0.56 m4)", () => {
+  it("names every activity key it was given", async () => {
+    const { handler } = setup();
+    const result = await handler({ mode: "show_details", wise_activity: { profileId: 1 }, approved_wise_ids: ["TRANSFER-1"] });
+    expect(result.isError).toBe(true);
+    const refusal = parse(result);
+    expect(refusal).toMatchObject({ category: "wise_activity_arguments_invalid", mutation_occurred: false, unexpected_keys: ["wise_activity", "approved_wise_ids"] });
+    expect(refusal.next_step).toContain("the fileless Wise activity keys are unsupported there");
+    const one = parse(await handler({ mode: "show_details", approved_wise_ids: ["TRANSFER-1"] }));
+    expect(one.unexpected_keys).toEqual(["approved_wise_ids"]);
+  });
+});

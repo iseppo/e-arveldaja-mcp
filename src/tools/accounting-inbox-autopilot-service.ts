@@ -869,7 +869,9 @@ function summarizeAutopilotToolResult(
               ? ": the journal list could not be read to check for an earlier booking; re-run the batch"
               : duplicateJournalIds.length > 0
                 ? `: the payment may already be booked by journal(s) ${duplicateJournalIds.join(", ")}`
-                : "";
+                : recordAt(item, "einvoice_supplier_hold") !== undefined
+                  ? ": this supplier's invoices have come in as e-invoices, so this one is probably waiting in the e-arveldaja e-invoice inbox"
+                  : "";
           return toAutopilotFollowUp(
             tool,
             `${fileName} was left for review in the dry run (${classification})${duplicateSuffix}.`,

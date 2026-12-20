@@ -6,6 +6,7 @@ import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.
 import { isStrictDate } from "../strict-date.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
 import { ownerReceiptHold, ownerReceiptKey, withOwnerReceiptLock, type OwnerReceiptHold } from "../receipts/owner-booking.js";
+import { einvoiceSupplierInvoiceIds } from "./einvoice-supplier.js";
 
 // All byte-backed purchase writers must serialize with owner-expense creation
 // through upload and cleanup. Always take the purchase FIFO first.
@@ -48,6 +49,11 @@ export type PurchaseIntakeDuplicateScan = {
   /** Numbered input held because an existing amount/date match lacks a number (also listed on a mixed result). */
   existingBlankNumberIds?: number[];
   comparisonUnavailable?: Array<"gross_price" | "invoice_date">;
+  /**
+   * The supplier's recent confirmed invoices that came in as e-invoices (`einvoiceSupplierInvoiceIds`, read
+   * from the same fresh list; present only when nonempty). Not a duplicate: callers warn or hold on it.
+   */
+  einvoiceInvoiceIds?: number[];
 };
 
 export type PurchaseIntakeDuplicateRefusal = {
@@ -254,6 +260,8 @@ export async function scanPurchaseIntakeDuplicates(
   });
   const matches = result[numbered ? "candidate_invoice_number_matches" : "candidate_same_amount_date_matches"] as { items: Array<{ id?: number }> };
   const invoiceIds = matches.items.flatMap(row => row.id === undefined ? [] : [row.id]);
+  const einvoiceIds = einvoiceSupplierInvoiceIds(rows, candidate.supplierClientId);
+  const einvoice = einvoiceIds.length ? { einvoiceInvoiceIds: einvoiceIds } : {};
   // Even when a supplier reuses a number, a separate same-amount match
   // under another or missing number may be the actual duplicate.
   // The gross is the supplied one, else the one the totals
@@ -265,7 +273,7 @@ export async function scanPurchaseIntakeDuplicates(
     const zeroCompares = candidate.zeroGrossIsValue === true && candidate.grossPrice === 0;
     if (typeof gross !== "number" || !Number.isFinite(gross) || (gross === 0 && !zeroCompares)) unavailable.push("gross_price");
     if (typeof candidate.invoiceDate !== "string" || !isStrictDate(candidate.invoiceDate)) unavailable.push("invoice_date");
-    if (unavailable.length) return { kind: "amount_date_other_number", invoiceIds, comparisonUnavailable: unavailable };
+    if (unavailable.length) return { kind: "amount_date_other_number", invoiceIds, comparisonUnavailable: unavailable, ...einvoice };
     const other = otherNumberAmountDateMatches(sameCurrency, candidate.supplierClientId, candidate.invoiceNumber, gross!, candidate.invoiceDate!);
     if (other.length > 0) {
       const blankIds = other.filter(row => !normalizeInvoiceNumberForComparison(row.number)).map(row => row.id!);
@@ -274,8 +282,9 @@ export async function scanPurchaseIntakeDuplicates(
         // Also on a mixed result, so an id-by-id acknowledgement never clears a blank-number match.
         ...(blankIds.length ? { existingBlankNumberIds: blankIds } : {}),
         invoiceIds: [...invoiceIds, ...other.map(row => row.id!)],
+        ...einvoice,
       };
     }
   }
-  return { kind: numbered ? "number" : "amount_date", invoiceIds };
+  return { kind: numbered ? "number" : "amount_date", invoiceIds, ...einvoice };
 }

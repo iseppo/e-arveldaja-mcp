@@ -36,12 +36,30 @@ export interface PayrollRemainderRoute {
   next_action: string;
 }
 
+/**
+ * The third payroll route (owner run 2026-12-20, live): a payment in another month than the payout (e.g. a 0.01 €
+ * remainder of November's salary paid in December). e-arveldaja does not link a December bank payment to a November
+ * payout, so the owner adds a manual payment from 1360 (aruandev isik) on the payout, dated in the payout month, and
+ * the bank row is then confirmed to 1360 with the reporting person's dimension (the MCP can do that confirm).
+ */
+export const PAYROLL_OTHER_MONTH_ROUTE_ET =
+  "Kui makse on teises kuus kui väljamakse (nt novembri palga jääk makstud detsembris), ei saa e-arveldaja pangamakset väljamaksega siduda: " +
+  "ava Personal → Väljamaksete arvestus → see väljamakse → „Lisa käsitsi”, lisa makse sama summaga kontolt 1360 (aruandev isik), kuupäevaga väljamakse kuus " +
+  "(nt kuu viimane päev), ja seo see väljamaksega; seejärel kinnita pangarida kontole 1360 aruandva isiku dimensiooniga.";
+
+export const PAYROLL_OTHER_MONTH_ROUTE_EN =
+  "When the payment falls in another month than the payout (e.g. a remainder of November's salary paid in December), e-arveldaja will not link the bank payment " +
+  "to that payout: the owner opens Personal → Väljamaksete arvestus → the payout → „Lisa käsitsi” and adds a manual payment of the same amount from account 1360 " +
+  "(aruandev isik), dated within the payout month (e.g. its last day), linked to the payout; after that the bank row is confirmed to 1360 with the reporting " +
+  "person's dimension (confirm_transaction with related_sub_id, once the owner says the manual payment is in place).";
+
 /** The salary-payment guidance, shared by the payroll hint and the 409 refusal for the payroll liability account. */
 export function payrollPaymentGuidance(accountNumber: string): { owner_sentence_et: string; next_action: string } {
   return {
     owner_sentence_et: "See on palgamakse: ära kirjenda seda otse kontole " + accountNumber + ". Seo makse e-arveldajas palgaarvestusega " +
       "(Personal → Väljamaksete arvestus, ava arvestus; seotud makse on plokis „Tasumised”) või, kui raha läks muud teed (nt Wise'i raha aruandvale isikule), " +
       "vajuta arvestusel „Tühista väljamakse kanded”, märgi arvestus valikuga „Märgi makstuks” koos maksva konto ja kuupäevaga ning kinnita uuesti. " +
+      PAYROLL_OTHER_MONTH_ROUTE_ET + " " +
       "Otse kontole " + accountNumber + " kirjendamisel jääb arvestus „tasumata” ja tulumaks kontole 2521, mitte 2520, ja TSD läheb valeks.",
     next_action: `This row may be a salary payment (payroll liability account ${accountNumber}). Do not book it straight to ${accountNumber}: ` +
       `neither a journal D ${accountNumber} / C bank nor confirming the bank row to ${accountNumber}, and do not delete the row. ` +
@@ -49,6 +67,7 @@ export function payrollPaymentGuidance(accountNumber: string): { owner_sentence_
       "The public API has no payroll endpoints, so the MCP cannot do this itself: ask the owner to link the bank payment to the payroll calculation in e-arveldaja " +
       "(menu Personal → Väljamaksete arvestus, open the calculation; a linked payment appears under „Tasumised”), or, when the money went through another route (e.g. Wise money booked to 1360 aruandev isik), " +
       "to press „Tühista väljamakse kanded” on the calculation, tick \"Märgi makstuks\" with the paying account and date, and re-confirm. " +
+      PAYROLL_OTHER_MONTH_ROUTE_EN + " " +
       "This is a hint only: nothing is held or written, and the row stays unconfirmed until the owner has done this.",
   };
 }
@@ -57,10 +76,11 @@ export function payrollPaymentGuidance(accountNumber: string): { owner_sentence_
 export function payrollAmountOnlyGuidance(accountNumber: string): { owner_sentence_et: string; next_action: string } {
   return {
     owner_sentence_et: "Summa kattub maksmata palgaga. Kontrolli saajat ja palgaarvestust. Kui see on palgamakse, jäta pangarida alles ja seo see " +
-      "e-arveldajas palgaarvestusega (Personal → Väljamaksete arvestus). Kui saaja on teine, kontrolli makse selgitust ja arvet.",
+      "e-arveldajas palgaarvestusega (Personal → Väljamaksete arvestus). " + PAYROLL_OTHER_MONTH_ROUTE_ET + " Kui saaja on teine, kontrolli makse selgitust ja arvet.",
     next_action: `Only the amount matches the open payroll liability (account ${accountNumber}); nothing says this row is a salary payment. ` +
       "Check the payee and the payroll calculation first. If it is salary, keep the draft and ask the owner to link it to the payroll calculation " +
-      `in e-arveldaja (Personal → Väljamaksete arvestus); do not book it straight to ${accountNumber}. Otherwise continue matching the payment as usual. ` +
+      `in e-arveldaja (Personal → Väljamaksete arvestus); do not book it straight to ${accountNumber}. ` + PAYROLL_OTHER_MONTH_ROUTE_EN + " " +
+      "Otherwise continue matching the payment as usual. " +
       "This is a hint only: nothing is held or written.",
   };
 }

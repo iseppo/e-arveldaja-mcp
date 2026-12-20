@@ -131,6 +131,11 @@ export interface ReceiptBatchFileResult {
   owner_receipt_hold?: import("../receipts/owner-booking.js").OwnerReceiptHold;
   /** needs_review only: a travel ticket held until the owner says who paid it (the notes list possible matches). */
   travel_ticket_hold?: { code: "travel_ticket_payer_unproven" };
+  /**
+   * needs_review only (dry run and execute): the supplier's recent confirmed invoices came in as e-invoices, so this
+   * one is probably waiting in the e-invoice inbox. No batch acknowledgement: the owner books it with a single-document tool.
+   */
+  einvoice_supplier_hold?: { code: "supplier_sends_einvoices"; einvoice_invoice_ids: number[]; owner_sentence_et: string };
   file: ReceiptFileInfo;
   classification: ReceiptClassification;
   status: ReceiptBatchStatus;
