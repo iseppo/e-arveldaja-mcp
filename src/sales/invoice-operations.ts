@@ -18,6 +18,7 @@ import { totalWithAbsoluteDiscount, parseSaleInvoiceItems, prepareSaleInvoiceIte
 import { bankRefChange, isSaleInvoiceNotConfirmedError, readBackSaleInvoice, saleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import { logAudit } from "../audit-log.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
+import { completeDeliveryRequest, DELIVERY_CHANNEL_REQUIRED } from "../api/sale-invoices.api.js";
 import {
   saleLedgerScope, matchesSaleEvidence, saleCreateRecoveryFor, saleCreateIntent, heldSaleCreate,
   type SaleCreateIntent, type SaleCreateRecoverySession,
@@ -419,6 +420,9 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (input.action === "create") {
       const conflict = clientInputConflict(input.payload);
       if (conflict) return conflict;
+    }
+    if (input.action === "send" && !completeDeliveryRequest(input.payload ?? {})) {
+      return fail("delivery_channel_required", DELIVERY_CHANNEL_REQUIRED);
     }
     if (input.action === "update") {
       const errors = validateUpdateFields(desandboxAllStrings(input.payload ?? {}), "sale_invoice", { managedSale: true });
@@ -1025,13 +1029,14 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   }
 
   private async executeSend(input: SaleInvoiceExecuteInput): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
-    const request = desandboxAllStrings(input.payload ?? {}) as SaleInvoiceDeliveryRequest;
+    const request = completeDeliveryRequest(desandboxAllStrings(input.payload ?? {}) as Partial<SaleInvoiceDeliveryRequest>);
+    if (!request) return fail("delivery_channel_required", DELIVERY_CHANNEL_REQUIRED);
     let result;
     try { result = await this.api.saleInvoices.sendEinvoice(input.id!, request); } catch (error) { return this.uncertain("sendEinvoice", input.id!, error); }
     logAudit({
       tool: "manage_sale_invoice", action: "SENT", entity_type: "sale_invoice", entity_id: input.id!,
       summary: `Sent sale invoice ${input.id!}`,
-      details: { send_einvoice: (request as { send_einvoice?: boolean }).send_einvoice, send_email: (request as { send_email?: boolean }).send_email },
+      details: { send_einvoice: request.send_einvoice, send_email: request.send_email },
     });
     return ok({ mode: "execute", action: "send", id: input.id!, result });
   }

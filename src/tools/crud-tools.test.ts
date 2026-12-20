@@ -2038,6 +2038,22 @@ describe("update_transaction", () => {
   });
 });
 
+describe("send_sale_invoice delivery body", () => {
+  it("sends both channel flags, the unselected one false, and refuses a send with no channel before any request", async () => {
+    const sendEinvoice = vi.fn().mockResolvedValue({ code: 0, messages: [] });
+    const { handler } = getCrudToolHarness("send_sale_invoice", { saleInvoices: { sendEinvoice } });
+    await handler({ id: 5, send_einvoice: true });
+    expect(sendEinvoice).toHaveBeenCalledWith(5, { send_einvoice: true, send_email: false });
+
+    for (const args of [{ id: 5 }, { id: 5, send_einvoice: false, send_email: false }]) {
+      const result = await handler(args) as { isError?: boolean; content: Array<{ text: string }> };
+      expect(result.isError).toBe(true);
+      expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "delivery_channel_required" });
+    }
+    expect(sendEinvoice).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("update_* allowlists", () => {
   it("update_client rejects is_active without mutating", async () => {
     const { api, handler } = getCrudToolHarness("update_client");
