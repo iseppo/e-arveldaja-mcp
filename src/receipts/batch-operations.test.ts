@@ -2287,8 +2287,14 @@ describe("receipt batch — document-scope and amount-evidence holds, extraction
       signal: "multiple_documents_in_file",
       held: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000002", ...labelledTrio]),
       clean: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000001", ...labelledTrio]),
-      // A ticket number under an invoice heading is a travel ticket (Astra 2026-12-20 B3): without company bank proof
-      // the clean twin is held for its payer, not for this signal.
+    },
+    {
+      // The same with travel context ("Väljumine"): a travel ticket, so without company bank proof the clean twin is
+      // held for its payer, not for this signal. A ticket-number label alone can be a support ticket (Astra round 2 M4).
+      name: "multiple_documents_in_file (travel ticket)",
+      signal: "multiple_documents_in_file",
+      held: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000002", "Väljumine 20.03.2026 18:00", ...labelledTrio]),
+      clean: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000001", "Väljumine 20.03.2026 18:00", ...labelledTrio]),
       ticket: true,
     },
     {
@@ -4502,6 +4508,34 @@ describe("a payerless travel ticket is the company's purchase only on company ba
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
   });
 
+  // Astra round 2 B2: the shared label spellings reach the batch's invoice check too; M4: a support label alone does not.
+  it.each([
+    ["a 'Pilet nr' bus ticket with a Bussipilet heading", "Arve nr 2603200001\nPilet nr 2603200001\nBussipilet Tallinn–Tartu\nVäljumine 18:00\nKokku 124,00 EUR\nNäidis Buss AS"],
+    ["'Ticket No' with From, To and Seat", "Invoice 2603200001\nTicket No 2603200001\nFrom: Riga\nTo: Tallinn\nSeat 12A\nTotal 124.00 EUR\nNäidis Buss AS"],
+  ])("%s read as an invoice is held for its payer, zero writes", async (_name, text) => {
+    await primeKnownTicket({ id: "none", supplier: "AS Näidis Buss", code: "10000001", text });
+    const { api, spies } = ticketApi(() => []);
+    const ops = makeOperations(api);
+    const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
+    expect(dry.value.results[0]!.notes.join(" ")).toContain("Travel ticket: no proof yet of who paid it.");
+    const run = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false,
+      approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create });
+    expect(run.ok && run.value.results[0]?.status).toBe("needs_review");
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it("a service invoice with a support 'Pileti nr' label and no trip is no ticket hold", async () => {
+    await primeKnownTicket({ id: "none", supplier: "AS Näidis Buss", code: "10000001",
+      text: "Arve nr 2603200001\nIT kasutajatugi\nPileti nr 2603200001\nTööjaama hooldus 1 h\nKokku 124,00 EUR\nNäidis IT OÜ" });
+    const { api } = ticketApi(() => []);
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error(dry.error.code);
+    expect(dry.value.results[0]!.classification).toBe("purchase_invoice");
+    expect(dry.value.results[0]!.notes.join(" ")).not.toContain("Travel ticket");
+  });
+
   it.each(knownTickets)("$id layout and the ticket's own bank row cannot remove a duplicate hold", async ticket => {
     await primeKnownTicket(ticket);
     const { api, spies } = ticketApi(() => [bankRow(41, { bank_account_name: ticket.supplier, description: "2603209999\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" })]);
@@ -4547,7 +4581,7 @@ describe("a payerless travel ticket is the company's purchase only on company ba
   describe("a held ticket already booked elsewhere is named in the note", () => {
     const journal = (id: number, overrides: Record<string, unknown> = {}) => ({
       id, title: "Kaardimakse", effective_date: "2026-03-20", registered: true, is_deleted: false, document_number: null,
-      operation_type: "JOURNAL", clients_id: null, postings: [], ...overrides,
+      operation_type: "ENTRY", clients_id: null, postings: [], ...overrides,
     });
     type JournalApi = {
       journals: { listAll: ReturnType<typeof vi.fn>; listAllWithPostings?: ReturnType<typeof vi.fn> };
@@ -4607,7 +4641,8 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     });
 
-    it("a journal of the same supplier paying the same amount from the bank near the ticket date (payerless ticket)", async () => {
+    // Astra round 2 M1: the same supplier and amount near the date, without the ticket's number, is only a possible match.
+    it("a journal of the same supplier paying the same amount from the bank near the ticket date is only a possible match (payerless ticket)", async () => {
       const { api, spies } = ticketApi(() => []);
       const bankLeg = { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 124, base_amount: 124, cl_currencies_id: "EUR" };
       withJournals(api, [
@@ -4619,9 +4654,12 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
       const note = heldNote(dry.value.results[0]!.notes);
-      expect(note).toContain("journal 903 (a bank payment of 124.00 on 2026-03-20)");
+      expect(note).toContain("Possible match, not proven to be this ticket: journal 903 (a bank payment of 124.00 on 2026-03-20; " +
+        "no ticket or basket number ties it to this ticket)");
       expect(note).not.toContain("904");
-      expect(note).not.toContain("book it as a purchase invoice");
+      expect(note).not.toContain("Do not book it again");
+      // The payer question stays.
+      expect(note).toContain("if the company paid it, book it as a purchase invoice");
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     });
 
@@ -4634,8 +4672,24 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ status: "needs_review" });
       const note = heldNote(dry.value.results[0]!.notes);
-      expect(note).toContain("This ticket appears to be booked already: purchase invoice 3 (same supplier and number).");
+      expect(note).toContain("This ticket appears to be booked already: purchase invoice 3 (same supplier, number, date and amount).");
       expect(note).not.toContain("book it as a purchase invoice");
+    });
+
+    // Astra round 2 M1: two same-price tickets of one supplier a few days apart, each with its own number.
+    it("the first of two same-price tickets booked days earlier under its own number is only a possible match for the second", async () => {
+      const { api, spies } = ticketApi(() => []);
+      (api as unknown as TicketApi).purchaseInvoices.listAll.mockResolvedValue([
+        HISTORY, { ...HISTORY, id: 3, number: "2603160001", create_date: "2026-03-16", journal_date: "2026-03-16", gross_price: 124 },
+      ]);
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]).toMatchObject({ status: "needs_review" });
+      const note = heldNote(dry.value.results[0]!.notes);
+      expect(note).toContain("Possible match, not proven to be this ticket: purchase invoice 3");
+      expect(note).not.toContain("Do not book it again");
+      expect(note).toContain("if the company paid it, book it as a purchase invoice");
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     });
   });
 

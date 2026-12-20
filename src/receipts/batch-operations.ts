@@ -12,7 +12,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { normalizeVatValue } from "../document-identifiers.js";
-import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
+import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { findAttachedInvoice, MAX_ATTACHMENT_CHECKS, MAX_ATTACHMENT_READS, newAttachmentCheckBudget, verifyCurrentAttachment, type AttachmentCheckBudget, type AttachmentCheckOutcome } from "./already-booked.js";
 import { parseDocument } from "../document-parser.js";
 import {
@@ -78,6 +78,7 @@ import {
   TRAVEL_TICKET_PAYER_UNPROVEN, type CompanyPaidTicketDecision,
 } from "./company-paid-ticket.js";
 import { findTicketExistingBooking, ticketBookingAdvice, type TicketExistingBooking } from "./ticket-existing-booking.js";
+import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
 import type {
   ReceiptBatchResult,
@@ -460,17 +461,13 @@ function duplicateDecision(
   }
   // Suppliers can reuse numbers. A number hit anywhere in history warrants
   // review, but only one fully corroborated row can justify skipping.
-  const number = normalizeInvoiceNumberForComparison(extracted.invoice_number);
-  const matches = context.purchaseInvoices.filter(invoice =>
-    invoice.clients_id === clientId && !isInvalidatedPurchaseInvoice(invoice) &&
-    normalizeInvoiceNumberForComparison(invoice.number) === number);
-  const [invoice] = matches;
-  const currency = extracted.currency?.trim().toUpperCase();
-  if (!number || extracted.invoice_number?.trim().toUpperCase().startsWith("AUTO-") ||
-      matches.length !== 1 || !invoice || invoice.id !== duplicate.invoice_id ||
-      !extracted.invoice_date || invoice.create_date !== extracted.invoice_date ||
-      !currency || invoice.cl_currencies_id?.trim().toUpperCase() !== currency ||
-      !Number.isFinite(extracted.total_gross) || invoice.gross_price !== extracted.total_gross) {
+  const invoice = corroboratedNumberMatch(context.purchaseInvoices, clientId, {
+    ...(extracted.invoice_number !== undefined ? { invoiceNumber: extracted.invoice_number } : {}),
+    ...(extracted.invoice_date !== undefined ? { date: extracted.invoice_date } : {}),
+    ...(extracted.currency !== undefined ? { currency: extracted.currency } : {}),
+    ...(extracted.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
+  });
+  if (!invoice || invoice.id !== duplicate.invoice_id) {
     return {
       kind: "review",
       note: `Possible duplicate of purchase invoice ${duplicate.invoice_id}. ` +

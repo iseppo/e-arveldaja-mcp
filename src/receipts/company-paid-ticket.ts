@@ -5,6 +5,7 @@ import { isValidEeRegistryCode, isValidIban } from "../document-identifiers.js";
 import { documentWords, loadDocumentEntries } from "../ee-documents.js";
 import { isPayerlessTravelTicket, type ReceiptClassification } from "../tools/receipt-extraction.js";
 import { RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import { BASKET_OR_ORDER_LABEL, hasTravelTicketWording, TICKET_NUMBER_LABEL } from "../travel-ticket-wording.js";
 import { readAmountsWithinCents } from "../money-cents.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { isProjectTransaction } from "../transaction-status.js";
@@ -63,46 +64,100 @@ function isPartyIdentifier(token: string, before: string): boolean {
     /^372\d{7,8}$/.test(token) || PHONE_CONTEXT_RE.test(before);
 }
 
-/** Identifier-like tokens (at least 6 digits): a ticket's basket or order number in a bank-link payment's text. */
+// A date ("2026-03-20", "20/03/2026") is no identifier, even with six digits.
+const DATE_TOKEN_RE = /^(?:\d{4}[-/_]\d{1,2}[-/_]\d{1,2}|\d{1,2}[-/_]\d{1,2}[-/_]\d{4})$/;
+
+/**
+ * An identifier in its one consistent form, compared whole: upper case, separators (-, /, _) removed, so
+ * "260320-001" and "260320/001" are one number and "260320-002" another (the suffix stays part of it).
+ */
+const identifierKey = (value: string) => value.toUpperCase().replace(/[-/_]/g, "");
+
+/**
+ * Identifier-like tokens in their printed form (at least 6 digits, a suffix after "-", "/" or "_" kept: "260320-001"),
+ * never a date or a party identifier: a ticket's basket or order number in a bank-link payment's text.
+ */
 function identifierTokens(text?: string | null): string[] {
   const source = text ?? "";
   const tokens: string[] = [];
-  for (const match of source.matchAll(/[\p{L}\p{N}]+/gu)) {
+  for (const match of source.matchAll(/[\p{L}\p{N}]+(?:[-/_][\p{L}\p{N}]+)*/gu)) {
     const token = match[0];
-    if ((token.match(/\d/g)?.length ?? 0) < 6) continue;
+    if ((token.match(/\d/g)?.length ?? 0) < 6 || DATE_TOKEN_RE.test(token)) continue;
     const before = source.slice(Math.max(0, match.index - 24), match.index).split("\n").pop() ?? "";
-    if (!isPartyIdentifier(token, before)) tokens.push(token);
+    if (!isPartyIdentifier(token, before) && !isPartyIdentifier(identifierKey(token), before)) tokens.push(token);
   }
   return tokens;
 }
 
-// A ticket, basket or order number after its label. Only these (and the ticket's own number) tie a bank row to one
-// ticket: a customer number, a phone number or any other six-digit token printed on every ticket never does.
+const LABELLED_VALUE = String.raw`\.?[:#\t ¦.-]*([A-Z0-9][A-Z0-9/_-]*)`;
+// A ticket, basket or order number after its label (the labels shared with extraction and detection). Only these (and
+// the ticket's own number) tie a bank row to one ticket: a customer number, a phone number or any other six-digit
+// token printed on every ticket never does.
 const TICKET_IDENTIFIER_RE = new RegExp(
-  String.raw`(?<![\p{L}\d])(?:pileti?\s*(?:nr|number)|ticket\s*(?:no|nr|number)|ostukorvi\s*(?:nr|number)|basket\s*(?:no|nr|number)|` +
-  String.raw`tellimus(?:e\s*(?:nr|number))?|order\s*(?:no|nr|number))\.?[:#\t ¦.-]*([A-Z0-9][A-Z0-9/_-]*)`,
-  "giu",
-);
+  String.raw`(?<![\p{L}\d])(?:${TICKET_NUMBER_LABEL}|${BASKET_OR_ORDER_LABEL})` + LABELLED_VALUE, "giu");
+// In a payment's description a bare "Pilet 2603200002" or "Ticket 2603200002" also names a ticket.
+const ROW_TICKET_IDENTIFIER_RE = new RegExp(
+  String.raw`(?<![\p{L}\d])(?:${TICKET_NUMBER_LABEL}|${BASKET_OR_ORDER_LABEL}|pileti?|ticket)` + LABELLED_VALUE, "giu");
 
-/** The labelled ticket, basket and order numbers in `text` (at least 6 digits, never a party identifier). */
-export function labelledTicketIdentifiers(text: string | null | undefined): string[] {
+function labelledIdentifiers(text: string | null | undefined, pattern: RegExp): string[] {
   const found = new Set<string>();
-  for (const match of (text ?? "").matchAll(TICKET_IDENTIFIER_RE)) {
+  for (const match of (text ?? "").matchAll(pattern)) {
     for (const token of identifierTokens(match[1])) found.add(token);
   }
   return [...found];
 }
 
-/** The identifiers that name this ticket: its labelled ticket, basket and order numbers and its own number. */
-function ticketIdentifiers(documentText: string | undefined, invoiceNumber: string | undefined): Set<string> {
-  return new Set([...labelledTicketIdentifiers(documentText), ...identifierTokens(invoiceNumber)]);
+/** The labelled ticket, basket and order numbers in `text`, whole as printed (at least 6 digits, never a party identifier). */
+export function labelledTicketIdentifiers(text: string | null | undefined): string[] {
+  return labelledIdentifiers(text, TICKET_IDENTIFIER_RE);
+}
+
+/** `value` is one whole identifier (at least 6 digits, not a date or a party identifier), not a short number or a fragment. */
+export function isWholeTicketIdentifier(value: string | null | undefined): boolean {
+  const trimmed = (value ?? "").trim();
+  const tokens = identifierTokens(trimmed);
+  return tokens.length === 1 && tokens[0] === trimmed;
+}
+
+/** The identifiers that name this ticket, by key: its labelled ticket, basket and order numbers and its own number. */
+function ticketIdentifiers(documentText: string | undefined, invoiceNumber: string | undefined): Map<string, string> {
+  return new Map([...labelledTicketIdentifiers(documentText), ...identifierTokens(invoiceNumber)].map(token => [identifierKey(token), token]));
+}
+
+/**
+ * Two different numbers of one series: both carry a suffix and share a part of at least 6 digits ("260320-001" and
+ * "260320-002"). A plain number equal to one part ("260320", often a card row's date) or contained in another is
+ * neither a match nor a conflict.
+ */
+function sameSeriesOtherNumber(a: string, b: string): boolean {
+  if (identifierKey(a) === identifierKey(b)) return false;
+  const parts = (value: string) => value.toUpperCase().split(/[-/_]/);
+  const partsA = parts(a);
+  const partsB = parts(b);
+  if (partsA.length < 2 || partsB.length < 2) return false;
+  const digits = (value: string) => (value.match(/\d/g)?.length ?? 0) >= 6;
+  return partsA.some(part => digits(part) && partsB.includes(part));
 }
 
 const rowTexts = (transaction: Transaction) => [transaction.description, transaction.ref_number];
 
-/** The row's description or reference carries an identifier printed on this ticket. */
-const rowNamesTicket = (transaction: Transaction, documentTokens: ReadonlySet<string>) =>
-  rowTexts(transaction).some(text => identifierTokens(text).some(token => documentTokens.has(token)));
+/** The row's description or reference carries, whole, an identifier printed on this ticket. */
+const rowNamesTicket = (transaction: Transaction, documentTokens: ReadonlyMap<string, string>) =>
+  rowTexts(transaction).some(text => identifierTokens(text).some(token => documentTokens.has(identifierKey(token))));
+
+/**
+ * The row names another ticket: a ticket, basket or order number (also a bare "Pilet 2603200002") this ticket does not
+ * print, or another number of the same series as one it prints ("260320-001" for "260320-002"). Such a row proves
+ * nothing, whatever else names the supplier.
+ */
+function rowNamesOtherTicket(transaction: Transaction, documentTokens: ReadonlyMap<string, string>): boolean {
+  const texts = rowTexts(transaction);
+  if (texts.flatMap(text => labelledIdentifiers(text, ROW_TICKET_IDENTIFIER_RE)).some(token => !documentTokens.has(identifierKey(token)))) {
+    return true;
+  }
+  return texts.flatMap(text => identifierTokens(text)).some(token =>
+    !documentTokens.has(identifierKey(token)) && [...documentTokens.values()].some(printed => sameSeriesOtherNumber(token, printed)));
+}
 
 /**
  * `text` carries the supplier's first two name words in order, legal form removed (a card row reads
@@ -120,7 +175,7 @@ export function textNamesSupplier(text: string | null | undefined, supplier: Pic
  * names the supplier (`textNamesSupplier`); or its description or reference carries an identifier printed on the
  * ticket (a bank-link payment names the basket number, which differs from the ticket number).
  */
-function rowNamesSupplier(transaction: Transaction, supplier: Client, documentTokens: ReadonlySet<string>): boolean {
+function rowNamesSupplier(transaction: Transaction, supplier: Client, documentTokens: ReadonlyMap<string, string>): boolean {
   if (supplier.id !== undefined && transaction.clients_id === supplier.id) return true;
   if (rowNamesTicket(transaction, documentTokens)) return true;
   return [transaction.bank_account_name, transaction.description].some(text => textNamesSupplier(text, supplier));
@@ -133,12 +188,6 @@ export function hasTravelTicketLayout(text: string): boolean {
   return words.includes(" sõidupilet ") ||
     (words.includes(" pileti nr ") && (words.includes(" reisi kokkuvõte ") || words.includes(" ostukorvi nr ")));
 }
-
-// Ticket wording that needs nothing else: the Estonian ticket heading, ticket-number label and trip/passenger lines.
-const TICKET_PHRASES = [" sõidupilet ", " pileti nr ", " pileti number ", " reisi kokkuvõte ", " reisija nimi "];
-// An English ticket-number label counts with a trip, passenger or basket line ("Ticket No" alone is also a support case).
-const ENGLISH_TICKET_LABELS = [" ticket no ", " ticket nr ", " ticket number "];
-const ENGLISH_TRIP_PHRASES = [" journey ", " passenger ", " departure ", " basket no ", " basket nr ", " basket number "];
 
 let ticketMarkerSets: string[][] | undefined;
 /** The shipped knowledge's travel-ticket marker sets (an unreadable knowledge base adds none; the generic words stay). */
@@ -154,16 +203,16 @@ function knowledgeTicketMarkers(): string[][] {
 }
 
 /**
- * The text reads as a travel ticket, whatever the document is classified as and whatever its file is called: the
- * ticket heading or ticket-number label (Sõidupilet, Pileti nr), a trip summary or passenger line, an English
- * ticket-number label with a journey, passenger or basket line, or every marker of a shipped travel-ticket layout.
+ * The text reads as a travel ticket, whatever the document is classified as and whatever its file is called: travel
+ * ticket wording (`hasTravelTicketWording`: a Sõidupilet/Bussipilet/Rongipilet heading, a trip summary or passenger
+ * line, or the ticket word or a ticket-number label such as Pilet, Pileti nr, Pilet nr or Ticket No with a departure,
+ * route, seat, passenger or basket line), or every marker of a shipped travel-ticket layout. A ticket-number label
+ * alone can be a support ticket, so it needs that travel context.
  */
 export function travelTicketEvidence(text: string | undefined): boolean {
+  if (hasTravelTicketWording(text ?? "")) return true;
   const words = " " + documentWords(text ?? "") + " ";
-  const has = (phrase: string) => words.includes(phrase);
-  return TICKET_PHRASES.some(has) ||
-    (ENGLISH_TICKET_LABELS.some(has) && ENGLISH_TRIP_PHRASES.some(has)) ||
-    knowledgeTicketMarkers().some(markers => markers.length > 0 && markers.every(has));
+  return knowledgeTicketMarkers().some(markers => markers.length > 0 && markers.every(phrase => words.includes(phrase)));
 }
 
 /**
@@ -201,15 +250,27 @@ export const TRAVEL_TICKET_CODES = {
   payerConfirmed: "travel_ticket_payer_confirmed",
   /** Warning: the one company bank payment that proves it. */
   companyPayment: "travel_ticket_company_payment",
-  /** Refusal on a document writer without the payer rule: book the ticket through process_accounting_document prepare. */
+  /** Refusal on a document writer without the payer rule (the PDF tool, the verified-reading path). */
   needsPrepare: "travel_ticket_needs_prepare",
 } as const;
 
 /**
- * The plain refusal for a travel ticket on a document writer that has no payer rule (create_purchase_invoice_from_pdf,
- * the verified-reading path): the ticket is booked through process_accounting_document prepare, which checks the
- * company's bank payment and takes the owner's confirmation when it is not proven.
+ * The plain refusal for a travel ticket on the verified-reading path of process_accounting_document: the ticket is
+ * booked through the same tool's prepare, which checks the company's bank payment and takes the owner's confirmation
+ * when it is not proven.
  */
+/**
+ * The refusal of create_purchase_invoice_from_pdf (standard and full profiles) for a travel ticket. It names routes that
+ * exist on those profiles: receipt_batch, which books the ticket on a company bank payment, and, once the owner confirms
+ * the company paid it, create_purchase_invoice plus attach_document (or process_accounting_document where available).
+ */
+export const TRAVEL_TICKET_PDF_REFUSAL_MESSAGE =
+  "Travel ticket: this tool cannot check who paid it, so nothing was written. Import the company's bank statement and book it " +
+  "with receipt_batch: it books the ticket as the company's purchase only when one company bank payment proves it. If the owner " +
+  "confirms the company paid it, create the purchase invoice with create_purchase_invoice and attach this file with attach_document " +
+  "(where process_accounting_document is available, its mode='prepare' takes that confirmation as company_paid_ticket_confirmed=true). " +
+  "If the owner paid it, book it as an owner expense instead.";
+
 export const TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE =
   "Travel ticket: this path cannot check who paid it, so nothing was written. Book it with process_accounting_document " +
   "mode='prepare' (without document reading): it looks for the company's bank payment and, when none proves it, asks the owner " +
@@ -233,7 +294,7 @@ export function travelTicketPayerReason(decision: Exclude<CompanyPaidTicketDecis
       return `Bank transaction ${decision.transaction_id} fits its amount, but ` +
         (decision.other_client_id !== undefined ? `it belongs to another client (client ${decision.other_client_id})`
           : decision.other_invoice_ids?.length ? `it names the number of purchase invoice(s) ${decision.other_invoice_ids.join(", ")}`
-            : "it names a ticket, basket or order number this ticket does not print") +
+            : "it names another ticket, basket or order number (one this ticket does not print, or only partly equal to its number)") +
         ", so it does not prove this ticket.";
     case "no_evidence":
       return decision.reason === "no_supplier_history"
@@ -315,7 +376,7 @@ export function companyPaidTicketDecision(input: {
   if (otherInvoices.length > 0) {
     return { kind: "contradicted", transaction_id: row.id!, other_invoice_ids: otherInvoices.map(invoice => invoice.id!).sort((a, b) => a - b) };
   }
-  if (rowTexts(row).flatMap(labelledTicketIdentifiers).some(token => !documentTokens.has(token))) {
+  if (rowNamesOtherTicket(row, documentTokens)) {
     return { kind: "contradicted", transaction_id: row.id!, other_reference: true };
   }
   // A row naming an identifier printed on this ticket (a bank-link payment's basket number) is this ticket's own.

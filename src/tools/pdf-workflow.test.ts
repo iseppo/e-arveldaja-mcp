@@ -3210,7 +3210,10 @@ describe("create_purchase_invoice_from_pdf refuses a travel ticket (its payer is
 
   it.each([
     ["an Estonian ticket named receipt.pdf", "receipt.pdf", ["Näidis Buss AS", "Arve", "Pileti nr 2603200001", "Ostukorvi nr: 2603209999", "Kokku 124,00 EUR"]],
-    ["a ticket with an unnamed card payment line", "pilet.pdf", ["Näidis Buss AS", "Pileti nr 2603200001", "Makseviis: kaart", "Kokku 124,00 EUR"]],
+    ["a ticket with an unnamed card payment line", "pilet.pdf", ["Näidis Buss AS", "Pileti nr 2603200001", "Väljumine 20.03.2026 18:00", "Makseviis: kaart", "Kokku 124,00 EUR"]],
+    // Astra round 2 B2: the "Pilet nr" spelling with a Bussipilet heading, and "Ticket No" with From, To and Seat.
+    ["a 'Pilet nr' bus ticket under an invoice heading", "invoice.pdf", ["Näidis Buss AS", "Arve nr 2603200001", "Pilet nr 2603200001", "Bussipilet Tallinn–Tartu", "Väljumine 18:00", "Kokku 124,00 EUR"]],
+    ["an English ticket with From, To and Seat", "invoice.pdf", ["Example Coach Ltd", "Invoice", "Ticket No 2603200001", "From: Riga", "To: Tallinn", "Seat 12A", "Total 124.00 EUR"]],
     ["an English ticket under an invoice heading", "invoice.pdf", ["Example Coach Ltd", "Invoice", "Ticket No 2603200001", "Journey: Riga - Tallinn", "Basket No 2603209999", "Total 124.00 EUR"]],
   ])("%s: refused, zero creates and uploads", async (_name, fileName, lines) => {
     const filePath = createTempInvoiceFile(fileName, "%PDF-pdf-bytes");
@@ -3222,7 +3225,9 @@ describe("create_purchase_invoice_from_pdf refuses a travel ticket (its payer is
     const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
     expect(payload.category).toBe("travel_ticket_needs_prepare");
     expect(payload.mutation_occurred).toBe(false);
-    expect(response.content[0]!.text).toContain("process_accounting_document");
+    // Astra round 2 M3: the exits named exist on the standard profile (receipt_batch; create_purchase_invoice + attach_document).
+    expect(payload.error).toContain("receipt_batch");
+    expect(payload.error).toContain("create_purchase_invoice and attach this file with attach_document");
     expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
     expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
   });

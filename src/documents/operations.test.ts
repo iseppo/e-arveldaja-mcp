@@ -1551,8 +1551,11 @@ describe("AccountingDocumentOperations.create", () => {
 
     // Astra 2026-12-20 B3: the check does not depend on the classification or the file name.
     it.each([
-      ["a receipt-named ticket", "receipt.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
-      ["a ticket with an unnamed card payment line", "pilet.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Makseviis: kaart", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["a receipt-named ticket", "receipt.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Väljumine: 20.03.2026 18:00", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["a ticket with an unnamed card payment line", "pilet.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Väljumine: 20.03.2026 18:00", "Makseviis: kaart", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      // Astra round 2 B2: the "Pilet nr" spelling and a Bussipilet heading under an invoice heading.
+      ["a 'Pilet nr' bus ticket under invoice.pdf", "invoice.pdf", ["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "Pilet nr 2603200001", "Bussipilet Tallinn–Tartu", "Väljumine 18:00", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["an English ticket with From, To and Seat", "invoice.pdf", ["ACME OÜ", "Reg. nr 17487472", "Invoice", "Ticket No 2603200001", "From: Tallinn", "To: Tartu", "Seat 12A", "Date: 20.03.2026", "Total: 124.00 EUR"]],
       ["an English ticket under invoice.pdf", "invoice.pdf", ["ACME OÜ", "Reg. nr 17487472", "Invoice", "Ticket No 2603200001", "Journey: Tallinn - Tartu", "Basket No 2603209999", "Date: 20.03.2026", "Total: 124.00 EUR"]],
     ])("%s without a company payment: held at prepare, no handle, zero writes", async (_name, fileName, lines) => {
       const { api, ops } = ticketSetup();
@@ -1578,6 +1581,21 @@ describe("AccountingDocumentOperations.create", () => {
       const created = await ops.create({ source: { file_path: path }, sourceSha256: sha256, planHandle: preview.value.planHandle!, ...ticketBooking() });
       expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
       expectNoWrites(api);
+    });
+
+    // Astra round 2 M4: a service invoice with a "Pileti nr" support label and no trip is no travel ticket.
+    it("a service invoice with a support 'Pileti nr' label and no trip gets no ticket blocker and a plan", async () => {
+      const { ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "IT kasutajatugi",
+        "Pileti nr 2603200001", "Tööjaama hooldus 1 h", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]));
+      const dir = mkdtempSync(join(tmpdir(), "doc-op-support-"));
+      tempDirs.push(dir);
+      const path = join(dir, "arve.pdf");
+      writeFileSync(path, "%PDF-1.4 support invoice");
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(typeof preview.value.planHandle).toBe("string");
     });
 
     // MINOR 9: an unidentified supplier is not called a supplier without history.
@@ -1672,6 +1690,37 @@ describe("AccountingDocumentOperations.create", () => {
       const created = await ops.create(createInput(files.A, TICKETS.A, handle));
       expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
       expectNoWrites(api);
+    });
+
+    // Astra round 2 B1: the second reading slips one glyph ("PiIeti nr") and no longer reads as a ticket. The plan's
+    // payer proof still binds create: the readings disagree, so nothing is written (the row is gone meanwhile too).
+    it("the plan carries a ticket proof but the create-time reading no longer reads as a ticket: plan drift, zero writes", async () => {
+      let rows: () => unknown[] = () => [row41];
+      const { api, ops, files } = worldSetup(() => rows());
+      const reviewLines = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603160001", "Väljumine: 16.03.2026 18:00", "Ostu kuupäev: 16.03.2026", "Kokku: 124.00 EUR"];
+      mockedParseDocument.mockImplementation(async () => parseOfLines(reviewLines));
+      const handle = await prepared(ops, files.A, TICKETS.A);
+      rows = () => [];
+      const transactionReads = api.transactions.listAll.mock.calls.length;
+      mockedParseDocument.mockImplementation(async () => parseOfLines(reviewLines.map(line => line.replace("Pileti nr", "PiIeti nr"))));
+      const created = await ops.create(createInput(files.A, TICKETS.A, handle));
+      expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+      if (!created.ok) expect(created.error.message).toContain("the review read this document as a travel ticket, but it reads differently now");
+      expect(api.transactions.listAll.mock.calls.length).toBe(transactionReads);
+      expectNoWrites(api);
+    });
+
+    it("the owner's bound confirmation lets the same reading slip through to create", async () => {
+      const { api, ops, files } = worldSetup(() => []);
+      const reviewLines = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603160001", "Väljumine: 16.03.2026 18:00", "Ostu kuupäev: 16.03.2026", "Kokku: 124.00 EUR"];
+      mockedParseDocument.mockImplementation(async () => parseOfLines(reviewLines));
+      const preview = await ops.prepare({ source: { file_path: files.A.path }, booking: { ...booking(TICKETS.A), companyPaidTicketConfirmed: true } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(typeof preview.value.planHandle).toBe("string");
+      mockedParseDocument.mockImplementation(async () => parseOfLines(reviewLines.map(line => line.replace("Pileti nr", "PiIeti nr"))));
+      const created = await ops.create({ ...createInput(files.A, TICKETS.A, preview.value.planHandle!), companyPaidTicketConfirmed: true });
+      expect(created.ok).toBe(true);
+      expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
     });
   });
 

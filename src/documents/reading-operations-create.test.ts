@@ -1223,8 +1223,9 @@ describe("reading item title (history template)", () => {
 
   it("an undated history title needs no item_title", async () => {
     const w = world();
-    datedHistory(w, "Bussipilet Tallinn-Tartu");
-    const lines = [...BASE_LINES, "Bussipilet Tallinn-Tartu"];
+    // Not a ticket heading: a document printing "Bussipilet" is a travel ticket, which this path refuses.
+    datedHistory(w, "Kullerteenus Tallinn-Tartu");
+    const lines = [...BASE_LINES, "Kullerteenus Tallinn-Tartu"];
     mockedParse.mockResolvedValue(readingParse(lines));
     const ready = await verifyWithTitle(w, writePdf("%PDF undated"), undefined, lines);
     expect(ready.status).toBe("ready");
@@ -1404,11 +1405,17 @@ describe("S8 boundary: the reading indeterminate marker", () => {
 describe("a travel ticket on the verified-reading path", () => {
   const TICKET_LINES = [...BASE_LINES, "Sõidupilet", "Pileti nr 2603200001"];
 
-  it("verify refuses it with no handle; nothing is created or uploaded", async () => {
+  // Astra round 2 B2: the shared label spellings ("Pilet nr", Bussipilet, "Ticket No" with From/To/Seat) on this path too.
+  it.each([
+    ["a Sõidupilet with 'Pileti nr'", TICKET_LINES],
+    ["a 'Pilet nr' bus ticket", [...BASE_LINES, "Pilet nr 2603200001", "Bussipilet Tallinn–Tartu", "Väljumine 18:00"]],
+    ["'Pilet nr' with a departure line", [...BASE_LINES, "Pilet nr 2603200001", "Väljumine 18:00"]],
+    ["'Ticket No' with From, To and Seat", [...BASE_LINES, "Ticket No 2603200001", "From: Riga", "To: Tallinn", "Seat 12A"]],
+  ])("verify refuses %s with no handle; nothing is created or uploaded", async (_name, lines) => {
     const w = world();
     const file = writePdf("%PDF ticket");
-    mockedParse.mockResolvedValue(readingParse(TICKET_LINES));
-    const { reading, proof } = readingFor(packetFor(file.sha256, TICKET_LINES));
+    mockedParse.mockResolvedValue(readingParse(lines));
+    const { reading, proof } = readingFor(packetFor(file.sha256, lines));
     const outcome = await w.ops.verify({ source: { file_path: file.path }, reading, proof });
     expect(outcome).toMatchObject({ ok: false, error: { code: "travel_ticket_needs_prepare" } });
     if (!outcome.ok) expect(outcome.error.message).toContain("process_accounting_document");

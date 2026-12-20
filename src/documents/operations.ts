@@ -983,10 +983,21 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       if (wrongCompany !== undefined) {
         return fail(wrongCompany, CREATION_GATING_SIGNAL_WARNINGS[wrongCompany], "never");
       }
-      // A travel ticket's payer proof is re-run on fresh bank rows and purchase invoices under the purchase write lock:
-      // the row the plan bound must still be the one unique proof (another ticket's draft may now claim it, the row may
-      // be gone, look like salary or have a rival). The owner's bound confirmation needs no bank row.
-      if (isTravelTicketDocument(parsedAtCreate.text, material.fileName) && input.companyPaidTicketConfirmed !== true) {
+      // A travel ticket's payer proof is re-run on fresh bank rows and purchase invoices under the purchase write lock
+      // whenever the plan carries it OR this reading detects a ticket: the row the plan bound must still be the one
+      // unique proof (another ticket's draft may now claim it, the row may be gone, look like salary or have a rival).
+      // When the review's reading and this one disagree about whether it is a ticket (an OCR slip such as "PiIeti"),
+      // nothing is written. The owner's bound confirmation (company_paid_ticket_confirmed, in the fingerprint) needs
+      // no bank row.
+      const plannedTicket = isRecord(stored.ticket_payer);
+      const ticketAtCreate = isTravelTicketDocument(parsedAtCreate.text, material.fileName);
+      if ((plannedTicket || ticketAtCreate) && input.companyPaidTicketConfirmed !== true) {
+        if (plannedTicket !== ticketAtCreate) {
+          return fail("plan_drift", (plannedTicket
+            ? "Travel ticket: the review read this document as a travel ticket, but it reads differently now"
+            : "Travel ticket: this document reads as a travel ticket now, but the review did not read it as one") +
+            ", so who paid it cannot be checked the same way. Nothing was written. Re-run mode='prepare' and review again.", "never");
+        }
         const bound = isRecord(stored.ticket_payer) && typeof stored.ticket_payer.company_payment_transaction_id === "number"
           ? stored.ticket_payer.company_payment_transaction_id : undefined;
         if (bound === undefined) {

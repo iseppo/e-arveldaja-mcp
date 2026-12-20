@@ -4026,6 +4026,12 @@ describe("document-scope and amount-evidence holds (WP1)", () => {
       expect(extractReceiptFieldsFromText(text, "tickets.pdf").multiple_documents_in_file).toBe(true);
     });
 
+    // Astra round 2 B2: extraction reads the ticket-number labels detection reads (src/travel-ticket-wording.ts).
+    it.each([["Pilet nr"], ["Bussipileti nr"], ["Rongipileti number"], ["Ticket No"]])("two distinct '%s' numbers in one file hold", (label) => {
+      const text = ["Näidis Buss AS", `${label} 900000000001`, "Hind 12,50 EUR", `${label} 900000000002`, "Hind 12,50 EUR", "Kokku 25,00 EUR"].join("\n");
+      expect(extractReceiptFieldsFromText(text, "tickets.pdf").multiple_documents_in_file).toBe(true);
+    });
+
     it("one ticket number printed twice does not", () => {
       const text = ["Lux Express Estonia AS", "Pileti nr 900000000001", "Pileti nr 900000000001", "Kokku 12,50 EUR"].join("\n");
       expect(extractReceiptFieldsFromText(text, "ticket.pdf").multiple_documents_in_file).toBeUndefined();

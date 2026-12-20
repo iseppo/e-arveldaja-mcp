@@ -59,16 +59,87 @@ describe("findTicketExistingBooking: verified identity versus possible matches",
     const found = await find([{ id: 903, title: "Näidis Buss", clients_id: 9 }] as Journal[]);
     expect(hasTicketExistingBooking(found)).toBe(false);
     const advice = ticketBookingAdvice(found, ASK);
-    expect(advice).toContain("Possible match, not proven to be this ticket: journal 903 (a bank payment of 124.01 on 2026-03-20; not exactly 124.00; its client is another party (client 9))");
+    expect(advice).toContain("Possible match, not proven to be this ticket: journal 903 (a bank payment of 124.01 on 2026-03-20; not exactly 124.00; its client is another party (client 9); no ticket or basket number ties it to this ticket)");
     expect(advice).not.toContain("Do not book it again");
     expect(advice).not.toContain("attach this file to it if it has none");
     expect(advice.endsWith(ASK)).toBe(true);
   });
 
-  it("the same supplier's exact amount within the window and with the supplier's client is verified", async () => {
+  // Astra round 2 M1 (reversed): the same supplier, amount and date without the ticket's number is only a possible match.
+  it("the same supplier's exact amount within the window and with the supplier's client is only a possible match", async () => {
     mockedCash.mockResolvedValue({ scan_available: true, window_days: 7, suspects: [suspect(904, 124, "Pilet")] });
-    const found = await find([{ id: 904, title: "Pilet", clients_id: 7 }] as Journal[]);
-    expect(found.candidates).toEqual([{ kind: "journal", id: 904, verified: true, reasons: ["a bank payment of 124.00 on 2026-03-20"] }]);
+    const found = await find([{ id: 904, title: "Pilet", clients_id: 7, operation_type: "TRANSACTION" }] as Journal[]);
+    expect(found.candidates).toEqual([{ kind: "journal", id: 904, verified: false,
+      reasons: ["a bank payment of 124.00 on 2026-03-20; no ticket or basket number ties it to this ticket"] }]);
+    expect(ticketBookingAdvice(found, ASK)).not.toContain("Do not book it again");
+  });
+});
+
+// Astra round 2 M1: two same-price tickets of one supplier a few days apart; the second is never told to skip.
+describe("findTicketExistingBooking: two 14.40 tickets of one week", () => {
+  const SECOND = { supplier: SUPPLIER, invoiceNumber: "2603200001", rawText: "Pileti nr 2603200001\nKokku 14,40 EUR", gross: 14.4,
+    currency: "EUR", date: "2026-03-20" };
+
+  it("the first ticket's purchase invoice (another number) is a possible match, not 'already booked'", async () => {
+    const first = { id: 53, clients_id: 7, number: "2603160001", gross_price: 14.4, create_date: "2026-03-16", cl_currencies_id: "EUR",
+      status: "CONFIRMED" } as PurchaseInvoice;
+    const found = await findTicketExistingBooking(api([]), { ...SECOND, purchaseInvoices: [first] });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    const advice = ticketBookingAdvice(found, ASK);
+    expect(advice).toContain("Possible match, not proven to be this ticket: purchase invoice 53");
+    expect(advice).not.toContain("Do not book it again");
+    expect(advice).not.toContain("attach this file to it if it has none");
+    expect(advice.endsWith(ASK)).toBe(true);
+  });
+
+  it("the first ticket's bank journal of the same amount is a possible match, not 'already booked'", async () => {
+    mockedCash.mockResolvedValue({ scan_available: true, window_days: 7,
+      suspects: [{ ...suspect(903, 14.4, "Näidis Buss"), date: "2026-03-16", day_distance: 4 }] });
+    const found = await findTicketExistingBooking(api([{ id: 903, title: "Näidis Buss", clients_id: 7, operation_type: "TRANSACTION" }] as Journal[]),
+      { ...SECOND, purchaseInvoices: [] });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    expect(ticketBookingAdvice(found, ASK)).not.toContain("Do not book it again");
+  });
+});
+
+// Astra round 2 M2: a fragment, a short number, an unrelated entry or a conflicting amount stays a possible match.
+describe("findTicketExistingBooking: weak or contradicted reference hits", () => {
+  it("a journal for 260320-001 is not the booking of ticket 260320-002", async () => {
+    const found = await findTicketExistingBooking(api([{ id: 905, title: "Näidis Buss pilet 260320-001", clients_id: 7, operation_type: "ENTRY" }] as Journal[]), {
+      supplier: SUPPLIER, invoiceNumber: "260320-002", rawText: "Pileti nr 260320-002\nKokku 14,40 EUR", gross: 14.4, currency: "EUR",
+      date: "2026-03-20", purchaseInvoices: [],
+    });
+    expect(found.candidates).toEqual([]);
+  });
+
+  it("a sales journal with a short number equal to the ticket's is a possible match, with no supplier to compare", async () => {
+    const found = await findTicketExistingBooking(api([{ id: 906, document_number: "1234", title: "Müügiarve", clients_id: 3, operation_type: "SALE_INVOICE" }] as Journal[]), {
+      invoiceNumber: "1234", rawText: "Pilet nr 1234\nVäljumine 18:00", purchaseInvoices: [],
+    });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    expect(found.candidates[0]?.reasons.join(" ")).toContain("the number 1234, too short to identify one ticket");
+  });
+
+  it("a purchase invoice of the supplier reusing the number with another amount and year is a possible match", async () => {
+    const old = { id: 54, clients_id: 7, number: "1234", gross_price: 42, create_date: "2025-03-20", cl_currencies_id: "EUR", status: "CONFIRMED" } as PurchaseInvoice;
+    const found = await findTicketExistingBooking(api([{ id: 954, document_number: "1234", operation_type: "PURCHASE_INVOICE", operations_id: 54, clients_id: 7 }] as Journal[]), {
+      supplier: SUPPLIER, invoiceNumber: "1234", rawText: "Pilet nr 1234\nVäljumine 18:00", gross: 14.4, currency: "EUR", date: "2026-03-20",
+      purchaseInvoices: [old],
+    });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    expect(found.candidates.map(candidate => candidate.id)).toEqual([54]);
+    expect(found.candidates[0]!.reasons.join(" ")).toContain("its gross is 42.00, not 14.40");
+  });
+
+  it("the supplier's journal carrying the whole basket number on its date is the booking", async () => {
+    const found = await find([{ id: 907, title: "Pilet 2603209999", clients_id: 7, operation_type: "ENTRY", effective_date: "2026-03-20" }] as Journal[]);
+    expect(found.candidates).toEqual([{ kind: "journal", id: 907, verified: true, reasons: ["carries its ticket or basket number"] }]);
+  });
+
+  it("the supplier's purchase invoice with the same number, date and amount is the booking", async () => {
+    const same = { id: 55, clients_id: 7, number: "2603200001", gross_price: 124, create_date: "2026-03-20", cl_currencies_id: "EUR", status: "CONFIRMED" } as PurchaseInvoice;
+    const found = await find([], [same]);
+    expect(found.candidates).toEqual([{ kind: "purchase_invoice", id: 55, verified: true, reasons: ["same supplier, number, date and amount"] }]);
   });
 });
 

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { companyPaidTicketDecision, isTravelTicketDocument, travelTicketEvidence, travelTicketPayerCheck } from "./company-paid-ticket.js";
+import {
+  companyPaidTicketDecision, isTravelTicketDocument, labelledTicketIdentifiers, travelTicketEvidence, travelTicketPayerCheck,
+  TRAVEL_TICKET_PDF_REFUSAL_MESSAGE,
+} from "./company-paid-ticket.js";
+import { readFileSync } from "fs";
 import { isPayerlessTravelTicket } from "../tools/receipt-extraction.js";
 import type { Client, PurchaseInvoice, Transaction } from "../types/api.js";
 
@@ -126,7 +130,8 @@ describe("isPayerlessTravelTicket", () => {
 // Astra 2026-12-20 B3: a ticket is detected from its text, whatever it is classified as or called.
 describe("travel ticket detection is independent of the classification and the file name", () => {
   const ESTONIAN = "Näidis Buss AS\nPileti nr 2603200001\nOstukorvi nr: 2603209999\nKokku 124,00 EUR";
-  const CARD = "Näidis Buss AS\nPileti nr 2603200001\nMakseviis: kaart\nKokku 124,00 EUR";
+  // A ticket-number label needs travel context (Astra round 2 M4): a departure line here.
+  const CARD = "Näidis Buss AS\nPileti nr 2603200001\nVäljumine 20.03.2026 18:00\nMakseviis: kaart\nKokku 124,00 EUR";
   const ENGLISH = "Example Coach Ltd\nInvoice\nTicket No 2603200001\nJourney: Riga - Tallinn\nBasket No 2603209999\nTotal 124.00 EUR";
 
   it("a ticket under receipt.pdf, with a card line on pilet.pdf, or in English under invoice.pdf is a ticket", () => {
@@ -140,6 +145,36 @@ describe("travel ticket detection is independent of the classification and the f
   it("an ordinary invoice, or a support ticket number with no trip, is not a ticket", () => {
     expect(travelTicketEvidence("ACME OÜ\nArve INV-1\nSumma 12,00 EUR")).toBe(false);
     expect(isTravelTicketDocument("Example SaaS Ltd\nInvoice 2026-17\nSupport ticket no 448812\nTotal 49.00 EUR", "invoice.pdf")).toBe(false);
+  });
+
+  // Astra round 2 M4: an Estonian support invoice with a "Pileti nr" label and no trip is not a travel ticket.
+  it("a service invoice with a 'Pileti nr' support label and no trip is not a ticket", () => {
+    const service = "Näidis IT OÜ\nArve nr 2026-17\nIT kasutajatugi\nPileti nr 2603200001\nTööjaama hooldus 1 h\nKokku 60,00 EUR";
+    expect(isTravelTicketDocument(service, "arve.pdf")).toBe(false);
+    expect(travelTicketPayerCheck("purchase_invoice", service, "arve.pdf")).toBeUndefined();
+  });
+});
+
+// Astra round 2 B2: one set of ticket label spellings for extraction and detection; route or seat context counts.
+describe("travel ticket wording: label spellings and travel context", () => {
+  it.each([
+    ["a 'Pilet nr' bus invoice with a Bussipilet heading", "Näidis Buss AS\nArve nr 2603200001\nPilet nr 2603200001\nBussipilet Tallinn–Tartu\nVäljumine 18:00\nKokku 14,40 EUR"],
+    ["'Pilet nr' with a departure line only", "Näidis Buss AS\nArve nr 2603200001\nPilet nr 2603200001\nVäljumine 18:00\nKokku 14,40 EUR"],
+    ["a Bussipilet heading alone", "Näidis Buss AS\nArve\nBussipilet\nKokku 14,40 EUR"],
+    ["a Rongipilet heading alone", "Näidis Rong AS\nArve\nRongipilet\nKokku 3,00 EUR"],
+    ["'Ticket No' with From, To and Seat", "Example Coach Ltd\nInvoice\nTicket No 2603200001\nFrom: Riga\nTo: Tallinn\nSeat 12A\nTotal 24.00 EUR"],
+    ["'Ticket No' with a seat only", "Example Coach Ltd\nInvoice\nTicket No 2603200001\nSeat: 12\nTotal 24.00 EUR"],
+    ["'Pilet' with a seat (Istekoht)", "Näidis Buss AS\nArve\nPilet 2603200001\nIstekoht 14\nKokku 14,40 EUR"],
+  ])("%s is a ticket for detection and for the batch's invoice check", (_name, text) => {
+    expect(isTravelTicketDocument(text, "invoice.pdf")).toBe(true);
+    expect(travelTicketPayerCheck("purchase_invoice", text, "invoice.pdf")).toBe("invoice");
+  });
+
+  it("the identifier reader reads the same label spellings, whole", () => {
+    expect(labelledTicketIdentifiers("Pilet nr 2603200001")).toEqual(["2603200001"]);
+    expect(labelledTicketIdentifiers("Bussipileti nr 2603200001")).toEqual(["2603200001"]);
+    expect(labelledTicketIdentifiers("Ticket No 2603200001")).toEqual(["2603200001"]);
+    expect(labelledTicketIdentifiers("Pileti nr 260320-002")).toEqual(["260320-002"]);
   });
 });
 
@@ -165,5 +200,48 @@ describe("companyPaidTicketDecision: ticket-specific proof and contradicting row
       .toEqual({ kind: "contradicted", transaction_id: 41, other_reference: true });
     // A contradicting row stays a candidate: two fitting rows are still ambiguous.
     expect(decide([row(41, { clients_id: 9 }), row(42)]).kind).toBe("ambiguous");
+  });
+});
+
+// Astra round 2 B3: whole identifiers, suffixes kept; a row explicitly paying another ticket proves nothing.
+describe("companyPaidTicketDecision: a row paying another ticket", () => {
+  const ticket = { documentText: "Pileti nr 260320-002\nVäljumine 18:00", invoiceNumber: "260320-002" };
+
+  it("'Pileti nr 260320-001' on the row does not prove ticket 260320-002, even with the supplier named", () => {
+    expect(decide([row(41, { description: `Näidis Buss Pileti nr 260320-001${OUT}` })], ticket))
+      .toEqual({ kind: "contradicted", transaction_id: 41, other_reference: true });
+  });
+
+  it("an unlabelled number of the same series (260320-001) on the row does not prove ticket 260320-002", () => {
+    expect(decide([row(41, { description: `Näidis Buss 260320-001${OUT}` })], ticket))
+      .toEqual({ kind: "contradicted", transaction_id: 41, other_reference: true });
+  });
+
+  it("a bare 'Pilet 2603200002' on the row does not prove ticket 2603200001", () => {
+    expect(decide([row(41, { description: `Näidis Buss Pilet 2603200002${OUT}` })],
+      { documentText: "Pileti nr 2603200001\nVäljumine 18:00", invoiceNumber: "2603200001" }))
+      .toEqual({ kind: "contradicted", transaction_id: 41, other_reference: true });
+  });
+
+  it("the row naming this ticket's whole number, or only the supplier, still proves it", () => {
+    expect(decide([row(41, { description: `Näidis Buss Pileti nr 260320-002${OUT}` })], ticket).kind).toBe("company_paid");
+    expect(decide([row(41, { bank_account_name: null, description: `260320-002${OUT}` })], ticket).kind).toBe("company_paid");
+    // A plain date-like number on a card row is neither a match nor a conflict.
+    expect(decide([row(41, { description: `Näidis Buss 260320${OUT}` })], ticket).kind).toBe("company_paid");
+  });
+});
+
+// Astra round 2 M3: the PDF tool's ticket refusal names only routes that exist where that tool is registered.
+describe("the PDF ticket refusal names routes of the same profile", () => {
+  it.each(["standard", "full", "custom"])("%s: every tool the refusal requires is registered beside create_purchase_invoice_from_pdf", (profile) => {
+    const surface = JSON.parse(readFileSync(new URL(`../../testdata/tool-surface/${profile}.json`, import.meta.url), "utf8")) as { tools: Array<{ name: string }> };
+    const names = new Set(surface.tools.map(tool => tool.name));
+    if (!names.has("create_purchase_invoice_from_pdf")) return;
+    for (const tool of ["receipt_batch", "create_purchase_invoice", "attach_document"]) {
+      expect(TRAVEL_TICKET_PDF_REFUSAL_MESSAGE).toContain(tool);
+      expect(names.has(tool), `${profile} lacks ${tool}`).toBe(true);
+    }
+    // process_accounting_document is named only conditionally ("where … is available").
+    expect(TRAVEL_TICKET_PDF_REFUSAL_MESSAGE).toContain("where process_accounting_document is available");
   });
 });
