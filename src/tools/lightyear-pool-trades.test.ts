@@ -27,6 +27,7 @@ import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
 import { pendingJournals, journalReservations } from "../lightyear/journal-reservations.js";
 import { HttpError } from "../http-client.js";
+import { CompanySwitchConfirmationRequiredError } from "../connection-safety.js";
 import { assertConstantBoundary, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
 import * as poolLocks from "../lightyear/usd-pool.js";
@@ -1153,6 +1154,47 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     await env.book(withGains);
     expect(env.create).toHaveBeenCalledTimes(2);
     expect(pendingJournals(new Set(["OR-LAST"]))).toEqual([]);
+  });
+
+  // Astra switch review #2: the company-switch stop refuses the journal POST before sending
+  // (an HTTP-level backstop; the server stops an unconfirmed execute before it spends the plan).
+  it.each(["EUR distribution", "USD trade"] as const)("a company-switch stop at the POST leaves no claim, and an approved retry books (%s)", async kind => {
+    const env = kind === "EUR distribution"
+      ? (load([["01/04/2026 10:00:00", "DD-TESTEURSW", "AMD", "US0079031078", "Dividend", "0", "EUR", "0", "10.00", "0", "0", "10.00", "0"]]),
+        setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions", { broker_account: 1120, income_account: 8330, tax_account: 8610 }))
+      : methodBuy();
+    const args = kind === "USD trade" ? method : {};
+    const reference = kind === "USD trade" ? "OR-TESTLATE" : "DD-TESTEURSW";
+    const stores = () => ({
+      reservations: pendingJournals(new Set([reference])),
+      trades: tradeHistory.read(),
+      pool: poolEvents(env),
+    });
+    const before = stores();
+
+    env.create.mockRejectedValueOnce(new CompanySwitchConfirmationRequiredError());
+    const { exec } = await env.book(args);
+    expect(exec.payload.execution_report).toMatchObject({ status: "mutation_failed", mutation_may_have_occurred: false });
+    expect(exec.payload.execution_report?.command_partitions.failed).toEqual([
+      expect.objectContaining({ code: "journal_create_rejected", mutation_occurred: false }),
+    ]);
+    expect(stores()).toEqual(before);
+
+    // Re-prepare is clean and the approved execute books.
+    const retry = await env.book(args);
+    expect(retry.dry.payload.plan_handle).toBeDefined();
+    expect(retry.exec.result.isError).toBeFalsy();
+    expect(env.create).toHaveBeenCalledTimes(2);
+    expect(pendingJournals(new Set([reference]))).toEqual([]);
+  });
+
+  it("keeps the reservation when the journal POST times out (outcome unknown)", async () => {
+    load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
+    const env = tradesTool();
+    env.create.mockRejectedValueOnce(new HttpError("timeout", "network", "POST", "/journals"));
+    const { exec } = await env.book(withGains);
+    expect(exec.payload.execution_report?.mutation_may_have_occurred).toBe(true);
+    expect(pendingJournals(new Set(["OR-LAST"])).map(row => row.journal_id)).toEqual([null]);
   });
 
   it("explains ordinary booking recovery when the rules bundle is unavailable", async () => {

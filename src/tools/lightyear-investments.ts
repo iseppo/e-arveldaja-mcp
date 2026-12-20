@@ -87,6 +87,7 @@ import { toolError } from "../tool-error.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "../lightyear/projection-types.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
 import { HttpError } from "../http-client.js";
+import { CompanySwitchConfirmationRequiredError } from "../connection-safety.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -568,7 +569,8 @@ async function validateProjectedPostings(
 }
 
 /**
- * A 4xx client rejection of the journal create means nothing was written:
+ * A 4xx client rejection of the journal create, or the company-switch stop
+ * refusing it before sending, means nothing was written:
  * report it as a failed command carrying the upstream detail (already
  * sandbox-wrapped by the HTTP client) instead of letting the tracker classify
  * the throw as `mutation_outcome_unknown`. A 5xx, 408 timeout, or network error
@@ -578,6 +580,7 @@ async function validateProjectedPostings(
 function definitiveCreateRejection(
   error: unknown,
 ): { status: "failed"; upstream_detail?: string } | null {
+  if (error instanceof CompanySwitchConfirmationRequiredError) return { status: "failed" };
   if (!(error instanceof HttpError) || classifyMutationFailure(error) !== "definitive") return null;
   return {
     status: "failed",
