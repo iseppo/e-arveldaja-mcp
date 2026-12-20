@@ -1194,13 +1194,17 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     ...(row.counterparty !== undefined ? { counterparty: wrapUntrustedOcr(row.counterparty) } : {}),
   }));
 
+  // A plan may also cover the writable subset of a statement with holds.
+  const cleanFilePlan = dryRun && data.planHandle && !data.inlineSource && data.createdCount > 0 &&
+    data.errorCount === 0 && heldCount === 0 && possibleDuplicateCount === 0 && warnings.length === 0;
   const message = (zeroWrite
     ? `Nothing to approve: the CAMT dry run found no rows to write (${data.projection.skipped.length} skipped); no plan handle was issued.`
     : dryRun
     ? `CAMT dry run would create ${data.createdCount} bank transaction(s), skip ${data.projection.skipped.length}, flag ${possibleDuplicateCount} possible duplicate(s), and report ${data.errorCount} error(s).`
     : `CAMT import created ${data.createdCount} bank transaction(s), skipped ${data.projection.skipped.length}, flagged ${possibleDuplicateCount} possible duplicate(s), and reported ${data.errorCount} error(s).`) +
     provisionalDayClause(meta, dryRun) +
-    (heldCount ? ` ${heldCount} skipped ${heldCount === 1 ? "row needs" : "rows need"} review. Verify each match with the owner before treating it as booked.` : "");
+    (heldCount ? ` ${heldCount} skipped ${heldCount === 1 ? "row needs" : "rows need"} review. Verify each match with the owner before treating it as booked.` : "") +
+    (cleanFilePlan ? " After explicit approval, use mode='execute' with plan_handle, the same file_path or file_ref, period and options." : "");
 
   // Journal reviews are skipped rows: they do not block approving the rows a
   // preview creates.

@@ -90,6 +90,22 @@ function makeData(rows: number, errorCount = 0): CamtImportRenderData {
 }
 
 describe("renderCamtImportCompact", () => {
+  it("explains how to reuse only a clean file preview's plan after approval", () => {
+    const preview = (data: CamtImportRenderData) => renderCamtImportCompact({ mode: "DRY_RUN", data }).summary;
+    const clean = makeData(1);
+    expect(preview(clean).message).toContain("After explicit approval, use mode='execute' with plan_handle, the same file_path or file_ref, period and options.");
+
+    const mixed = makeData(1);
+    mixed.projection.skipped.push({ date: "2026-02-01", amount: 10, duplicate_transaction_ids: [], reason: "held", skip_code: "camt_unsplit_entry" });
+    const warned = makeData(1);
+    warned.results[0] = { ...warned.results[0]!, counterparty_iban_omitted: true };
+    for (const summary of [
+      preview(mixed), preview(warned), preview(makeData(0)), preview(makeData(2, 1)),
+      preview({ ...clean, inlineSource: true }), preview({ ...clean, planHandle: undefined }),
+      renderCamtImportCompact({ mode: "EXECUTED", data: clean }).summary,
+    ]) expect(summary.message).not.toContain("mode='execute'");
+  });
+
   it("reports signed IBAN omission even when no description is shortened", () => {
     const data = makeData(1);
     data.results[0] = { ...data.results[0]!, counterparty_iban_omitted: true };
