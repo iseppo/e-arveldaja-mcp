@@ -4400,7 +4400,7 @@ describe("a payerless travel ticket is the company's purchase only on company ba
     // A ticket alone is no evidence of an owner payment: no owner-expense (1360) route by default.
     expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
     expect(dry.value.results[0]!.company_payment_evidence).toBeUndefined();
-    expect(dry.value.results[0]!.notes.join(" ")).toContain("Who paid it is not proven");
+    expect(dry.value.results[0]!.notes.join(" ")).toContain("Travel ticket: no proof yet of who paid it.");
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
   });
 
@@ -4484,7 +4484,7 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       classification: "purchase_invoice", status: "needs_review", document_knowledge: { id: ticket.id, kind: "travel_ticket" },
     });
     expect(result.company_payment_evidence).toBeUndefined();
-    expect(result.notes.join(" ")).toContain("no unmatched company bank payment");
+    expect(result.notes.join(" ")).toContain("No unmatched company bank payment");
     const run = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false,
       approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create });
     expect(run.ok && run.value.results[0]?.status).toBe("needs_review");
@@ -4516,8 +4516,86 @@ describe("a payerless travel ticket is the company's purchase only on company ba
     const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!dry.ok) throw new Error("dry run failed");
     expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
-    expect(dry.value.results[0]!.notes.join(" ")).toContain("bank transactions 41, 42");
+    expect(dry.value.results[0]!.notes.join(" ")).toContain("Bank transactions 41, 42");
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  // Live 2026-12-20 F4: the hold reason reads plainly ("Travel ticket: no proof yet of who paid it").
+  it("the payer hold note starts plainly and keeps the payer question", async () => {
+    const { api } = ticketApi(() => []);
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    const note = dry.value.results[0]!.notes.find(entry => entry.startsWith("Travel ticket"));
+    expect(note).toMatch(/^Travel ticket: no proof yet of who paid it\. /);
+    expect(note).not.toContain("requiring bank evidence");
+    expect(note).toContain("if the company paid it, book it as a purchase invoice");
+  });
+
+  // Live 2026-12-20 F2: a held ticket that a journal or purchase invoice already books is named there, never advised
+  // to be booked again (the batch holds tickets before its own duplicate scans run).
+  describe("a held ticket already booked elsewhere is named in the note", () => {
+    const journal = (id: number, overrides: Record<string, unknown> = {}) => ({
+      id, title: "Kaardimakse", effective_date: "2026-03-20", registered: true, is_deleted: false, document_number: null,
+      operation_type: "JOURNAL", clients_id: null, postings: [], ...overrides,
+    });
+    type JournalApi = {
+      journals: { listAll: ReturnType<typeof vi.fn>; listAllWithPostings?: ReturnType<typeof vi.fn> };
+      readonly: { getBankAccounts: ReturnType<typeof vi.fn>; getAccountDimensions?: ReturnType<typeof vi.fn> };
+    };
+    function withJournals(api: unknown, journals: Array<Record<string, unknown>>) {
+      const typed = api as JournalApi;
+      typed.journals.listAll.mockResolvedValue(journals);
+      typed.journals.listAllWithPostings = vi.fn().mockResolvedValue(journals);
+      typed.readonly.getBankAccounts.mockResolvedValue([{ id: 1, accounts_dimensions_id: 100 }]);
+      typed.readonly.getAccountDimensions = vi.fn().mockResolvedValue([{ id: 100, accounts_id: 1020, title_est: "Pank", is_deleted: false }]);
+    }
+    const heldNote = (notes: readonly string[]) => notes.find(entry => entry.startsWith("Travel ticket")) ?? "";
+
+    it("a journal whose title carries the ticket's basket number (ticket read as an invoice)", async () => {
+      await primeKnownTicket(knownTickets[0]!);
+      const { api, spies } = ticketApi(() => []);
+      withJournals(api, [journal(901, { title: "Lux Express pilet 2603209999" }), journal(902, { title: "Muu pilet 2603200002" })]);
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
+      const note = heldNote(dry.value.results[0]!.notes);
+      expect(note).toContain("This ticket appears to be booked already: journal(s) 901 (carrying its ticket or basket number)");
+      expect(note).toContain("Do not book it again");
+      expect(note).not.toContain("book it as a purchase invoice");
+      expect(note).not.toContain("902");
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("a journal of the same supplier paying the same amount from the bank near the ticket date (payerless ticket)", async () => {
+      const { api, spies } = ticketApi(() => []);
+      const bankLeg = { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 124, base_amount: 124, cl_currencies_id: "EUR" };
+      withJournals(api, [
+        journal(903, { clients_id: 7, postings: [bankLeg, { ...bankLeg, accounts_id: 5610, accounts_dimensions_id: null, type: "D" }] }),
+        // Same amount, another supplier's journal: not named.
+        journal(904, { clients_id: 99, title: "Muu OÜ", postings: [bankLeg, { ...bankLeg, accounts_id: 5610, accounts_dimensions_id: null, type: "D" }] }),
+      ]);
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
+      const note = heldNote(dry.value.results[0]!.notes);
+      expect(note).toContain("journal(s) 903 (a payment to the same supplier of the same amount near its date)");
+      expect(note).not.toContain("904");
+      expect(note).not.toContain("book it as a purchase invoice");
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("a purchase invoice of the same supplier with the ticket's number (payerless ticket)", async () => {
+      const { api } = ticketApi(() => []);
+      (api as unknown as TicketApi).purchaseInvoices.listAll.mockResolvedValue([
+        HISTORY, { ...HISTORY, id: 3, number: "2603200001", create_date: "2026-03-20", journal_date: "2026-03-20", gross_price: 124 },
+      ]);
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]).toMatchObject({ status: "needs_review" });
+      const note = heldNote(dry.value.results[0]!.notes);
+      expect(note).toContain("This ticket appears to be booked already: purchase invoice(s) 3.");
+      expect(note).not.toContain("book it as a purchase invoice");
+    });
   });
 
   it("a supplier without confirmed purchase invoices here is held even with a matching bank row", async () => {

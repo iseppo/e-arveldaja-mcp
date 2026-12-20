@@ -2,9 +2,9 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 40277,
+    "toolsListBytes": 40535,
     "descriptionsBytes": 4181,
-    "inputSchemasBytes": 31464,
+    "inputSchemasBytes": 31722,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10037
@@ -957,6 +957,10 @@
           },
           "block_on_duplicate": {
             "description": "Booking-binding prepare + mode='create': refuse creation when the cash outflow looks like an already-booked duplicate (default false: warn only).",
+            "type": "boolean"
+          },
+          "company_paid_ticket_confirmed": {
+            "description": "Booking-binding prepare + mode='create': only after the owner confirms the company paid this travel ticket (travel_ticket_payer_unproven). Bound into the plan; pass the SAME value at create.",
             "type": "boolean"
           },
           "currency": {

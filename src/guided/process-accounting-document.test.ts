@@ -341,6 +341,54 @@ describe("process_accounting_document", () => {
     expect(payload.summary.booking_review.allow_duplicate_invoice_number).toBe(true);
   });
 
+  // Live 2026-12-20 F1: a travel ticket without company bank proof is not ready; the owner's confirmation is the exit.
+  it("a travel ticket without company bank proof needs the owner's confirmation, threaded through prepare and create", async () => {
+    const lines = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Reisi kokkuvõte: Tallinn - Tartu", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"];
+    mockedParseDocument.mockResolvedValue({
+      text: lines.join("\n"), pageCount: 1, ocrPartialFailure: false,
+      result: { pages: [{ pageNum: 1, textItems: lines.map((text, i) => ({ text, x: 0, y: 15 * i, width: 100, height: 10, confidence: 1 })) }] },
+    } as unknown as Awaited<ReturnType<typeof parseDocument>>);
+    const { path, sha256 } = writeTempPdf();
+    const { handler, api } = setup({
+      clientRows: [supplier()],
+      accounts: [fixtureAccount({ id: 5000, name_est: "Teenused" }), fixtureAccount({ id: 1510, name_est: "Sisendkm", is_vat_account: true })],
+      clients: { get: vi.fn().mockResolvedValue(supplier()) },
+      purchaseInvoices: {
+        listAll: vi.fn().mockResolvedValue([{ id: 501, clients_id: 4242, number: "H-1", status: "CONFIRMED", create_date: "2026-01-10", gross_price: 9.5 }]),
+        get: vi.fn(),
+        createAndSetTotals: vi.fn().mockResolvedValue({ id: 90_001, status: "SAVED" }),
+        confirmWithTotals: vi.fn(),
+        confirm: vi.fn(),
+        invalidate: vi.fn().mockResolvedValue({}),
+        uploadDocument: vi.fn().mockResolvedValue({}),
+      },
+    });
+    const ticketArgs = {
+      ...bookingArgs(), invoice_number: "2603200001", invoice_date: "2026-03-20", journal_date: "2026-03-20", term_days: 0,
+      items: [{ custom_title: "Bussipilet", cl_purchase_articles_id: 1, purchase_accounts_id: 5000, total_net_price: 100, vat_rate_dropdown: "24" }],
+      vat_price: 24, gross_price: 124,
+    };
+    const extracted = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({ mode: "prepare", file_path: path })).content[0]!.text);
+    expect(extracted.summary.status).toBe("needs_input");
+    expect(extracted.summary.blockers.map(b => b.code)).toContain("travel_ticket_payer_unproven");
+    expect(extracted.summary.next_step).toContain("Ask the owner who paid this travel ticket");
+
+    const held = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({ mode: "prepare", file_path: path, ...ticketArgs })).content[0]!.text);
+    expect(held.summary.status).toBe("needs_input");
+    expect("plan_handle" in held.summary).toBe(false);
+
+    const confirmed = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({
+      mode: "prepare", file_path: path, ...ticketArgs, company_paid_ticket_confirmed: true,
+    })).content[0]!.text);
+    expect(confirmed.summary.status).toBe("ready_for_approval");
+    expect(confirmed.summary.warnings.map(w => w.code)).toContain("travel_ticket_payer_confirmed");
+    const created = parse(await handler({
+      mode: "create", file_path: path, plan_handle: confirmed.summary.plan_handle, source_sha256: sha256, ...ticketArgs, company_paid_ticket_confirmed: true,
+    }));
+    expect(created.result.created_invoice_id).toBe(90_001);
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+  });
+
   it("booking-binding prepare with an incomplete booking set is rejected with missing_required_fields", async () => {
     const { path } = writeTempPdf();
     const { handler } = setup({ clientRows: [supplier()], purchaseInvoiceRows: [], clients: { get: vi.fn().mockResolvedValue(supplier()) } });

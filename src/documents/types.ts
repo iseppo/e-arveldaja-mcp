@@ -60,6 +60,9 @@ export interface AccountingDocumentBookingFields {
    * (e.g. across years): an exact live supplier+number match becomes a warning
    * instead of a blocker. Bound into the plan fingerprint. Default false. */
   readonly allowDuplicateInvoiceNumber?: boolean;
+  /** The owner's explicit confirmation that the company paid this travel ticket when no company bank payment proves
+   * it (the receipt_batch payer rule). Lifts only that blocker; bound into the plan fingerprint when true. */
+  readonly companyPaidTicketConfirmed?: boolean;
 }
 
 export interface PrepareAccountingDocumentInput {

@@ -19,8 +19,10 @@ import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { sanitizeUploadFileName } from "../file-validation.js";
 import { parseDocument, type ParsedDocument } from "../document-parser.js";
 import {
+  classifyReceiptDocument,
   computeMinOcrConfidence,
   extractOrderReferences,
+  hasAutoBookableReceiptFields,
   mixedVatRateLinesText,
   extractReceiptFieldsFromText,
   inferSupplierCountry,
@@ -41,7 +43,13 @@ import { parsedBuyerMismatch, textItemsWithPageNums } from "./buyer-evidence.js"
 import { logDocumentPurchaseInvoiceAudit, documentCreationFailure, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
 import { amountReviewMessage, validateInvoiceData } from "./invoice-validation.js";
 import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
-import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
+import { checkJournalReferences, formatJournalReferenceWarnings, type RegisteredInvoiceAttachment } from "../journal-reference-scan.js";
+import { verifyCurrentAttachment } from "../receipts/already-booked.js";
+import {
+  companyPaidTicketDecision, travelTicketCompanyPaidNote, travelTicketPayerCheck, travelTicketPayerReason,
+  TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN, type CompanyPaidTicketDecision,
+} from "../receipts/company-paid-ticket.js";
+import { findTicketExistingBooking, hasTicketExistingBooking, ticketExistingBookingNote } from "../receipts/ticket-existing-booking.js";
 import {
   checkIntakeCashDuplicates,
   type DuplicatePostingCandidate,
@@ -258,6 +266,8 @@ export async function computeEffectiveBooking(
   const liabilityAccountsId = booking.liabilityAccountsId ?? DEFAULT_LIABILITY_ACCOUNT;
   const blockOnDuplicate = booking.blockOnDuplicate === true;
   const allowDuplicateInvoiceNumber = booking.allowDuplicateInvoiceNumber === true;
+  // Bound only when given, so every other booking keeps its fingerprint.
+  const companyPaidTicketConfirmed = booking.companyPaidTicketConfirmed === true ? true : undefined;
 
   const invoiceData: CreatePurchaseInvoiceData = {
     clients_id: booking.supplierClientId,
@@ -314,6 +324,7 @@ export async function computeEffectiveBooking(
     notes,
     block_on_duplicate: blockOnDuplicate,
     allow_duplicate_invoice_number: allowDuplicateInvoiceNumber,
+    company_paid_ticket_confirmed: companyPaidTicketConfirmed,
     // Explicit bind: isVatReg already shapes the effective items/totals, but
     // binding it directly keeps it covered even if a future refactor stops
     // feeding it into the item defaults.
@@ -386,6 +397,9 @@ export async function wrongCompanySignal(
   }
   return parsedBuyerMismatch(parsedDocument, fileName, own);
 }
+
+/** Downloads a prepare may spend to tell whether this file is already a referenced purchase invoice's attachment. */
+const MAX_REFERENCED_INVOICE_ATTACHMENT_CHECKS = 3;
 
 class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
   constructor(
@@ -537,6 +551,75 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       // Advisory only on a single-document tool: a live journal that already
       // references this invoice number (receipt_batch holds on it).
       const journalReferenceScan = await checkJournalReferences(this.api, [extracted.invoice_number]);
+      // A hit on a purchase invoice's own registration journal names that invoice: is this very file attached to it?
+      const referencedInvoiceAttachments = new Map<number, RegisteredInvoiceAttachment>();
+      const referencedInvoiceIds = [...new Set(journalReferenceScan.hits.flatMap(hit =>
+        hit.purchase_invoice_id !== undefined ? [hit.purchase_invoice_id] : []))].slice(0, MAX_REFERENCED_INVOICE_ATTACHMENT_CHECKS);
+      for (const invoiceId of referencedInvoiceIds) {
+        const listed = allPurchases.find(row => row.id === invoiceId);
+        if (await verifyCurrentAttachment(this.api, invoiceId, material.source_sha256)) referencedInvoiceAttachments.set(invoiceId, "this_file");
+        else if (typeof listed?.base_document_files_id === "number") referencedInvoiceAttachments.set(invoiceId, "other_document");
+        else if (listed) referencedInvoiceAttachments.set(invoiceId, "no_document");
+      }
+
+      // The receipt_batch travel-ticket rule on this one document: a ticket is the company's purchase only on company
+      // bank evidence; otherwise booking it needs the owner's explicit confirmation that the company paid it.
+      const ticketCheck = travelTicketPayerCheck(
+        classifyReceiptDocument(extracted.raw_text ?? material.fileName, material.fileName, ownCompanyName),
+        extracted.raw_text, material.fileName,
+      );
+      let ticketPayer: { blocker?: CompactReviewItem; warning?: CompactWarning } | undefined;
+      if (ticketCheck) {
+        const ticketClientId = input.booking?.supplierClientId ?? resolvedClientId;
+        const ticketClient = ticketClientId === undefined ? undefined
+          : allClients.find(client => client.id === ticketClientId) ?? await this.api.clients.get(ticketClientId).catch(() => undefined);
+        let decision: CompanyPaidTicketDecision | undefined;
+        let bankUnreadable = false;
+        if (hasAutoBookableReceiptFields(extracted)) {
+          if (ticketClient?.id === undefined) {
+            decision = { kind: "no_evidence", reason: "no_supplier_history" };
+          } else {
+            const bankTransactions = await this.api.transactions.listAll().catch(() => undefined);
+            if (bankTransactions === undefined) bankUnreadable = true;
+            else {
+              decision = companyPaidTicketDecision({
+                supplier: ticketClient, purchaseInvoices: allPurchases, bankTransactions, consumedTransactionIds: new Set(),
+                gross: extracted.total_gross!, currency: extracted.currency, date: extracted.invoice_date!,
+                documentText: extracted.raw_text ?? "",
+                ...(extracted.invoice_number ? { invoiceNumber: extracted.invoice_number } : {}),
+              });
+            }
+          }
+        }
+        if (decision?.kind === "company_paid") {
+          ticketPayer = { warning: { code: TRAVEL_TICKET_CODES.companyPayment, message: travelTicketCompanyPaidNote(decision.evidence) } };
+        } else {
+          const existing = await findTicketExistingBooking(this.api, {
+            ...(ticketClient ? { supplier: ticketClient } : {}),
+            ...(extracted.invoice_number ? { invoiceNumber: extracted.invoice_number } : {}),
+            ...(extracted.raw_text !== undefined ? { rawText: extracted.raw_text } : {}),
+            ...(extracted.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
+            ...(extracted.currency ? { currency: extracted.currency } : {}),
+            ...(extracted.invoice_date ? { date: extracted.invoice_date } : {}),
+            purchaseInvoices: allPurchases,
+          });
+          const reason = bankUnreadable
+            ? "The company's bank transactions could not be read, so its payment could not be checked."
+            : travelTicketPayerReason(decision);
+          const booked = hasTicketExistingBooking(existing) ? ` ${ticketExistingBookingNote(existing)}` : "";
+          ticketPayer = input.booking?.companyPaidTicketConfirmed === true
+            ? { warning: {
+                code: TRAVEL_TICKET_CODES.payerConfirmed,
+                message: `${TRAVEL_TICKET_PAYER_UNPROVEN} ${reason} The owner confirmed that the company paid it (company_paid_ticket_confirmed=true).${booked}`,
+              } }
+            : { blocker: {
+                item_id: TRAVEL_TICKET_CODES.payerUnproven, code: TRAVEL_TICKET_CODES.payerUnproven, severity: "blocker",
+                message: `${TRAVEL_TICKET_PAYER_UNPROVEN} ${reason}` + (booked ||
+                  " Book it as the company's purchase only after the owner confirms the company paid it (prepare again with the booking fields and " +
+                  "company_paid_ticket_confirmed=true); if the owner paid it, book it as an owner expense instead."),
+              } };
+        }
+      }
 
       // Proposed booking — ONLY when the supplier resolved uniquely.
       const proposedBooking = resolvedClientId !== undefined
@@ -616,8 +699,13 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       if (signals.self_vat_detected || signals.self_reg_code_detected) {
         warnings.push({ code: "self_supplier_signal", message: "An identifier matched the active company itself; verify the supplier." });
       }
+      if (ticketPayer?.blocker) blockers.push(ticketPayer.blocker);
+      if (ticketPayer?.warning) warnings.push(ticketPayer.warning);
       if (journalReferenceScan.hits.length > 0) {
-        warnings.push({ code: "invoice_referenced_by_journal", message: formatJournalReferenceWarnings(journalReferenceScan)[0]! });
+        warnings.push({
+          code: "invoice_referenced_by_journal",
+          message: formatJournalReferenceWarnings(journalReferenceScan, referencedInvoiceAttachments).join(" "),
+        });
       } else if (!journalReferenceScan.scan_available) {
         // Server-authored text only: the scan note carries the upstream error.
         warnings.push({
