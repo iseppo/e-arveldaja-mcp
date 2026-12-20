@@ -411,10 +411,37 @@ describe("live dry run 2026-12-20 F3/F5: plain reasons, a bank entry paying a li
     ["pays another invoice", async () => ({ id: 77, items: [{ accounts_id: 1, relation_table: "purchase_invoices", relation_id: 99 }] })],
     ["cannot be read", async () => { throw new Error("boom"); }],
     ["books to an account", async () => ({ id: 77, items: [{ accounts_id: 1, relation_table: "accounts", relation_id: 54 }] })],
+    ["has no distribution", async () => ({ id: 77, items: [] })],
+    // Astra REVIEW8 M2: a split payment keeps the bank entry visible.
+    ["pays the listed invoice and an expense", async () => ({ id: 77, items: [
+      { accounts_id: 1, relation_table: "purchase_invoices", relation_id: 54, amount: 40 },
+      { accounts_id: 5230, relation_table: "accounts", relation_id: 5230, amount: 84 },
+    ] })],
+    ["pays the listed invoice and a second, unlisted invoice", async () => ({ id: 77, items: [
+      { accounts_id: 1, relation_table: "purchase_invoices", relation_id: 54, amount: 40 },
+      { accounts_id: 1, relation_table: "purchase_invoices", relation_id: 99, amount: 84 },
+    ] })],
+    ["pays the listed invoice and an item of unknown allocation", async () => ({ id: 77, items: [
+      { accounts_id: 1, relation_table: "purchase_invoices", relation_id: 54, amount: 40 },
+      { accounts_id: 1, amount: 84 },
+    ] })],
   ])("a bank entry whose bank row %s stays its own possible match", async (_label, get) => {
     mockedCash.mockResolvedValue({ scan_available: true, window_days: 7, suspects: [paying] });
     const found = await findTicketExistingBooking(withTransactions(get), { ...ticket, purchaseInvoices: [invoice] });
     expect(found.candidates.map(c => `${c.kind}:${c.id}`)).toEqual(["purchase_invoice:54", "journal:960"]);
+    expect(ticketBookingAdvice(found, ASK)).not.toContain("paid by bank entry");
+  });
+
+  it("a bank entry paying two listed invoices stays its own possible match (Astra REVIEW8 M2)", async () => {
+    const second = { ...invoice, id: 55, number: "2603200002" } as PurchaseInvoice;
+    const secondRegistration = { ...registration, id: 955, document_number: "2603200002", title: "Näidis Buss 2603200001", operations_id: 55 } as Journal;
+    mockedCash.mockResolvedValue({ scan_available: true, window_days: 7, suspects: [paying] });
+    const made = { ...api([registration, secondRegistration, bank]), transactions: { get: vi.fn(async () => ({ id: 77, items: [
+      { accounts_id: 1, relation_table: "purchase_invoices", relation_id: 54, amount: 62 },
+      { accounts_id: 1, relation_table: "purchase_invoices", relation_id: 55, amount: 62 },
+    ] }) as unknown as Promise<Transaction>) } };
+    const found = await findTicketExistingBooking(made, { ...ticket, purchaseInvoices: [invoice, second] });
+    expect(found.candidates.map(c => `${c.kind}:${c.id}`)).toEqual(["purchase_invoice:54", "purchase_invoice:55", "journal:960"]);
     expect(ticketBookingAdvice(found, ASK)).not.toContain("paid by bank entry");
   });
 

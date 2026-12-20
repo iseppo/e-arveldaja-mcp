@@ -132,8 +132,9 @@ export async function findTicketExistingBooking(
 }
 
 /**
- * A bank payment whose own bank row pays a purchase invoice already listed is that invoice's payment, not a second
- * booking: fold it into the invoice ("paid by bank entry J"). An unreadable or unlinked row stays its own candidate.
+ * A bank payment whose own bank row pays only a purchase invoice already listed is that invoice's payment, not a second
+ * booking: fold it into the invoice ("paid by bank entry J"). An unreadable, unlinked, split or partly unknown row
+ * stays its own candidate.
  */
 async function foldPaymentsOfListedInvoices(
   api: { transactions?: { get(id: number): Promise<Transaction> } },
@@ -153,12 +154,14 @@ async function foldPaymentsOfListedInvoices(
     } catch {
       continue;
     }
-    const paid = [...new Set((transaction?.items ?? []).flatMap(item =>
-      item.relation_table === "purchase_invoices" && typeof item.relation_id === "number" && invoiceIds.has(item.relation_id)
-        ? [item.relation_id] : []))];
-    if (paid.length !== 1) continue;
+    // Only a whole payment of one listed invoice: every item of a non-empty distribution names that invoice.
+    // A split with an expense or another invoice, or an unknown allocation, stays its own possible match.
+    const items = transaction?.items ?? [];
+    const target = items[0]?.relation_id;
+    if (items.length === 0 || typeof target !== "number" || !invoiceIds.has(target) ||
+      !items.every(item => item.relation_table === "purchase_invoices" && item.relation_id === target)) continue;
     candidates.delete(`journal:${journalId}`);
-    candidates.get(`purchase_invoice:${paid[0]}`)!.reasons.push(`paid by bank entry ${journalId}`);
+    candidates.get(`purchase_invoice:${target}`)!.reasons.push(`paid by bank entry ${journalId}`);
   }
 }
 

@@ -593,7 +593,9 @@ async function processSingleReceipt(
     // gets the same outcome as an ordinary receipt: there is no payer question left to ask.
     if (attached?.kind === "attached") {
       const unresolvedNearby = attached.unresolved_invoice_ids;
-      const nearbySupplier = classification === "purchase_invoice" && unresolvedNearby.length > 0 ? await readOnlySupplier() : undefined;
+      // A recognized ticket keeps it whatever its classification (Astra REVIEW8 M1): a later sibling is held on 821.
+      const nearbySupplier = (classification === "purchase_invoice" || ticketCheck !== undefined) && unresolvedNearby.length > 0
+        ? await readOnlySupplier() : undefined;
       return {
         file,
         classification,

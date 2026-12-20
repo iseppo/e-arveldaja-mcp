@@ -4109,6 +4109,24 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
           expectNoWrites(spies);
         });
 
+        // Astra REVIEW8 M1: an attached ticket keeps its read-only supplier whatever its classification.
+        it.each(["payment_receipt", "unclassifiable"] as const)("a %s ticket b71.pdf matched to 822 with 821's download failing still holds d.pdf naming 821, zero writes", async ticketClass => {
+          primeFolder(["b71.pdf", "d.pdf"]);
+          asTicket("b71.pdf");
+          vi.mocked(classifyReceiptDocument).mockImplementation(((_text: string, fileName: string) =>
+            fileName === "b71.pdf" ? ticketClass : "purchase_invoice") as never);
+          const auto821b: Existing = { ...auto822(70.03), id: 821, number: "AUTO-TX-42", base_document_files_id: 9821 };
+          const { api, spies } = apiWith([auto822(70.02), auto821b], id => id === 821 ? undefined : bytesFor("b71.pdf")(id));
+          const { dry, executed } = await dryThenExecute(api, "create_and_confirm");
+          for (const results of [dry.results, executed.results]) {
+            expect(resultOf(results, "b71.pdf")).toMatchObject({ status: "already_attached", classification: ticketClass, already_attached_to: { invoice_id: 822 } });
+            expect(resultOf(results, "d.pdf")).toMatchObject({ status: "needs_review", attachment_check_unexamined_invoice_ids: [821] });
+          }
+          expect(resultOf(dry.results, "b71.pdf").notes).toEqual(["This same file is already attached to purchase invoice 822. Nothing was created."]);
+          expect(resultOf(dry.results, "d.pdf").notes).toEqual(expect.arrayContaining([expect.stringContaining("attachment_check_incomplete")]));
+          expectNoWrites(spies);
+        });
+
         it("control: same client, 821 listed first → b71.pdf examines it, d.pdf recognized through it, zero writes", async () => {
           primeFolder(["b71.pdf", "d.pdf"]);
           const auto821b: Existing = { ...auto822(70.03), id: 821, number: "AUTO-TX-42", base_document_files_id: 9821 };
