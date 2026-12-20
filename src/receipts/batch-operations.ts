@@ -73,8 +73,8 @@ import { deriveOwnCompanyRegistryCode } from "../company-registry-code.js";
 import { applyReverseChargeAutoDetection, reverseChargePhraseOnEstonianSupplier, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
 import { buildExtractionConfidenceSignals } from "./extraction-signals.js";
 import { buildReferencedInvoiceForPaymentReceipt, selectBatchBankTransactions } from "./payment-matching.js";
-import { travelTicketPayerCheck, TRAVEL_TICKET_PAYER_UNPROVEN } from "./company-paid-ticket.js";
-import { findTicketExistingBooking, ticketBookingAdvice } from "./ticket-existing-booking.js";
+import { travelTicketPayerCheck, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN } from "./company-paid-ticket.js";
+import { findTicketExistingBooking, ticketBookingAdvice, ticketFileAlreadyAttachedSentence } from "./ticket-existing-booking.js";
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
 import type {
@@ -485,7 +485,7 @@ const OWN_IDENTITY_UNAVAILABLE_REASON =
   "from your VAT number either, so it cannot be ruled out that this document's supplier is your own company; nothing was created. " +
   "Retry later, or choose the supplier yourself.";
 
-/** No ledger hit settles the payer or identifies a unique trip. */
+/** No ledger hit settles the payer or identifies a unique trip. Owner-facing text: no tool, argument or profile names. */
 async function heldTicketNote(
   api: ApiContext,
   context: ReceiptProcessingContext,
@@ -502,14 +502,12 @@ async function heldTicketNote(
     ...(extracted.invoice_date ? { date: extracted.invoice_date } : {}),
     purchaseInvoices: context.purchaseInvoices,
   });
-  const fileCheck = attached?.kind === "attached"
-    ? `Purchase invoice ${attached.invoice.invoice_id} has these exact file bytes. Compare the invoice with the ticket. `
-    : attached?.kind === "incomplete"
-      ? `Compare the file with purchase invoice(s) ${attached.unexamined_invoice_ids.join(", ")} whose attachments could not be checked. `
-      : "";
+  // A proven byte match never reaches here: it is `already_attached` before the hold.
+  const fileCheck = attached?.kind === "incomplete"
+    ? `Compare the file with purchase invoice(s) ${attached.unexamined_invoice_ids.join(", ")} whose attachments could not be checked. `
+    : "";
   const ask = "Ask the owner who paid. Only if the ticket still needs booking and the owner confirms the company paid, " +
-    "use process_accounting_document on the guided profile with company_paid_ticket_confirmed=true at prepare and create. " +
-    "If the owner paid personally, review it as an owner expense.";
+    "book it on its own with that confirmation. If the owner paid personally, review it as an owner expense.";
   return `${TRAVEL_TICKET_PAYER_UNPROVEN} ${fileCheck}${ticketBookingAdvice(existing, ask)}`;
 }
 
@@ -591,6 +589,29 @@ async function processSingleReceipt(
     const readOnlySupplier = () => !options.ownIdentityUnavailable && hasAutoBookableReceiptFields(extracted)
       ? resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)
       : Promise.resolve(undefined);
+    // A proven byte match (fresh SHA-256 of the invoice's current attachment) writes nothing, so a travel ticket
+    // gets the same outcome as an ordinary receipt: there is no payer question left to ask.
+    if (attached?.kind === "attached") {
+      const unresolvedNearby = attached.unresolved_invoice_ids;
+      const nearbySupplier = classification === "purchase_invoice" && unresolvedNearby.length > 0 ? await readOnlySupplier() : undefined;
+      return {
+        file,
+        classification,
+        status: "already_attached",
+        extracted,
+        llm_fallback: llmFallback,
+        ...(unresolvedNearby.length > 0 ? {
+          attachment_unresolved_sibling: {
+            invoice_ids: unresolvedNearby,
+            ...(nearbySupplier?.client || nearbySupplier?.preview_client ? { supplier_resolution: nearbySupplier } : {}),
+          },
+        } : {}),
+        already_attached_to: attached.invoice,
+        notes: [ticketCheck
+          ? `${ticketFileAlreadyAttachedSentence(attached.invoice.invoice_id)} Nothing was created.`
+          : `Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice.invoice_id}; nothing created.`],
+      };
+    }
     // A ticket never reaches a duplicate skip, supplier creation or bank matching, even on a later reading.
     if (ticketCheck) {
       const supplier = await readOnlySupplier();
@@ -608,28 +629,10 @@ async function processSingleReceipt(
           recommendation, compliance_basis: [],
           follow_up_questions: ["Who paid for this travel ticket?", "Has this trip already been recorded?"],
         },
+        travel_ticket_hold: { code: TRAVEL_TICKET_CODES.payerUnproven },
         ...(supplier ? { supplier_resolution: supplier } : {}),
         ...(hold ? { owner_receipt_hold: hold } : {}),
         ...(attached?.kind === "incomplete" ? { attachment_check_unexamined_invoice_ids: attached.unexamined_invoice_ids } : {}),
-      };
-    }
-    if (attached?.kind === "attached") {
-      const unresolvedNearby = attached.unresolved_invoice_ids;
-      const nearbySupplier = classification === "purchase_invoice" && unresolvedNearby.length > 0 ? await readOnlySupplier() : undefined;
-      return {
-        file,
-        classification,
-        status: "already_attached",
-        extracted,
-        llm_fallback: llmFallback,
-        ...(unresolvedNearby.length > 0 ? {
-          attachment_unresolved_sibling: {
-            invoice_ids: unresolvedNearby,
-            ...(nearbySupplier?.client || nearbySupplier?.preview_client ? { supplier_resolution: nearbySupplier } : {}),
-          },
-        } : {}),
-        already_attached_to: attached.invoice,
-        notes: [`Already attached: these exact file bytes are the current document of purchase invoice ${attached.invoice.invoice_id}; nothing created.`],
       };
     }
     // An eligible invoice the check could not examine may already carry these

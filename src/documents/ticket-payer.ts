@@ -3,18 +3,42 @@ import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { PlanRecord } from "../plan-store.js";
 import { travelTicketOwnerConfirmedNote, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN } from "../receipts/company-paid-ticket.js";
 import type { OwnerReceiptHold } from "../receipts/owner-booking.js";
-import { findTicketExistingBooking, ticketBookingAdvice, type TicketExistingBookingInput } from "../receipts/ticket-existing-booking.js";
+import { currentAttachmentState } from "../receipts/already-booked.js";
+import {
+  findTicketExistingBooking, ticketBookingAdvice, ticketFileAlreadyAttachedSentence, type TicketExistingBookingInput,
+} from "../receipts/ticket-existing-booking.js";
 import { printedTicketReferences } from "../receipts/ticket-references.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { withPurchaseDocumentLock } from "./purchase-invoice-lock.js";
 
-/** Only the owner's statement establishes the payer. Search results are for comparison in either case. */
+/** At most this many listed purchase invoices are downloaded to compare their attachment with this file. */
+const MAX_TICKET_ATTACHMENT_CHECKS = 3;
+
+/**
+ * Only the owner's statement establishes the payer. Search results are for comparison in either case. A listed purchase
+ * invoice whose current attachment has this file's exact bytes (a fresh byte comparison, as for ordinary documents)
+ * means there is nothing to book: a blocker without the payer question. Nothing else is treated as proof.
+ */
 export async function assessTicketPayer(
   api: ApiContext,
   input: TicketExistingBookingInput,
   ownerConfirmed: boolean,
+  sourceSha256?: string,
 ): Promise<{ blocker?: CompactReviewItem; warning?: CompactWarning }> {
   const existing = await findTicketExistingBooking(api, input);
+  if (sourceSha256) {
+    const listed = existing.candidates.filter(candidate => candidate.kind === "purchase_invoice")
+      .slice(0, MAX_TICKET_ATTACHMENT_CHECKS);
+    for (const candidate of listed) {
+      if (await currentAttachmentState(api, candidate.id, sourceSha256) !== "this_file") continue;
+      return {
+        blocker: {
+          item_id: TRAVEL_TICKET_CODES.alreadyAttached, code: TRAVEL_TICKET_CODES.alreadyAttached, severity: "blocker",
+          message: `${ticketFileAlreadyAttachedSentence(candidate.id)} There is nothing to book: do not book it or attach it again.`,
+        },
+      };
+    }
+  }
   if (ownerConfirmed) {
     const message = `${travelTicketOwnerConfirmedNote()} ${ticketBookingAdvice(existing, "")}`.trim();
     return { warning: { code: TRAVEL_TICKET_CODES.payerConfirmed, message } };

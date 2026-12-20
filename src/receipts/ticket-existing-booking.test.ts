@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { checkIntakeCashDuplicates } from "../bank-posting-duplicate-guard.js";
-import type { Journal, PurchaseInvoice } from "../types/api.js";
-import { findTicketExistingBooking, ticketBookingAdvice } from "./ticket-existing-booking.js";
+import type { Journal, PurchaseInvoice, Transaction } from "../types/api.js";
+import { findTicketExistingBooking, ticketAdviceListsMatches, ticketBookingAdvice } from "./ticket-existing-booking.js";
 
 vi.mock("../bank-posting-duplicate-guard.js", () => ({ checkIntakeCashDuplicates: vi.fn() }));
 const mockedCash = vi.mocked(checkIntakeCashDuplicates);
@@ -62,7 +62,7 @@ describe("findTicketExistingBooking: candidates for comparison", () => {
     expect(found.candidates.find(candidate => candidate.id === 903)?.reasons.join(" ")).toContain("client 9");
     const advice = ticketBookingAdvice(found, ASK);
     expect(advice).toContain("Possible matches, not proven to be this ticket: purchase invoice 52");
-    expect(advice).toContain("journal 901 (reference search hit in the title");
+    expect(advice).toContain("journal 901 (a number printed on this ticket appears in its title");
     expect(advice).not.toContain("Do not book it again");
     expect(advice.endsWith(ASK)).toBe(true);
   });
@@ -130,7 +130,7 @@ describe("findTicketExistingBooking: weak or contradicted reference hits", () =>
       invoiceNumber: "1234", rawText: "Pilet nr 1234\nVäljumine 18:00", purchaseInvoices: [],
     });
     expectComparison(found);
-    expect(found.candidates[0]?.reasons.join(" ")).toContain("reference search hit in the document number");
+    expect(found.candidates[0]?.reasons.join(" ")).toContain("a number printed on this ticket appears in its document number");
   });
 
   it("a purchase invoice of the supplier reusing the number with another amount and year is a possible match", async () => {
@@ -148,7 +148,7 @@ describe("findTicketExistingBooking: weak or contradicted reference hits", () =>
   it("the supplier's journal carrying the whole basket number on its date, with no readable currency or amount, is a possible match", async () => {
     const found = await find([{ id: 907, title: "Pilet 2603209999", clients_id: 7, operation_type: "ENTRY", effective_date: "2026-03-20" }] as Journal[]);
     expectComparison(found);
-    expect(ticketBookingAdvice(found, ASK)).toContain("journal 907 (reference search hit in the title");
+    expect(ticketBookingAdvice(found, ASK)).toContain("journal 907 (a number printed on this ticket appears in its title");
   });
 
   it("the same journal with its currency and a readable exact amount remains a candidate", async () => {
@@ -164,7 +164,7 @@ describe("findTicketExistingBooking: weak or contradicted reference hits", () =>
       supplier: SUPPLIER, invoiceNumber: "2603200001", rawText: TEXT, gross: 124, currency: "EUR", date: "2026-03-20", purchaseInvoices: [],
     });
     expectComparison(found);
-    expect(ticketBookingAdvice(found, ASK)).toContain("journal 907 (reference search hit in the title");
+    expect(ticketBookingAdvice(found, ASK)).toContain("journal 907 (a number printed on this ticket appears in its title");
   });
 
   it("the supplier's purchase invoice with the same number, date and amount remains a candidate", async () => {
@@ -210,7 +210,7 @@ describe("findTicketExistingBooking: a whole number with a conflict is only a po
       effective_date: "2026-03-20" }] as Journal[];
     const found = await findTicketExistingBooking(withPostings(journals), { ...TICKET, purchaseInvoices: [] });
     expectComparison(found);
-    expect(found.candidates.map(candidate => candidate.reasons.join(" ")).join(" ")).toContain("reference search hit in the document number");
+    expect(found.candidates.map(candidate => candidate.reasons.join(" ")).join(" ")).toContain("a number printed on this ticket appears in its document number");
   });
 
   it("a supplier transaction journal naming 123456 with a 14.41 bank leg is not 'already booked' for a 14.40 ticket", async () => {
@@ -268,7 +268,7 @@ describe("findTicketExistingBooking: reference leads", () => {
     expectComparison(found);
     const advice = ticketBookingAdvice(found, ASK);
     expect(advice).toContain("Possible match, not proven to be this ticket: journal 958");
-    expect(advice).toContain("reference search hit in the title");
+    expect(advice).toContain("a number printed on this ticket appears in its title");
     expect(advice.endsWith(ASK)).toBe(true);
   });
 
@@ -280,7 +280,7 @@ describe("findTicketExistingBooking: reference leads", () => {
       gross: 14.4, currency: "EUR", date: "2026-12-01", purchaseInvoices: [],
     });
     expectComparison(found);
-    expect(ticketBookingAdvice(found, ASK)).toContain("journal 959 (reference search hit in the title");
+    expect(ticketBookingAdvice(found, ASK)).toContain("journal 959 (a number printed on this ticket appears in its title");
   });
 
   it("two entries that each fit completely are competing targets: compared, never 'already booked'", async () => {
@@ -316,7 +316,7 @@ describe("round 6: no reference or posting can declare a ticket booked", () => {
     expectComparison(found);
     expect(found.candidates.map(c => c.id)).toEqual([54]);
     expect(ticketBookingAdvice(found, ASK)).toContain("purchase invoice 54");
-    expect(ticketBookingAdvice(found, ASK)).toContain("registration");
+    expect(ticketBookingAdvice(found, ASK)).toContain("appears in its booking");
   });
 
   it("M1: missing currency and a second invoice with the same number leave both for comparison", async () => {
@@ -375,5 +375,53 @@ describe("round 6: no reference or posting can declare a ticket booked", () => {
     const advice = ticketBookingAdvice(found, ASK);
     expect(advice).toContain("title");
     expect(advice).not.toContain("too short");
+  });
+});
+
+describe("live dry run 2026-12-20 F3/F5: plain reasons, a bank entry paying a listed invoice is folded into it", () => {
+  const ticket = { supplier: SUPPLIER, invoiceNumber: "2603200001", rawText: TEXT, gross: 124, currency: "EUR", date: "2026-03-20" };
+  const invoice = { id: 54, clients_id: 7, number: "2603200001", gross_price: 124, create_date: "2026-03-20",
+    cl_currencies_id: "EUR", status: "CONFIRMED" } as PurchaseInvoice;
+  const registration = { id: 954, document_number: "2603200001", title: "Näidis Buss 2603200001", operation_type: "PURCHASE_INVOICE",
+    operations_id: 54, clients_id: 7 } as Journal;
+  const bank = { id: 960, title: "Näidis Buss", clients_id: 7, operation_type: "TRANSACTION", operations_id: 77 } as Journal;
+  const withTransactions = (get: (id: number) => Promise<unknown>) =>
+    ({ ...api([registration, bank]), transactions: { get: vi.fn(get as (id: number) => Promise<Transaction>) } });
+  const paying = { ...suspect(960, 124, "Näidis Buss"), operations_id: 77 };
+
+  it("names the invoice in plain words, never a registration journal or a search hit", async () => {
+    const found = await findTicketExistingBooking(api([registration]), { ...ticket, purchaseInvoices: [invoice] });
+    const advice = ticketBookingAdvice(found, ASK);
+    expect(found.candidates.map(c => `${c.kind}:${c.id}`)).toEqual(["purchase_invoice:54"]);
+    expect(advice).toContain("purchase invoice 54 (a number printed on this ticket appears in its booking; same supplier and number");
+    expect(advice).not.toMatch(/registration journal|search hit|954/);
+  });
+
+  it("a bank entry whose bank row pays the listed invoice is folded in as 'paid by bank entry J'", async () => {
+    mockedCash.mockResolvedValue({ scan_available: true, window_days: 7, suspects: [paying] });
+    const made = withTransactions(async () => ({ id: 77, items: [{ accounts_id: 1, relation_table: "purchase_invoices", relation_id: 54 }] }));
+    const found = await findTicketExistingBooking(made, { ...ticket, purchaseInvoices: [invoice] });
+    expect(found.candidates.map(c => `${c.kind}:${c.id}`)).toEqual(["purchase_invoice:54"]);
+    expect(ticketBookingAdvice(found, ASK)).toContain("paid by bank entry 960");
+    expect(ticketBookingAdvice(found, ASK)).toContain("Possible match, not proven to be this ticket: purchase invoice 54");
+    expect(made.transactions.get).toHaveBeenCalledWith(77);
+  });
+
+  it.each([
+    ["pays another invoice", async () => ({ id: 77, items: [{ accounts_id: 1, relation_table: "purchase_invoices", relation_id: 99 }] })],
+    ["cannot be read", async () => { throw new Error("boom"); }],
+    ["books to an account", async () => ({ id: 77, items: [{ accounts_id: 1, relation_table: "accounts", relation_id: 54 }] })],
+  ])("a bank entry whose bank row %s stays its own possible match", async (_label, get) => {
+    mockedCash.mockResolvedValue({ scan_available: true, window_days: 7, suspects: [paying] });
+    const found = await findTicketExistingBooking(withTransactions(get), { ...ticket, purchaseInvoices: [invoice] });
+    expect(found.candidates.map(c => `${c.kind}:${c.id}`)).toEqual(["purchase_invoice:54", "journal:960"]);
+    expect(ticketBookingAdvice(found, ASK)).not.toContain("paid by bank entry");
+  });
+
+  it("the advice says it lists matches only when it does", async () => {
+    const none = await findTicketExistingBooking(api([]), { ...ticket, purchaseInvoices: [] });
+    expect(ticketAdviceListsMatches(ticketBookingAdvice(none, ASK))).toBe(false);
+    const some = await findTicketExistingBooking(api([registration]), { ...ticket, purchaseInvoices: [invoice] });
+    expect(ticketAdviceListsMatches(ticketBookingAdvice(some, ASK))).toBe(true);
   });
 });

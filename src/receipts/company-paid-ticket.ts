@@ -58,6 +58,7 @@ export const TRAVEL_TICKET_CODES = {
   payerUnproven: "travel_ticket_payer_unproven",
   payerConfirmed: "travel_ticket_payer_confirmed",
   needsPrepare: "travel_ticket_needs_prepare",
+  alreadyAttached: "travel_ticket_already_attached",
 } as const;
 
 export const TRAVEL_TICKET_PAYER_UNPROVEN = "Travel ticket: no proof yet of who paid it.";

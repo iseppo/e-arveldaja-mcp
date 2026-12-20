@@ -1555,19 +1555,44 @@ describe("AccountingDocumentOperations.create", () => {
       expect(message).toContain("company_paid_ticket_confirmed=true");
     });
 
-    it.each([false, true])("a registration matching the ticket and attachment only prompts comparison (owner confirmed: %s)", async confirmed => {
+    const registeredTicket = (attachment: string) => {
       const registration = { id: 30_001, document_number: "2603200001", title: "ACME OÜ", effective_date: "2026-03-20", registered: true,
         operation_type: "PURCHASE_INVOICE", operations_id: 5001, postings: [] };
-      const { path, api, ops } = ticketSetup([], [registration]);
-      api.purchaseInvoices.get.mockResolvedValue({ id: 5001, clients_id: 4242, number: "2603200001", status: "CONFIRMED", base_document_files_id: 77 });
-      (api.purchaseInvoices as unknown as { getDocument: unknown }).getDocument = vi.fn().mockResolvedValue({
-        name: "invoice.pdf", contents: Buffer.from("%PDF-1.4 fixture").toString("base64"),
+      const setupResult = ticketSetup([], [registration]);
+      setupResult.api.purchaseInvoices.get.mockResolvedValue({ id: 5001, clients_id: 4242, number: "2603200001", status: "CONFIRMED", base_document_files_id: 77 });
+      (setupResult.api.purchaseInvoices as unknown as { getDocument: unknown }).getDocument = vi.fn().mockResolvedValue({
+        name: "invoice.pdf", contents: Buffer.from(attachment).toString("base64"),
       });
+      return setupResult;
+    };
+
+    it.each([false, true])("a registration matching the ticket with other attachment bytes only prompts comparison (owner confirmed: %s)", async confirmed => {
+      const { path, ops } = registeredTicket("%PDF-1.4 another file");
       const preview = await ops.prepare({ source: { file_path: path }, booking: { ...ticketBooking(), companyPaidTicketConfirmed: confirmed } });
       if (!preview.ok) throw new Error(preview.error.code);
       const messages = [...preview.value.blockers, ...preview.value.warnings].map(entry => entry.message).join(" ");
       expect(messages).toContain("purchase invoice 5001");
-      expect(messages).not.toMatch(/already booked|do not book|attach/i);
+      expect(messages).not.toMatch(/already booked|do not book|attach|registration journal|search hit/i);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_already_attached");
+    });
+
+    // Live dry run 2026-12-20 F1/F6: the exact file already attached to the invoice is said plainly, stays a blocker
+    // with no plan handle (also with the owner's confirmation) and drops the payer question.
+    it.each([
+      ["extraction preview", undefined],
+      ["booking, not confirmed", false],
+      ["booking, owner confirmed", true],
+    ] as const)("the exact file already attached to the purchase invoice is a plain blocker without the payer question (%s)", async (_label, confirmed) => {
+      const { path, api, ops } = registeredTicket("%PDF-1.4 fixture");
+      const preview = await ops.prepare(confirmed === undefined ? { source: { file_path: path } }
+        : { source: { file_path: path }, booking: { ...ticketBooking(), companyPaidTicketConfirmed: confirmed } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const blocker = preview.value.blockers.find(entry => entry.code === "travel_ticket_already_attached");
+      expect(blocker?.message).toBe("This same file is already attached to purchase invoice 5001. There is nothing to book: do not book it or attach it again.");
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(JSON.stringify(preview.value.blockers)).not.toMatch(/who paid|possible match|not proven/i);
+      expect(preview.value.planHandle).toBeUndefined();
+      expectNoWrites(api);
     });
 
     it("a booking corrected to another amount is not proven by the printed amount's payment", async () => {

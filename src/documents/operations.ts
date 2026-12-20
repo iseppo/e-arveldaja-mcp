@@ -664,7 +664,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
           ...(detectedCurrency ? { currency: detectedCurrency } : {}),
           ...(extracted.invoice_date ? { date: extracted.invoice_date } : {}),
           ...(extracted.invoice_number ? { invoiceNumber: extracted.invoice_number } : {}),
-        }, false);
+        }, false, material.source_sha256);
         if (blocker) blockers.push(blocker);
       }
       if (journalReferenceScan.hits.length > 0) {
@@ -773,7 +773,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             supplier: { id: input.booking.supplierClientId, name: effective.value.supplierName },
             gross: effective.value.comparisonGross, currency: effective.value.currencyCode,
             date: effective.value.invoiceData.create_date, invoiceNumber: effective.value.invoiceData.number,
-          }, confirmed);
+          }, confirmed, material.source_sha256);
           if (payer.blocker) blockers.push(payer.blocker);
           if (payer.warning) warnings.push(payer.warning);
           if (confirmed) {

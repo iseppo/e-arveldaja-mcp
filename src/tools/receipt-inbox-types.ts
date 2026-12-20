@@ -129,6 +129,8 @@ export interface ReceiptProcessingContext {
 
 export interface ReceiptBatchFileResult {
   owner_receipt_hold?: import("../receipts/owner-booking.js").OwnerReceiptHold;
+  /** needs_review only: a travel ticket held until the owner says who paid it (the notes list possible matches). */
+  travel_ticket_hold?: { code: "travel_ticket_payer_unproven" };
   file: ReceiptFileInfo;
   classification: ReceiptClassification;
   status: ReceiptBatchStatus;

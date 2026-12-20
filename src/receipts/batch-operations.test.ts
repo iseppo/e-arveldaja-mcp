@@ -3060,23 +3060,63 @@ describe("#4 receipts already in e-arveldaja (attached bytes, exact earlier book
   const statusByFile = (results: Array<{ file: { name: string }; status: string }>) =>
     Object.fromEntries(results.map(result => [result.file.name, result.status]));
 
-  it("an exact ticket attachment remains a comparison lead even on the guided surface", async () => {
-    primeFolder(["a.pdf"]);
-    vi.mocked(extractReceiptFieldsFromText).mockReturnValueOnce({
-      supplier_name: "Supplier OÜ", invoice_number: "INV-A", invoice_date: "2026-03-20", total_gross: 50, currency: "EUR",
-      raw_text: "Sõidupilet/Arve INV-A",
-    });
+  // Live dry run 2026-12-20 F1/F2: a ticket whose exact bytes are a live invoice's current attachment is
+  // already_attached like any receipt (nothing is written, so the payer rule is not weakened).
+  const asTicket = (name: string) => {
+    const base = vi.mocked(extractReceiptFieldsFromText).getMockImplementation()!;
+    vi.mocked(extractReceiptFieldsFromText).mockImplementation(((text: string, fileName: string) => {
+      const fields = (base as (t: string, f: string) => Record<string, unknown>)(text, fileName);
+      return fileName === name ? { ...fields, raw_text: `Sõidupilet/Arve ${String(fields.invoice_number)}` } : fields;
+    }) as never);
+  };
+
+  it("a ticket whose exact file is attached to a live invoice is already_attached, and execute writes nothing for it", async () => {
+    primeFolder(["a.pdf", "d.pdf"]);
+    asTicket("a.pdf");
     const { api, spies } = apiWith([invoice801()], () => bytesOf("a.pdf"));
-    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    const { ops } = makeOperationsWithContext(api);
+    const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!dry.ok) throw new Error(dry.error.code);
-    expect(dry.value.results[0]?.status).toBe("needs_review");
+    expect(statusByFile(dry.value.results)).toEqual({ "a.pdf": "already_attached", "d.pdf": "dry_run_preview" });
+    const ticket = dry.value.results[0]!;
+    expect(ticket.already_attached_to).toEqual({ invoice_id: 801, base_document_files_id: 9801 });
+    expect(ticket.notes).toEqual(["This same file is already attached to purchase invoice 801. Nothing was created."]);
+    expect(ticket).not.toHaveProperty("travel_ticket_hold");
+    expect(ticket).not.toHaveProperty("review_guidance");
+    expect(JSON.stringify(ticket)).not.toMatch(/Who paid|possible match|not proven|Compare/i);
     const { summary } = renderReceiptBatchCompact({
       result: dry.value, accountsDimensionsId: 100, executionMode: "dry_run", workflowFolderPath: FOLDER,
     });
-    expect(summary.warnings).toContainEqual(expect.objectContaining({
-      code: "travel_ticket_payer_unproven", message: expect.stringContaining("invoice 801 has these exact file bytes"),
-    }));
+    expect((summary.warnings ?? []).map(warning => warning.code)).not.toContain("travel_ticket_payer_unproven");
+
+    const executed = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create });
+    if (!executed.ok) throw new Error(`execute failed: ${executed.error.code}`);
+    expect(statusByFile(executed.value.results)).toEqual({ "a.pdf": "already_attached", "d.pdf": "created" });
+    expect(spies.createAndSetTotals.mock.calls.map(call => (call[0] as { number: string }).number)).toEqual(["INV-D"]);
+    expect(spies.uploadDocument).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(resolveSupplierInternal).mock.calls.filter(call => call[3] === true)).toHaveLength(0);
+  });
+
+  it("a ticket with the same number and amount but other attachment bytes is still held for the payer question", async () => {
+    primeFolder(["a.pdf"]);
+    asTicket("a.pdf");
+    const { api, spies } = apiWith([invoice801()], () => "other bytes");
+    const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error(dry.error.code);
+    const ticket = dry.value.results[0]!;
+    expect(ticket.status).toBe("needs_review");
+    expect(ticket.travel_ticket_hold).toEqual({ code: "travel_ticket_payer_unproven" });
+    expect(ticket.review_guidance?.follow_up_questions).toContain("Who paid for this travel ticket?");
+    const note = ticket.notes.find(entry => entry.startsWith("Travel ticket"))!;
+    expect(note).toContain("Possible match, not proven to be this ticket: purchase invoice 801");
+    expect(note).not.toMatch(/already attached|exact file bytes/i);
+    const { summary } = renderReceiptBatchCompact({
+      result: dry.value, accountsDimensionsId: 100, executionMode: "dry_run", workflowFolderPath: FOLDER,
+    });
+    expect(summary.warnings).toContainEqual(expect.objectContaining({ code: "travel_ticket_payer_unproven" }));
+    expect((summary as unknown as { samples: unknown[] }).samples[0]).toMatchObject({ hold_code: "travel_ticket_payer_unproven" });
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    expect(spies.uploadDocument).not.toHaveBeenCalled();
   });
 
   it("dry run: attached (backfilled), likely booked, byte copy and new file; execute creates only the new one", async () => {
@@ -4450,7 +4490,7 @@ describe("the batch always holds travel tickets for owner review", () => {
       expect(result.classification).not.toBe("owner_paid_expense_reimbursement");
       expect(result.review_guidance?.follow_up_questions).toContain("Who paid for this travel ticket?");
       expect(result.review_guidance?.recommendation).toContain("purchase invoice 3");
-      expect(result.notes.join(" ")).toContain("company_paid_ticket_confirmed");
+      expect(result.notes.join(" ")).toContain("book it on its own with that confirmation");
       expect(result.notes.join(" ")).not.toMatch(/do not book it again|attach to|already booked|skipped duplicate/i);
       expect(effects(api, spies)).toEqual(noEffects);
     });
@@ -4466,7 +4506,7 @@ describe("the batch always holds travel tickets for owner review", () => {
     expect(result).not.toHaveProperty("company_payment_evidence");
     expect(result).not.toHaveProperty("company_payment_proof");
     expect(result.bank_match).toBeUndefined();
-    expect(result.notes.join(" ")).toContain("company_paid_ticket_confirmed");
+    expect(result.notes.join(" ")).toContain("book it on its own with that confirmation");
     for (const [, plan] of issue.mock.calls) expect(plan.reviews).toEqual([]);
     expect(effects(api, spies)).toEqual(noEffects);
     const run = await ops.runBatch({ ...baseRun, executionMode, dryRun: false, approvedManifest: dry.value.manifest,
@@ -4491,7 +4531,7 @@ describe("the batch always holds travel tickets for owner review", () => {
       planHandle: dry.value.planHandles!.create });
     if (!run.ok) throw new Error(run.error.code);
     expect(run.value.results[0]?.status).toBe("needs_review");
-    expect(run.value.results[0]!.notes.join(" ")).toContain("company_paid_ticket_confirmed");
+    expect(run.value.results[0]!.notes.join(" ")).toContain("book it on its own with that confirmation");
     expect(effects(api, spies)).toEqual(noEffects);
   });
 
@@ -4629,7 +4669,7 @@ describe("the batch always holds travel tickets for owner review", () => {
       classification: "purchase_invoice", status: "needs_review", document_knowledge: { id: ticket.id, kind: "travel_ticket" },
     });
     expect(result).not.toHaveProperty("company_payment_evidence");
-    expect(result.notes.join(" ")).toContain("company_paid_ticket_confirmed");
+    expect(result.notes.join(" ")).toContain("book it on its own with that confirmation");
     const run = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false,
       approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create });
     expect(run.ok && run.value.results[0]?.status).toBe("needs_review");
@@ -4688,7 +4728,7 @@ describe("the batch always holds travel tickets for owner review", () => {
     const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
     if (!dry.ok) throw new Error("dry run failed");
     expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
-    expect(dry.value.results[0]!.notes.join(" ")).toContain("company_paid_ticket_confirmed");
+    expect(dry.value.results[0]!.notes.join(" ")).toContain("book it on its own with that confirmation");
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
   });
 
@@ -4700,7 +4740,11 @@ describe("the batch always holds travel tickets for owner review", () => {
     const note = dry.value.results[0]!.notes.find(entry => entry.startsWith("Travel ticket"));
     expect(note).toMatch(/^Travel ticket: no proof yet of who paid it\. /);
     expect(note).not.toContain("requiring bank evidence");
-    expect(note).toContain("company_paid_ticket_confirmed");
+    expect(note).toContain("book it on its own with that confirmation");
+    // Live 2026-12-20 F4/F7: owner-facing text names no tool, argument or profile; the code is structured.
+    expect(note).not.toMatch(/process_accounting_document|company_paid_ticket_confirmed|guided|profile|_/);
+    expect(dry.value.results[0]!.travel_ticket_hold).toEqual({ code: "travel_ticket_payer_unproven" });
+    expect(dry.value.results[0]!.review_guidance?.recommendation).toBe(note);
   });
 
   // Live 2026-12-20 F2: a held ticket that a journal or purchase invoice already books is named there, never advised
@@ -4732,7 +4776,7 @@ describe("the batch always holds travel tickets for owner review", () => {
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
       const note = heldNote(dry.value.results[0]!.notes);
-      expect(note).toContain("Possible match, not proven to be this ticket: journal 901 (reference search hit in the title");
+      expect(note).toContain("Possible match, not proven to be this ticket: journal 901 (a number printed on this ticket appears in its title");
       expect(note).not.toContain("Do not book it again");
       expect(note).not.toMatch(/attach/i);
       expect(note).not.toContain("902");
@@ -4774,7 +4818,7 @@ describe("the batch always holds travel tickets for owner review", () => {
       expect(dry.value.results[0]!.status).toBe("needs_review");
       const note = heldNote(dry.value.results[0]!.notes);
       // No readable total: the amount cannot be compared, so the entry is named for comparison, never "already booked".
-      expect(note, JSON.stringify(dry.value.results[0])).toContain("Possible match, not proven to be this ticket: journal 901 (reference search hit in the title");
+      expect(note, JSON.stringify(dry.value.results[0])).toContain("Possible match, not proven to be this ticket: journal 901 (a number printed on this ticket appears in its title");
       expect(note).not.toContain("Do not book it again");
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     });
@@ -4808,7 +4852,7 @@ describe("the batch always holds travel tickets for owner review", () => {
       expect(note).not.toContain("904");
       expect(note).not.toContain("Do not book it again");
       // The payer question stays.
-      expect(note).toContain("company_paid_ticket_confirmed");
+      expect(note).toContain("book it on its own with that confirmation");
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     });
 
@@ -4838,7 +4882,7 @@ describe("the batch always holds travel tickets for owner review", () => {
       const note = heldNote(dry.value.results[0]!.notes);
       expect(note).toContain("Possible match, not proven to be this ticket: purchase invoice 3");
       expect(note).not.toContain("Do not book it again");
-      expect(note).toContain("company_paid_ticket_confirmed");
+      expect(note).toContain("book it on its own with that confirmation");
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     });
   });
@@ -4897,7 +4941,7 @@ describe("the batch always holds travel tickets for owner review", () => {
     if (!dry.ok) throw new Error("dry run failed");
     expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
     expect(dry.value.results[0]!).not.toHaveProperty("company_payment_evidence");
-    expect(dry.value.results[0]!.notes.join(" ")).toContain("company_paid_ticket_confirmed");
+    expect(dry.value.results[0]!.notes.join(" ")).toContain("book it on its own with that confirmation");
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
   });
 

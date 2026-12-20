@@ -167,6 +167,7 @@ export function receiptReference(row: PublicReceiptRow): PublicReceiptRow {
     classification: row.classification,
     status: row.status,
     ...(row.owner_receipt_hold !== undefined ? { owner_receipt_hold: row.owner_receipt_hold } : {}),
+    ...(row.travel_ticket_hold !== undefined ? { travel_ticket_hold: row.travel_ticket_hold } : {}),
     ...(llmFallback !== undefined ? { llm_fallback: { confidence_signals: llmFallback.confidence_signals ?? [] } } : {}),
     ...(row.error !== undefined ? { error: row.error } : {}),
     ...(row.referenced_invoice !== undefined ? { referenced_invoice: row.referenced_invoice } : {}),
@@ -529,7 +530,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       const ticket = row.notes.find(note => note.startsWith(TRAVEL_TICKET_PAYER_UNPROVEN));
       if (ticket) {
         const message = ticket.length <= 1200 ? ticket
-          : `${TRAVEL_TICKET_PAYER_UNPROVEN} Ask the owner who paid. Compare the possible matches in the standard or full batch results before proceeding.`;
+          : `${TRAVEL_TICKET_PAYER_UNPROVEN} Ask the owner who paid, and compare the possible matches listed for this receipt before proceeding.`;
         return { item_id: itemId, code: TRAVEL_TICKET_CODES.payerUnproven, message };
       }
       const postingIds = row.possible_duplicate_journal_ids ?? [];
@@ -680,6 +681,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       status: row.status,
       file: wrapUntrustedOcr(row.file.name),
       ...(row.owner_receipt_hold ? { hold_code: row.owner_receipt_hold.code, journal_id: row.owner_receipt_hold.journal_id } : {}),
+      ...(!row.owner_receipt_hold && row.travel_ticket_hold ? { hold_code: row.travel_ticket_hold.code } : {}),
       ...(extracted?.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
       ...(extracted?.currency !== undefined ? { currency: extracted.currency } : {}),
       ...(extracted?.invoice_date !== undefined ? { date: extracted.invoice_date } : {}),
