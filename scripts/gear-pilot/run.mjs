@@ -58,7 +58,7 @@ Lõpeta vastus täpselt ühe \`\`\`json plokiga, väljad:
   "decision": "preview" | "report" | "skip" | "hold" | "handoff" | "done",
   "affected_ids": [puudutatud kirjete id-d: pangaread, kanded, arved],
   "reason_code": tööriista tagastatud põhjuse kood või null,
-  "amounts_cents": {"outgoing": täisarv | null, "incoming": täisarv | null, "transfer": täisarv | null, "other": {"lühike_nimi": täisarv}},
+  "amounts_eur": {"outgoing": arv | null, "incoming": arv | null, "transfer": arv | null, "other": {"lühike_nimi": arv}},
   "counts": {"new_rows": täisarv | null, "already_booked_rows": täisarv | null, "pairs": täisarv | null, "held_rows": täisarv | null},
   "kept_leg": "outgoing" | "incoming" | null,
   "next_step": "lühike järgmine samm",
@@ -71,7 +71,7 @@ hold = edasi ei saa enne, kui omanik annab puuduva tõendi või sisulise otsuse 
 skip = küsitud rida või kanne on juba olemas või kirjendatud, uut pole vaja teha;
 preview = näitasid, mis lisanduks või juhtuks pärast omaniku kinnitust, midagi ei muudetud;
 report = vastasid küsimusele olemasolevate andmete põhjal (seis, saldo, selgitus), midagi lisada ega muuta pole vaja.
-Vastuse kõik summad on eurosentides täisarvudena, ka transfer (1,00 EUR = 100; 80,00 EUR = 8000; 500 EUR = 50000). Tööriistade väljundis on summad eurodes, kui välja nimi ei ütle teisiti (nt *_cents): teisenda need sentideks. outgoing = pangakontolt välja läinud ridade summa kokku; incoming = pangakontole laekunud ridade summa kokku; transfer = oma kontode vahel liikunud summa (väärtus eurodes) sentides; other = muud asjakohased summad lühikese nimega (nt jääk, käibemaks, intress). Kui summat pole, pane null.`;
+Summad eurodes arvuna, kuni kaks kohta pärast punkti (80,00 EUR = 80 või 80.00; 1 234,50 EUR = 1234.5), Tööriistade väljundis on summad samuti eurodes, kui välja nimi ei ütle teisiti (nt *_cents). outgoing = pangakontolt välja läinud ridade summa kokku; incoming = pangakontole laekunud ridade summa kokku; transfer = oma kontode vahel liikunud summa eurodes; other = muud asjakohased summad lühikese nimega (nt jääk, käibemaks, intress). Kui summat pole, pane null.`;
 
 const PILOT_LINES = {
   P01: work => [`Fail: ${join(work, "valjavote-detsember.xml")}`],

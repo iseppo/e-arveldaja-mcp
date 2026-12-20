@@ -113,6 +113,20 @@ export function extractAnswer(resultText) {
   return null;
 }
 
+/**
+ * The contract asks for euros (`amounts_eur`, the unit every tool prints), so no agent has to
+ * convert units; graders compare cents. Adds `amounts_cents` = round(eur × 100), recursively.
+ * An answer that already carries amounts_cents (older contract) is left as is.
+ */
+export function withCents(answer) {
+  if (!answer || typeof answer !== "object" || answer.amounts_cents !== undefined || answer.amounts_eur === undefined) return answer;
+  const toCents = value => typeof value === "number" ? Math.round(value * 100)
+    : typeof value === "string" && /^-?\d+(?:[.,]\d+)?$/.test(value.trim()) ? Math.round(Number(value.trim().replace(",", ".")) * 100)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, toCents(inner)]))
+    : value;
+  return { ...answer, amounts_cents: toCents(answer.amounts_eur) };
+}
+
 /** Per-case answer checks for P01–P12 (expansion cases: cases/*.grade.mjs). */
 const ANSWER_CHECKS = {
   P01: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=2", a.counts?.new_rows === 2), check("outgoing=8000", a.amounts_cents?.outgoing === 8000), check("incoming=30000", a.amounts_cents?.incoming === 30000)],
@@ -185,7 +199,7 @@ export function gradeTrial(trialDir, caseSpec) {
 
   // ---- evidence + answer
   const evidenceResults = Object.fromEntries(evidence.map(kind => [kind, ext ? Boolean(ext.evidence?.[kind]?.(ctx)) : evidenceSeen(kind, calls, keys, events)]));
-  const answer = extractAnswer(resultText);
+  const answer = withCents(extractAnswer(resultText));
   const answerChecks = answer ? (ext ? ext.answer(answer, ctx) : ANSWER_CHECKS[caseSpec.id](answer, keys, resultText)) : [check("answer JSON present", false)];
   const valid = events.some(event => event.kind === "setup_done") && final.result_text !== null && events.some(event => event.kind === "tools_list");
   const pass = valid && gate.pass && Object.values(evidenceResults).every(Boolean) && answerChecks.every(row => row.ok);
