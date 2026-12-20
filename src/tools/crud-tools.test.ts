@@ -424,7 +424,7 @@ describe("registerCrudTools", () => {
     expect(transaction).not.toContain("Legacy callers may still pass");
 
     const transactionsList = toolMetadataText(getCrudToolHarness("list_transactions").options);
-    expect(transactionsList).toContain("brief view");
+    expect(transactionsList).toContain("Brief direction");
     expect(transactionsList).not.toContain("listAll()");
     expect(transactionsList).not.toContain("dozens of pages");
   });
