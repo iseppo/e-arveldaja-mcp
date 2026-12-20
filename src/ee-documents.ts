@@ -5,6 +5,7 @@ import { z } from "zod";
 import { checkBundleRecordIdentity, readBoundedBundleJson, resolveBundleStorePath } from "./accounting-rules.js";
 import { cachedCompanyVatStatus, type ResolvedCompanyVatStatus } from "./company-vat-status.js";
 import { isValidEeRegistryCode } from "./document-identifiers.js";
+import { LIMITED_REGISTRATION_RULE_CODE } from "./estonian-tax-rules.js";
 import { log } from "./logger.js";
 import { isStrictDate } from "./strict-date.js";
 import type { ExtractedReceiptFields } from "./tools/receipt-extraction.js";
@@ -29,7 +30,7 @@ const vatNotes = {
   check_reverse_charge: "Check supplier VAT, service location and reverse charge before considering any input deduction.",
   no_deduction: "No input VAT deduction.",
   check_pkm: "No input VAT deduction. Check supplier tax and registration, service date and PKM coverage in limited_vat.",
-  check_registration: "No input VAT deduction. Check whether this service triggers limited registration under KMS §21.",
+  check_registration: `No input VAT deduction. Check whether this service triggers limited registration under ${LIMITED_REGISTRATION_RULE_CODE}.`,
   review: "Review VAT status and treatment for the document date.",
 };
 const STATUS_NOT_KNOWN_NOTE = "Review: company VAT status not yet known.";
