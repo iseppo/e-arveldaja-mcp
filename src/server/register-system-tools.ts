@@ -162,7 +162,9 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
   );
 
   registerTool(publicServer, "switch_connection",
-    "Switch active e-arveldaja connection. Clears caches; interrupted in-flight tools are blocked from further API requests.",
+    "Switch active e-arveldaja connection. Clears caches; interrupted in-flight tools are blocked from further API requests. " +
+    "Approval given before a switch, or in an earlier conversation, never carries over: the first write afterwards stops " +
+    "until the owner approves a fresh preview for the new company. Switch only when the owner asked for that company.",
     {
       index: z.number().int().describe("Connection index from list_connections"),
     },
@@ -216,6 +218,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
             server: target.config.baseUrl.includes("demo") ? "demo" : "live",
             generation: snapshot.generation,
             note: "The previous and target connections' caches are cleared atomically, so one company's data is never served to another. New tool calls use the new connection; interrupted in-flight tools cannot make further API requests, but a request already in flight may still have completed.",
+            owner_confirmation: "The first write on this connection stops until the owner approves a fresh preview for this company (owner_confirmed_company_switch). Approval given before the switch does not carry over.",
           }),
         }],
       };

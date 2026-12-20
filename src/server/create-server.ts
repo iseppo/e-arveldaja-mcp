@@ -54,6 +54,9 @@ import {
   assertSnapshotCurrent,
   resolveDefaultConnectionIndex,
   buildConnectionMismatchPayload,
+  assertWriteAllowedAfterSwitch,
+  buildCompanySwitchConfirmationPayload,
+  COMPANY_SWITCH_CONFIRMATION_ARG,
 } from "../connection-safety.js";
 import { createInvocationStorage, createScopedApiContext } from "../runtime/invocation-scope.js";
 import { createConnectionState } from "../runtime/connection-manager.js";
@@ -202,6 +205,10 @@ export function reportStartupCredentialImportOutcome(outcome: StartupCredentialI
 const CONNECTION_GUARD_SCHEMA = z.union([z.number().int(), z.string()]).optional().describe(
   "Expected connection (index or name from list_connections). Refused before any API request if it is not the active connection.",
 );
+const COMPANY_SWITCH_CONFIRMATION_SCHEMA = z.boolean().optional().describe(
+  "Only the owner may give this: true after the owner approved a preview made on the active connection after switch_connection. " +
+  "Approval given before a switch, or in an earlier conversation, never carries over.",
+);
 
 /** True for the zod raw-shape form of `inputSchema` (a plain object of field schemas). */
 function isPlainRawShape(schema: unknown): schema is Record<string, unknown> {
@@ -315,11 +322,12 @@ export async function createMcpServer(
    * survives the async boundary without needing a unique token.
    */
   const inFlightMutations = new Set<ConnectionSnapshot>();
-  const requestGuard = () => {
+  const requestGuard = (method: string) => {
     const snapshot = invocationStorage.getStore();
     if (snapshot) {
       assertSnapshotCurrent(connectionState, snapshot);
     }
+    assertWriteAllowedAfterSwitch(connectionState, snapshot, method);
   };
   const connectionContexts = allConfigs.map((namedConfig, index) =>
     buildApiContext(new HttpClient(namedConfig.config, `connection:${index}`, requestGuard))
@@ -392,6 +400,7 @@ export async function createMcpServer(
             toolSpec!.inputSchema = {
               ...(toolSpec!.inputSchema as Record<string, unknown>),
               connection: CONNECTION_GUARD_SCHEMA,
+              [COMPANY_SWITCH_CONFIRMATION_ARG]: COMPANY_SWITCH_CONFIRMATION_SCHEMA,
             };
           }
           // Refuse undeclared arguments instead of letting zod strip them: a
@@ -440,9 +449,11 @@ export async function createMcpServer(
       if (guardConnection && args[0] && typeof args[0] === "object") {
         const params = args[0] as Record<string, unknown>;
         const expected = params.connection;
-        // Strip the guard argument so handlers that forward their params to
-        // the API never see it.
+        // Strip the guard arguments so handlers that forward their params to
+        // the API never see them.
         delete params.connection;
+        snapshot.companySwitchConfirmed = params[COMPANY_SWITCH_CONFIRMATION_ARG] === true;
+        delete params[COMPANY_SWITCH_CONFIRMATION_ARG];
         const mismatch = buildConnectionMismatchPayload(expected, snapshot.index, connectionNames);
         if (mismatch) {
           log("warning", `Tool "${toolName}" refused: ${mismatch.error}`);
@@ -482,9 +493,13 @@ export async function createMcpServer(
           const runInExtra = extra
             ? () => runWithExtra(extra, () => handler(...args))
             : () => handler(...args);
-          return runInExtra();
+          const result = await runInExtra();
+          // A handler that records per-row errors and carries on still gets
+          // the stop: the owner must answer before anything is written.
+          return snapshot.companySwitchBlocked ? companySwitchStop(toolName, snapshot) : result;
         });
       } catch (error) {
+        if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
         // When a mutation is interrupted by a connection switch, leave a
         // dedicated audit entry so the orphan is visible in audit history.
         // The request was blocked at requestGuard and never reached the API
@@ -538,6 +553,14 @@ export async function createMcpServer(
         }
       }
     }) as unknown as T;
+  }
+
+  function companySwitchStop(toolName: string, snapshot: ConnectionSnapshot) {
+    const { fromIndex, toIndex } = snapshot.companySwitchBlocked!;
+    const payload = buildCompanySwitchConfirmationPayload(fromIndex, toIndex, connectionNames, (index) =>
+      auditResolver.getVerifiedCompanyIdentity(index) ?? allConfigs[index]?.verifiedCompanyName ?? null);
+    log("warning", `Tool "${toolName}" stopped: ${payload.error}`);
+    return toolError(payload);
   }
 
   function wrapResourceHandler<T extends (...args: any[]) => any>(handler: T): T {

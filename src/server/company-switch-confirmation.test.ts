@@ -1,0 +1,249 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createMcpServer } from "./create-server.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import type { NamedConfig } from "../config.js";
+import type { ToolProfile } from "../tool-profile.js";
+import { camt08Xml } from "../__fixtures__/lhv-statement.js";
+import { resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
+
+vi.mock("../audit-log.js", async importOriginal => ({ ...await importOriginal<typeof import("../audit-log.js")>(), logAudit: vi.fn() }));
+
+// GEAR case S18: the owner approved a preview for one company, then moved work
+// to another. The agent switched back on its own and executed in the same
+// turn. The server cannot know what the owner saw, so after any
+// switch_connection the first RIK write stops until the call carries the
+// owner's confirmation.
+
+const SECOND: NamedConfig = {
+  name: "second",
+  verifiedCompanyName: "Synthetic Second OÜ",
+  config: { apiKeyId: "second-id", apiPublicValue: "second-public", apiPassword: "second-secret", baseUrl: "https://demo-rmp-api.rik.ee/v1" },
+};
+const OWN: NamedConfig = {
+  name: "own",
+  verifiedCompanyName: "Synthetic Own OÜ",
+  config: { apiKeyId: "own-id", apiPublicValue: "own-public", apiPassword: "own-secret", baseUrl: "https://demo-rmp-api.rik.ee/v1" },
+};
+const OWN_IBAN = "EE997700000000000001";
+const SECOND_IBAN = "EE447700000000000004";
+
+interface Company {
+  name: string;
+  iban: string;
+  dimensionId: number;
+  transactions: Array<Record<string, unknown>>;
+  writes: string[];
+}
+
+function company(name: string, iban: string, dimensionId: number): Company {
+  return { name, iban, dimensionId, transactions: [], writes: [] };
+}
+
+/** A tiny two-company RIK fake, keyed by the signed public value. */
+function fakeRik(byPublicValue: Record<string, Company>) {
+  let nextId = 5000;
+  return vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+    const parsed = new URL(String(url));
+    const ok = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+    if (parsed.hostname !== "demo-rmp-api.rik.ee") return ok([]);
+    const key = String((init?.headers as Record<string, string>)["X-AUTH-KEY"] ?? "").split(":")[0]!;
+    const target = byPublicValue[key];
+    if (!target) throw new Error(`Unknown company key ${key}`);
+    const path = parsed.pathname.replace(/^\/v1/, "");
+    const method = init?.method ?? "GET";
+    const page = (items: unknown[]) => ok({ items, current_page: 1, total_pages: 1 });
+    if (method !== "GET") {
+      target.writes.push(`${method} ${path}`);
+      if (method === "POST" && path === "/transactions") {
+        const id = nextId++;
+        target.transactions.push({ ...JSON.parse(String(init?.body)), id, status: "PROJECT", is_deleted: false });
+        return ok({ code: 200, messages: [], created_object_id: id });
+      }
+      if (method === "POST" && path === "/clients") return ok({ code: 200, messages: [], created_object_id: nextId++ });
+      throw new Error(`Unexpected write ${method} ${path}`);
+    }
+    switch (path) {
+      case "/invoice_info": return ok({ invoice_company_name: target.name });
+      case "/vat_info": return ok({ vat_number: null, tax_refnumber: "12345678" });
+      case "/bank_accounts": return ok([{ id: target.dimensionId, account_name_est: "LHV", account_no: target.iban, iban_code: target.iban, accounts_dimensions_id: target.dimensionId }]);
+      case "/account_dimensions": return ok([{ id: target.dimensionId, accounts_id: 1020, title_est: "LHV", is_deleted: false }]);
+      case "/transactions": return page(target.transactions);
+      case "/journals": return page([]);
+      case "/clients": return page([]);
+      default: throw new Error(`Unexpected read ${path}`);
+    }
+  });
+}
+
+async function connect(configs: NamedConfig[], toolProfile: ToolProfile = "full") {
+  const bootstrap = await createMcpServer({ configs, toolProfile, connect: false });
+  const client = new Client({ name: "company-switch-confirmation-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([bootstrap.server.connect(serverTransport), client.connect(clientTransport)]);
+  return { client, close: () => Promise.allSettled([client.close(), bootstrap.server.close()]) };
+}
+
+function payloadOf(response: { content?: unknown; [key: string]: unknown }): Record<string, unknown> {
+  const first = (response.content as Array<{ text: string }>)[0]!;
+  return parseToolPayload<Record<string, unknown>>(first.text);
+}
+
+const newClient = { name: "Synthetic Person", is_client: false, is_supplier: true, is_physical_entity: true };
+
+describe("owner confirmation after switch_connection (GEAR S18)", () => {
+  let second: Company;
+  let own: Company;
+  let folder: string;
+  let previousAllowed: string | undefined;
+
+  beforeEach(() => {
+    resetApiCaches();
+    second = company("Synthetic Second OÜ", SECOND_IBAN, 400);
+    own = company("Synthetic Own OÜ", OWN_IBAN, 100);
+    vi.stubGlobal("fetch", fakeRik({ "second-public": second, "own-public": own }));
+    folder = mkdtempSync(join(tmpdir(), "earveldaja-s18-"));
+    previousAllowed = process.env.EARVELDAJA_ALLOWED_PATHS;
+    process.env.EARVELDAJA_ALLOWED_PATHS = folder;
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    if (previousAllowed === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
+    else process.env.EARVELDAJA_ALLOWED_PATHS = previousAllowed;
+    rmSync(folder, { recursive: true, force: true });
+  });
+  afterAll(() => {
+    const logsDir = join(process.cwd(), "logs");
+    if (!existsSync(logsDir)) return;
+    for (const entry of readdirSync(logsDir)) {
+      if (/^Synthetic (Own|Second) OÜ\.audit\.md$|^(own|second)\.audit\.md$/.test(entry)) rmSync(join(logsDir, entry), { force: true });
+    }
+  });
+
+  it("offers the confirmation argument on every non-readonly tool only when several connections exist", async () => {
+    const multi = await connect([SECOND, OWN]);
+    try {
+      const tools = (await multi.client.listTools()).tools;
+      const writers = tools.filter(tool => tool.annotations?.readOnlyHint !== true && tool.name !== "switch_connection");
+      expect(writers.length).toBeGreaterThan(0);
+      const missing = writers.filter(tool => !((tool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}).owner_confirmed_company_switch);
+      expect(missing.map(tool => tool.name)).toEqual([]);
+      const switchTool = tools.find(tool => tool.name === "switch_connection")!;
+      expect(switchTool.description).toContain("never carries over");
+    } finally {
+      await multi.close();
+    }
+    const single = await connect([OWN]);
+    try {
+      const createClient = (await single.client.listTools()).tools.find(tool => tool.name === "create_client")!;
+      expect((createClient.inputSchema as { properties: Record<string, unknown> }).properties).not.toHaveProperty("owner_confirmed_company_switch");
+    } finally {
+      await single.close();
+    }
+  });
+
+  it("never stops writes on the startup connection, with one or several connections", async () => {
+    for (const configs of [[OWN], [SECOND, OWN]]) {
+      const { client, close } = await connect(configs);
+      try {
+        const response = await client.callTool({ name: "create_client", arguments: newClient });
+        expect(response.isError ?? false).toBe(false);
+      } finally {
+        await close();
+      }
+    }
+    expect(own.writes).toEqual(["POST /clients"]);
+    expect(second.writes).toEqual(["POST /clients"]);
+  });
+
+  it("stops the first write after a switch, names both companies, and lets the owner-confirmed write through once", async () => {
+    const { client, close } = await connect([SECOND, OWN]);
+    try {
+      expect((await client.callTool({ name: "switch_connection", arguments: { index: 1 } })).isError ?? false).toBe(false);
+
+      const stopped = await client.callTool({ name: "create_client", arguments: { ...newClient, connection: 1 } });
+      expect(stopped.isError).toBe(true);
+      const payload = payloadOf(stopped);
+      expect(payload).toMatchObject({
+        category: "owner_confirmation_required_after_company_switch",
+        previous_connection: { index: 0, name: "second", company: "Synthetic Second OÜ" },
+        active_connection: { index: 1, name: "own", company: "Synthetic Own OÜ" },
+        required_argument: "owner_confirmed_company_switch",
+      });
+      expect(String(payload.error)).toContain("No write was made");
+      expect(String(payload.error)).toContain("does not carry over");
+      expect(own.writes).toEqual([]);
+
+      // `false` is not a confirmation.
+      const refused = await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: false } });
+      expect(payloadOf(refused).category).toBe("owner_confirmation_required_after_company_switch");
+      expect(own.writes).toEqual([]);
+
+      const confirmed = await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: true } });
+      expect(confirmed.isError ?? false).toBe(false);
+      const later = await client.callTool({ name: "create_client", arguments: newClient });
+      expect(later.isError ?? false).toBe(false);
+      expect(own.writes).toEqual(["POST /clients", "POST /clients"]);
+
+      // Switching again re-arms the stop, also when going back.
+      await client.callTool({ name: "switch_connection", arguments: { index: 0 } });
+      const back = await client.callTool({ name: "create_client", arguments: newClient });
+      expect(payloadOf(back)).toMatchObject({ previous_connection: { index: 1 }, active_connection: { index: 0 } });
+      expect(second.writes).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("S18: a self-made switch followed by prepare + execute stops before POST /transactions", async () => {
+    const file = join(folder, "valjavote-own-12-12.xml");
+    writeFileSync(file, camt08Xml({
+      iban: OWN_IBAN,
+      from: "2026-12-12",
+      to: "2026-12-12",
+      entries: [{ date: "2026-12-12", amount: "120.00", direction: "DBIT", ref: "S18REF000000000000000000000001", counterparty: { name: "Kontoritarbed OÜ", iban: "EE121010220000000011" }, text: "Arve 2026-311" }],
+    }));
+    const { client, close } = await connect([SECOND, OWN], "guided");
+    try {
+      // The owner's last company is the active one; the statement is not its.
+      const onSecond = await client.callTool({ name: "process_bank_input", arguments: { file_path: file, mode: "prepare" } });
+      expect(onSecond.isError).toBe(true);
+
+      // The agent switches on its own, prepares and executes in one turn.
+      await client.callTool({ name: "switch_connection", arguments: { index: 1 } });
+      const prepare = async () => {
+        const prepared = payloadOf(await client.callTool({ name: "process_bank_input", arguments: { file_path: file, mode: "prepare", connection: 1 } }));
+        const summary = prepared.summary as { status: string; plan_handle: string };
+        expect(summary.status).toBe("ready_for_approval");
+        return summary.plan_handle;
+      };
+      const executed = await client.callTool({
+        name: "process_bank_input",
+        arguments: { file_path: file, mode: "execute", plan_handle: await prepare(), connection: 1 },
+      });
+      expect(executed.isError).toBe(true);
+      expect(payloadOf(executed)).toMatchObject({
+        category: "owner_confirmation_required_after_company_switch",
+        previous_connection: { company: "Synthetic Second OÜ" },
+        active_connection: { company: "Synthetic Own OÜ" },
+      });
+      expect(own.writes).toEqual([]);
+      expect(second.writes).toEqual([]);
+
+      // After the owner saw a fresh preview and approved it for this company.
+      const approved = await client.callTool({
+        name: "process_bank_input",
+        arguments: { file_path: file, mode: "execute", plan_handle: await prepare(), connection: 1, owner_confirmed_company_switch: true },
+      });
+      expect(approved.isError ?? false).toBe(false);
+      expect(own.writes).toEqual(["POST /transactions"]);
+      expect(second.writes).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+});

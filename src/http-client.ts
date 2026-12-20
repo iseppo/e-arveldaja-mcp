@@ -196,15 +196,15 @@ export class HttpClient {
   constructor(
     private config: Config,
     public readonly cacheNamespace = "connection:0",
-    private readonly requestGuard?: () => void,
+    private readonly requestGuard?: (method: HttpMethod) => void,
   ) {
     this.connectionFingerprint = buildConnectionFingerprint(config);
     this.apiBaseUrl = config.baseUrl.trim().replace(/\/+$/, "");
     this.authBrake = authBrakeFor(this.apiBaseUrl);
   }
 
-  private assertRequestAllowed(): void {
-    this.requestGuard?.();
+  private assertRequestAllowed(method: HttpMethod): void {
+    this.requestGuard?.(method);
   }
 
   private async waitForRateLimitTurn(): Promise<void> {
@@ -520,10 +520,10 @@ export class HttpClient {
     const signingPath = url.pathname;
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      this.assertRequestAllowed();
+      this.assertRequestAllowed(method);
 
       await this.waitForRateLimitTurn();
-      this.assertRequestAllowed();
+      this.assertRequestAllowed(method);
       this.assertAuthBrakeOpen(method, path);
 
       // Fresh auth headers for each attempt, signed after the queue wait so
@@ -561,7 +561,7 @@ export class HttpClient {
             attempt < MAX_RETRIES
           ) {
             if (method === "PUT") retry.uncertainPut ??= HttpClient.formatNetworkError(method, path, error);
-            this.assertRequestAllowed();
+            this.assertRequestAllowed(method);
             await HttpClient.sleep(INITIAL_RETRY_DELAY_MS * (2 ** attempt));
             continue;
           }
@@ -582,7 +582,7 @@ export class HttpClient {
 
         if (!response.ok) {
           if (HttpClient.shouldRetryStatus(method, response.status) && attempt < MAX_RETRIES) {
-            this.assertRequestAllowed();
+            this.assertRequestAllowed(method);
             await HttpClient.sleep(retryDelayMs(attempt, response));
             continue;
           }

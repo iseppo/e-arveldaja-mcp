@@ -2,8 +2,8 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 46893,
-    "descriptionsBytes": 6555,
+    "toolsListBytes": 47122,
+    "descriptionsBytes": 6784,
     "inputSchemasBytes": 35468,
     "largestTool": {
       "name": "process_bank_input",
@@ -62,7 +62,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Switch active e-arveldaja connection. Clears caches; interrupted in-flight tools are blocked from further API requests.",
+      "description": "Switch active e-arveldaja connection. Clears caches; interrupted in-flight tools are blocked from further API requests. Approval given before a switch, or in an earlier conversation, never carries over: the first write afterwards stops until the owner approves a fresh preview for the new company. Switch only when the owner asked for that company.",
       "execution": {
         "taskSupport": "forbidden"
       },

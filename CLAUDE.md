@@ -41,6 +41,10 @@ The active connection is in-process state: a server respawned by the MCP host st
 With 2+ connections every non-readonly tool gains an optional `connection` argument
 (index or name); a mismatch with the active connection is refused (`connection_mismatch`)
 before any API request. Pass it on every write in multi-company sessions (GitHub #61).
+After a `switch_connection` the first RIK write (any non-GET) stops with
+`owner_confirmation_required_after_company_switch` (both companies named, nothing sent) until a call
+carries `owner_confirmed_company_switch: true` (owner-only, after a fresh preview on that company);
+that write clears the stop until the next switch (GEAR S18; `assertWriteAllowedAfterSwitch`).
 Connection names are unique: when two distinct credentials derive the same name
 (e.g. `apikey.txt` + `apikey.TXT`, or `env-local` from two working dirs), later ones
 in load order get a deterministic `-2`, `-3`, … suffix, so a name-pinned call is never ambiguous.

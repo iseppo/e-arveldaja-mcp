@@ -1,4 +1,5 @@
 import { HttpError } from "./http-client.js";
+import { CompanySwitchConfirmationRequiredError } from "./connection-safety.js";
 
 export const MUTATION_OPERATIONS = [
   "create", "update", "delete", "upload",
@@ -95,6 +96,8 @@ export type MutationFailureClass = "definitive" | "indeterminate";
 export function classifyMutationFailure(error: unknown): MutationFailureClass {
   try {
     if (isMutationIndeterminate(error)) return "indeterminate";
+    // Thrown by the request guard before anything is sent.
+    if (error instanceof CompanySwitchConfirmationRequiredError) return "definitive";
     if (error instanceof HttpError) {
       const status = error.status;
       if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status < 500 && status !== 408) {

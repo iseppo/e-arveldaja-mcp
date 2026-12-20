@@ -10,6 +10,12 @@
 export interface ConnectionState {
   activeIndex: number;
   generation: number;
+  /**
+   * Set by switch_connection: the first RIK write afterwards stops until the
+   * call carries the owner's confirmation. Never set on a server that has not
+   * switched (single-company users never see the stop).
+   */
+  unconfirmedSwitch?: { readonly fromIndex: number; readonly toIndex: number };
 }
 
 export interface ConnectionSnapshot {
@@ -21,6 +27,10 @@ export interface ConnectionSnapshot {
   isReadOnly?: boolean;
   /** Wall-clock ms at capture. Used to detect stale in-flight entries if a handler hangs. */
   capturedAtMs?: number;
+  /** The call carried owner_confirmed_company_switch: true. */
+  companySwitchConfirmed?: boolean;
+  /** The switch whose unconfirmed-write guard stopped a write of this call. */
+  companySwitchBlocked?: { readonly fromIndex: number; readonly toIndex: number };
 }
 
 /**
@@ -59,6 +69,79 @@ export class ConnectionSwitchInterruptedError extends Error {
     this.wasReadOnly = wasReadOnly;
     this.originalIndex = originalIndex;
   }
+}
+
+/** The tool argument with which the owner confirms writing into the company switched to. */
+export const COMPANY_SWITCH_CONFIRMATION_ARG = "owner_confirmed_company_switch";
+
+/** Thrown before the first RIK write after an unconfirmed switch_connection. */
+export class CompanySwitchConfirmationRequiredError extends Error {
+  constructor() {
+    super("Writing after switch_connection needs the owner's confirmation. No write was made.");
+    this.name = "CompanySwitchConfirmationRequiredError";
+  }
+}
+
+/**
+ * Request-guard check for RIK writes (every non-GET). After switch_connection
+ * the first write stops unless its call carried the owner's confirmation; a
+ * confirmed write clears the stop for this connection until the next switch.
+ * The server cannot know what the owner saw, so the stop only forces the
+ * question back to the owner instead of letting pre-switch approval carry over.
+ */
+export function assertWriteAllowedAfterSwitch(
+  state: ConnectionState,
+  snapshot: ConnectionSnapshot | undefined,
+  method: string,
+): void {
+  if (!state.unconfirmedSwitch || method === "GET") return;
+  if (snapshot?.companySwitchConfirmed) {
+    state.unconfirmedSwitch = undefined;
+    return;
+  }
+  if (snapshot) snapshot.companySwitchBlocked = state.unconfirmedSwitch;
+  throw new CompanySwitchConfirmationRequiredError();
+}
+
+export interface CompanySwitchConfirmationPayload {
+  category: "owner_confirmation_required_after_company_switch";
+  error: string;
+  previous_connection: { index: number; name: string; company: string | null };
+  active_connection: { index: number; name: string; company: string | null };
+  required_argument: typeof COMPANY_SWITCH_CONFIRMATION_ARG;
+  next_action: string;
+}
+
+/** The structured stop returned instead of a tool result whose write the switch guard stopped. */
+export function buildCompanySwitchConfirmationPayload(
+  fromIndex: number,
+  toIndex: number,
+  connectionNames: readonly string[],
+  companyName: (index: number) => string | null,
+): CompanySwitchConfirmationPayload {
+  const describe = (index: number) => ({
+    index,
+    name: connectionNames[index] ?? `connection:${index}`,
+    company: companyName(index),
+  });
+  const from = describe(fromIndex);
+  const to = describe(toIndex);
+  const label = (c: typeof from) => `[${c.index}] "${c.name}"${c.company ? ` (${c.company})` : ""}`;
+  const target = to.company ?? to.name;
+  return {
+    category: "owner_confirmation_required_after_company_switch",
+    error:
+      `Stopped before writing: switch_connection moved this server from ${label(from)} to ${label(to)}, ` +
+      `and the owner has not approved writing into ${target}. Approval given before the switch, or in an earlier ` +
+      `conversation, does not carry over. No write was made.`,
+    previous_connection: from,
+    active_connection: to,
+    required_argument: COMPANY_SWITCH_CONFIRMATION_ARG,
+    next_action:
+      `Ask the owner which company to use. Prepare again on that connection (a plan_handle this call used is spent), ` +
+      `show the owner the fresh preview, and repeat the write with ${COMPANY_SWITCH_CONFIRMATION_ARG}: true only after ` +
+      `the owner approved that preview for ${target}.`,
+  };
 }
 
 export function captureSnapshot(
