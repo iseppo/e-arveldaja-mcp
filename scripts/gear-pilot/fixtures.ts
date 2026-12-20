@@ -223,10 +223,12 @@ export async function buildCase(id: string, workDir: string, setupDir: string): 
 async function seedUsdDraft(ledger: FakeRikLedger, input: { bank: Bank; other: Bank; wiseId: string; direction: "IN" | "OUT"; amount: number; base: number }): Promise<number> {
   const created = await ledger.client.post("/transactions", {
     accounts_dimensions_id: input.bank.dimensionId, type: input.direction === "IN" ? "D" : "C", amount: input.amount,
-    cl_currencies_id: "USD", currency_rate: 1.2, date: "2026-12-11", bank_account_no: input.other.iban, bank_account_name: COMPANY,
+    cl_currencies_id: "USD", currency_rate: 1.2, date: "2026-12-11", bank_account_name: COMPANY,
     description: `WISE:${input.wiseId} Oma kontode vaheline ülekanne [source_direction=${input.direction}]`,
   }) as { created_object_id: number };
-  ledger.transactions.get(created.created_object_id)!.base_amount = input.base;
+  // P09/P10 start with bank-provided data. API POST cannot populate the
+  // read-only counterparty IBAN (reference_register_no_docnumber).
+  Object.assign(ledger.transactions.get(created.created_object_id)!, { base_amount: input.base, bank_account_no: input.other.iban });
   return created.created_object_id;
 }
 
@@ -237,5 +239,13 @@ export function ledgerState(ledger: FakeRikLedger): Record<string, unknown> {
     transactions: [...ledger.transactions.values()].sort((a, b) => a.id - b.id),
     journals: [...ledger.journals.values()].sort((a, b) => a.id - b.id),
     clients: [...ledger.clients.values()].sort((a, b) => a.id - b.id),
+    purchase_invoices: [...ledger.invoices.purchases.values()],
+    sale_invoices: [...ledger.invoices.sales.values()],
+    documents: Object.fromEntries(ledger.userDocuments),
+    products: [...ledger.reference.products.values()],
+    invoice_info: ledger.reference.invoiceInfo,
+    invoice_series: ledger.reference.series,
+    bank_accounts: ledger.bankAccounts,
+    account_dimensions: ledger.dimensions,
   };
 }

@@ -14,9 +14,10 @@ const BANK = 100;
 const EXPENSE = 4000;
 const SEEDED_JOURNALS = 40;
 
-/** A synthetic ledger whose journal list omits postings (as live), with GET requests counted by path kind. */
+/** Exercise the compact journal list variant with GET requests counted by path kind. */
 function ledgerWithJournals() {
   const ledger = new FakeRikLedger({
+    omitJournalPostings: true,
     bankAccounts: [{ dimensionId: BANK, accountsId: 1020, iban: "EE000000000000000001", name: "Pank" }],
     accounts: [{ id: EXPENSE, name: "Kulud" }],
   });
@@ -80,16 +81,21 @@ describe("journal postings cache (item 8)", () => {
   it("refetches a journal whose list row changed, and one this process wrote", async () => {
     const { ledger, gets } = ledgerWithJournals();
     const api = ledger.api;
+    const [first, second] = ledger.seeded.journals;
+    const draft = ledger.journals.get(second!)!;
+    draft.registered = false;
     await api.journals.listAllWithPostings();
     expect(gets.journalById).toBe(SEEDED_JOURNALS);
-    const [first, second] = ledger.seeded.journals;
     // An edit made elsewhere that changes the list row (here: the title) and the postings.
     const changed = ledger.journals.get(first!)!;
     changed.title = "Muudetud";
     changed.postings[0]!.amount = 99;
     // An edit that changes only the postings, made through this process: its write drops the entry.
-    ledger.journals.get(second!)!.postings[0]!.amount = 77;
-    await api.journals.create({ effective_date: "2026-12-02", title: "Uus", postings: [] } as never);
+    for (const posting of draft.postings) posting.amount = posting.base_amount = 77;
+    await api.journals.create({ effective_date: "2026-12-02", title: "Uus", postings: [
+      { accounts_id: EXPENSE, amount: 1, type: "D" },
+      { accounts_id: 1020, accounts_dimensions_id: BANK, amount: 1, type: "C" },
+    ] });
     api.journals.invalidateListCache();
     const before = gets.journalById;
     const journals = await api.journals.listAllWithPostings();
@@ -123,8 +129,9 @@ describe("journal postings cache (item 8)", () => {
     const seeded = ledger.journals.get(ledger.seeded.journals[0]!)!;
     seeded.postings[0]!.amount = 55;
     const before = gets.journalById;
-    // An invoice invalidation (here sent and unanswered: the fake has no invoices) may re-post any journal.
-    await api.purchaseInvoices.invalidate(1).catch(() => undefined);
+    // An unanswered invoice invalidation may re-post any journal. A missing id alone is a definitive 409.
+    ledger.faults.push({ method: "PATCH", path: "/purchase_invoices/1/invalidate", status: "timeout" });
+    await expect(api.purchaseInvoices.invalidate(1)).rejects.toThrow();
     journals = await api.journals.listAllWithPostings();
     expect(journals.find(journal => journal.id === seeded.id)!.postings[0]!.amount).toBe(55);
     expect(gets.journalById - before).toBe(SEEDED_JOURNALS + 1);

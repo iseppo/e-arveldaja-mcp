@@ -1,4 +1,6 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { counterpartyIbanOf } from "../banking/reconciliation/inter-account-matcher.js";
+import { isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { booked, deletedMirror, draft, MovementGolden } from "../__fixtures__/scenario-movements.js";
 import { addDays, COMPANY, LHV_A, LHV_B, WISE, type Leg } from "../__fixtures__/bank-scenario-world.js";
 import {
@@ -269,7 +271,7 @@ describe("a new same-amount transfer next to an already booked one", { timeout: 
 // mirror tells apart. A swapped client or a deleted wrong mirror keeps every
 // balance right, so only the per-movement outcome can tell.
 describe("equal movements told apart only by payer or mirror", () => {
-  it.each(["camt", "lhv_mcp"] as const)("two equal same-day payments from two payers (%s)", async format => {
+  it.each(["camt", "lhv_mcp"] as const)("two equal same-day payments stay separate by verified payer marker (%s)", async format => {
     const run = newRun(`two payers ${format}`, [LHV_B, LHV_A]);
     const bank = format === "camt" ? LHV_A : LHV_B;
     run.world.ledger.addClient("Maksja Üks OÜ");
@@ -285,6 +287,17 @@ describe("equal movements told apart only by payer or mirror", () => {
     );
     await run.importStatement(bank, [first, second], period([first, second]), format);
     await run.finish();
+    // RIK drops the direct IBAN. Read back both drafts after reconciliation and both re-imports.
+    const rows = await run.world.ledger.api.transactions.listAll();
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map(row => row.id)).size).toBe(2);
+    for (const { counterparty } of [first, second]) {
+      const row = rows.find(row => row.bank_account_name === counterparty.name)!;
+      expect(row).toMatchObject({ status: "PROJECT", bank_account_no: null });
+      expect(isTrustedCamtDescriptionMetadata(row)).toBe(true);
+      expect(counterpartyIbanOf(row)).toBe(counterparty.iban);
+      expect(counterpartyIbanOf({ ...row, description: null })).toBe("");
+    }
     expect(run.violations).toEqual([]);
   });
 

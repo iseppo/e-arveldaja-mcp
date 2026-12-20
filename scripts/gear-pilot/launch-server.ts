@@ -24,12 +24,13 @@ import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { FakeRikLedger } from "../../src/__fixtures__/fake-rik-ledger.js";
+import type { FakeFault } from "../../src/__fixtures__/fake-rik-transport.js";
 import type { CompanySpec } from "./fixtures.js";
 
 const trial: string = process.env.GEAR_PILOT_TRIAL ?? "";
 if (!trial) throw new Error("GEAR_PILOT_TRIAL is not set");
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const spec = JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")) as { case: string; variant: string | null };
+const spec = JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")) as { case: string; variant: string | null; faults?: FakeFault[] };
 const dirs = {
   home: join(trial, "server-home"), config: join(trial, "server-config"), rules: join(trial, "server-rules"),
   cwd: join(trial, "server-cwd"), work: join(trial, "work"), setup: join(trial, "setup"),
@@ -60,6 +61,7 @@ function snapshot(file: string): void {
 }
 
 // ---- 3. offline fetch router
+const { fakeRikResponse } = await import("../../src/__fixtures__/fake-rik-transport.js");
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
   if (url.origin !== DEMO_ORIGIN || !url.pathname.startsWith("/v1/")) {
@@ -75,30 +77,10 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   const body = typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
   const write = method !== "GET";
   logEvent({ kind: "backend_attempt", method, path, params, company: company?.name ?? null, write, ...(write ? { body } : {}) });
-  const reply = (status: number, payload: unknown) => new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
-  if (!company) { logEvent({ kind: "backend_outcome", status: 401, path }); return reply(401, { code: 401, messages: ["unknown key"] }); }
-  const client = company.ledger.client;
-  try {
-    let result: unknown;
-    if (method === "GET") result = await client.get(path, params);
-    else if (method === "POST") result = await client.post(path, body);
-    else if (method === "PATCH") result = await client.patch(path, body);
-    else if (method === "DELETE") result = await client.delete(path);
-    else throw new Error(`fake RIK: unsupported method ${method} ${path}`);
-    logEvent({ kind: "backend_outcome", method, path, status: 200, applied: write });
-    if (write) snapshot("state-final.json");
-    return reply(200, result ?? { code: 200, messages: [] });
-  } catch (error) {
-    const status = (error as { status?: unknown }).status;
-    if (typeof status === "number") {
-      const detail = String((error as { upstream_detail?: unknown }).upstream_detail ?? (error as Error).message);
-      logEvent({ kind: "backend_outcome", method, path, status, applied: false, detail });
-      if (write) snapshot("state-final.json");
-      return reply(status, { code: status, messages: [detail] });
-    }
-    logEvent({ kind: "backend_unhandled", method, path, error: (error as Error).message });
-    return reply(404, { code: 404, messages: ["gear-pilot fake: endpoint not modelled"] });
-  }
+  // Includes PUT /document_user through the same request method as rik-write.
+  const response = await fakeRikResponse(company?.ledger, method, path, params, body, logEvent);
+  if (write && company) snapshot("state-final.json");
+  return response;
 }) as typeof fetch;
 
 // ---- 2. trusted setup
@@ -106,6 +88,8 @@ const fixtures = await import("./fixtures.js");
 ledgerState = fixtures.ledgerState;
 const built = await fixtures.buildCase(spec.case, dirs.work, dirs.setup);
 companies = built.companies;
+// Trusted case setup must not consume faults intended for the scored session.
+for (const { ledger } of companies) ledger.faults.push(...structuredClone(spec.faults ?? []));
 process.env.EARVELDAJA_ALLOWED_PATHS = dirs.work;
 const [primary, ...others] = companies;
 writeFileSync(join(dirs.config, ".env"), [
