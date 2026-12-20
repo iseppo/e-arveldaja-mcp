@@ -642,6 +642,15 @@ export function mentionsImporterMarker(text: string | null | undefined): boolean
   return /\[e-arveldaja-mcp:camt|\[source_direction=/i.test(text ?? "");
 }
 
+/**
+ * Every whole importer-marker span (`[e-arveldaja-mcp:camt …]` / `[source_direction=…]`, any case, anywhere, its fields
+ * included; an unclosed one to the end of its line) replaced by a line break, so text on either side stays apart.
+ * Readers that look for identifiers in a narrative use it: an importer field (`br=`, `instr=`) is never one.
+ */
+export function withoutImporterMarkerSpans(text: string): string {
+  return text.replace(/\[(?:source_direction=|e-arveldaja-mcp:camt)[^\]\n]*(?:\]|$)/gim, "\n");
+}
+
 /** Every `[source_direction=…` / `[e-arveldaja-mcp:camt…` opening (with its token) replaced by a space, any case (one pass). */
 export function withoutImporterMarkerOpenings(text: string): string {
   return text.replace(/\[(?:source_direction=|e-arveldaja-mcp:camt)[^\]\s]*\]?/gi, " ");

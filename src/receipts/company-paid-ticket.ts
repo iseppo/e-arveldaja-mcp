@@ -11,7 +11,7 @@ import { isProjectTransaction } from "../transaction-status.js";
 import type { Client, PurchaseInvoice, Transaction } from "../types/api.js";
 import { dayDiff } from "./term-days.js";
 import {
-  completeReferences, documentTicketReferences, sameSeriesOtherNumber, textTicketReferences, type TicketReference,
+  completeReferences, documentTicketReferences, sameSeriesOtherNumber, textTicketReferences, ticketFieldText, type TicketReference,
 } from "./ticket-references.js";
 
 /** The one company bank row that proves a travel ticket was paid by the company (bound into the batch plan). */
@@ -46,13 +46,14 @@ export type CompanyPaidTicketDecision =
 
 const nameWords = (text?: string | null) => normalizeCompanyName(text, { stripNonAlphanumeric: true }).split(" ").filter(Boolean);
 
-const rowTexts = (transaction: Transaction) => [transaction.description, transaction.ref_number];
-
 /**
- * The complete references a bank row carries (narrative and reference field, read by the one reader,
- * `ticket-references.ts`): the same values decide whether the row qualifies and whether it is vetoed.
+ * The complete references a bank row carries (its description's narrative and, read on its own, its reference field,
+ * by the one reader, `ticket-references.ts`): the same values decide whether the row qualifies and whether it is vetoed.
  */
-const rowReferences = (transaction: Transaction) => rowTexts(transaction).flatMap(text => completeReferences(textTicketReferences(text)));
+const rowReferences = (transaction: Transaction) => [
+  ...completeReferences(textTicketReferences(transaction.description, "description")),
+  ...completeReferences(textTicketReferences(transaction.ref_number, "reference")),
+];
 
 /** The labelled ticket, basket and order numbers a ticket prints, whole as printed. */
 export function labelledTicketIdentifiers(text: string | null | undefined): string[] {
@@ -64,10 +65,10 @@ const rowNamesTicket = (references: readonly TicketReference[], ticketKeys: Read
   references.some(reference => ticketKeys.has(reference.key));
 
 /**
- * The row names another ticket: a labelled ticket, basket or order number (also a bare "Pilet 2603200002") this ticket
+ * The row (or an entry's title or number) names another ticket: a labelled ticket, basket or order number (also a bare "Pilet 2603200002") this ticket
  * does not print, or another number of the same series as one it prints ("260320-001" for "260320-002").
  */
-function rowNamesOtherTicket(references: readonly TicketReference[], ticket: readonly TicketReference[], ticketKeys: ReadonlySet<string>): boolean {
+export function rowNamesOtherTicket(references: readonly TicketReference[], ticket: readonly TicketReference[], ticketKeys: ReadonlySet<string>): boolean {
   return references.some(reference => !ticketKeys.has(reference.key) &&
     (reference.role !== "number" || ticket.some(printed => sameSeriesOtherNumber(reference, printed))));
 }
@@ -91,7 +92,7 @@ export function textNamesSupplier(text: string | null | undefined, supplier: Pic
 function rowNamesSupplier(transaction: Transaction, supplier: Client, ticketKeys: ReadonlySet<string>): boolean {
   if (supplier.id !== undefined && transaction.clients_id === supplier.id) return true;
   if (rowNamesTicket(rowReferences(transaction), ticketKeys)) return true;
-  return [transaction.bank_account_name, transaction.description].some(text => textNamesSupplier(text, supplier));
+  return [transaction.bank_account_name, ticketFieldText(transaction.description, "description")].some(text => textNamesSupplier(text, supplier));
 }
 
 /** "Arve" on a ticket (including in its filename) does not identify who paid. This additional
@@ -138,7 +139,8 @@ export function assessTravelTicketDocument(text: string | undefined, fileName: s
   }
   if (wording.outcome === "ambiguous") return { isTicket: true, outcome: "ambiguous", reason: wording.reason };
   if (hasTravelTicketLayout(text ?? "")) return { isTicket: true, outcome: "travel", reason: "ticket_layout" };
-  if (wording.reason !== "hourly_service_invoice" && isPayerlessTravelTicket(text ?? fileName, fileName)) {
+  const serviceInvoice = wording.reason === "hourly_service_invoice" || wording.reason === "it_support_invoice";
+  if (!serviceInvoice && isPayerlessTravelTicket(text ?? fileName, fileName)) {
     return { isTicket: true, outcome: "ambiguous", reason: "payerless_ticket_words" };
   }
   return { isTicket: false, outcome: "ordinary", reason: wording.reason };
@@ -306,14 +308,19 @@ export function companyPaidTicketDecision(input: {
   const ownNumber = normalizeInvoiceNumberForComparison(input.invoiceNumber);
   const rowNumbers = new Set(references.map(reference => normalizeInvoiceNumberForComparison(reference.value)));
   const live = input.purchaseInvoices.filter(invoice => invoice.id !== undefined && !isInvalidatedPurchaseInvoice(invoice));
-  const notThisTicket = (invoice: PurchaseInvoice) => !(ownNumber && normalizeInvoiceNumberForComparison(invoice.number) === ownNumber);
+  // Only this supplier's invoice with this ticket's own number is this ticket (a re-run reaches the duplicate check);
+  // another supplier's invoice with the same number is another purchase.
+  const notThisTicket = (invoice: PurchaseInvoice) =>
+    !(ownNumber && invoice.clients_id === supplier.id && normalizeInvoiceNumberForComparison(invoice.number) === ownNumber);
+  const ids = (invoices: readonly PurchaseInvoice[]) => invoices.map(invoice => invoice.id!).sort((a, b) => a - b);
+  const linked = (invoice: PurchaseInvoice) => invoice.transactions?.includes(rowId) === true;
   // A live invoice (any supplier) whose whole number the row carries, or another supplier's invoice the row is linked to.
-  const otherInvoices = live.filter(invoice => notThisTicket(invoice) && (
-    rowNumbers.has(normalizeInvoiceNumberForComparison(invoice.number)) ||
-    (invoice.clients_id !== supplier.id && invoice.transactions?.includes(rowId) === true)));
-  if (otherInvoices.length > 0) {
-    return { kind: "contradicted", transaction_id: rowId, other_invoice_ids: otherInvoices.map(invoice => invoice.id!).sort((a, b) => a - b) };
-  }
+  const otherInvoices = live.filter(invoice => notThisTicket(invoice) &&
+    (rowNumbers.has(normalizeInvoiceNumberForComparison(invoice.number)) || (invoice.clients_id !== supplier.id && linked(invoice))));
+  if (otherInvoices.length > 0) return { kind: "contradicted", transaction_id: rowId, other_invoice_ids: ids(otherInvoices) };
+  // An actual link to another purchase of this supplier vetoes before any reference success: one payment, one purchase.
+  const linkedPurchases = live.filter(invoice => notThisTicket(invoice) && invoice.clients_id === supplier.id && linked(invoice));
+  if (linkedPurchases.length > 0) return { kind: "claimed", transaction_id: rowId, invoice_ids: ids(linkedPurchases) };
   if (rowNamesOtherTicket(references, ticket, ticketKeys)) return { kind: "contradicted", transaction_id: rowId, other_reference: true };
   const evidence = { transaction_id: rowId, date: row.date, amount: row.amount };
   // A complete, uncontested reference printed on this ticket (a bank-link payment's basket number) is this ticket's own.
@@ -326,8 +333,6 @@ export function companyPaidTicketDecision(input: {
     (dayDiff(invoice.create_date, row.date) ?? Infinity) <= RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS &&
     // Not PAID (unpaid, partly paid or no status) is open; a PAID one counts only when it is linked to this row.
     (invoice.payment_status !== "PAID" || invoice.transactions?.includes(rowId) === true));
-  if (claimants.length > 0) {
-    return { kind: "claimed", transaction_id: rowId, invoice_ids: claimants.map(invoice => invoice.id!).sort((a, b) => a - b) };
-  }
+  if (claimants.length > 0) return { kind: "claimed", transaction_id: rowId, invoice_ids: ids(claimants) };
   return { kind: "company_paid", evidence, basis: "supplier_only", references: [] };
 }

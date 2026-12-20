@@ -4032,6 +4032,12 @@ describe("document-scope and amount-evidence holds (WP1)", () => {
       expect(extractReceiptFieldsFromText(text, "tickets.pdf").multiple_documents_in_file).toBe(true);
     });
 
+    // Astra round 5 R5-B5 / deviation 4: the ticket value is read whole, so suffixes after a dot or U+2011 stay apart.
+    it.each([["123456.001", "123456.002"], ["123456\u2011001", "123456\u2011002"]])("tickets %s and %s in one file hold", (first, second) => {
+      const text = ["Näidis Buss AS", `Pileti nr ${first}`, "Hind 12,50 EUR", `Pileti nr ${second}`, "Hind 12,50 EUR", "Kokku 25,00 EUR"].join("\n");
+      expect(extractReceiptFieldsFromText(text, "tickets.pdf").multiple_documents_in_file).toBe(true);
+    });
+
     it("one ticket number printed twice does not", () => {
       const text = ["Lux Express Estonia AS", "Pileti nr 900000000001", "Pileti nr 900000000001", "Kokku 12,50 EUR"].join("\n");
       expect(extractReceiptFieldsFromText(text, "ticket.pdf").multiple_documents_in_file).toBeUndefined();

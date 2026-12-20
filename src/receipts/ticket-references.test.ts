@@ -42,7 +42,10 @@ describe("ticket-references: one reader, complete values", () => {
   it("documents read their labels and their own number", () => {
     const references = completeReferences(documentTicketReferences("Pileti nr 2603200001\nOstukorvi nr: 123456\nKliendinumber 7654321", "2603200009"));
     // An unlabelled customer number printed on every ticket never ties a payment to it.
-    expect(references.map(reference => [reference.value, reference.role])).toEqual([["2603200001", "ticket"], ["123456", "basket"], ["2603200009", "number"]]);
+    // A booking number the document does not print (R5-B5) is not added; one it prints complete is.
+    expect(references.map(reference => [reference.value, reference.role])).toEqual([["2603200001", "ticket"], ["123456", "basket"]]);
+    const printed = completeReferences(documentTicketReferences("Arve 2603200009\nPileti nr 2603200001", "2603200009"));
+    expect(printed.map(reference => [reference.value, reference.role])).toEqual([["2603200001", "ticket"], ["2603200009", "number"]]);
   });
 
   it("whole values and series", () => {
