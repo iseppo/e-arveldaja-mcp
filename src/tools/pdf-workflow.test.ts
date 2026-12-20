@@ -3210,7 +3210,7 @@ describe("create_purchase_invoice_from_pdf refuses a travel ticket (its payer is
 
   it.each([
     ["an Estonian ticket named receipt.pdf", "receipt.pdf", ["Näidis Buss AS", "Arve", "Pileti nr 2603200001", "Ostukorvi nr: 2603209999", "Kokku 124,00 EUR"]],
-    ["a ticket with an unnamed card payment line", "pilet.pdf", ["Näidis Buss AS", "Pileti nr 2603200001", "Väljumine 20.03.2026 18:00", "Makseviis: kaart", "Kokku 124,00 EUR"]],
+    ["a ticket with an unnamed card payment line", "pilet.pdf", ["Näidis Buss AS", "Pileti nr 2603200001", "Makseviis: kaart", "Kokku 124,00 EUR"]],
     // Astra round 2 B2: the "Pilet nr" spelling with a Bussipilet heading, and "Ticket No" with From, To and Seat.
     ["a 'Pilet nr' bus ticket under an invoice heading", "invoice.pdf", ["Näidis Buss AS", "Arve nr 2603200001", "Pilet nr 2603200001", "Bussipilet Tallinn–Tartu", "Väljumine 18:00", "Kokku 124,00 EUR"]],
     ["an English ticket with From, To and Seat", "invoice.pdf", ["Example Coach Ltd", "Invoice", "Ticket No 2603200001", "From: Riga", "To: Tallinn", "Seat 12A", "Total 124.00 EUR"]],

@@ -2287,14 +2287,8 @@ describe("receipt batch — document-scope and amount-evidence holds, extraction
       signal: "multiple_documents_in_file",
       held: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000002", ...labelledTrio]),
       clean: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000001", ...labelledTrio]),
-    },
-    {
-      // The same with travel context ("Väljumine"): a travel ticket, so without company bank proof the clean twin is
-      // held for its payer, not for this signal. A ticket-number label alone can be a support ticket (Astra round 2 M4).
-      name: "multiple_documents_in_file (travel ticket)",
-      signal: "multiple_documents_in_file",
-      held: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000002", "Väljumine 20.03.2026 18:00", ...labelledTrio]),
-      clean: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000001", "Väljumine 20.03.2026 18:00", ...labelledTrio]),
+      // An Estonian ticket-number label under an invoice heading is a travel ticket on its own (Astra round 3 R1):
+      // without company bank proof the clean twin is held for its payer, not for this signal.
       ticket: true,
     },
     {

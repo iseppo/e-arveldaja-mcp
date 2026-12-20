@@ -130,8 +130,7 @@ describe("isPayerlessTravelTicket", () => {
 // Astra 2026-12-20 B3: a ticket is detected from its text, whatever it is classified as or called.
 describe("travel ticket detection is independent of the classification and the file name", () => {
   const ESTONIAN = "Näidis Buss AS\nPileti nr 2603200001\nOstukorvi nr: 2603209999\nKokku 124,00 EUR";
-  // A ticket-number label needs travel context (Astra round 2 M4): a departure line here.
-  const CARD = "Näidis Buss AS\nPileti nr 2603200001\nVäljumine 20.03.2026 18:00\nMakseviis: kaart\nKokku 124,00 EUR";
+  const CARD = "Näidis Buss AS\nPileti nr 2603200001\nMakseviis: kaart\nKokku 124,00 EUR";
   const ENGLISH = "Example Coach Ltd\nInvoice\nTicket No 2603200001\nJourney: Riga - Tallinn\nBasket No 2603209999\nTotal 124.00 EUR";
 
   it("a ticket under receipt.pdf, with a card line on pilet.pdf, or in English under invoice.pdf is a ticket", () => {
@@ -200,6 +199,64 @@ describe("companyPaidTicketDecision: ticket-specific proof and contradicting row
       .toEqual({ kind: "contradicted", transaction_id: 41, other_reference: true });
     // A contradicting row stays a candidate: two fitting rows are still ambiguous.
     expect(decide([row(41, { clients_id: 9 }), row(42)]).kind).toBe("ambiguous");
+  });
+});
+
+// Astra round 3 R1: an Estonian ticket-number label is a ticket on its own, whatever the file name or payment line.
+describe("an Estonian ticket-number label alone", () => {
+  it.each([
+    ["Pileti nr under receipt.pdf", "ACME OÜ\nReg. nr 17487472\nPileti nr 2603200001\nOstu kuupäev: 20.03.2026\nKokku: 124.00 EUR", "receipt.pdf"],
+    ["Pileti nr with a card line", "ACME OÜ\nPileti nr 2603200001\nMakseviis: kaart\nKokku: 124.00 EUR", "pilet.pdf"],
+    ["Pilet nr under an invoice heading", "ACME OÜ\nArve nr 2603200001\nPilet nr 2603200001\nKokku: 14.40 EUR", "invoice.pdf"],
+    ["Bussipileti nr", "ACME OÜ\nArve\nBussipileti nr 2603200001\nKokku: 14.40 EUR", "invoice.pdf"],
+    ["Rongipileti number", "ACME OÜ\nArve\nRongipileti number 2603200001\nKokku: 3.00 EUR", "invoice.pdf"],
+  ])("%s is a ticket", (_name, text, fileName) => {
+    expect(isTravelTicketDocument(text, fileName)).toBe(true);
+  });
+
+  it("the English label alone still needs travel context", () => {
+    expect(isTravelTicketDocument("Example Ltd\nInvoice 17\nTicket No 2603200001\nTotal 14.40 EUR", "invoice.pdf")).toBe(false);
+  });
+});
+
+// Astra round 3 R3: From/To lines are travel context only with another travel signal, never for billing parties.
+describe("from/to lines", () => {
+  it("an IT invoice with From and To billing parties and a support ticket number is not a ticket", () => {
+    const text = "ACME OÜ\nInvoice 2026-17\nFrom: ACME OÜ\nTo: Näidis OÜ\nSupport ticket no 448812\nWorkstation maintenance 1h\nTotal 60.00 EUR";
+    expect(isTravelTicketDocument(text, "invoice.pdf")).toBe(false);
+    expect(travelTicketPayerCheck("purchase_invoice", text, "invoice.pdf")).toBeUndefined();
+  });
+
+  it("From and To places count only with a time or a route", () => {
+    const base = "Example Coach Ltd\nInvoice\nTicket No 2603200001\nFrom: Riga\nTo: Tallinn\nTotal 24.00 EUR";
+    expect(isTravelTicketDocument(base, "invoice.pdf")).toBe(false);
+    expect(isTravelTicketDocument(`${base}\nDeparts 18:00`, "invoice.pdf")).toBe(true);
+    expect(isTravelTicketDocument(`${base}\nRiga - Tallinn`, "invoice.pdf")).toBe(true);
+    // Company names never make a trip, even with a time.
+    expect(isTravelTicketDocument("Example Ltd\nInvoice\nTicket No 448812\nFrom: ACME Ltd\nTo: Näidis GmbH\nCreated 18:00", "invoice.pdf")).toBe(false);
+  });
+});
+
+// Astra round 3 R2: a labelled row value ("Ostukorvi nr-2603209999") names the ticket; another row never becomes proof
+// in its place.
+describe("companyPaidTicketDecision: a labelled basket value on the row", () => {
+  const text = "Pileti nr 2603200001\nOstukorvi nr: 2603209999\nKokku 124,00 EUR";
+  const ticket = { documentText: text, invoiceNumber: "2603200001", gross: 124, date: "2026-03-20" };
+  const basketRow = (description: string) =>
+    row(41, { amount: 124, date: "2026-03-20", bank_account_name: null, description: `${description}${OUT}` });
+  const supplierRow = row(42, { amount: 124, date: "2026-03-20" });
+
+  it("41 alone proves 41", () => {
+    expect(decide([basketRow("Ostukorvi nr-2603209999")], ticket))
+      .toEqual({ kind: "company_paid", evidence: { transaction_id: 41, date: "2026-03-20", amount: 124 } });
+    expect(decide([basketRow("nr: 2603209999")], ticket).kind).toBe("company_paid");
+  });
+
+  it("41 and 42 are ambiguous or prove 41, never 42", () => {
+    const decision = decide([basketRow("Ostukorvi nr-2603209999"), supplierRow], ticket);
+    expect(["ambiguous", "company_paid"]).toContain(decision.kind);
+    if (decision.kind === "company_paid") expect(decision.evidence.transaction_id).toBe(41);
+    if (decision.kind === "ambiguous") expect(decision.transaction_ids).toContain(41);
   });
 });
 

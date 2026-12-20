@@ -4,9 +4,10 @@ import { RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS } from "../ledger-evidence/windows.
 import { readAmountsWithinCents } from "../money-cents.js";
 import { extractOrderReferences } from "../tools/receipt-extraction.js";
 import { findDuplicateInvoices } from "../tools/receipt-inbox-matching.js";
+import { verifiedPostingEurAmount } from "../account-postings.js";
 import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import type { AccountDimension, BankAccount, Client, Journal, PurchaseInvoice } from "../types/api.js";
-import { isWholeTicketIdentifier, labelledTicketIdentifiers, textNamesSupplier } from "./company-paid-ticket.js";
+import { isWholeTicketIdentifier, labelledTicketIdentifiers, textCarriesIdentifier, textNamesSupplier } from "./company-paid-ticket.js";
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { dayDiff } from "./term-days.js";
 
@@ -20,8 +21,9 @@ import { dayDiff } from "./term-days.js";
  *   when that journal is the supplier's (its client, or its title names the supplier);
  * - the purchase-invoice duplicate rule (`findDuplicateInvoices`).
  * Only a verified identity says "already booked": a whole ticket, basket or order number (never a short number or a
- * fragment) in the title or reference of the supplier's own entry of a purchase kind whose amount and date agree where
- * readable, or a purchase invoice the batch's duplicate-skip rule corroborates (`corroboratedNumberMatch`). The same
+ * fragment, on either side) in the title or reference of the supplier's own entry of a purchase kind, or a purchase
+ * invoice the batch's duplicate-skip rule corroborates (`corroboratedNumberMatch`); and no check found a conflicting
+ * date, amount, currency or client for that entry (a conflict found by any check vetoes the match). The same
  * supplier, amount and date without such a number is only a possible match: two tickets of one price are often
  * bought in the same week. Every weaker candidate is listed with its reasons for comparison. A check that could not
  * run is named, never read as "no match". Advisory: it never lifts or adds a hold.
@@ -75,14 +77,35 @@ function purchaseInvoiceConflicts(
   if (input.gross !== undefined && (invoice.gross_price === undefined || !readAmountsWithinCents(invoice.gross_price, input.gross, 0))) {
     reasons.push(`its gross is ${invoice.gross_price?.toFixed(2) ?? "unknown"}, not ${input.gross.toFixed(2)}`);
   }
+  const distance = input.date && invoice.create_date ? dayDiff(invoice.create_date, input.date) : undefined;
+  if (input.date && (distance === undefined || distance > RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS)) {
+    reasons.push(`it is dated ${invoice.create_date ?? "unknown"}, not near ${input.date}`);
+  }
   return reasons;
 }
 
 // Journals that can book a ticket: a manual entry or a bank row's registration (a purchase invoice is checked as one).
 const TICKET_BOOKING_JOURNAL_TYPES = new Set(["ENTRY", "TRANSACTION"]);
 
+/** The EUR total a journal debits, or undefined when it cannot be read (no postings, an unvalued foreign posting). */
+function journalDebitEur(journal: Journal | undefined): number | undefined {
+  const postings = journal?.postings?.filter(posting => posting.is_deleted !== true && posting.type === "D") ?? [];
+  if (!journal || postings.length === 0) return undefined;
+  try {
+    return postings.reduce((sum, posting) => sum + verifiedPostingEurAmount(posting, journal), 0);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Why a journal carrying the ticket's number may not be this ticket (empty: it fits). */
-function journalConflicts(journal: Journal | undefined, input: TicketExistingBookingInput, supplierId: number | undefined): string[] {
+function journalConflicts(
+  journal: Journal | undefined,
+  input: TicketExistingBookingInput,
+  supplierId: number | undefined,
+  currency: string,
+  withPostings: Journal | undefined,
+): string[] {
   if (!journal) return ["the journal could not be read"];
   if (supplierId === undefined || !input.supplier) return ["this ticket's supplier is not identified, so it cannot be compared"];
   if (conflictingClient(supplierId, journal.clients_id)) return [`belongs to another client (client ${journal.clients_id})`];
@@ -93,6 +116,11 @@ function journalConflicts(journal: Journal | undefined, input: TicketExistingBoo
   if (journal.clients_id !== supplierId && !textNamesSupplier(journal.title, input.supplier)) reasons.push("it names neither this supplier nor its client");
   const distance = input.date && journal.effective_date ? dayDiff(journal.effective_date, input.date) : undefined;
   if (distance !== undefined && distance > RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS) reasons.push(`it is dated ${journal.effective_date}`);
+  if (journal.cl_currencies_id && journal.cl_currencies_id.trim().toUpperCase() !== currency) reasons.push(`its currency is ${journal.cl_currencies_id}`);
+  const debit = currency === "EUR" && input.gross !== undefined ? journalDebitEur(withPostings) : undefined;
+  if (debit !== undefined && input.gross !== undefined && !readAmountsWithinCents(debit, input.gross, 0)) {
+    reasons.push(`it books ${debit.toFixed(2)}, not ${input.gross.toFixed(2)}`);
+  }
   return reasons;
 }
 
@@ -103,15 +131,18 @@ export async function findTicketExistingBooking(
   },
   input: TicketExistingBookingInput,
 ): Promise<TicketExistingBooking> {
-  const candidates = new Map<string, { kind: TicketBookingCandidate["kind"]; id: number; verified: boolean; reasons: string[] }>();
-  const add = (kind: TicketBookingCandidate["kind"], id: number, verified: boolean, reason: string) => {
+  // One entry can be found by several checks. It is verified only when one check verifies it and none found a
+  // conflict (another date, amount, currency or client): a later conflict always vetoes an earlier match.
+  const candidates = new Map<string, { kind: TicketBookingCandidate["kind"]; id: number; verified: boolean; conflict: boolean; reasons: string[] }>();
+  const add = (kind: TicketBookingCandidate["kind"], id: number, verified: boolean, reason: string, conflict = false) => {
     const key = `${kind}:${id}`;
     const existing = candidates.get(key);
     if (existing) {
       existing.verified ||= verified;
+      existing.conflict ||= conflict;
       if (!existing.reasons.includes(reason)) existing.reasons.push(reason);
     } else {
-      candidates.set(key, { kind, id, verified, reasons: [reason] });
+      candidates.set(key, { kind, id, verified, conflict, reasons: [reason] });
     }
   };
   const unavailable: string[] = [];
@@ -128,6 +159,16 @@ export async function findTicketExistingBooking(
     }
     return journalRows.get(journalId);
   };
+  let postedJournals: Map<number, Journal> | undefined;
+  const journalWithPostings = async (journalId: number) => {
+    if (postedJournals === undefined) {
+      postedJournals = new Map();
+      try {
+        for (const journal of await api.journals.listAllWithPostings() ?? []) if (journal.id !== undefined) postedJournals.set(journal.id, journal);
+      } catch { /* amounts unknown: no amount conflict can be read */ }
+    }
+    return postedJournals.get(journalId);
+  };
 
   // A reference hit names this ticket only on a whole ticket, basket or order number (never a short number or a
   // fragment) in an entry that fits it: the supplier's own entry of a purchase kind, its amount and date agreeing
@@ -136,17 +177,19 @@ export async function findTicketExistingBooking(
   const referenceScan = await checkJournalReferences(api, [input.invoiceNumber, ...extractOrderReferences(rawText), ...labelledTicketIdentifiers(rawText)]);
   if (!referenceScan.scan_available) unavailable.push("the journals carrying its ticket or basket number");
   for (const hit of referenceScan.hits) {
-    const whole = isWholeTicketIdentifier(hit.reference);
-    const reasons = [`carries ${whole ? "its ticket or basket number" : `the number ${hit.reference}, too short to identify one ticket`}`];
-    if (hit.purchase_invoice_id !== undefined) {
-      const invoice = input.purchaseInvoices.find(row => row.id === hit.purchase_invoice_id);
-      reasons.push(...purchaseInvoiceConflicts(invoice, supplierId, input, currency));
-      add("purchase_invoice", hit.purchase_invoice_id, whole && reasons.length === 1, reasons.join("; "));
-      continue;
-    }
-    const journal = await journalRow(hit.journal_id);
-    reasons.push(...journalConflicts(journal, input, supplierId));
-    add("journal", hit.journal_id, whole && reasons.length === 1, reasons.join("; "));
+    // Whole on both sides: the reference is a whole identifier, and the entry carries it whole ("123456-001" in the
+    // entry does not carry 123456).
+    const wholeReference = isWholeTicketIdentifier(hit.reference);
+    const whole = wholeReference &&
+      (textCarriesIdentifier(hit.document_number, hit.reference) || textCarriesIdentifier(hit.title, hit.reference));
+    const reasons = [`carries ${whole ? "its ticket or basket number"
+      : wholeReference ? `a number only partly equal to ${hit.reference}` : `the number ${hit.reference}, too short to identify one ticket`}`];
+    const conflicts = hit.purchase_invoice_id !== undefined
+      ? purchaseInvoiceConflicts(input.purchaseInvoices.find(row => row.id === hit.purchase_invoice_id), supplierId, input, currency)
+      : journalConflicts(await journalRow(hit.journal_id), input, supplierId, currency, await journalWithPostings(hit.journal_id));
+    reasons.push(...conflicts);
+    add(hit.purchase_invoice_id !== undefined ? "purchase_invoice" : "journal", hit.purchase_invoice_id ?? hit.journal_id,
+      whole && conflicts.length === 0, reasons.join("; "), conflicts.length > 0);
   }
 
   // The same supplier and amount near its date is never proof on its own: two tickets of one price are often bought
@@ -161,16 +204,22 @@ export async function findTicketExistingBooking(
       const ofSupplier = (journal !== undefined && supplierId !== undefined && journal.clients_id === supplierId) || namesSupplier;
       if (!ofSupplier) continue;
       const reasons: string[] = [];
+      let conflict = false;
       if (suspect.amount === null) reasons.push("a bank payment near its date whose EUR amount could not be read");
       else {
         reasons.push(`a bank payment of ${suspect.amount.toFixed(2)} on ${suspect.date}`);
-        if (!readAmountsWithinCents(suspect.amount, input.gross, 0)) reasons.push(`not exactly ${input.gross.toFixed(2)}`);
+        if (!readAmountsWithinCents(suspect.amount, input.gross, 0)) {
+          reasons.push(`not exactly ${input.gross.toFixed(2)}`);
+          conflict = true;
+        }
       }
       if (journal === undefined) reasons.push("its client could not be read");
-      else if (conflictingClient(supplierId, journal.clients_id)) reasons.push(`its client is another party (client ${journal.clients_id})`);
-      else if (journal.clients_id !== supplierId) reasons.push("it has no client, only a title naming the supplier");
+      else if (conflictingClient(supplierId, journal.clients_id)) {
+        reasons.push(`its client is another party (client ${journal.clients_id})`);
+        conflict = true;
+      } else if (journal.clients_id !== supplierId) reasons.push("it has no client, only a title naming the supplier");
       reasons.push("no ticket or basket number ties it to this ticket");
-      add("journal", suspect.journal_id, false, reasons.join("; "));
+      add("journal", suspect.journal_id, false, reasons.join("; "), conflict);
     }
   }
 
@@ -188,7 +237,7 @@ export async function findTicketExistingBooking(
         add("purchase_invoice", match.invoice_id, verified, verified
           ? "same supplier, number, date and amount"
           : `same supplier and number, but gross ${match.gross_price?.toFixed(2) ?? "unknown"} dated ${match.create_date ?? "unknown"}` +
-            " (a reused number, or not this ticket's date and amount)");
+            " (a reused number, or not this ticket's date and amount)", !verified);
         continue;
       }
       add("purchase_invoice", match.invoice_id, false,
@@ -196,7 +245,9 @@ export async function findTicketExistingBooking(
     }
   }
 
-  const sorted = [...candidates.values()].sort((a, b) => (a.kind === b.kind ? a.id - b.id : a.kind === "purchase_invoice" ? -1 : 1));
+  const sorted = [...candidates.values()]
+    .map(({ conflict, ...candidate }) => ({ ...candidate, verified: candidate.verified && !conflict }))
+    .sort((a, b) => (a.kind === b.kind ? a.id - b.id : a.kind === "purchase_invoice" ? -1 : 1));
   return { candidates: sorted, unavailable };
 }
 

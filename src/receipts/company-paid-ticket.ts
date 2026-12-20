@@ -141,9 +141,23 @@ function sameSeriesOtherNumber(a: string, b: string): boolean {
 
 const rowTexts = (transaction: Transaction) => [transaction.description, transaction.ref_number];
 
+/**
+ * The whole identifiers `text` carries: its identifier-like tokens and its labelled ticket, basket and order values
+ * ("Ostukorvi nr-2603209999" reads 2603209999), read by the same reader as the ticket, suffixes kept.
+ */
+function carriedIdentifiers(text: string | null | undefined): string[] {
+  return [...identifierTokens(text), ...labelledIdentifiers(text, ROW_TICKET_IDENTIFIER_RE)];
+}
+
+/** `text` carries `identifier` whole (never a fragment: "123456-001" does not carry 123456). */
+export function textCarriesIdentifier(text: string | null | undefined, identifier: string): boolean {
+  const key = identifierKey(identifier.trim());
+  return carriedIdentifiers(text).some(token => identifierKey(token) === key);
+}
+
 /** The row's description or reference carries, whole, an identifier printed on this ticket. */
 const rowNamesTicket = (transaction: Transaction, documentTokens: ReadonlyMap<string, string>) =>
-  rowTexts(transaction).some(text => identifierTokens(text).some(token => documentTokens.has(identifierKey(token))));
+  rowTexts(transaction).some(text => carriedIdentifiers(text).some(token => documentTokens.has(identifierKey(token))));
 
 /**
  * The row names another ticket: a ticket, basket or order number (also a bare "Pilet 2603200002") this ticket does not

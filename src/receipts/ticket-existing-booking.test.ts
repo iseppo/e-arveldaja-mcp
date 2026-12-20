@@ -152,3 +152,61 @@ describe("findTicketExistingBooking: unavailable checks", () => {
     expect(ticketBookingAdvice(found, ASK)).toContain("Not checked: the journals carrying its ticket or basket number and the bank payments booked near its date could not be read");
   });
 });
+
+// Astra round 3 M2: "already booked" needs the whole number on the entry and no conflicting date, amount or currency
+// from any check; a conflict found later vetoes an earlier match.
+describe("findTicketExistingBooking: a whole number with a conflict is only a possible match", () => {
+  const TICKET = { supplier: SUPPLIER, invoiceNumber: "123456", rawText: "Pileti nr 123456\nKokku 14,40 EUR", gross: 14.4,
+    currency: "EUR", date: "2026-03-20" };
+  const withPostings = (journals: Journal[]) => {
+    const made = api(journals);
+    made.journals.listAllWithPostings.mockResolvedValue(journals);
+    return made;
+  };
+
+  it("last year's invoice of the same supplier, number and fare, with its registration journal, is not 'already booked'", async () => {
+    const invoice = { id: 54, clients_id: 7, number: "123456", gross_price: 14.4, create_date: "2025-03-20", cl_currencies_id: "EUR",
+      status: "CONFIRMED" } as PurchaseInvoice;
+    const journals = [{ id: 954, document_number: "123456", operation_type: "PURCHASE_INVOICE", operations_id: 54, clients_id: 7,
+      effective_date: "2025-03-20" }] as Journal[];
+    const found = await findTicketExistingBooking(withPostings(journals), { ...TICKET, purchaseInvoices: [invoice] });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    expect(found.candidates[0]!.reasons.join(" ")).toContain("it is dated 2025-03-20, not near 2026-03-20");
+    expect(ticketBookingAdvice(found, ASK)).not.toContain("Do not book it again");
+  });
+
+  it("a same-day supplier journal numbered 123456-001 is not the booking of ticket 123456", async () => {
+    const journals = [{ id: 955, document_number: "123456-001", title: "Pilet", operation_type: "ENTRY", clients_id: 7,
+      effective_date: "2026-03-20" }] as Journal[];
+    const found = await findTicketExistingBooking(withPostings(journals), { ...TICKET, purchaseInvoices: [] });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    expect(found.candidates.map(candidate => candidate.reasons.join(" ")).join(" ")).toContain("a number only partly equal to 123456");
+  });
+
+  it("a supplier transaction journal naming 123456 with a 14.41 bank leg is not 'already booked' for a 14.40 ticket", async () => {
+    const legs = [
+      { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 14.41, base_amount: 14.41 },
+      { accounts_id: 5230, type: "D", amount: 14.41, base_amount: 14.41 },
+    ];
+    const journals = [{ id: 956, title: "Näidis Buss 123456", operation_type: "TRANSACTION", clients_id: 7, effective_date: "2026-03-20",
+      cl_currencies_id: "EUR", postings: legs }] as Journal[];
+    mockedCash.mockResolvedValue({ scan_available: true, window_days: 7, suspects: [suspect(956, 14.41, "Näidis Buss 123456")] });
+    const found = await findTicketExistingBooking(withPostings(journals), { ...TICKET, purchaseInvoices: [] });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    const reasons = found.candidates[0]!.reasons.join(" ");
+    expect(reasons).toContain("it books 14.41, not 14.40");
+    expect(ticketBookingAdvice(found, ASK)).not.toContain("Do not book it again");
+  });
+
+  it("the same journal with a 14.40 leg on the ticket's date is the booking", async () => {
+    const legs = [
+      { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 14.4, base_amount: 14.4 },
+      { accounts_id: 5230, type: "D", amount: 14.4, base_amount: 14.4 },
+    ];
+    const journals = [{ id: 957, title: "Näidis Buss 123456", operation_type: "TRANSACTION", clients_id: 7, effective_date: "2026-03-20",
+      cl_currencies_id: "EUR", postings: legs }] as Journal[];
+    mockedCash.mockResolvedValue({ scan_available: true, window_days: 7, suspects: [suspect(957, 14.4, "Näidis Buss 123456")] });
+    const found = await findTicketExistingBooking(withPostings(journals), { ...TICKET, purchaseInvoices: [] });
+    expect(hasTicketExistingBooking(found)).toBe(true);
+  });
+});

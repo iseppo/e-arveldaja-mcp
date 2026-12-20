@@ -1551,8 +1551,9 @@ describe("AccountingDocumentOperations.create", () => {
 
     // Astra 2026-12-20 B3: the check does not depend on the classification or the file name.
     it.each([
-      ["a receipt-named ticket", "receipt.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Väljumine: 20.03.2026 18:00", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
-      ["a ticket with an unnamed card payment line", "pilet.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Väljumine: 20.03.2026 18:00", "Makseviis: kaart", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      // Astra round 3 R1: the original round-2 texts, "Pileti nr" with no travel line, are held again.
+      ["a receipt-named ticket", "receipt.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["a ticket with an unnamed card payment line", "pilet.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Makseviis: kaart", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
       // Astra round 2 B2: the "Pilet nr" spelling and a Bussipilet heading under an invoice heading.
       ["a 'Pilet nr' bus ticket under invoice.pdf", "invoice.pdf", ["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "Pilet nr 2603200001", "Bussipilet Tallinn–Tartu", "Väljumine 18:00", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
       ["an English ticket with From, To and Seat", "invoice.pdf", ["ACME OÜ", "Reg. nr 17487472", "Invoice", "Ticket No 2603200001", "From: Tallinn", "To: Tartu", "Seat 12A", "Date: 20.03.2026", "Total: 124.00 EUR"]],
@@ -1592,6 +1593,39 @@ describe("AccountingDocumentOperations.create", () => {
       tempDirs.push(dir);
       const path = join(dir, "arve.pdf");
       writeFileSync(path, "%PDF-1.4 support invoice");
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(typeof preview.value.planHandle).toBe("string");
+    });
+
+    // Astra round 3 R2: the exact basket payment "Ostukorvi nr-2603209999" stays a candidate, so a row naming only the
+    // supplier is never the unique proof in its place.
+    it.each([
+      ["41 alone proves 41", [{ ...companyRow, bank_account_name: null, description: "Ostukorvi nr-2603209999\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" }], 41],
+      ["41 and 42 never prove 42", [
+        { ...companyRow, bank_account_name: null, description: "Ostukorvi nr-2603209999\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" },
+        { ...companyRow, id: 42 },
+      ], undefined],
+    ])("%s at prepare", async (_name, rows, provenId) => {
+      const { path, ops } = ticketSetup(rows as unknown[]);
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const proof = preview.value.warnings.find(entry => entry.code === "travel_ticket_company_payment")?.message ?? "";
+      expect(proof).not.toContain("bank transaction 42");
+      if (provenId !== undefined) expect(proof).toContain(`bank transaction ${provenId}`);
+      else if (!proof) expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+    });
+
+    // Astra round 3 R3: From/To billing parties on an IT invoice are no trip.
+    it("an IT invoice with From and To billing parties and a support ticket number gets no ticket blocker and a plan", async () => {
+      const { ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(["ACME OÜ", "Reg. nr 17487472", "Invoice 2603200001", "From: ACME OÜ",
+        "To: Näidis OÜ", "Support ticket no 448812", "Workstation maintenance 1h", "Date: 20.03.2026", "Total: 124.00 EUR"]));
+      const dir = mkdtempSync(join(tmpdir(), "doc-op-it-invoice-"));
+      tempDirs.push(dir);
+      const path = join(dir, "invoice.pdf");
+      writeFileSync(path, "%PDF-1.4 it invoice");
       const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
       if (!preview.ok) throw new Error(preview.error.code);
       expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
