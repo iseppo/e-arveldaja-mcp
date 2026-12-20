@@ -4614,7 +4614,8 @@ describe("a payerless travel ticket is the company's purchase only on company ba
     }
     const heldNote = (notes: readonly string[]) => notes.find(entry => entry.startsWith("Travel ticket")) ?? "";
 
-    it("a journal whose title carries the ticket's basket number (ticket read as an invoice)", async () => {
+    // ROOTCAUSE step 6: an entry whose amount and currency cannot be read is named for comparison, not "already booked".
+    it("a journal whose title carries the ticket's basket number but whose amount cannot be read is a named possible match", async () => {
       await primeKnownTicket(knownTickets[0]!);
       const { api, spies } = ticketApi(() => []);
       withJournals(api, [journal(901, { title: "Lux Express pilet 2603209999" }), journal(902, { title: "Muu pilet 2603200002" })]);
@@ -4622,7 +4623,27 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
       const note = heldNote(dry.value.results[0]!.notes);
-      expect(note).toContain("This ticket appears to be booked already: journal 901 (carries its ticket or basket number)");
+      expect(note).toContain("Possible match, not proven to be this ticket: journal 901 (carries its ticket or basket number; its currency could not be read; its amount could not be read)");
+      expect(note).not.toContain("Do not book it again");
+      expect(note).not.toMatch(/attach/i);
+      expect(note).not.toContain("902");
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("a journal whose title carries the ticket's basket number (ticket read as an invoice)", async () => {
+      await primeKnownTicket(knownTickets[0]!);
+      const { api, spies } = ticketApi(() => []);
+      const legs = [
+        { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 124, base_amount: 124 },
+        { accounts_id: 5230, accounts_dimensions_id: null, type: "D", amount: 124, base_amount: 124 },
+      ];
+      withJournals(api, [journal(901, { title: "Lux Express pilet 2603209999", operation_type: "TRANSACTION", clients_id: 7, cl_currencies_id: "EUR", postings: legs }),
+        journal(902, { title: "Muu pilet 2603200002" })]);
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
+      const note = heldNote(dry.value.results[0]!.notes);
+      expect(note).toContain("This ticket appears to be booked already: journal 901 (carries its ticket or basket number; a bank payment of 124.00 on 2026-03-20)");
       expect(note).toContain("Do not book it again");
       expect(note).not.toContain("book it as a purchase invoice");
       expect(note).not.toContain("902");
@@ -4642,8 +4663,9 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]!.status).toBe("needs_review");
       const note = heldNote(dry.value.results[0]!.notes);
-      expect(note, JSON.stringify(dry.value.results[0])).toContain("This ticket appears to be booked already: journal 901 (carries its ticket or basket number)");
-      expect(note).not.toContain("book it as a purchase invoice");
+      // No readable total: the amount cannot be compared, so the entry is named for comparison, never "already booked".
+      expect(note, JSON.stringify(dry.value.results[0])).toContain("Possible match, not proven to be this ticket: journal 901 (carries its ticket or basket number;");
+      expect(note).not.toContain("Do not book it again");
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     });
 

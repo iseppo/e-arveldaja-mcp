@@ -44,14 +44,17 @@ describe("findTicketExistingBooking: verified identity versus possible matches",
       { id: 53, clients_id: 7, number: "2603260009", gross_price: 124.01, create_date: "2026-03-26", cl_currencies_id: "EUR", status: "PROJECT" },
     ] as PurchaseInvoice[];
     const found = await find(journals, invoices);
+    // ROOTCAUSE step 6: journal 901 carries the basket but its kind, currency and amount cannot be read, so it is a
+    // named possible match, no longer "already booked".
     const verified = found.candidates.filter(candidate => candidate.verified).map(candidate => `${candidate.kind}:${candidate.id}`);
-    expect(verified).toEqual(["journal:901"]);
+    expect(verified).toEqual([]);
     expect(found.candidates.find(candidate => candidate.id === 52)?.reasons.join(" ")).toContain("another client (client 8)");
     expect(found.candidates.find(candidate => candidate.id === 903)?.reasons.join(" ")).toContain("client 9");
     const advice = ticketBookingAdvice(found, ASK);
-    expect(advice).toContain("This ticket appears to be booked already: journal 901 (carries its ticket or basket number)");
     expect(advice).toContain("Possible matches, not proven to be this ticket: purchase invoice 52");
-    expect(advice).not.toContain(ASK);
+    expect(advice).toContain("journal 901 (carries its ticket or basket number; its kind of entry could not be read; its currency could not be read; its amount could not be read)");
+    expect(advice).not.toContain("Do not book it again");
+    expect(advice.endsWith(ASK)).toBe(true);
   });
 
   it("weak candidates only: listed for comparison, the booking advice stays and no attach advice for them", async () => {
@@ -131,8 +134,25 @@ describe("findTicketExistingBooking: weak or contradicted reference hits", () =>
     expect(found.candidates[0]!.reasons.join(" ")).toContain("its gross is 42.00, not 14.40");
   });
 
-  it("the supplier's journal carrying the whole basket number on its date is the booking", async () => {
+  // ROOTCAUSE step 6: the whole basket on the supplier's dated entry is not enough without its currency and amount.
+  it("the supplier's journal carrying the whole basket number on its date, with no readable currency or amount, is a possible match", async () => {
     const found = await find([{ id: 907, title: "Pilet 2603209999", clients_id: 7, operation_type: "ENTRY", effective_date: "2026-03-20" }] as Journal[]);
+    expect(found.candidates).toEqual([{ kind: "journal", id: 907, verified: false,
+      reasons: ["carries its ticket or basket number; its currency could not be read; its amount could not be read"] }]);
+  });
+
+  it("the same journal with its currency and a readable exact amount is the booking", async () => {
+    const legs = [
+      { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 124, base_amount: 124 },
+      { accounts_id: 5230, type: "D", amount: 124, base_amount: 124 },
+    ];
+    const journals = [{ id: 907, title: "Pilet 2603209999", clients_id: 7, operation_type: "ENTRY", effective_date: "2026-03-20",
+      cl_currencies_id: "EUR", postings: legs }] as unknown as Journal[];
+    const made = api(journals);
+    made.journals.listAllWithPostings.mockResolvedValue(journals);
+    const found = await findTicketExistingBooking(made, {
+      supplier: SUPPLIER, invoiceNumber: "2603200001", rawText: TEXT, gross: 124, currency: "EUR", date: "2026-03-20", purchaseInvoices: [],
+    });
     expect(found.candidates).toEqual([{ kind: "journal", id: 907, verified: true, reasons: ["carries its ticket or basket number"] }]);
   });
 

@@ -10,8 +10,6 @@ import type { AccountDimension, BankAccount, Client, Journal, PurchaseInvoice } 
 import { labelledTicketIdentifiers, textNamesSupplier } from "./company-paid-ticket.js";
 import { completeReferences, isWholeTicketReference, textTicketReferences, ticketReferenceKey } from "./ticket-references.js";
 
-const textCarriesIdentifier = (text: string | null | undefined, identifier: string) =>
-  completeReferences(textTicketReferences(text)).some(reference => reference.key === ticketReferenceKey(identifier));
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { dayDiff } from "./term-days.js";
 
@@ -102,31 +100,39 @@ function journalDebitEur(journal: Journal | undefined): number | undefined {
   }
 }
 
-/** Why a journal carrying the ticket's number may not be this ticket (empty: it fits). */
-function journalConflicts(
+/**
+ * The facts one journal shows against the ticket, read once from its complete fields (never from the search hit
+ * alone). `conflicts` contradict it; `missing` are the facts needed for "already booked" that could not be read.
+ */
+function journalFacts(
   journal: Journal | undefined,
   input: TicketExistingBookingInput,
   supplierId: number | undefined,
   currency: string,
   withPostings: Journal | undefined,
-): string[] {
-  if (!journal) return ["the journal could not be read"];
-  if (supplierId === undefined || !input.supplier) return ["this ticket's supplier is not identified, so it cannot be compared"];
-  if (conflictingClient(supplierId, journal.clients_id)) return [`belongs to another client (client ${journal.clients_id})`];
-  const reasons: string[] = [];
-  if (journal.operation_type && !TICKET_BOOKING_JOURNAL_TYPES.has(journal.operation_type)) {
-    reasons.push(`it is an entry of another kind (${journal.operation_type})`);
-  }
-  if (journal.clients_id !== supplierId && !textNamesSupplier(journal.title, input.supplier)) reasons.push("it names neither this supplier nor its client");
+): { conflicts: string[]; missing: string[] } {
+  if (!journal) return { conflicts: [], missing: ["the journal could not be read"] };
+  if (supplierId === undefined || !input.supplier) return { conflicts: [], missing: ["this ticket's supplier is not identified, so it cannot be compared"] };
+  if (conflictingClient(supplierId, journal.clients_id)) return { conflicts: [`belongs to another client (client ${journal.clients_id})`], missing: [] };
+  const conflicts: string[] = [];
+  const missing: string[] = [];
+  if (!journal.operation_type) missing.push("its kind of entry could not be read");
+  else if (!TICKET_BOOKING_JOURNAL_TYPES.has(journal.operation_type)) conflicts.push(`it is an entry of another kind (${journal.operation_type})`);
+  if (journal.clients_id !== supplierId && !textNamesSupplier(journal.title, input.supplier)) conflicts.push("it names neither this supplier nor its client");
   const distance = input.date && journal.effective_date ? dayDiff(journal.effective_date, input.date) : undefined;
-  if (distance !== undefined && distance > RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS) reasons.push(`it is dated ${journal.effective_date}`);
-  if (journal.cl_currencies_id && journal.cl_currencies_id.trim().toUpperCase() !== currency) reasons.push(`its currency is ${journal.cl_currencies_id}`);
-  const debit = currency === "EUR" && input.gross !== undefined ? journalDebitEur(withPostings) : undefined;
-  if (debit !== undefined && input.gross !== undefined && !readAmountsWithinCents(debit, input.gross, 0)) {
-    reasons.push(`it books ${debit.toFixed(2)}, not ${input.gross.toFixed(2)}`);
-  }
-  return reasons;
+  if (!journal.effective_date || !input.date) missing.push("its date could not be compared");
+  else if (distance === undefined || distance > RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS) conflicts.push(`it is dated ${journal.effective_date}`);
+  if (!journal.cl_currencies_id) missing.push("its currency could not be read");
+  else if (journal.cl_currencies_id.trim().toUpperCase() !== currency) conflicts.push(`its currency is ${journal.cl_currencies_id}`);
+  const debit = currency === "EUR" ? journalDebitEur(withPostings) : undefined;
+  if (debit === undefined || input.gross === undefined) missing.push("its amount could not be read");
+  else if (!readAmountsWithinCents(debit, input.gross, 0)) conflicts.push(`it books ${debit.toFixed(2)}, not ${input.gross.toFixed(2)}`);
+  return { conflicts, missing };
 }
+
+type Gathered = {
+  kind: TicketBookingCandidate["kind"]; id: number; reference?: "whole" | "partial" | "short"; partialOf?: string; notes: string[]; cash?: boolean;
+};
 
 export async function findTicketExistingBooking(
   api: {
@@ -135,19 +141,13 @@ export async function findTicketExistingBooking(
   },
   input: TicketExistingBookingInput,
 ): Promise<TicketExistingBooking> {
-  // One entry can be found by several checks. It is verified only when one check verifies it and none found a
-  // conflict (another date, amount, currency or client): a later conflict always vetoes an earlier match.
-  const candidates = new Map<string, { kind: TicketBookingCandidate["kind"]; id: number; verified: boolean; conflict: boolean; reasons: string[] }>();
-  const add = (kind: TicketBookingCandidate["kind"], id: number, verified: boolean, reason: string, conflict = false) => {
+  // The searches only find entries; each entry is then decided once, on its complete fields (ROOTCAUSE step 6).
+  const gathered = new Map<string, Gathered>();
+  const entry = (kind: Gathered["kind"], id: number) => {
     const key = `${kind}:${id}`;
-    const existing = candidates.get(key);
-    if (existing) {
-      existing.verified ||= verified;
-      existing.conflict ||= conflict;
-      if (!existing.reasons.includes(reason)) existing.reasons.push(reason);
-    } else {
-      candidates.set(key, { kind, id, verified, conflict, reasons: [reason] });
-    }
+    let found = gathered.get(key);
+    if (!found) gathered.set(key, found = { kind, id, notes: [] });
+    return found;
   };
   const unavailable: string[] = [];
   const supplierId = input.supplier?.id;
@@ -164,40 +164,40 @@ export async function findTicketExistingBooking(
     return journalRows.get(journalId);
   };
   let postedJournals: Map<number, Journal> | undefined;
+  let postingsUnavailable = false;
   const journalWithPostings = async (journalId: number) => {
     if (postedJournals === undefined) {
       postedJournals = new Map();
       try {
         for (const journal of await api.journals.listAllWithPostings() ?? []) if (journal.id !== undefined) postedJournals.set(journal.id, journal);
-      } catch { /* amounts unknown: no amount conflict can be read */ }
+      } catch {
+        postingsUnavailable = true;
+      }
     }
     return postedJournals.get(journalId);
   };
 
-  // A reference hit names this ticket only on a whole ticket, basket or order number (never a short number or a
-  // fragment) in an entry that fits it: the supplier's own entry of a purchase kind, its amount and date agreeing
-  // where they can be read. Anything less is a possible match, listed with its reasons.
+  // 1. Find. A registration journal of a purchase invoice stands for that invoice.
   const rawText = input.rawText ?? "";
-  const referenceScan = await checkJournalReferences(api, [input.invoiceNumber, ...extractOrderReferences(rawText), ...labelledTicketIdentifiers(rawText)]);
+  const searched = [input.invoiceNumber, ...extractOrderReferences(rawText), ...labelledTicketIdentifiers(rawText)];
+  const ticketKeys = new Set(searched.filter((value): value is string => isWholeTicketReference(value)).map(ticketReferenceKey));
+  const carriesTicket = (...texts: Array<string | null | undefined>) =>
+    texts.some(text => completeReferences(textTicketReferences(text)).some(reference => ticketKeys.has(reference.key)));
+  const referenceScan = await checkJournalReferences(api, searched);
   if (!referenceScan.scan_available) unavailable.push("the journals carrying its ticket or basket number");
   for (const hit of referenceScan.hits) {
-    // Whole on both sides: the reference is a whole identifier, and the entry carries it whole ("123456-001" in the
-    // entry does not carry 123456).
-    const wholeReference = isWholeTicketReference(hit.reference);
-    const whole = wholeReference &&
-      (textCarriesIdentifier(hit.document_number, hit.reference) || textCarriesIdentifier(hit.title, hit.reference));
-    const reasons = [`carries ${whole ? "its ticket or basket number"
-      : wholeReference ? `a number only partly equal to ${hit.reference}` : `the number ${hit.reference}, too short to identify one ticket`}`];
-    const conflicts = hit.purchase_invoice_id !== undefined
-      ? purchaseInvoiceConflicts(input.purchaseInvoices.find(row => row.id === hit.purchase_invoice_id), supplierId, input, currency)
-      : journalConflicts(await journalRow(hit.journal_id), input, supplierId, currency, await journalWithPostings(hit.journal_id));
-    reasons.push(...conflicts);
-    add(hit.purchase_invoice_id !== undefined ? "purchase_invoice" : "journal", hit.purchase_invoice_id ?? hit.journal_id,
-      whole && conflicts.length === 0, reasons.join("; "), conflicts.length > 0);
+    const found = hit.purchase_invoice_id !== undefined ? entry("purchase_invoice", hit.purchase_invoice_id) : entry("journal", hit.journal_id);
+    const row = hit.purchase_invoice_id === undefined ? await journalRow(hit.journal_id) : undefined;
+    const reference = !isWholeTicketReference(hit.reference) ? "short"
+      : carriesTicket(row?.document_number ?? hit.document_number, row?.title ?? hit.title) ? "whole" : "partial";
+    if (found.reference !== "whole") {
+      found.reference = reference;
+      if (reference !== "whole") found.partialOf = hit.reference;
+    }
   }
 
   // The same supplier and amount near its date is never proof on its own: two tickets of one price are often bought
-  // in the same week. These are listed for comparison only.
+  // in the same week.
   if (input.supplier && input.gross !== undefined && input.date && currency === "EUR") {
     const cash = await checkIntakeCashDuplicates(api, { grossAmountEur: input.gross, invoiceDate: input.date });
     if (!cash.scan_available) unavailable.push("the bank payments booked near its date");
@@ -208,52 +208,80 @@ export async function findTicketExistingBooking(
       const ofSupplier = (journal !== undefined && supplierId !== undefined && journal.clients_id === supplierId) || namesSupplier;
       if (!ofSupplier) continue;
       const reasons: string[] = [];
-      let conflict = false;
       if (suspect.amount === null) reasons.push("a bank payment near its date whose EUR amount could not be read");
       else {
         reasons.push(`a bank payment of ${suspect.amount.toFixed(2)} on ${suspect.date}`);
-        if (!readAmountsWithinCents(suspect.amount, input.gross, 0)) {
-          reasons.push(`not exactly ${input.gross.toFixed(2)}`);
-          conflict = true;
-        }
+        if (!readAmountsWithinCents(suspect.amount, input.gross, 0)) reasons.push(`not exactly ${input.gross.toFixed(2)}`);
       }
       if (journal === undefined) reasons.push("its client could not be read");
-      else if (conflictingClient(supplierId, journal.clients_id)) {
-        reasons.push(`its client is another party (client ${journal.clients_id})`);
-        conflict = true;
-      } else if (journal.clients_id !== supplierId) reasons.push("it has no client, only a title naming the supplier");
-      reasons.push("no ticket or basket number ties it to this ticket");
-      add("journal", suspect.journal_id, false, reasons.join("; "), conflict);
+      else if (conflictingClient(supplierId, journal.clients_id)) reasons.push(`its client is another party (client ${journal.clients_id})`);
+      else if (journal.clients_id !== supplierId) reasons.push("it has no client, only a title naming the supplier");
+      const found = entry("journal", suspect.journal_id);
+      found.notes.push(reasons.join("; "));
+      found.cash = true;
     }
   }
 
   // A purchase invoice of the same supplier: the same number is this ticket only when fully corroborated (the batch's
-  // duplicate-skip rule: one live invoice with that number, same date, currency and gross); the same amount and date
-  // under another number is a possible match.
+  // duplicate-skip rule); the same amount and date under another number is a possible match.
+  const corroborated = supplierId !== undefined && input.date && input.gross !== undefined
+    ? corroboratedNumberMatch(input.purchaseInvoices, supplierId, {
+      ...(input.invoiceNumber ? { invoiceNumber: input.invoiceNumber } : {}), date: input.date, currency, gross: input.gross,
+    }) : undefined;
   if (supplierId !== undefined && input.date && input.gross !== undefined) {
-    const corroborated = corroboratedNumberMatch(input.purchaseInvoices, supplierId, {
-      ...(input.invoiceNumber ? { invoiceNumber: input.invoiceNumber } : {}),
-      date: input.date, currency, gross: input.gross,
-    });
     for (const match of findDuplicateInvoices([...input.purchaseInvoices], supplierId, input.invoiceNumber ?? "", input.date, input.gross, input.currency)) {
-      if (match.reason === "supplier_invoice_number") {
-        const verified = corroborated?.id === match.invoice_id;
-        add("purchase_invoice", match.invoice_id, verified, verified
-          ? "same supplier, number, date and amount"
+      entry("purchase_invoice", match.invoice_id).notes.push(match.reason === "supplier_invoice_number"
+        ? (corroborated?.id === match.invoice_id ? "same supplier, number, date and amount"
           : `same supplier and number, but gross ${match.gross_price?.toFixed(2) ?? "unknown"} dated ${match.create_date ?? "unknown"}` +
-            " (a reused number, or not this ticket's date and amount)", !verified);
-        continue;
-      }
-      add("purchase_invoice", match.invoice_id, false,
-        `same supplier, gross ${match.gross_price?.toFixed(2) ?? "unknown"} dated ${match.create_date ?? "unknown"} under another number`);
+            " (a reused number, or not this ticket's date and amount)")
+        : `same supplier, gross ${match.gross_price?.toFixed(2) ?? "unknown"} dated ${match.create_date ?? "unknown"} under another number`);
     }
   }
 
-  const sorted = [...candidates.values()]
-    .map(({ conflict, ...candidate }) => ({ ...candidate, verified: candidate.verified && !conflict }))
+  // 2. Decide each entry once.
+  const decided: Array<{ kind: TicketBookingCandidate["kind"]; id: number; verified: boolean; reasons: string[] }> = [];
+  for (const found of gathered.values()) {
+    const reasons: string[] = [];
+    if (found.reference === "whole") reasons.push("carries its ticket or basket number");
+    else if (found.reference === "partial") reasons.push(`carries a number only partly equal to ${found.partialOf}`);
+    else if (found.reference === "short") reasons.push(`carries the number ${found.partialOf}, too short to identify one ticket`);
+    let verified: boolean;
+    if (found.kind === "purchase_invoice") {
+      const invoice = input.purchaseInvoices.find(row => row.id === found.id);
+      const conflicts = purchaseInvoiceConflicts(invoice, supplierId, input, currency);
+      verified = conflicts.length === 0 && (corroborated?.id === found.id || found.reference === "whole");
+      reasons.push(...conflicts);
+    } else {
+      const facts = journalFacts(await journalRow(found.id), input, supplierId, currency,
+        found.reference === "whole" ? await journalWithPostings(found.id) : undefined);
+      verified = found.reference === "whole" && facts.conflicts.length === 0 && facts.missing.length === 0;
+      if (found.reference !== undefined) reasons.push(...facts.conflicts, ...(found.reference === "whole" ? facts.missing : []));
+      if (found.cash && found.reference !== "whole") {
+        const last = found.notes.length - 1;
+        found.notes[last] = `${found.notes[last]}; no ticket or basket number ties it to this ticket`;
+      }
+    }
+    decided.push({ kind: found.kind, id: found.id, verified, reasons: [...dedupe(reasons.length > 0 ? [reasons.join("; ")] : []), ...found.notes] });
+  }
+  if (postingsUnavailable) unavailable.push("the amounts of the journals carrying its ticket or basket number");
+
+  // Two entries that each fit completely compete: neither is "the" booking, both are compared.
+  const fitting = decided.filter(candidate => candidate.verified);
+  if (fitting.length > 1) {
+    for (const candidate of fitting) {
+      candidate.verified = false;
+      candidate.reasons.push(`${fitting.length - 1 === 1 ? "another entry fits" : "other entries fit"} as well, so it is not clear which one books it`);
+    }
+  }
+  const candidates = decided
+    .map(candidate => ({ ...candidate, reasons: mergeReasons(candidate.reasons) }))
     .sort((a, b) => (a.kind === b.kind ? a.id - b.id : a.kind === "purchase_invoice" ? -1 : 1));
-  return { candidates: sorted, unavailable };
+  return { candidates, unavailable };
 }
+
+const dedupe = (values: readonly string[]) => [...new Set(values)];
+/** One entry's reasons as separate source phrases (the reference and its checks first). */
+const mergeReasons = (reasons: readonly string[]) => dedupe(reasons.filter(reason => reason.length > 0));
 
 const describe = (candidate: TicketBookingCandidate) =>
   `${candidate.kind === "purchase_invoice" ? "purchase invoice" : "journal"} ${candidate.id} (${candidate.reasons.join("; ")})`;
@@ -272,7 +300,7 @@ export function ticketBookingAdvice(found: TicketExistingBooking | undefined, as
   }
   if (weak.length > 0) {
     parts.push(`Possible match${weak.length > 1 ? "es" : ""}, not proven to be this ticket: ${weak.map(describe).join("; ")}. ` +
-      `Compare ${weak.length > 1 ? "them" : "it"} with this ticket before booking or skipping it, and attach this file only to an entry that is this ticket.`);
+      `Compare ${weak.length > 1 ? "them" : "it"} with this ticket before booking or skipping it.`);
   }
   if (found && found.unavailable.length > 0) {
     parts.push(`Not checked: ${found.unavailable.join(" and ")} could not be read, so it may already be booked; check before booking it.`);

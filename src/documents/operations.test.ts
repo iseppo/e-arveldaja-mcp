@@ -1520,8 +1520,27 @@ describe("AccountingDocumentOperations.create", () => {
       expect(preview.value.planHandle).toBeUndefined();
     });
 
-    it("a ticket a journal already books is named there and not advised to be booked", async () => {
+    // ROOTCAUSE step 6: the basket on an entry whose kind, currency and amount cannot be read is only a named possible match.
+    it("a journal carrying the basket number with unreadable facts is named for comparison, and the owner question stays", async () => {
       const { path, ops } = ticketSetup([], [{ id: 901, title: "ACME pilet 2603209999", effective_date: "2026-03-20", registered: true, postings: [] }]);
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const message = preview.value.blockers.find(entry => entry.code === "travel_ticket_payer_unproven")?.message ?? "";
+      expect(message).toContain("Possible match, not proven to be this ticket: journal 901 (carries its ticket or basket number;");
+      expect(message).not.toContain("Do not book it again");
+      expect(message).not.toMatch(/attach/i);
+      expect(message).toContain("company_paid_ticket_confirmed=true");
+    });
+
+    it("a ticket a journal already books is named there and not advised to be booked", async () => {
+      const legs = [
+        { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 124, base_amount: 124 },
+        { accounts_id: 5230, type: "D", amount: 124, base_amount: 124 },
+      ];
+      const booked = { id: 901, title: "ACME pilet 2603209999", effective_date: "2026-03-20", registered: true, operation_type: "TRANSACTION",
+        clients_id: 4242, cl_currencies_id: "EUR", postings: legs };
+      const { path, api, ops } = ticketSetup([], [booked]);
+      api.journals.listAllWithPostings.mockResolvedValue([booked]);
       const preview = await ops.prepare({ source: { file_path: path } });
       if (!preview.ok) throw new Error(preview.error.code);
       const message = preview.value.blockers.find(entry => entry.code === "travel_ticket_payer_unproven")?.message ?? "";
