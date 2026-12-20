@@ -904,7 +904,7 @@ describe("compute_client_debt tool", () => {
     balance_type: "C",
   };
 
-  function setupClientDebtFixture() {
+  function setupClientDebtFixture(account: typeof CLIENT_DEBT_ACCOUNT | null = CLIENT_DEBT_ACCOUNT) {
     const api = makeApi([
       journal({
         id: 1,
@@ -916,7 +916,7 @@ describe("compute_client_debt tool", () => {
         clients_id: CLIENT_ID,
         postings: [posting(ACCOUNT_ID, "D", 30)],
       }),
-    ], CLIENT_DEBT_ACCOUNT);
+    ], account);
     const server = {} as Parameters<typeof registerAccountBalanceTools>[0];
     registerAccountBalanceTools(
       server,
@@ -942,6 +942,12 @@ describe("compute_client_debt tool", () => {
       listAllWithPostings: fixture.listAllWithPostings,
     };
   }
+
+  it("warns when an unknown chart account contributes nothing to net position", async () => {
+    const { handler } = setupClientDebtFixture(null);
+    const result = await handler({ clients_id: CLIENT_ID, account_ids: "9999" });
+    expect(result.content[0]!.text).toContain("excluded from net_position: 9999");
+  });
 
   it("preserves client debt totals and cache metadata", async () => {
     const { data, listAllWithPostings } = await invokeClientDebtHandler();

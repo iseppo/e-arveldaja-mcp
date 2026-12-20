@@ -227,7 +227,7 @@ export function registerBankReconciliationTools(
         "Inter-account only, opt-in: bind each proposed mirror deletion (a PROJECT row already journalized from the other account side) into the dry-run plan; execute deletes only rows still matching the reviewed identity. Resend the same value at execute."
       ),
       keep_side: z.enum(["outgoing", "incoming"]).optional().describe(
-        "Inter-account only: which leg of a matched transfer pair is confirmed (the other is deleted). Default outgoing. incoming requires a checksum-verified incoming CAMT marker on that leg, else the pair goes to ambiguous_pairs (direction_unresolved). Resend the same value at execute."
+        "Confirms this leg and deletes the other. Default outgoing regardless of import order. Choose incoming only on request with a verified incoming CAMT marker, else direction_unresolved. Repeat at execute."
       ),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for execute=true."),
     },
@@ -261,7 +261,7 @@ export function registerBankReconciliationTools(
   );
 
   registerTool(server, "reconcile_bank_transactions",
-    "Merged bank reconciliation entry point. Use mode='suggest' for invoice-match suggestions, mode='dry_run_auto_confirm' or mode='execute_auto_confirm' for exact invoice matches (confidence >= 90, or the ref_number_exact rule: the reference of exactly one open unpaid EUR invoice + the exact EUR amount + a proven direction matching the invoice kind, or the document_reference_exact rule: payment text naming exactly one open unpaid EUR purchase invoice by its number or order number + the exact amount + a verified outgoing CAMT direction, or the payment_text_invoice_number rule: payment text naming by its number the payee's one open EUR invoice for the exact amount + a verified direction, the bank reference naming no other unpaid invoice, or the foreign_amount_exact rule: an owner-reviewed Wise foreign amount equal to the payee's one open unpaid foreign-currency purchase invoice, confirmed at the invoice's EUR base plus an exchange gain/loss row to the FX account; such rows keep their lower confidence and carry auto_confirm_rule), mode='inter_account_dry_run' for own-account transfer detection, and mode='execute_inter_account' (REQUIRES the plan_handle from the dry run) to reconcile the reviewed inter-account transfers.",
+    "Invoice matching: suggest, then dry_run_auto_confirm. Review warnings and auto_confirm_rule (exact reference, purchase invoice document, payment text or owner-reviewed Wise FX with possible gain/loss). For own transfers use inter_account_dry_run. Verify both EUR bases before pairing foreign legs. Only after explicit approval use execute_auto_confirm or execute_inter_account with the reviewed plan_handle.",
     {
       mode: z.enum(["suggest", "dry_run_auto_confirm", "execute_auto_confirm", "inter_account_dry_run", "execute_inter_account"])
         .optional()
@@ -276,7 +276,7 @@ export function registerBankReconciliationTools(
         "Inter-account only, opt-in: bind each proposed mirror deletion (a PROJECT row already journalized from the other account side) into the dry-run plan; execute deletes only rows still matching the reviewed identity. Resend the same value at execute."
       ),
       keep_side: z.enum(["outgoing", "incoming"]).optional().describe(
-        "Inter-account only: which leg of a matched transfer pair is confirmed (the other is deleted). Default outgoing. incoming requires a checksum-verified incoming CAMT marker on that leg, else the pair goes to ambiguous_pairs (direction_unresolved). Resend the same value at execute."
+        "Confirms this leg and deletes the other. Default outgoing regardless of import order. Choose incoming only on request with a verified incoming CAMT marker, else direction_unresolved. Repeat at execute."
       ),
       block_on_duplicate: z.boolean().optional().describe(
         "For the invoice-matching modes (suggest / dry_run_auto_confirm / execute_auto_confirm): refuse (or, in suggest, flag) an exact match whose cash movement appears already booked by another journal. Default false = advisory only."

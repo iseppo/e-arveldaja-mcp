@@ -3,6 +3,23 @@ import { applyListView, BRIEF_FIELDS } from "./list-views.js";
 import { toMcpJson } from "./mcp-json.js";
 
 describe("applyListView", () => {
+  it("shows only confirmed, active payroll references and flags salary drafts conditionally", () => {
+    const link = { relation_table: "salary_payments", relation_id: 32, journals_title: "private" };
+    const rows = [
+      { status: "CONFIRMED", items: [link, { ...link, is_deleted: true, relation_id: 33 }] },
+      { status: "PROJECT", description: "Töötasu", items: [link] },
+      { status: "CONFIRMED", items: [{ ...link, is_deleted: true }] },
+      { status: "PROJECT", bank_account_name: "Palk OÜ" },
+      { status: "PROJECT", description: "WISE:TRANSFER-1 Salary [source_direction=IN]" },
+    ];
+    const brief = applyListView("transaction", rows, "brief");
+    expect(brief[0]).toMatchObject({ salary_payments_ids: [32] });
+    expect(JSON.stringify(brief)).not.toContain("private");
+    expect(brief[1]).toHaveProperty("payroll_hint", expect.stringContaining("Väljamaksete arvestus"));
+    for (const row of brief.slice(1)) expect(row).not.toHaveProperty("salary_payments_ids");
+    for (const row of brief.slice(2)) expect(row).not.toHaveProperty("payroll_hint");
+  });
+
   it("brief transactions show the marker-proven direction instead of the read-back type (always C)", () => {
     const items = [
       { id: 1, type: "C", status: "CONFIRMED", amount: 10, description: "WISE:TRANSFER-1 Näidis [source_direction=IN]" },

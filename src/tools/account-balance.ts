@@ -600,7 +600,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
   );
 
   registerTool(server, "compute_client_debt",
-    "Compute net position against a client across selected accounts. Entries are attributed by the journal header client, so offsetting postings under other clients are excluded — the result is not proof of personal debt when other clients share the account.",
+    "Net by journal header client on selected accounts only. Other clients and missing headers are excluded. Verify the chart and borrower dimension for loans. For advances check supplier journals against the contract. Zero alone proves no settlement.",
     {
       clients_id: coerceId.describe("Client ID"),
       account_ids: z.string().optional().describe(`Comma-separated account IDs to check (default: ${DEFAULT_DEBT_CHECK_ACCOUNTS.join(",")})`),
@@ -662,6 +662,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
       const openingAppliedToClient = opening !== null && opening.journal.clients_id === clients_id &&
         opening.journal.registered && !opening.journal.is_deleted && opening.journal.postings.some(p => !p.is_deleted);
       const openingBalanceWarnings = clientScopedOpeningBalanceWarnings([], opening, clients_id);
+      const unresolved = results.filter(row => row.balance_type !== "C" && row.balance_type !== "D");
       const scopeWarnings = partialAccounts.length > 0
         ? [
             `Accounts ${partialAccounts.join(", ")} also carry entries under other header clients. This figure filters by the journal header client only: ` +
@@ -689,7 +690,9 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
             balance_scope: opening !== null
               ? openingAppliedToClient ? "client_scoped_includes_opening_balance" : "client_scoped_excludes_opening_balance"
               : "journal_header_client",
-            warnings: [...scopeWarnings, ...openingBalanceWarnings],
+            warnings: [...scopeWarnings, ...openingBalanceWarnings, ...(unresolved.length ? [
+              `Accounts without a known balance type excluded from net_position: ${unresolved.map(row => row.account_id).join(", ")}. Verify the chart and journal postings before inferring a balance.`,
+            ] : [])],
             ...cacheClearMetadata(cacheClear),
           }),
         }],

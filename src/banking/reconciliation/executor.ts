@@ -627,10 +627,10 @@ export async function runSuggestMatches(
         manualReviewNotes.push(
           `Payer client ${tx.clients_id} differs from the matched ${bestMatch.type}'s client ${bestMatch.clients_id}; `
           + "confirming as-is files the receipt in the payer's sub-ledger. "
-          + "Confirm with reassign_client_to_invoice: true or match manually.");
+          + "Ask on whose behalf the payer paid. Only after verification and approval, confirm with reassign_client_to_invoice: true or match manually.");
       }
       if (bestMatch.partially_paid_warning) {
-        manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming.");
+        manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming. Ask how to allocate pending payments. They do not reduce the booked balance.");
       }
       if (referencedOthers.length > 0) {
         const stateText = (invoice: SaleInvoice | PurchaseInvoice) => {

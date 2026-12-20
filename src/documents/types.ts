@@ -64,6 +64,8 @@ export interface AccountingDocumentBookingFields {
 
 export interface PrepareAccountingDocumentInput {
   readonly source: FileInputSource;
+  /** Request document evidence for extraction only. Never part of a booking. */
+  readonly includeSourceText?: boolean;
   /** ADDITIVE (guided façade): an immutable snapshot captured ONCE upstream
    * under the receipt_input operation. When present it is threaded by identity
    * so the op does not read the source a second time. */
@@ -99,6 +101,8 @@ export interface DocumentVatValidation {
 }
 
 export interface AccountingDocumentPreview {
+  /** Optional untrusted parser output. The presenter must cap and sandbox it. */
+  readonly sourceText?: string;
   readonly extraction: DocumentExtraction;
   readonly vatValidation: DocumentVatValidation;
   /** Three-way supplier resolution — resolved (unique) / ambiguous / not_found. */

@@ -412,6 +412,61 @@ describe("recommend_workflow", () => {
     return parseMcpResponse(result.content[0]!.text) as RecommendPayload;
   }
 
+  it.each(["guided", "guided-sales"] as const)("finds possible salary drafts before classifying on %s", async profile => {
+    const result = await callOnProfile(profile, { goal: "Kontrolli palgaarvestuse jääki" });
+    expect(result.recommended_workflow).toMatchObject({
+      prompt: "classify-unmatched", default_mode: "read_only",
+      summary: expect.stringContaining("Väljamaksete arvestus"),
+    });
+    expect(result.next_actions).toMatchObject([
+      { tool: "search_accounting_records", args: { entity: "transactions", status: "PROJECT" } },
+      { tool: "classify_bank_transactions", args: { mode: "classify", accounts_dimensions_id: expect.any(String) } },
+    ]);
+    expect(result).toMatchObject({ alternatives: [], workflow: { recommended_next_action: { approval_required: false } } });
+    expect(JSON.stringify(result)).not.toContain("analyze_unconfirmed_transactions");
+  });
+
+  it.each(["standard", "custom", "full"] as const)("checks payroll evidence without applying classifications on %s", async profile => {
+    const result = await callOnProfile(profile, { goal: "salary payment from last month" });
+    expect(result.next_actions).toMatchObject([{ tool: "analyze_unconfirmed_transactions", args: {} }]);
+    expect(result.recommended_workflow.default_mode).toBe("read_only");
+    expect(result.recommended_workflow.summary).toContain("owner_sentence_et");
+    expect(JSON.stringify(result)).not.toContain("search_accounting_records");
+  });
+
+  it.each(["guided", "standard"] as const)("checks depreciation against the asset on %s", async profile => {
+    const result = await callOnProfile(profile, { goal: "Kontrolli põhivara amortisatsiooni" });
+    expect(result.recommended_workflow.default_mode).toBe("read_only");
+    expect(result.recommended_workflow.summary).toContain("acquisition");
+    expect(result.next_actions).toMatchObject([profile === "guided"
+      ? { tool: "search_accounting_records", args: { entity: "journals" } }
+      : { tool: "list_journals", args: { registered: true } }]);
+  });
+
+  it.each(["standard", "guided"] as const)("checks existing payroll links beyond drafts on %s", async profile => {
+    const result = await callOnProfile(profile, { goal: "Kas töötasu on palgaarvestuses juba seotud?" });
+    expect(result.next_actions[0]?.tool).toBe(profile === "standard" ? "list_transactions" : "search_accounting_records");
+    expect(result.next_actions[0]?.args).toEqual(profile === "standard" ? { view: "full" } : { entity: "transactions", view: "full" });
+  });
+
+  it("preserves Wise review and import when salary is mentioned", async () => {
+    const review = await callOnProfile("guided", { goal: "Show my Wise salary payments without a file" });
+    expect(review.recommended_workflow.prompt_arguments).toEqual({ source: "wise_mcp" });
+    const csv = await callOnProfile("guided", { goal: "Import Wise CSV with payroll" });
+    expect(csv.recommended_workflow.id).toBe("import-wise");
+  });
+
+  it("does not treat a supplier name alone as a salary request", async () => {
+    const result = await callOnProfile("guided", { goal: "book supplier invoice from Palk OÜ" });
+    expect(result.recommended_workflow.id).toBe("book-invoice");
+  });
+
+  it("omits alternatives for concise replies and unrelated workflows for a single match", async () => {
+    expect(await callOnProfile("guided", { goal: "import bank statement CAMT file", interaction_style: "concise" }))
+      .toMatchObject({ alternatives: [] });
+    expect(await callOnProfile("guided", { goal: "camt" })).toMatchObject({ alternatives: [] });
+  });
+
   it.each(["Draft verified Wise payments without a CSV", "Koosta Wise MCP kaudu mustandid",
     "Prepare Wise drafts", "Koosta Wise'i mustandid"])("routes explicit Wise drafts for %s", async goal => {
     const result = await callOnProfile("guided", { goal });

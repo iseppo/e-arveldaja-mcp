@@ -1,5 +1,29 @@
 import { z } from "zod";
 import { bankTransactionDirection } from "./bank-transaction-direction.js";
+import { salaryPaymentEvidence } from "./banking/salary-payment.js";
+import type { Transaction } from "./types/api.js";
+
+/** Brief bank rows can show positive evidence only. A list can omit allocations. */
+export interface BriefTransactionHints {
+  salary_payments_ids?: number[];
+  payroll_hint?: string;
+}
+
+function payrollHints(row: Partial<Transaction>, direction: unknown): BriefTransactionHints {
+  if (row.is_deleted) return {};
+  if (row.status === "CONFIRMED" && Array.isArray(row.items)) {
+    const ids = row.items.flatMap(item => {
+      if (!item || item.relation_table !== "salary_payments" || ("is_deleted" in item && item.is_deleted)) return [];
+      const id = item.relation_id;
+      return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? [id] : [];
+    });
+    if (ids.length) return { salary_payments_ids: ids };
+  }
+  if (row.status === "PROJECT" && direction !== "incoming" && salaryPaymentEvidence(row).explicitSalary) {
+    return { payroll_hint: "Check payee and calculation. For salary keep the draft and link in Personal → Väljamaksete arvestus. Never delete or post salary directly to the liability." };
+  }
+  return {};
+}
 
 /**
  * Field whitelists for list_* responses. Brief view returns the fields an
@@ -88,7 +112,9 @@ export function applyListView<T>(
     // brief view shows the direction a signed CAMT/Wise marker proves instead:
     // incoming, outgoing, or unknown.
     if (entity === "transaction") {
-      brief.direction = bankTransactionDirection(item as { description?: string | null });
+      const transaction = item as Partial<Transaction>;
+      brief.direction = bankTransactionDirection(transaction);
+      Object.assign(brief, payrollHints(transaction, brief.direction));
     }
     return brief;
   });

@@ -728,6 +728,21 @@ describe("pdf workflow tools", () => {
     );
   });
 
+  it("rejects numeric VAT dropdowns with a field correction and distinguishes validation from approval", async () => {
+    const { handler } = setupPdfWorkflowTool("validate_invoice_data");
+    const validate = async (rate: number | string) => {
+      const result = await handler({
+        total_net: 100, total_vat: 0, total_gross: 100,
+        items: [{ total_net_price: 100, vat_rate_dropdown: rate }],
+      });
+      return parseToolPayload<ValidateInvoiceDataPayload>(result.content[0]!.text);
+    };
+    expect(await validate(0)).toMatchObject({
+      valid: false, errors: [expect.stringContaining("Item 1: vat_rate_dropdown must be a string")],
+    });
+    expect(await validate("0")).toMatchObject({ valid: true, note: expect.stringContaining("explicit approval") });
+  });
+
   it("warns when a standard VAT rate does not match the invoice date", async () => {
     const { handler } = setupPdfWorkflowTool("validate_invoice_data");
 

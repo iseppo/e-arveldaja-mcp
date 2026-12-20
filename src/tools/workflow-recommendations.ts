@@ -449,6 +449,51 @@ const WISE_DRAFTS: WorkflowGuide = {
   risk_policy: { default_mode: "dry_run", interrupt_when: ["missing independent verification", "ledger conflict", "missing final approval"] },
 };
 
+// Goal-only checks share an existing prompt. Keep unrelated import and booking
+// suggestions out of these read-only lookups, including their alternatives.
+function ledgerReview(goal: string, hasTool: PromptToolAvailability): WorkflowGuide | undefined {
+  const words = " " + goal.replace(/[^\p{L}\p{N}]+/gu, " ") + " ";
+  if (/ (?:wise(?:mcp|i|is|ist)?|lightyear\p{L}*|csv|camt|xml|pdf|invoices?|arve[dt]?|import\p{L}*|impordi\p{L}*|closing|month end|year end|sulge\p{L}*) /u.test(words)) return;
+  // A supplier's legal name alone is not evidence that a row pays salary.
+  const narrative = words.replace(/ (?:palk|palga|töötasu|salary|payroll) (?:oü|ltd)(?= )/g, " ");
+  if (/ (?:payroll|salary|salaries|wages?|palgaarvest\p{L}*|palgamakse\p{L}*|palgajää\p{L}*|palk|palga|töötasu\p{L}*) /u.test(narrative)) {
+    const checkLinks = / (?:seotud|seos\p{L}*|juba|linked|already|confirmed|kinnitatud) /u.test(narrative);
+    const next_actions = checkLinks ? [{
+      tool: hasTool("list_transactions") ? "list_transactions" : "search_accounting_records",
+      args: hasTool("list_transactions") ? { view: "full" } : { entity: "transactions", view: "full" },
+      why: "Check confirmed allocations and pending drafts separately. Verify missing allocations in transaction detail.",
+    }] : hasTool("analyze_unconfirmed_transactions") ? [{
+      tool: "analyze_unconfirmed_transactions", args: {}, why: "Check draft IDs and payroll guidance.",
+    }] : [{
+      tool: "search_accounting_records", args: { entity: "transactions", status: "PROJECT" },
+      why: "Find the draft ID, payee and bank dimension.",
+    }, {
+      tool: "classify_bank_transactions", args: { mode: "classify", accounts_dimensions_id: "<draft bank dimension id>" },
+      why: "Check payroll guidance for that draft.",
+    }];
+    return {
+      id: "payroll-review", prompt: "classify-unmatched", title: "Check salary payments",
+      summary: "Verify existing links in transaction items (salary_payments). Missing list items prove nothing. Show owner_sentence_et when present. Verify amount or history hints with the owner. Keep salary drafts for linking in Personal → Väljamaksete arvestus. Never post or delete them.",
+      when_to_use: ["salary payments and remainders"], required_inputs: [],
+      primary_tools: next_actions.map(action => action.tool), next_actions,
+      risk_policy: { default_mode: "read_only", interrupt_when: ["unclear payee or payment purpose"] }, keywords: [],
+    };
+  }
+  if (/ (?:depreciation|amorti[sz]ation|amortisatsioon\p{L}*|\p{L}*kulum) /u.test(words)) {
+    const lookup = hasTool("list_journals")
+      ? { tool: "list_journals", args: { registered: true } }
+      : { tool: "search_accounting_records", args: { entity: "journals" } };
+    return {
+      id: "depreciation-review", prompt: "month-end-close", title: "Check depreciation",
+      summary: "Verify the asset against its acquisition or ledger account. Check registered postings for the period before concluding whether depreciation is booked.",
+      when_to_use: ["asset depreciation"], required_inputs: ["asset and period"],
+      primary_tools: [lookup.tool, hasTool("get_journal") ? "get_journal" : "inspect_accounting_record"],
+      next_actions: [{ ...lookup, why: "Check journal pages, including earlier periods for the acquisition." }],
+      risk_policy: { default_mode: "read_only", interrupt_when: ["unclear asset or period"] }, keywords: [],
+    };
+  }
+}
+
 function withoutNegatedFiles(words: string): string {
   return words
     .replace(/ (?:without|no)(?: using| downloading)?(?: an?)?(?: wise| lightyear)? (?:csv(?: file| export)?|file|export|statement)(?= )/g, " ")
@@ -595,7 +640,10 @@ export function registerWorkflowRecommendationTools(
       const draftWise = reviewWise && /(?:^|\s)(?:drafts?|mustand\p{L}*)(?:[^\p{L}]|$)/u.test(normalizedGoal) &&
         /(?:^|\s)(?:prepare|create|make|draft|koosta|loo|valmista)\s/.test(normalizedGoal) &&
         !/(?:^|\s)(?:no|never|don['’]t|do not|without drafts|ära|mitte|ilma mustanditeta)(?:\s|$)/u.test(normalizedGoal);
-      const ranked = reviewWise ? [{ workflow: draftWise ? WISE_DRAFTS : WISE_REVIEW, score: 1 }] : visibleWorkflows
+      const lookup = reviewWise ? undefined : ledgerReview(normalizedGoal, hasTool);
+      const direct = reviewWise ? (draftWise ? WISE_DRAFTS : WISE_REVIEW)
+        : lookup && surfaceWorkflow(lookup, enabledPrompts, hasTool, surface.toolProfile);
+      const ranked = direct ? [{ workflow: direct, score: 1 }] : visibleWorkflows
         .map(workflow => ({ workflow, score: scoreWorkflow(workflow, normalizedGoal) }))
         .sort((a, b) => b.score - a.score || a.workflow.id.localeCompare(b.workflow.id));
 
@@ -649,7 +697,8 @@ export function registerWorkflowRecommendationTools(
           ...(risk_tolerance !== undefined ? { risk_tolerance } : {}),
           recommended_workflow: compactWorkflow(best),
           risk_policy: best.risk_policy,
-          alternatives: ranked.slice(1, 4).map(entry => compactWorkflow(entry.workflow)),
+          alternatives: resolvedInteractionStyle === "concise" ? [] :
+            ranked.slice(1, 4).filter(entry => entry.score > 0).map(entry => compactWorkflow(entry.workflow)),
           workflow: buildWorkflowEnvelope({
             summary: `Recommended ${best.title}: ${best.summary}`,
             recommended_step: best.next_actions[0],

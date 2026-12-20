@@ -147,6 +147,7 @@ describe("manage_sale_invoice façade", () => {
       expect(clientCreate).not.toHaveBeenCalled();
       const executed = parse(await handler({ mode: "execute", action: "create", plan_handle: prepared.plan_handle, payload }));
       expect(executed.mutation_occurred).toBe(true);
+      expect(executed.next_step).toContain("id=result.created_object_id");
       expect(clientCreate).toHaveBeenCalledTimes(1);
       expect(create).toHaveBeenCalledTimes(1);
       expect((create.mock.calls[0]![0] as Record<string, unknown>).clients_id).toBe(77);
