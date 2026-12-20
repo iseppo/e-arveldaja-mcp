@@ -255,3 +255,28 @@ describe("manage_sale_invoice confirm after a failed edit (GEAR N01)", () => {
     expect(confirm).not.toHaveBeenCalled();
   });
 });
+
+describe("manage_sale_invoice update refused before its operation runs (Astra review of a4e88177, F1)", () => {
+  it.each([
+    ["payload is the JSON string \"[]\"", { payload: "[]" }],
+    ["release_indeterminate on execute", { payload: { notes: "new text" }, release_indeterminate: "marker" }],
+  ])("%s: the confirm reviewed before it registers nothing until a fresh confirm preview", async (_label, extra) => {
+    const confirm = vi.fn().mockResolvedValue({});
+    const update = vi.fn().mockResolvedValue({});
+    const handler = setup(makeApi({ confirm, update, get: vi.fn(async (id: number) => ({ id, status: "PROJECT", items: [] })) }));
+    const payload = { notes: "new text" };
+    const pu = parse(await handler({ mode: "prepare", action: "update", id: 5, payload }));
+    const pc = parse(await handler({ mode: "prepare", action: "confirm", id: 5 }));
+    await handler({ mode: "execute", action: "update", id: 5, plan_handle: pu.plan_handle, ...extra }).then(
+      result => expect(result.isError).toBe(true), (error: unknown) => expect(error).toBeInstanceOf(Error));
+    expect(update).not.toHaveBeenCalled();
+    const refused = await handler({ mode: "execute", action: "confirm", id: 5, plan_handle: pc.plan_handle });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]!.text).toContain("sale_invoice_edit_not_applied");
+    expect(confirm).not.toHaveBeenCalled();
+    const fresh = parse(await handler({ mode: "prepare", action: "confirm", id: 5 }));
+    const confirmed = await handler({ mode: "execute", action: "confirm", id: 5, plan_handle: fresh.plan_handle });
+    expect(confirmed.isError).toBeUndefined();
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
+  });
+});

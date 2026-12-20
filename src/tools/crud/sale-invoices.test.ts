@@ -34,7 +34,7 @@ const withVat = (extra: Partial<SaleInvoice> = {}) => draft({
   ...extra,
 });
 
-function harness(reads: Array<SaleInvoice | Error>, vatNumber: string | null = VAT_NUMBER) {
+function harness(reads: Array<SaleInvoice | Error>, vatNumber: string | null = VAT_NUMBER, runtime = createTestRuntimeSafetyContext()) {
   const queue = [...reads];
   const api = {
     readonly: {
@@ -54,11 +54,12 @@ function harness(reads: Array<SaleInvoice | Error>, vatNumber: string | null = V
       create: vi.fn().mockResolvedValue({ code: 200, messages: [], created_object_id: 7 }),
       update: vi.fn().mockResolvedValue({ code: 200, messages: ["Invoice saved."] }),
       confirm: vi.fn().mockResolvedValue({ code: 200, messages: [] }),
+      invalidate: vi.fn().mockResolvedValue({ code: 200, messages: [] }),
       getSystemPdf: vi.fn(),
     },
   };
   const server = { registerTool: vi.fn() };
-  registerSaleInvoiceTools(server as never, api as never, createTestRuntimeSafetyContext());
+  registerSaleInvoiceTools(server as never, api as never, runtime);
   const tool = (name: string) => {
     const call = server.registerTool.mock.calls.find(([registered]) => registered === name)!;
     return { description: (call[1] as { description: string }).description, handler: call[2] as Handler };
@@ -445,5 +446,102 @@ describe("sale invoice confirm after an edit (GEAR N01, live 2026-12)", () => {
     const { api, tool } = harness([draft(), draft({ status: "CONFIRMED" })]);
     expect(await confirmBody(tool)).toMatchObject({ ok: true, action: "confirmed" });
     expect(api.saleInvoices.confirm).toHaveBeenCalledExactlyOnceWith(7);
+  });
+});
+
+describe("sale invoice confirm hold: scope, admission and release (Astra review of a4e88177)", () => {
+  const longTitle = "x".repeat(201);
+  const failEdit = (tool: ReturnType<typeof harness>["tool"]) =>
+    tool("update_sale_invoice").handler({ id: 7, data: { items: [{ products_id: 5, custom_title: longTitle, amount: 1 }] } });
+  const confirmCategory = async (tool: ReturnType<typeof harness>["tool"]) =>
+    parseToolPayload<ErrorPayload & SaleInvoiceWritePayload>((await tool("confirm_sale_invoice").handler({ id: 7 })).content[0]!.text);
+  const company = (fingerprint: string, vatNumber: string | null, verified: string | null = null) =>
+    harness([draft()], vatNumber, createTestRuntimeSafetyContext({ scope: { connectionFingerprint: fingerprint, verifiedCompanyIdentity: verified } }));
+
+  it("F2: another company's read or edit of the same invoice id neither releases nor sets the hold", async () => {
+    const a = company("fp-a", "EE100000001");
+    const b = company("fp-b", "EE100000002");
+    await failEdit(a.tool);
+    await b.tool("get_sale_invoice").handler({ id: 7 });
+    await b.tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } });
+    expect((await confirmCategory(a.tool)).category).toBe("sale_invoice_edit_not_applied");
+    expect(a.api.saleInvoices.confirm).not.toHaveBeenCalled();
+    // A's failure does not block B's own invoice 7.
+    expect(await confirmCategory(b.tool)).toMatchObject({ ok: true, action: "confirmed" });
+  });
+
+  it("F2: a connection whose ledger identity is unknown never releases another connection's hold", async () => {
+    const a = company("fp-a", "EE100000001");
+    const unknown = company("fp-x", null, null);
+    await failEdit(a.tool);
+    await unknown.tool("get_sale_invoice").handler({ id: 7 });
+    expect((await confirmCategory(a.tool)).category).toBe("sale_invoice_edit_not_applied");
+  });
+
+  it("F2: a second API key of the same ledger is held too, and its fresh read releases the hold", async () => {
+    const a = company("fp-a", "EE100000001");
+    const a2 = company("fp-a2", "EE100000001");
+    await failEdit(a.tool);
+    expect((await confirmCategory(a2.tool)).category).toBe("sale_invoice_edit_not_applied");
+    expect(a2.api.saleInvoices.confirm).not.toHaveBeenCalled();
+    await a2.tool("get_sale_invoice").handler({ id: 7 });
+    expect(await confirmCategory(a.tool)).toMatchObject({ ok: true, action: "confirmed" });
+  });
+
+  it("F3: a confirm requested during a hold is refused at once, even if a later read releases the hold while it would have waited", async () => {
+    const { api, tool } = harness([draft()]);
+    await failEdit(tool);
+    let finishInvalidate!: (value: unknown) => void;
+    api.saleInvoices.invalidate.mockImplementationOnce(() => new Promise(resolve => { finishInvalidate = resolve; }));
+    const invalidating = tool("invalidate_sale_invoice").handler({ id: 7 });
+    const confirming = tool("confirm_sale_invoice").handler({ id: 7 });
+    await tool("get_sale_invoice").handler({ id: 7 });
+    finishInvalidate({ code: 200, messages: [] });
+    await invalidating;
+    expect(parseToolPayload<ErrorPayload>((await confirming).content[0]!.text).category).toBe("sale_invoice_edit_not_applied");
+    expect(api.saleInvoices.confirm).not.toHaveBeenCalled();
+  });
+
+  it("F3: a hold released by a read after the confirm was requested refuses that confirm (release time)", async () => {
+    const a = company("fp-a", "EE100000001");
+    const a2 = company("fp-a2", "EE100000001");
+    await failEdit(a.tool);
+    let finishInvalidate!: (value: unknown) => void;
+    a.api.saleInvoices.invalidate.mockImplementationOnce(() => new Promise(resolve => { finishInvalidate = resolve; }));
+    const invalidating = a.tool("invalidate_sale_invoice").handler({ id: 7 });
+    // a2's admission sees no hold of its own connection; it waits for the lock.
+    const confirming = a2.tool("confirm_sale_invoice").handler({ id: 7 });
+    await a2.tool("get_sale_invoice").handler({ id: 7 });
+    finishInvalidate({ code: 200, messages: [] });
+    await invalidating;
+    expect(parseToolPayload<ErrorPayload>((await confirming).content[0]!.text).category).toBe("sale_invoice_edit_unreviewed");
+    expect(a2.api.saleInvoices.confirm).not.toHaveBeenCalled();
+    expect(await confirmCategory(a2.tool)).toMatchObject({ ok: true, action: "confirmed" });
+  });
+
+  it.each([
+    ["another invoice's id", { ...draft(), id: 8 }],
+    ["no id", (({ id: _id, ...rest }) => rest)(draft())],
+    ["a confirmed invoice", draft({ status: "CONFIRMED" })],
+  ])("F4: a read answering with %s does not release the hold", async (_label, answer) => {
+    const { api, tool } = harness([draft()]);
+    await failEdit(tool);
+    api.saleInvoices.get.mockResolvedValueOnce(answer as SaleInvoice);
+    await tool("get_sale_invoice").handler({ id: 7 });
+    expect((await confirmCategory(tool)).category).toBe("sale_invoice_edit_not_applied");
+    expect(api.saleInvoices.confirm).not.toHaveBeenCalled();
+  });
+
+  it("confirm first: an update requested while the confirm is still running refuses the confirm before registration", async () => {
+    const { api, tool } = harness([draft()]);
+    let finishRead!: (value: SaleInvoice) => void;
+    api.saleInvoices.get.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    const confirming = tool("confirm_sale_invoice").handler({ id: 7 });
+    await vi.waitFor(() => expect(api.saleInvoices.get).toHaveBeenCalled());
+    const updating = tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } });
+    finishRead(draft());
+    expect(parseToolPayload<ErrorPayload>((await confirming).content[0]!.text).category).toBe("sale_invoice_edit_pending");
+    expect(api.saleInvoices.confirm).not.toHaveBeenCalled();
+    expect((await updating).isError).toBeUndefined();
   });
 });

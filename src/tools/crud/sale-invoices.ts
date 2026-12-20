@@ -4,16 +4,16 @@ import type { CreateSaleInvoiceRequest } from "../../types/mutations.js";
 import type { PlanRecord } from "../../plan-store.js";
 import { withSaleInvoiceLock } from "../../sales/invoice-lock.js";
 import {
-  noteSaleInvoiceRead,
+  releaseSaleInvoiceHold,
+  runTrackedSaleInvoiceEdit,
+  saleInvoiceConfirmAdmissionRefusal,
   saleInvoiceConfirmRefusal,
+  saleInvoiceConnectionScope,
   saleInvoiceDraftFingerprint,
   saleInvoiceEditClock,
+  saleInvoiceEditScope,
   saleInvoiceHasUnappliedEdit,
-  settleSaleInvoiceEdit,
-  type SaleInvoiceEditOutcome,
 } from "../../sales/invoice-edit-state.js";
-import { classifyMutationFailure } from "../../mutation-outcome.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../../mcp-compat.js";
@@ -239,25 +239,7 @@ export function isSaleInvoiceNotConfirmedError(error: unknown): boolean {
 
 const NO_PARALLEL_UPDATE_CONFIRM =
   "Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed).";
-
-/**
- * Run one update_sale_invoice under the invoice lock and record whether it
- * applied: a refusal, rejection or unknown outcome holds later confirms
- * (see src/sales/invoice-edit-state.ts).
- */
-async function trackedSaleInvoiceEdit(id: number, run: () => Promise<CallToolResult>): Promise<CallToolResult> {
-  let outcome: SaleInvoiceEditOutcome = "unknown";
-  try {
-    const result = await run();
-    outcome = result.isError ? "failed" : "applied";
-    return result;
-  } catch (error) {
-    outcome = classifyMutationFailure(error) === "indeterminate" ? "unknown" : "failed";
-    throw error;
-  } finally {
-    settleSaleInvoiceEdit(id, outcome);
-  }
-}
+const REREAD_DIRECT = "Re-read the invoice with get_sale_invoice";
 
 export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, runtime?: RuntimeSafetyContext): void {
   // =====================
@@ -279,11 +261,11 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
   });
 
   registerTool(server, "get_sale_invoice", "Get a sales invoice by ID (includes items, deliveries)", idParam.shape, { ...readOnly, title: "Get Sale Invoice" }, async ({ id }) => {
-    // After an edit that did not apply, read live: this read releases the confirm hold.
+    // After an edit that did not apply, read live: a PROJECT draft releases the confirm hold.
     if (saleInvoiceHasUnappliedEdit(id)) api.saleInvoices.invalidateItemCache(id);
     const readStartedAt = saleInvoiceEditClock();
     const result = await api.saleInvoices.get(id);
-    noteSaleInvoiceRead(id, readStartedAt, result);
+    if (saleInvoiceHasUnappliedEdit(id)) releaseSaleInvoiceHold(id, await saleInvoiceEditScope(runtime, api), readStartedAt, result);
     return { content: [{ type: "text", text: toMcpJson(renderExternalEntity("sale_invoice", result)) }] };
   });
 
@@ -375,7 +357,10 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
   registerTool(server, "update_sale_invoice", `Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first. The answer carries vat_check from a fresh readback (e-arveldaja can keep VAT that was asked to be removed) and warns when the payment reference changed. ${NO_PARALLEL_UPDATE_CONFIRM}`, {
     id: coerceId.describe("Invoice ID"),
     data: jsonObjectInput.describe("Object with fields to update. items use the create_sale_invoice item shape (custom_title at most 200 characters; vat_rate 0 = no VAT)."),
-  }, { ...mutate, title: "Update Sale Invoice" }, ({ id, data }) => withSaleInvoiceLock(id, () => trackedSaleInvoiceEdit(id, async () => {
+  }, { ...mutate, title: "Update Sale Invoice" }, ({ id, data }) => runTrackedSaleInvoiceEdit(id, {
+    admission: saleInvoiceConnectionScope(runtime),
+    resolve: () => saleInvoiceEditScope(runtime, api),
+  }, async () => {
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     // Fresh read: the status gate must not act on a cached snapshot.
     api.saleInvoices.invalidateListCache();
@@ -469,7 +454,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
       },
       raw: result,
     });
-  })));
+  }, result => result.isError ? "failed" : "applied"));
 
   registerTool(server, "delete_sale_invoice", "Delete a sales invoice", idParam.shape, { ...destructive, title: "Delete Sale Invoice" }, lifecycleHandler("delete_sale_invoice", "Deleted", "sale_invoice", (id) => withSaleInvoiceLock(id, () => api.saleInvoices.delete(id))));
 
@@ -479,9 +464,9 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
   }, { ...destructive, title: "Confirm Sale Invoice" }, ({ id, expected_draft_fingerprint }) => {
     // Taken before the lock: an edit queued ahead of this confirm settles later.
     const requestedAt = saleInvoiceEditClock();
+    const admitted = saleInvoiceConfirmAdmissionRefusal(id, saleInvoiceConnectionScope(runtime), REREAD_DIRECT);
+    if (admitted) return toolError({ category: admitted.code, error: admitted.message, mutation_occurred: false });
     return withSaleInvoiceLock(id, async () => {
-      const refusal = saleInvoiceConfirmRefusal(id, requestedAt, "Re-read the invoice with get_sale_invoice");
-      if (refusal) return toolError({ category: refusal.code, error: refusal.message, mutation_occurred: false });
       // Fresh read before the confirm: the expected draft check and the reference-change warning.
       const before = await readBackSaleInvoice(api, id);
       if (expected_draft_fingerprint !== undefined) {
@@ -497,6 +482,9 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
           });
         }
       }
+      // Right before registration, in this ledger's scope.
+      const refusal = saleInvoiceConfirmRefusal(id, await saleInvoiceEditScope(runtime, api), requestedAt, REREAD_DIRECT);
+      if (refusal) return toolError({ category: refusal.code, error: refusal.message, mutation_occurred: false });
       let result;
       try { result = await api.saleInvoices.confirm(id); }
       catch (error) { return uncertainLifecycle("confirm_sale_invoice", "sale_invoice", id, error); }

@@ -126,6 +126,16 @@ export function registerManageSaleInvoiceTool(
     },
     { ...batch, title: "Manage Sale Invoice" },
     async (args: ManageArgs) => {
+      // An identifiable update execute is one tracked edit from here on:
+      // a refusal before the operation runs (payload parsing, argument
+      // checks) holds a confirmation prepared earlier like a failed update.
+      if (args.mode === "execute" && args.action === "update" && typeof args.id === "number" && Number.isSafeInteger(args.id) && args.id > 0) {
+        return operations.trackUpdate(args.id, () => handle(args), result => result.isError ? "failed" : "applied");
+      }
+      return handle(args);
+    });
+
+  async function handle(args: ManageArgs) {
       const mode = args.mode ?? "read";
       if (args.unrelated_invoice_ids !== undefined && (!args.release_indeterminate || !Array.isArray(args.unrelated_invoice_ids)
         || !args.unrelated_invoice_ids.length || args.unrelated_invoice_ids.some(id => !Number.isSafeInteger(id) || id < 1 || id === args.adopt_invoice_id)
@@ -209,6 +219,5 @@ export function registerManageSaleInvoiceTool(
         mutation_occurred: true,
       };
       return textResult({ ...executed });
-    },
-  );
+  }
 }
