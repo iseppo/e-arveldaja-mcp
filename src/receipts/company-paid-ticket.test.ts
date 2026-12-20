@@ -22,7 +22,7 @@ const decide = (bankTransactions: Transaction[], overrides: Partial<Parameters<t
 
 describe("companyPaidTicketDecision", () => {
   it("one unmatched outgoing row of the exact amount naming the supplier proves a company payment", () => {
-    expect(decide([row(41)])).toEqual({ kind: "company_paid", evidence: { transaction_id: 41, date: "2026-12-01", amount: 14.4 } });
+    expect(decide([row(41)])).toEqual({ kind: "company_paid", evidence: { transaction_id: 41, date: "2026-12-01", amount: 14.4 }, basis: "supplier_only", references: [] });
     // The counterparty alone (a CAMT row with the full legal name, legal form anywhere) also names it.
     expect(decide([row(41, { description: OUT, bank_account_name: "Näidis Buss Eesti AS" })]).kind).toBe("company_paid");
     // The row's client is the supplier.
@@ -248,7 +248,7 @@ describe("companyPaidTicketDecision: a labelled basket value on the row", () => 
 
   it("41 alone proves 41", () => {
     expect(decide([basketRow("Ostukorvi nr-2603209999")], ticket))
-      .toEqual({ kind: "company_paid", evidence: { transaction_id: 41, date: "2026-03-20", amount: 124 } });
+      .toEqual({ kind: "company_paid", evidence: { transaction_id: 41, date: "2026-03-20", amount: 124 }, basis: "ticket_reference", references: ["2603209999"] });
     expect(decide([basketRow("nr: 2603209999")], ticket).kind).toBe("company_paid");
   });
 

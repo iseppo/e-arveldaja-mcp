@@ -11,6 +11,12 @@
  */
 export const TICKET_NUMBER_LABEL = String.raw`(?:(?:sõidu|bussi|rongi)?pileti?[ \t]*(?:nr|number)|ticket[ \t]*(?:no|nr|number))`;
 
+/**
+ * The separator between a label and its value, one for every reader: an optional dot, then colons, hashes, tabs,
+ * spaces, the reading packet's column mark and any dash ("Order No-123456", "Order No: 123456", "Nr\u2011123456").
+ */
+export const LABEL_VALUE_SEPARATOR = String.raw`\.?[:#\t ¦.\-\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]*`;
+
 /** A basket or order-number label ("Ostukorvi nr", "Basket No", "Tellimuse nr", "Order No"): a bank-link payment names it. */
 export const BASKET_OR_ORDER_LABEL =
   String.raw`(?:ostukorvi[ \t]*(?:nr|number)|basket[ \t]*(?:no|nr|number)|tellimus(?:e[ \t]*(?:nr|number))?|order[ \t]*(?:no|nr|number))`;
@@ -19,12 +25,14 @@ export const BASKET_OR_ORDER_LABEL =
 const TICKET_HEADING_RE = /(?<![\p{L}])(?:sõidu|bussi|rongi)pilet(?:i|id|it|ite)?(?![\p{L}])/iu;
 // Trip lines that need nothing else: the trip summary and the passenger's name.
 const TRIP_SUMMARY_RE = /(?<![\p{L}])(?:reisi[ \t]+kokkuvõte|reisija[ \t]+nimi)(?![\p{L}])/iu;
-// An Estonian ticket-number label (Pileti nr, Pilet nr, Sõidu/Bussi/Rongipileti nr) is a ticket on its own, whatever
-// the document is classified as or called.
+// An Estonian ticket-number label (Pileti nr, Pilet nr, Sõidu/Bussi/Rongipileti nr) needs the payer review on its own,
+// whatever the document is classified as or called, unless the document is clearly a service invoice (below).
 const ESTONIAN_TICKET_LABEL_RE = /(?<![\p{L}])(?:sõidu|bussi|rongi)?pileti?[ \t]*(?:nr|number)(?![\p{L}])/iu;
-// The one narrow exception: an IT support or helpdesk invoice naming its support case "Pileti nr", with no travel
-// context at all. Anything else with an Estonian ticket label is held (a false hold is acceptable, a silent create not).
-const SUPPORT_SERVICE_RE = /(?<![\p{L}])(?:kasutajat(?:ugi|oe)\p{L}*|it[- ]?t(?:ugi|oe)\p{L}*|helpdesk\p{L}*|tugiteenus\p{L}*|pöördumi\p{L}*)/iu;
+// A clear service invoice: an invoice heading and a line billing a maintenance or support service by the hour
+// ("Tööjaama hooldus 1 h"). Its "Pileti nr" is a support case's number.
+const INVOICE_HEADING_RE = /(?<![\p{L}])(?:arve|invoice)(?![\p{L}])/iu;
+const SERVICE_WORD_RE = /(?<![\p{L}])\p{L}*(?:hooldus|kasutajatugi|kasutajatoe|tugiteenus|teenindus|remont|maintenance|support|helpdesk|servicing)\p{L}*(?![\p{L}])/iu;
+const HOURS_RE = /(?<![\p{L}\p{N}])\d+(?:[.,]\d+)?[ \t]*(?:h|t|tund|tundi|tunnid|hour|hours|hr|hrs)\.?(?![\p{L}\p{N}])/iu;
 // The ticket word or the English label ("Pilet", "Ticket No"): also a support case, so it needs travel context.
 const TICKET_WORD_RE = /(?<![\p{L}])(?:pilet|pileti|piletid|ticket|tickets)(?![\p{L}])/iu;
 // Travel context: a departure, arrival, trip or passenger line, a seat with its number, a basket, or from/to lines that
@@ -55,15 +63,44 @@ export function hasTravelContext(text: string): boolean {
   return TRIP_WORD_RE.test(normalized) || SEAT_RE.test(normalized) || BASKET_RE.test(normalized) || hasFromToTrip(normalized);
 }
 
+/** An invoice heading and a line billing a maintenance or support service by the hour. */
+function isHourlyServiceInvoice(text: string): boolean {
+  return INVOICE_HEADING_RE.test(text) && text.split(/\r?\n/).some(line => SERVICE_WORD_RE.test(line) && HOURS_RE.test(line));
+}
+
+/** The one reading of a document's ticket wording: a travel ticket, a ticket label to review, or an ordinary document. */
+export type TravelTicketWordingOutcome = "travel" | "ambiguous" | "ordinary";
+export type TravelTicketWordingReason =
+  | "ticket_heading" | "trip_summary" | "ticket_with_trip"
+  | "ticket_label_without_trip"
+  | "hourly_service_invoice" | "no_ticket_wording";
+export interface TravelTicketWording {
+  readonly outcome: TravelTicketWordingOutcome;
+  readonly reason: TravelTicketWordingReason;
+}
+
 /**
- * The wording of a travel ticket: a ticket heading (Sõidupilet, Bussipilet, Rongipilet), a trip summary or passenger
- * line, an Estonian ticket-number label (Pileti nr, Pilet nr; not on an IT support invoice without travel context), or
- * the ticket word or the English label (Pilet, Ticket No) with travel context.
+ * Travel headings and trip evidence come first: a Sõidupilet/Bussipilet/Rongipilet heading, a trip summary or
+ * passenger line, or the ticket word or a ticket-number label (Pilet, Pileti nr, Ticket No) with travel context.
+ * Without a trip, an Estonian ticket-number label still needs the payer review ("ambiguous"), except on an invoice
+ * billing a maintenance or support service by the hour, whose "Pileti nr" is a support case. "Pilet" or an English
+ * "Ticket No" without a trip is ordinary (a support ticket).
  */
-export function hasTravelTicketWording(text: string): boolean {
+export function assessTravelTicketWording(text: string): TravelTicketWording {
   const normalized = text.normalize("NFC");
-  if (TICKET_HEADING_RE.test(normalized) || TRIP_SUMMARY_RE.test(normalized)) return true;
-  const travelContext = hasTravelContext(normalized);
-  if (ESTONIAN_TICKET_LABEL_RE.test(normalized) && (travelContext || !SUPPORT_SERVICE_RE.test(normalized))) return true;
-  return TICKET_WORD_RE.test(normalized) && travelContext;
+  if (TICKET_HEADING_RE.test(normalized)) return { outcome: "travel", reason: "ticket_heading" };
+  if (TRIP_SUMMARY_RE.test(normalized)) return { outcome: "travel", reason: "trip_summary" };
+  const estonianLabel = ESTONIAN_TICKET_LABEL_RE.test(normalized);
+  if ((estonianLabel || TICKET_WORD_RE.test(normalized)) && hasTravelContext(normalized)) return { outcome: "travel", reason: "ticket_with_trip" };
+  if (estonianLabel) {
+    return isHourlyServiceInvoice(normalized)
+      ? { outcome: "ordinary", reason: "hourly_service_invoice" }
+      : { outcome: "ambiguous", reason: "ticket_label_without_trip" };
+  }
+  return { outcome: "ordinary", reason: "no_ticket_wording" };
+}
+
+/** The wording needs the travel-ticket payer review: a travel ticket or an Estonian ticket label without a trip. */
+export function hasTravelTicketWording(text: string): boolean {
+  return assessTravelTicketWording(text).outcome !== "ordinary";
 }

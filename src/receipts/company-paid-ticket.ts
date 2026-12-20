@@ -1,16 +1,18 @@
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { salaryPaymentEvidence } from "../banking/salary-payment.js";
 import { normalizeCompanyName } from "../company-name.js";
-import { isValidEeRegistryCode, isValidIban } from "../document-identifiers.js";
 import { documentWords, loadDocumentEntries } from "../ee-documents.js";
 import { isPayerlessTravelTicket, type ReceiptClassification } from "../tools/receipt-extraction.js";
 import { RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
-import { BASKET_OR_ORDER_LABEL, hasTravelTicketWording, TICKET_NUMBER_LABEL } from "../travel-ticket-wording.js";
+import { assessTravelTicketWording, type TravelTicketWordingOutcome } from "../travel-ticket-wording.js";
 import { readAmountsWithinCents } from "../money-cents.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import type { Client, PurchaseInvoice, Transaction } from "../types/api.js";
 import { dayDiff } from "./term-days.js";
+import {
+  completeReferences, documentTicketReferences, sameSeriesOtherNumber, textTicketReferences, type TicketReference,
+} from "./ticket-references.js";
 
 /** The one company bank row that proves a travel ticket was paid by the company (bound into the batch plan). */
 export interface CompanyPaymentEvidence {
@@ -19,8 +21,14 @@ export interface CompanyPaymentEvidence {
   amount: number;
 }
 
+/**
+ * How the one row qualified as proof: it carries a complete reference printed on this ticket, or it names only the
+ * supplier (its client or name) and no claimant, conflicting invoice number, link or other ticket reference stands.
+ */
+export type CompanyPaymentBasis = "ticket_reference" | "supplier_only";
+
 export type CompanyPaidTicketDecision =
-  | { kind: "company_paid"; evidence: CompanyPaymentEvidence }
+  | { kind: "company_paid"; evidence: CompanyPaymentEvidence; basis: CompanyPaymentBasis; references: string[] }
   | { kind: "salary_payment"; transaction_id: number }
   /** Several rows fit: the paying row is not proven. */
   | { kind: "ambiguous"; transaction_ids: number[] }
@@ -38,139 +46,30 @@ export type CompanyPaidTicketDecision =
 
 const nameWords = (text?: string | null) => normalizeCompanyName(text, { stripNonAlphanumeric: true }).split(" ").filter(Boolean);
 
-// An EU (or UK / Swiss) VAT number: country prefix directly followed by digits.
-const VAT_NUMBER_RE = /^(?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI|GB|CHE)\d/i;
-// A phone label, or an international "+", right before the number on its line.
-const PHONE_CONTEXT_RE = /(?:\+\s*|(?:tel|telefon|phone|mob|mobiil|gsm)\.?\s*:?\s*\+?\s*)(?:\d{1,4}[\s-]+)?$/i;
-
-/** An Estonian personal code (isikukood): 11 digits, century/sex digit 1-6, mod-11 check digit. */
-function isEstonianPersonalCode(token: string): boolean {
-  if (!/^[1-6]\d{10}$/.test(token)) return false;
-  const digits = [...token].map(Number);
-  const checkWith = (weights: number[]) => weights.reduce((sum, weight, index) => sum + weight * digits[index]!, 0) % 11;
-  let check = checkWith([1, 2, 3, 4, 5, 6, 7, 8, 9, 1]);
-  if (check === 10) check = checkWith([3, 4, 5, 6, 7, 8, 9, 1, 2, 3]) % 10;
-  return check === digits[10];
-}
-
-/**
- * A token that identifies a party or an account, not a ticket: an Estonian registry code, a VAT number, an IBAN,
- * a personal code or a phone number (372-prefixed, or after "+" or a phone label). The supplier prints these on
- * every ticket, so they never tie a bank row to one ticket.
- */
-function isPartyIdentifier(token: string, before: string): boolean {
-  return isValidEeRegistryCode(token) || VAT_NUMBER_RE.test(token) ||
-    (/^[A-Z]{2}\d{2}/i.test(token) && isValidIban(token)) || isEstonianPersonalCode(token) ||
-    /^372\d{7,8}$/.test(token) || PHONE_CONTEXT_RE.test(before);
-}
-
-// A date ("2026-03-20", "20/03/2026") is no identifier, even with six digits.
-const DATE_TOKEN_RE = /^(?:\d{4}[-/_]\d{1,2}[-/_]\d{1,2}|\d{1,2}[-/_]\d{1,2}[-/_]\d{4})$/;
-
-/**
- * An identifier in its one consistent form, compared whole: upper case, separators (-, /, _) removed, so
- * "260320-001" and "260320/001" are one number and "260320-002" another (the suffix stays part of it).
- */
-const identifierKey = (value: string) => value.toUpperCase().replace(/[-/_]/g, "");
-
-/**
- * Identifier-like tokens in their printed form (at least 6 digits, a suffix after "-", "/" or "_" kept: "260320-001"),
- * never a date or a party identifier: a ticket's basket or order number in a bank-link payment's text.
- */
-function identifierTokens(text?: string | null): string[] {
-  const source = text ?? "";
-  const tokens: string[] = [];
-  for (const match of source.matchAll(/[\p{L}\p{N}]+(?:[-/_][\p{L}\p{N}]+)*/gu)) {
-    const token = match[0];
-    if ((token.match(/\d/g)?.length ?? 0) < 6 || DATE_TOKEN_RE.test(token)) continue;
-    const before = source.slice(Math.max(0, match.index - 24), match.index).split("\n").pop() ?? "";
-    if (!isPartyIdentifier(token, before) && !isPartyIdentifier(identifierKey(token), before)) tokens.push(token);
-  }
-  return tokens;
-}
-
-const LABELLED_VALUE = String.raw`\.?[:#\t ¦.-]*([A-Z0-9][A-Z0-9/_-]*)`;
-// A ticket, basket or order number after its label (the labels shared with extraction and detection). Only these (and
-// the ticket's own number) tie a bank row to one ticket: a customer number, a phone number or any other six-digit
-// token printed on every ticket never does.
-const TICKET_IDENTIFIER_RE = new RegExp(
-  String.raw`(?<![\p{L}\d])(?:${TICKET_NUMBER_LABEL}|${BASKET_OR_ORDER_LABEL})` + LABELLED_VALUE, "giu");
-// In a payment's description a bare "Pilet 2603200002" or "Ticket 2603200002" also names a ticket.
-const ROW_TICKET_IDENTIFIER_RE = new RegExp(
-  String.raw`(?<![\p{L}\d])(?:${TICKET_NUMBER_LABEL}|${BASKET_OR_ORDER_LABEL}|pileti?|ticket)` + LABELLED_VALUE, "giu");
-
-function labelledIdentifiers(text: string | null | undefined, pattern: RegExp): string[] {
-  const found = new Set<string>();
-  for (const match of (text ?? "").matchAll(pattern)) {
-    for (const token of identifierTokens(match[1])) found.add(token);
-  }
-  return [...found];
-}
-
-/** The labelled ticket, basket and order numbers in `text`, whole as printed (at least 6 digits, never a party identifier). */
-export function labelledTicketIdentifiers(text: string | null | undefined): string[] {
-  return labelledIdentifiers(text, TICKET_IDENTIFIER_RE);
-}
-
-/** `value` is one whole identifier (at least 6 digits, not a date or a party identifier), not a short number or a fragment. */
-export function isWholeTicketIdentifier(value: string | null | undefined): boolean {
-  const trimmed = (value ?? "").trim();
-  const tokens = identifierTokens(trimmed);
-  return tokens.length === 1 && tokens[0] === trimmed;
-}
-
-/** The identifiers that name this ticket, by key: its labelled ticket, basket and order numbers and its own number. */
-function ticketIdentifiers(documentText: string | undefined, invoiceNumber: string | undefined): Map<string, string> {
-  return new Map([...labelledTicketIdentifiers(documentText), ...identifierTokens(invoiceNumber)].map(token => [identifierKey(token), token]));
-}
-
-/**
- * Two different numbers of one series: both carry a suffix and share a part of at least 6 digits ("260320-001" and
- * "260320-002"). A plain number equal to one part ("260320", often a card row's date) or contained in another is
- * neither a match nor a conflict.
- */
-function sameSeriesOtherNumber(a: string, b: string): boolean {
-  if (identifierKey(a) === identifierKey(b)) return false;
-  const parts = (value: string) => value.toUpperCase().split(/[-/_]/);
-  const partsA = parts(a);
-  const partsB = parts(b);
-  if (partsA.length < 2 || partsB.length < 2) return false;
-  const digits = (value: string) => (value.match(/\d/g)?.length ?? 0) >= 6;
-  return partsA.some(part => digits(part) && partsB.includes(part));
-}
-
 const rowTexts = (transaction: Transaction) => [transaction.description, transaction.ref_number];
 
 /**
- * The whole identifiers `text` carries: its identifier-like tokens and its labelled ticket, basket and order values
- * ("Ostukorvi nr-2603209999" reads 2603209999), read by the same reader as the ticket, suffixes kept.
+ * The complete references a bank row carries (narrative and reference field, read by the one reader,
+ * `ticket-references.ts`): the same values decide whether the row qualifies and whether it is vetoed.
  */
-function carriedIdentifiers(text: string | null | undefined): string[] {
-  return [...identifierTokens(text), ...labelledIdentifiers(text, ROW_TICKET_IDENTIFIER_RE)];
+const rowReferences = (transaction: Transaction) => rowTexts(transaction).flatMap(text => completeReferences(textTicketReferences(text)));
+
+/** The labelled ticket, basket and order numbers a ticket prints, whole as printed. */
+export function labelledTicketIdentifiers(text: string | null | undefined): string[] {
+  return completeReferences(documentTicketReferences(text)).filter(reference => reference.role !== "number").map(reference => reference.value);
 }
 
-/** `text` carries `identifier` whole (never a fragment: "123456-001" does not carry 123456). */
-export function textCarriesIdentifier(text: string | null | undefined, identifier: string): boolean {
-  const key = identifierKey(identifier.trim());
-  return carriedIdentifiers(text).some(token => identifierKey(token) === key);
-}
-
-/** The row's description or reference carries, whole, an identifier printed on this ticket. */
-const rowNamesTicket = (transaction: Transaction, documentTokens: ReadonlyMap<string, string>) =>
-  rowTexts(transaction).some(text => carriedIdentifiers(text).some(token => documentTokens.has(identifierKey(token))));
+/** The row names this ticket: one of its complete references is printed on the ticket. */
+const rowNamesTicket = (references: readonly TicketReference[], ticketKeys: ReadonlySet<string>) =>
+  references.some(reference => ticketKeys.has(reference.key));
 
 /**
- * The row names another ticket: a ticket, basket or order number (also a bare "Pilet 2603200002") this ticket does not
- * print, or another number of the same series as one it prints ("260320-001" for "260320-002"). Such a row proves
- * nothing, whatever else names the supplier.
+ * The row names another ticket: a labelled ticket, basket or order number (also a bare "Pilet 2603200002") this ticket
+ * does not print, or another number of the same series as one it prints ("260320-001" for "260320-002").
  */
-function rowNamesOtherTicket(transaction: Transaction, documentTokens: ReadonlyMap<string, string>): boolean {
-  const texts = rowTexts(transaction);
-  if (texts.flatMap(text => labelledIdentifiers(text, ROW_TICKET_IDENTIFIER_RE)).some(token => !documentTokens.has(identifierKey(token)))) {
-    return true;
-  }
-  return texts.flatMap(text => identifierTokens(text)).some(token =>
-    !documentTokens.has(identifierKey(token)) && [...documentTokens.values()].some(printed => sameSeriesOtherNumber(token, printed)));
+function rowNamesOtherTicket(references: readonly TicketReference[], ticket: readonly TicketReference[], ticketKeys: ReadonlySet<string>): boolean {
+  return references.some(reference => !ticketKeys.has(reference.key) &&
+    (reference.role !== "number" || ticket.some(printed => sameSeriesOtherNumber(reference, printed))));
 }
 
 /**
@@ -189,9 +88,9 @@ export function textNamesSupplier(text: string | null | undefined, supplier: Pic
  * names the supplier (`textNamesSupplier`); or its description or reference carries an identifier printed on the
  * ticket (a bank-link payment names the basket number, which differs from the ticket number).
  */
-function rowNamesSupplier(transaction: Transaction, supplier: Client, documentTokens: ReadonlyMap<string, string>): boolean {
+function rowNamesSupplier(transaction: Transaction, supplier: Client, ticketKeys: ReadonlySet<string>): boolean {
   if (supplier.id !== undefined && transaction.clients_id === supplier.id) return true;
-  if (rowNamesTicket(transaction, documentTokens)) return true;
+  if (rowNamesTicket(rowReferences(transaction), ticketKeys)) return true;
   return [transaction.bank_account_name, transaction.description].some(text => textNamesSupplier(text, supplier));
 }
 
@@ -216,26 +115,43 @@ function knowledgeTicketMarkers(): string[][] {
   return ticketMarkerSets;
 }
 
-/**
- * The text reads as a travel ticket, whatever the document is classified as and whatever its file is called: travel
- * ticket wording (`hasTravelTicketWording`: a Sõidupilet/Bussipilet/Rongipilet heading, a trip summary or passenger
- * line, or the ticket word or a ticket-number label such as Pilet, Pileti nr, Pilet nr or Ticket No with a departure,
- * route, seat, passenger or basket line), or every marker of a shipped travel-ticket layout. A ticket-number label
- * alone can be a support ticket, so it needs that travel context.
- */
-export function travelTicketEvidence(text: string | undefined): boolean {
-  if (hasTravelTicketWording(text ?? "")) return true;
-  const words = " " + documentWords(text ?? "") + " ";
-  return knowledgeTicketMarkers().some(markers => markers.length > 0 && markers.every(phrase => words.includes(phrase)));
+/** The one reading of a document for ticket intake: travel ticket, ticket label to review, or ordinary. */
+export interface TravelTicketAssessment {
+  /** A travel ticket or an ambiguous ticket label: its payer must be proven before it is booked. */
+  readonly isTicket: boolean;
+  readonly outcome: TravelTicketWordingOutcome;
+  readonly reason: string;
 }
 
 /**
- * A travel ticket whose payer only company bank evidence (or the owner) can prove. Text evidence decides
- * (`travelTicketEvidence`); the classifier's payerless-ticket reading can only add one, so neither a file name
- * ("receipt.pdf") nor a payment-method line removes the check.
+ * The document's ticket reading, whatever it is classified as or its file is called: the wording
+ * (`assessTravelTicketWording`: headings and trip evidence first; an Estonian ticket label without a trip is
+ * ambiguous; an invoice billing a service by the hour is ordinary), every marker of a shipped travel-ticket layout, or
+ * the classifier's payerless-ticket reading (which can only add a ticket, never remove one).
  */
+export function assessTravelTicketDocument(text: string | undefined, fileName: string): TravelTicketAssessment {
+  const wording = assessTravelTicketWording(text ?? "");
+  if (wording.outcome === "travel") return { isTicket: true, outcome: "travel", reason: wording.reason };
+  const words = " " + documentWords(text ?? "") + " ";
+  if (knowledgeTicketMarkers().some(markers => markers.length > 0 && markers.every(phrase => words.includes(phrase)))) {
+    return { isTicket: true, outcome: "travel", reason: "known_ticket_layout" };
+  }
+  if (wording.outcome === "ambiguous") return { isTicket: true, outcome: "ambiguous", reason: wording.reason };
+  if (hasTravelTicketLayout(text ?? "")) return { isTicket: true, outcome: "travel", reason: "ticket_layout" };
+  if (wording.reason !== "hourly_service_invoice" && isPayerlessTravelTicket(text ?? fileName, fileName)) {
+    return { isTicket: true, outcome: "ambiguous", reason: "payerless_ticket_words" };
+  }
+  return { isTicket: false, outcome: "ordinary", reason: wording.reason };
+}
+
+/** The text reads as a travel ticket (or an ambiguous ticket label) by the one document reading. */
+export function travelTicketEvidence(text: string | undefined): boolean {
+  return assessTravelTicketDocument(text, "").isTicket;
+}
+
+/** A travel ticket whose payer only company bank evidence (or the owner) can prove (`assessTravelTicketDocument`). */
 export function isTravelTicketDocument(text: string | undefined, fileName: string): boolean {
-  return travelTicketEvidence(text) || isPayerlessTravelTicket(text ?? fileName, fileName);
+  return assessTravelTicketDocument(text, fileName).isTicket;
 }
 
 /**
@@ -252,7 +168,7 @@ export function travelTicketPayerCheck(
 ): "payerless" | "invoice" | undefined {
   if ((classification === "owner_paid_expense_reimbursement" || classification === "unclassifiable") &&
     isPayerlessTravelTicket(text ?? fileName, fileName)) return "payerless";
-  if (classification === "purchase_invoice" && (hasTravelTicketLayout(text ?? "") || travelTicketEvidence(text))) return "invoice";
+  if (classification === "purchase_invoice" && assessTravelTicketDocument(text, fileName).isTicket) return "invoice";
   return undefined;
 }
 
@@ -364,7 +280,10 @@ export function companyPaidTicketDecision(input: {
     invoice.clients_id === supplier.id && invoice.status === "CONFIRMED" && !isInvalidatedPurchaseInvoice(invoice));
   if (!hasHistory) return { kind: "no_evidence", reason: "no_supplier_history" };
   const currency = (input.currency ?? "EUR").trim().toUpperCase();
-  const documentTokens = ticketIdentifiers(input.documentText, input.invoiceNumber);
+  // One reading of the ticket and of each row: the same complete references qualify, veto and prove.
+  const ticket = completeReferences(documentTicketReferences(input.documentText, input.invoiceNumber));
+  const ticketKeys = new Set(ticket.map(reference => reference.key));
+  // Every eligible contender is counted before any veto, in a stable order.
   const rows = input.bankTransactions.filter(transaction =>
     transaction.id !== undefined && !input.consumedTransactionIds.has(transaction.id) &&
     isProjectTransaction(transaction) && transaction.is_deleted !== true &&
@@ -372,41 +291,43 @@ export function companyPaidTicketDecision(input: {
     (transaction.cl_currencies_id ?? "EUR").trim().toUpperCase() === currency &&
     readAmountsWithinCents(transaction.amount, input.gross, 0) &&
     (dayDiff(transaction.date, input.date) ?? Infinity) <= RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS &&
-    rowNamesSupplier(transaction, supplier, documentTokens));
+    rowNamesSupplier(transaction, supplier, ticketKeys));
   if (rows.length === 0) return { kind: "no_evidence", reason: "no_bank_row" };
   if (rows.length > 1) return { kind: "ambiguous", transaction_ids: rows.map(row => row.id!).sort((a, b) => a - b) };
   const row = rows[0]!;
-  // Veto after counting, so a payroll conflict cannot turn two candidates into unique proof.
-  if (salaryPaymentEvidence(row).explicitSalary) return { kind: "salary_payment", transaction_id: row.id! };
-  // Also after counting: a contradicting row is no proof, and a second fitting row stays a second candidate.
+  const rowId = row.id!;
+  // Vetoes before any success, so a reference to this ticket cannot outrank a competing claim.
+  if (salaryPaymentEvidence(row).explicitSalary) return { kind: "salary_payment", transaction_id: rowId };
   if (supplier.id !== undefined && typeof row.clients_id === "number" && row.clients_id !== supplier.id) {
-    return { kind: "contradicted", transaction_id: row.id!, other_client_id: row.clients_id };
+    return { kind: "contradicted", transaction_id: rowId, other_client_id: row.clients_id };
   }
+  const references = rowReferences(row);
+  // Invoice-number equality keeps its own rule (`normalizeInvoiceNumberForComparison`), applied to the row's complete values.
   const ownNumber = normalizeInvoiceNumberForComparison(input.invoiceNumber);
-  const rowTokens = rowTexts(row).flatMap(text => identifierTokens(text));
-  const otherInvoices = input.purchaseInvoices.filter(invoice => invoice.id !== undefined && !isInvalidatedPurchaseInvoice(invoice) &&
-    normalizeInvoiceNumberForComparison(invoice.number) !== ownNumber &&
-    rowTokens.some(token => normalizeInvoiceNumberForComparison(token) === normalizeInvoiceNumberForComparison(invoice.number)));
+  const rowNumbers = new Set(references.map(reference => normalizeInvoiceNumberForComparison(reference.value)));
+  const live = input.purchaseInvoices.filter(invoice => invoice.id !== undefined && !isInvalidatedPurchaseInvoice(invoice));
+  const notThisTicket = (invoice: PurchaseInvoice) => !(ownNumber && normalizeInvoiceNumberForComparison(invoice.number) === ownNumber);
+  // A live invoice (any supplier) whose whole number the row carries, or another supplier's invoice the row is linked to.
+  const otherInvoices = live.filter(invoice => notThisTicket(invoice) && (
+    rowNumbers.has(normalizeInvoiceNumberForComparison(invoice.number)) ||
+    (invoice.clients_id !== supplier.id && invoice.transactions?.includes(rowId) === true)));
   if (otherInvoices.length > 0) {
-    return { kind: "contradicted", transaction_id: row.id!, other_invoice_ids: otherInvoices.map(invoice => invoice.id!).sort((a, b) => a - b) };
+    return { kind: "contradicted", transaction_id: rowId, other_invoice_ids: otherInvoices.map(invoice => invoice.id!).sort((a, b) => a - b) };
   }
-  if (rowNamesOtherTicket(row, documentTokens)) {
-    return { kind: "contradicted", transaction_id: row.id!, other_reference: true };
-  }
-  // A row naming an identifier printed on this ticket (a bank-link payment's basket number) is this ticket's own.
-  if (rowNamesTicket(row, documentTokens)) {
-    return { kind: "company_paid", evidence: { transaction_id: row.id!, date: row.date, amount: row.amount } };
-  }
-  const claimants = input.purchaseInvoices.filter(invoice =>
-    invoice.id !== undefined && invoice.clients_id === supplier.id && !isInvalidatedPurchaseInvoice(invoice) &&
+  if (rowNamesOtherTicket(references, ticket, ticketKeys)) return { kind: "contradicted", transaction_id: rowId, other_reference: true };
+  const evidence = { transaction_id: rowId, date: row.date, amount: row.amount };
+  // A complete, uncontested reference printed on this ticket (a bank-link payment's basket number) is this ticket's own.
+  const matched = references.filter(reference => ticketKeys.has(reference.key)).map(reference => reference.key);
+  if (matched.length > 0) return { kind: "company_paid", evidence, basis: "ticket_reference", references: [...new Set(matched)].sort() };
+  const claimants = live.filter(invoice =>
+    invoice.clients_id === supplier.id && notThisTicket(invoice) &&
     (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase() === currency &&
     invoice.gross_price !== undefined && readAmountsWithinCents(invoice.gross_price, input.gross, 0) &&
     (dayDiff(invoice.create_date, row.date) ?? Infinity) <= RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS &&
-    !(ownNumber && normalizeInvoiceNumberForComparison(invoice.number) === ownNumber) &&
     // Not PAID (unpaid, partly paid or no status) is open; a PAID one counts only when it is linked to this row.
-    (invoice.payment_status !== "PAID" || invoice.transactions?.includes(row.id!) === true));
+    (invoice.payment_status !== "PAID" || invoice.transactions?.includes(rowId) === true));
   if (claimants.length > 0) {
-    return { kind: "claimed", transaction_id: row.id!, invoice_ids: claimants.map(invoice => invoice.id!).sort((a, b) => a - b) };
+    return { kind: "claimed", transaction_id: rowId, invoice_ids: claimants.map(invoice => invoice.id!).sort((a, b) => a - b) };
   }
-  return { kind: "company_paid", evidence: { transaction_id: row.id!, date: row.date, amount: row.amount } };
+  return { kind: "company_paid", evidence, basis: "supplier_only", references: [] };
 }

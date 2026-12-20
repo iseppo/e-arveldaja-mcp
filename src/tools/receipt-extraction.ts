@@ -33,7 +33,7 @@ import { hasConfidentInvoiceNumber } from "../invoice-extraction-fallback.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import { isStrictDate } from "../strict-date.js";
-import { TICKET_NUMBER_LABEL } from "../travel-ticket-wording.js";
+import { LABEL_VALUE_SEPARATOR, TICKET_NUMBER_LABEL } from "../travel-ticket-wording.js";
 import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import type { Account, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { normalizeVatRate } from "./purchase-vat-defaults.js";
@@ -2976,7 +2976,7 @@ export function extractSupplierNameWithNotes(
 
 // "Pileti nr 260730783843", "Pilet nr …", "Bussipileti nr …", "Ticket no. A12345": one number per travel document.
 // The labels are the ones ticket detection and the payer proof read (src/travel-ticket-wording.ts).
-const TICKET_NUMBER_RE = new RegExp(String.raw`(?<![\p{L}])${TICKET_NUMBER_LABEL}\.?[:#\t .-]*([A-Z0-9][A-Z0-9/_-]*)`, "giu");
+const TICKET_NUMBER_RE = new RegExp(String.raw`(?<![\p{L}])${TICKET_NUMBER_LABEL}${LABEL_VALUE_SEPARATOR}([A-Z0-9][A-Z0-9/_-]*)`, "giu");
 
 /**
  * G1: two or more distinct ticket numbers mean the file holds several

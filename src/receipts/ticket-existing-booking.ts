@@ -7,7 +7,11 @@ import { findDuplicateInvoices } from "../tools/receipt-inbox-matching.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
 import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import type { AccountDimension, BankAccount, Client, Journal, PurchaseInvoice } from "../types/api.js";
-import { isWholeTicketIdentifier, labelledTicketIdentifiers, textCarriesIdentifier, textNamesSupplier } from "./company-paid-ticket.js";
+import { labelledTicketIdentifiers, textNamesSupplier } from "./company-paid-ticket.js";
+import { completeReferences, isWholeTicketReference, textTicketReferences, ticketReferenceKey } from "./ticket-references.js";
+
+const textCarriesIdentifier = (text: string | null | undefined, identifier: string) =>
+  completeReferences(textTicketReferences(text)).some(reference => reference.key === ticketReferenceKey(identifier));
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { dayDiff } from "./term-days.js";
 
@@ -179,7 +183,7 @@ export async function findTicketExistingBooking(
   for (const hit of referenceScan.hits) {
     // Whole on both sides: the reference is a whole identifier, and the entry carries it whole ("123456-001" in the
     // entry does not carry 123456).
-    const wholeReference = isWholeTicketIdentifier(hit.reference);
+    const wholeReference = isWholeTicketReference(hit.reference);
     const whole = wholeReference &&
       (textCarriesIdentifier(hit.document_number, hit.reference) || textCarriesIdentifier(hit.title, hit.reference));
     const reasons = [`carries ${whole ? "its ticket or basket number"
