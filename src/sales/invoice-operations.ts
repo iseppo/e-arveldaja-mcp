@@ -18,7 +18,7 @@ import { totalWithAbsoluteDiscount, parseSaleInvoiceItems, prepareSaleInvoiceIte
 import { bankRefChange, isSaleInvoiceNotConfirmedError, readBackSaleInvoice, saleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import { logAudit } from "../audit-log.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
-import { completeDeliveryRequest, DELIVERY_CHANNEL_REQUIRED } from "../api/sale-invoices.api.js";
+import { completeDeliveryRequest, deliveryChannelRequired } from "../api/sale-invoices.api.js";
 import {
   saleLedgerScope, matchesSaleEvidence, saleCreateRecoveryFor, saleCreateIntent, heldSaleCreate,
   type SaleCreateIntent, type SaleCreateRecoverySession,
@@ -422,7 +422,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       if (conflict) return conflict;
     }
     if (input.action === "send" && !completeDeliveryRequest(input.payload ?? {})) {
-      return fail("delivery_channel_required", DELIVERY_CHANNEL_REQUIRED);
+      return fail("delivery_channel_required", deliveryChannelRequired(input.payload ?? {}));
     }
     if (input.action === "update") {
       const errors = validateUpdateFields(desandboxAllStrings(input.payload ?? {}), "sale_invoice", { managedSale: true });
@@ -1030,7 +1030,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
 
   private async executeSend(input: SaleInvoiceExecuteInput): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
     const request = completeDeliveryRequest(desandboxAllStrings(input.payload ?? {}) as Partial<SaleInvoiceDeliveryRequest>);
-    if (!request) return fail("delivery_channel_required", DELIVERY_CHANNEL_REQUIRED);
+    if (!request) return fail("delivery_channel_required", deliveryChannelRequired(input.payload ?? {}));
     let result;
     try { result = await this.api.saleInvoices.sendEinvoice(input.id!, request); } catch (error) { return this.uncertain("sendEinvoice", input.id!, error); }
     logAudit({

@@ -18,7 +18,7 @@ import { applyListView, viewParam } from "../../list-views.js";
 import { validateSaleInvoiceItemDimensions } from "../../account-validation.js";
 import { cachedCompanyVatStatus, type ResolvedCompanyVatStatus, type ResolvedVatStatus } from "../../company-vat-status.js";
 import { HttpError } from "../../http-client.js";
-import { completeDeliveryRequest, DELIVERY_CHANNEL_REQUIRED } from "../../api/sale-invoices.api.js";
+import { completeDeliveryRequest, deliveryChannelRequired } from "../../api/sale-invoices.api.js";
 import { parseVatRateDropdown, roundMoney } from "../../money.js";
 import type { SaleInvoice, SaleInvoiceItem } from "../../types/api.js";
 import type { ApiContext } from "./shared.js";
@@ -475,7 +475,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
     email_body: z.string().optional().describe("Email body"),
   }, { ...send, title: "Send Sale Invoice" }, async ({ id, ...input }) => {
     const request = completeDeliveryRequest(input);
-    if (!request) return toolError({ error: DELIVERY_CHANNEL_REQUIRED, category: "delivery_channel_required" });
+    if (!request) return toolError({ error: deliveryChannelRequired(input), category: "delivery_channel_required" });
     let result;
     try { result = await withSaleInvoiceLock(id, () => api.saleInvoices.sendEinvoice(id, request)); }
     catch (error) { return uncertainLifecycle("send_sale_invoice", "sale_invoice", id, error); }

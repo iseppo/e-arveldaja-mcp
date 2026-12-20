@@ -271,6 +271,8 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
       const refused = await ops.run({ mode: "prepare", action: "send", id: 9, ...(payload ? { payload } : {}) });
       expect(refused).toMatchObject({ ok: false, error: { code: "delivery_channel_required" } });
     }
+    const stringFlag = await ops.run({ mode: "prepare", action: "send", id: 9, payload: { send_email: "true" } as never });
+    expect(stringFlag).toMatchObject({ ok: false, error: { code: "delivery_channel_required", message: expect.stringContaining('send_email is "true", not true or false.') } });
     expect(send).toHaveBeenCalledTimes(1);
   });
 

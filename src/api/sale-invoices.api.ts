@@ -12,7 +12,13 @@ export function completeDeliveryRequest(request: Partial<SaleInvoiceDeliveryRequ
   return { ...request, send_einvoice: sendEinvoice, send_email: sendEmail };
 }
 
-export const DELIVERY_CHANNEL_REQUIRED = "Select at least one delivery channel: send_einvoice or send_email true. Nothing was sent.";
+/** The refusal when no channel is selected; names a flag that is not a boolean (only true selects a channel). */
+export function deliveryChannelRequired(request: Partial<Record<"send_einvoice" | "send_email", unknown>>): string {
+  const notBoolean = (["send_einvoice", "send_email"] as const)
+    .filter(field => request[field] !== undefined && typeof request[field] !== "boolean")
+    .map(field => ` ${field} is ${String(JSON.stringify(request[field])).slice(0, 40)}, not true or false.`);
+  return `Select at least one delivery channel: send_einvoice or send_email true. Nothing was sent.${notBoolean.join("")}`;
+}
 
 export class SaleInvoicesApi extends BaseResource<SaleInvoice> {
   constructor(client: HttpClient) {
