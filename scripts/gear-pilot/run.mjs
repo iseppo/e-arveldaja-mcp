@@ -115,7 +115,11 @@ async function runTrial(caseSpec, agent, rep) {
   const done = join(outDir, "trials", `${caseSpec.id}-${agent.label.replace(/[^A-Za-z0-9.-]+/g, "_")}-r${rep}`, "result.json");
   if (resume && existsSync(done)) return JSON.parse(readFileSync(done, "utf8"));
   const slot = await acquireSlot();
-  try { return await runTrialInSlot(caseSpec, agent, rep); } finally { rmSync(slot, { recursive: true, force: true }); }
+  try { return await runTrialInSlot(caseSpec, agent, rep); } finally {
+    rmSync(slot, { recursive: true, force: true });
+    // Fairness: give processes polling for a slot (every 2–3 s) a chance before this one asks again.
+    await new Promise(resolveWait => setTimeout(resolveWait, 4000));
+  }
 }
 
 function runTrialInSlot(caseSpec, agent, rep) {
