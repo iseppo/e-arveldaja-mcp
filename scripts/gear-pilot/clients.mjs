@@ -152,7 +152,11 @@ const opencode = {
     // Last assistant message's text parts form the answer.
     const texts = events.filter(event => event.type === "text" && typeof event.part?.text === "string");
     const lastMessage = texts.at(-1)?.part.messageID;
-    const resultText = texts.length ? texts.filter(event => event.part.messageID === lastMessage).map(event => event.part.text).join("\n") : null;
+    // A provider cutoff after a progress message leaves no final answer.
+    // Keep the transcript and usage. Earlier, recovered limits do not count.
+    const last = events.at(-1);
+    const interrupted = last?.type === "error" && last.error?.type === "provider.free-limit";
+    const resultText = texts.length && !interrupted ? texts.filter(event => event.part.messageID === lastMessage).map(event => event.part.text).join("\n") : null;
     const steps = events.filter(event => event.type === "step_finish" && event.part?.tokens);
     const error = events.find(event => event.type === "error");
     if (steps.length === 0) return { client: "opencode", model, result_text: resultText, usage: null, error: error?.error ?? null };
