@@ -17,7 +17,7 @@
 //              not loaded (login comes from the OS keyring). The per-trial
 //              ~/.gemini/config/mcp_config.json holds only the ledger server;
 //              session-only --settings allow mcp(ledger/*) and deny command,
-//              read_file and write_file. No --dangerously-skip-permissions.
+//              read_file, write_file, read_url and execute_url. No --dangerously-skip-permissions.
 //
 // normalize(trial) → { client, model, result_text, usage: { input_tokens,
 //   uncached_input_tokens, output_tokens, cost_usd, num_turns, duration_ms } }
