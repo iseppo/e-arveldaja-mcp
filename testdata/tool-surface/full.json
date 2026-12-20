@@ -2,8 +2,8 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 237610,
-    "descriptionsBytes": 35200,
+    "toolsListBytes": 237633,
+    "descriptionsBytes": 35223,
     "inputSchemasBytes": 165904,
     "largestTool": {
       "name": "book_lightyear_trades",
@@ -3569,7 +3569,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Net by journal header client on selected accounts only. Other clients and missing headers are excluded. Verify the chart and borrower dimension for loans. For advances check supplier journals against the contract. Zero alone proves no settlement.",
+      "description": "Net by journal header client on selected accounts only. Other clients and missing headers are excluded. Verify the chart and borrower dimension for loans. For advances check supplier journals against the contract. A zero result alone does not prove the debt is settled.",
       "execution": {
         "taskSupport": "forbidden"
       },

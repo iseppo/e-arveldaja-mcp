@@ -93,7 +93,7 @@ describe("renderCamtImportCompact", () => {
   it("explains how to reuse only a clean file preview's plan after approval", () => {
     const preview = (data: CamtImportRenderData) => renderCamtImportCompact({ mode: "DRY_RUN", data }).summary;
     const clean = makeData(1);
-    expect(preview(clean).message).toContain("After explicit approval, use mode='execute' with plan_handle, the same file_path or file_ref, period and options.");
+    expect(preview(clean).message).toContain("After explicit approval, use mode='execute' with plan_handle, the same file_path or file_ref, statement_period or date_from/date_to, and options.");
 
     const mixed = makeData(1);
     mixed.projection.skipped.push({ date: "2026-02-01", amount: 10, duplicate_transaction_ids: [], reason: "held", skip_code: "camt_unsplit_entry" });

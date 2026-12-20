@@ -1204,7 +1204,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     : `CAMT import created ${data.createdCount} bank transaction(s), skipped ${data.projection.skipped.length}, flagged ${possibleDuplicateCount} possible duplicate(s), and reported ${data.errorCount} error(s).`) +
     provisionalDayClause(meta, dryRun) +
     (heldCount ? ` ${heldCount} skipped ${heldCount === 1 ? "row needs" : "rows need"} review. Verify each match with the owner before treating it as booked.` : "") +
-    (cleanFilePlan ? " After explicit approval, use mode='execute' with plan_handle, the same file_path or file_ref, period and options." : "");
+    (cleanFilePlan ? " After explicit approval, use mode='execute' with plan_handle, the same file_path or file_ref, statement_period or date_from/date_to, and options." : "");
 
   // Journal reviews are skipped rows: they do not block approving the rows a
   // preview creates.

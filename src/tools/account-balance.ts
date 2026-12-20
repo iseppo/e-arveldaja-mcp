@@ -600,7 +600,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
   );
 
   registerTool(server, "compute_client_debt",
-    "Net by journal header client on selected accounts only. Other clients and missing headers are excluded. Verify the chart and borrower dimension for loans. For advances check supplier journals against the contract. Zero alone proves no settlement.",
+    "Net by journal header client on selected accounts only. Other clients and missing headers are excluded. Verify the chart and borrower dimension for loans. For advances check supplier journals against the contract. A zero result alone does not prove the debt is settled.",
     {
       clients_id: coerceId.describe("Client ID"),
       account_ids: z.string().optional().describe(`Comma-separated account IDs to check (default: ${DEFAULT_DEBT_CHECK_ACCOUNTS.join(",")})`),
