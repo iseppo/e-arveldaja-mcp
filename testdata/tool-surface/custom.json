@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 116707,
-    "descriptionsBytes": 16461,
-    "inputSchemasBytes": 79594,
+    "toolsListBytes": 116864,
+    "descriptionsBytes": 16686,
+    "inputSchemasBytes": 79526,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9245
@@ -1309,7 +1309,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Update transaction metadata fields such as counterparty name, bank account number, description, or payment reference. Importer markers in the stored description are preserved. The bank reference (bank_ref_number) is read-only in the API and is refused. Verify the change with a fresh get_transaction before reporting it as repaired.",
+      "description": "Update transaction metadata fields: counterparty name, description, or payment reference. Importer markers in the stored description are preserved. The bank reference (bank_ref_number) and counterparty account number (bank_account_no) are read-only in the API and are refused. Verify the change with a fresh get_transaction before reporting it as repaired.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1330,7 +1330,7 @@
                 "type": "string"
               }
             ],
-            "description": "Object with allowed metadata fields only: bank_account_name, bank_account_no, description (max 150 chars incl. preserved importer markers), ref_number (canonicalized like create_transaction). bank_ref_number is read-only and refused."
+            "description": "Object with allowed metadata fields only: bank_account_name, description (max 150 chars incl. preserved importer markers), ref_number (canonicalized like create_transaction). bank_ref_number and bank_account_no are read-only and refused."
           },
           "id": {
             "description": "Transaction ID",
@@ -4138,7 +4138,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Apply any missing CAMT metadata onto the kept older transaction and then delete the newly imported duplicate PROJECT transaction.",
+      "description": "Apply any missing CAMT metadata (reference number, counterparty name, description) onto the kept older transaction and then delete the newly imported duplicate PROJECT transaction. The bank reference and counterparty IBAN are read-only in the API and cannot be copied: metadata_not_kept names what the deleted row carried of them.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4162,12 +4162,6 @@
             "description": "Optional CAMT metadata to fill only if the kept transaction still lacks those values",
             "properties": {
               "bank_account_name": {
-                "type": "string"
-              },
-              "bank_account_no": {
-                "type": "string"
-              },
-              "bank_ref_number": {
                 "type": "string"
               },
               "description": {

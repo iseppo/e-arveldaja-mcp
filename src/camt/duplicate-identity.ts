@@ -1300,6 +1300,17 @@ export function findPossibleDuplicateMatches(
         !normalizeOptionalReference(transaction.ref_number ?? undefined) && !existingBankAccountNo &&
         !normalizeOptionalReference(transaction.bank_account_name ?? undefined) && !transaction.clients_id;
       if (blankDraft) matchReasons.push(BLANK_PROJECT_MATCH);
+      // bank_ref_number and bank_account_no are readOnly in the API (a PATCH
+      // stores nothing), so they are never suggested as a patch; the statement
+      // values the existing row lacks are named as lost on cleanup instead.
+      const metadataNotKept = blankDraft ? {} : {
+        ...(!directBankReferenceLookupKey(transaction) && entry.bank_reference
+          ? { bank_ref_number: entry.bank_reference }
+          : {}),
+        ...(!normalizePossibleDuplicateIban(existingBankAccountNo) && entry.counterparty_iban
+          ? { bank_account_no: entry.counterparty_iban }
+          : {}),
+      };
       return {
         id: transaction.id ?? 0,
         status: transaction.status,
@@ -1308,14 +1319,8 @@ export function findPossibleDuplicateMatches(
         ref_number: transaction.ref_number,
         match_reasons: matchReasons,
         suggested_patch_missing_fields: blankDraft ? {} : {
-          ...(!directBankReferenceLookupKey(transaction) && entry.bank_reference
-            ? { bank_ref_number: entry.bank_reference }
-            : {}),
           ...(!normalizeOptionalReference(transaction.ref_number ?? undefined) && canonicalEntryReference
             ? { ref_number: canonicalEntryReference }
-            : {}),
-          ...(!normalizePossibleDuplicateIban(existingBankAccountNo) && entry.counterparty_iban
-            ? { bank_account_no: entry.counterparty_iban }
             : {}),
           ...(!normalizedCounterpartyName(transaction.bank_account_name ?? undefined) && entry.counterparty_name
             ? { bank_account_name: entry.counterparty_name }
@@ -1324,6 +1329,7 @@ export function findPossibleDuplicateMatches(
             ? { description: entry.description }
             : {}),
         },
+        ...(Object.keys(metadataNotKept).length > 0 ? { metadata_not_kept: metadataNotKept } : {}),
       };
     })
     .filter((match) => match.id > 0 && match.match_reasons.length > 0)

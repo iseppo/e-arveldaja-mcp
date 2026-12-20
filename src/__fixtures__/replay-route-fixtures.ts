@@ -185,7 +185,8 @@ function camtRenderInputs(): Array<Parameters<typeof renderCamtImportPayload>[0]
     entry: entry({ date: "2026-03-03", amount: 50, direction: "CRDT", counterparty_name: BUYER.name, counterparty_iban: BUYER.iban, bank_reference: "SYNTH-REF-2" }),
     possibleDuplicateMatches: [{
       id: 3001, status: "CONFIRMED", counterparty: BUYER.name, description: "Arve nr 9", ref_number: "1234561", match_reasons: ["same_date_amount"],
-      suggested_patch_missing_fields: { bank_ref_number: "SYNTH-REF-2", ref_number: "1234561", bank_account_no: BUYER.iban, bank_account_name: BUYER.name, description: "Arve nr 9 tasumine" },
+      suggested_patch_missing_fields: { ref_number: "1234561", bank_account_name: BUYER.name, description: "Arve nr 9 tasumine" },
+      metadata_not_kept: { bank_ref_number: "SYNTH-REF-2", bank_account_no: BUYER.iban },
     }],
   });
   const skipped: CamtSkippedRow[] = [
