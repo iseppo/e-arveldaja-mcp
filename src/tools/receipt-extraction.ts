@@ -33,6 +33,7 @@ import { hasConfidentInvoiceNumber } from "../invoice-extraction-fallback.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import { isStrictDate } from "../strict-date.js";
+import { assessTravelTicketWording, LABEL_VALUE_SEPARATOR, TICKET_NUMBER_LABEL, TICKET_VALUE_TOKEN } from "../travel-ticket-wording.js";
 import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import type { Account, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { normalizeVatRate } from "./purchase-vat-defaults.js";
@@ -2973,8 +2974,10 @@ export function extractSupplierNameWithNotes(
 // G1 / G2: what the file holds and whom it is addressed to
 // ---------------------------------------------------------------------------
 
-// "Pileti nr 260730783843", "Ticket no. A12345": one number per travel document.
-const TICKET_NUMBER_RE = /(?<![\p{L}])(?:pileti?[ \t]*(?:nr|number)|ticket[ \t]*(?:no|nr|number))\.?[:#\t .-]*([A-Z0-9][A-Z0-9/_-]*)/giu;
+// "Pileti nr 260730783843", "Pilet nr …", "Bussipileti nr …", "Ticket no. A12345": one number per travel document.
+// The labels are the ones ticket detection and plan binding read (src/travel-ticket-wording.ts).
+// The value is read whole with the shared token shape, so "123456.001" and "123456\u2011001" are one ticket number.
+const TICKET_NUMBER_RE = new RegExp(String.raw`(?<![\p{L}])${TICKET_NUMBER_LABEL}${LABEL_VALUE_SEPARATOR}(${TICKET_VALUE_TOKEN})`, "iu");
 
 /**
  * G1: two or more distinct ticket numbers mean the file holds several
@@ -2984,11 +2987,17 @@ const TICKET_NUMBER_RE = /(?<![\p{L}])(?:pileti?[ \t]*(?:nr|number)|ticket[ \t]*
  */
 function hasMultipleTicketNumbers(text: string): boolean {
   const numbers = new Set<string>();
-  for (const match of text.matchAll(TICKET_NUMBER_RE)) {
+  let supportCasesOnly = true;
+  for (const match of text.matchAll(new RegExp(TICKET_NUMBER_RE.source, "giu"))) {
     const token = match[1]?.toUpperCase();
     if (token && token.length >= 3 && /\d/.test(token)) numbers.add(token);
+    if (supportCasesOnly && !/\bsupport[ \t]+$/iu.test(text.slice(0, match.index))) supportCasesOnly = false;
   }
-  return numbers.size >= 2;
+  if (numbers.size < 2) return false;
+  const wording = assessTravelTicketWording(text);
+  if (wording.outcome !== "ordinary") return true;
+  // Bare labels can represent separate tickets. Exempt only clear service cases on one bill.
+  return wording.reason === "no_ticket_wording" && !(supportCasesOnly && /\b(?:invoice|arve)\b/iu.test(text));
 }
 
 // A legal form makes a buyer-block line a legal entity. Case-sensitive (English
@@ -3503,6 +3512,7 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
   // Ranked tiers, each matched line by line (never across a newline): an
   // invoice/arve label outranks an order/booking/ticket label wherever the two
   // appear in the document.
+  const ticketNumber = TICKET_NUMBER_RE.test(text) && assessTravelTicketWording(text).outcome !== "ordinary";
   const invoiceNumberTiers: RegExp[][] = [
     [
       // "arve" must not be the tail of another word ("Arveldusarve nr" is a
@@ -3514,7 +3524,8 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
       /(?<![A-Za-zÀ-ž])(?:invoice|arve):[ \t]*#?((?=(?:[A-Z0-9/_-]*?\d){5})[A-Z0-9][A-Z0-9/_-]*)/i,
     ],
     [
-      new RegExp(String.raw`(?:tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\t .-]*(${DOTTED_ORDER_PREFIX}[A-Z0-9/_-]{3,})`, "i"),
+      new RegExp(String.raw`(?:tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?))[:#\t .-]*(${DOTTED_ORDER_PREFIX}[A-Z0-9/_-]{3,})`, "i"),
+      ...(ticketNumber ? [TICKET_NUMBER_RE] : []),
     ],
   ];
 
@@ -3561,7 +3572,9 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
     // is its candidate. On such a line every match, the tax one included,
     // still counts as cut-short evidence (mixed columns keep their hold); a
     // line without a tax label reads only its first match, as before.
-    const matches = [...line.matchAll(/\b(?:number|nr|no\.?)[:#\t -]*([A-Z0-9/_-]{3,})/gi)];
+    // A service case number must not fill a missing invoice number via the generic "nr" fallback.
+    const matches = [...line.matchAll(/\b(?:number|nr|no\.?)[:#\t -]*([A-Z0-9/_-]{3,})/gi)]
+      .filter(match => ticketNumber || !/\b(?:pileti?|support[ \t]+ticket)[: \t]*$/iu.test(line.slice(0, match.index)));
     const taxLabelled = (entry: RegExpMatchArray) => TAX_ID_LABEL_TAIL_RE.test(line.slice(0, entry.index));
     const considered = matches.some(taxLabelled) ? matches : matches.slice(0, 1);
     const selected = considered.find(entry => !taxLabelled(entry));
@@ -4004,6 +4017,7 @@ function supplierNameSource(text: string, fileName: string, supplierName: string
 function invoiceNumberSource(text: string, invoiceNumber: string): { source: FieldProvenance["source"]; rationale?: string } {
   if (invoiceNumber.startsWith("AUTO-")) return { source: "fallback", rationale: "filename_token" };
   const labelPatterns = [
+    TICKET_NUMBER_RE,
     new RegExp(String.raw`(?:arve(?:\/tehingu)?(?:-saateleht)?\s*(?:nr|number|no\.?)|invoice\s*(?:nr|number|no\.?)|dokumendi\s*nr|receipt\s*(?:nr|number|no\.?)|tellimuse\s*number|order\s*number|booking\s*(?:number|no\.?)|pileti\s*nr)[:#\s.-]*(${DOTTED_ORDER_PREFIX}[A-Z0-9/_-]{3,})`, "i"),
     /(?:number|nr|no\.?)[:#\s-]*([A-Z0-9/_-]{3,})/i,
   ];
@@ -4379,8 +4393,7 @@ const CARD_TERMINAL_RECEIPT_KEYWORDS_RE = /\b(kaarditerminal|card terminal|makse
  * A travel ticket that says nothing about its payer: travel-ticket words and none of the other classification
  * words (no invoice word, no receipt/card/payment-method line, no expense or confirmation word). Classified
  * owner-paid or unclassifiable because the payer is unknown. A plain Sõidupilet without other
- * cues stays unclassifiable outside the batch. receipt_batch may treat it as the company's purchase only on company
- * bank evidence (src/receipts/company-paid-ticket.ts).
+ * cues stays unclassifiable outside the batch. The batch holds it for the owner to identify the payer.
  */
 export function isPayerlessTravelTicket(text: string, fileName: string): boolean {
   const combined = `${text}\n${fileName}`;

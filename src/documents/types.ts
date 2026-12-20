@@ -60,6 +60,8 @@ export interface AccountingDocumentBookingFields {
    * (e.g. across years): an exact live supplier+number match becomes a warning
    * instead of a blocker. Bound into the plan fingerprint. Default false. */
   readonly allowDuplicateInvoiceNumber?: boolean;
+  /** Required for travel tickets. Only the owner can confirm company payment. Bound at prepare and repeated at create. */
+  readonly companyPaidTicketConfirmed?: boolean;
 }
 
 export interface PrepareAccountingDocumentInput {
@@ -163,6 +165,8 @@ export interface AccountingDocumentExecution {
   readonly possibleDuplicatePostings?: readonly DuplicatePostingSuspect[];
   /** Live journals already referencing the invoice number (advisory; hits carry raw journal text). */
   readonly journalReferenceScan: JournalReferenceScanResult;
+  /** Travel tickets use comparison-only journal advice, including after draft creation. */
+  readonly travelTicket?: true;
   /** Live invoices the create went ahead despite (allow_duplicate_invoice_number): same number, or same gross and nearby date under another number. */
   readonly duplicateInvoiceAcknowledged?: {
     readonly kind: "number" | "amount_date_other_number";

@@ -3,6 +3,7 @@ import type { Journal } from "./types/api.js";
 import {
   checkJournalReferences,
   findJournalsReferencingDocument,
+  formatJournalReferenceWarnings,
   journalReferenceStrength,
 } from "./journal-reference-scan.js";
 
@@ -125,5 +126,28 @@ describe("checkJournalReferences", () => {
     const result = await checkJournalReferences(api, ["EE1966453"]);
     expect(result.scan_available).toBe(true);
     expect(result.hits.map(hit => hit.journal_id)).toEqual([21]);
+  });
+});
+
+// Live 2026-12-20 F3: a purchase invoice's own registration journal is named as that invoice, not as a journal.
+describe("purchase invoice registration journals", () => {
+  const journals = [
+    journal({ id: 30_001, document_number: "INV-2026-001", operation_type: "PURCHASE_INVOICE", operations_id: 5001 }),
+    journal({ id: 30_002, document_number: "ETR1:INV-2026-001", operation_type: "JOURNAL" }),
+  ];
+
+  it("a hit on a registration journal carries the purchase invoice id", () => {
+    const hits = findJournalsReferencingDocument(journals, ["INV-2026-001"]);
+    expect(hits.map(hit => [hit.journal_id, hit.purchase_invoice_id])).toEqual([[30_001, 5001], [30_002, undefined]]);
+  });
+
+  it("the advisory names the purchase invoice, and the plain journal keeps its journal advice", () => {
+    const hits = findJournalsReferencingDocument(journals, ["INV-2026-001"]);
+    const [invoiceLine, journalLine] = formatJournalReferenceWarnings({ scan_available: true, hits });
+    expect(invoiceLine).toContain("purchase invoice 5001 already carries this document's invoice number");
+    expect(invoiceLine).not.toContain("30001");
+    expect(journalLine).toContain("journal(s) 30002 already reference");
+    expect(formatJournalReferenceWarnings({ scan_available: true, hits }, new Map([[5001, "this_file" as const]]))[0])
+      .toBe("Already booked: purchase invoice 5001 carries this document's invoice number and already has this file attached. Do not book it or attach it again.");
   });
 });

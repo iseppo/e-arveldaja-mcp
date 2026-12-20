@@ -66,6 +66,17 @@ async function run(extractedFields: any, suggestionItem: Record<string, unknown>
   return { result, createAndSetTotals, api };
 }
 
+describe("receipt inbox booking — travel tickets require guided owner review", () => {
+  it.each(["dry_run", "create"] as const)("holds a ticket even outside batch in %s", async mode => {
+    const { result, createAndSetTotals, api } = await run(extracted({ raw_text: "Sõidupilet/Arve T-100" }), {}, mode);
+    expect(result.status).toBe("needs_review");
+    expect(result.notes.join(" ")).toContain("Travel ticket");
+    expect(result.bank_match).toBeUndefined();
+    expect(createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+  });
+});
+
 describe("receipt inbox booking — notes never carry the source filename (finding 12)", () => {
   it("creates the invoice with notes that do not contain the file name", async () => {
     const { result, createAndSetTotals } = await run(extracted(), {});

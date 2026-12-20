@@ -42,7 +42,9 @@ import {
   type RenderedDuplicatePostingSuspect,
 } from "../bank-posting-duplicate-guard.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
-import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock } from "../documents/purchase-invoice-lock.js";
+import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
+import { isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PDF_REFUSAL_MESSAGE } from "../receipts/company-paid-ticket.js";
 import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
 import { amountReviewMessage, validateInvoiceData } from "../documents/invoice-validation.js";
 import { DOCUMENT_CHECK_FIELDS, attributableSupplierVatNumbers, documentFieldMismatches, documentFieldWarnings, reverseChargeRowCheck, type DocumentFieldMismatch, type ReverseChargeRowMismatch } from "../documents/direct-create-checks.js";
@@ -761,6 +763,12 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
           mutation_occurred: false,
         } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
+      // This writer cannot bind the owner's confirmation for a travel ticket.
+      if (isTravelTicketDocument(parsed.text, documentUpload.fileName)) {
+        return toolError({
+          category: TRAVEL_TICKET_CODES.needsPrepare, error: TRAVEL_TICKET_PDF_REFUSAL_MESSAGE, retry: "never", mutation_occurred: false,
+        } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+      }
       // The document's order / cart number goes into the notes (okt 2026
       // finding 5), read from the sha-verified snapshot's text layer outside
       // the invoice lock. A read failure adds no line and never fails the create.
@@ -770,8 +778,16 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       } catch {
         orderReferenceNote = undefined;
       }
-      return await withPurchaseDocumentLock(api, documentUpload.source_sha256, async hold => {
-      if (hold) return toolError({ category: hold.code, error: hold.message, retry: "never", mutation_occurred: false } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+      return await withTicketCheckedCreate(api, documentUpload.source_sha256, {
+      ownerHold: hold => toolError({ category: hold.code, error: hold.message, retry: "never", mutation_occurred: false } satisfies CreatePurchaseInvoiceFromPdfFailurePayload),
+      preflight: async () => ({ context: undefined }),
+      // The create boundary's ticket step: the same parsed upload as above (no re-read); this tool passes ordinary documents only.
+      ticket: async () => {
+        return !isTravelTicketDocument(parsed.text, documentUpload.fileName) ? { pass: true as const } : { stop: toolError({
+          category: TRAVEL_TICKET_CODES.needsPrepare, error: TRAVEL_TICKET_PDF_REFUSAL_MESSAGE, retry: "never", mutation_occurred: false,
+        } satisfies CreatePurchaseInvoiceFromPdfFailurePayload) };
+      },
+      write: async () => {
       const supplier = await api.clients.get(params.supplier_client_id);
       const allClients = await api.clients.listAll().catch(() => [supplier]);
       const own = await resolveOwnCompanyIdentifiers(api, allClients, { fresh: true });
@@ -1084,6 +1100,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
           } satisfies CreatePurchaseInvoiceFromPdfPayload),
         }],
       };
+            },
       });
       } finally {
         await documentUpload.cleanup();

@@ -20,6 +20,7 @@ import { createAccountingDocumentOperations } from "../documents/operations.js";
 import { failureResponsePayload } from "../operation-outcome.js";
 import { formatDuplicatePostingWarnings } from "../bank-posting-duplicate-guard.js";
 import { formatJournalReferenceWarnings } from "../journal-reference-scan.js";
+import { TRAVEL_TICKET_CODES } from "../receipts/company-paid-ticket.js";
 import type { AccountingDocumentPreview } from "../documents/types.js";
 import type { Resolution } from "../resolution/types.js";
 import type { SupplierRef } from "../resolution/supplier-default-resolution.js";
@@ -218,6 +219,8 @@ function renderPreview(preview: AccountingDocumentPreview) {
               : source ? "Check the document text against the extracted values. "
               : "For printed lines or references, repeat prepare with include_source_text=true. ") +
             "For a booking plan, repeat prepare with the file and reviewed supplier_client_id, invoice_number, invoice_date, journal_date, term_days, items, exact totals and payment details."
+          : preview.blockers.some(blocker => blocker.code === TRAVEL_TICKET_CODES.payerUnproven)
+            ? "Ask the owner who paid this travel ticket. Compare possible matches before proceeding. If the owner confirms the company paid and the ticket still needs booking, repeat mode='prepare' with the reviewed booking fields and company_paid_ticket_confirmed=true. If the owner paid, review it as an owner expense."
           : preview.blockers.some(blocker => blocker.code === "supplier_identifier_ambiguous")
             ? "Resolve the flagged items (supplier/validation) before booking. supplier_identifier_ambiguous: when the operator confirms the supplier is the client whose registry code or VAT number this document prints, call mode='prepare' again with the final booking fields and that client's supplier_client_id — it acknowledges the contested identifier (recorded in booking_review.supplier_identifier_acknowledged). A client matching none of the printed identifiers keeps the blocker."
             : "Resolve the flagged items (supplier/validation) before booking.",
@@ -259,6 +262,7 @@ interface DocArgs {
   base_gross_price?: number;
   block_on_duplicate?: boolean;
   allow_duplicate_invoice_number?: boolean;
+  company_paid_ticket_confirmed?: boolean;
   acknowledged_duplicate_invoice_ids?: number[];
 }
 
@@ -280,6 +284,7 @@ const READING_DESCRIPTION = " Verified reading (you read the document yourself):
 const READING_REFUSED_ARGS = [
   "supplier_client_id", "invoice_number", "invoice_date", "vat_price", "gross_price", "currency", "currency_rate",
   "base_net_price", "base_vat_price", "base_gross_price", "bank_account_no", "ref_number", "notes", "allow_duplicate_invoice_number",
+  "company_paid_ticket_confirmed",
 ] as const;
 
 // mode='create' on a verified reading: the booking was bound at verify; a booking argument here is refused.
@@ -458,6 +463,7 @@ export function registerProcessAccountingDocumentTool(
       base_gross_price: z.number().optional().describe("Gross in EUR at currency_rate."),
       block_on_duplicate: z.boolean().optional().describe("Booking-binding prepare + mode='create': refuse creation when the cash outflow looks like an already-booked duplicate (default false: warn only)."),
       allow_duplicate_invoice_number: z.boolean().optional().describe("Booking-binding prepare + mode='create': explicit acknowledgement that the supplier reuses this invoice number (e.g. across years) — an existing live invoice with the same supplier and number becomes a warning instead of a blocker (default false). Bound into the plan; pass the SAME value at create."),
+      company_paid_ticket_confirmed: z.boolean().optional().describe("Required for travel tickets. Only after the owner confirms the company paid this ticket, pass true with the reviewed booking at prepare and repeat true at create. Bank text cannot replace confirmation."),
       ...readingShape,
       ...visual.shape,
     },
@@ -730,6 +736,7 @@ export function registerProcessAccountingDocumentTool(
             ...(args.base_gross_price !== undefined ? { baseGrossPrice: args.base_gross_price } : {}),
             ...(args.block_on_duplicate !== undefined ? { blockOnDuplicate: args.block_on_duplicate } : {}),
             ...(args.allow_duplicate_invoice_number !== undefined ? { allowDuplicateInvoiceNumber: args.allow_duplicate_invoice_number } : {}),
+            ...(args.company_paid_ticket_confirmed !== undefined ? { companyPaidTicketConfirmed: args.company_paid_ticket_confirmed } : {}),
           };
         }
         const outcome = await operations.prepare({
@@ -835,6 +842,7 @@ export function registerProcessAccountingDocumentTool(
         baseGrossPrice: args.base_gross_price,
         blockOnDuplicate: args.block_on_duplicate,
         allowDuplicateInvoiceNumber: args.allow_duplicate_invoice_number,
+        companyPaidTicketConfirmed: args.company_paid_ticket_confirmed,
       });
       if (!outcome.ok) {
         // Was a hardcoded allow-list of ONE code. invoice_creation_failed and
@@ -854,7 +862,14 @@ export function registerProcessAccountingDocumentTool(
       const warnings = execution.duplicateScan.skipped_no_eur_amount
         ? [execution.duplicateScan.scan_note ?? "Duplicate scan skipped: no EUR-equivalent gross amount available."]
         : formatDuplicatePostingWarnings(execution.duplicateScan, execution.duplicateCandidate, t => wrapUntrustedOcr(t) ?? "");
-      warnings.push(...formatJournalReferenceWarnings(execution.journalReferenceScan));
+      if (execution.travelTicket && execution.journalReferenceScan.hits.length > 0) {
+        for (const hit of execution.journalReferenceScan.hits) {
+          const entry = hit.purchase_invoice_id !== undefined ? `purchase invoice ${hit.purchase_invoice_id}` : `journal ${hit.journal_id}`;
+          warnings.push(`Possible match by reference. Compare ${entry} with this ticket before confirming the draft.`);
+        }
+      } else {
+        warnings.push(...formatJournalReferenceWarnings(execution.journalReferenceScan));
+      }
       const referencingJournalIds = execution.journalReferenceScan.hits.map(hit => hit.journal_id);
       return textResult({
         result: {

@@ -1438,6 +1438,461 @@ describe("AccountingDocumentOperations.create", () => {
       expect(createdNotes(api)).toBe("Sõit");
     });
   });
+
+  describe("guided travel ticket payer confirmation", () => {
+    const TICKET_LINES = [
+      "ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Reisi kokkuvõte: Tallinn - Tartu",
+      "Ostukorvi nr: 2603209999", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR",
+    ];
+    const HISTORY = { id: 10, clients_id: 4242, number: "H-1", status: "CONFIRMED", create_date: "2026-02-10", gross_price: 9.5, cl_currencies_id: "EUR" };
+    const companyRow = { id: 41, status: "PROJECT", type: "C", amount: 124, base_amount: 124, cl_currencies_id: "EUR", date: "2026-03-20",
+      bank_account_name: "ACME", description: "ACME OÜ 260320\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]", is_deleted: false };
+    const ticketBooking = () => ({
+      ...bookingFields(), invoiceNumber: "2603200001", invoiceDate: "2026-03-20", journalDate: "2026-03-20", termDays: 0,
+      items: [{ custom_title: "Bussipilet", cl_purchase_articles_id: 1, purchase_accounts_id: 5000, total_net_price: 100, vat_rate_dropdown: "24" }],
+      vatPrice: 24, grossPrice: 124, notes: "Ostukorvi/tellimuse nr: 2603209999",
+    });
+    function ticketSetup(bankRows: unknown[] = [], journals: unknown[] = []) {
+      mockedParseDocument.mockResolvedValue(parseOfLines(TICKET_LINES));
+      const setupResult = createSetup();
+      setupResult.api.purchaseInvoices.listAll.mockResolvedValue([HISTORY]);
+      setupResult.api.transactions.listAll.mockResolvedValue(bankRows);
+      setupResult.api.journals.listAll.mockResolvedValue(journals);
+      return setupResult;
+    }
+
+    it("the extraction preview asks who paid even with a matching payment", async () => {
+      const { path, ops } = ticketSetup([companyRow]);
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const blocker = preview.value.blockers.find(entry => entry.code === "travel_ticket_payer_unproven");
+      expect(blocker?.message).toMatch(/owner/i);
+      expect(blocker?.message).toContain("company_paid_ticket_confirmed=true");
+      expect(preview.value.planHandle).toBeUndefined();
+    });
+
+    it("no company bank payment: a booking-bound prepare issues no plan handle", async () => {
+      const { path, api, ops } = ticketSetup();
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+      expect(preview.value.planHandle).toBeUndefined();
+      expectNoWrites(api);
+    });
+
+    it("the owner's confirmation that the company paid it lifts only this blocker, is bound into the plan and must be repeated at create", async () => {
+      const { path, sha256, api, ops } = ticketSetup();
+      const preview = await ops.prepare({ source: { file_path: path }, booking: { ...ticketBooking(), companyPaidTicketConfirmed: true } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers).toEqual([]);
+      expect(preview.value.warnings.find(entry => entry.code === "travel_ticket_payer_confirmed")?.message)
+        .toMatch(/owner confirmed/i);
+      const handle = preview.value.planHandle!;
+      expect(typeof handle).toBe("string");
+      const input = { source: { file_path: path }, sourceSha256: sha256, planHandle: handle, ...ticketBooking() };
+      const drift = await ops.create(input);
+      expect(drift.ok).toBe(false);
+      if (!drift.ok) expect(drift.error.code).toBe("plan_drift");
+      expectNoWrites(api);
+      const again = await ops.prepare({ source: { file_path: path }, booking: { ...ticketBooking(), companyPaidTicketConfirmed: true } });
+      if (!again.ok) throw new Error(again.error.code);
+      const created = await ops.create({ ...input, planHandle: again.value.planHandle!, companyPaidTicketConfirmed: true });
+      expect(created.ok).toBe(true);
+      expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    });
+
+    // Each of these payment stories is irrelevant to the payer decision, even an exact reference.
+    it.each([
+      ["the supplier alone", [companyRow]],
+      ["an exact ticket", [{ ...companyRow, description: "Pileti nr 2603200001" }]],
+      ["two matching payments", [companyRow, { ...companyRow, id: 42, date: "2026-03-21" }]],
+      ["a salary payment", [{ ...companyRow, description: "ACME OÜ palk" }]],
+      ["importer instruction", [{ ...companyRow, description: "[e-arveldaja-mcp:camt instr=2603200001]" }]],
+      ["importer bank reference", [{ ...companyRow, description: "[e-arveldaja-mcp:camt br=2603200001]" }]],
+      ["Wise reference", [{ ...companyRow, ref_number: "WISE:777777" }]],
+      ["a different short ticket", [{ ...companyRow, description: "Pilet 77777" }]],
+      ["a different registry-shaped ticket", [{ ...companyRow, description: "Pilet 12345678" }]],
+      ["a different dotted ticket", [{ ...companyRow, description: "Pilet 123456.78" }]],
+      ["a different VAT-shaped ticket", [{ ...companyRow, description: "Pilet EE2603200002" }]],
+      ["an exact basket", [{ ...companyRow, bank_account_name: null, description: "Ostukorvi nr-2603209999" }]],
+      ["a basket and a supplier-only row", [{ ...companyRow, bank_account_name: null, description: "Ostukorvi nr-2603209999" }, { ...companyRow, id: 42 }]],
+    ] as const)("holds without reading the bank for %s", async (_name, rows) => {
+      const { path, api, ops } = ticketSetup([...rows]);
+      const preview = await ops.prepare({ source: { file_path: path }, booking: { ...ticketBooking(), companyPaidTicketConfirmed: false } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+      expect(preview.value.planHandle).toBeUndefined();
+      expect(api.transactions.listAll).not.toHaveBeenCalled();
+      expectNoWrites(api);
+    });
+
+    // ROOTCAUSE step 6: the basket on an entry whose kind, currency and amount cannot be read is only a named possible match.
+    it("a journal carrying the basket number with unreadable facts is named for comparison, and the owner question stays", async () => {
+      const { path, ops } = ticketSetup([], [{ id: 901, title: "ACME pilet 2603209999", effective_date: "2026-03-20", registered: true, postings: [] }]);
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const message = preview.value.blockers.find(entry => entry.code === "travel_ticket_payer_unproven")?.message ?? "";
+      expect(message).toContain("journal 901");
+      expect(message).not.toContain("Do not book it again");
+      expect(message).not.toMatch(/attach/i);
+      expect(message).toContain("company_paid_ticket_confirmed=true");
+    });
+
+    it("a balanced posting is still only a candidate, and the payer question stays", async () => {
+      const legs = [
+        { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount: 124, base_amount: 124 },
+        { accounts_id: 5230, type: "D", amount: 124, base_amount: 124 },
+      ];
+      const booked = { id: 901, title: "ACME pilet 2603209999", effective_date: "2026-03-20", registered: true, operation_type: "TRANSACTION",
+        clients_id: 4242, cl_currencies_id: "EUR", postings: legs };
+      const { path, api, ops } = ticketSetup([], [booked]);
+      api.journals.listAllWithPostings.mockResolvedValue([booked]);
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const message = preview.value.blockers.find(entry => entry.code === "travel_ticket_payer_unproven")?.message ?? "";
+      expect(message).toContain("journal 901");
+      expect(message).not.toMatch(/booked already|do not book|attach/i);
+      expect(message).toContain("company_paid_ticket_confirmed=true");
+    });
+
+    it.each([false, true])("a registration matching the ticket and attachment only prompts comparison (owner confirmed: %s)", async confirmed => {
+      const registration = { id: 30_001, document_number: "2603200001", title: "ACME OÜ", effective_date: "2026-03-20", registered: true,
+        operation_type: "PURCHASE_INVOICE", operations_id: 5001, postings: [] };
+      const { path, api, ops } = ticketSetup([], [registration]);
+      api.purchaseInvoices.get.mockResolvedValue({ id: 5001, clients_id: 4242, number: "2603200001", status: "CONFIRMED", base_document_files_id: 77 });
+      (api.purchaseInvoices as unknown as { getDocument: unknown }).getDocument = vi.fn().mockResolvedValue({
+        name: "invoice.pdf", contents: Buffer.from("%PDF-1.4 fixture").toString("base64"),
+      });
+      const preview = await ops.prepare({ source: { file_path: path }, booking: { ...ticketBooking(), companyPaidTicketConfirmed: confirmed } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const messages = [...preview.value.blockers, ...preview.value.warnings].map(entry => entry.message).join(" ");
+      expect(messages).toContain("purchase invoice 5001");
+      expect(messages).not.toMatch(/already booked|do not book|attach/i);
+    });
+
+    it("a booking corrected to another amount is not proven by the printed amount's payment", async () => {
+      const { path, ops } = ticketSetup([companyRow]);
+      const booking = { ...ticketBooking(), items: [{ ...ticketBooking().items[0]!, total_net_price: 200 }], vatPrice: 48, grossPrice: 248 };
+      const preview = await ops.prepare({ source: { file_path: path }, booking });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+      expect(preview.value.planHandle).toBeUndefined();
+    });
+
+    it("a payment of the reviewed amount does not prove a ticket printing another amount", async () => {
+      const { path, ops } = ticketSetup([{ ...companyRow, amount: 248, base_amount: 248 }]);
+      const booking = { ...ticketBooking(), items: [{ ...ticketBooking().items[0]!, total_net_price: 200 }], vatPrice: 48, grossPrice: 248 };
+      const preview = await ops.prepare({ source: { file_path: path }, booking });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+      expect(preview.value.planHandle).toBeUndefined();
+    });
+
+    // Astra 2026-12-20 B3: the check does not depend on the classification or the file name.
+    it.each([
+      // Astra round 3 R1: the original round-2 texts, "Pileti nr" with no travel line, are held again.
+      ["a receipt-named ticket", "receipt.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["a ticket with an unnamed card payment line", "pilet.pdf", ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Makseviis: kaart", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      // Astra round 2 B2: the "Pilet nr" spelling and a Bussipilet heading under an invoice heading.
+      ["a 'Pilet nr' bus ticket under invoice.pdf", "invoice.pdf", ["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "Pilet nr 2603200001", "Bussipilet Tallinn–Tartu", "Väljumine 18:00", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["an English ticket with From, To and Seat", "invoice.pdf", ["ACME OÜ", "Reg. nr 17487472", "Invoice", "Ticket No 2603200001", "From: Tallinn", "To: Tartu", "Seat 12A", "Date: 20.03.2026", "Total: 124.00 EUR"]],
+      ["an English ticket under invoice.pdf", "invoice.pdf", ["ACME OÜ", "Reg. nr 17487472", "Invoice", "Ticket No 2603200001", "Journey: Tallinn - Tartu", "Basket No 2603209999", "Date: 20.03.2026", "Total: 124.00 EUR"]],
+    ])("%s without a company payment: held at prepare, no handle, zero writes", async (_name, fileName, lines) => {
+      const { api, ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(lines));
+      const dir = mkdtempSync(join(tmpdir(), "doc-op-ticket-"));
+      tempDirs.push(dir);
+      const path = join(dir, fileName);
+      writeFileSync(path, "%PDF-1.4 ticket variant");
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+      expect(preview.value.planHandle).toBeUndefined();
+      expectNoWrites(api);
+    });
+
+    it.each([false, true])("create refuses a newly detected ticket even if the owner flag was %s", async confirmed => {
+      const booking = { ...ticketBooking(), companyPaidTicketConfirmed: confirmed };
+      const { path, sha256, api, ops } = ticketSetup([companyRow]);
+      mockedParseDocument.mockResolvedValue(parseOfLines(["ACME OÜ", "Reg. nr 17487472", "Arve 2603200001", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]));
+      const preview = await ops.prepare({ source: { file_path: path }, booking });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(typeof preview.value.planHandle).toBe("string");
+      mockedParseDocument.mockResolvedValue(parseOfLines(TICKET_LINES));
+      const created = await ops.create({ source: { file_path: path }, sourceSha256: sha256, planHandle: preview.value.planHandle!, ...booking });
+      expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+      expectNoWrites(api);
+    });
+
+    // Astra round 2 M4: a service invoice with a "Pileti nr" support label and no trip is no travel ticket.
+    it("a service invoice with a support 'Pileti nr' label and no trip gets no ticket blocker and a plan", async () => {
+      const { ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "IT kasutajatugi",
+        "Pileti nr 2603200001", "Tööjaama hooldus 1 h", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]));
+      const dir = mkdtempSync(join(tmpdir(), "doc-op-support-"));
+      tempDirs.push(dir);
+      const path = join(dir, "arve.pdf");
+      writeFileSync(path, "%PDF-1.4 support invoice");
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(typeof preview.value.planHandle).toBe("string");
+    });
+
+    it.each([
+      ["Order No-123456", "123456", "123456"], ["Order No: 123456", "123456", "123456"],
+      ["Order No-123456", "123456", ""], ["Order No: 123456", "123456", ""],
+      ["Order No 123456 Arve nr 5401", "123456", "5401"],
+      ["Order No 123456.001 Arve nr 123456001", "123456.001", "123456001"],
+      ["Order No 123456.78", "123456.78", ""],
+    ])("order '%s', basket %s and competing invoice '%s' cannot prove the payer", async (description, basket, number) => {
+      const { path, api, ops } = ticketSetup([{ ...companyRow, bank_account_name: "Pood OÜ", description }]);
+      mockedParseDocument.mockResolvedValue(parseOfLines(TICKET_LINES.map(line => line.replace("2603209999", basket))));
+      if (number) api.purchaseInvoices.listAll.mockResolvedValue([HISTORY, { ...HISTORY, id: 54, clients_id: 8, number, create_date: "2026-03-20", gross_price: 124 }]);
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+      expect(preview.value.planHandle).toBeUndefined();
+      expectNoWrites(api);
+    });
+
+    it.each([false, true])("a separate-invoice override never confirms the payer (previous transaction linked: %s)", async linked => {
+      const { path, api, ops } = ticketSetup([companyRow]);
+      api.purchaseInvoices.listAll.mockResolvedValue([HISTORY, {
+        ...HISTORY, id: 54, number: "2603200001", create_date: "2026-03-16", gross_price: 124,
+        transactions: linked ? [41] : [], payment_status: linked ? "PAID" : "NOT_PAID",
+      }]);
+      const preview = await ops.prepare({ source: { file_path: path }, booking: { ...ticketBooking(), allowDuplicateInvoiceNumber: true } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toEqual(["travel_ticket_payer_unproven"]);
+      expect(preview.value.planHandle).toBeUndefined();
+      expectNoWrites(api);
+    });
+
+    it.each([
+      ["Order No 261201241979", "261201241979", "Payment 261201241979-002", "Payment 261201241979"],
+      ["Pileti nr 123456,01", "123456", "Pilet 123456", ""],
+    ])("a clipped reference cannot prove %s", async (label, prefix, description, ref_number) => {
+      const { path, api, ops } = ticketSetup([{ ...companyRow, bank_account_name: "Pood OÜ", description, ref_number }]);
+      mockedParseDocument.mockResolvedValue(parseOfLines(TICKET_LINES.map(line => line.startsWith("Pileti nr") ? label : line)));
+      const preview = await ops.prepare({ source: { file_path: path }, booking: { ...ticketBooking(), invoiceNumber: prefix } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+      expect(preview.value.planHandle).toBeUndefined();
+      expectNoWrites(api);
+    });
+
+    // Astra ROOTCAUSE MAJOR: an unpaid IT maintenance invoice with a case label "Pileti nr" gets a plan, not a payer hold.
+    it.each(["IT hooldus", "IT kasutajatugi"])("an invoice billing '%s' by the hour with a 'Pileti nr' case label gets a plan", async line => {
+      const { path, ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", line, "Pileti nr 2603200001",
+        "Tööjaama hooldus 1 h", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]));
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(typeof preview.value.planHandle).toBe("string");
+    });
+
+    // Astra round 3 R3: From/To billing parties on an IT invoice are no trip.
+    it("an IT invoice with From and To billing parties and a support ticket number gets no ticket blocker and a plan", async () => {
+      const { ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(["ACME OÜ", "Reg. nr 17487472", "Invoice 2603200001", "From: ACME OÜ",
+        "To: Näidis OÜ", "Support ticket no 448812", "Workstation maintenance 1h", "Date: 20.03.2026", "Total: 124.00 EUR"]));
+      const dir = mkdtempSync(join(tmpdir(), "doc-op-it-invoice-"));
+      tempDirs.push(dir);
+      const path = join(dir, "invoice.pdf");
+      writeFileSync(path, "%PDF-1.4 it invoice");
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(typeof preview.value.planHandle).toBe("string");
+    });
+
+    // Astra round 5 R5-M1: clear IT support invoices without travel evidence get a plan, with no bank read.
+    it.each([
+      ["IT TUGI", ["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "IT TUGI", "Pileti nr 2603200001", "IT TUGI 1 h", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["IT tugi", ["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "IT tugi", "Pileti nr 2603200001", "IT tugi 1 h", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+      ["IT kasutajatugi", ["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", "IT kasutajatugi", "Pileti nr 2603200001", "Kasutajatoe kuutasu 1 tk", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]],
+    ])("an unpaid '%s' invoice with a case label gets a plan and no bank read", async (_name, lines) => {
+      const { api, ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(lines));
+      const dir = mkdtempSync(join(tmpdir(), "doc-op-it-support-"));
+      tempDirs.push(dir);
+      const path = join(dir, "arve.pdf");
+      writeFileSync(path, "%PDF-1.4 it support");
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(typeof preview.value.planHandle).toBe("string");
+      expect(api.transactions.listAll).not.toHaveBeenCalled();
+    });
+
+    // Astra round 5 R5-B1: a labelled basket that looks like money is kept; with a supplier-only rival nothing is bound.
+    it("a basket payment 'Order No 123456.01' plus a supplier-only row: no plan, and never row 42 on the supplier alone", async () => {
+      const lines = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Reisi kokkuvõte: Tallinn - Tartu", "Ostukorvi nr: 123456.01",
+        "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"];
+      const basketRow = { ...companyRow, bank_account_name: null, description: "Order No 123456.01\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" };
+      const { path, ops } = ticketSetup([basketRow, { ...companyRow, id: 42 }]);
+      mockedParseDocument.mockResolvedValue(parseOfLines(lines));
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+      expect(preview.value.planHandle).toBeUndefined();
+    });
+
+    // MINOR 9: an unidentified supplier is not called a supplier without history.
+    it("an unidentified supplier is still held", async () => {
+      const { path, api, ops } = ticketSetup();
+      api.clients.listAll.mockResolvedValue([]);
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
+    });
+
+    it("an ordinary invoice gets no ticket blocker", async () => {
+      const { path, ops } = createSetup();
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(preview.value.warnings.map(entry => entry.code)).not.toContain("travel_ticket_company_payment");
+    });
+
+    const confirmedBooking = { ...ticketBooking(), companyPaidTicketConfirmed: true };
+    async function reviewedTicket() {
+      const setup = ticketSetup([companyRow]);
+      const source = { file_path: setup.path };
+      const preview = await setup.ops.prepare({ source, booking: confirmedBooking });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(typeof preview.value.planHandle).toBe("string");
+      return { ...setup, input: { source, sourceSha256: setup.sha256, planHandle: preview.value.planHandle!, ...confirmedBooking } };
+    }
+
+    it.each([{ company_payment_transaction_id: 41 }, { travel_ticket: true, owner_confirmed: true }])(
+      "a legacy plan without bound printed fields is refused at create", async legacy => {
+        const { api, runtime, ops, input } = await reviewedTicket();
+        const consume = runtime.planStore.consume.bind(runtime.planStore);
+        vi.spyOn(runtime.planStore, "consume").mockImplementation(((planHandle: string, domain: string) => {
+          const plan = consume(planHandle as never, domain as never);
+          return { ...plan, privatePayload: { ...(plan.privatePayload as object), ticket_payer: legacy } };
+        }) as never);
+        expect(await ops.create(input)).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+        expectNoWrites(api);
+      },
+    );
+
+    it.each([
+      ["ticket", "Pileti nr 2603200001", "Pileti nr 2603200002"],
+      ["comma continuation", "Pileti nr 2603200001", "Pileti nr 2603200001,01"],
+      ["gross", "124.00", "125.00"],
+      ["date", "20.03.2026", "21.03.2026"],
+      ["currency", "EUR", "USD"],
+      ["basket", "2603209999", "2603209998"],
+    ])("a changed printed %s stops even a confirmed ticket", async (_field, from, to) => {
+      const { api, ops, input } = await reviewedTicket();
+      mockedParseDocument.mockResolvedValue(parseOfLines(TICKET_LINES.map(line => line.replace(from, to))));
+      expect(await ops.create(input)).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+      expectNoWrites(api);
+    });
+
+    it("an unrelated OCR change is safe, with no bank read on either pass", async () => {
+      const { api, ops, input } = await reviewedTicket();
+      mockedParseDocument.mockResolvedValue(parseOfLines(TICKET_LINES.map(line => line.replace("Tallinn - Tartu", "Tallinn - Tartu."))));
+      expect((await ops.create(input)).ok).toBe(true);
+      expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+      expect(api.transactions.listAll).not.toHaveBeenCalled();
+    });
+
+    it("a lost ticket label at create invalidates the owner's earlier confirmation", async () => {
+      const { api, ops, path, sha256 } = ticketSetup();
+      const lines = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Väljumine: 20.03.2026 18:00", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"];
+      mockedParseDocument.mockResolvedValue(parseOfLines(lines));
+      const source = { file_path: path };
+      const preview = await ops.prepare({ source, booking: confirmedBooking });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(typeof preview.value.planHandle).toBe("string");
+      mockedParseDocument.mockResolvedValue(parseOfLines(lines.map(line => line.replace("Pileti nr", "PiIeti nr"))));
+      const created = await ops.create({ source, sourceSha256: sha256, planHandle: preview.value.planHandle!, ...confirmedBooking });
+      expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+      expectNoWrites(api);
+    });
+  });
+
+  // Live 2026-12-20 F3: a document already booked as a purchase invoice is named as that invoice, not its journal.
+  describe("a journal hit on a purchase invoice's own registration journal", () => {
+    const registration = { id: 30_001, document_number: "INV-1", title: "ACME OÜ", effective_date: "2026-06-15", registered: true,
+      operation_type: "PURCHASE_INVOICE", operations_id: 5001, postings: [] };
+
+    it("names the purchase invoice and that this file is already attached", async () => {
+      const { path, api, ops } = createSetup();
+      const bytes = Buffer.from("%PDF-1.4 fixture").toString("base64");
+      api.journals.listAll.mockResolvedValue([registration]);
+      api.purchaseInvoices.listAll.mockResolvedValue([{ id: 5001, clients_id: 4242, number: "INV-1", status: "CONFIRMED", base_document_files_id: 77 }]);
+      api.purchaseInvoices.get.mockResolvedValue({ id: 5001, clients_id: 4242, number: "INV-1", status: "CONFIRMED", base_document_files_id: 77 });
+      (api.purchaseInvoices as unknown as { getDocument: unknown }).getDocument = vi.fn().mockResolvedValue({ name: "invoice.pdf", contents: bytes });
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const message = preview.value.warnings.find(entry => entry.code === "invoice_referenced_by_journal")?.message ?? "";
+      expect(message).toContain("purchase invoice 5001");
+      expect(message).toContain("already has this file attached");
+      expect(message).not.toContain("30001");
+      expect(message).not.toContain("attach it to that journal");
+    });
+
+    it("an invoice whose attachment is other bytes is named with a check, and a plain journal keeps the journal advice", async () => {
+      const { path, api, ops } = createSetup();
+      api.journals.listAll.mockResolvedValue([registration, { id: 29_551_084, document_number: "ETR1:INV-1", title: "Ettemaks", effective_date: "2026-06-01", postings: [] }]);
+      api.purchaseInvoices.listAll.mockResolvedValue([{ id: 5001, clients_id: 4242, number: "INV-1", status: "CONFIRMED", base_document_files_id: 77 }]);
+      api.purchaseInvoices.get.mockResolvedValue({ id: 5001, clients_id: 4242, number: "INV-1", status: "CONFIRMED", base_document_files_id: 77 });
+      (api.purchaseInvoices as unknown as { getDocument: unknown }).getDocument = vi.fn().mockResolvedValue({ name: "other.pdf", contents: Buffer.from("other bytes").toString("base64") });
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const message = preview.value.warnings.find(entry => entry.code === "invoice_referenced_by_journal")?.message ?? "";
+      expect(message).toContain("purchase invoice 5001 already carries this document's invoice number");
+      expect(message).toContain("It already has a document attached");
+      expect(message).toContain("journal(s) 29551084 already reference");
+      expect(message).not.toContain("30001");
+    });
+
+    // Astra 2026-12-20 MINOR 8: presence comes from a fresh read and a failed check stays unknown.
+    it("a stale list row without a file and a failed download is unknown: no attach advice", async () => {
+      const { path, api, ops } = createSetup();
+      api.journals.listAll.mockResolvedValue([registration]);
+      api.purchaseInvoices.listAll.mockResolvedValue([{ id: 5001, clients_id: 4242, number: "INV-1", status: "CONFIRMED", base_document_files_id: null }]);
+      api.purchaseInvoices.get.mockResolvedValue({ id: 5001, clients_id: 4242, number: "INV-1", status: "CONFIRMED", base_document_files_id: 77 });
+      (api.purchaseInvoices as unknown as { getDocument: unknown }).getDocument = vi.fn().mockRejectedValue(new Error("download failed"));
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const message = preview.value.warnings.find(entry => entry.code === "invoice_referenced_by_journal")?.message ?? "";
+      expect(message).toContain("Its current attachment could not be checked");
+      expect(message).not.toContain("attach this file");
+    });
+
+    it("a stale list row without a file whose fresh detail has other bytes is another document", async () => {
+      const { path, api, ops } = createSetup();
+      api.journals.listAll.mockResolvedValue([registration]);
+      api.purchaseInvoices.listAll.mockResolvedValue([{ id: 5001, clients_id: 4242, number: "INV-1", status: "CONFIRMED" }]);
+      api.purchaseInvoices.get.mockResolvedValue({ id: 5001, clients_id: 4242, number: "INV-1", status: "CONFIRMED", base_document_files_id: 77 });
+      (api.purchaseInvoices as unknown as { getDocument: unknown }).getDocument = vi.fn().mockResolvedValue({ name: "x.pdf", contents: Buffer.from("other").toString("base64") });
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const message = preview.value.warnings.find(entry => entry.code === "invoice_referenced_by_journal")?.message ?? "";
+      expect(message).toContain("It already has a document attached");
+      expect(message).not.toContain("attach this file to that purchase invoice");
+    });
+
+    it("a fourth distinct invoice hit is not checked and gets no attach advice", async () => {
+      const { path, api, ops } = createSetup();
+      const hits = [5001, 5002, 5003, 5004].map((id, index) => ({ ...registration, id: 30_001 + index, operations_id: id }));
+      api.journals.listAll.mockResolvedValue(hits);
+      api.purchaseInvoices.listAll.mockResolvedValue([5001, 5002, 5003, 5004].map(id => ({ id, clients_id: 4242, number: "INV-1", status: "CONFIRMED" })));
+      api.purchaseInvoices.get.mockImplementation(async (id: number) => ({ id, clients_id: 4242, number: "INV-1", status: "CONFIRMED" }));
+      const preview = await ops.prepare({ source: { file_path: path } });
+      if (!preview.ok) throw new Error(preview.error.code);
+      const message = preview.value.warnings.find(entry => entry.code === "invoice_referenced_by_journal")?.message ?? "";
+      expect(message).toContain("purchase invoice 5004 already carries this document's invoice number, so it may already be booked. Its current attachment could not be checked.");
+      expect(message).toContain("purchase invoice 5003 already carries this document's invoice number, so it may already be booked. Verify before proceeding; if it is the same document, attach this file");
+    });
+  });
 });
 
 describe("AccountingDocumentOperations.confirmDraft", () => {

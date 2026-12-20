@@ -14,8 +14,8 @@ import type { CompanyVatInfo } from "./types/api.js";
 // Only these review hints can reach a tool. Never interpolate document text,
 // the Markdown body or operator-supplied strings into a hint.
 const readingNotes = {
-  ticket_basket: "Check ticket and basket numbers separately. One bank payment cannot independently prove each ticket.",
-  ticket_qr: "Distinguish the QR payload from money. Verify the printed currency and the bank payment.",
+  ticket_basket: "Check ticket and basket numbers separately. Ask the owner who paid for this ticket.",
+  ticket_qr: "Distinguish the QR payload from money. Check the printed currency and ask the owner who paid.",
   tax_footnote: "Check tax in the totals. A bracketed footnote or the following invoice number can look like an amount.",
   repeated_total: "Check repeated totals against the final invoice. Check for an advance invoice before booking.",
   advance_balance: "Separate the invoice total from advances and the balance still payable.",

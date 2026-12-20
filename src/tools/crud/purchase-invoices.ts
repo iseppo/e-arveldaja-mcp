@@ -137,7 +137,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
   });
 
   registerTool(server, "create_purchase_invoice",
-    "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate = the ECB rate of the invoice date (foreign units per 1 EUR, e.g. USD 1.08), never the bank's or Wise's rate; a rate off ECB is reported.",
+    "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). For a travel ticket, check for existing bookings and ask the owner to confirm the company paid before using this manual tool. Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate = the ECB rate of the invoice date (foreign units per 1 EUR, e.g. USD 1.08), never the bank's or Wise's rate; a rate off ECB is reported.",
     {
       clients_id: coerceId.describe("Supplier client ID"),
       client_name: z.string().describe("Supplier name"),

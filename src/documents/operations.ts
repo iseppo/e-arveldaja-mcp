@@ -41,7 +41,10 @@ import { parsedBuyerMismatch, textItemsWithPageNums } from "./buyer-evidence.js"
 import { logDocumentPurchaseInvoiceAudit, documentCreationFailure, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
 import { amountReviewMessage, validateInvoiceData } from "./invoice-validation.js";
 import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
-import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
+import { checkJournalReferences, formatJournalReferenceWarnings, type RegisteredInvoiceAttachment } from "../journal-reference-scan.js";
+import { currentAttachmentState } from "../receipts/already-booked.js";
+import { isTravelTicketDocument } from "../receipts/company-paid-ticket.js";
+import { assessTicketPayer, ticketPayerBinding, ticketPlanDrift, withTicketCheckedCreate, type TicketPrintedValues } from "./ticket-payer.js";
 import {
   checkIntakeCashDuplicates,
   type DuplicatePostingCandidate,
@@ -66,7 +69,7 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
-import { planConfirmDuplicateRefusal, purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { planConfirmDuplicateRefusal, purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
 import { checkInvoiceEcbRate, creationRateCheckInput } from "../fx/invoice-rate-check.js";
@@ -258,6 +261,8 @@ export async function computeEffectiveBooking(
   const liabilityAccountsId = booking.liabilityAccountsId ?? DEFAULT_LIABILITY_ACCOUNT;
   const blockOnDuplicate = booking.blockOnDuplicate === true;
   const allowDuplicateInvoiceNumber = booking.allowDuplicateInvoiceNumber === true;
+  // Bound only when given, so every other booking keeps its fingerprint.
+  const companyPaidTicketConfirmed = booking.companyPaidTicketConfirmed === true ? true : undefined;
 
   const invoiceData: CreatePurchaseInvoiceData = {
     clients_id: booking.supplierClientId,
@@ -314,6 +319,7 @@ export async function computeEffectiveBooking(
     notes,
     block_on_duplicate: blockOnDuplicate,
     allow_duplicate_invoice_number: allowDuplicateInvoiceNumber,
+    company_paid_ticket_confirmed: companyPaidTicketConfirmed,
     // Explicit bind: isVatReg already shapes the effective items/totals, but
     // binding it directly keeps it covered even if a future refactor stops
     // feeding it into the item defaults.
@@ -344,6 +350,20 @@ function normalizeRegistryCode(value: string | null | undefined): string | undef
 // The client's identifier of `kind`, normalized as acknowledgements compare it.
 function clientIdentifier(client: Pick<Client, "code" | "invoice_vat_no">, kind: SupplierIdentifierAcknowledgement["matched"]): string | undefined {
   return kind === "reg_code" ? normalizeRegistryCode(client.code) : normalizeVatValue(client.invoice_vat_no);
+}
+
+/**
+ * What a ticket prints on one parse (amount, currency, date), read the same way at review and at create so the two
+ * readings compare like for like.
+ */
+function ticketPrintedOf(parsed: ParsedDocument, fileName: string): TicketPrintedValues {
+  const fields = extractReceiptFieldsFromText(parsed.text, fileName, { textItems: textItemsWithPageNums(parsed.result?.pages) });
+  const currency = fields.currency?.toUpperCase();
+  return {
+    ...(fields.total_gross !== undefined ? { gross: fields.total_gross } : {}),
+    ...(currency && /^[A-Z]{3}$/.test(currency) ? { currency } : {}),
+    ...(fields.invoice_date ? { date: fields.invoice_date } : {}),
+  };
 }
 
 // The client's registry code or VAT number among the identifiers the document
@@ -386,6 +406,16 @@ export async function wrongCompanySignal(
   }
   return parsedBuyerMismatch(parsedDocument, fileName, own);
 }
+
+/** Downloads a prepare may spend to tell whether this file is already a referenced purchase invoice's attachment. */
+const MAX_REFERENCED_INVOICE_ATTACHMENT_CHECKS = 3;
+
+/** What the guided create's preflight hands to its ticket decision and its write. */
+type GuidedCreateContext = {
+  readonly stored: Record<string, unknown>;
+  readonly effective: Extract<Awaited<ReturnType<typeof computeEffectiveBooking>>, { ok: true }>;
+  readonly parsedAtCreate: Awaited<ReturnType<typeof parseDocument>>;
+};
 
 class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
   constructor(
@@ -534,9 +564,18 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         grossAmountEur,
         invoiceDate: extracted.invoice_date ?? "",
       });
-      // Advisory only on a single-document tool: a live journal that already
-      // references this invoice number (receipt_batch holds on it).
-      const journalReferenceScan = await checkJournalReferences(this.api, [extracted.invoice_number]);
+      // Ticket comparisons below include these references and never direct the owner to skip or attach a file.
+      const travelTicket = isTravelTicketDocument(parsedDocument.text, material.fileName);
+      const journalReferenceScan = await checkJournalReferences(this.api, travelTicket ? [] : [extracted.invoice_number]);
+      // A hit on a purchase invoice's own registration journal names that invoice: is this very file attached to it?
+      const referencedInvoiceAttachments = new Map<number, RegisteredInvoiceAttachment>();
+      const referencedInvoiceIds = [...new Set(journalReferenceScan.hits.flatMap(hit =>
+        hit.purchase_invoice_id !== undefined ? [hit.purchase_invoice_id] : []))].slice(0, MAX_REFERENCED_INVOICE_ATTACHMENT_CHECKS);
+      for (const invoiceId of referencedInvoiceIds) {
+        // Fresh presence and the byte comparison, never the cached list row; a failed read stays unknown.
+        const state = await currentAttachmentState(this.api, invoiceId, material.source_sha256);
+        if (state !== undefined) referencedInvoiceAttachments.set(invoiceId, state);
+      }
 
       // Proposed booking — ONLY when the supplier resolved uniquely.
       const proposedBooking = resolvedClientId !== undefined
@@ -616,8 +655,23 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       if (signals.self_vat_detected || signals.self_reg_code_detected) {
         warnings.push({ code: "self_supplier_signal", message: "An identifier matched the active company itself; verify the supplier." });
       }
+      if (travelTicket && input.booking === undefined) {
+        const supplier = supplierResolution.status === "resolved" ? supplierResolution.value.client : undefined;
+        const { blocker } = await assessTicketPayer(this.api, {
+          rawText: parsedDocument.text, purchaseInvoices: allPurchases,
+          ...(supplier ? { supplier } : {}),
+          ...(extracted.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
+          ...(detectedCurrency ? { currency: detectedCurrency } : {}),
+          ...(extracted.invoice_date ? { date: extracted.invoice_date } : {}),
+          ...(extracted.invoice_number ? { invoiceNumber: extracted.invoice_number } : {}),
+        }, false);
+        if (blocker) blockers.push(blocker);
+      }
       if (journalReferenceScan.hits.length > 0) {
-        warnings.push({ code: "invoice_referenced_by_journal", message: formatJournalReferenceWarnings(journalReferenceScan)[0]! });
+        warnings.push({
+          code: "invoice_referenced_by_journal",
+          message: formatJournalReferenceWarnings(journalReferenceScan, referencedInvoiceAttachments).join(" "),
+        });
       } else if (!journalReferenceScan.scan_available) {
         // Server-authored text only: the scan note carries the upstream error.
         warnings.push({
@@ -711,6 +765,22 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             severity: "blocker",
           });
         }
+        let boundTicketPayer: PlanRecord | undefined;
+        if (travelTicket) {
+          const confirmed = input.booking.companyPaidTicketConfirmed === true;
+          const payer = await assessTicketPayer(this.api, {
+            rawText: parsedDocument.text, purchaseInvoices: allPurchases,
+            supplier: { id: input.booking.supplierClientId, name: effective.value.supplierName },
+            gross: effective.value.comparisonGross, currency: effective.value.currencyCode,
+            date: effective.value.invoiceData.create_date, invoiceNumber: effective.value.invoiceData.number,
+          }, confirmed);
+          if (payer.blocker) blockers.push(payer.blocker);
+          if (payer.warning) warnings.push(payer.warning);
+          if (confirmed) {
+            boundTicketPayer = ticketPayerBinding(parsedDocument.text, effective.value.invoiceData.number,
+              ticketPrintedOf(parsedDocument, material.fileName));
+          }
+        }
         const planInput: ExecutionPlanInput = {
           normalizedArgs: effective.value.fingerprint,
           sourceIdentities: [{ ...snapshot.identity } as unknown as PlanRecord],
@@ -731,6 +801,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             source_paths: [planBoundFileReference(input.source, snapshot, FILE_REFERENCE_OPERATIONS.receipt)],
             ...(orderReferenceNote !== undefined ? { order_reference_note: orderReferenceNote } : {}),
             ...(supplierIdentifierAcknowledged ? { supplier_identifier_acknowledged: { ...supplierIdentifierAcknowledged } } : {}),
+            ...(boundTicketPayer ? { ticket_payer: boundTicketPayer } : {}),
           },
         };
         // ...but a bound booking is not by itself approval. When the supplier
@@ -849,8 +920,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
     const material = await materializeSnapshot(snapshot, input.source, this.runtimeSafetyContext);
     try {
-      return await withPurchaseDocumentLock<OperationOutcome<AccountingDocumentExecution>>(this.api, material.source_sha256, async hold => {
-      if (hold) return fail(hold.code, hold.message, "never");
+      return await withTicketCheckedCreate<OperationOutcome<AccountingDocumentExecution>, GuidedCreateContext>(this.api, material.source_sha256, {
+      ownerHold: hold => fail(hold.code, hold.message, "never"),
+      preflight: async () => {
       // P0-1 drift gate: recompute the canonical effective model FRESH (live
       // supplier name, live VAT defaults, live dimension validation) and
       // compare it byte-for-byte against the model the operator reviewed at
@@ -866,7 +938,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         : undefined;
       const booking = { ...input, notes: appendOrderReferenceNote(input.notes, storedOrderReferenceNote) };
       const effective = await this.computeEffectiveBooking(booking, material.source_sha256, material.fileName);
-      if (!effective.ok) return effective;
+      if (!effective.ok) return { stop: effective };
       const acknowledged = isRecord(stored.supplier_identifier_acknowledged) ? stored.supplier_identifier_acknowledged : undefined;
       if (
         canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson(effective.value.fingerprint) ||
@@ -875,7 +947,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         const differing = driftedPlanFields(storedPlan.normalizedArgs, effective.value.fingerprint);
         const supplierAck = acknowledged !== undefined && acknowledged.client_id !== input.supplierClientId ? ["supplier_client_id (acknowledged)"] : [];
         const names = [...new Set([...differing, ...supplierAck])];
-        return fail("plan_drift", `The reviewed booking plan no longer matches the requested create model.${names.length > 0 ? ` Fields that differ: ${names.join(", ")}.` : ""} Re-run mode='prepare' with the final booking fields and review again. Every booking field, the totals (vat_price, gross_price) included, is bound at that prepare, so create must repeat the same values.`, "never");
+        return { stop: fail("plan_drift", `The reviewed booking plan no longer matches the requested create model.${names.length > 0 ? ` Fields that differ: ${names.join(", ")}.` : ""} Re-run mode='prepare' with the final booking fields and review again. Every booking field, the totals (vat_price, gross_price) included, is bound at that prepare, so create must repeat the same values.`, "never") };
       }
       // The acknowledged client must still carry the printed identifier and
       // must still not be the active company: re-read it and the own
@@ -888,7 +960,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         const own = await resolveOwnCompanyIdentifiers(this.api, allClients, { fresh: true });
         const kind = acknowledged.matched === "vat_no" ? "vat_no" : "reg_code";
         if (clientIdentifier(client, kind) !== acknowledged.identifier) {
-          return fail("plan_drift", "The supplier's registry code or VAT number no longer matches the printed identifier that acknowledged the contested supplier ids. Re-run mode='prepare' and review again.", "never");
+          return { stop: fail("plan_drift", "The supplier's registry code or VAT number no longer matches the printed identifier that acknowledged the contested supplier ids. Re-run mode='prepare' and review again.", "never") };
         }
         // The same own-ID veto as at prepare, over the acknowledged identifier
         // alone; nothing is acknowledged when neither own id can be read.
@@ -898,7 +970,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
           own,
         );
         if (recheck?.matched !== kind || recheck.identifier !== acknowledged.identifier) {
-          return fail("plan_drift", "The acknowledged supplier now carries one of the active company's own identifiers, or the company's own identifiers cannot be read. Re-run mode='prepare' and review again.", "never");
+          return { stop: fail("plan_drift", "The acknowledged supplier now carries one of the active company's own identifiers, or the company's own identifiers cannot be read. Re-run mode='prepare' and review again.", "never") };
         }
       }
       // Re-check the document before any write, on a parse of the snapshot
@@ -908,12 +980,23 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       const parsedAtCreate = await parseDocument(material.path);
       const coverageGap = pageCoverageGap(parsedAtCreate);
       if (coverageGap) {
-        return fail("page_coverage_incomplete", `${creationGatingSignalWarning("page_coverage_incomplete", { page_coverage: coverageGap })} Nothing was written.`, "never");
+        return { stop: fail("page_coverage_incomplete", `${creationGatingSignalWarning("page_coverage_incomplete", { page_coverage: coverageGap })} Nothing was written.`, "never") };
       }
       const wrongCompany = await this.wrongCompanySignal(material.path, material.fileName, parsedAtCreate);
       if (wrongCompany !== undefined) {
-        return fail(wrongCompany, CREATION_GATING_SIGNAL_WARNINGS[wrongCompany], "never");
+        return { stop: fail(wrongCompany, CREATION_GATING_SIGNAL_WARNINGS[wrongCompany], "never") };
       }
+      return { context: { stored, effective, parsedAtCreate } };
+      },
+      // The required ticket decision, under the same lock, after the preflight and before any write.
+      ticket: async ({ stored, effective, parsedAtCreate }) => {
+        const fresh = isTravelTicketDocument(parsedAtCreate.text, material.fileName)
+          ? ticketPayerBinding(parsedAtCreate.text, effective.value.invoiceData.number, ticketPrintedOf(parsedAtCreate, material.fileName))
+          : undefined;
+        const drift = ticketPlanDrift(stored.ticket_payer, fresh, input.companyPaidTicketConfirmed === true);
+        return drift ? { stop: fail("plan_drift", drift, "never") } : { pass: true };
+      },
+      write: async ({ effective, stored }) => {
       const { invoiceData, isVatReg, blockOnDuplicate, allowDuplicateInvoiceNumber, grossAmountEur, accounts } = effective.value;
       const supplierName = effective.value.supplierName;
       const invoiceNumber = invoiceData.number;
@@ -1030,6 +1113,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         duplicateCandidate,
         ...(duplicateScan.suspects.length > 0 ? { possibleDuplicatePostings: duplicateScan.suspects } : {}),
         journalReferenceScan,
+        ...(stored.ticket_payer ? { travelTicket: true as const } : {}),
         ...(duplicates.invoiceIds.length > 0
           ? { duplicateInvoiceAcknowledged: { kind: duplicates.kind as "number" | "amount_date_other_number", existingInvoiceIds: duplicates.invoiceIds } }
           : {}),
@@ -1038,6 +1122,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         ...(draftReadbackUnavailable ? { draftReadbackUnavailable: true as const } : {}),
       };
       return ok(execution);
+      },
       });
     } finally {
       await material.cleanup();

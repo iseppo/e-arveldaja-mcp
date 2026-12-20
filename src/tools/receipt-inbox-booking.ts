@@ -12,7 +12,10 @@ import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinked
 import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, unknownNamedNumber, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
 import { journalReferenceKey } from "../journal-reference-scan.js";
-import { withPurchaseDocumentLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
+import { isTravelTicketDocument, TRAVEL_TICKET_PAYER_UNPROVEN } from "../receipts/company-paid-ticket.js";
+import type { OwnerReceiptHold } from "../receipts/owner-booking.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { registeredMaterialFingerprint } from "../purchase-invoice-draft-fingerprint.js";
 import { MutationIndeterminateError, describeMutationCause, classifyMutationFailure } from "../mutation-outcome.js";
@@ -327,8 +330,6 @@ export async function createAndMaybeMatchPurchaseInvoice(
   consumedTransactionIds: Set<number>,
   /** During a batch mutation pass, null means no bank link was approved for this file. */
   approvedBankTransactionId?: number | null,
-  /** A ticket with payment proof may only be linked to that same row. */
-  ticketPaymentId?: number,
 ): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "possible_duplicate_postings" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold">> {
   const file = snapshot.file;
   // The inbox dir-entry name is untrusted (control chars, odd bytes): upload and
@@ -337,6 +338,13 @@ export async function createAndMaybeMatchPurchaseInvoice(
   const notes: string[] = [];
   const dryRun = executionMode === "dry_run";
   const shouldConfirm = executionMode === "create_and_confirm";
+  const ticketHold = () => isTravelTicketDocument(extracted.raw_text, file.name)
+    ? { notes: [...notes, TRAVEL_TICKET_PAYER_UNPROVEN], status: "needs_review" as const }
+    : undefined;
+  if (dryRun) {
+    const held = ticketHold();
+    if (held) return held;
+  }
   const supplier = supplierResolution.client;
   const supplierId = supplier?.id;
   const supplierName = supplier?.name ?? supplierResolution.preview_client?.name;
@@ -494,11 +502,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   }
 
   const dryRunMatch = findBestTransactionMatch(bankTransactions, invoiceDraft, consumedTransactionIds);
-  // Compare after scoring. Never break a tie by filtering the input rows.
-  const differentPayment = ticketPaymentId !== undefined && dryRunMatch.candidate !== undefined &&
-    dryRunMatch.candidate.transaction_id !== ticketPaymentId;
-  if (differentPayment) notes.push("The bank match differs from the ticket payment evidence. Leave it unlinked for review.");
-  const rawCandidate = differentPayment ? undefined : dryRunMatch.candidate;
+  const rawCandidate = dryRunMatch.candidate;
   const approvedTransaction = rawCandidate ? bankTransactions.find(tx => tx.id === rawCandidate.transaction_id) : undefined;
   // Labelled numbers, plus a period- or amount-shaped one that is a live invoice's number.
   const namedNumbers = withLedgerNumbers(invoiceNumbersNamedInText(approvedTransaction?.description), context.purchaseInvoices);
@@ -674,8 +678,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // Keep duplicate scans, create/readback, upload and upload-failure cleanup in
   // one FIFO. A waiter must not mistake a soon-to-be-deleted draft for the
   // completed intake of the first writer.
-  const creationOutcome = await withPurchaseDocumentLock(api, snapshot.sha256, async ownerHold => {
-    if (ownerHold) return { notes: [...notes, ownerHold.message], status: "needs_review" as const, owner_receipt_hold: ownerHold };
+  const createLocked = async () => {
     api.journals.invalidateListCache();
     const held = await holdIfAlreadyBooked();
     if (held) return held;
@@ -747,6 +750,16 @@ export async function createAndMaybeMatchPurchaseInvoice(
       }
     }
     return undefined;
+    };
+  type CreationOutcome = Awaited<ReturnType<typeof createLocked>>;
+  const creationOutcome = await withTicketCheckedCreate<CreationOutcome | { notes: string[]; status: "needs_review"; owner_receipt_hold?: OwnerReceiptHold }, undefined>(api, snapshot.sha256, {
+    ownerHold: ownerHold => ({ notes: [...notes, ownerHold.message], status: "needs_review" as const, owner_receipt_hold: ownerHold }),
+    preflight: async () => ({ context: undefined }),
+    ticket: async () => {
+      const held = ticketHold();
+      return held ? { stop: held } : { pass: true as const };
+    },
+    write: () => createLocked(),
   });
   if (creationOutcome) return creationOutcome;
 

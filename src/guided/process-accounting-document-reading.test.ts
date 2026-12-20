@@ -370,3 +370,21 @@ describe("process_accounting_document reading modes: untrusted text", () => {
     expect(ambiguous.payment_reference_note).toBe("payment reference not bound: 2 distinct values printed");
   });
 });
+
+// Astra 2026-12-20 B4: the registered verify handler refuses a travel ticket and names the prepare route.
+describe("process_accounting_document mode='verify' on a travel ticket", () => {
+  it("is refused with no handle and no write", async () => {
+    const lines = [...BASE_LINES, "Sõidupilet", "Pileti nr 2603200001"];
+    mockedParse.mockResolvedValue(readingParse(lines));
+    const { handler, createAndSetTotals, api } = setupReading(true);
+    const file = writePdf("%PDF-1.4 reading ticket");
+    const { reading, proof } = readingFor(packetFor(file.sha256, lines));
+    const result = await handler({ mode: "verify", file_path: file.path, document_reading: reading, proof });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("travel_ticket_needs_prepare");
+    expect(result.content[0]!.text).toContain("mode='prepare'");
+    expect(result.content[0]!.text).not.toContain("plan_handle\"");
+    expect(createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+  });
+});

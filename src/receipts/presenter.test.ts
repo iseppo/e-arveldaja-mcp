@@ -183,6 +183,13 @@ describe("renderReceiptBatchCompact — totals currency", () => {
 });
 
 describe("renderReceiptBatchCompact — dry_run", () => {
+  it("keeps the ticket payer question and comparison lead in the guided warning", () => {
+    const note = "Travel ticket: no proof yet of who paid it. Possible match, not proven to be this ticket: journal 30110931 (reference search hit in the title). Ask the owner who paid.";
+    const held = fileResult(1, "needs_review", { notes: ["other note", note] });
+    const { summary } = renderReceiptBatchCompact(compactInput(makeBatch(0, { extraRows: [held] })));
+    expect(summary.warnings).toContainEqual(expect.objectContaining({ code: "travel_ticket_payer_unproven", message: note }));
+  });
+
   it("shows owner journal holds and does not offer a zero-invoice create", () => {
     const held = fileResult(1, "skipped_duplicate", {
       owner_receipt_hold: { code: "owner_expense_already_booked", journal_id: 555, message: "Inspect journal 555." },

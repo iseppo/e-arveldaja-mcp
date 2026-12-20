@@ -1223,8 +1223,9 @@ describe("reading item title (history template)", () => {
 
   it("an undated history title needs no item_title", async () => {
     const w = world();
-    datedHistory(w, "Bussipilet Tallinn-Tartu");
-    const lines = [...BASE_LINES, "Bussipilet Tallinn-Tartu"];
+    // Not a ticket heading: a document printing "Bussipilet" is a travel ticket, which this path refuses.
+    datedHistory(w, "Kullerteenus Tallinn-Tartu");
+    const lines = [...BASE_LINES, "Kullerteenus Tallinn-Tartu"];
     mockedParse.mockResolvedValue(readingParse(lines));
     const ready = await verifyWithTitle(w, writePdf("%PDF undated"), undefined, lines);
     expect(ready.status).toBe("ready");
@@ -1396,5 +1397,41 @@ describe("S8 boundary: the reading indeterminate marker", () => {
     expect(await at3.run()).not.toContain("reading_create_indeterminate");
     const reach = await assertBoundaryReached(EVIDENCE_POLICIES, windows, "reading_indeterminate_marker_gross", [at3, at2]);
     expect(reach.narrowed).not.toBe("floor");
+  });
+});
+
+// Astra 2026-12-20 B4: the verified-reading path has no travel-ticket payer rule, so it refuses a ticket at verify
+// (no handle) and at create (a handle issued before the check), routing it to process_accounting_document prepare.
+describe("a travel ticket on the verified-reading path", () => {
+  const TICKET_LINES = [...BASE_LINES, "Sõidupilet", "Pileti nr 2603200001"];
+
+  // Astra round 2 B2: the shared label spellings ("Pilet nr", Bussipilet, "Ticket No" with From/To/Seat) on this path too.
+  it.each([
+    ["a Sõidupilet with 'Pileti nr'", TICKET_LINES],
+    ["a 'Pilet nr' bus ticket", [...BASE_LINES, "Pilet nr 2603200001", "Bussipilet Tallinn–Tartu", "Väljumine 18:00"]],
+    ["'Pilet nr' with a departure line", [...BASE_LINES, "Pilet nr 2603200001", "Väljumine 18:00"]],
+    ["'Ticket No' with From, To and Seat", [...BASE_LINES, "Ticket No 2603200001", "From: Riga", "To: Tallinn", "Seat 12A"]],
+  ])("verify refuses %s with no handle; nothing is created or uploaded", async (_name, lines) => {
+    const w = world();
+    const file = writePdf("%PDF ticket");
+    mockedParse.mockResolvedValue(readingParse(lines));
+    const { reading, proof } = readingFor(packetFor(file.sha256, lines));
+    const outcome = await w.ops.verify({ source: { file_path: file.path }, reading, proof });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "travel_ticket_needs_prepare" } });
+    if (!outcome.ok) expect(outcome.error.message).toContain("process_accounting_document");
+    expect(w.createAndSetTotals).not.toHaveBeenCalled();
+    expect(w.api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+  });
+
+  it("create refuses it before any write even with a handle", async () => {
+    const w = world();
+    const file = writePdf("%PDF ticket at create");
+    const verify = await verified(w, file);
+    expect(verify.status).toBe("ready");
+    mockedParse.mockResolvedValue(readingParse(TICKET_LINES));
+    const outcome = await create(w, file, verify.planHandle!);
+    expect(outcome).toMatchObject({ ok: false, error: { code: "travel_ticket_needs_prepare" } });
+    expect(w.createAndSetTotals).not.toHaveBeenCalled();
+    expect(w.api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
   });
 });

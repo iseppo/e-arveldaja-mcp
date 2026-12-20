@@ -71,10 +71,10 @@
     },
     "R5": {
       "documents/operations.ts": [
-        "AccountingDocumentOperationsImpl.create: createWithFollowUpAudit(this.api.purchaseInvoices, \"process_accounting_document\", invoiceData, input.vatPrice, input.grossPrice, isVatReg, accounts)"
+        "AccountingDocumentOperationsImpl.create.write: createWithFollowUpAudit(this.api.purchaseInvoices, \"process_accounting_document\", invoiceData, input.vatPrice, input.grossPrice, isVatReg, accounts)"
       ],
       "documents/reading-operations.ts": [
-        "ReadingDocumentOperations.create: createWithFollowUpAudit(this.api.purchaseInvoices, \"process_accounting_document\", invoiceData, booking.vatPrice, booking.grossPrice, isVatReg, booking.effective.accounts)"
+        "ReadingDocumentOperations.create.write: createWithFollowUpAudit(this.api.purchaseInvoices, \"process_accounting_document\", invoiceData, booking.vatPrice, booking.grossPrice, isVatReg, booking.effective.accounts)"
       ],
       "receipts/classification-operations.ts": [
         "ClassificationOperationsImpl.applyClassifications: createWithFollowUpAudit(api.purchaseInvoices, \"apply_transaction_classifications\", invoiceModel, deriveAutoBookedVatPrice(grossAmount, vatConfig), grossAmount, isVatRegistered, )"
@@ -83,10 +83,10 @@
         "registerPurchaseInvoiceTools: createWithFollowUpAudit(api.purchaseInvoices, \"create_purchase_invoice\", invoiceData, params.vat_price, params.gross_price, isVatReg, accounts, )"
       ],
       "tools/pdf-workflow.ts": [
-        "registerCreatePurchaseInvoiceFromPdfTool: createWithFollowUpAudit(api.purchaseInvoices, \"create_purchase_invoice_from_pdf\", invoiceData, params.vat_price, params.gross_price, isVatReg, accounts, )"
+        "registerCreatePurchaseInvoiceFromPdfTool.write: createWithFollowUpAudit(api.purchaseInvoices, \"create_purchase_invoice_from_pdf\", invoiceData, params.vat_price, params.gross_price, isVatReg, accounts, )"
       ],
       "tools/receipt-inbox-booking.ts": [
-        "createAndMaybeMatchPurchaseInvoice: api.purchaseInvoices.createAndSetTotals(invoiceModel, extracted.total_vat, extracted.total_gross, context.isVatRegistered)"
+        "createAndMaybeMatchPurchaseInvoice.createLocked: api.purchaseInvoices.createAndSetTotals(invoiceModel, extracted.total_vat, extracted.total_gross, context.isVatRegistered)"
       ]
     },
     "counts": {

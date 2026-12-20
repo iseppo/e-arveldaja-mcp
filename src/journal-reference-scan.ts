@@ -41,7 +41,12 @@ export interface JournalReferenceHit {
   matched_field: "document_number" | "title";
   document_number: string | null;
   title: string | null;
+  /** The purchase invoice this journal registers (operation_type PURCHASE_INVOICE), when it is one. */
+  purchase_invoice_id?: number;
 }
+
+/** What is known about the purchase invoice a hit journal registers: whether this very file is its attachment. */
+export type RegisteredInvoiceAttachment = "this_file" | "other_document" | "no_document";
 
 export interface JournalReferenceScanResult {
   scan_available: boolean;
@@ -171,7 +176,12 @@ export function findJournalsReferencingDocument(
       }
     }
     if (hit) {
-      hits.push({ journal_id: journal.id, ...hit, document_number: documentNumber, title });
+      const purchaseInvoiceId = journal.operation_type === "PURCHASE_INVOICE" && typeof journal.operations_id === "number"
+        ? journal.operations_id : undefined;
+      hits.push({
+        journal_id: journal.id, ...hit, document_number: documentNumber, title,
+        ...(purchaseInvoiceId !== undefined ? { purchase_invoice_id: purchaseInvoiceId } : {}),
+      });
     }
   }
   return hits.sort((a, b) => a.journal_id - b.journal_id);
@@ -207,14 +217,37 @@ export async function checkJournalReferences(
 
 /**
  * Advisory lines for the single-document tools (they never hold on a hit):
- * journal ids only, never journal text; the scan note when it was unavailable.
+ * ids only, never journal text; the scan note when it was unavailable. A hit on
+ * a purchase invoice's own registration journal names that purchase invoice,
+ * not its journal: the document is booked as that invoice, and `attachments`
+ * (when the caller checked) says whether this very file is already attached.
  */
-export function formatJournalReferenceWarnings(result: JournalReferenceScanResult): string[] {
+export function formatJournalReferenceWarnings(
+  result: JournalReferenceScanResult,
+  attachments?: ReadonlyMap<number, RegisteredInvoiceAttachment>,
+): string[] {
   if (!result.scan_available) return result.scan_note ? [result.scan_note] : [];
   if (result.hits.length === 0) return [];
-  const ids = result.hits.map(hit => hit.journal_id).join(", ");
-  return [
-    `POSSIBLE duplicate: journal(s) ${ids} already reference this document's invoice number, so it may already be booked. ` +
-    "Verify before proceeding; if it is the same document, attach it to that journal (attach_document entity_type=journal on the standard surface, or in the e-arveldaja UI) instead.",
-  ];
+  const lines: string[] = [];
+  const invoiceIds = [...new Set(result.hits.flatMap(hit => hit.purchase_invoice_id !== undefined ? [hit.purchase_invoice_id] : []))]
+    .sort((a, b) => a - b);
+  for (const invoiceId of invoiceIds) {
+    const attachment = attachments?.get(invoiceId);
+    lines.push(attachment === "this_file"
+      ? `Already booked: purchase invoice ${invoiceId} carries this document's invoice number and already has this file attached. Do not book it or attach it again.`
+      : `POSSIBLE duplicate: purchase invoice ${invoiceId} already carries this document's invoice number, so it may already be booked. ` +
+        (attachment === "other_document"
+          ? "It already has a document attached: check whether it is this one before proceeding."
+          : attachment === "no_document"
+            ? "Verify before proceeding; if it is the same document, attach this file to that purchase invoice (attach_document entity_type=purchase_invoice on the standard surface, or in the e-arveldaja UI) instead."
+            : "Its current attachment could not be checked. Verify before proceeding; if it is the same document, do not book it again."));
+  }
+  const journalIds = result.hits.filter(hit => hit.purchase_invoice_id === undefined).map(hit => hit.journal_id);
+  if (journalIds.length > 0) {
+    lines.push(
+      `POSSIBLE duplicate: journal(s) ${journalIds.join(", ")} already reference this document's invoice number, so it may already be booked. ` +
+      "Verify before proceeding; if it is the same document, attach it to that journal (attach_document entity_type=journal on the standard surface, or in the e-arveldaja UI) instead.",
+    );
+  }
+  return lines;
 }
