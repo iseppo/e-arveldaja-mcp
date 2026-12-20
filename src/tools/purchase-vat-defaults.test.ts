@@ -603,4 +603,16 @@ describe("applyPurchaseVatDefaultsAndValidateDimensions: an item without purchas
     expect(items[0]).toMatchObject({ purchase_accounts_id: 5230 });
     expect(items[0]).not.toHaveProperty("purchase_accounts_dimensions_id");
   });
+
+  it("gives an item on the article's own account the article's dimension, and keeps an explicit one", async () => {
+    const chart = api([{ id: 1940, allows_dimensions: true, is_valid: true }, { id: 1510, allows_dimensions: false, is_valid: true }],
+      [{ id: 23393, accounts_id: 1940, is_deleted: false }, { id: 23394, accounts_id: 1940, is_deleted: false }]);
+    const articles = [{ id: 15, accounts_id: 1940, dimensions__id: 23393, level: 2, name_est: "X", name_eng: "X", cl_account_groups: [], vat_accounts_id: 1510, cl_vat_articles_id: 1 }];
+    const filled = await purchaseVatDefaults.applyPurchaseVatDefaultsAndValidateDimensions(chart, articles, [{ ...item, purchase_accounts_id: 1940 }], true);
+    expect(filled.dimErrors).toEqual([]);
+    expect(filled.items[0]).toMatchObject({ purchase_accounts_id: 1940, purchase_accounts_dimensions_id: 23393 });
+    const kept = await purchaseVatDefaults.applyPurchaseVatDefaultsAndValidateDimensions(chart, articles,
+      [{ ...item, purchase_accounts_id: 1940, purchase_accounts_dimensions_id: 23394 }], true);
+    expect(kept.items[0]).toMatchObject({ purchase_accounts_dimensions_id: 23394 });
+  });
 });
