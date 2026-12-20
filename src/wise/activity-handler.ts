@@ -46,22 +46,42 @@ export function activityArgumentProblems(args: Record<string, unknown>, execute:
     ...(!args.wise_activity ? ["wise_activity"] : []),
     ...(!args.accounts_dimensions_id ? ["accounts_dimensions_id"] : []),
     ...(execute && !(Array.isArray(args.approved_wise_ids) && args.approved_wise_ids.length > 0) ? ["approved_wise_ids"] : []),
+    ...(execute && !args.approved_command_digest ? ["approved_command_digest"] : []),
     ...(execute && !args.plan_handle ? ["plan_handle"] : []),
   ];
   if (unexpected.length === 0 && missing.length === 0) return undefined;
-  const previewOnly = !execute ? unexpected.filter(key => (ACTIVITY_EXECUTE_KEYS as readonly string[]).includes(key)) : [];
-  const fileOnly = unexpected.filter(key => !previewOnly.includes(key));
+  const groups = new Map<string, string[]>();
+  for (const key of unexpected) {
+    const owner = !execute && (ACTIVITY_EXECUTE_KEYS as readonly string[]).includes(key) ? "preview" : OTHER_MODE_KEYS[key] ?? "unsupported";
+    groups.set(owner, [...(groups.get(owner) ?? []), keyName(key)]);
+  }
   return {
     ...(unexpected.length ? { unexpected_keys: unexpected.map(keyName) } : {}),
     ...(missing.length ? { missing_keys: missing } : {}),
     next_step: [
-      fileOnly.length ? `Remove ${fileOnly.map(keyName).join(", ")}: the fileless Wise activity mode (wise_activity) does not take ${fileOnly.length > 1 ? "them; they belong" : "it; it belongs"} to the Wise CSV (file) mode.` : "",
-      previewOnly.length ? `Remove ${previewOnly.map(keyName).join(", ")} from the preview; ${previewOnly.length > 1 ? "they are" : "it is"} for execution only.` : "",
+      ...[...groups].map(([owner, keys]) => `Remove ${keys.join(", ")}: ${OTHER_MODE_REASON[owner] ?? OTHER_MODE_REASON.unsupported}`),
       missing.length ? `Add ${missing.join(", ")}.` : "",
       "Run a fresh preview before any execution.",
     ].filter(Boolean).join(" "),
   };
 }
+
+/** Where a key the fileless Wise activity mode does not take belongs (both host tools' schemas). */
+const OTHER_MODE_KEYS: Readonly<Record<string, string>> = {
+  ...Object.fromEntries(["fee_account_dimensions_id", "fee_account_relation_id", "inter_account_dimension_id", "confirm_own_transfer_ids",
+    "journalized_transfer_ids", "acknowledged_journal_holds", "counterpart_overrides", "skip_jar_transfers"].map(key => [key, "wise_csv"])),
+  ...Object.fromEntries(["file_path", "file_ref", "date_from", "date_to"].map(key => [key, "file"])),
+  ...Object.fromEntries(["statement_period", "skip_inter_account_legs", "acknowledged_transfer_legs"].map(key => [key, "statement"])),
+  ...Object.fromEntries(["operation_handle", "cursor", "page_size"].map(key => [key, "paging"])),
+};
+const OTHER_MODE_REASON: Readonly<Record<string, string>> = {
+  preview: "the preview does not take execution inputs.",
+  wise_csv: "unsupported in the fileless Wise activity mode (wise_activity); Wise CSV (file) mode only.",
+  file: "unsupported in the fileless Wise activity mode (wise_activity); for a statement or CSV file only (the activity's dates go inside wise_activity).",
+  statement: "unsupported in the fileless Wise activity mode (wise_activity); CAMT / LHV MCP statement mode only.",
+  paging: "unsupported in the fileless Wise activity mode (wise_activity); mode='show_details' (paging an execute result) only.",
+  unsupported: "unsupported in the fileless Wise activity mode (wise_activity).",
+};
 
 // Held rows with no fileless route: say how a verified missing amount is booked.
 // An unsupported activity is never assumed absent from the books (Astra high

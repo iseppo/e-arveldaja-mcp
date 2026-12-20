@@ -699,9 +699,6 @@ export async function createAndMaybeMatchPurchaseInvoice(
     const held = await holdIfAlreadyBooked();
     if (held) return held;
     const duplicates = await scanPurchaseIntakeDuplicates(api, { supplierClientId: supplierId, invoiceNumber, grossPrice: grossTotal, invoiceDate, currency: invoiceCurrency });
-    // The dry run's e-invoice hold, re-checked on the fresh list right before the create.
-    const einvoice = einvoiceHold(duplicates.einvoiceInvoiceIds);
-    if (einvoice) return { notes, status: "needs_review" as const, einvoice_supplier_hold: einvoice };
     if (duplicates.comparisonUnavailable?.length) {
       notes.push(`Held: purchase invoice duplicate comparison requires a valid ${duplicates.comparisonUnavailable.join(", ")}. Correct the document data before creating an invoice.`);
       return { notes, status: "needs_review" as const };
@@ -710,6 +707,10 @@ export async function createAndMaybeMatchPurchaseInvoice(
       notes.push(`Held: existing purchase invoice(s) ${duplicates.invoiceIds.join(", ")} match this receipt. Reuse the existing invoice.`);
       return { notes, status: "needs_review" as const };
     }
+    // The dry run's e-invoice hold, re-checked on the fresh list right before the create. A matching invoice comes
+    // first: it may be this very e-invoice, accepted during the run, and its reuse advice is the more specific one.
+    const einvoice = einvoiceHold(duplicates.einvoiceInvoiceIds);
+    if (einvoice) return { notes, status: "needs_review" as const, einvoice_supplier_hold: einvoice };
     try {
       createdInvoice = await api.purchaseInvoices.createAndSetTotals(invoiceModel, extracted.total_vat, extracted.total_gross, context.isVatRegistered);
       preUploadInvoice = structuredClone(createdInvoice);

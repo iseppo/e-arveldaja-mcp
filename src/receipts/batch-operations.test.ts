@@ -5112,4 +5112,21 @@ describe("receipt batch holds a supplier whose invoices come in as e-invoices (s
     expect(result.einvoice_supplier_hold?.einvoice_invoice_ids).toEqual([8801]);
     noWrites(spies);
   });
+
+  it("an e-invoice accepted during the run that matches this receipt keeps the duplicate's reuse advice (Astra 0.56 m2)", async () => {
+    const { api, spies } = makeApi();
+    const ops = makeOperations(api);
+    const { manifest, planHandles } = await dryRunPlan(ops);
+    const accepted = { ...einvoice, id: 8803, number: "INV-1", create_date: "2026-03-20", journal_date: "2026-03-20", gross_price: 124 };
+    const purchases = (api as unknown as { purchaseInvoices: { invalidateListCache: ReturnType<typeof vi.fn> } }).purchaseInvoices;
+    const before = purchases.invalidateListCache.mock.calls.length;
+    listOf(api).mockImplementation(async () => purchases.invalidateListCache.mock.calls.length >= before + 2 ? [einvoice, accepted] : []);
+    const outcome = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false, approvedManifest: manifest, planHandle: planHandles.create });
+    if (!outcome.ok) throw new Error(`runBatch failed: ${outcome.error.code}`);
+    const result = outcome.value.results[0]!;
+    expect(result.status).toBe("needs_review");
+    expect(result.notes.join(" ")).toContain("existing purchase invoice(s) 8803 match this receipt. Reuse the existing invoice.");
+    expect(result.einvoice_supplier_hold).toBeUndefined();
+    noWrites(spies);
+  });
 });

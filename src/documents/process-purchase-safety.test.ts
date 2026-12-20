@@ -403,3 +403,44 @@ describe("process M8: history decisions survive verify and create", () => {
     expect(w.create).not.toHaveBeenCalled();
   });
 });
+
+describe("verified reading warns about a supplier whose invoices come in as e-invoices (session 2026-12-20, Astra 0.56 M1)", () => {
+  it("verify and create carry the advisory before each approval; another number and amount, so no duplicate holds", async () => {
+    const w = world();
+    w.rows[0].payment_type = "E-arve";
+    const preview = await w.verify();
+    expect(preview.status).toBe("ready");
+    expect(preview.einvoice_supplier).toMatchObject({ code: "supplier_sends_einvoices", einvoice_invoice_ids: [501] });
+    expect(preview.einvoice_supplier.owner_sentence_et).toContain("kirjendad");
+    expect(preview.warnings[0]).toMatch(/^supplier_sends_einvoices:/);
+    expect(preview.next_step).toMatch(/^First show einvoice_supplier\.owner_sentence_et/);
+    const created = await w.call({ mode: "create", file_path: w.path, plan_handle: preview.plan_handle, owner_answers: {} });
+    expect(created).toMatchObject({ mutation_occurred: true, einvoice_supplier: { code: "supplier_sends_einvoices", einvoice_invoice_ids: [501] } });
+    expect(created.einvoice_supplier.next_action).toContain(`delete draft ${created.result.created_invoice_id}`);
+    expect(created.note).toMatch(/^Before any confirm, show einvoice_supplier\.owner_sentence_et/);
+    expect(w.confirm).not.toHaveBeenCalled();
+  });
+
+  it("no e-invoice history: no advisory on verify or create", async () => {
+    const w = world();
+    const preview = await w.verify();
+    expect(preview.einvoice_supplier).toBeUndefined();
+    const created = await w.call({ mode: "create", file_path: w.path, plan_handle: preview.plan_handle, owner_answers: {} });
+    expect(created.einvoice_supplier).toBeUndefined();
+    expect(created.note).not.toContain("einvoice_supplier");
+  });
+
+  it("an unreadable purchase list after the duplicate scan never blocks: verify stays ready without the advisory", async () => {
+    const w = world();
+    w.rows[0].payment_type = "E-arve";
+    const original = w.api.purchaseInvoices.listAll.getMockImplementation() as () => Promise<unknown>;
+    // Only the e-invoice history read fails (it reuses the list the duplicate scan read).
+    w.api.purchaseInvoices.listAll.mockImplementation(async () => {
+      if (new Error().stack?.includes("readingEinvoiceInvoiceIds")) throw new Error("list down");
+      return original();
+    });
+    const preview = await w.verify();
+    expect(preview.status).toBe("ready");
+    expect(preview.einvoice_supplier).toBeUndefined();
+  });
+});
