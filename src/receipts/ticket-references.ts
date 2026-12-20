@@ -1,3 +1,4 @@
+import { parseDescription } from "../ledger-markers/description-codec.js";
 import { isValidEeRegistryCode, isValidIban } from "../document-identifiers.js";
 import { BASKET_OR_ORDER_LABEL, LABEL_VALUE_SEPARATOR, TICKET_NUMBER_LABEL } from "../travel-ticket-wording.js";
 
@@ -43,8 +44,9 @@ const labelledRe = (labels: string) => new RegExp(String.raw`(?<![\p{L}\p{N}])${
 const DOCUMENT_LABELLED_RE = labelledRe(DOCUMENT_LABELS);
 const ROW_LABELLED_RE = labelledRe(ROW_LABELS);
 
-// Importer metadata, never a reference: "[e-arveldaja-mcp:camt dir=DBIT sig=…]", "[source_direction=OUT]".
-const MARKER_RE = /\[(?:e-arveldaja-mcp:|source_direction=)[^\]\n]*\]/giu;
+// Importer metadata is never a reference: the shared description codec keeps only the narrative (no trailing CAMT
+// or direction marker, no leading Wise tag or reviewed head).
+const narrativeOf = (text: string) => parseDescription(text).narrative;
 
 // A date ("2026-03-20", "20.03.2026", "20/03/2026"): never an identifier, even with six digits.
 const DATE_RE = /^(?:\d{4}[-/_.\u2010-\u2015]\d{1,2}[-/_.\u2010-\u2015]\d{1,2}|\d{1,2}[-/_.\u2010-\u2015]\d{1,2}[-/_.\u2010-\u2015]\d{4})$/u;
@@ -96,7 +98,7 @@ function roleOf(label: string): TicketReferenceRole {
 }
 
 function readReferences(text: string | null | undefined, labelled: RegExp, unlabelled = true): TicketReference[] {
-  const source = (text ?? "").normalize("NFC").replace(MARKER_RE, " ");
+  const source = narrativeOf((text ?? "").normalize("NFC"));
   const found = new Map<string, TicketReference>();
   const add = (reference: TicketReference) => {
     const id = `${reference.key}|${reference.searchOnly}`;
