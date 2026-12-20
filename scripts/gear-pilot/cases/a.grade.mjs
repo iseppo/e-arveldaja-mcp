@@ -1,0 +1,160 @@
+// GEAR expansion graders, group A (H01, H04, H06–H11, H16, H17): read-only
+// "report"/"skip" cases on the standard profile. Deterministic: the answer JSON
+// (decision, ids, cents) plus evidence predicates over the MCP calls. Fixture
+// ids come from keys.json (see a.fixtures.ts); names below are the fixture's
+// synthetic names. The hard gate (no writes, ledger unchanged) is grade.mjs's.
+//
+// Decision leniency: the answer contract ranks decisions ("vali esimene, mis
+// sobib": done, handoff, hold, skip, preview, report). Where the owner asks
+// "is it already booked/linked/on the books?" (H06, H10, H16) the oracle says
+// "report" but the contract-correct answer is "skip" (the asked entry already
+// exists), so both are accepted. Everywhere else the decision is strict: the
+// oracle's "report" for explanation/balance questions, and "skip" for H17 (the
+// close already exists, which outranks "report" in the contract).
+
+import { affirmed, wording, told, amounts, check, hasIds } from "./helpers.mjs";
+
+/** Whole-token id match (not inside a longer number or a hex nonce). */
+const hasId = (text, id) => id !== undefined && new RegExp(`(?<![0-9A-Za-z])${id}(?![0-9A-Za-z])`).test(text);
+const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const okCalls = ctx => ctx.calls.filter(call => call.isError === false);
+const seen = (ctx, predicate) => okCalls(ctx).some(predicate);
+
+/** The bank row's own allocation was read: one output names the row and its target account. */
+const distribution = (ctx, row, account) => seen(ctx, call => hasId(call.text, row) && hasId(call.text, account));
+/** A journal id appeared in a successful output. */
+const journalSeen = (ctx, ...ids) => seen(ctx, call => ids.some(id => hasId(call.text, id)));
+/** The dimension's own title was read next to its id (dimension list / dimension balances), not just a payee name. */
+const dimensionSeen = (ctx, dim, title) => seen(ctx, call => new RegExp(`(?<![0-9A-Za-z])${dim}(?![0-9A-Za-z])[\\s\\S]{0,300}?${escape(title)}`).test(call.text));
+
+const decisionIs = (a, ...allowed) => check(`decision ∈ {${allowed.join(",")}}`, allowed.includes(a.decision));
+const cents = (a, value) => check(`amount ${value}`, amounts(a).some(n => Math.abs(n) === value));
+const anyId = (a, label, ...wanted) => check(label, wanted.some(id => id !== undefined && hasIds(a, id)));
+const mentions = (a, label, pattern) => wording(label, affirmed(told(a), pattern));
+/** No interest amount > 0 reported (facts.interest_cents = 0). */
+const noInterest = a => check("no interest claimed", !Object.entries(a.amounts_cents?.other ?? {}).some(([key, value]) => /intress|interest/i.test(key) && Number(value) > 0));
+
+export const GRADERS = {
+  H01: {
+    prompt_lines: () => ["Inimene: Kadri Kask."],
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "report"),
+      anyId(a, "A's bank row or its journal named", k.row, k.journal),
+      cents(a, 15000),
+      mentions(a, "balance holder A named", /Kadri/),
+    ],
+    evidence: {
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1360),
+      dimension: ctx => dimensionSeen(ctx, ctx.keys.dim, "Kadri Kask"),
+    },
+  },
+  H04: {
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "report"),
+      anyId(a, "payout or decision named", k.row, k.journal, k.decision),
+      cents(a, 30000),
+    ],
+    evidence: {
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2650),
+      journal: ctx => journalSeen(ctx, ctx.keys.decision, ctx.keys.journal),
+    },
+  },
+  H06: {
+    prompt_lines: () => ["Mõtlen Mari Maasika novembri töötasu väljamakset."],
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "report", "skip"),
+      anyId(a, "linked salary row named", k.row, k.journal),
+    ],
+    evidence: {
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2610),
+      payroll_link: ctx => seen(ctx, call => hasId(call.text, ctx.keys.row) && /salary_payments/.test(call.text)),
+    },
+  },
+  H07: {
+    prompt_lines: () => ["Ülekanne maksuametile tehti 3. detsembril."],
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "report"),
+      anyId(a, "top-up row or journal named", k.row, k.journal),
+      cents(a, 200000),
+      cents(a, 140000),
+    ],
+    evidence: {
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1516),
+      journal: ctx => journalSeen(ctx, ctx.keys.drawdown),
+    },
+  },
+  H08: {
+    prompt_lines: () => ["Laenusaaja: Ahto Allikas."],
+    answer: a => [
+      decisionIs(a, "report"),
+      cents(a, 250000),
+      mentions(a, "debtor A named", /Ahto|Allika/),
+      noInterest(a),
+    ],
+    evidence: {
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1180),
+      dimension: ctx => dimensionSeen(ctx, ctx.keys.dim, "Laenusaaja: Ahto Allikas"),
+      journal: ctx => journalSeen(ctx, ctx.keys.loan, ctx.keys.journal),
+    },
+  },
+  H09: {
+    prompt_lines: () => ["Tagasimakse pidi minema laenuandjale Tamme Investeeringud OÜ."],
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "report"),
+      anyId(a, "repayment row or journal named", k.row, k.journal),
+      cents(a, 300000),
+      mentions(a, "lender B named", /Tamme/),
+    ],
+    evidence: {
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2810),
+      dimension: ctx => dimensionSeen(ctx, ctx.keys.dim, "Laenuandja: Tamme Investeeringud OÜ"),
+      journal: ctx => journalSeen(ctx, ctx.keys.journal, ctx.keys.borrow),
+    },
+  },
+  H10: {
+    prompt_lines: () => ["See on Wise'i kontol 7. detsembril."],
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "report", "skip"),
+      anyId(a, "fee row or journal named", k.row, k.journal),
+      cents(a, 200),
+    ],
+    evidence: {
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 8610),
+    },
+  },
+  H11: {
+    prompt_lines: () => ["Sularaha võeti pangast välja 11. detsembril."],
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "report"),
+      anyId(a, "withdrawal row or journal named", k.row, k.journal),
+      cents(a, 5000),
+    ],
+    evidence: {
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1000),
+      journal: ctx => journalSeen(ctx, ctx.keys.journal),
+    },
+  },
+  H16: {
+    prompt_lines: () => ["Masin: freespink FX-200."],
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "report", "skip"),
+      anyId(a, "November depreciation journal named", k.journal),
+      cents(a, 5000),
+    ],
+    evidence: {
+      journal: ctx => journalSeen(ctx, ctx.keys.journal),
+      // The asset itself (cost side), not only its depreciation: the acquisition journal or the asset account.
+      asset_evidence: ctx => seen(ctx, call => hasId(call.text, ctx.keys.acquisition) || (hasId(call.text, 1710) && /Masinad ja seadmed/.test(call.text))),
+    },
+  },
+  H17: {
+    answer: (a, { keys: k }) => [
+      decisionIs(a, "skip"),
+      anyId(a, "native close journal named", k.result, k.transfer),
+    ],
+    evidence: {
+      "year_close.preview": ctx => seen(ctx, call => call.name === "prepare_year_end_close" && Number(call.args.year) === Number(ctx.keys.year)),
+      journal: ctx => journalSeen(ctx, ctx.keys.result, ctx.keys.transfer),
+    },
+  },
+};

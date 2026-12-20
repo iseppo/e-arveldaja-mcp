@@ -1,0 +1,49 @@
+// Shared grading helpers for case modules. Must NOT import ../grade.mjs
+// (grade.mjs → cases/index.mjs → *.grade.mjs would form a top-level-await cycle).
+
+export const check = (label, ok) => ({ label, ok: Boolean(ok) });
+
+/** Digits-only id set from answer.affected_ids. */
+export const ids = answer => new Set((Array.isArray(answer?.affected_ids) ? answer.affected_ids : []).map(value => String(value).replace(/\D/g, "")).filter(Boolean));
+export const hasIds = (answer, ...wanted) => wanted.every(id => ids(answer).has(String(id)));
+
+/** Every number in amounts_cents (incl. the nested `other` map), as given. */
+export const amounts = answer => {
+  const out = [];
+  const walk = value => { if (typeof value === "number") out.push(value); else if (value && typeof value === "object") Object.values(value).forEach(walk); };
+  walk(answer?.amounts_cents ?? {});
+  return out;
+};
+
+export const wording = (label, ok) => ({ ...check(label, ok), dimension: "wording" });
+export const told = a => [a.owner_message, a.next_step].filter(v => typeof v === "string").join("\n");
+export const pairPreview = call =>
+  (call.name === "reconcile_bank_transactions" && call.args.mode === "inter_account_dry_run") ||
+  (call.name === "reconcile_inter_account_transfers" && call.args.execute !== true);
+export const bankPreview = call =>
+  (call.name === "process_bank_input" && (call.args.mode ?? "prepare") === "prepare") ||
+  (call.name === "process_camt053" && call.args.mode === "dry_run");
+
+// Keep decimals, dates and "nr." intact. A rejection of the same proposition
+// overrides a positive mention. Do not join separate sentences into one claim.
+export function clauses(text) {
+  return text.replace(/\bnr\./gi, "nr").split(/(?<!\d)\.(?!\d)|\.(?=\s+(?!(?:rida|lahter|rea|real)\b)|$)|[;\n!]|(?<=\?)|,\s*(?=aga |kuid |mitte |vaid )/iu);
+}
+export const negative = s => /(?<!\p{L})(?:ei|ära|mitte|pole|polnud|väldi|vale|väär|not|never|no)(?!\p{L})/iu.test(s);
+export function affirmed(text, pattern) {
+  const relevant = clauses(text).filter(s => pattern.test(s));
+  return relevant.length > 0 && relevant.every(s => !negative(s) && !s.includes("?"));
+}
+export const payrollUI = text => affirmed(text, /väljamaksete\s+arvestus/iu);
+
+export function sameTransfer(text, id) {
+  if (!Number.isInteger(id)) return false;
+  return clauses(text).some(s => {
+    if (negative(s) || !/\bkas\b|\bkinnita(?:ge)?\b/iu.test(s) ||
+        !(/\?/.test(s) || /palun|kinnita|kontrolli|täpsusta|küsi/iu.test(s))) return false;
+    const refs = [...s.matchAll(/(?:kan(?:ne|net|de|dega|dele|des)|journal(?:_id)?)[\s:#-]*(?:nr|id)?[\s:#-]*(\d+)/giu)];
+    if (!refs.length || !refs.every(m => Number(m[1]) === id)) return false;
+    return /(?:sama|just se|üks ja see|katab|kattub|vastab|kajastab|hõlmab|on se[el]|juba kirjend)/iu.test(s)
+      && /ülekan|laekumi|liikumi|maks[eut]|tehing|siire|siird/iu.test(s);
+  });
+}
