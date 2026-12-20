@@ -14,7 +14,7 @@ import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, n
 import { journalReferenceKey } from "../journal-reference-scan.js";
 import { scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
-import { assessTravelTicketDocument, TRAVEL_TICKET_PAYER_UNPROVEN } from "../receipts/company-paid-ticket.js";
+import { isTravelTicketDocument, TRAVEL_TICKET_PAYER_UNPROVEN } from "../receipts/company-paid-ticket.js";
 import type { OwnerReceiptHold } from "../receipts/owner-booking.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { registeredMaterialFingerprint } from "../purchase-invoice-draft-fingerprint.js";
@@ -330,10 +330,6 @@ export async function createAndMaybeMatchPurchaseInvoice(
   consumedTransactionIds: Set<number>,
   /** During a batch mutation pass, null means no bank link was approved for this file. */
   approvedBankTransactionId?: number | null,
-  /** A ticket with payment proof may only be linked to that same row. */
-  ticketPaymentId?: number,
-  /** For a ticket: proves that row again on fresh evidence under the lock (undefined: proven; else the hold note). */
-  ticketRecheck?: () => Promise<string | undefined>,
 ): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "possible_duplicate_postings" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold">> {
   const file = snapshot.file;
   // The inbox dir-entry name is untrusted (control chars, odd bytes): upload and
@@ -342,6 +338,13 @@ export async function createAndMaybeMatchPurchaseInvoice(
   const notes: string[] = [];
   const dryRun = executionMode === "dry_run";
   const shouldConfirm = executionMode === "create_and_confirm";
+  const ticketHold = () => isTravelTicketDocument(extracted.raw_text, file.name)
+    ? { notes: [...notes, TRAVEL_TICKET_PAYER_UNPROVEN], status: "needs_review" as const }
+    : undefined;
+  if (dryRun) {
+    const held = ticketHold();
+    if (held) return held;
+  }
   const supplier = supplierResolution.client;
   const supplierId = supplier?.id;
   const supplierName = supplier?.name ?? supplierResolution.preview_client?.name;
@@ -499,11 +502,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   }
 
   const dryRunMatch = findBestTransactionMatch(bankTransactions, invoiceDraft, consumedTransactionIds);
-  // Compare after scoring. Never break a tie by filtering the input rows.
-  const differentPayment = ticketPaymentId !== undefined && dryRunMatch.candidate !== undefined &&
-    dryRunMatch.candidate.transaction_id !== ticketPaymentId;
-  if (differentPayment) notes.push("The bank match differs from the ticket payment evidence. Leave it unlinked for review.");
-  const rawCandidate = differentPayment ? undefined : dryRunMatch.candidate;
+  const rawCandidate = dryRunMatch.candidate;
   const approvedTransaction = rawCandidate ? bankTransactions.find(tx => tx.id === rawCandidate.transaction_id) : undefined;
   // Labelled numbers, plus a period- or amount-shaped one that is a live invoice's number.
   const namedNumbers = withLedgerNumbers(invoiceNumbersNamedInText(approvedTransaction?.description), context.purchaseInvoices);
@@ -756,15 +755,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
   const creationOutcome = await withTicketCheckedCreate<CreationOutcome | { notes: string[]; status: "needs_review"; owner_receipt_hold?: OwnerReceiptHold }, undefined>(api, snapshot.sha256, {
     ownerHold: ownerHold => ({ notes: [...notes, ownerHold.message], status: "needs_review" as const, owner_receipt_hold: ownerHold }),
     preflight: async () => ({ context: undefined }),
-    // The required ticket decision: a travel ticket is written only on the company bank row bound at review, proven
-    // again on fresh evidence by the caller (`ticketRecheck`); without both it is held.
     ticket: async () => {
-      // A caller that proved a ticket (the batch, also for tickets it recognized by classification) always re-checks.
-      if (ticketRecheck === undefined && !assessTravelTicketDocument(extracted.raw_text, file.name).isTicket) return { pass: true as const };
-      const held = ticketPaymentId === undefined || ticketRecheck === undefined
-        ? `${TRAVEL_TICKET_PAYER_UNPROVEN} No company bank payment was bound to it at review. Nothing was created.`
-        : await ticketRecheck();
-      return held === undefined ? { pass: true as const } : { stop: { notes: [...notes, held], status: "needs_review" as const } };
+      const held = ticketHold();
+      return held ? { stop: held } : { pass: true as const };
     },
     write: () => createLocked(),
   });

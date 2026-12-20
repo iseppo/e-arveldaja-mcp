@@ -97,8 +97,8 @@ import {
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import { withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
-import { decideTicketPayer, withTicketCheckedCreate } from "./ticket-payer.js";
-import { assessTravelTicketDocument, isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE } from "../receipts/company-paid-ticket.js";
+import { withTicketCheckedCreate } from "./ticket-payer.js";
+import { isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE } from "../receipts/company-paid-ticket.js";
 export { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
 
 export const READING_PLAN_DOMAIN = "accounting_document_reading";
@@ -1185,9 +1185,7 @@ class ReadingDocumentOperations {
       // Also at create (a handle issued before this check): this path books ordinary documents only; a travel ticket
       // is booked through prepare.
       ticket: async ({ material, parsed }) => {
-        const decided = await decideTicketPayer(this.api, { reading: assessTravelTicketDocument(parsed.text, material.fileName), route: "document_only",
-          text: parsed.text, values: {}, purchaseInvoices: [], clients: [] });
-        return decided.outcome === "ordinary" ? { pass: true as const } : { stop: fail(TRAVEL_TICKET_CODES.needsPrepare, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE, "never") };
+        return !isTravelTicketDocument(parsed.text, material.fileName) ? { pass: true as const } : { stop: fail(TRAVEL_TICKET_CODES.needsPrepare, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE, "never") };
       },
       cleanup: ({ material }) => material.cleanup(),
       write: async ({ material, parsed }) => {

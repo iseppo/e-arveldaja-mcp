@@ -43,8 +43,8 @@ import {
 } from "../bank-posting-duplicate-guard.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
-import { decideTicketPayer, withTicketCheckedCreate } from "../documents/ticket-payer.js";
-import { assessTravelTicketDocument, isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PDF_REFUSAL_MESSAGE } from "../receipts/company-paid-ticket.js";
+import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
+import { isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PDF_REFUSAL_MESSAGE } from "../receipts/company-paid-ticket.js";
 import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
 import { amountReviewMessage, validateInvoiceData } from "../documents/invoice-validation.js";
 import { DOCUMENT_CHECK_FIELDS, attributableSupplierVatNumbers, documentFieldMismatches, documentFieldWarnings, reverseChargeRowCheck, type DocumentFieldMismatch, type ReverseChargeRowMismatch } from "../documents/direct-create-checks.js";
@@ -763,8 +763,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
           mutation_occurred: false,
         } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
-      // A travel ticket needs its payer proven (company bank row or the owner's confirmation); this tool has no such
-      // rule, so the refusal names the routes that have it on this profile. Detected from the text, not the file name.
+      // This writer cannot bind the owner's confirmation for a travel ticket.
       if (isTravelTicketDocument(parsed.text, documentUpload.fileName)) {
         return toolError({
           category: TRAVEL_TICKET_CODES.needsPrepare, error: TRAVEL_TICKET_PDF_REFUSAL_MESSAGE, retry: "never", mutation_occurred: false,
@@ -784,9 +783,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       preflight: async () => ({ context: undefined }),
       // Under the lock too: this tool passes ordinary documents only (a ticket's payer rule lives elsewhere).
       ticket: async () => {
-        const decided = await decideTicketPayer(api, { reading: assessTravelTicketDocument(parsed.text, documentUpload.fileName), route: "document_only",
-          text: parsed.text, values: {}, purchaseInvoices: [], clients: [] });
-        return decided.outcome === "ordinary" ? { pass: true as const } : { stop: toolError({
+        return !isTravelTicketDocument(parsed.text, documentUpload.fileName) ? { pass: true as const } : { stop: toolError({
           category: TRAVEL_TICKET_CODES.needsPrepare, error: TRAVEL_TICKET_PDF_REFUSAL_MESSAGE, retry: "never", mutation_occurred: false,
         } satisfies CreatePurchaseInvoiceFromPdfFailurePayload) };
       },

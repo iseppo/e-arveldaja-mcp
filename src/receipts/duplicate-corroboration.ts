@@ -13,7 +13,7 @@ export interface CorroborationValues {
  * The one live purchase invoice of `clientId` that the document's number fully corroborates: a real (not AUTO-)
  * number held by exactly one live invoice of that supplier, with the same date, currency and gross. Suppliers reuse
  * numbers, so a number hit alone never proves the same invoice; only this match may justify skipping a document as
- * already booked (receipt_batch's duplicate skip, the ticket "already booked" advice). Undefined otherwise.
+ * already booked (receipt_batch's ordinary invoice duplicate skip). Undefined otherwise.
  */
 export function corroboratedNumberMatch(
   purchaseInvoices: readonly PurchaseInvoice[],

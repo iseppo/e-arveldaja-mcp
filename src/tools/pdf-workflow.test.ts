@@ -3225,9 +3225,10 @@ describe("create_purchase_invoice_from_pdf refuses a travel ticket (its payer is
     const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
     expect(payload.category).toBe("travel_ticket_needs_prepare");
     expect(payload.mutation_occurred).toBe(false);
-    // Astra round 2 M3: the exits named exist on the standard profile (receipt_batch; create_purchase_invoice + attach_document).
-    expect(payload.error).toContain("receipt_batch");
-    expect(payload.error).toContain("create_purchase_invoice and attach this file with attach_document");
+    // Give the standard profile an exit after confirmation. The batch cannot book tickets.
+    expect(payload.error).not.toContain("receipt_batch");
+    expect(payload.error).toMatch(/owner confirms/i);
+    expect(payload.error).toContain("create_purchase_invoice with attach_document");
     expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
     expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
   });

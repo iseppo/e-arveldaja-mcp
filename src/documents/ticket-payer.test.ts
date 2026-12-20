@@ -11,13 +11,11 @@ vi.mock("./purchase-invoice-lock.js", async importOriginal => ({
   },
 }));
 
-import { decideTicketPayer, ticketDocumentReading, ticketPlanDrift, withTicketCheckedCreate, type TicketPayerDecision } from "./ticket-payer.js";
+import { ticketPayerBinding, ticketPlanDrift, withTicketCheckedCreate } from "./ticket-payer.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import type { TravelTicketAssessment } from "../receipts/company-paid-ticket.js";
+
 
 const api = {} as ApiContext;
-const TICKET: TravelTicketAssessment = { isTicket: true, outcome: "travel", reason: "ticket_with_trip" };
-const ORDINARY: TravelTicketAssessment = { isTicket: false, outcome: "ordinary", reason: "no_ticket_wording" };
 
 describe("withTicketCheckedCreate: owner hold → preflight → ticket decision → write, inside one lock", () => {
   beforeEach(() => {
@@ -73,90 +71,33 @@ describe("withTicketCheckedCreate: owner hold → preflight → ticket decision 
   });
 });
 
-describe("decideTicketPayer: one decision, three routes", () => {
-  const values = { supplierClientId: 7, gross: 14.4, currency: "EUR", date: "2026-03-20" };
-  const decideApi = (rows: unknown[]) => ({
-    transactions: { listAll: vi.fn(async () => rows), invalidateListCache: vi.fn() },
-    clients: { get: vi.fn(async () => undefined) },
-  }) as unknown as Pick<ApiContext, "transactions" | "clients">;
-  const SUPPLIER = { id: 7, name: "ACME OÜ" } as never;
-  const HISTORY = { id: 1, clients_id: 7, number: "H-1", status: "CONFIRMED", create_date: "2026-02-10", gross_price: 9.5, cl_currencies_id: "EUR" } as never;
+describe("ticketPlanDrift requires the owner confirmation and the reviewed reading", () => {
+  const text = "ACME OÜ\nPileti nr 2603200001\nOstukorvi nr: 898989\nKokku 14,40 EUR";
+  const printed = { gross: 14.4, currency: "EUR", date: "2026-03-20" };
+  const bound = ticketPayerBinding(text, "2603200001", printed);
 
-  it("an ordinary document passes on every route without reading the bank", async () => {
-    const reader = decideApi([]);
-    for (const route of ["guided", "batch", "document_only"] as const) {
-      const decided = await decideTicketPayer(reader, { reading: ORDINARY, route, text: "", values, purchaseInvoices: [], clients: [] });
-      expect(decided.outcome).toBe("ordinary");
-    }
-    expect(reader.transactions.listAll).not.toHaveBeenCalled();
-  });
-
-  it("a document-only writer (PDF tool, verified reading) never passes a ticket", async () => {
-    const decided = await decideTicketPayer(decideApi([]), { reading: TICKET, route: "document_only", text: "", values, purchaseInvoices: [], clients: [] });
-    expect(decided.outcome).toBe("held");
-  });
-
-  it("the owner's confirmation counts on the guided route only, never in the batch", async () => {
-    const input = { reading: TICKET, text: "Pileti nr 2603200001", values, ownerConfirmed: true, purchaseInvoices: [HISTORY], clients: [SUPPLIER] };
-    expect((await decideTicketPayer(decideApi([]), { ...input, route: "guided" })).outcome).toBe("owner_confirmed");
-    expect((await decideTicketPayer(decideApi([]), { ...input, route: "batch" })).outcome).toBe("held");
-  });
-});
-
-describe("ticketPlanDrift: what the plan bound must hold again at create (ROOTCAUSE step 5)", () => {
-  const proven = (id: number, basis: "ticket_reference" | "supplier_only", references: string[] = []): TicketPayerDecision => ({
-    outcome: "bank_proven", reading: TICKET, evidence: { transaction_id: id, amount: 14.4, date: "2026-03-20" } as never, basis, references,
-  });
-  const binding = { travel_ticket: true, company_payment_transaction_id: 41, proof_basis: "ticket_reference", references: ["123456"] };
-
-  it("the same row, basis and references: no drift", () => {
-    expect(ticketPlanDrift(binding, proven(41, "ticket_reference", ["123456"]))).toBeUndefined();
+  it("accepts an unchanged confirmation and leaves ordinary plans alone", () => {
+    expect(ticketPlanDrift(bound, ticketPayerBinding(text, "2603200001", printed), true)).toBeUndefined();
+    expect(ticketPlanDrift(undefined, undefined, false)).toBeUndefined();
   });
 
   it.each([
-    ["another row", proven(42, "ticket_reference", ["123456"]), "Bank transaction 42 fits it now instead"],
-    ["the same row for the supplier alone", proven(41, "supplier_only"), "no longer for the same reason"],
-    ["the same row naming other references", proven(41, "ticket_reference", ["654321"]), "no longer for the same reason"],
-    ["no proof any more", { outcome: "held", reading: TICKET, reason: "Bank transactions 41, 42 both fit." } as TicketPayerDecision, "no longer proves it"],
-    ["no ticket any more", { outcome: "ordinary", reading: ORDINARY } as TicketPayerDecision, "reads differently now"],
-  ])("%s: drift", (_name, decided, text) => {
-    expect(ticketPlanDrift(binding, decided)).toContain(text);
+    ["no owner confirmation", bound, bound, false],
+    ["legacy bank evidence", { company_payment_transaction_id: 41 }, bound, true],
+    ["legacy confirmation without the reviewed fields", { travel_ticket: true, owner_confirmed: true }, bound, true],
+    ["new ticket", undefined, bound, true],
+    ["lost ticket", bound, undefined, true],
+    ["different amount", bound, ticketPayerBinding(text, "2603200001", { ...printed, gross: 15.4 }), true],
+    ["different date", bound, ticketPayerBinding(text, "2603200001", { ...printed, date: "2026-03-21" }), true],
+    ["different currency", bound, ticketPayerBinding(text, "2603200001", { ...printed, currency: "USD" }), true],
+    ["different ticket", bound, ticketPayerBinding(text.replace("2603200001", "2603200002"), "2603200001", printed), true],
+    ["different basket", bound, ticketPayerBinding(text.replace("898989", "898988"), "2603200001", printed), true],
+  ] as const)("refuses %s", (_name, reviewed, fresh, ownerConfirmed) => {
+    expect(ticketPlanDrift(reviewed, fresh, ownerConfirmed)).toContain("review again");
   });
 
-  it("a newly detected ticket the plan never bound: drift", () => {
-    expect(ticketPlanDrift(undefined, proven(41, "supplier_only"))).toContain("the review did not read it as one");
-  });
-
-  // Astra round 5 R5-B5: the fresh reading's printed fields are compared with the bound ones.
-  describe("the fresh reading at create", () => {
-    const TEXT = "ACME OÜ\nPileti nr 2603200001\nOstukorvi nr: 898989\nKokku 14,40 EUR";
-    const printed = { gross: 14.4, currency: "EUR", date: "2026-03-20" };
-    const bound = { ...binding, printed, document_references: ticketDocumentReading(TEXT, "2603200001", printed).references };
-
-    it("the same printed fields and numbers: no drift", () => {
-      expect(ticketPlanDrift(bound, proven(41, "ticket_reference", ["123456"]), ticketDocumentReading(TEXT, "2603200001", printed))).toBeUndefined();
-    });
-
-    it.each([
-      ["another printed total", ticketDocumentReading(TEXT, "2603200001", { ...printed, gross: 15.4 })],
-      ["another printed date", ticketDocumentReading(TEXT, "2603200001", { ...printed, date: "2026-03-21" })],
-      ["another printed ticket number", ticketDocumentReading(TEXT.replace("2603200001", "2603200002"), "2603200001", printed)],
-      ["another printed basket", ticketDocumentReading(TEXT.replace("898989", "898988"), "2603200001", printed)],
-    ])("%s: drift", (_name, fresh) => {
-      expect(ticketPlanDrift(bound, proven(41, "ticket_reference", ["123456"]), fresh)).toContain("the ticket reads differently now");
-    });
-
-    it("a plan without the bound reading is refused as an earlier version", () => {
-      expect(ticketPlanDrift(binding, proven(41, "ticket_reference", ["123456"]), ticketDocumentReading(TEXT, "2603200001", printed)))
-        .toContain("a plan from an earlier version");
-    });
-
-    it("a booking number the ticket prints only cut ('123456' of '123456.001') is no printed reference", () => {
-      expect(ticketDocumentReading("Pileti nr 123456.001", "123456", printed).references).toEqual(["123456001"]);
-    });
-  });
-
-  it("a bank proof bound by an earlier version (no basis or references) is refused, not trusted", () => {
-    expect(ticketPlanDrift({ company_payment_transaction_id: 41 }, proven(41, "supplier_only"))).toContain("a plan from an earlier version");
+  it.each([".", ",", "‑"])("compares the entire ticket number across '%s'", mark => {
+    const read = (suffix: string) => ticketPayerBinding(`Pileti nr 123456${mark}${suffix}`, "123456", printed);
+    expect(ticketPlanDrift(read("01"), read("02"), true)).toBeDefined();
   });
 });

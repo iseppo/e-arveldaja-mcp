@@ -43,11 +43,8 @@ import { amountReviewMessage, validateInvoiceData } from "./invoice-validation.j
 import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
 import { checkJournalReferences, formatJournalReferenceWarnings, type RegisteredInvoiceAttachment } from "../journal-reference-scan.js";
 import { currentAttachmentState } from "../receipts/already-booked.js";
-import { assessTravelTicketDocument, isTravelTicketDocument } from "../receipts/company-paid-ticket.js";
-import {
-  assessTicketPayer, decideTicketPayer, ticketDocumentReading, ticketPayerBinding, ticketPlanDrift, withTicketCheckedCreate,
-  type TicketPayerAssessment, type TicketPrintedValues,
-} from "./ticket-payer.js";
+import { isTravelTicketDocument } from "../receipts/company-paid-ticket.js";
+import { assessTicketPayer, ticketPayerBinding, ticketPlanDrift, withTicketCheckedCreate, type TicketPrintedValues } from "./ticket-payer.js";
 import {
   checkIntakeCashDuplicates,
   type DuplicatePostingCandidate,
@@ -355,12 +352,6 @@ function clientIdentifier(client: Pick<Client, "code" | "invoice_vat_no">, kind:
   return kind === "reg_code" ? normalizeRegistryCode(client.code) : normalizeVatValue(client.invoice_vat_no);
 }
 
-// The client's registry code or VAT number among the identifiers the document
-// prints, registry code first. Never the active company itself, and nothing
-// when neither of its own identifiers could be read (offline / unconfigured):
-// then nothing proves the client is not the buyer. (The own registry code is
-// derived from an own-company client record, so a VAT-registered company may
-// know only its VAT number; a client carrying either own id is refused.)
 /**
  * What a ticket prints on one parse (amount, currency, date), read the same way at review and at create so the two
  * readings compare like for like.
@@ -375,6 +366,12 @@ function ticketPrintedOf(parsed: ParsedDocument, fileName: string): TicketPrinte
   };
 }
 
+// The client's registry code or VAT number among the identifiers the document
+// prints, registry code first. Never the active company itself, and nothing
+// when neither of its own identifiers could be read (offline / unconfigured):
+// then nothing proves the client is not the buyer. (The own registry code is
+// derived from an own-company client record, so a VAT-registered company may
+// know only its VAT number; a client carrying either own id is refused.)
 function printedSupplierIdentifierMatch(
   client: Pick<Client, "code" | "invoice_vat_no">,
   extracted: Pick<ExtractedReceiptFields, "supplier_reg_code" | "supplier_vat_no" | "all_reg_code_candidates" | "all_vat_candidates">,
@@ -567,9 +564,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         grossAmountEur,
         invoiceDate: extracted.invoice_date ?? "",
       });
-      // Advisory only on a single-document tool: a live journal that already
-      // references this invoice number (receipt_batch holds on it).
-      const journalReferenceScan = await checkJournalReferences(this.api, [extracted.invoice_number]);
+      // Ticket comparisons below include these references and never direct the owner to skip or attach a file.
+      const travelTicket = isTravelTicketDocument(parsedDocument.text, material.fileName);
+      const journalReferenceScan = await checkJournalReferences(this.api, travelTicket ? [] : [extracted.invoice_number]);
       // A hit on a purchase invoice's own registration journal names that invoice: is this very file attached to it?
       const referencedInvoiceAttachments = new Map<number, RegisteredInvoiceAttachment>();
       const referencedInvoiceIds = [...new Set(journalReferenceScan.hits.flatMap(hit =>
@@ -578,29 +575,6 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         // Fresh presence and the byte comparison, never the cached list row; a failed read stays unknown.
         const state = await currentAttachmentState(this.api, invoiceId, material.source_sha256);
         if (state !== undefined) referencedInvoiceAttachments.set(invoiceId, state);
-      }
-
-      // The receipt_batch travel-ticket rule on this one document, detected from the text whatever the document is
-      // classified as or called. A ticket is the company's purchase only on company bank evidence for the values that
-      // will be booked (the reviewed booking when given, below); otherwise booking it needs the owner's explicit
-      // confirmation that the company paid it.
-      const travelTicket = isTravelTicketDocument(parsedDocument.text, material.fileName);
-      const ticketPrinted = {
-        ...(extracted.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
-        ...(detectedCurrency ? { currency: detectedCurrency } : {}),
-        ...(extracted.invoice_date ? { date: extracted.invoice_date } : {}),
-      };
-      let ticketPayer: TicketPayerAssessment | undefined;
-      if (travelTicket && input.booking === undefined) {
-        ticketPayer = await assessTicketPayer(this.api, {
-          text: parsedDocument.text, fileName: material.fileName,
-          values: {
-            ...(resolvedClientId !== undefined ? { supplierClientId: resolvedClientId } : {}),
-            ...ticketPrinted,
-            ...(extracted.invoice_number ? { invoiceNumber: extracted.invoice_number } : {}),
-          },
-          ownerConfirmed: false, purchaseInvoices: allPurchases, clients: allClients,
-        });
       }
 
       // Proposed booking — ONLY when the supplier resolved uniquely.
@@ -681,9 +655,18 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       if (signals.self_vat_detected || signals.self_reg_code_detected) {
         warnings.push({ code: "self_supplier_signal", message: "An identifier matched the active company itself; verify the supplier." });
       }
-      // The extraction-only preview (no booking): the booking-bound one is assessed with the reviewed values below.
-      if (input.booking === undefined && ticketPayer?.blocker) blockers.push(ticketPayer.blocker);
-      if (input.booking === undefined && ticketPayer?.warning) warnings.push(ticketPayer.warning);
+      if (travelTicket && input.booking === undefined) {
+        const supplier = supplierResolution.status === "resolved" ? supplierResolution.value.client : undefined;
+        const { blocker } = await assessTicketPayer(this.api, {
+          rawText: parsedDocument.text, purchaseInvoices: allPurchases,
+          ...(supplier ? { supplier } : {}),
+          ...(extracted.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
+          ...(detectedCurrency ? { currency: detectedCurrency } : {}),
+          ...(extracted.invoice_date ? { date: extracted.invoice_date } : {}),
+          ...(extracted.invoice_number ? { invoiceNumber: extracted.invoice_number } : {}),
+        }, false);
+        if (blocker) blockers.push(blocker);
+      }
       if (journalReferenceScan.hits.length > 0) {
         warnings.push({
           code: "invoice_referenced_by_journal",
@@ -782,27 +765,21 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             severity: "blocker",
           });
         }
-        // The payer proof on the values that will be booked: the reviewed supplier, derived gross, currency, date and
-        // number. A reviewed value that differs from the printed ticket is not proven by a bank row of that value.
         let boundTicketPayer: PlanRecord | undefined;
         if (travelTicket) {
-          ticketPayer = await assessTicketPayer(this.api, {
-            text: parsedDocument.text, fileName: material.fileName,
-            values: {
-              supplierClientId: input.booking.supplierClientId, gross: effective.value.comparisonGross,
-              currency: effective.value.currencyCode, date: effective.value.invoiceData.create_date,
-              ...(effective.value.invoiceData.number ? { invoiceNumber: effective.value.invoiceData.number } : {}),
-            },
-            printed: ticketPrinted,
-            ownerConfirmed: input.booking.companyPaidTicketConfirmed === true,
-            purchaseInvoices: allPurchases, clients: allClients,
-          });
-          if (ticketPayer.blocker) blockers.push(ticketPayer.blocker);
-          if (ticketPayer.warning) warnings.push(ticketPayer.warning);
-          // The reading bound is the one create reads again (`ticketPrintedOf` on the fresh parse).
-          const reading = ticketDocumentReading(parsedDocument.text, effective.value.invoiceData.number ?? undefined,
-            ticketPrintedOf(parsedDocument, material.fileName));
-          boundTicketPayer = ticketPayerBinding(ticketPayer, reading, input.booking.companyPaidTicketConfirmed === true) as unknown as PlanRecord;
+          const confirmed = input.booking.companyPaidTicketConfirmed === true;
+          const payer = await assessTicketPayer(this.api, {
+            rawText: parsedDocument.text, purchaseInvoices: allPurchases,
+            supplier: { id: input.booking.supplierClientId, name: effective.value.supplierName },
+            gross: effective.value.comparisonGross, currency: effective.value.currencyCode,
+            date: effective.value.invoiceData.create_date, invoiceNumber: effective.value.invoiceData.number,
+          }, confirmed);
+          if (payer.blocker) blockers.push(payer.blocker);
+          if (payer.warning) warnings.push(payer.warning);
+          if (confirmed) {
+            boundTicketPayer = ticketPayerBinding(parsedDocument.text, effective.value.invoiceData.number,
+              ticketPrintedOf(parsedDocument, material.fileName));
+          }
         }
         const planInput: ExecutionPlanInput = {
           normalizedArgs: effective.value.fingerprint,
@@ -1013,32 +990,13 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       },
       // The required ticket decision, under the same lock, after the preflight and before any write.
       ticket: async ({ stored, effective, parsedAtCreate }) => {
-      // The required ticket decision on fresh bank rows and purchase invoices: the plan bound what mattered at review
-      // (whether it is a ticket, the proving row, its basis and references, the printed values), and each must hold
-      // again (`ticketPlanDrift`). The owner's bound confirmation (company_paid_ticket_confirmed, in the fingerprint)
-      // stands for the payer proof alone.
-      if (input.companyPaidTicketConfirmed === true) return { pass: true };
-      const binding = isRecord(stored.ticket_payer) ? stored.ticket_payer : undefined;
-      const reading = assessTravelTicketDocument(parsedAtCreate.text, material.fileName);
-      if (binding === undefined && !reading.isTicket) return { pass: true };
-      this.api.purchaseInvoices.invalidateListCache();
-      // The fresh reading's material printed fields (never the ones bound at review) decide and are compared.
-      const freshPrinted: TicketPrintedValues = ticketPrintedOf(parsedAtCreate, material.fileName);
-      const decided = await decideTicketPayer(this.api, {
-        reading, route: "guided", text: parsedAtCreate.text,
-        values: {
-          supplierClientId: input.supplierClientId, gross: effective.value.comparisonGross, currency: effective.value.currencyCode,
-          date: effective.value.invoiceData.create_date,
-          ...(effective.value.invoiceData.number ? { invoiceNumber: effective.value.invoiceData.number } : {}),
-        },
-        printed: freshPrinted,
-        purchaseInvoices: await this.api.purchaseInvoices.listAll(), clients: [], fresh: true,
-      });
-      const drift = ticketPlanDrift(binding, decided,
-        ticketDocumentReading(parsedAtCreate.text, effective.value.invoiceData.number ?? undefined, freshPrinted));
-      return drift ? { stop: fail("plan_drift", drift, "never") } : { pass: true };
+        const fresh = isTravelTicketDocument(parsedAtCreate.text, material.fileName)
+          ? ticketPayerBinding(parsedAtCreate.text, effective.value.invoiceData.number, ticketPrintedOf(parsedAtCreate, material.fileName))
+          : undefined;
+        const drift = ticketPlanDrift(stored.ticket_payer, fresh, input.companyPaidTicketConfirmed === true);
+        return drift ? { stop: fail("plan_drift", drift, "never") } : { pass: true };
       },
-      write: async ({ effective }) => {
+      write: async ({ effective, stored }) => {
       const { invoiceData, isVatReg, blockOnDuplicate, allowDuplicateInvoiceNumber, grossAmountEur, accounts } = effective.value;
       const supplierName = effective.value.supplierName;
       const invoiceNumber = invoiceData.number;
@@ -1155,6 +1113,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         duplicateCandidate,
         ...(duplicateScan.suspects.length > 0 ? { possibleDuplicatePostings: duplicateScan.suspects } : {}),
         journalReferenceScan,
+        ...(stored.ticket_payer ? { travelTicket: true as const } : {}),
         ...(duplicates.invoiceIds.length > 0
           ? { duplicateInvoiceAcknowledged: { kind: duplicates.kind as "number" | "amount_date_other_number", existingInvoiceIds: duplicates.invoiceIds } }
           : {}),

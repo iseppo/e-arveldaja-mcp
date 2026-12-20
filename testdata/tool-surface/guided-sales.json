@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 44318,
+    "toolsListBytes": 44329,
     "descriptionsBytes": 4719,
-    "inputSchemasBytes": 34729,
+    "inputSchemasBytes": 34740,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10037
@@ -960,7 +960,7 @@
             "type": "boolean"
           },
           "company_paid_ticket_confirmed": {
-            "description": "Booking-binding prepare + mode='create': only after the owner confirms the company paid this travel ticket (travel_ticket_payer_unproven). Bound into the plan; pass the SAME value at create.",
+            "description": "Required for travel tickets. Only after the owner confirms the company paid this ticket, pass true with the reviewed booking at prepare and repeat true at create. Bank text cannot replace confirmation.",
             "type": "boolean"
           },
           "currency": {

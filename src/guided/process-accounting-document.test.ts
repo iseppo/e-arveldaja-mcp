@@ -341,8 +341,7 @@ describe("process_accounting_document", () => {
     expect(payload.summary.booking_review.allow_duplicate_invoice_number).toBe(true);
   });
 
-  // Live 2026-12-20 F1: a travel ticket without company bank proof is not ready; the owner's confirmation is the exit.
-  it("a travel ticket without company bank proof needs the owner's confirmation, threaded through prepare and create", async () => {
+  it("a ticket needs the owner's confirmation and journal matches remain candidates through create", async () => {
     const lines = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Reisi kokkuvõte: Tallinn - Tartu", "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"];
     mockedParseDocument.mockResolvedValue({
       text: lines.join("\n"), pageCount: 1, ocrPartialFailure: false,
@@ -363,6 +362,11 @@ describe("process_accounting_document", () => {
         uploadDocument: vi.fn().mockResolvedValue({}),
       },
     });
+    api.journals.listAll.mockResolvedValue([
+      { id: 901, document_number: "2603200001", title: "ACME", effective_date: "2026-03-20", registered: true, postings: [] },
+      { id: 902, document_number: "2603200001", title: "ACME", effective_date: "2026-03-20", registered: true, postings: [],
+        operation_type: "PURCHASE_INVOICE", operations_id: 5001 },
+    ]);
     const ticketArgs = {
       ...bookingArgs(), invoice_number: "2603200001", invoice_date: "2026-03-20", journal_date: "2026-03-20", term_days: 0,
       items: [{ custom_title: "Bussipilet", cl_purchase_articles_id: 1, purchase_accounts_id: 5000, total_net_price: 100, vat_rate_dropdown: "24" }],
@@ -373,6 +377,7 @@ describe("process_accounting_document", () => {
     expect(extracted.summary.blockers.map(b => b.code)).toContain("travel_ticket_payer_unproven");
     expect(extracted.summary.next_step).toContain("Ask the owner who paid this travel ticket");
 
+    expect(JSON.stringify(extracted.summary)).not.toMatch(/do not book|attach it to|attach this file/i);
     const held = parseToolPayload<ProcessAccountingDocumentPreviewPayload>((await handler({ mode: "prepare", file_path: path, ...ticketArgs })).content[0]!.text);
     expect(held.summary.status).toBe("needs_input");
     expect("plan_handle" in held.summary).toBe(false);
@@ -386,6 +391,9 @@ describe("process_accounting_document", () => {
       mode: "create", file_path: path, plan_handle: confirmed.summary.plan_handle, source_sha256: sha256, ...ticketArgs, company_paid_ticket_confirmed: true,
     }));
     expect(created.result.created_invoice_id).toBe(90_001);
+    expect(JSON.stringify(created.warnings)).toContain("901");
+    expect(JSON.stringify(created.warnings)).toContain("5001");
+    expect(JSON.stringify(created.warnings)).not.toMatch(/do not book|attach it to|attach this file/i);
     expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
   });
 

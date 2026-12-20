@@ -186,14 +186,6 @@ export interface ReceiptBatchFileResult {
     confirmed?: boolean;
     uploaded_document?: boolean;
   };
-  /**
-   * A payerless travel ticket booked as the company's purchase: the one unmatched outgoing company bank row of its
-   * exact amount naming its supplier (src/receipts/company-paid-ticket.ts). Bound into the batch plan; execute
-   * re-derives it and holds the file when it differs.
-   */
-  company_payment_evidence?: import("../receipts/company-paid-ticket.js").CompanyPaymentEvidence;
-  /** How that row proves the ticket (bound into the plan with it): a complete ticket reference, or the supplier alone. */
-  company_payment_proof?: { basis: import("../receipts/company-paid-ticket.js").CompanyPaymentBasis; references: string[] };
   bank_match?: {
     ambiguous?: boolean;
     top_confidence?: number;

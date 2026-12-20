@@ -25,6 +25,7 @@ import type {
   ReceiptBatchSummary,
   ReceiptFileInfo,
 } from "./types.js";
+import { TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN } from "./company-paid-ticket.js";
 import { ATTACHMENT_CHECK_INCOMPLETE } from "./already-booked.js";
 
 // OUTPUT layer for the receipt batch. The only receipt-batch module that shapes
@@ -523,6 +524,13 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       if (row.owner_receipt_hold) {
         const { code, message } = row.owner_receipt_hold;
         return { item_id: itemId, code, message };
+      }
+      // Only the server-generated comparison note belongs in the guided warning. Other notes may contain OCR.
+      const ticket = row.notes.find(note => note.startsWith(TRAVEL_TICKET_PAYER_UNPROVEN));
+      if (ticket) {
+        const message = ticket.length <= 1200 ? ticket
+          : `${TRAVEL_TICKET_PAYER_UNPROVEN} Ask the owner who paid. Compare the possible matches in the standard or full batch results before proceeding.`;
+        return { item_id: itemId, code: TRAVEL_TICKET_CODES.payerUnproven, message };
       }
       const postingIds = row.possible_duplicate_journal_ids ?? [];
       const evidence = describeIntakePostings(row.possible_duplicate_postings ?? []);

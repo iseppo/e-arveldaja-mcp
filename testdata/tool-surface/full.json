@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 238185,
-    "descriptionsBytes": 35517,
-    "inputSchemasBytes": 166162,
+    "toolsListBytes": 238257,
+    "descriptionsBytes": 35578,
+    "inputSchemasBytes": 166173,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -2456,7 +2456,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). For a travel ticket, first check who paid it from bank evidence. Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate = the ECB rate of the invoice date (foreign units per 1 EUR, e.g. USD 1.08), never the bank's or Wise's rate; a rate off ECB is reported.",
+      "description": "Create a draft purchase invoice. Refuses a live duplicate of the same supplier (same number, or same gross within 7 days under another number). For a travel ticket, check for existing bookings and ask the owner to confirm the company paid before using this manual tool. Purchases before full VAT registration require explicit owner review of historical deduction. Direct-call contract: pass exact invoice vat_price/gross_price; non-EUR requires cl_currencies_id + currency_rate = the ECB rate of the invoice date (foreign units per 1 EUR, e.g. USD 1.08), never the bank's or Wise's rate; a rate off ECB is reported.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7850,7 +7850,7 @@
             "type": "boolean"
           },
           "company_paid_ticket_confirmed": {
-            "description": "Booking-binding prepare + mode='create': only after the owner confirms the company paid this travel ticket (travel_ticket_payer_unproven). Bound into the plan; pass the SAME value at create.",
+            "description": "Required for travel tickets. Only after the owner confirms the company paid this ticket, pass true with the reviewed booking at prepare and repeat true at create. Bank text cannot replace confirmation.",
             "type": "boolean"
           },
           "currency": {
