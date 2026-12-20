@@ -43,6 +43,7 @@ import {
 } from "../bank-posting-duplicate-guard.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock } from "../documents/purchase-invoice-lock.js";
+import { isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE } from "../receipts/company-paid-ticket.js";
 import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
 import { amountReviewMessage, validateInvoiceData } from "../documents/invoice-validation.js";
 import { DOCUMENT_CHECK_FIELDS, attributableSupplierVatNumbers, documentFieldMismatches, documentFieldWarnings, reverseChargeRowCheck, type DocumentFieldMismatch, type ReverseChargeRowMismatch } from "../documents/direct-create-checks.js";
@@ -759,6 +760,13 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
           error: `${creationGatingSignalWarning("page_coverage_incomplete", { page_coverage: coverageGap })} Nothing was written.`,
           retry: "never",
           mutation_occurred: false,
+        } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+      }
+      // A travel ticket needs its payer proven (company bank row or the owner's confirmation); this tool has no such
+      // rule, so the ticket goes to process_accounting_document prepare. Detected from the text, not the file name.
+      if (isTravelTicketDocument(parsed.text, documentUpload.fileName)) {
+        return toolError({
+          category: TRAVEL_TICKET_CODES.needsPrepare, error: TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE, retry: "never", mutation_occurred: false,
         } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
       }
       // The document's order / cart number goes into the notes (okt 2026

@@ -2,7 +2,7 @@ import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { salaryPaymentEvidence } from "../banking/salary-payment.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { isValidEeRegistryCode, isValidIban } from "../document-identifiers.js";
-import { documentWords } from "../ee-documents.js";
+import { documentWords, loadDocumentEntries } from "../ee-documents.js";
 import { isPayerlessTravelTicket, type ReceiptClassification } from "../tools/receipt-extraction.js";
 import { RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { readAmountsWithinCents } from "../money-cents.js";
@@ -28,7 +28,12 @@ export type CompanyPaidTicketDecision =
    * dated within the window of the row, unpaid or linked to the row): an earlier run's ticket left the row PROJECT.
    */
   | { kind: "claimed"; transaction_id: number; invoice_ids: number[] }
-  | { kind: "no_evidence"; reason: "no_supplier_history" | "no_bank_row" };
+  /**
+   * The one fitting row contradicts this ticket: its client is another party, or its text carries the number of
+   * another live purchase invoice or a ticket/basket/order number this ticket does not print.
+   */
+  | { kind: "contradicted"; transaction_id: number; other_client_id?: number; other_invoice_ids?: number[]; other_reference?: true }
+  | { kind: "no_evidence"; reason: "no_supplier_history" | "no_bank_row" | "supplier_unresolved" };
 
 const nameWords = (text?: string | null) => normalizeCompanyName(text, { stripNonAlphanumeric: true }).split(" ").filter(Boolean);
 
@@ -71,9 +76,33 @@ function identifierTokens(text?: string | null): string[] {
   return tokens;
 }
 
+// A ticket, basket or order number after its label. Only these (and the ticket's own number) tie a bank row to one
+// ticket: a customer number, a phone number or any other six-digit token printed on every ticket never does.
+const TICKET_IDENTIFIER_RE = new RegExp(
+  String.raw`(?<![\p{L}\d])(?:pileti?\s*(?:nr|number)|ticket\s*(?:no|nr|number)|ostukorvi\s*(?:nr|number)|basket\s*(?:no|nr|number)|` +
+  String.raw`tellimus(?:e\s*(?:nr|number))?|order\s*(?:no|nr|number))\.?[:#\t ¦.-]*([A-Z0-9][A-Z0-9/_-]*)`,
+  "giu",
+);
+
+/** The labelled ticket, basket and order numbers in `text` (at least 6 digits, never a party identifier). */
+export function labelledTicketIdentifiers(text: string | null | undefined): string[] {
+  const found = new Set<string>();
+  for (const match of (text ?? "").matchAll(TICKET_IDENTIFIER_RE)) {
+    for (const token of identifierTokens(match[1])) found.add(token);
+  }
+  return [...found];
+}
+
+/** The identifiers that name this ticket: its labelled ticket, basket and order numbers and its own number. */
+function ticketIdentifiers(documentText: string | undefined, invoiceNumber: string | undefined): Set<string> {
+  return new Set([...labelledTicketIdentifiers(documentText), ...identifierTokens(invoiceNumber)]);
+}
+
+const rowTexts = (transaction: Transaction) => [transaction.description, transaction.ref_number];
+
 /** The row's description or reference carries an identifier printed on this ticket. */
 const rowNamesTicket = (transaction: Transaction, documentTokens: ReadonlySet<string>) =>
-  [transaction.description, transaction.ref_number].some(text => identifierTokens(text).some(token => documentTokens.has(token)));
+  rowTexts(transaction).some(text => identifierTokens(text).some(token => documentTokens.has(token)));
 
 /**
  * `text` carries the supplier's first two name words in order, legal form removed (a card row reads
@@ -105,10 +134,53 @@ export function hasTravelTicketLayout(text: string): boolean {
     (words.includes(" pileti nr ") && (words.includes(" reisi kokkuvõte ") || words.includes(" ostukorvi nr ")));
 }
 
+// Ticket wording that needs nothing else: the Estonian ticket heading, ticket-number label and trip/passenger lines.
+const TICKET_PHRASES = [" sõidupilet ", " pileti nr ", " pileti number ", " reisi kokkuvõte ", " reisija nimi "];
+// An English ticket-number label counts with a trip, passenger or basket line ("Ticket No" alone is also a support case).
+const ENGLISH_TICKET_LABELS = [" ticket no ", " ticket nr ", " ticket number "];
+const ENGLISH_TRIP_PHRASES = [" journey ", " passenger ", " departure ", " basket no ", " basket nr ", " basket number "];
+
+let ticketMarkerSets: string[][] | undefined;
+/** The shipped knowledge's travel-ticket marker sets (an unreadable knowledge base adds none; the generic words stay). */
+function knowledgeTicketMarkers(): string[][] {
+  if (ticketMarkerSets) return ticketMarkerSets;
+  try {
+    ticketMarkerSets = loadDocumentEntries().filter(entry => entry.kind === "travel_ticket")
+      .map(entry => entry.markers.map(marker => " " + documentWords(marker) + " "));
+  } catch {
+    ticketMarkerSets = [];
+  }
+  return ticketMarkerSets;
+}
+
 /**
- * A travel ticket whose payer needs company bank proof (the same rule in receipt_batch and the single-document
- * prepare): `payerless` when it names no payer and reads as an owner's expense or unclassifiable; `invoice` when it
- * reads as an invoice but has a ticket layout ("Sõidupilet/Arve"). Undefined for any other document.
+ * The text reads as a travel ticket, whatever the document is classified as and whatever its file is called: the
+ * ticket heading or ticket-number label (Sõidupilet, Pileti nr), a trip summary or passenger line, an English
+ * ticket-number label with a journey, passenger or basket line, or every marker of a shipped travel-ticket layout.
+ */
+export function travelTicketEvidence(text: string | undefined): boolean {
+  const words = " " + documentWords(text ?? "") + " ";
+  const has = (phrase: string) => words.includes(phrase);
+  return TICKET_PHRASES.some(has) ||
+    (ENGLISH_TICKET_LABELS.some(has) && ENGLISH_TRIP_PHRASES.some(has)) ||
+    knowledgeTicketMarkers().some(markers => markers.length > 0 && markers.every(has));
+}
+
+/**
+ * A travel ticket whose payer only company bank evidence (or the owner) can prove. Text evidence decides
+ * (`travelTicketEvidence`); the classifier's payerless-ticket reading can only add one, so neither a file name
+ * ("receipt.pdf") nor a payment-method line removes the check.
+ */
+export function isTravelTicketDocument(text: string | undefined, fileName: string): boolean {
+  return travelTicketEvidence(text) || isPayerlessTravelTicket(text ?? fileName, fileName);
+}
+
+/**
+ * A travel ticket whose payer needs company bank proof in receipt_batch: `payerless` when it names no payer and
+ * reads as an owner's expense or unclassifiable (the batch books it as a purchase only on that proof); `invoice`
+ * when it reads as an invoice but is a ticket (`travelTicketEvidence`: "Sõidupilet/Arve", or "Ticket No" with a
+ * journey under an invoice heading). Undefined otherwise: the batch holds a ticket read as an owner's receipt by
+ * that classification.
  */
 export function travelTicketPayerCheck(
   classification: ReceiptClassification,
@@ -117,7 +189,7 @@ export function travelTicketPayerCheck(
 ): "payerless" | "invoice" | undefined {
   if ((classification === "owner_paid_expense_reimbursement" || classification === "unclassifiable") &&
     isPayerlessTravelTicket(text ?? fileName, fileName)) return "payerless";
-  if (classification === "purchase_invoice" && hasTravelTicketLayout(text ?? "")) return "invoice";
+  if (classification === "purchase_invoice" && (hasTravelTicketLayout(text ?? "") || travelTicketEvidence(text))) return "invoice";
   return undefined;
 }
 
@@ -129,7 +201,19 @@ export const TRAVEL_TICKET_CODES = {
   payerConfirmed: "travel_ticket_payer_confirmed",
   /** Warning: the one company bank payment that proves it. */
   companyPayment: "travel_ticket_company_payment",
+  /** Refusal on a document writer without the payer rule: book the ticket through process_accounting_document prepare. */
+  needsPrepare: "travel_ticket_needs_prepare",
 } as const;
+
+/**
+ * The plain refusal for a travel ticket on a document writer that has no payer rule (create_purchase_invoice_from_pdf,
+ * the verified-reading path): the ticket is booked through process_accounting_document prepare, which checks the
+ * company's bank payment and takes the owner's confirmation when it is not proven.
+ */
+export const TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE =
+  "Travel ticket: this path cannot check who paid it, so nothing was written. Book it with process_accounting_document " +
+  "mode='prepare' (without document reading): it looks for the company's bank payment and, when none proves it, asks the owner " +
+  "to confirm the company paid it (company_paid_ticket_confirmed=true). If the owner paid it, book it as an owner expense instead.";
 
 /** The plain heading of every travel-ticket hold whose payer is not proven. */
 export const TRAVEL_TICKET_PAYER_UNPROVEN = "Travel ticket: no proof yet of who paid it.";
@@ -145,13 +229,27 @@ export function travelTicketPayerReason(decision: Exclude<CompanyPaidTicketDecis
       return `Bank transaction ${decision.transaction_id} fits its amount and supplier, but purchase invoice(s) ${decision.invoice_ids.join(", ")} ` +
         "of the same supplier and amount, dated near that payment, may already be paid by it (one payment cannot prove two tickets). " +
         "Check which ticket that payment was for.";
+    case "contradicted":
+      return `Bank transaction ${decision.transaction_id} fits its amount, but ` +
+        (decision.other_client_id !== undefined ? `it belongs to another client (client ${decision.other_client_id})`
+          : decision.other_invoice_ids?.length ? `it names the number of purchase invoice(s) ${decision.other_invoice_ids.join(", ")}`
+            : "it names a ticket, basket or order number this ticket does not print") +
+        ", so it does not prove this ticket.";
     case "no_evidence":
       return decision.reason === "no_supplier_history"
         ? "Its supplier has no confirmed purchase invoices in this company."
-        : "No unmatched company bank payment of this amount names its supplier or this ticket.";
+        : decision.reason === "supplier_unresolved"
+          ? "Its supplier could not be identified, so its payments could not be looked for."
+          : "No unmatched company bank payment of this amount names its supplier or this ticket.";
     default:
       return "The fields needed to look for its company payment could not be read.";
   }
+}
+
+/** The warning for a ticket the owner confirmed the company paid, when bank records do not show it. */
+export function travelTicketOwnerConfirmedNote(reason: string): string {
+  return "Travel ticket: the owner confirmed the company paid it (company_paid_ticket_confirmed=true). " +
+    `We could not verify this from bank records: ${reason}`;
 }
 
 /** The note for a ticket the company bank row proves as the company's purchase. */
@@ -191,7 +289,7 @@ export function companyPaidTicketDecision(input: {
     invoice.clients_id === supplier.id && invoice.status === "CONFIRMED" && !isInvalidatedPurchaseInvoice(invoice));
   if (!hasHistory) return { kind: "no_evidence", reason: "no_supplier_history" };
   const currency = (input.currency ?? "EUR").trim().toUpperCase();
-  const documentTokens = new Set(identifierTokens(input.documentText));
+  const documentTokens = ticketIdentifiers(input.documentText, input.invoiceNumber);
   const rows = input.bankTransactions.filter(transaction =>
     transaction.id !== undefined && !input.consumedTransactionIds.has(transaction.id) &&
     isProjectTransaction(transaction) && transaction.is_deleted !== true &&
@@ -205,11 +303,25 @@ export function companyPaidTicketDecision(input: {
   const row = rows[0]!;
   // Veto after counting, so a payroll conflict cannot turn two candidates into unique proof.
   if (salaryPaymentEvidence(row).explicitSalary) return { kind: "salary_payment", transaction_id: row.id! };
+  // Also after counting: a contradicting row is no proof, and a second fitting row stays a second candidate.
+  if (supplier.id !== undefined && typeof row.clients_id === "number" && row.clients_id !== supplier.id) {
+    return { kind: "contradicted", transaction_id: row.id!, other_client_id: row.clients_id };
+  }
+  const ownNumber = normalizeInvoiceNumberForComparison(input.invoiceNumber);
+  const rowTokens = rowTexts(row).flatMap(text => identifierTokens(text));
+  const otherInvoices = input.purchaseInvoices.filter(invoice => invoice.id !== undefined && !isInvalidatedPurchaseInvoice(invoice) &&
+    normalizeInvoiceNumberForComparison(invoice.number) !== ownNumber &&
+    rowTokens.some(token => normalizeInvoiceNumberForComparison(token) === normalizeInvoiceNumberForComparison(invoice.number)));
+  if (otherInvoices.length > 0) {
+    return { kind: "contradicted", transaction_id: row.id!, other_invoice_ids: otherInvoices.map(invoice => invoice.id!).sort((a, b) => a - b) };
+  }
+  if (rowTexts(row).flatMap(labelledTicketIdentifiers).some(token => !documentTokens.has(token))) {
+    return { kind: "contradicted", transaction_id: row.id!, other_reference: true };
+  }
   // A row naming an identifier printed on this ticket (a bank-link payment's basket number) is this ticket's own.
   if (rowNamesTicket(row, documentTokens)) {
     return { kind: "company_paid", evidence: { transaction_id: row.id!, date: row.date, amount: row.amount } };
   }
-  const ownNumber = normalizeInvoiceNumberForComparison(input.invoiceNumber);
   const claimants = input.purchaseInvoices.filter(invoice =>
     invoice.id !== undefined && invoice.clients_id === supplier.id && !isInvalidatedPurchaseInvoice(invoice) &&
     (invoice.cl_currencies_id ?? "EUR").trim().toUpperCase() === currency &&

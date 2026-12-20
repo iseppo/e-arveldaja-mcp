@@ -2287,6 +2287,9 @@ describe("receipt batch — document-scope and amount-evidence holds, extraction
       signal: "multiple_documents_in_file",
       held: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000002", ...labelledTrio]),
       clean: textDocument([...head, "Pileti nr 900000000001", "Pileti nr 900000000001", ...labelledTrio]),
+      // A ticket number under an invoice heading is a travel ticket (Astra 2026-12-20 B3): without company bank proof
+      // the clean twin is held for its payer, not for this signal.
+      ticket: true,
     },
     {
       signal: "gross_unlabelled",
@@ -2418,10 +2421,18 @@ describe("receipt batch — document-scope and amount-evidence holds, extraction
       });
     }
 
-    it(`${name}: the clean twin creates`, async () => {
+    const ticket = "ticket" in testCase && testCase.ticket;
+    it(`${name}: the clean twin ${ticket ? "is held only for its payer" : "creates"}`, async () => {
       vi.mocked(parseDocument).mockResolvedValue(clean as never);
       const { api, spies } = makeApi();
       const result = await runMode(api, "create", anonymous);
+      if (ticket) {
+        expect(result.status).toBe("needs_review");
+        expect(result.llm_fallback?.confidence_signals ?? []).not.toContain(signal);
+        expect(result.notes.join(" ")).toContain("Travel ticket: no proof yet of who paid it.");
+        expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+        return;
+      }
       expect(result.status).toBe("created");
       expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
     });
@@ -4559,10 +4570,40 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
       const note = heldNote(dry.value.results[0]!.notes);
-      expect(note).toContain("This ticket appears to be booked already: journal(s) 901 (carrying its ticket or basket number)");
+      expect(note).toContain("This ticket appears to be booked already: journal 901 (carries its ticket or basket number)");
       expect(note).toContain("Do not book it again");
       expect(note).not.toContain("book it as a purchase invoice");
       expect(note).not.toContain("902");
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    // Astra 2026-12-20 MAJOR 7: the scan runs before every early return of a held ticket, and an unread check is named.
+    it("a ticket with no readable total still names the journal carrying its basket number", async () => {
+      await primeKnownTicket(knownTickets[0]!);
+      vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
+        supplier_name: knownTickets[0]!.supplier, supplier_reg_code: knownTickets[0]!.code, invoice_number: "2603200001",
+        invoice_date: "2026-03-20", currency: "EUR", description: "Pilet", raw_text: knownTickets[0]!.text,
+      });
+      const { api, spies } = ticketApi(() => []);
+      withJournals(api, [journal(901, { title: "Lux Express pilet 2603209999" })]);
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]!.status).toBe("needs_review");
+      const note = heldNote(dry.value.results[0]!.notes);
+      expect(note, JSON.stringify(dry.value.results[0])).toContain("This ticket appears to be booked already: journal 901 (carries its ticket or basket number)");
+      expect(note).not.toContain("book it as a purchase invoice");
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("an unreadable journal list is reported as not checked, never as no match", async () => {
+      await primeKnownTicket(knownTickets[0]!);
+      const { api, spies } = ticketApi(() => []);
+      withJournals(api, []);
+      (api as unknown as JournalApi).journals.listAll.mockRejectedValue(new Error("journals unavailable"));
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error("dry run failed");
+      const note = heldNote(dry.value.results[0]!.notes);
+      expect(note).toContain("Not checked: the journals carrying its ticket or basket number");
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     });
 
@@ -4578,7 +4619,7 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
       const note = heldNote(dry.value.results[0]!.notes);
-      expect(note).toContain("journal(s) 903 (a payment to the same supplier of the same amount near its date)");
+      expect(note).toContain("journal 903 (a bank payment of 124.00 on 2026-03-20)");
       expect(note).not.toContain("904");
       expect(note).not.toContain("book it as a purchase invoice");
       expect(spies.createAndSetTotals).not.toHaveBeenCalled();
@@ -4593,7 +4634,7 @@ describe("a payerless travel ticket is the company's purchase only on company ba
       if (!dry.ok) throw new Error("dry run failed");
       expect(dry.value.results[0]).toMatchObject({ status: "needs_review" });
       const note = heldNote(dry.value.results[0]!.notes);
-      expect(note).toContain("This ticket appears to be booked already: purchase invoice(s) 3.");
+      expect(note).toContain("This ticket appears to be booked already: purchase invoice 3 (same supplier and number).");
       expect(note).not.toContain("book it as a purchase invoice");
     });
   });

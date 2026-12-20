@@ -19,10 +19,8 @@ import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { sanitizeUploadFileName } from "../file-validation.js";
 import { parseDocument, type ParsedDocument } from "../document-parser.js";
 import {
-  classifyReceiptDocument,
   computeMinOcrConfidence,
   extractOrderReferences,
-  hasAutoBookableReceiptFields,
   mixedVatRateLinesText,
   extractReceiptFieldsFromText,
   inferSupplierCountry,
@@ -44,12 +42,9 @@ import { logDocumentPurchaseInvoiceAudit, documentCreationFailure, uploadSourceD
 import { amountReviewMessage, validateInvoiceData } from "./invoice-validation.js";
 import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
 import { checkJournalReferences, formatJournalReferenceWarnings, type RegisteredInvoiceAttachment } from "../journal-reference-scan.js";
-import { verifyCurrentAttachment } from "../receipts/already-booked.js";
-import {
-  companyPaidTicketDecision, travelTicketCompanyPaidNote, travelTicketPayerCheck, travelTicketPayerReason,
-  TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN, type CompanyPaidTicketDecision,
-} from "../receipts/company-paid-ticket.js";
-import { findTicketExistingBooking, hasTicketExistingBooking, ticketExistingBookingNote } from "../receipts/ticket-existing-booking.js";
+import { currentAttachmentState } from "../receipts/already-booked.js";
+import { isTravelTicketDocument } from "../receipts/company-paid-ticket.js";
+import { assessTicketPayer, type TicketPayerAssessment } from "./ticket-payer.js";
 import {
   checkIntakeCashDuplicates,
   type DuplicatePostingCandidate,
@@ -556,69 +551,32 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       const referencedInvoiceIds = [...new Set(journalReferenceScan.hits.flatMap(hit =>
         hit.purchase_invoice_id !== undefined ? [hit.purchase_invoice_id] : []))].slice(0, MAX_REFERENCED_INVOICE_ATTACHMENT_CHECKS);
       for (const invoiceId of referencedInvoiceIds) {
-        const listed = allPurchases.find(row => row.id === invoiceId);
-        if (await verifyCurrentAttachment(this.api, invoiceId, material.source_sha256)) referencedInvoiceAttachments.set(invoiceId, "this_file");
-        else if (typeof listed?.base_document_files_id === "number") referencedInvoiceAttachments.set(invoiceId, "other_document");
-        else if (listed) referencedInvoiceAttachments.set(invoiceId, "no_document");
+        // Fresh presence and the byte comparison, never the cached list row; a failed read stays unknown.
+        const state = await currentAttachmentState(this.api, invoiceId, material.source_sha256);
+        if (state !== undefined) referencedInvoiceAttachments.set(invoiceId, state);
       }
 
-      // The receipt_batch travel-ticket rule on this one document: a ticket is the company's purchase only on company
-      // bank evidence; otherwise booking it needs the owner's explicit confirmation that the company paid it.
-      const ticketCheck = travelTicketPayerCheck(
-        classifyReceiptDocument(extracted.raw_text ?? material.fileName, material.fileName, ownCompanyName),
-        extracted.raw_text, material.fileName,
-      );
-      let ticketPayer: { blocker?: CompactReviewItem; warning?: CompactWarning } | undefined;
-      if (ticketCheck) {
-        const ticketClientId = input.booking?.supplierClientId ?? resolvedClientId;
-        const ticketClient = ticketClientId === undefined ? undefined
-          : allClients.find(client => client.id === ticketClientId) ?? await this.api.clients.get(ticketClientId).catch(() => undefined);
-        let decision: CompanyPaidTicketDecision | undefined;
-        let bankUnreadable = false;
-        if (hasAutoBookableReceiptFields(extracted)) {
-          if (ticketClient?.id === undefined) {
-            decision = { kind: "no_evidence", reason: "no_supplier_history" };
-          } else {
-            const bankTransactions = await this.api.transactions.listAll().catch(() => undefined);
-            if (bankTransactions === undefined) bankUnreadable = true;
-            else {
-              decision = companyPaidTicketDecision({
-                supplier: ticketClient, purchaseInvoices: allPurchases, bankTransactions, consumedTransactionIds: new Set(),
-                gross: extracted.total_gross!, currency: extracted.currency, date: extracted.invoice_date!,
-                documentText: extracted.raw_text ?? "",
-                ...(extracted.invoice_number ? { invoiceNumber: extracted.invoice_number } : {}),
-              });
-            }
-          }
-        }
-        if (decision?.kind === "company_paid") {
-          ticketPayer = { warning: { code: TRAVEL_TICKET_CODES.companyPayment, message: travelTicketCompanyPaidNote(decision.evidence) } };
-        } else {
-          const existing = await findTicketExistingBooking(this.api, {
-            ...(ticketClient ? { supplier: ticketClient } : {}),
+      // The receipt_batch travel-ticket rule on this one document, detected from the text whatever the document is
+      // classified as or called. A ticket is the company's purchase only on company bank evidence for the values that
+      // will be booked (the reviewed booking when given, below); otherwise booking it needs the owner's explicit
+      // confirmation that the company paid it.
+      const travelTicket = isTravelTicketDocument(parsedDocument.text, material.fileName);
+      const ticketPrinted = {
+        ...(extracted.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
+        ...(detectedCurrency ? { currency: detectedCurrency } : {}),
+        ...(extracted.invoice_date ? { date: extracted.invoice_date } : {}),
+      };
+      let ticketPayer: TicketPayerAssessment | undefined;
+      if (travelTicket && input.booking === undefined) {
+        ticketPayer = await assessTicketPayer(this.api, {
+          text: parsedDocument.text,
+          values: {
+            ...(resolvedClientId !== undefined ? { supplierClientId: resolvedClientId } : {}),
+            ...ticketPrinted,
             ...(extracted.invoice_number ? { invoiceNumber: extracted.invoice_number } : {}),
-            ...(extracted.raw_text !== undefined ? { rawText: extracted.raw_text } : {}),
-            ...(extracted.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
-            ...(extracted.currency ? { currency: extracted.currency } : {}),
-            ...(extracted.invoice_date ? { date: extracted.invoice_date } : {}),
-            purchaseInvoices: allPurchases,
-          });
-          const reason = bankUnreadable
-            ? "The company's bank transactions could not be read, so its payment could not be checked."
-            : travelTicketPayerReason(decision);
-          const booked = hasTicketExistingBooking(existing) ? ` ${ticketExistingBookingNote(existing)}` : "";
-          ticketPayer = input.booking?.companyPaidTicketConfirmed === true
-            ? { warning: {
-                code: TRAVEL_TICKET_CODES.payerConfirmed,
-                message: `${TRAVEL_TICKET_PAYER_UNPROVEN} ${reason} The owner confirmed that the company paid it (company_paid_ticket_confirmed=true).${booked}`,
-              } }
-            : { blocker: {
-                item_id: TRAVEL_TICKET_CODES.payerUnproven, code: TRAVEL_TICKET_CODES.payerUnproven, severity: "blocker",
-                message: `${TRAVEL_TICKET_PAYER_UNPROVEN} ${reason}` + (booked ||
-                  " Book it as the company's purchase only after the owner confirms the company paid it (prepare again with the booking fields and " +
-                  "company_paid_ticket_confirmed=true); if the owner paid it, book it as an owner expense instead."),
-              } };
-        }
+          },
+          ownerConfirmed: false, purchaseInvoices: allPurchases, clients: allClients,
+        });
       }
 
       // Proposed booking — ONLY when the supplier resolved uniquely.
@@ -699,8 +657,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       if (signals.self_vat_detected || signals.self_reg_code_detected) {
         warnings.push({ code: "self_supplier_signal", message: "An identifier matched the active company itself; verify the supplier." });
       }
-      if (ticketPayer?.blocker) blockers.push(ticketPayer.blocker);
-      if (ticketPayer?.warning) warnings.push(ticketPayer.warning);
+      // The extraction-only preview (no booking): the booking-bound one is assessed with the reviewed values below.
+      if (input.booking === undefined && ticketPayer?.blocker) blockers.push(ticketPayer.blocker);
+      if (input.booking === undefined && ticketPayer?.warning) warnings.push(ticketPayer.warning);
       if (journalReferenceScan.hits.length > 0) {
         warnings.push({
           code: "invoice_referenced_by_journal",
@@ -799,6 +758,27 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             severity: "blocker",
           });
         }
+        // The payer proof on the values that will be booked: the reviewed supplier, derived gross, currency, date and
+        // number. A reviewed value that differs from the printed ticket is not proven by a bank row of that value.
+        let ticketPayerBinding: PlanRecord | undefined;
+        if (travelTicket) {
+          ticketPayer = await assessTicketPayer(this.api, {
+            text: parsedDocument.text,
+            values: {
+              supplierClientId: input.booking.supplierClientId, gross: effective.value.comparisonGross,
+              currency: effective.value.currencyCode, date: effective.value.invoiceData.create_date,
+              ...(effective.value.invoiceData.number ? { invoiceNumber: effective.value.invoiceData.number } : {}),
+            },
+            printed: ticketPrinted,
+            ownerConfirmed: input.booking.companyPaidTicketConfirmed === true,
+            purchaseInvoices: allPurchases, clients: allClients,
+          });
+          if (ticketPayer.blocker) blockers.push(ticketPayer.blocker);
+          if (ticketPayer.warning) warnings.push(ticketPayer.warning);
+          ticketPayerBinding = ticketPayer.evidence
+            ? { company_payment_transaction_id: ticketPayer.evidence.transaction_id }
+            : { owner_confirmed: input.booking.companyPaidTicketConfirmed === true };
+        }
         const planInput: ExecutionPlanInput = {
           normalizedArgs: effective.value.fingerprint,
           sourceIdentities: [{ ...snapshot.identity } as unknown as PlanRecord],
@@ -819,6 +799,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             source_paths: [planBoundFileReference(input.source, snapshot, FILE_REFERENCE_OPERATIONS.receipt)],
             ...(orderReferenceNote !== undefined ? { order_reference_note: orderReferenceNote } : {}),
             ...(supplierIdentifierAcknowledged ? { supplier_identifier_acknowledged: { ...supplierIdentifierAcknowledged } } : {}),
+            ...(ticketPayerBinding ? { ticket_payer: ticketPayerBinding } : {}),
           },
         };
         // ...but a bound booking is not by itself approval. When the supplier
@@ -1001,6 +982,32 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       const wrongCompany = await this.wrongCompanySignal(material.path, material.fileName, parsedAtCreate);
       if (wrongCompany !== undefined) {
         return fail(wrongCompany, CREATION_GATING_SIGNAL_WARNINGS[wrongCompany], "never");
+      }
+      // A travel ticket's payer proof is re-run on fresh bank rows and purchase invoices under the purchase write lock:
+      // the row the plan bound must still be the one unique proof (another ticket's draft may now claim it, the row may
+      // be gone, look like salary or have a rival). The owner's bound confirmation needs no bank row.
+      if (isTravelTicketDocument(parsedAtCreate.text, material.fileName) && input.companyPaidTicketConfirmed !== true) {
+        const bound = isRecord(stored.ticket_payer) && typeof stored.ticket_payer.company_payment_transaction_id === "number"
+          ? stored.ticket_payer.company_payment_transaction_id : undefined;
+        if (bound === undefined) {
+          return fail("plan_drift", "Travel ticket: the reviewed plan carries no company bank payment proving who paid it. Nothing was written. " +
+            "Re-run mode='prepare' and review again.", "never");
+        }
+        this.api.purchaseInvoices.invalidateListCache();
+        const recheck = await assessTicketPayer(this.api, {
+          text: parsedAtCreate.text,
+          values: {
+            supplierClientId: input.supplierClientId, gross: effective.value.comparisonGross, currency: effective.value.currencyCode,
+            date: effective.value.invoiceData.create_date,
+            ...(effective.value.invoiceData.number ? { invoiceNumber: effective.value.invoiceData.number } : {}),
+          },
+          ownerConfirmed: false, purchaseInvoices: await this.api.purchaseInvoices.listAll(), clients: [], fresh: true,
+        });
+        if (recheck.evidence?.transaction_id !== bound) {
+          return fail("plan_drift", `Travel ticket: bank transaction ${bound}, which proved at review that the company paid it, no longer proves it. ` +
+            (recheck.evidence ? `Bank transaction ${recheck.evidence.transaction_id} fits it now instead.` : recheck.reason ?? "") +
+            " Nothing was written. Re-run mode='prepare' and review again.", "never");
+        }
       }
       const { invoiceData, isVatReg, blockOnDuplicate, allowDuplicateInvoiceNumber, grossAmountEur, accounts } = effective.value;
       const supplierName = effective.value.supplierName;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { companyPaidTicketDecision } from "./company-paid-ticket.js";
+import { companyPaidTicketDecision, isTravelTicketDocument, travelTicketEvidence, travelTicketPayerCheck } from "./company-paid-ticket.js";
 import { isPayerlessTravelTicket } from "../tools/receipt-extraction.js";
 import type { Client, PurchaseInvoice, Transaction } from "../types/api.js";
 
@@ -120,5 +120,50 @@ describe("isPayerlessTravelTicket", () => {
     expect(isPayerlessTravelTicket("Pileti nr 1\nMakseviis: Visa", "pilet.pdf")).toBe(false);
     expect(isPayerlessTravelTicket("Pileti nr 1", "receipt.pdf")).toBe(false);
     expect(isPayerlessTravelTicket("Kokku 14,40 EUR", "pilet.pdf")).toBe(false);
+  });
+});
+
+// Astra 2026-12-20 B3: a ticket is detected from its text, whatever it is classified as or called.
+describe("travel ticket detection is independent of the classification and the file name", () => {
+  const ESTONIAN = "Näidis Buss AS\nPileti nr 2603200001\nOstukorvi nr: 2603209999\nKokku 124,00 EUR";
+  const CARD = "Näidis Buss AS\nPileti nr 2603200001\nMakseviis: kaart\nKokku 124,00 EUR";
+  const ENGLISH = "Example Coach Ltd\nInvoice\nTicket No 2603200001\nJourney: Riga - Tallinn\nBasket No 2603209999\nTotal 124.00 EUR";
+
+  it("a ticket under receipt.pdf, with a card line on pilet.pdf, or in English under invoice.pdf is a ticket", () => {
+    expect(isTravelTicketDocument(ESTONIAN, "receipt.pdf")).toBe(true);
+    expect(isTravelTicketDocument(CARD, "pilet.pdf")).toBe(true);
+    expect(isTravelTicketDocument(ENGLISH, "invoice.pdf")).toBe(true);
+    // The batch checks an invoice-shaped English ticket too.
+    expect(travelTicketPayerCheck("purchase_invoice", ENGLISH, "invoice.pdf")).toBe("invoice");
+  });
+
+  it("an ordinary invoice, or a support ticket number with no trip, is not a ticket", () => {
+    expect(travelTicketEvidence("ACME OÜ\nArve INV-1\nSumma 12,00 EUR")).toBe(false);
+    expect(isTravelTicketDocument("Example SaaS Ltd\nInvoice 2026-17\nSupport ticket no 448812\nTotal 49.00 EUR", "invoice.pdf")).toBe(false);
+  });
+});
+
+// Astra 2026-12-20 B5: only ticket, basket and order numbers tie a row to one ticket; a contradicting row proves nothing.
+describe("companyPaidTicketDecision: ticket-specific proof and contradicting rows", () => {
+  const earlier = { id: 30, clients_id: 7, status: "PROJECT", number: "2603160001", create_date: "2026-12-01", gross_price: 14.4,
+    cl_currencies_id: "EUR", payment_status: "NOT_PAID" } as PurchaseInvoice;
+
+  it("a shared customer number is no proof for the wrong ticket", () => {
+    const shared = row(41, { bank_account_name: "Muu Saaja", description: `Kliendinumber 654321 pilet 2603160001${OUT}` });
+    const decision = decide([shared], { documentText: "Pileti nr 2603200001\nKliendinumber 654321", invoiceNumber: "2603200001",
+      purchaseInvoices: [...HISTORY, earlier] });
+    expect(decision.kind).not.toBe("company_paid");
+    // Without the earlier invoice the customer number alone still names nothing.
+    expect(decide([shared], { documentText: "Pileti nr 2603200001\nKliendinumber 654321", invoiceNumber: "2603200001" }).kind).toBe("no_evidence");
+  });
+
+  it("a row naming another live invoice's number, another client, or a basket number this ticket does not print is contradicted", () => {
+    expect(decide([row(41, { description: `Näidis Buss 2603160001${OUT}` })], { purchaseInvoices: [...HISTORY, earlier], invoiceNumber: "2603200001" }))
+      .toEqual({ kind: "contradicted", transaction_id: 41, other_invoice_ids: [30] });
+    expect(decide([row(41, { clients_id: 9 })])).toEqual({ kind: "contradicted", transaction_id: 41, other_client_id: 9 });
+    expect(decide([row(41, { description: `Näidis Buss ostukorvi nr 2612007777${OUT}` })], { documentText: "Ostukorvi nr 2612009999" }))
+      .toEqual({ kind: "contradicted", transaction_id: 41, other_reference: true });
+    // A contradicting row stays a candidate: two fitting rows are still ambiguous.
+    expect(decide([row(41, { clients_id: 9 }), row(42)]).kind).toBe("ambiguous");
   });
 });

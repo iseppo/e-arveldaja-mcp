@@ -174,6 +174,36 @@ export async function verifyCurrentAttachment(
 }
 
 /**
+ * What a purchase invoice carries now, from a fresh read (never the cached list row): this very file, another
+ * document, or none. Undefined (unknown) when the invoice or its attachment cannot be read, decodes to no bytes or
+ * the invoice is invalidated: an unknown state never becomes "no document".
+ */
+export async function currentAttachmentState(
+  api: ApiContext,
+  invoiceId: number,
+  sha256: string,
+): Promise<"this_file" | "other_document" | "no_document" | undefined> {
+  let invoice: PurchaseInvoice;
+  try {
+    api.purchaseInvoices.invalidateListCache();
+    invoice = await api.purchaseInvoices.get(invoiceId);
+  } catch {
+    return undefined;
+  }
+  if (!invoice || isInvalidatedPurchaseInvoice(invoice)) return undefined;
+  if (typeof invoice.base_document_files_id !== "number") return "no_document";
+  let contents: unknown;
+  try {
+    contents = (await api.purchaseInvoices.getDocument(invoiceId))?.contents;
+  } catch {
+    return undefined;
+  }
+  const digest = sha256OfDownloadedDocument(contents);
+  if (digest === undefined) return undefined;
+  return digest === sha256 ? "this_file" : "other_document";
+}
+
+/**
  * The outcome of the already-attached check for one receipt file. `incomplete`:
  * the check budget left eligible invoices of the file's own candidate table
  * unexamined, or their read failed, so the search is unresolved (never "no

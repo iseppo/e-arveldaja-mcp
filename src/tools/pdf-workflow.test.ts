@@ -3197,3 +3197,33 @@ describe("package D r2 (Astra high 2026-12-18): party-bound VAT ids, label-bound
     });
   });
 });
+
+// Astra 2026-12-20 B4: this writer has no travel-ticket payer rule, so a ticket is refused before any read or write
+// and routed to process_accounting_document prepare.
+describe("create_purchase_invoice_from_pdf refuses a travel ticket (its payer is checked on the guided prepare)", () => {
+  const ticketCreateArgs = (filePath: string) => ({
+    supplier_client_id: 7, invoice_number: "2603200001", invoice_date: "2026-03-20", journal_date: "2026-03-20", term_days: 0,
+    items: JSON.stringify([{ cl_purchase_articles_id: 45, custom_title: "Bussipilet", purchase_accounts_id: 5230, total_net_price: 100,
+      vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }]),
+    vat_price: 24, gross_price: 124, file_path: filePath, source_sha256: sha256Hex(Buffer.from("%PDF-pdf-bytes")),
+  });
+
+  it.each([
+    ["an Estonian ticket named receipt.pdf", "receipt.pdf", ["Näidis Buss AS", "Arve", "Pileti nr 2603200001", "Ostukorvi nr: 2603209999", "Kokku 124,00 EUR"]],
+    ["a ticket with an unnamed card payment line", "pilet.pdf", ["Näidis Buss AS", "Pileti nr 2603200001", "Makseviis: kaart", "Kokku 124,00 EUR"]],
+    ["an English ticket under an invoice heading", "invoice.pdf", ["Example Coach Ltd", "Invoice", "Ticket No 2603200001", "Journey: Riga - Tallinn", "Basket No 2603209999", "Total 124.00 EUR"]],
+  ])("%s: refused, zero creates and uploads", async (_name, fileName, lines) => {
+    const filePath = createTempInvoiceFile(fileName, "%PDF-pdf-bytes");
+    mockedResolveFileInput.mockResolvedValue({ path: filePath });
+    mockedParseDocument.mockResolvedValue(parseOfLines(lines));
+    const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf");
+    const response = await handler(ticketCreateArgs(filePath));
+    expect(response.isError).toBe(true);
+    const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfFailurePayload>(response.content[0]!.text);
+    expect(payload.category).toBe("travel_ticket_needs_prepare");
+    expect(payload.mutation_occurred).toBe(false);
+    expect(response.content[0]!.text).toContain("process_accounting_document");
+    expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+    expect(api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+  });
+});

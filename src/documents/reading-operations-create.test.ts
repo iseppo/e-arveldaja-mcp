@@ -1398,3 +1398,33 @@ describe("S8 boundary: the reading indeterminate marker", () => {
     expect(reach.narrowed).not.toBe("floor");
   });
 });
+
+// Astra 2026-12-20 B4: the verified-reading path has no travel-ticket payer rule, so it refuses a ticket at verify
+// (no handle) and at create (a handle issued before the check), routing it to process_accounting_document prepare.
+describe("a travel ticket on the verified-reading path", () => {
+  const TICKET_LINES = [...BASE_LINES, "Sõidupilet", "Pileti nr 2603200001"];
+
+  it("verify refuses it with no handle; nothing is created or uploaded", async () => {
+    const w = world();
+    const file = writePdf("%PDF ticket");
+    mockedParse.mockResolvedValue(readingParse(TICKET_LINES));
+    const { reading, proof } = readingFor(packetFor(file.sha256, TICKET_LINES));
+    const outcome = await w.ops.verify({ source: { file_path: file.path }, reading, proof });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "travel_ticket_needs_prepare" } });
+    if (!outcome.ok) expect(outcome.error.message).toContain("process_accounting_document");
+    expect(w.createAndSetTotals).not.toHaveBeenCalled();
+    expect(w.api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+  });
+
+  it("create refuses it before any write even with a handle", async () => {
+    const w = world();
+    const file = writePdf("%PDF ticket at create");
+    const verify = await verified(w, file);
+    expect(verify.status).toBe("ready");
+    mockedParse.mockResolvedValue(readingParse(TICKET_LINES));
+    const outcome = await create(w, file, verify.planHandle!);
+    expect(outcome).toMatchObject({ ok: false, error: { code: "travel_ticket_needs_prepare" } });
+    expect(w.createAndSetTotals).not.toHaveBeenCalled();
+    expect(w.api.purchaseInvoices.uploadDocument).not.toHaveBeenCalled();
+  });
+});

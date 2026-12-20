@@ -240,7 +240,7 @@ export function formatJournalReferenceWarnings(
           ? "It already has a document attached: check whether it is this one before proceeding."
           : attachment === "no_document"
             ? "Verify before proceeding; if it is the same document, attach this file to that purchase invoice (attach_document entity_type=purchase_invoice on the standard surface, or in the e-arveldaja UI) instead."
-            : "Verify before proceeding; if it is the same document, do not book it again (attach this file to that purchase invoice if it has none)."));
+            : "Its current attachment could not be checked. Verify before proceeding; if it is the same document, do not book it again."));
   }
   const journalIds = result.hits.filter(hit => hit.purchase_invoice_id === undefined).map(hit => hit.journal_id);
   if (journalIds.length > 0) {
