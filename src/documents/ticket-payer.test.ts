@@ -11,7 +11,7 @@ vi.mock("./purchase-invoice-lock.js", async importOriginal => ({
   },
 }));
 
-import { decideTicketPayer, ticketPlanDrift, withTicketCheckedCreate, type TicketPayerDecision } from "./ticket-payer.js";
+import { decideTicketPayer, ticketDocumentReading, ticketPlanDrift, withTicketCheckedCreate, type TicketPayerDecision } from "./ticket-payer.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { TravelTicketAssessment } from "../receipts/company-paid-ticket.js";
 
@@ -125,6 +125,35 @@ describe("ticketPlanDrift: what the plan bound must hold again at create (ROOTCA
 
   it("a newly detected ticket the plan never bound: drift", () => {
     expect(ticketPlanDrift(undefined, proven(41, "supplier_only"))).toContain("the review did not read it as one");
+  });
+
+  // Astra round 5 R5-B5: the fresh reading's printed fields are compared with the bound ones.
+  describe("the fresh reading at create", () => {
+    const TEXT = "ACME OÜ\nPileti nr 2603200001\nOstukorvi nr: 898989\nKokku 14,40 EUR";
+    const printed = { gross: 14.4, currency: "EUR", date: "2026-03-20" };
+    const bound = { ...binding, printed, document_references: ticketDocumentReading(TEXT, "2603200001", printed).references };
+
+    it("the same printed fields and numbers: no drift", () => {
+      expect(ticketPlanDrift(bound, proven(41, "ticket_reference", ["123456"]), ticketDocumentReading(TEXT, "2603200001", printed))).toBeUndefined();
+    });
+
+    it.each([
+      ["another printed total", ticketDocumentReading(TEXT, "2603200001", { ...printed, gross: 15.4 })],
+      ["another printed date", ticketDocumentReading(TEXT, "2603200001", { ...printed, date: "2026-03-21" })],
+      ["another printed ticket number", ticketDocumentReading(TEXT.replace("2603200001", "2603200002"), "2603200001", printed)],
+      ["another printed basket", ticketDocumentReading(TEXT.replace("898989", "898988"), "2603200001", printed)],
+    ])("%s: drift", (_name, fresh) => {
+      expect(ticketPlanDrift(bound, proven(41, "ticket_reference", ["123456"]), fresh)).toContain("the ticket reads differently now");
+    });
+
+    it("a plan without the bound reading is refused as an earlier version", () => {
+      expect(ticketPlanDrift(binding, proven(41, "ticket_reference", ["123456"]), ticketDocumentReading(TEXT, "2603200001", printed)))
+        .toContain("a plan from an earlier version");
+    });
+
+    it("a booking number the ticket prints only cut ('123456' of '123456.001') is no printed reference", () => {
+      expect(ticketDocumentReading("Pileti nr 123456.001", "123456", printed).references).toEqual(["123456001"]);
+    });
   });
 
   it("a bank proof bound by an earlier version (no basis or references) is refused, not trusted", () => {

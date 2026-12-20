@@ -44,7 +44,10 @@ import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostin
 import { checkJournalReferences, formatJournalReferenceWarnings, type RegisteredInvoiceAttachment } from "../journal-reference-scan.js";
 import { currentAttachmentState } from "../receipts/already-booked.js";
 import { assessTravelTicketDocument, isTravelTicketDocument } from "../receipts/company-paid-ticket.js";
-import { assessTicketPayer, decideTicketPayer, ticketPayerBinding, ticketPlanDrift, withTicketCheckedCreate, type TicketPayerAssessment, type TicketPrintedValues } from "./ticket-payer.js";
+import {
+  assessTicketPayer, decideTicketPayer, ticketDocumentReading, ticketPayerBinding, ticketPlanDrift, withTicketCheckedCreate,
+  type TicketPayerAssessment, type TicketPrintedValues,
+} from "./ticket-payer.js";
 import {
   checkIntakeCashDuplicates,
   type DuplicatePostingCandidate,
@@ -358,6 +361,20 @@ function clientIdentifier(client: Pick<Client, "code" | "invoice_vat_no">, kind:
 // then nothing proves the client is not the buyer. (The own registry code is
 // derived from an own-company client record, so a VAT-registered company may
 // know only its VAT number; a client carrying either own id is refused.)
+/**
+ * What a ticket prints on one parse (amount, currency, date), read the same way at review and at create so the two
+ * readings compare like for like.
+ */
+function ticketPrintedOf(parsed: ParsedDocument, fileName: string): TicketPrintedValues {
+  const fields = extractReceiptFieldsFromText(parsed.text, fileName, { textItems: textItemsWithPageNums(parsed.result?.pages) });
+  const currency = fields.currency?.toUpperCase();
+  return {
+    ...(fields.total_gross !== undefined ? { gross: fields.total_gross } : {}),
+    ...(currency && /^[A-Z]{3}$/.test(currency) ? { currency } : {}),
+    ...(fields.invoice_date ? { date: fields.invoice_date } : {}),
+  };
+}
+
 function printedSupplierIdentifierMatch(
   client: Pick<Client, "code" | "invoice_vat_no">,
   extracted: Pick<ExtractedReceiptFields, "supplier_reg_code" | "supplier_vat_no" | "all_reg_code_candidates" | "all_vat_candidates">,
@@ -782,7 +799,10 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
           });
           if (ticketPayer.blocker) blockers.push(ticketPayer.blocker);
           if (ticketPayer.warning) warnings.push(ticketPayer.warning);
-          boundTicketPayer = ticketPayerBinding(ticketPayer, ticketPrinted, input.booking.companyPaidTicketConfirmed === true) as unknown as PlanRecord;
+          // The reading bound is the one create reads again (`ticketPrintedOf` on the fresh parse).
+          const reading = ticketDocumentReading(parsedDocument.text, effective.value.invoiceData.number ?? undefined,
+            ticketPrintedOf(parsedDocument, material.fileName));
+          boundTicketPayer = ticketPayerBinding(ticketPayer, reading, input.booking.companyPaidTicketConfirmed === true) as unknown as PlanRecord;
         }
         const planInput: ExecutionPlanInput = {
           normalizedArgs: effective.value.fingerprint,
@@ -1002,6 +1022,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       const reading = assessTravelTicketDocument(parsedAtCreate.text, material.fileName);
       if (binding === undefined && !reading.isTicket) return { pass: true };
       this.api.purchaseInvoices.invalidateListCache();
+      // The fresh reading's material printed fields (never the ones bound at review) decide and are compared.
+      const freshPrinted: TicketPrintedValues = ticketPrintedOf(parsedAtCreate, material.fileName);
       const decided = await decideTicketPayer(this.api, {
         reading, route: "guided", text: parsedAtCreate.text,
         values: {
@@ -1009,12 +1031,12 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
           date: effective.value.invoiceData.create_date,
           ...(effective.value.invoiceData.number ? { invoiceNumber: effective.value.invoiceData.number } : {}),
         },
-        ...(isRecord(binding?.printed) ? { printed: binding.printed as TicketPrintedValues } : {}),
+        printed: freshPrinted,
         purchaseInvoices: await this.api.purchaseInvoices.listAll(), clients: [], fresh: true,
       });
-      const drift = ticketPlanDrift(binding, decided);
+      const drift = ticketPlanDrift(binding, decided,
+        ticketDocumentReading(parsedAtCreate.text, effective.value.invoiceData.number ?? undefined, freshPrinted));
       return drift ? { stop: fail("plan_drift", drift, "never") } : { pass: true };
-      return { pass: true };
       },
       write: async ({ effective }) => {
       const { invoiceData, isVatReg, blockOnDuplicate, allowDuplicateInvoiceNumber, grossAmountEur, accounts } = effective.value;

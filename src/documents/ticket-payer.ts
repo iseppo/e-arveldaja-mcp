@@ -8,6 +8,7 @@ import {
 import type { OwnerReceiptHold } from "../receipts/owner-booking.js";
 import { withPurchaseDocumentLock } from "./purchase-invoice-lock.js";
 import { findTicketExistingBooking, ticketBookingAdvice } from "../receipts/ticket-existing-booking.js";
+import { completeReferences, documentTicketReferences } from "../receipts/ticket-references.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Client, PurchaseInvoice, Transaction } from "../types/api.js";
 
@@ -229,13 +230,35 @@ export function withTicketCheckedCreate<T, C>(
 }
 
 /**
+ * The material printed fields of one reading of the ticket: the amount, currency and date it prints and the complete
+ * ticket, basket and order numbers (keys) it prints, with the booking number only when printed complete. Bound at
+ * review and read again from the fresh parse at create; other OCR text is not part of it.
+ */
+export interface TicketDocumentReading {
+  readonly printed: TicketPrintedValues;
+  readonly references: readonly string[];
+}
+
+export function ticketDocumentReading(text: string | undefined, invoiceNumber: string | undefined, printed: TicketPrintedValues): TicketDocumentReading {
+  const references = [...new Set(completeReferences(documentTicketReferences(text, invoiceNumber)).map(reference => reference.key))].sort();
+  return {
+    printed: {
+      ...(printed.gross !== undefined ? { gross: printed.gross } : {}),
+      ...(printed.currency !== undefined ? { currency: printed.currency.trim().toUpperCase() } : {}),
+      ...(printed.date !== undefined ? { date: printed.date } : {}),
+    },
+    references,
+  };
+}
+
+/**
  * What a guided plan binds for a ticket (private plan payload, tickets only): that it is a ticket, and either the
- * owner's confirmation or the proving row with its basis, the normalized ticket references it carries and the values
- * the ticket prints. Never raw OCR or bank text.
+ * owner's confirmation or the proving row with its basis, the normalized ticket references it carries, and the
+ * document reading it was proven on (printed values and printed references). Never raw OCR or bank text.
  */
 export function ticketPayerBinding(
   assessment: TicketPayerAssessment,
-  printed: TicketPrintedValues,
+  document: TicketDocumentReading,
   ownerConfirmed: boolean,
 ): Record<string, unknown> {
   if (!assessment.evidence) return { travel_ticket: true, owner_confirmed: ownerConfirmed };
@@ -244,18 +267,30 @@ export function ticketPayerBinding(
     company_payment_transaction_id: assessment.evidence.transaction_id,
     proof_basis: assessment.basis,
     references: [...(assessment.references ?? [])],
-    printed: { ...printed },
+    printed: { ...document.printed },
+    document_references: [...document.references],
   };
 }
+
+const printedKey = (printed: TicketPrintedValues) =>
+  JSON.stringify([printed.gross === undefined ? null : Math.round(printed.gross * 100), printed.currency ?? null, printed.date ?? null]);
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 const REVIEW_AGAIN = " Nothing was written. Re-run mode='prepare' and review again.";
 
 /**
  * Why the fresh decision at create no longer matches what the plan bound (undefined: it matches). A lost or newly
- * detected ticket, a missing or legacy bank basis, another row, another basis or other references all need a fresh
- * review before anything is written.
+ * detected ticket, a missing or legacy bank basis, another row, another basis or other references, and (given the
+ * fresh reading) another printed amount, currency, date or printed ticket/basket number all need a fresh review before
+ * anything is written.
  */
-export function ticketPlanDrift(binding: Record<string, unknown> | undefined, decided: TicketPayerDecision): string | undefined {
+export function ticketPlanDrift(
+  binding: Record<string, unknown> | undefined,
+  decided: TicketPayerDecision,
+  fresh?: TicketDocumentReading,
+): string | undefined {
   if (binding === undefined) {
     return decided.outcome === "ordinary" ? undefined
       : "Travel ticket: this document reads as a travel ticket now, but the review did not read it as one, so who paid it was not checked." + REVIEW_AGAIN;
@@ -278,6 +313,18 @@ export function ticketPlanDrift(binding: Record<string, unknown> | undefined, de
   if (decided.basis !== basis || decided.references.join(",") !== [...references].sort().join(",")) {
     return `Travel ticket: bank transaction ${bound} still fits, but no longer for the same reason (the ticket or basket number it names, ` +
       "or the supplier alone, changed)." + REVIEW_AGAIN;
+  }
+  if (fresh !== undefined) {
+    const boundPrinted = isPlainRecord(binding.printed) ? binding.printed as TicketPrintedValues : undefined;
+    const boundReferences = Array.isArray(binding.document_references) && binding.document_references.every(entry => typeof entry === "string")
+      ? binding.document_references as string[] : undefined;
+    if (boundPrinted === undefined || boundReferences === undefined) {
+      return "Travel ticket: the reviewed plan does not record what the ticket printed (a plan from an earlier version)." + REVIEW_AGAIN;
+    }
+    if (printedKey(boundPrinted) !== printedKey(fresh.printed) || boundReferences.join(",") !== fresh.references.join(",")) {
+      return "Travel ticket: the ticket reads differently now (its amount, currency, date or ticket or basket number), " +
+        `so bank transaction ${bound} no longer proves what was reviewed.` + REVIEW_AGAIN;
+    }
   }
   return undefined;
 }
