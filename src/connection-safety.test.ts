@@ -228,10 +228,14 @@ describe("company-switch stop (per call)", () => {
 
     assertWriteAllowedAfterSwitch(state, confirmed, "POST");
     expect(state.unconfirmedSwitch).toBeDefined();
-    recordWriteSucceededAfterSwitch(state, confirmed, "GET");
+    recordWriteSucceededAfterSwitch(state, confirmed, "GET", 200);
+    expect(state.unconfirmedSwitch).toBeDefined();
+    // Accepted is not completed: 202, another 2xx or an unknown status clears nothing.
+    for (const status of [202, 206, 204, undefined]) recordWriteSucceededAfterSwitch(state, confirmed, "POST", status);
+    recordWriteSucceededAfterSwitch(state, confirmed, "PATCH", 201);
     expect(state.unconfirmedSwitch).toBeDefined();
 
-    recordWriteSucceededAfterSwitch(state, confirmed, "POST");
+    recordWriteSucceededAfterSwitch(state, confirmed, "POST", 200);
     expect(state.unconfirmedSwitch).toBeUndefined();
     // The batch admitted before the confirmed write keeps its own requirement.
     assertWriteAllowedAfterSwitch(state, batch, "GET");
@@ -252,7 +256,7 @@ describe("company-switch stop (per call)", () => {
     const confirmed = { ...captureSnapshot(state), companySwitchConfirmed: true };
     state.generation = 2;
     state.unconfirmedSwitch = { fromIndex: 1, toIndex: 0 };
-    recordWriteSucceededAfterSwitch(state, confirmed, "POST");
+    recordWriteSucceededAfterSwitch(state, confirmed, "POST", 200);
     expect(state.unconfirmedSwitch).toEqual({ fromIndex: 1, toIndex: 0 });
   });
 
@@ -260,13 +264,13 @@ describe("company-switch stop (per call)", () => {
     const sameSwitchNewGeneration = switched();
     const first = { ...captureSnapshot(sameSwitchNewGeneration), companySwitchConfirmed: true };
     sameSwitchNewGeneration.generation = 2;
-    recordWriteSucceededAfterSwitch(sameSwitchNewGeneration, first, "POST");
+    recordWriteSucceededAfterSwitch(sameSwitchNewGeneration, first, "POST", 200);
     expect(sameSwitchNewGeneration.unconfirmedSwitch).toBe(first.pendingSwitch);
 
     const sameGenerationOtherSwitch = switched();
     const second = { ...captureSnapshot(sameGenerationOtherSwitch), companySwitchConfirmed: true };
     sameGenerationOtherSwitch.unconfirmedSwitch = { fromIndex: 0, toIndex: 1 };
-    recordWriteSucceededAfterSwitch(sameGenerationOtherSwitch, second, "POST");
+    recordWriteSucceededAfterSwitch(sameGenerationOtherSwitch, second, "POST", 200);
     expect(sameGenerationOtherSwitch.unconfirmedSwitch).toBeDefined();
   });
 

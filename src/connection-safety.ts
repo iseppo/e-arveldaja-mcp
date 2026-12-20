@@ -121,6 +121,20 @@ export function assertWriteAllowedAfterSwitch(
 }
 
 /**
+ * A write answered with a status that means it was applied. 202 (accepted,
+ * maybe never applied) and any other 2xx are not. A GET is never a write.
+ */
+export function isCompletedWriteStatus(method: string, status: number | undefined): boolean {
+  switch (method) {
+    case "POST": return status === 200 || status === 201;
+    case "PUT": return status === 200 || status === 201 || status === 204;
+    case "PATCH":
+    case "DELETE": return status === 200 || status === 204;
+    default: return false;
+  }
+}
+
+/**
  * After a RIK write succeeded: a confirmed call clears the pending switch it
  * was admitted with, for calls admitted later. Calls already running keep
  * their own captured requirement.
@@ -129,8 +143,9 @@ export function recordWriteSucceededAfterSwitch(
   state: ConnectionState,
   snapshot: ConnectionSnapshot | undefined,
   method: string,
+  status: number | undefined,
 ): void {
-  if (method === "GET" || !snapshot?.companySwitchConfirmed || !snapshot.pendingSwitch) return;
+  if (!isCompletedWriteStatus(method, status) || !snapshot?.companySwitchConfirmed || !snapshot.pendingSwitch) return;
   if (state.generation === snapshot.generation && state.unconfirmedSwitch === snapshot.pendingSwitch) {
     state.unconfirmedSwitch = undefined;
   }

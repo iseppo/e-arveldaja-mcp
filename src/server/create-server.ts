@@ -212,11 +212,14 @@ const COMPANY_SWITCH_CONFIRMATION_SCHEMA = z.boolean().optional().describe(
   "Approval given before a switch, or in an earlier conversation, never carries over.",
 );
 
-/** The call explicitly asked for a preview: `dry_run: true`, `execute: false`, or a dry-run / prepare / preview mode. */
+/**
+ * The call explicitly asked for a preview: `dry_run: true`, or a dry-run / prepare / preview mode.
+ * `execute: false` alone is not one (a guide or status mode ignores it); such a preview returns a plan_handle.
+ */
 function isPreviewCall(params: unknown): boolean {
   if (!params || typeof params !== "object") return false;
-  const { dry_run: dryRun, execute, mode } = params as Record<string, unknown>;
-  return dryRun === true || execute === false ||
+  const { dry_run: dryRun, mode } = params as Record<string, unknown>;
+  return dryRun === true ||
     (typeof mode === "string" && (mode === "prepare" || mode === "preview" || mode.includes("dry_run")));
 }
 
@@ -354,8 +357,8 @@ export async function createMcpServer(
     }
     assertWriteAllowedAfterSwitch(connectionState, snapshot, method);
   };
-  const onWriteSucceeded = (method: string) =>
-    recordWriteSucceededAfterSwitch(connectionState, invocationStorage.getStore(), method);
+  const onWriteSucceeded = (method: string, status: number | undefined) =>
+    recordWriteSucceededAfterSwitch(connectionState, invocationStorage.getStore(), method, status);
   const connectionContexts = allConfigs.map((namedConfig, index) =>
     buildApiContext(new HttpClient(namedConfig.config, `connection:${index}`, requestGuard, onWriteSucceeded))
   );

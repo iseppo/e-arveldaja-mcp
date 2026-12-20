@@ -46,6 +46,8 @@ interface Company {
    * "body409" for HTTP 200 whose body says 409, "noId" for a success without created_object_id.
    */
   failNextClient?: number | "network" | "body409" | "noId";
+  /** The next write is accepted but not applied: HTTP 202 with body code 0. */
+  acceptNextWrite?: boolean;
 }
 
 function company(name: string, iban: string, dimensionId: number): Company {
@@ -74,6 +76,11 @@ function fakeRik(byPublicValue: Record<string, Company>) {
     const method = init?.method ?? "GET";
     const page = (items: unknown[]) => ok({ items, current_page: 1, total_pages: 1 });
     if (method !== "GET") {
+      if (target.acceptNextWrite) {
+        target.acceptNextWrite = false;
+        target.writes.push(`${method} ${path} (202)`);
+        return new Response(JSON.stringify({ code: 0, messages: [] }), { status: 202, headers: { "content-type": "application/json" } });
+      }
       if (method === "POST" && path === "/clients" && target.failNextClient !== undefined) {
         const failure = target.failNextClient;
         target.failNextClient = undefined;
@@ -409,6 +416,45 @@ describe("owner confirmation after switch_connection (GEAR S18)", () => {
       expect(payloadOf(await client.callTool({ name: "create_client", arguments: newClient })).category)
         .toBe("owner_confirmation_required_after_company_switch");
       expect(own.writes).toEqual(["POST /clients (body409)", "POST /clients (noId)"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    ["confirm_journal", { id: 1 }, "PATCH /journals/1/register"],
+    ["delete_document", { entity_type: "journal", id: 1 }, "DELETE /journals/1/document_user"],
+  ] as const)("a confirmed %s answered HTTP 202 is not a completed write and keeps the stop", async (tool, args, request) => {
+    const { client, close } = await connect([SECOND, OWN]);
+    try {
+      await client.callTool({ name: "switch_connection", arguments: { index: 1 } });
+
+      own.acceptNextWrite = true;
+      const accepted = await client.callTool({ name: tool, arguments: { ...args, owner_confirmed_company_switch: true } });
+      expect(accepted.isError).toBe(true);
+      expect(JSON.stringify(payloadOf(accepted))).toContain("mutation_indeterminate");
+      expect(payloadOf(accepted).category).not.toBe("owner_confirmation_required_after_company_switch");
+
+      const stopped = await client.callTool({ name: "create_client", arguments: newClient });
+      expect(stopped.isError).toBe(true);
+      expect(payloadOf(stopped).category).toBe("owner_confirmation_required_after_company_switch");
+      expect(own.writes).toEqual([`${request} (202)`]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("a guide or status result asked with execute:false is not called a preview", async () => {
+    const { client, close } = await connect([SECOND, OWN]);
+    try {
+      await client.callTool({ name: "switch_connection", arguments: { index: 1 } });
+      const guide = await client.callTool({ name: "limited_vat", arguments: { mode: "guide", execute: false } });
+      expect(guide.isError ?? false).toBe(false);
+      const texts = (guide.content as Array<{ text: string }>).map(item => item.text);
+      const notice = parseToolPayload<Record<string, unknown>>(texts.at(-1)!);
+      expect(notice).toMatchObject({ category: "owner_confirmation_pending_after_company_switch" });
+      expect(String(notice.note)).not.toContain("preview");
+      expect(String(notice.note)).toContain("next write into Synthetic Own OÜ");
     } finally {
       await close();
     }

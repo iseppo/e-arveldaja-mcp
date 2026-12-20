@@ -183,6 +183,14 @@ async function readBodyBounded(response: Response, maxBytes: number): Promise<Bu
   }
 }
 
+/** The HTTP status of each successful write answer, keyed by the returned body. */
+const writeStatuses = new WeakMap<object, number>();
+
+/** The HTTP status a successful non-GET request was answered with (undefined for other values). */
+export function writeResponseStatus(result: unknown): number | undefined {
+  return typeof result === "object" && result !== null ? writeStatuses.get(result) : undefined;
+}
+
 export class HttpClient {
   public readonly connectionFingerprint: string;
   /** API environment (demo vs live server), normalised like the fingerprint's. */
@@ -201,9 +209,10 @@ export class HttpClient {
      * Called only by the RIK write adapter (src/api/rik-write.ts), after it
      * validated the answer as a definite write: an HTTP success whose body
      * contradicts it, or a create without a valid ID, is an unknown outcome.
-     * The company-switch stop clears on a confirmed call's definite write.
+     * The company-switch stop clears on a confirmed call's definite write,
+     * and only on a completed HTTP status (see isCompletedWriteStatus).
      */
-    readonly onWriteSucceeded?: (method: HttpMethod) => void,
+    readonly onWriteSucceeded?: (method: HttpMethod, status: number | undefined) => void,
   ) {
     this.connectionFingerprint = buildConnectionFingerprint(config);
     this.apiBaseUrl = config.baseUrl.trim().replace(/\/+$/, "");
@@ -643,7 +652,9 @@ export class HttpClient {
         }
 
         if (response.status === 204) {
-          return { code: 204, messages: [] } as T;
+          const empty = { code: 204, messages: [] };
+          if (method !== "GET") writeStatuses.set(empty, 204);
+          return empty as T;
         }
 
         const contentType = response.headers.get("content-type") ?? "";
@@ -655,7 +666,9 @@ export class HttpClient {
           // error so ambiguous-write recovery (TransactionsApi.confirm) treats
           // it as an indeterminate commit rather than a raw TypeError.
           try {
-            return await response.json() as T;
+            const parsed: unknown = await response.json();
+            if (method !== "GET" && typeof parsed === "object" && parsed !== null) writeStatuses.set(parsed, response.status);
+            return parsed as T;
           } catch (bodyError) {
             throw HttpClient.formatNetworkError(method, path, bodyError);
           }
