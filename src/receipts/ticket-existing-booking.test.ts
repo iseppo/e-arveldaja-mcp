@@ -210,3 +210,68 @@ describe("findTicketExistingBooking: a whole number with a conflict is only a po
     expect(hasTicketExistingBooking(found)).toBe(true);
   });
 });
+
+// Astra ROOTCAUSE residual M2 and plan step 6: booking identity is decided once per entry, on its complete fields.
+describe("findTicketExistingBooking: one decision per entry on complete fields (ROOTCAUSE)", () => {
+  const TICKET = { supplier: SUPPLIER, invoiceNumber: "123456", rawText: "Pileti nr 123456\nKokku 14,40 EUR", gross: 14.4,
+    currency: "EUR", date: "2026-03-20" };
+  const legs = (amount: number) => [
+    { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount, base_amount: amount },
+    { accounts_id: 5230, type: "D", amount, base_amount: amount },
+  ];
+  const withPostings = (journals: Journal[], postings: Journal[] = journals) => {
+    const made = api(journals);
+    made.journals.listAllWithPostings.mockResolvedValue(postings);
+    return made;
+  };
+
+  it.each(["123456\u2011001", "123456.001", "123456\u2013001"])("a same-day supplier entry numbered %s is not the booking of ticket 123456", async documentNumber => {
+    const journals = [{ id: 955, document_number: documentNumber, title: "Pilet", operation_type: "ENTRY", clients_id: 7,
+      effective_date: "2026-03-20", cl_currencies_id: "EUR", postings: legs(14.4) }] as unknown as Journal[];
+    const found = await findTicketExistingBooking(withPostings(journals), { ...TICKET, purchaseInvoices: [] });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    expect(ticketBookingAdvice(found, ASK)).not.toContain("Do not book it again");
+  });
+
+  it("a whole basket on the supplier's entry whose amount cannot be read is a named possible match", async () => {
+    const journals = [{ id: 958, title: "Näidis Buss pilet 123456", operation_type: "ENTRY", clients_id: 7, effective_date: "2026-03-20" }] as Journal[];
+    const found = await findTicketExistingBooking(withPostings(journals, []), { ...TICKET, purchaseInvoices: [] });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    const advice = ticketBookingAdvice(found, ASK);
+    expect(advice).toContain("Possible match, not proven to be this ticket: journal 958");
+    expect(advice).toContain("its amount could not be read");
+    expect(advice.endsWith(ASK)).toBe(true);
+  });
+
+  it("the full Lux-style control (basket in the title, supplier, purchase kind, date, EUR, exact postings) is the booking", async () => {
+    const journals = [{ id: 959, title: "Näidis Buss pilet 261201241979", operation_type: "TRANSACTION", clients_id: 7,
+      effective_date: "2026-12-01", cl_currencies_id: "EUR", postings: legs(14.4) }] as unknown as Journal[];
+    const found = await findTicketExistingBooking(withPostings(journals), {
+      supplier: SUPPLIER, invoiceNumber: "261201000001", rawText: "Pileti nr 261201000001\nOstukorvi nr: 261201241979\nKokku 14,40 EUR",
+      gross: 14.4, currency: "EUR", date: "2026-12-01", purchaseInvoices: [],
+    });
+    expect(found.candidates.filter(candidate => candidate.verified).map(candidate => candidate.id)).toEqual([959]);
+    const advice = ticketBookingAdvice(found, ASK);
+    expect(advice).toContain("This ticket appears to be booked already: journal 959");
+    expect(advice).toContain("Do not book it again");
+    expect(advice).not.toContain(ASK);
+  });
+
+  it("two entries that each fit completely are competing targets: compared, never 'already booked'", async () => {
+    const entry = (id: number) => ({ id, title: "Näidis Buss pilet 123456", operation_type: "ENTRY", clients_id: 7,
+      effective_date: "2026-03-20", cl_currencies_id: "EUR", postings: legs(14.4) });
+    const journals = [entry(960), entry(961)] as unknown as Journal[];
+    const found = await findTicketExistingBooking(withPostings(journals), { ...TICKET, purchaseInvoices: [] });
+    expect(hasTicketExistingBooking(found)).toBe(false);
+    const advice = ticketBookingAdvice(found, ASK);
+    expect(advice).toContain("journal 960");
+    expect(advice).toContain("journal 961");
+    expect(advice).not.toContain("Do not book it again");
+  });
+
+  it("a possible match is never given an instruction to attach the file", async () => {
+    const journals = [{ id: 958, title: "Näidis Buss pilet 123456", operation_type: "ENTRY", clients_id: 7, effective_date: "2026-03-20" }] as Journal[];
+    const found = await findTicketExistingBooking(withPostings(journals, []), { ...TICKET, purchaseInvoices: [] });
+    expect(ticketBookingAdvice(found, ASK)).not.toMatch(/attach/i);
+  });
+});

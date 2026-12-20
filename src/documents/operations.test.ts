@@ -1617,6 +1617,44 @@ describe("AccountingDocumentOperations.create", () => {
       else if (!proof) expect(preview.value.blockers.map(entry => entry.code)).toContain("travel_ticket_payer_unproven");
     });
 
+    // Astra ROOTCAUSE BLOCKER: a payment naming another supplier's invoice number never proves the ticket, whatever its
+    // punctuation; without that invoice both forms read the same basket.
+    const ORDER_LINES = ["ACME OÜ", "Reg. nr 17487472", "Pileti nr 2603200001", "Ostukorvi nr: 123456", "Väljumine 20.03.2026 18:00",
+      "Ostu kuupäev: 20.03.2026", "Kokku: 124.00 EUR"];
+    const POOD_54 = { id: 54, clients_id: 8, number: "123456", status: "CONFIRMED", create_date: "2026-03-20", gross_price: 124, cl_currencies_id: "EUR" };
+    const orderRow = (description: string) => ({ ...companyRow, bank_account_name: "Pood OÜ",
+      description: `${description}\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]` });
+    it.each([
+      ["Order No-123456", true], ["Order No: 123456", true], ["Order No-123456", false], ["Order No: 123456", false],
+    ])("'%s' (Pood OÜ invoice 54 present: %s) at prepare and create", async (description, withPood) => {
+      const { path, sha256, api, ops } = ticketSetup([orderRow(description)]);
+      mockedParseDocument.mockResolvedValue(parseOfLines(ORDER_LINES));
+      api.purchaseInvoices.listAll.mockResolvedValue(withPood ? [HISTORY, POOD_54] : [HISTORY]);
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      if (withPood) {
+        expect(preview.value.blockers.find(entry => entry.code === "travel_ticket_payer_unproven")?.message).toContain("purchase invoice(s) 54");
+        expect(preview.value.planHandle).toBeUndefined();
+        expectNoWrites(api);
+        return;
+      }
+      expect(preview.value.warnings.find(entry => entry.code === "travel_ticket_company_payment")?.message).toContain("bank transaction 41");
+      const created = await ops.create({ source: { file_path: path }, sourceSha256: sha256, planHandle: preview.value.planHandle!, ...ticketBooking() });
+      expect(created.ok).toBe(true);
+      expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    });
+
+    // Astra ROOTCAUSE MAJOR: an unpaid IT maintenance invoice with a case label "Pileti nr" gets a plan, not a payer hold.
+    it.each(["IT hooldus", "IT kasutajatugi"])("an invoice billing '%s' by the hour with a 'Pileti nr' case label gets a plan", async line => {
+      const { path, ops } = ticketSetup();
+      mockedParseDocument.mockResolvedValue(parseOfLines(["ACME OÜ", "Reg. nr 17487472", "Arve nr 2603200001", line, "Pileti nr 2603200001",
+        "Tööjaama hooldus 1 h", "Kuupäev: 20.03.2026", "Kokku: 124.00 EUR"]));
+      const preview = await ops.prepare({ source: { file_path: path }, booking: ticketBooking() });
+      if (!preview.ok) throw new Error(preview.error.code);
+      expect(preview.value.blockers.map(entry => entry.code)).not.toContain("travel_ticket_payer_unproven");
+      expect(typeof preview.value.planHandle).toBe("string");
+    });
+
     // Astra round 3 R3: From/To billing parties on an IT invoice are no trip.
     it("an IT invoice with From and To billing parties and a support ticket number gets no ticket blocker and a plan", async () => {
       const { ops } = ticketSetup();
