@@ -167,7 +167,7 @@ describe("OpenAPI SaleInvoices, SaleInvoicesDeliveryRequest and ApiFile", () => 
     const xml = await saleInvoices.getSystemXml(id);
     expect(Buffer.from(xml.contents, "base64").toString()).toContain("<E_Invoice>");
     expect(await saleInvoices.getDeliveryOptions(id)).toMatchObject({ can_send_email: true, can_send_einvoice: true });
-    await expect(saleInvoices.sendEinvoice(id, { send_email: true })).rejects.toMatchObject(conflict);
+    await expect(saleInvoices.sendEinvoice(id, { send_email: true } as unknown as Parameters<typeof saleInvoices.sendEinvoice>[1])).rejects.toMatchObject(conflict);
     await saleInvoices.sendEinvoice(id, { send_email: true, send_einvoice: true, email_addresses: "buyer@example.invalid" });
     expect((await saleInvoices.get(id)).deliveries).toMatchObject([{ send_method: 1 }, { send_method: 2 }]);
     await saleInvoices.invalidate(id);
