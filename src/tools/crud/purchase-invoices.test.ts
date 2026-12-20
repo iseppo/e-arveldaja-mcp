@@ -95,6 +95,15 @@ it("create_purchase_invoice sends the article's account for an item without one,
   expect(refused.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
 });
 
+it("create_purchase_invoice warns, never refuses, for a supplier whose recent invoices came in as e-invoices", async () => {
+  const w = harness([{ ...LEDGER_INVOICE, number: "EA-9", create_date: "2026-10-10", gross_price: 12, payment_type: "E-arve" }]);
+  const payload = parseToolPayload<CreatePurchaseInvoicePayload>((await w.create(createArgs())).content[0]!.text);
+  expect(w.api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledOnce();
+  expect(payload.einvoice_supplier).toMatchObject({ code: "supplier_sends_einvoices", einvoice_invoice_ids: [501] });
+  expect(payload.einvoice_supplier?.next_action).toContain("delete draft 777");
+  expect(payload.warnings).toEqual([expect.stringContaining("supplier_sends_einvoices")]);
+});
+
 describe("create_purchase_invoice duplicate guard (Astra D2)", () => {
   it("holds a numbered invoice against an earlier blank even with an override", async () => {
     const w = harness([{ ...LEDGER_INVOICE, number: " ", cl_currencies_id: "eur" }]);

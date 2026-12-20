@@ -10,7 +10,7 @@ import { canonicalRefNumber } from "../ref-number.js";
 import { wiseStoredReference } from "./projection.js";
 
 export const activityInputs = {
-  wise_activity: activitySchema.optional().describe("Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts. The activity list omits payment references: get each transfer's from Wise (search or transfer details) as verified.reference (stored as ref_number). A reference-less outgoing transfer to a payroll recipient is held until verified.reference or the owner's verified.payroll_recipient_purpose is given."),
+  wise_activity: activitySchema.optional().describe("Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No other file or CSV options (not_own_transfer_ids is accepted and changes nothing: every transfer is drafted as a third-party payment). Use import-wise source=wise_drafts. The activity list omits payment references: copy each transfer's from Wise (search or transfer details) as verified.reference (stored as ref_number), exactly as Wise shows it; never fill it from the invoice or its number, and leave it out when Wise shows none. A reference-less outgoing transfer to a payroll recipient is held until verified.reference or the owner's verified.payroll_recipient_purpose is given."),
   approved_wise_ids: z.array(z.string().regex(/^(TRANSFER|CARD_TRANSACTION)-[1-9]\d*$/)).min(1).max(40).optional()
     .describe("Fileless execution only. Exact ordered Wise IDs of every draft explicitly approved after preview."),
 };
@@ -21,6 +21,46 @@ export interface ActivityArgs {
   accounts_dimensions_id?: number;
   approved_command_digest?: string;
   plan_handle?: string;
+  /** Accepted and redundant: activity mode drafts every transfer as a third-party payment already. */
+  not_own_transfer_ids?: string[];
+}
+
+/** Activity-mode keys; every other declared argument of the host tool belongs to the CSV (file) mode. */
+const ACTIVITY_KEYS = ["mode", "execute", "wise_activity", "accounts_dimensions_id", "not_own_transfer_ids"] as const;
+const ACTIVITY_EXECUTE_KEYS = ["approved_wise_ids", "approved_command_digest", "plan_handle"] as const;
+
+/** A key name as is when it is a plain argument name, else sandboxed (the host schema is strict, so this is a backstop). */
+function keyName(key: string): string {
+  return /^[a-z][a-z0-9_]{0,63}$/.test(key) ? key : wrapUntrustedOcr(key) ?? "";
+}
+
+/**
+ * Why the activity-mode arguments are refused: the keys it does not take and the ones it needs (session 2026-12-20:
+ * a bare category twice). Undefined when they are acceptable.
+ */
+export function activityArgumentProblems(args: Record<string, unknown>, execute: boolean):
+  { unexpected_keys?: string[]; missing_keys?: string[]; next_step: string } | undefined {
+  const allowed = new Set<string>([...ACTIVITY_KEYS, ...(execute ? ACTIVITY_EXECUTE_KEYS : [])]);
+  const unexpected = Object.keys(args).filter(key => args[key] !== undefined && !allowed.has(key)).sort();
+  const missing = [
+    ...(!args.wise_activity ? ["wise_activity"] : []),
+    ...(!args.accounts_dimensions_id ? ["accounts_dimensions_id"] : []),
+    ...(execute && !(Array.isArray(args.approved_wise_ids) && args.approved_wise_ids.length > 0) ? ["approved_wise_ids"] : []),
+    ...(execute && !args.plan_handle ? ["plan_handle"] : []),
+  ];
+  if (unexpected.length === 0 && missing.length === 0) return undefined;
+  const previewOnly = !execute ? unexpected.filter(key => (ACTIVITY_EXECUTE_KEYS as readonly string[]).includes(key)) : [];
+  const fileOnly = unexpected.filter(key => !previewOnly.includes(key));
+  return {
+    ...(unexpected.length ? { unexpected_keys: unexpected.map(keyName) } : {}),
+    ...(missing.length ? { missing_keys: missing } : {}),
+    next_step: [
+      fileOnly.length ? `Remove ${fileOnly.map(keyName).join(", ")}: the fileless Wise activity mode (wise_activity) does not take ${fileOnly.length > 1 ? "them; they belong" : "it; it belongs"} to the Wise CSV (file) mode.` : "",
+      previewOnly.length ? `Remove ${previewOnly.map(keyName).join(", ")} from the preview; ${previewOnly.length > 1 ? "they are" : "it is"} for execution only.` : "",
+      missing.length ? `Add ${missing.join(", ")}.` : "",
+      "Run a fresh preview before any execution.",
+    ].filter(Boolean).join(" "),
+  };
 }
 
 // Held rows with no fileless route: say how a verified missing amount is booked.
@@ -103,10 +143,13 @@ export async function handleWiseActivity(operations: WiseOperations, args: Activ
   });
   const input = args.wise_activity;
   const dimension = args.accounts_dimensions_id;
-  const allowed = ["mode", "execute", "wise_activity", "accounts_dimensions_id"];
-  if (execute) allowed.push("approved_wise_ids", "approved_command_digest", "plan_handle");
-  if (!input || !dimension || Object.keys(args).some(key => !allowed.includes(key)) ||
-      (execute && (!args.approved_wise_ids?.length || !args.plan_handle))) return reject("wise_activity_arguments_invalid");
+  const problems = activityArgumentProblems(args as Record<string, unknown>, execute);
+  if (problems || !input || !dimension) {
+    return { isError: true, content: [{ type: "text" as const, text: toMcpJson({
+      category: "wise_activity_arguments_invalid", mutation_occurred: false,
+      ...(problems ?? { next_step: "Check the selected Wise activity, account and approval inputs. Run a fresh preview before any execution." }),
+    }) }] };
+  }
   const invalidDigest = wiseDigestInputRejection(args.approved_command_digest, execute);
   if (invalidDigest) return invalidDigest;
 

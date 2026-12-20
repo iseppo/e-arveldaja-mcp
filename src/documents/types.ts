@@ -167,6 +167,8 @@ export interface AccountingDocumentExecution {
   readonly journalReferenceScan: JournalReferenceScanResult;
   /** Travel tickets use comparison-only journal advice, including after draft creation. */
   readonly travelTicket?: true;
+  /** The supplier's recent confirmed invoices that came in as e-invoices (advisory `supplier_sends_einvoices`). */
+  readonly einvoiceInvoiceIds?: readonly number[];
   /** Live invoices the create went ahead despite (allow_duplicate_invoice_number): same number, or same gross and nearby date under another number. */
   readonly duplicateInvoiceAcknowledged?: {
     readonly kind: "number" | "amount_date_other_number";

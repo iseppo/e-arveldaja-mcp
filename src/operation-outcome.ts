@@ -5,6 +5,8 @@ export interface CompactWarning {
   readonly item_id?: string;
   readonly account_number?: string;
   readonly upstream_detail?: string;
+  /** One Estonian sentence the agent shows the owner as is. */
+  readonly owner_sentence_et?: string;
 }
 
 export interface CompactReviewItem {

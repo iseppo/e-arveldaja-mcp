@@ -43,6 +43,7 @@ import {
 } from "../bank-posting-duplicate-guard.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { einvoiceSupplierSignal, einvoiceSupplierWarning, type EinvoiceSupplierSignal } from "../documents/einvoice-supplier.js";
 import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
 import { isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PDF_REFUSAL_MESSAGE } from "../receipts/company-paid-ticket.js";
 import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
@@ -658,6 +659,11 @@ export type CreatePurchaseInvoiceFromPdfPayload = Partial<CreatePurchaseInvoiceF
   warnings?: string[];
   possible_duplicate_postings?: RenderedDuplicatePostingSuspect[];
   referencing_journal_ids?: number[];
+  /**
+   * Advisory (never blocks): the supplier's recent invoices came in as e-invoices, so this one is probably waiting
+   * in the e-invoice inbox and booking it from the PDF blocks accepting it there. Show owner_sentence_et before confirming.
+   */
+  einvoice_supplier?: EinvoiceSupplierSignal;
   /** The document's order / cart number line written into the notes (OCR-sandboxed). */
   order_reference_note?: string;
   /** KMS § 21 advisory for a foreign supplier when the company is not fully VAT-registered (never blocks). */
@@ -1060,7 +1066,9 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       const duplicateWarnings = duplicateScan.skipped_no_eur_amount
         ? [duplicateScan.scan_note ?? "Duplicate scan skipped: no EUR-equivalent gross amount available."]
         : formatDuplicatePostingWarnings(duplicateScan, duplicateCandidate, t => wrapUntrustedOcr(t) ?? "");
-      const warnings = [...readbackWarnings, ...duplicateWarnings, ...formatJournalReferenceWarnings(journalReferenceScan), ...reverseCharge.notes, ...documentWarnings];
+      const einvoiceSupplier = einvoiceSupplierSignal(duplicates.einvoiceInvoiceIds, { stage: "draft_created", draftId: result.id });
+      const warnings = [...(einvoiceSupplier ? [einvoiceSupplierWarning(einvoiceSupplier)] : []),
+        ...readbackWarnings, ...duplicateWarnings, ...formatJournalReferenceWarnings(journalReferenceScan), ...reverseCharge.notes, ...documentWarnings];
       const referencingJournalIds = journalReferenceScan.hits.map(hit => hit.journal_id);
       const limitedVatNote = await limitedVatTaxNote(api, supplier);
       const ecbFields = ecbRateCheckFields(await checkInvoiceEcbRate(creationRateCheckInput({
@@ -1094,6 +1102,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
               ? { possible_duplicate_postings: renderDuplicatePostingSuspects(duplicateScan.suspects) }
               : {}),
             ...(referencingJournalIds.length > 0 ? { referencing_journal_ids: referencingJournalIds } : {}),
+            ...(einvoiceSupplier ? { einvoice_supplier: einvoiceSupplier } : {}),
             ...(orderReferenceNote !== undefined ? { order_reference_note: wrapUntrustedOcr(orderReferenceNote) } : {}),
             ...(limitedVatNote ? { limited_vat_note: limitedVatNote } : {}),
             ...ecbFields,

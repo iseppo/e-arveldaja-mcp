@@ -168,6 +168,7 @@ export function receiptReference(row: PublicReceiptRow): PublicReceiptRow {
     status: row.status,
     ...(row.owner_receipt_hold !== undefined ? { owner_receipt_hold: row.owner_receipt_hold } : {}),
     ...(row.travel_ticket_hold !== undefined ? { travel_ticket_hold: row.travel_ticket_hold } : {}),
+    ...(row.einvoice_supplier_hold !== undefined ? { einvoice_supplier_hold: row.einvoice_supplier_hold } : {}),
     ...(llmFallback !== undefined ? { llm_fallback: { confidence_signals: llmFallback.confidence_signals ?? [] } } : {}),
     ...(row.error !== undefined ? { error: row.error } : {}),
     ...(row.referenced_invoice !== undefined ? { referenced_invoice: row.referenced_invoice } : {}),
@@ -535,6 +536,15 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       }
       const postingIds = row.possible_duplicate_journal_ids ?? [];
       const evidence = describeIntakePostings(row.possible_duplicate_postings ?? []);
+      // Only when it is the row's one hold: a duplicate signal keeps its own warning.
+      if (row.einvoice_supplier_hold && postingIds.length === 0 && !row.referencing_journal_ids?.length && !row.journal_reference_scan_unavailable) {
+        const { code, einvoice_invoice_ids: ids, owner_sentence_et } = row.einvoice_supplier_hold;
+        return {
+          item_id: itemId, code, owner_sentence_et,
+          message: `This supplier's recent invoice(s) ${ids.join(", ")} came in as e-invoices, so this one is probably waiting in the e-invoice inbox; nothing was created. ` +
+            "Show the owner owner_sentence_et. Book this document on its own only if the owner says it will not arrive as an e-invoice.",
+        };
+      }
       const referencingIds = row.referencing_journal_ids ?? [];
       if (row.exclusion_changed_after_review) {
         return {
@@ -682,6 +692,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       file: wrapUntrustedOcr(row.file.name),
       ...(row.owner_receipt_hold ? { hold_code: row.owner_receipt_hold.code, journal_id: row.owner_receipt_hold.journal_id } : {}),
       ...(!row.owner_receipt_hold && row.travel_ticket_hold ? { hold_code: row.travel_ticket_hold.code } : {}),
+      ...(!row.owner_receipt_hold && !row.travel_ticket_hold && row.einvoice_supplier_hold ? { hold_code: row.einvoice_supplier_hold.code } : {}),
       ...(extracted?.total_gross !== undefined ? { gross: extracted.total_gross } : {}),
       ...(extracted?.currency !== undefined ? { currency: extracted.currency } : {}),
       ...(extracted?.invoice_date !== undefined ? { date: extracted.invoice_date } : {}),

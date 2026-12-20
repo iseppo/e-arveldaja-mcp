@@ -327,6 +327,19 @@ describe("renderReceiptBatchCompact — dry_run", () => {
     expect(String(warning?.item_id)).toMatch(OCR);
     expect(summary.warnings?.some(w => w.code === "needs_review")).toBe(false);
   });
+
+  it("names an e-invoice supplier hold with the owner sentence; a duplicate signal keeps its own warning", () => {
+    const hold = { code: "supplier_sends_einvoices" as const, einvoice_invoice_ids: [8801], owner_sentence_et: "Selle tarnija arved on varem tulnud e-arvena." };
+    const { summary } = renderReceiptBatchCompact(compactInput(makeBatch(0, { extraRows: [fileResult(907, "needs_review", { einvoice_supplier_hold: hold })] })));
+    const warning = summary.warnings?.find(w => w.code === "supplier_sends_einvoices");
+    expect(warning).toMatchObject({ owner_sentence_et: hold.owner_sentence_et });
+    expect(warning?.message).toContain("8801");
+    expect(warning?.message).not.toMatch(/process_accounting_document|create_purchase_invoice_from_pdf/);
+    const both = renderReceiptBatchCompact(compactInput(makeBatch(0, { extraRows: [fileResult(908, "needs_review", {
+      einvoice_supplier_hold: hold, possible_duplicate_journal_ids: [28427570], possible_duplicate_postings: [{ journal_id: 28427570, dimension_id: 1, amount: 100 }] })] })));
+    expect(both.summary.warnings?.map(w => w.code)).toContain("possible_duplicate_posting");
+    expect(both.summary.warnings?.map(w => w.code)).not.toContain("supplier_sends_einvoices");
+  });
 });
 
 describe("receipt batch — journal already references the invoice number", () => {

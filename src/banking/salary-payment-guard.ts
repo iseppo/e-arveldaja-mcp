@@ -1,7 +1,7 @@
 import type { Account, AccountDimension, BankAccount, Journal, Posting, Transaction, TransactionDistribution } from "../types/api.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import { isWiseJournalLabel, unsuffixedMainWiseId, wiseJournalLabel } from "../ledger-markers/description-codec.js";
-import { PAYROLL_REMAINDER_ROUTE_CODE, payrollAmountOnlyGuidance, payrollPaymentGuidance, payrollRemainderRoutes, type PayrollRemainderRoute } from "./payroll-remainder-route.js";
+import { PAYROLL_OTHER_MONTH_ROUTE_EN, PAYROLL_REMAINDER_ROUTE_CODE, payrollAmountOnlyGuidance, payrollPaymentGuidance, payrollRemainderRoutes, type PayrollRemainderRoute } from "./payroll-remainder-route.js";
 import { bankRowReference } from "./account-binding-refusal.js";
 import {
   isPayrollLiabilityAccount, resolvePayrollLiability, salaryPaymentEvidence, STANDARD_PAYROLL_LIABILITY_ACCOUNT,
@@ -146,7 +146,7 @@ function refusal(input: {
       owner_sentence_et: guidance.owner_sentence_et,
       next_action: `Only the amount matches the open payroll liability ${input.account}; nothing in the row says it is a salary payment. ` +
         "Check the payee and the payroll calculation with the owner first. If it is salary, keep the draft and ask the owner to link it to the " +
-        "payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus). If it is not salary, continue matching the payment as usual " +
+        "payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus). " + PAYROLL_OTHER_MONTH_ROUTE_EN + " If it is not salary, continue matching the payment as usual " +
         "(e.g. confirm it against the supplier's invoice); a draft that is wrong is corrected in the e-arveldaja UI. Do not retry this write.",
     };
   }
@@ -167,7 +167,7 @@ function refusal(input: {
       "The public API cannot link a payment to the payroll calculation, so ask the owner to do it in e-arveldaja: " +
       "Personal → Väljamaksete arvestus, open the calculation and link the bank payment (it then shows under „Tasumised”), or, when the money went " +
       "through another route (e.g. Wise money booked to 1360 aruandev isik), press „Tühista väljamakse kanded”, tick \"Märgi makstuks\" with the paying " +
-      "account and date, and re-confirm. A duplicate CAMT row is removed only with cleanup_camt_possible_duplicate; any other correction is made in " +
+      "account and date, and re-confirm. " + PAYROLL_OTHER_MONTH_ROUTE_EN + " A duplicate CAMT row is removed only with cleanup_camt_possible_duplicate; any other correction is made in " +
       "the e-arveldaja UI. Do not retry this write.",
   };
 }

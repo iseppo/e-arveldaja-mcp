@@ -33,6 +33,7 @@ import { createReadingDocumentOperations, type VerifyDocumentResult } from "../d
 import type { BlankLeaderProof } from "../documents/lost-value-ocr.js";
 import type { ReadingCard } from "../document-reading-card.js";
 import { desandboxText } from "../external-text-renderer.js";
+import { einvoiceSupplierSignal, einvoiceSupplierWarning } from "../documents/einvoice-supplier.js";
 
 // GUIDED FAÇADE. `process_accounting_document` unifies the single-document
 // purchase-invoice booking flow (extract → validate → resolve supplier → check
@@ -877,6 +878,8 @@ export function registerProcessAccountingDocumentTool(
         warnings.push(...formatJournalReferenceWarnings(execution.journalReferenceScan));
       }
       const referencingJournalIds = execution.journalReferenceScan.hits.map(hit => hit.journal_id);
+      const einvoiceSupplier = einvoiceSupplierSignal(execution.einvoiceInvoiceIds, { stage: "draft_created", draftId: execution.createdInvoiceId });
+      if (einvoiceSupplier) warnings.unshift(einvoiceSupplierWarning(einvoiceSupplier));
       return textResult({
         result: {
           created_invoice_id: execution.createdInvoiceId,
@@ -896,6 +899,7 @@ export function registerProcessAccountingDocumentTool(
             }
           : {}),
         ...(referencingJournalIds.length > 0 ? { referencing_journal_ids: referencingJournalIds } : {}),
+        ...(einvoiceSupplier ? { einvoice_supplier: einvoiceSupplier } : {}),
         ...(execution.duplicateInvoiceAcknowledged
           ? {
               duplicate_invoice_number_acknowledged: {

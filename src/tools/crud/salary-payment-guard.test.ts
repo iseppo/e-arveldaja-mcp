@@ -158,6 +158,9 @@ describe("B5 confirm_transaction: salary payment to the payroll liability", () =
       category: "payroll_payment_link_in_e_arveldaja", account_number: "2610", salary_evidence: ["wise_owner_answer_salary"], mutation_occurred: false,
     });
     expect(String(payload(result).next_action)).toContain("Personal → Väljamaksete arvestus");
+    // Third route (owner run 2026-12-20): a payment in another month than the payout.
+    expect(String(payload(result).next_action)).toContain("„Lisa käsitsi”");
+    expect(String(payload(result).owner_sentence_et)).toContain("kuupäevaga väljamakse kuus");
     expect(h.writes).toEqual([]);
   });
 
@@ -428,6 +431,7 @@ describe("astra r2: journal linkage, chart state and refusal wording", () => {
     expect(String(refused.error)).toContain("may be a salary payment");
     expect(String(refused.next_action)).not.toContain("Märgi makstuks");
     expect(String(refused.owner_sentence_et)).toMatch(/^Summa kattub maksmata palgaga/);
+    expect(String(refused.next_action)).toContain("another month than the payout");
     expect(h.writes).toEqual([]);
     // Explicit evidence keeps the definite wording.
     const explicit = harness({ rows: [bankRow(6, SALARY_WISE)] });

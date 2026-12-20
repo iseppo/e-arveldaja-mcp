@@ -951,6 +951,16 @@ export const CONSTANT_BOUNDARIES = {
     pointwise: "an evidence-selection window: of a 6-row streak the 5th newest journal is cited and the 6th is not; window 4 drops the 5th and window 6 cites the 6th, so both moves change the evidence; no edge pair straddles it",
     harness: "receipts/counterparty-booking-history.test.ts",
   },
+  // Session 2026-12-20: the supplier history the e-invoice advisory / batch hold reads.
+  einvoice_supplier_history_window: {
+    module: "documents/einvoice-supplier.ts", constant: "EINVOICE_SUPPLIER_HISTORY_WINDOW", value: 5, unit: "count",
+    site: ".slice(0, EINVOICE_SUPPLIER_HISTORY_WINDOW)",
+    decision: "e-invoice supplier signal: an e-invoice (payment_type E-arve) among the supplier's 5 newest confirmed purchase invoices makes the single-document tools warn supplier_sends_einvoices and holds the receipt_batch row (einvoiceSupplierInvoiceIds)",
+    sides: ["positive"], groups: ["single"],
+    scope: "one supplier's history; the window selects which invoices count, so its probes are histories longer than the window",
+    pointwise: "an evidence-selection window: of 6 confirmed invoices an e-invoice as the 5th newest counts and as the 6th does not; window 4 drops the 5th and window 6 counts the 6th, so both moves change the decision; no edge pair straddles it",
+    harness: "documents/einvoice-supplier.test.ts",
+  },
 } as const satisfies Record<string, ConstantBoundary>;
 
 export type ConstantBoundaryName = keyof typeof CONSTANT_BOUNDARIES;

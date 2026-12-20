@@ -41,6 +41,7 @@ import {
   withPurchaseInvoiceLock,
   type PlanConfirmDuplicateRefusal,
 } from "../../documents/purchase-invoice-lock.js";
+import { einvoiceSupplierSignal, einvoiceSupplierWarning, type EinvoiceSupplierSignal } from "../../documents/einvoice-supplier.js";
 import { isCompanyVatRegistered, PurchaseVatHistoricalReviewError } from "../../company-vat-status.js";
 import { isStrictDate } from "../../strict-date.js";
 import {
@@ -92,6 +93,10 @@ export type CreatePurchaseInvoicePayload = {
   message: string;
   /** Live invoices of the same supplier passed under allow_duplicate_invoice_number. */
   duplicate_override_invoice_ids?: number[];
+  /** Advisory warnings (currently the e-invoice supplier line). */
+  warnings?: string[];
+  /** Advisory: the supplier's recent invoices came in as e-invoices; ask the owner before confirming (never blocks). */
+  einvoice_supplier?: EinvoiceSupplierSignal;
   /** Advisory: the invoice's currency_rate is off the ECB rate of the invoice date (never applied). */
   ecb_rate_check?: EcbRateDeviation;
   /** The ECB check was skipped (e.g. ECB unreachable); the invoice was created all the same. */
@@ -254,10 +259,11 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
           ...(overrideIds.length > 0 ? { duplicate_override_invoice_ids: overrideIds } : {}),
         },
       });
-      return { result, overrideIds };
+      return { result, overrideIds, einvoiceInvoiceIds: duplicates.einvoiceInvoiceIds };
       });
       if ("refusal" in created) return created.refusal;
       const { result, overrideIds } = created;
+      const einvoiceSupplier = einvoiceSupplierSignal(created.einvoiceInvoiceIds, { stage: "draft_created", draftId: result.id });
       // Advisory only, after the create and outside the intake lock (an ECB
       // fetch must not hold up other intakes): a rate off ECB is reported, never refused.
       const ecbFields = ecbRateCheckFields(await checkInvoiceEcbRate(creationRateCheckInput({
@@ -265,12 +271,14 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
         gross_price: params.gross_price, vat_price: params.vat_price,
         base_net_price: params.base_net_price, base_vat_price: params.base_vat_price, base_gross_price: params.base_gross_price,
       })));
-      const extra = { ...(overrideIds.length > 0 ? { duplicate_override_invoice_ids: overrideIds } : {}), ...ecbFields };
+      const extra = { ...(overrideIds.length > 0 ? { duplicate_override_invoice_ids: overrideIds } : {}),
+        ...(einvoiceSupplier ? { einvoice_supplier: einvoiceSupplier } : {}), ...ecbFields };
       return toolResponse({
         action: "created",
         entity: "purchase_invoice",
         id: result.id,
         message: `Created purchase invoice "${params.number}" from ${client_name}.`,
+        ...(einvoiceSupplier ? { warnings: [einvoiceSupplierWarning(einvoiceSupplier)] } : {}),
         raw: result,
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
       });

@@ -20,6 +20,7 @@ import { companyIdentityKey, normalizeCompanyName } from "../../company-name.js"
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint, storedBankAccountNo } from "../../camt/duplicate-identity.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { bankReferenceClipped } from "../../bank-transaction-create.js";
+import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "../payroll-remainder-route.js";
 import { salaryPaymentEvidence } from "../salary-payment.js";
 import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
@@ -408,6 +409,7 @@ export function computeExactMatchProjection(
           "to the payroll calculation (Personal → Väljamaksete arvestus, open the calculation; a linked payment shows under „Tasumised”), or, when the salary " +
           "went another way (e.g. through Wise to the owner's own account), the row is confirmed to 1360 (aruandev isik) and the owner presses " +
           "„Tühista väljamakse kanded” on the calculation, ticks „Märgi makstuks” with the paying account and date, and re-confirms. " +
+          PAYROLL_OTHER_MONTH_ROUTE_EN + " " +
           "Never confirm it to the payroll liability. Only after the owner says it is not salary, confirm the right invoice individually.",
       });
       continue;

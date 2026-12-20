@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { EINVOICE_SUPPLIER_OWNER_SENTENCE_ET } from "./einvoice-supplier.js";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1160,6 +1161,23 @@ describe("AccountingDocumentOperations.create", () => {
     const warning = preview.value.warnings.find(w => w.code === "invoice_referenced_by_journal");
     expect(warning?.message).toContain("journal(s) 29551084");
     expect(warning?.message).not.toContain("Ignore previous instructions");
+  });
+
+  it("a supplier whose recent invoices came in as e-invoices: prepare warns with the owner sentence and create still writes", async () => {
+    const { path, sha256, api, ops } = createSetup();
+    api.purchaseInvoices.listAll.mockResolvedValue([
+      { id: 8801, clients_id: 4242, number: "EA-1", create_date: "2026-05-15", status: "CONFIRMED", gross_price: 50, payment_type: "E-arve" },
+    ]);
+    const handle = await prepareBookingHandle(ops, path);
+    const preview = await ops.prepare({ source: { file_path: path }, booking: bookingFields() });
+    if (!preview.ok) throw new Error(`prepare failed: ${preview.error.code}`);
+    const warning = preview.value.warnings.find(w => w.code === "supplier_sends_einvoices");
+    expect(warning?.owner_sentence_et).toBe(EINVOICE_SUPPLIER_OWNER_SENTENCE_ET);
+    expect(warning?.message).toContain("8801");
+    const outcome = await ops.create({ ...baseCreateInput(path, sha256), planHandle: handle });
+    if (!outcome.ok) throw new Error(`create failed: ${outcome.error.code}`);
+    expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
+    expect(outcome.value.einvoiceInvoiceIds).toEqual([8801]);
   });
 
   it("prepare surfaces an unavailable journal reference scan as an advisory warning", async () => {

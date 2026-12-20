@@ -1,5 +1,6 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { wrapUntrustedOcr } from "../../mcp-json.js";
+import { PAYROLL_OTHER_MONTH_ROUTE_ET } from "../payroll-remainder-route.js";
 import { buildBatchExecutionContract } from "../../batch-execution.js";
 import { toolError } from "../../tool-error.js";
 import type { OperationFailure } from "../../operation-outcome.js";
@@ -181,7 +182,8 @@ export type ReconSalaryPaymentRow = {
 
 const SALARY_PAYMENT_OWNER_SENTENCE_ET = "See on palgamakse: jäta pangarida kinnitamata ja ära seo seda arvega. Seo makse e-arveldajas palgaarvestusega " +
   "(Personal → Väljamaksete arvestus, ava arvestus; seotud makse on plokis „Tasumised”) või, kui palk läks muud teed (nt Wise'i kaudu omanikule), " +
-  "kinnita rida kontole 1360 (aruandev isik), vajuta arvestusel „Tühista väljamakse kanded”, märgi „Märgi makstuks” koos maksva konto ja kuupäevaga ning kinnita uuesti.";
+  "kinnita rida kontole 1360 (aruandev isik), vajuta arvestusel „Tühista väljamakse kanded”, märgi „Märgi makstuks” koos maksva konto ja kuupäevaga ning kinnita uuesti. " +
+  PAYROLL_OTHER_MONTH_ROUTE_ET;
 
 function isSalaryPaymentSkip(row: { reason: string }): boolean {
   return row.reason.startsWith(`${SALARY_PAYMENT}:`);

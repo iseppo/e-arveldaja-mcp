@@ -1146,10 +1146,12 @@ async function processSingleReceipt(
       booking_suggestion: bookingSuggestion,
       created_invoice: created.created_invoice,
       ...(created.owner_receipt_hold ? { owner_receipt_hold: created.owner_receipt_hold } : {}),
+      ...(created.einvoice_supplier_hold ? { einvoice_supplier_hold: created.einvoice_supplier_hold } : {}),
       creation_partial: created.creation_partial,
       bank_partial: created.bank_partial,
       bank_match: created.bank_match,
       ...(created.possible_duplicate_journal_ids || created.referencing_journal_ids || created.journal_reference_scan_unavailable
+        || created.einvoice_supplier_hold
         ? {
             ...(created.possible_duplicate_journal_ids
               ? { possible_duplicate_journal_ids: created.possible_duplicate_journal_ids, possible_duplicate_postings: created.possible_duplicate_postings }
@@ -1169,6 +1171,7 @@ async function processSingleReceipt(
               possibleDuplicatePostings: created.possible_duplicate_postings,
               referencingJournalIds: created.referencing_journal_ids,
               journalReferenceScanUnavailable: created.journal_reference_scan_unavailable,
+              einvoiceSupplierInvoiceIds: created.einvoice_supplier_hold?.einvoice_invoice_ids,
             }),
           }
         : {}),

@@ -51,7 +51,7 @@ export const activitySchema = z.object({
         .refine(ids => new Set(ids).size === ids.length).optional(),
       // The payment reference as Wise shows it on the transfer itself (the
       // activity list omits it). Stored as ref_number like the CSV Reference.
-      reference: reference.optional(),
+      reference: reference.optional().describe("Copied exactly from Wise (the transfer's own reference in Wise search or transfer details). Never from the invoice, its number or the document; omit when Wise shows none."),
       // The owner's answer for an outgoing transfer to a payroll recipient
       // without a reference: salary (payroll liability) or an advance/other.
       payroll_recipient_purpose: z.enum(["salary", "advance_or_other"]).optional(),

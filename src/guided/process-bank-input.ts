@@ -461,7 +461,11 @@ export function registerProcessBankInputTool(
     async (args: BankArgs) => {
       const mode = args.mode ?? "prepare";
       if (args.wise_activity || args.approved_wise_ids) {
-        if (mode === "show_details") return textResult({ category: "wise_activity_arguments_invalid", mutation_occurred: false }, true);
+        if (mode === "show_details") {
+          return textResult({ category: "wise_activity_arguments_invalid", mutation_occurred: false,
+            unexpected_keys: [args.wise_activity ? "wise_activity" : "approved_wise_ids"],
+            next_step: "mode='show_details' pages an earlier execute result by operation_handle; it does not take the fileless Wise activity. Use mode='prepare' or mode='execute' for wise_activity." }, true);
+        }
         return handleWiseActivity(wiseOperations, args, mode === "execute");
       }
 

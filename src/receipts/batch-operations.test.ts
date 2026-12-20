@@ -38,6 +38,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as accountingRules from "../accounting-rules.js";
+import { EINVOICE_SUPPLIER_OWNER_SENTENCE_ET } from "../documents/einvoice-supplier.js";
 
 // The typed operation is exercised DIRECTLY (no mock McpServer): narrow api / fs
 // / OCR ports only. These pin the staged-approval invariants the refactor must
@@ -5047,5 +5048,68 @@ describe("the batch always holds travel tickets for owner review", () => {
       expect(second).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
       expect(second!).not.toHaveProperty("company_payment_evidence");
     });
+  });
+});
+
+describe("receipt batch holds a supplier whose invoices come in as e-invoices (session 2026-12-20)", () => {
+  // Supplier 7 (primeExtraction) earlier sent an e-invoice; this receipt is INV-1 / 124.00 on 2026-03-20.
+  const einvoice = { id: 8801, clients_id: 7, client_name: "Supplier OU", number: "EA-77", create_date: "2026-02-20", journal_date: "2026-02-20",
+    term_days: 14, status: "CONFIRMED", cl_currencies_id: "EUR", gross_price: 99, payment_type: "E-arve" };
+  const listOf = (api: never) => (api as unknown as { purchaseInvoices: { listAll: ReturnType<typeof vi.fn> } }).purchaseInvoices.listAll;
+  const noWrites = (spies: ApiSpies) => {
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    expect(spies.uploadDocument).not.toHaveBeenCalled();
+    expect(spies.confirmWithTotals).not.toHaveBeenCalled();
+  };
+
+  it("dry_run holds the row with supplier_sends_einvoices and the Estonian owner sentence", async () => {
+    const { api, spies } = makeApi();
+    listOf(api).mockResolvedValue([einvoice]);
+    const outcome = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!outcome.ok) throw new Error("runBatch failed");
+    const result = outcome.value.results[0]!;
+    expect(result.status).toBe("needs_review");
+    expect(result.einvoice_supplier_hold).toEqual({ code: "supplier_sends_einvoices", einvoice_invoice_ids: [8801], owner_sentence_et: EINVOICE_SUPPLIER_OWNER_SENTENCE_ET });
+    expect(result.notes.join(" ")).toContain("Held (supplier_sends_einvoices)");
+    expect(result.review_guidance?.follow_up_questions).toEqual(["Is this invoice waiting in the e-arveldaja e-invoice inbox?"]);
+    expect(result.bank_match).toBeUndefined();
+    noWrites(spies);
+  });
+
+  it("an e-invoice that is only a draft, or a supplier with no e-invoice, does not hold", async () => {
+    const { api } = makeApi();
+    listOf(api).mockResolvedValue([{ ...einvoice, status: "PROJECT" }, { ...einvoice, id: 8802, payment_type: "Ülekanne" }]);
+    const outcome = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!outcome.ok) throw new Error("runBatch failed");
+    expect(outcome.value.results[0]!.status).toBe("dry_run_preview");
+    expect(outcome.value.results[0]!.einvoice_supplier_hold).toBeUndefined();
+  });
+
+  it.each(["create", "create_and_confirm"] as const)("%s holds a row the dry run held, with zero writes", async (mode) => {
+    const { api, spies } = makeApi();
+    listOf(api).mockResolvedValue([einvoice]);
+    const ops = makeOperations(api);
+    const { manifest, planHandles } = await dryRunPlan(ops);
+    const outcome = await ops.runBatch({ ...baseRun, executionMode: mode, dryRun: false, approvedManifest: manifest, planHandle: planHandles[mode] });
+    if (!outcome.ok) throw new Error(`runBatch failed: ${outcome.error.code}`);
+    expect(outcome.value.results[0]!.status).toBe("needs_review");
+    expect(outcome.value.results[0]!.einvoice_supplier_hold?.einvoice_invoice_ids).toEqual([8801]);
+    noWrites(spies);
+  });
+
+  it.each(["create", "create_and_confirm"] as const)("%s re-checks the fresh list inside the intake lock: an e-invoice accepted after the projection holds the row", async (mode) => {
+    const { api, spies } = makeApi();
+    const ops = makeOperations(api);
+    const { manifest, planHandles } = await dryRunPlan(ops);
+    // Execute drops the list cache once before its projection read; the in-lock duplicate scan drops it again.
+    const purchases = (api as unknown as { purchaseInvoices: { invalidateListCache: ReturnType<typeof vi.fn> } }).purchaseInvoices;
+    const before = purchases.invalidateListCache.mock.calls.length;
+    listOf(api).mockImplementation(async () => purchases.invalidateListCache.mock.calls.length >= before + 2 ? [einvoice] : []);
+    const outcome = await ops.runBatch({ ...baseRun, executionMode: mode, dryRun: false, approvedManifest: manifest, planHandle: planHandles[mode] });
+    if (!outcome.ok) throw new Error(`runBatch failed: ${outcome.error.code}`);
+    const result = outcome.value.results[0]!;
+    expect(result.status).toBe("needs_review");
+    expect(result.einvoice_supplier_hold?.einvoice_invoice_ids).toEqual([8801]);
+    noWrites(spies);
   });
 });

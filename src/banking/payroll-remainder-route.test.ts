@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { Account, Journal, Transaction } from "../types/api.js";
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
-import { payrollRemainderRoutes } from "./payroll-remainder-route.js";
+import { PAYROLL_OTHER_MONTH_ROUTE_ET, payrollRemainderRoutes } from "./payroll-remainder-route.js";
 
 const AMOUNT_ONLY_ET = "Summa kattub maksmata palgaga. Kontrolli saajat ja palgaarvestust. Kui see on palgamakse, jäta pangarida alles ja seo see " +
-  "e-arveldajas palgaarvestusega (Personal → Väljamaksete arvestus). Kui saaja on teine, kontrolli makse selgitust ja arvet.";
+  "e-arveldajas palgaarvestusega (Personal → Väljamaksete arvestus). " + PAYROLL_OTHER_MONTH_ROUTE_ET + " Kui saaja on teine, kontrolli makse selgitust ja arvet.";
 
 // Synthetic chart, journals and rows (owner run 2026-12-17 shape: November salary declared, a
 // 0.01 net-pay remainder paid in December from the bank).
@@ -49,6 +49,14 @@ describe("payroll payment guidance", () => {
     expect(route.next_action).toContain("\"Märgi makstuks\"");
     expect(route.next_action).toContain("2521");
     expect(route.next_action).toContain("nothing is held or written");
+    // Third route (owner run 2026-12-20): a payment in another month than the payout.
+    expect(route.owner_sentence_et).toContain("„Lisa käsitsi”");
+    expect(route.owner_sentence_et).toContain("kontolt 1360 (aruandev isik), kuupäevaga väljamakse kuus");
+    expect(route.owner_sentence_et).toContain("kinnita pangarida kontole 1360 aruandva isiku dimensiooniga");
+    expect(route.next_action).toContain("another month than the payout");
+    expect(route.next_action).toContain("„Lisa käsitsi”");
+    expect(route.next_action).toContain("dated within the payout month");
+    expect(route.next_action).toContain("confirmed to 1360 with the reporting person's dimension");
     // The old journal recipe is gone: no journal, no row deletion.
     expect(route).not.toHaveProperty("journal_recipe");
     expect(route.next_action).not.toContain("create_journal");

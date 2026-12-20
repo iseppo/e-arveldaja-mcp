@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 194260,
+    "toolsListBytes": 194797,
     "descriptionsBytes": 30231,
-    "inputSchemasBytes": 132437,
+    "inputSchemasBytes": 132974,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -3375,7 +3375,7 @@
             "type": "string"
           },
           "include_entries": {
-            "description": "Include individual entries in response (default false)",
+            "description": "Include individual entries in response (default false). Each entry carries its journal's operation_type / operations_id: for TRANSACTION, operations_id is the bank transaction id.",
             "type": "boolean"
           }
         },
@@ -6324,7 +6324,7 @@
           },
           "wise_activity": {
             "additionalProperties": false,
-            "description": "Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No file or CSV options. Use import-wise source=wise_drafts. The activity list omits payment references: get each transfer's from Wise (search or transfer details) as verified.reference (stored as ref_number). A reference-less outgoing transfer to a payroll recipient is held until verified.reference or the owner's verified.payroll_recipient_purpose is given.",
+            "description": "Fileless selection for independently owner-verified third-party drafts: fee-free EUR payments, and outgoing card payments in another currency booked at the EUR amount debited (Wise fee not separated). Requires Wise accounts_dimensions_id. No other file or CSV options (not_own_transfer_ids is accepted and changes nothing: every transfer is drafted as a third-party payment). Use import-wise source=wise_drafts. The activity list omits payment references: copy each transfer's from Wise (search or transfer details) as verified.reference (stored as ref_number), exactly as Wise shows it; never fill it from the invoice or its number, and leave it out when Wise shows none. A reference-less outgoing transfer to a payroll recipient is held until verified.reference or the owner's verified.payroll_recipient_purpose is given.",
             "properties": {
               "activities": {
                 "items": {
@@ -6438,6 +6438,7 @@
                           "type": "string"
                         },
                         "reference": {
+                          "description": "Copied exactly from Wise (the transfer's own reference in Wise search or transfer details). Never from the invoice, its number or the document; omit when Wise shows none.",
                           "maxLength": 140,
                           "minLength": 1,
                           "type": "string"

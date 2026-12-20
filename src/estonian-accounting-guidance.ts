@@ -3,6 +3,7 @@ import { describeIntakePostings } from "./documents/duplicate-evidence.js";
 import { classifyExpenseForVat } from "./estonian-tax-rules.js";
 import { capUntrustedText, wrapUntrustedOcr } from "./mcp-json.js";
 import { currentToolProfile, isToolVisibleForProfile } from "./tool-profile.js";
+import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "./banking/payroll-remainder-route.js";
 import type {
   ExtractedReceiptFields,
   ReceiptClassification,
@@ -211,6 +212,8 @@ export function buildReceiptReviewGuidance(params: {
   referencingJournalIds?: readonly number[];
   /** The journal reference scan was unavailable twice (receipt_batch hold). */
   journalReferenceScanUnavailable?: boolean;
+  /** The supplier's recent invoices came in as e-invoices (receipt_batch hold supplier_sends_einvoices). */
+  einvoiceSupplierInvoiceIds?: readonly number[];
 }): ReviewGuidance | undefined {
   const text = normalizedText(
     params.extracted?.supplier_name,
@@ -232,6 +235,20 @@ export function buildReceiptReviewGuidance(params: {
       compliance_basis: [BASIS_RPS_DOCUMENT],
       follow_up_questions: [
         `Is journal ${ids} this document's booking?`,
+      ],
+    };
+  }
+
+  if (params.einvoiceSupplierInvoiceIds && params.einvoiceSupplierInvoiceIds.length > 0
+    && !(params.possibleDuplicateJournalIds && params.possibleDuplicateJournalIds.length > 0) && !params.journalReferenceScanUnavailable) {
+    return {
+      recommendation: `Recommendation: do not create this invoice from the file. This supplier's recent invoice(s) ${params.einvoiceSupplierInvoiceIds.join(", ")} came in as e-invoices, ` +
+        "so this one is probably waiting in the e-arveldaja e-invoice inbox; once booked from the file, the e-invoice can no longer be accepted. " +
+        "The owner accepts the e-invoice in the e-arveldaja web UI and links the payment to it. If the owner says it will not arrive as an e-invoice, " +
+        "book this one document on its own (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface).",
+      compliance_basis: [BASIS_RPS_DOCUMENT],
+      follow_up_questions: [
+        "Is this invoice waiting in the e-arveldaja e-invoice inbox?",
       ],
     };
   }
@@ -429,6 +446,7 @@ export function buildClassificationReviewGuidance(params: {
         recommendation: "Recommendation: do not create a purchase invoice for this. Salaries, payroll taxes and payments to employees must be booked from the payroll or wage source documents. " +
           "Do not book a salary payment straight to the payroll liability (standard 2610), neither as a journal D 2610 / C bank nor by confirming the bank row to 2610: e-arveldaja's payroll calculation then stays unpaid (tasumata) and the withheld income tax stays on 2521 instead of 2520, which breaks the TSD. " +
           "The public API has no payroll endpoints, so the owner links the bank payment to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus), or, when the money went through another route, presses „Tühista väljamakse kanded” on the calculation, ticks \"Märgi makstuks\" with the paying account and date and re-confirms. " +
+          PAYROLL_OTHER_MONTH_ROUTE_EN + " " +
           "The month-end report and analyze_unconfirmed_transactions add payroll_guidance only to an unconfirmed row that is not incoming and that the registered open balance of the payroll liability covers: " +
           "definite when the row names payroll in its text or reference or carries the owner's Wise \"salary\" answer, conditional (check the payee and the calculation first) when only the amount equals the open balance. " +
           "Other rows get no such hint, so check the payee and the payroll calculation yourself.",

@@ -21,6 +21,9 @@ interface BalanceDetail {
   type: "D" | "C";
   amount: number;
   clients_id?: number | null;
+  /** The journal's source (as the journal carries it): TRANSACTION = a bank-row registration, then operations_id is that transaction's id. */
+  operation_type?: string;
+  operations_id?: number;
 }
 
 interface AccountBalanceResult {
@@ -83,6 +86,8 @@ export async function computeAccountBalance(
         type: type as "D" | "C",
         amount,
         clients_id: journal.clients_id,
+        ...(journal.operation_type ? { operation_type: journal.operation_type } : {}),
+        ...(typeof journal.operations_id === "number" ? { operations_id: journal.operations_id } : {}),
       });
     }
   }
@@ -383,7 +388,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
       clients_id: z.number().optional().describe("Filter by client ID"),
       date_from: z.string().optional().describe("Start date (YYYY-MM-DD)"),
       date_to: z.string().optional().describe("End date (YYYY-MM-DD)"),
-      include_entries: z.boolean().optional().describe("Include individual entries in response (default false)"),
+      include_entries: z.boolean().optional().describe("Include individual entries in response (default false). Each entry carries its journal's operation_type / operations_id: for TRANSACTION, operations_id is the bank transaction id."),
       group_by: z.enum(["client"]).optional().describe("\"client\": also return per-client rows (by journal header client) next to the unchanged totals. Not combinable with clients_id."),
       fresh: z.boolean().optional().describe("Clear cached API/reference data first."),
     },

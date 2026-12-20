@@ -13,6 +13,7 @@ import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, unknownNamedNumber, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
 import { journalReferenceKey } from "../journal-reference-scan.js";
 import { scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { einvoiceSupplierInvoiceIds, einvoiceSupplierSignal } from "../documents/einvoice-supplier.js";
 import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
 import { isTravelTicketDocument, TRAVEL_TICKET_PAYER_UNPROVEN } from "../receipts/company-paid-ticket.js";
 import type { OwnerReceiptHold } from "../receipts/owner-booking.js";
@@ -330,7 +331,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   consumedTransactionIds: Set<number>,
   /** During a batch mutation pass, null means no bank link was approved for this file. */
   approvedBankTransactionId?: number | null,
-): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "possible_duplicate_postings" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold">> {
+): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "possible_duplicate_postings" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold" | "einvoice_supplier_hold">> {
   const file = snapshot.file;
   // The inbox dir-entry name is untrusted (control chars, odd bytes): upload and
   // audit it only in sanitized form.
@@ -494,11 +495,26 @@ export async function createAndMaybeMatchPurchaseInvoice(
     };
   };
 
+  // Session 2026-12-20: a supplier whose recent invoices came in as e-invoices. The real e-invoice is
+  // probably waiting in the e-invoice inbox and cannot be accepted once this PDF is booked. Nobody reads a
+  // batch's advisories, so the row is held; the owner's way on is the single-document tools (they only warn).
+  const einvoiceHold = (einvoiceInvoiceIds: readonly number[] | undefined) => {
+    const signal = einvoiceSupplierSignal(einvoiceInvoiceIds);
+    if (!signal) return undefined;
+    notes.push(
+      `Held (${signal.code}): this supplier's recent invoice(s) ${signal.einvoice_invoice_ids.join(", ")} came in as e-invoices, so this one is probably waiting in the e-arveldaja e-invoice inbox and booking it from the file would block accepting it. ` +
+      "Ask the owner to accept the e-invoice in the e-arveldaja web UI and link the payment to it. If the owner says this invoice will not arrive as an e-invoice, book this one document on its own (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface); those only warn.",
+    );
+    return { code: signal.code, einvoice_invoice_ids: signal.einvoice_invoice_ids, owner_sentence_et: signal.owner_sentence_et };
+  };
+
   // The dry run scans before reserving a bank candidate, so a held row does
   // not take a transaction another row could preview.
   if (dryRun) {
     const held = await holdIfAlreadyBooked();
-    if (held) return held;
+    const einvoice = einvoiceHold(einvoiceSupplierInvoiceIds(context.purchaseInvoices, supplierId));
+    if (held) return einvoice ? { ...held, einvoice_supplier_hold: einvoice } : held;
+    if (einvoice) return { notes, status: "needs_review" as const, einvoice_supplier_hold: einvoice };
   }
 
   const dryRunMatch = findBestTransactionMatch(bankTransactions, invoiceDraft, consumedTransactionIds);
@@ -683,6 +699,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
     const held = await holdIfAlreadyBooked();
     if (held) return held;
     const duplicates = await scanPurchaseIntakeDuplicates(api, { supplierClientId: supplierId, invoiceNumber, grossPrice: grossTotal, invoiceDate, currency: invoiceCurrency });
+    // The dry run's e-invoice hold, re-checked on the fresh list right before the create.
+    const einvoice = einvoiceHold(duplicates.einvoiceInvoiceIds);
+    if (einvoice) return { notes, status: "needs_review" as const, einvoice_supplier_hold: einvoice };
     if (duplicates.comparisonUnavailable?.length) {
       notes.push(`Held: purchase invoice duplicate comparison requires a valid ${duplicates.comparisonUnavailable.join(", ")}. Correct the document data before creating an invoice.`);
       return { notes, status: "needs_review" as const };
