@@ -197,6 +197,8 @@ export class HttpClient {
     private config: Config,
     public readonly cacheNamespace = "connection:0",
     private readonly requestGuard?: (method: HttpMethod) => void,
+    /** Told after a request got a successful answer (the company-switch stop clears on a confirmed write). */
+    private readonly onRequestSucceeded?: (method: HttpMethod) => void,
   ) {
     this.connectionFingerprint = buildConnectionFingerprint(config);
     this.apiBaseUrl = config.baseUrl.trim().replace(/\/+$/, "");
@@ -447,6 +449,7 @@ export class HttpClient {
     }
     this.authBrake.recordSuccess(this.cacheNamespace);
     recordAuthenticatedSuccess(this.connectionFingerprint);
+    this.onRequestSucceeded?.(options.method ?? "GET");
     return result;
   }
 

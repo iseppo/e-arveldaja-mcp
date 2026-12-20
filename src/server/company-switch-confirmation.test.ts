@@ -38,11 +38,24 @@ interface Company {
   dimensionId: number;
   transactions: Array<Record<string, unknown>>;
   writes: string[];
+  reads: string[];
+  /** Awaited before answering the matching GET (a test barrier). */
+  holdRead?: { path: string; until: Promise<void>; reached: () => void };
+  /** Answer for the next POST /clients: an HTTP status, or "network" for a dropped connection. */
+  failNextClient?: number | "network";
 }
 
 function company(name: string, iban: string, dimensionId: number): Company {
-  return { name, iban, dimensionId, transactions: [], writes: [] };
+  return { name, iban, dimensionId, transactions: [], writes: [], reads: [] };
 }
+
+const DRAFT_JOURNAL = (id: number) => ({
+  id, registered: false, is_deleted: false, title: `Synthetic journal ${id}`, effective_date: "2026-12-01", cl_currencies_id: "EUR",
+  postings: [
+    { accounts_id: 4000, type: "D", amount: 10, is_deleted: false },
+    { accounts_id: 1020, type: "C", amount: 10, is_deleted: false },
+  ],
+});
 
 /** A tiny two-company RIK fake, keyed by the signed public value. */
 function fakeRik(byPublicValue: Record<string, Company>) {
@@ -58,7 +71,15 @@ function fakeRik(byPublicValue: Record<string, Company>) {
     const method = init?.method ?? "GET";
     const page = (items: unknown[]) => ok({ items, current_page: 1, total_pages: 1 });
     if (method !== "GET") {
+      if (method === "POST" && path === "/clients" && target.failNextClient !== undefined) {
+        const failure = target.failNextClient;
+        target.failNextClient = undefined;
+        target.writes.push(`${method} ${path} (${failure})`);
+        if (failure === "network") throw new TypeError("fetch failed");
+        return new Response(JSON.stringify({ code: failure, messages: ["Synthetic refusal"] }), { status: failure, headers: { "content-type": "application/json" } });
+      }
       target.writes.push(`${method} ${path}`);
+      if (method === "PATCH" && /^\/journals\/\d+\/register$/.test(path)) return ok({ code: 200, messages: [] });
       if (method === "POST" && path === "/transactions") {
         const id = nextId++;
         target.transactions.push({ ...JSON.parse(String(init?.body)), id, status: "PROJECT", is_deleted: false });
@@ -67,7 +88,20 @@ function fakeRik(byPublicValue: Record<string, Company>) {
       if (method === "POST" && path === "/clients") return ok({ code: 200, messages: [], created_object_id: nextId++ });
       throw new Error(`Unexpected write ${method} ${path}`);
     }
+    target.reads.push(path);
+    if (target.holdRead?.path === path) {
+      const hold = target.holdRead;
+      target.holdRead = undefined;
+      hold.reached();
+      await hold.until;
+    }
+    const journalId = /^\/journals\/(\d+)$/.exec(path)?.[1];
+    if (journalId) return ok(DRAFT_JOURNAL(Number(journalId)));
     switch (path) {
+      case "/accounts": return ok([
+        { id: 1020, is_deleted: false, is_valid: true, code: "1020", account_type_est: "Varad", account_type_eng: "Assets", name_est: "Pank", allows_dimensions: false },
+        { id: 4000, is_deleted: false, is_valid: true, code: "4000", account_type_est: "Kulud", account_type_eng: "Expenses", name_est: "Kulu", allows_dimensions: false },
+      ]);
       case "/invoice_info": return ok({ invoice_company_name: target.name });
       case "/vat_info": return ok({ vat_number: null, tax_refnumber: "12345678" });
       case "/bank_accounts": return ok([{ id: target.dimensionId, account_name_est: "LHV", account_no: target.iban, iban_code: target.iban, accounts_dimensions_id: target.dimensionId }]);
@@ -94,6 +128,15 @@ function payloadOf(response: { content?: unknown; [key: string]: unknown }): Rec
 }
 
 const newClient = { name: "Synthetic Person", is_client: false, is_supplier: true, is_physical_entity: true };
+
+/** A barrier on one GET of a company: resolves `reached` when the request arrives, answers after `release()`. */
+function holdRead(target: Company, path: string) {
+  let release!: () => void;
+  let reached!: () => void;
+  const arrived = new Promise<void>(resolve => { reached = resolve; });
+  target.holdRead = { path, until: new Promise<void>(resolve => { release = resolve; }), reached };
+  return { arrived, release };
+}
 
 describe("owner confirmation after switch_connection (GEAR S18)", () => {
   let second: Company;
@@ -242,6 +285,99 @@ describe("owner confirmation after switch_connection (GEAR S18)", () => {
       expect(approved.isError ?? false).toBe(false);
       expect(own.writes).toEqual(["POST /transactions"]);
       expect(second.writes).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+  it("an unconfirmed batch admitted during the stop writes nothing, even when a confirmed call clears the stop meanwhile", async () => {
+    const { client, close } = await connect([SECOND, OWN]);
+    try {
+      await client.callTool({ name: "switch_connection", arguments: { index: 1 } });
+
+      // The batch is admitted while the stop is armed and waits on its first journal read.
+      const barrier = holdRead(own, "/journals/1");
+      const batch = client.callTool({ name: "batch_confirm_journals", arguments: { ids: [1, 2], reason: "month end" } });
+      await barrier.arrived;
+
+      // A separately confirmed call that fails keeps the stop for everyone.
+      own.failNextClient = 400;
+      const failed = await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: true } });
+      expect(failed.isError).toBe(true);
+      expect(payloadOf(failed).category).not.toBe("owner_confirmation_required_after_company_switch");
+      const stillStopped = await client.callTool({ name: "create_client", arguments: newClient });
+      expect(payloadOf(stillStopped).category).toBe("owner_confirmation_required_after_company_switch");
+
+      // A confirmed call whose outcome is unknown keeps its own uncertain result and the stop.
+      own.failNextClient = "network";
+      const unknown = await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: true } });
+      expect(unknown.isError).toBe(true);
+      expect(payloadOf(unknown).category).not.toBe("owner_confirmation_required_after_company_switch");
+      expect(JSON.stringify(payloadOf(unknown))).toContain("network");
+      expect(payloadOf(await client.callTool({ name: "create_client", arguments: newClient })).category)
+        .toBe("owner_confirmation_required_after_company_switch");
+
+      // A confirmed call that succeeds clears the stop, but only for calls admitted after it.
+      const confirmed = await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: true } });
+      expect(confirmed.isError ?? false).toBe(false);
+
+      barrier.release();
+      const stopped = await batch;
+      expect(stopped.isError).toBe(true);
+      expect(payloadOf(stopped)).toMatchObject({
+        category: "owner_confirmation_required_after_company_switch",
+        active_connection: { index: 1, company: "Synthetic Own OÜ" },
+      });
+      // The batch sent no write and stopped at its first refused row.
+      expect(own.writes.filter(write => write.startsWith("PATCH"))).toEqual([]);
+      expect(own.reads).not.toContain("/journals/2");
+      expect(own.writes).toEqual(["POST /clients (400)", "POST /clients (network)", "POST /clients"]);
+
+      // A batch admitted after the confirmed write runs normally.
+      const later = await client.callTool({ name: "batch_confirm_journals", arguments: { ids: [1], reason: "month end" } });
+      expect(later.isError ?? false).toBe(false);
+      expect(payloadOf(later)).toMatchObject({ confirmed_count: 1 });
+      expect(own.writes.at(-1)).toBe("PATCH /journals/1/register");
+    } finally {
+      await close();
+    }
+  });
+
+  it("checks the stop before spending a plan handle, and the preview names the requirement", async () => {
+    const file = join(folder, "valjavote-own-12-13.xml");
+    writeFileSync(file, camt08Xml({
+      iban: OWN_IBAN,
+      from: "2026-12-13",
+      to: "2026-12-13",
+      entries: [{ date: "2026-12-13", amount: "80.00", direction: "DBIT", ref: "S18REF000000000000000000000002", counterparty: { name: "Kontoritarbed OÜ", iban: "EE121010220000000011" }, text: "Arve 2026-312" }],
+    }));
+    const { client, close } = await connect([SECOND, OWN], "guided");
+    try {
+      await client.callTool({ name: "switch_connection", arguments: { index: 1 } });
+      const prepared = await client.callTool({ name: "process_bank_input", arguments: { file_path: file, mode: "prepare", connection: 1 } });
+      const texts = (prepared.content as Array<{ text: string }>).map(item => item.text);
+      const notice = parseToolPayload<Record<string, unknown>>(texts.at(-1)!);
+      expect(notice).toMatchObject({
+        category: "owner_confirmation_pending_after_company_switch",
+        active_connection: { index: 1, company: "Synthetic Own OÜ" },
+        required_argument: "owner_confirmed_company_switch",
+      });
+      const handle = (payloadOf(prepared).summary as { plan_handle: string }).plan_handle;
+
+      const stopped = await client.callTool({ name: "process_bank_input", arguments: { file_path: file, mode: "execute", plan_handle: handle, connection: 1 } });
+      expect(payloadOf(stopped).category).toBe("owner_confirmation_required_after_company_switch");
+      expect(own.writes).toEqual([]);
+
+      // The same reviewed handle still works once the owner approved it.
+      const approved = await client.callTool({
+        name: "process_bank_input",
+        arguments: { file_path: file, mode: "execute", plan_handle: handle, connection: 1, owner_confirmed_company_switch: true },
+      });
+      expect(approved.isError ?? false).toBe(false);
+      expect(own.writes).toEqual(["POST /transactions"]);
+
+      // Once confirmed, previews carry no notice.
+      const after = await client.callTool({ name: "process_bank_input", arguments: { file_path: file, mode: "prepare", connection: 1 } });
+      expect((after.content as Array<{ text: string }>).map(item => item.text).join("\n")).not.toContain("owner_confirmation_pending_after_company_switch");
     } finally {
       await close();
     }

@@ -55,7 +55,9 @@ import {
   resolveDefaultConnectionIndex,
   buildConnectionMismatchPayload,
   assertWriteAllowedAfterSwitch,
+  recordWriteSucceededAfterSwitch,
   buildCompanySwitchConfirmationPayload,
+  buildCompanySwitchPendingNotice,
   COMPANY_SWITCH_CONFIRMATION_ARG,
 } from "../connection-safety.js";
 import { createInvocationStorage, createScopedApiContext } from "../runtime/invocation-scope.js";
@@ -329,8 +331,10 @@ export async function createMcpServer(
     }
     assertWriteAllowedAfterSwitch(connectionState, snapshot, method);
   };
+  const onRequestSucceeded = (method: string) =>
+    recordWriteSucceededAfterSwitch(connectionState, invocationStorage.getStore(), method);
   const connectionContexts = allConfigs.map((namedConfig, index) =>
-    buildApiContext(new HttpClient(namedConfig.config, `connection:${index}`, requestGuard))
+    buildApiContext(new HttpClient(namedConfig.config, `connection:${index}`, requestGuard, onRequestSucceeded))
   );
   // toolExposure decides which optional/redundant tools enter tools/list;
   // resolved here (before the server instructions) so both the setup-mode
@@ -443,8 +447,11 @@ export async function createMcpServer(
       && toolName !== "get_server_status"
       && feature !== "setup"
       && feature !== "connection";
+    // Credential and connection tools never write company data: the switch stop does not apply.
+    const companySwitchStopApplies = feature !== "setup" && feature !== "connection";
     return (async (...args: unknown[]) => {
       const snapshot = captureSnapshot(connectionState, { toolName, isReadOnly });
+      if (!companySwitchStopApplies) delete snapshot.pendingSwitch;
       const extra = args.length >= 2 ? args[1] as any : undefined;
       if (guardConnection && args[0] && typeof args[0] === "object") {
         const params = args[0] as Record<string, unknown>;
@@ -494,9 +501,14 @@ export async function createMcpServer(
             ? () => runWithExtra(extra, () => handler(...args))
             : () => handler(...args);
           const result = await runInExtra();
-          // A handler that records per-row errors and carries on still gets
-          // the stop: the owner must answer before anything is written.
-          return snapshot.companySwitchBlocked ? companySwitchStop(toolName, snapshot) : result;
+          // A handler that records per-row errors still gets the stop. The
+          // refused call sent no write: its own unconfirmed pending switch
+          // refused its first write (or plan consumption) and every request
+          // after it, so the stop hides no partial or uncertain write.
+          if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
+          return snapshot.pendingSwitch && !snapshot.companySwitchConfirmed
+            ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch)
+            : result;
         });
       } catch (error) {
         if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
@@ -555,12 +567,27 @@ export async function createMcpServer(
     }) as unknown as T;
   }
 
-  function companySwitchStop(toolName: string, snapshot: ConnectionSnapshot) {
-    const { fromIndex, toIndex } = snapshot.companySwitchBlocked!;
-    const payload = buildCompanySwitchConfirmationPayload(fromIndex, toIndex, connectionNames, (index) =>
+  function companySwitchPayload({ fromIndex, toIndex }: { fromIndex: number; toIndex: number }) {
+    return buildCompanySwitchConfirmationPayload(fromIndex, toIndex, connectionNames, (index) =>
       auditResolver.getVerifiedCompanyIdentity(index) ?? allConfigs[index]?.verifiedCompanyName ?? null);
+  }
+
+  function companySwitchStop(toolName: string, snapshot: ConnectionSnapshot) {
+    const payload = companySwitchPayload(snapshot.companySwitchBlocked!);
     log("warning", `Tool "${toolName}" stopped: ${payload.error}`);
     return toolError(payload);
+  }
+
+  /**
+   * A preview made while the switch awaits confirmation says so: a
+   * non-readonly call (dry run, prepare) or a readonly one that issued a plan.
+   */
+  function withCompanySwitchNotice(result: unknown, isReadOnly: boolean, pending: { fromIndex: number; toIndex: number }) {
+    const response = result as { content?: unknown; isError?: boolean } | undefined;
+    if (!response || response.isError || !Array.isArray(response.content)) return result;
+    if (isReadOnly && !response.content.some(item => typeof item?.text === "string" && item.text.includes("plan_handle"))) return result;
+    const notice = buildCompanySwitchPendingNotice(companySwitchPayload(pending));
+    return { ...response, content: [...response.content, { type: "text", text: toMcpJson(notice) }] };
   }
 
   function wrapResourceHandler<T extends (...args: any[]) => any>(handler: T): T {

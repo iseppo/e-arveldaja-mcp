@@ -11,12 +11,15 @@ export interface ConnectionState {
   activeIndex: number;
   generation: number;
   /**
-   * Set by switch_connection: the first RIK write afterwards stops until the
-   * call carries the owner's confirmation. Never set on a server that has not
-   * switched (single-company users never see the stop).
+   * Set by switch_connection: calls admitted while it is set may not write
+   * unless they carry the owner's confirmation. Cleared only by a confirmed
+   * call's successful RIK write in the same generation. Never set on a server
+   * that has not switched (single-company users never see the stop).
    */
-  unconfirmedSwitch?: { readonly fromIndex: number; readonly toIndex: number };
+  unconfirmedSwitch?: PendingCompanySwitch;
 }
+
+export interface PendingCompanySwitch { readonly fromIndex: number; readonly toIndex: number }
 
 export interface ConnectionSnapshot {
   index: number;
@@ -27,10 +30,12 @@ export interface ConnectionSnapshot {
   isReadOnly?: boolean;
   /** Wall-clock ms at capture. Used to detect stale in-flight entries if a handler hangs. */
   capturedAtMs?: number;
+  /** The switch awaiting the owner's confirmation when this call was admitted (fixed for the call). */
+  pendingSwitch?: PendingCompanySwitch;
   /** The call carried owner_confirmed_company_switch: true. */
   companySwitchConfirmed?: boolean;
-  /** The switch whose unconfirmed-write guard stopped a write of this call. */
-  companySwitchBlocked?: { readonly fromIndex: number; readonly toIndex: number };
+  /** Set once the switch stop refused this call: every later request of the call is refused too. */
+  companySwitchBlocked?: PendingCompanySwitch;
 }
 
 /**
@@ -83,24 +88,52 @@ export class CompanySwitchConfirmationRequiredError extends Error {
 }
 
 /**
- * Request-guard check for RIK writes (every non-GET). After switch_connection
- * the first write stops unless its call carried the owner's confirmation; a
- * confirmed write clears the stop for this connection until the next switch.
+ * Refuses a call admitted while a switch awaited the owner's confirmation and
+ * not carrying it. Runs before the first write and before a plan handle is
+ * consumed, so the refused call has sent nothing and its plan stays usable.
+ * The refusal is terminal: it marks the call, and every later check of the
+ * same call refuses too (a batch cannot go on to its next row).
  * The server cannot know what the owner saw, so the stop only forces the
  * question back to the owner instead of letting pre-switch approval carry over.
+ */
+export function assertCallMayWriteAfterSwitch(snapshot: ConnectionSnapshot): void {
+  const stop = snapshot.companySwitchBlocked ?? (snapshot.companySwitchConfirmed ? undefined : snapshot.pendingSwitch);
+  if (!stop) return;
+  snapshot.companySwitchBlocked = stop;
+  throw new CompanySwitchConfirmationRequiredError();
+}
+
+/**
+ * Request-guard check before every RIK request. Writes (non-GET) need the
+ * call's own confirmation when it was admitted with a pending switch; after a
+ * refusal even reads stop. Without an invocation the shared state decides.
  */
 export function assertWriteAllowedAfterSwitch(
   state: ConnectionState,
   snapshot: ConnectionSnapshot | undefined,
   method: string,
 ): void {
-  if (!state.unconfirmedSwitch || method === "GET") return;
-  if (snapshot?.companySwitchConfirmed) {
-    state.unconfirmedSwitch = undefined;
+  if (!snapshot) {
+    if (state.unconfirmedSwitch && method !== "GET") throw new CompanySwitchConfirmationRequiredError();
     return;
   }
-  if (snapshot) snapshot.companySwitchBlocked = state.unconfirmedSwitch;
-  throw new CompanySwitchConfirmationRequiredError();
+  if (method !== "GET" || snapshot.companySwitchBlocked) assertCallMayWriteAfterSwitch(snapshot);
+}
+
+/**
+ * After a RIK write succeeded: a confirmed call clears the pending switch it
+ * was admitted with, for calls admitted later. Calls already running keep
+ * their own captured requirement.
+ */
+export function recordWriteSucceededAfterSwitch(
+  state: ConnectionState,
+  snapshot: ConnectionSnapshot | undefined,
+  method: string,
+): void {
+  if (method === "GET" || !snapshot?.companySwitchConfirmed || !snapshot.pendingSwitch) return;
+  if (state.generation === snapshot.generation && state.unconfirmedSwitch === snapshot.pendingSwitch) {
+    state.unconfirmedSwitch = undefined;
+  }
 }
 
 export interface CompanySwitchConfirmationPayload {
@@ -138,9 +171,23 @@ export function buildCompanySwitchConfirmationPayload(
     active_connection: to,
     required_argument: COMPANY_SWITCH_CONFIRMATION_ARG,
     next_action:
-      `Ask the owner which company to use. Prepare again on that connection (a plan_handle this call used is spent), ` +
-      `show the owner the fresh preview, and repeat the write with ${COMPANY_SWITCH_CONFIRMATION_ARG}: true only after ` +
+      `Ask the owner which company to use. Show the owner a fresh preview made on that connection (a plan_handle ` +
+      `this call carried was not used), and repeat the write with ${COMPANY_SWITCH_CONFIRMATION_ARG}: true only after ` +
       `the owner approved that preview for ${target}.`,
+  };
+}
+
+/** Added to the result of a call that wrote nothing (a preview) while the switch awaits the owner's confirmation. */
+export function buildCompanySwitchPendingNotice(stop: CompanySwitchConfirmationPayload) {
+  const target = stop.active_connection.company ?? stop.active_connection.name;
+  return {
+    category: "owner_confirmation_pending_after_company_switch" as const,
+    note: `switch_connection moved this server to ${target}. The write that follows this preview stops unless it carries ` +
+      `${COMPANY_SWITCH_CONFIRMATION_ARG}: true, given only after the owner approved this preview for ${target}. ` +
+      `Approval given before the switch, or in an earlier conversation, does not carry over.`,
+    previous_connection: stop.previous_connection,
+    active_connection: stop.active_connection,
+    required_argument: stop.required_argument,
   };
 }
 
@@ -154,6 +201,7 @@ export function captureSnapshot(
     toolName: opts?.toolName,
     isReadOnly: opts?.isReadOnly,
     capturedAtMs: Date.now(),
+    ...(state.unconfirmedSwitch ? { pendingSwitch: state.unconfirmedSwitch } : {}),
   };
 }
 

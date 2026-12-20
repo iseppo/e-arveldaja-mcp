@@ -7,6 +7,10 @@ import {
   buildSwitchBlockedPayload,
   resolveDefaultConnectionIndex,
   buildConnectionMismatchPayload,
+  assertWriteAllowedAfterSwitch,
+  recordWriteSucceededAfterSwitch,
+  CompanySwitchConfirmationRequiredError,
+  type ConnectionState,
 } from "./connection-safety.js";
 
 describe("captureSnapshot", () => {
@@ -209,5 +213,44 @@ describe("buildConnectionMismatchPayload", () => {
     });
     expect(buildConnectionMismatchPayload(0, 1, names)?.expected_connection).toBe(0);
     expect(buildConnectionMismatchPayload("", 1, names)?.category).toBe("connection_mismatch");
+  });
+});
+
+describe("company-switch stop (per call)", () => {
+  const switched = (): ConnectionState => ({ activeIndex: 1, generation: 1, unconfirmedSwitch: { fromIndex: 0, toIndex: 1 } });
+
+  it("binds the requirement at admission: a confirmed check or a failed write clears nothing", () => {
+    const state = switched();
+    const batch = captureSnapshot(state, { toolName: "batch_confirm_journals" });
+    const confirmed = { ...captureSnapshot(state, { toolName: "create_client" }), companySwitchConfirmed: true };
+
+    assertWriteAllowedAfterSwitch(state, confirmed, "POST");
+    expect(state.unconfirmedSwitch).toBeDefined();
+    recordWriteSucceededAfterSwitch(state, confirmed, "GET");
+    expect(state.unconfirmedSwitch).toBeDefined();
+
+    recordWriteSucceededAfterSwitch(state, confirmed, "POST");
+    expect(state.unconfirmedSwitch).toBeUndefined();
+    // The batch admitted before the confirmed write keeps its own requirement.
+    assertWriteAllowedAfterSwitch(state, batch, "GET");
+    expect(() => assertWriteAllowedAfterSwitch(state, batch, "PATCH")).toThrow(CompanySwitchConfirmationRequiredError);
+    // A call admitted afterwards writes.
+    assertWriteAllowedAfterSwitch(state, captureSnapshot(state), "POST");
+  });
+
+  it("makes a refusal terminal for the call, reads included", () => {
+    const state = switched();
+    const call = captureSnapshot(state);
+    expect(() => assertWriteAllowedAfterSwitch(state, call, "POST")).toThrow(CompanySwitchConfirmationRequiredError);
+    expect(() => assertWriteAllowedAfterSwitch(state, call, "GET")).toThrow(CompanySwitchConfirmationRequiredError);
+  });
+
+  it("clears only the same switch in the same generation", () => {
+    const state = switched();
+    const confirmed = { ...captureSnapshot(state), companySwitchConfirmed: true };
+    state.generation = 2;
+    state.unconfirmedSwitch = { fromIndex: 1, toIndex: 0 };
+    recordWriteSucceededAfterSwitch(state, confirmed, "POST");
+    expect(state.unconfirmedSwitch).toEqual({ fromIndex: 1, toIndex: 0 });
   });
 });
