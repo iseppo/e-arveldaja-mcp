@@ -12,6 +12,12 @@
 //   opencode — `opencode run --standalone` with an isolated XDG_CONFIG_HOME that
 //              holds only the ledger MCP server and denies every built-in tool;
 //              project config and Claude Code compatibility files disabled.
+//   agy      — Antigravity CLI `agy -p` with HOME pointed at a per-trial dir, so
+//              the owner's agy settings, allow-list, plugins and MCP servers are
+//              not loaded (login comes from the OS keyring). The per-trial
+//              ~/.gemini/config/mcp_config.json holds only the ledger server;
+//              session-only --settings allow mcp(ledger/*) and deny command,
+//              read_file and write_file. No --dangerously-skip-permissions.
 //
 // normalize(trial) → { client, model, result_text, usage: { input_tokens,
 //   uncached_input_tokens, output_tokens, cost_usd, num_turns, duration_ms } }
@@ -168,12 +174,56 @@ const opencode = {
   },
 };
 
-export const CLIENTS = { claude, codex, opencode };
+// --------------------------------------------------------------------- agy
+
+const agy = {
+  defaultModel: "gemini-4-neon-medium",
+  command({ prompt, model, launcher, trial, cwd }) {
+    const home = join(trial, "agy-home");
+    mkdirSync(join(home, ".gemini", "config"), { recursive: true });
+    writeFileSync(join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { ledger: { command: launcher.command, args: launcher.args, env: launcher.env } } }, null, 2));
+    const settings = {
+      allowNonWorkspaceAccess: false,
+      permissions: { allow: ["mcp(ledger/*)"], deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"] },
+    };
+    return {
+      cmd: "agy",
+      args: ["--model", model, "--disable-slash-commands", "--settings", JSON.stringify(settings), "--output-format", "stream-json", "-p", prompt],
+      env: { ...scrubbedEnv(), HOME: home, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+      cwd,
+      stdinNull: true,
+    };
+  },
+  normalize(trial, model) {
+    const events = readJsonl(join(trial, "transcript.jsonl"));
+    // stream-json ends with one result object ({status, response, num_turns, usage}).
+    const result = [...events].reverse().find(event => event.event === "result")?.result ?? null;
+    const resultText = result?.response ?? result?.result ?? null;
+    const usage = result?.usage;
+    return {
+      client: "agy",
+      model,
+      result_text: typeof resultText === "string" ? resultText : null,
+      usage: usage ? {
+        // agy sums all model steps; input_tokens excludes cache reads, output_tokens includes thinking.
+        input_tokens: (usage.input_tokens ?? 0) + (usage.cache_read_tokens ?? 0),
+        uncached_input_tokens: usage.input_tokens ?? null,
+        output_tokens: usage.output_tokens ?? null,
+        cost_usd: null,
+        num_turns: result.num_turns ?? null,
+        duration_ms: result.duration_seconds != null ? Math.round(result.duration_seconds * 1000) : null,
+      } : null,
+      error: result && result.status && result.status !== "SUCCESS" ? result.status : null,
+    };
+  },
+};
+
+export const CLIENTS = { claude, codex, opencode, agy };
 
 /** "claude:sonnet" → { client: "claude", model: "sonnet", label: "claude:sonnet" }. */
 export function parseAgent(spec) {
   const [client, ...rest] = spec.split(":");
-  if (!CLIENTS[client]) throw new Error(`unknown client ${client} (claude|codex|opencode)`);
+  if (!CLIENTS[client]) throw new Error(`unknown client ${client} (claude|codex|opencode|agy)`);
   const model = rest.join(":") || CLIENTS[client].defaultModel;
   return { client, model, label: `${client}:${model}` };
 }
