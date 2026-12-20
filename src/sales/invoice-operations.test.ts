@@ -16,7 +16,7 @@ function makeApi(
       listAll: vi.fn().mockResolvedValue([]),
       invalidateListCache: vi.fn(),
       list: vi.fn().mockResolvedValue({ current_page: 1, total_pages: 1, items: [] }),
-      get: vi.fn(async (id: number) => ({ id, status: "PROJECT" })),
+      get: vi.fn(async (id: number) => ({ id, status: "PROJECT", items: [{ products_id: 1, amount: 1, custom_title: "Service" }] })),
       create: vi.fn().mockResolvedValue({ created_object_id: 500 }),
       update: vi.fn().mockResolvedValue({}),
       delete: vi.fn().mockResolvedValue({}),
@@ -124,7 +124,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const outcome = await ops.run({ mode: "execute", action: "confirm", id: 5, planHandle: prepared.value.planHandle });
 
     expect(outcome.ok).toBe(true);
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
     // prepare snapshot, execute snapshot, then the post-confirm reference reread.
     expect(get).toHaveBeenCalledTimes(3);
     expect(invalidateListCache).toHaveBeenCalledTimes(3);
@@ -209,7 +209,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
     expect(executed.ok).toBe(true);
     expect(replayed.ok).toBe(false);
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
     // prepare + execute snapshots and the post-confirm reference reread; the replay reads nothing.
     expect(get).toHaveBeenCalledTimes(3);
     expect(invalidateListCache).toHaveBeenCalledTimes(3);
@@ -332,7 +332,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     const outcome = await ops.run({ mode: "execute", action: "confirm", id: 5, planHandle: prepared.value.planHandle });
     expect(outcome.ok).toBe(true);
-    expect(confirm).toHaveBeenCalledWith(5);
+    expect(confirm).toHaveBeenCalledWith(5, { beforeSend: expect.any(Function) });
   });
 
   it("recurring: prepare returns the dry-run preview + a plan handle without cloning", async () => {
@@ -1337,7 +1337,7 @@ describe("SaleInvoiceOperations VAT readback, reference changes and clear errors
   });
 
   it("confirm: warns when confirming changed the payment reference; unchanged stays plain", async () => {
-    const before = { id: 5, status: "PROJECT", gross_price: 10, bank_ref_number: "1000001", items: [] };
+    const before = draftWithVat();
     const get = vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(before).mockResolvedValueOnce({ ...before, status: "CONFIRMED", bank_ref_number: "1000027" });
     const confirm = vi.fn().mockResolvedValue({});
     const ops = createSaleInvoiceOperations(makeApi({ get, confirm }), createTestRuntimeSafetyContext());
@@ -1380,5 +1380,115 @@ describe("SaleInvoiceOperations VAT readback, reference changes and clear errors
     expect(outcome.error.code).toBe("sale_invoice_not_confirmed");
     expect(outcome.error.message).toContain("creates the PDF only after it is confirmed");
     await expect(ops.run({ mode: "read", action: "document", id: 5 })).rejects.toBeInstanceOf(HttpError);
+  });
+});
+
+describe("SaleInvoiceOperations confirm after an edit (GEAR N01, live 2026-12)", () => {
+  const draftRow = () => ({ id: 5, status: "PROJECT", clients_id: 3, net_price: 100, gross_price: 100, items: [{ products_id: 1, custom_title: "Old line", amount: 1, unit_net_price: 100 }] });
+  async function plans(api: ApiContext) {
+    const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
+    const update = { action: "update" as const, id: 5, payload: { notes: "new text" } };
+    const pu = await ops.run({ ...update, mode: "prepare" });
+    const pc = await ops.run({ mode: "prepare", action: "confirm", id: 5 });
+    if (!pu.ok || pu.value.mode !== "prepare" || !pc.ok || pc.value.mode !== "prepare") throw new Error("prepare failed");
+    return { ops, update: { ...update, mode: "execute" as const, planHandle: pu.value.planHandle }, confirm: { mode: "execute" as const, action: "confirm" as const, id: 5, planHandle: pc.value.planHandle } };
+  }
+
+  it("a failed update refuses the confirm plan reviewed before it; a fresh prepare confirms", async () => {
+    const update = vi.fn().mockRejectedValue(new HttpError("API error 409", 409, "PATCH", "/sale_invoices/5"));
+    const confirm = vi.fn().mockResolvedValue({});
+    const api = makeApi({ get: vi.fn(async () => draftRow()), update, confirm });
+    const { ops, update: u, confirm: c } = await plans(api);
+    await expect(ops.run(u)).rejects.toBeInstanceOf(HttpError);
+    const outcome = await ops.run(c);
+    expect(outcome).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    if (outcome.ok) throw new Error("confirmed");
+    expect(outcome.error.message).toContain("Prepare the confirmation again");
+    expect(confirm).not.toHaveBeenCalled();
+    const again = await ops.run({ mode: "prepare", action: "confirm", id: 5 });
+    if (!again.ok || again.value.mode !== "prepare") throw new Error("prepare failed");
+    expect((await ops.run({ mode: "execute", action: "confirm", id: 5, planHandle: again.value.planHandle })).ok).toBe(true);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
+  });
+
+  it("an unknown-outcome update refuses the confirm", async () => {
+    const update = vi.fn().mockRejectedValue(new HttpError("lost", "network", "PATCH", "/sale_invoices/5"));
+    const confirm = vi.fn().mockResolvedValue({});
+    const { ops, update: u, confirm: c } = await plans(makeApi({ get: vi.fn(async () => draftRow()), update, confirm }));
+    expect(await ops.run(u)).toMatchObject({ ok: false, error: { code: "mutation_indeterminate" } });
+    const outcome = await ops.run(c);
+    expect(outcome).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("update and confirm executed together: the confirm waits for the update and is refused when it fails", async () => {
+    let reject!: (error: unknown) => void;
+    const update = vi.fn(() => new Promise((_resolve, rejectUpdate) => { reject = rejectUpdate; }));
+    const confirm = vi.fn().mockResolvedValue({});
+    const { ops, update: u, confirm: c } = await plans(makeApi({ get: vi.fn(async () => draftRow()), update, confirm }));
+    const updating = ops.run(u);
+    const confirming = ops.run(c);
+    await vi.waitFor(() => expect(update).toHaveBeenCalled());
+    expect(confirm).not.toHaveBeenCalled();
+    reject(new HttpError("API error 409", 409, "PATCH", "/sale_invoices/5"));
+    await expect(updating).rejects.toBeInstanceOf(HttpError);
+    expect(await confirming).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("an applied update after the confirm review refuses that confirm plan (owner has not seen the result)", async () => {
+    const confirm = vi.fn().mockResolvedValue({});
+    const { ops, update: u, confirm: c } = await plans(makeApi({ get: vi.fn(async () => draftRow()), confirm }));
+    expect((await ops.run(u)).ok).toBe(true);
+    expect(await ops.run(c)).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it.each([{ status: "CONFIRMED" }, { status: undefined }, { id: 6 }, { id: undefined }, { is_deleted: true }, { items: [] }, { items: undefined }])(
+    "does not prepare confirmation without a matching PROJECT draft (%j)", async change => {
+      const get = vi.fn(async () => ({ ...draftRow(), ...change }));
+      const ops = createSaleInvoiceOperations(makeApi({ get }), createTestRuntimeSafetyContext());
+      expect(await ops.run({ mode: "prepare", action: "confirm", id: 5 })).toMatchObject({
+        ok: false, error: { code: "invoice_snapshot_unavailable" },
+      });
+    });
+
+  it("a review read that spans a failed edit issues no usable plan", async () => {
+    const get = vi.fn(async () => draftRow());
+    const update = vi.fn().mockRejectedValue(new HttpError("API error 409", 409, "PATCH", "/sale_invoices/5"));
+    const { ops, update: u } = await plans(makeApi({ get, update }));
+    let finish!: () => void;
+    get.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(draftRow()); }));
+    const reviewing = ops.run({ mode: "prepare", action: "confirm", id: 5 });
+    await expect(ops.run(u)).rejects.toBeInstanceOf(HttpError);
+    finish();
+    expect(await reviewing).toMatchObject({ ok: false, error: { code: "invoice_snapshot_unavailable" } });
+  });
+
+  it("an update while registration waits for dispatch stops the send as plan drift", async () => {
+    const register = vi.fn();
+    let dispatch!: () => void;
+    const confirm = vi.fn(async (_id: number, options: { beforeSend: () => void }) => {
+      await new Promise<void>(resolve => { dispatch = resolve; });
+      options.beforeSend();
+      return register();
+    });
+    const { ops, update: u, confirm: c } = await plans(makeApi({ get: vi.fn(async () => draftRow()), confirm }));
+    const confirming = ops.run(c);
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
+    const updating = ops.run(u);
+    dispatch();
+    expect(await confirming).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    expect(register).not.toHaveBeenCalled();
+    expect((await updating).ok).toBe(true);
+  });
+
+  it("a never-edited draft confirms (control)", async () => {
+    const confirm = vi.fn().mockResolvedValue({});
+    const ops = createSaleInvoiceOperations(makeApi({ get: vi.fn(async () => draftRow()), confirm }), createTestRuntimeSafetyContext());
+    const p = await ops.run({ mode: "prepare", action: "confirm", id: 5 });
+    if (!p.ok || p.value.mode !== "prepare") throw new Error("prepare failed");
+    expect((await ops.run({ mode: "execute", action: "confirm", id: 5, planHandle: p.value.planHandle })).ok).toBe(true);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
   });
 });

@@ -37,7 +37,11 @@ export class SaleInvoicesApi extends BaseResource<SaleInvoice> {
     return super.update(id, data);
   }
 
-  async confirm(id: number): Promise<ApiResponse> {
+  /**
+   * `beforeSend` runs synchronously right before the registration request is
+   * sent (after any rate-limit wait or retry delay); a throw sends nothing.
+   */
+  async confirm(id: number, options?: { beforeSend?: () => void }): Promise<ApiResponse> {
     // Registering a sale invoice creates a journal server-side — bust the
     // journals cache so trial balance / aging / list_journals don't serve
     // stale data missing the new registration journal. Linked transactions'
@@ -45,6 +49,7 @@ export class SaleInvoicesApi extends BaseResource<SaleInvoice> {
     return this.writer.write({
       action: "register", id,
       nextAction: `Re-read sale invoice ${id} and check whether it is already confirmed before retrying.`,
+      ...(options?.beforeSend ? { beforeSend: options.beforeSend } : {}),
     });
   }
 

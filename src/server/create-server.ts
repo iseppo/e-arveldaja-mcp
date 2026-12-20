@@ -65,6 +65,8 @@ import { createConnectionState } from "../runtime/connection-manager.js";
 import { createAuditLabelResolver, normalizeAuditCompanyName } from "../runtime/audit-label-resolver.js";
 import { buildRuntimeSafetyContext } from "../runtime/runtime-context.js";
 import { createAccountDistributionGuard } from "../equity-journal-policy.js";
+import { beginSaleEdit, revokeSaleReviews } from "../sales/invoice-review.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   buildSetupModePayload,
   createSetupModeApiContext,
@@ -396,6 +398,27 @@ export async function createMcpServer(
   // bypassing either boundary.
   const scopedServer = new Proxy(baseServer, {
     get(target, prop, receiver) {
+      if (prop === "connect") {
+        return (transport: Transport) => {
+          // Transport.start runs after the SDK installs its public callbacks.
+          // Observe edits before validation, including a rejected payload or missing id.
+          const start = transport.start;
+          transport.start = async () => {
+            transport.start = start;
+            const receive = transport.onmessage;
+            if (!receive) throw new Error("Missing MCP transport message handler");
+            transport.onmessage = (message, extra) => {
+              if ("method" in message && message.method === "tools/call" && message.params) {
+                const { name, arguments: args } = message.params;
+                if (isSaleEdit(name, args)) revokeSaleReviews();
+              }
+              receive(message, extra);
+            };
+            await start.call(transport);
+          };
+          return target.connect(transport);
+        };
+      }
       if (prop === "registerTool") {
         return (...toolArgs: unknown[]) => {
           const toolName = typeof toolArgs[0] === "string" ? toolArgs[0] : "unknown_tool";
@@ -449,6 +472,12 @@ export async function createMcpServer(
   const server = options.wrapServer?.(scopedServer) ?? scopedServer;
   const publicServer = createPublicToolRegistrar(server, toolProfile);
 
+  function isSaleEdit(name: unknown, args: unknown): boolean {
+    return name === "update_sale_invoice" || (name === "manage_sale_invoice"
+      && !!args && typeof args === "object" && "mode" in args && args.mode === "execute"
+      && "action" in args && args.action === "update");
+  }
+
   function wrapToolHandler<T extends (...args: any[]) => any>(toolName: string, isReadOnly: boolean, guardConnection: boolean, handler: T): T {
     // The audit-label lookup sends a hidden GET /invoice_info. Tools that never
     // call the API — get_server_status and the catalog's setup/connection
@@ -489,6 +518,8 @@ export async function createMcpServer(
       if (trackMutation) {
         inFlightMutations.add(snapshot);
       }
+      // Do not issue a new review while the edit waits for hidden identity reads.
+      const finishEdit = isSaleEdit(toolName, args[0]) ? beginSaleEdit() : undefined;
       try {
         return await invocationStorage.run(snapshot, async () => {
           if (resolvesAuditLabel) {
@@ -573,6 +604,7 @@ export async function createMcpServer(
           connectionNames,
         });
       } finally {
+        finishEdit?.();
         if (trackMutation) {
           inFlightMutations.delete(snapshot);
         }

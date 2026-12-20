@@ -39,10 +39,11 @@ type ReferenceWrite =
 type ResourceWrite = Crud
   | { action: "upload"; id: number; body: { name: string; contents: string } }
   | { action: "deleteDocument"; id: number }
-  | { action: "deactivate" | "reactivate" | "invalidate" | "register"; id: number; nextAction: string }
+  | { action: "deactivate" | "reactivate" | "invalidate"; id: number; nextAction: string }
+  | { action: "register"; id: number; nextAction: string; beforeSend?: () => void }
   | { action: "deliver"; id: number; body: SaleInvoiceDeliveryRequest; nextAction: string };
 type WireRequest =
-  | { method: "PATCH" | "POST" | "PUT"; path: string; body: unknown }
+  | { method: "PATCH" | "POST" | "PUT"; path: string; body: unknown; beforeSend?: () => void }
   | { method: "DELETE"; path: string };
 type Attempt =
   | { status: "success"; response: ApiResponse }
@@ -54,7 +55,9 @@ type Invalidate = (prefix: string) => void;
 function dispatch(client: HttpClient, wire: WireRequest): Promise<ApiResponse> {
   switch (wire.method) {
     case "POST": return client.post<ApiResponse>(wire.path, wire.body);
-    case "PATCH": return client.patch<ApiResponse>(wire.path, wire.body);
+    case "PATCH": return wire.beforeSend
+      ? client.patch<ApiResponse>(wire.path, wire.body, { beforeSend: wire.beforeSend })
+      : client.patch<ApiResponse>(wire.path, wire.body);
     case "DELETE": return client.delete<ApiResponse>(wire.path);
     case "PUT": return client.request<ApiResponse>(wire.path, { method: "PUT", body: wire.body });
   }
@@ -148,7 +151,8 @@ async function write(
         businessKey += ":" + command.action;
         caches = root === "/journals" ? [root, "/transactions"] : [root, "/journals", "/transactions"];
       }
-      wire = { method: "PATCH", path: target + "/" + command.action, body: {} };
+      wire = { method: "PATCH", path: target + "/" + command.action, body: {},
+        ...(command.action === "register" && command.beforeSend ? { beforeSend: command.beforeSend } : {}) };
       break;
     case "deliver":
     case "deactivate":

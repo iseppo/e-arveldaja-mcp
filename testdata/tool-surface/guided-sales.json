@@ -2,8 +2,8 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 44329,
-    "descriptionsBytes": 4719,
+    "toolsListBytes": 44390,
+    "descriptionsBytes": 4780,
     "inputSchemasBytes": 34740,
     "largestTool": {
       "name": "process_bank_input",
@@ -1264,7 +1264,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Sale invoices: read with action=list/get/document/xml/delivery_options. Check pending bank receipts separately before reporting balances. For changes prepare, then after explicit approval execute with plan_handle, same action, id and payload. Changed or unreadable snapshots block confirm/send/delete/invalidate. Re-prepare after drift. Updates reject server fields. Finish update before confirm. Send is REAL. Recurring clones confirmed invoices as drafts. Check vat_check after create/update and refresh the PDF after reference changes.",
+      "description": "Sale invoices: read with action=list/get/document/xml/delivery_options. Check pending bank receipts separately before reporting balances. For changes prepare, then after explicit approval execute with plan_handle, same action, id and payload. Changed or unreadable snapshots block confirm/send/delete/invalidate. Re-prepare after drift. Updates reject server fields. After any sale invoice update attempt, prepare confirm again and review the PROJECT draft. Send is REAL. Recurring clones confirmed invoices as drafts. Check vat_check after create/update and refresh the PDF after reference changes.",
       "execution": {
         "taskSupport": "forbidden"
       },

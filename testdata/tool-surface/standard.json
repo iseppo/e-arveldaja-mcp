@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 193969,
-    "descriptionsBytes": 30144,
-    "inputSchemasBytes": 132233,
+    "toolsListBytes": 194260,
+    "descriptionsBytes": 30231,
+    "inputSchemasBytes": 132437,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -1823,7 +1823,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Get a sales invoice by ID (includes items, deliveries)",
+      "description": "Read a fresh sales invoice with items and deliveries. For a PROJECT draft, show its contents for approval and pass draft_fingerprint to confirm_sale_invoice. If absent, wait for updates to finish and read again.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1950,7 +1950,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first. The answer carries vat_check from a fresh readback (e-arveldaja can keep VAT that was asked to be removed) and warns when the payment reference changed. Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed).",
+      "description": "Update draft sales-invoice fields. Server-managed fields are rejected; confirmed invoice dates require invalidate_sale_invoice first. The answer carries vat_check from a fresh readback (e-arveldaja can keep VAT that was asked to be removed) and warns when the payment reference changed. Do not run update_sale_invoice and confirm_sale_invoice in parallel. Wait for the update, then review get_sale_invoice before confirming.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2026,7 +2026,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice. Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed). Warns when confirming changed the payment reference (re-download the PDF before sending).",
+      "description": "Register the approved PROJECT draft. Reversible via invalidate_sale_invoice. Do not run update_sale_invoice and confirm_sale_invoice in parallel. Wait for the update, then review get_sale_invoice before confirming. Any sale invoice update attempt invalidates earlier reviews. If the payment reference changes, download the PDF again.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2034,6 +2034,11 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "expected_draft_fingerprint": {
+            "description": "draft_fingerprint from get_sale_invoice after the last edit attempt and owner review",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
@@ -2042,7 +2047,8 @@
           }
         },
         "required": [
-          "id"
+          "id",
+          "expected_draft_fingerprint"
         ],
         "type": "object"
       },

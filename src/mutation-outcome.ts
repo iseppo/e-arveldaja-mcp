@@ -76,6 +76,17 @@ export class MutationIndeterminateError extends Error {
 }
 
 /**
+ * A pre-send guard refused the write right before the request would have
+ * been sent (after any rate-limit wait or retry delay): nothing was sent.
+ */
+export class WriteRefusedBeforeSendError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "WriteRefusedBeforeSendError";
+  }
+}
+
+/**
  * Shared outcome classifier for a failed mutating request (POST/PATCH/PUT/DELETE).
  *
  * - "definitive": the server answered with a 4xx status (except 408), i.e. it
@@ -98,6 +109,7 @@ export function classifyMutationFailure(error: unknown): MutationFailureClass {
     if (isMutationIndeterminate(error)) return "indeterminate";
     // Thrown by the request guard before anything is sent.
     if (error instanceof CompanySwitchConfirmationRequiredError) return "definitive";
+    if (error instanceof WriteRefusedBeforeSendError) return "definitive";
     if (error instanceof HttpError) {
       const status = error.status;
       if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status < 500 && status !== 408) {

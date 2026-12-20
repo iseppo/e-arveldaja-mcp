@@ -1,5 +1,6 @@
 import { withSaleInvoiceLock } from "./invoice-lock.js";
 import { createHash } from "node:crypto";
+import { beginSaleEdit, captureSaleReview, isSaleDraft } from "./invoice-review.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -17,7 +18,7 @@ import { validateSaleInvoiceItemDimensions } from "../account-validation.js";
 import { totalWithAbsoluteDiscount, parseSaleInvoiceItems, prepareSaleInvoiceItemsForHeaderUpdate, saleInvoiceItemTitleErrors, tagNotes, validateUpdateFields } from "../tools/crud/shared.js";
 import { bankRefChange, isSaleInvoiceNotConfirmedError, readBackSaleInvoice, saleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import { logAudit } from "../audit-log.js";
-import { classifyMutationFailure } from "../mutation-outcome.js";
+import { classifyMutationFailure, WriteRefusedBeforeSendError } from "../mutation-outcome.js";
 import { completeDeliveryRequest, deliveryChannelRequired } from "../api/sale-invoices.api.js";
 import {
   saleLedgerScope, matchesSaleEvidence, saleCreateRecoveryFor, saleCreateIntent, heldSaleCreate,
@@ -267,10 +268,16 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     switch (input.mode) {
       case "read": return this.read(input);
       case "prepare": return this.prepare(input);
-      case "execute":
-        return input.id !== undefined && input.action !== "create" && input.action !== "recurring"
-          ? withSaleInvoiceLock(input.id, () => this.execute(input))
-          : this.execute(input);
+      case "execute": {
+        const endEdit = input.action === "update" ? beginSaleEdit() : undefined;
+        try {
+          return input.id !== undefined && input.action !== "create" && input.action !== "recurring"
+            ? await withSaleInvoiceLock(input.id, () => this.execute(input))
+            : await this.execute(input);
+        } finally {
+          endEdit?.();
+        }
+      }
       default:
         return fail("invalid_mode", `Unknown mode "${String((input as { mode?: unknown }).mode)}".`);
     }
@@ -449,6 +456,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         : null;
       lines = { proposed: renderExternalEntity("sale_invoice", { items, net_price: net }) };
     }
+    const review = input.action === "confirm" ? captureSaleReview(this.runtimeSafetyContext) : undefined;
     let invoiceSnapshot: SaleInvoice | undefined;
     if (input.action !== "create") {
       try { invoiceSnapshot = await this.freshInvoiceSnapshot(input.id!); }
@@ -491,10 +499,15 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       return fail(clientPreview.code, clientPreview.message);
     }
     const { client_resolution, clients_id } = clientPreview.projection;
+    const fingerprint = review?.fingerprint(invoiceSnapshot!);
+    if (input.action === "confirm" && (!isSaleDraft(input.id!, invoiceSnapshot) || !fingerprint)) {
+      return fail("invoice_snapshot_unavailable", "Prepare confirmation on a PROJECT draft after all sale invoice updates finish. Nothing was written.");
+    }
     const planHandle = this.runtimeSafetyContext.planStore.issue(SALE_INVOICE_PLAN_DOMAIN, {
       ...planInput,
       // Bind only the decision and stable ID. The display name has a random nonce.
       privatePayload: { ...planInput.privatePayload as PlanRecord,
+        ...(fingerprint ? { draft_fingerprint: fingerprint } : {}),
         ...(client_resolution ? { reviewed_client: clients_id ?? client_resolution } : {}) },
     });
     // Return every line for review, but do not duplicate the full invoice in
@@ -619,6 +632,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     let recurringSourceIds: ReadonlySet<number> | undefined;
     let recurringPayloadDigests: ReadonlyMap<number, string> | undefined;
     let confirmSnapshot: SaleInvoice | undefined;
+    const review = input.action === "confirm" ? captureSaleReview(this.runtimeSafetyContext) : undefined;
     if (input.action === "recurring") {
       // Recompute the reviewed preview (read-only dry run) so the bound
       // would-create set is compared against what execute would do NOW.
@@ -648,7 +662,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       case "update": return this.executeUpdate(input, confirmSnapshot!);
       case "delete": return this.executeSimple("delete", input.id!, () => this.api.saleInvoices.delete(input.id!));
       case "confirm": {
-        const outcome = await this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!));
+        const expected = (storedPlan.privatePayload as PlanRecord).draft_fingerprint;
+        if (!review || !isSaleDraft(input.id!, confirmSnapshot) || typeof expected !== "string" || review.fingerprint(confirmSnapshot!) !== expected) {
+          return fail("plan_drift", "The draft review is no longer valid. Prepare the confirmation again and review the current draft. Nothing was written.");
+        }
+        const outcome = await this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!,
+          { beforeSend: review.beforeSend }));
         if (!outcome.ok || outcome.value.mode !== "execute") return outcome;
         // Best-effort reread: only for the reference-change warning.
         const refChange = bankRefChange(confirmSnapshot, (await readBackSaleInvoice(this.api, input.id!)).invoice);
@@ -1008,6 +1027,9 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   }
 
   private uncertain(action: string, id: number, error: unknown): OperationOutcome<SaleInvoiceOperationResult> {
+    if (error instanceof WriteRefusedBeforeSendError) {
+      return fail("plan_drift", "A sale invoice update invalidated this review. Prepare the confirmation again. Nothing was written.");
+    }
     if (classifyMutationFailure(error) !== "indeterminate") throw error;
     logAudit({ tool: "manage_sale_invoice", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice", entity_id: id,
       summary: `Uncertain ${action} of sale invoice ${id}`, details: { action } });

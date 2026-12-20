@@ -1,6 +1,7 @@
 import { saleCreateRecoveryFor, saleLedgerScope, saleCreateIntent, heldSaleCreate, postSaleWithRecovery, type SaleCreateRecoverySession } from "../sales/create-recovery.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { withSaleInvoiceLock } from "../sales/invoice-lock.js";
+import { captureSaleReview } from "../sales/invoice-review.js";
 import { join } from "node:path";
 import { withOwnedFileLock } from "../file-lock.js";
 import { getGlobalConfigDir } from "../config.js";
@@ -524,6 +525,8 @@ async function runRecurringClone(
         }
 
         try {
+          // An edit can target the new id as soon as the clone becomes visible.
+          const review = auto_confirm ? captureSaleReview(options.runtime) : undefined;
           const posted = await postSaleWithRecovery(api, clonePayload, intent, liveSales, session);
           if (!posted.result) {
             if (posted.attempted) logAudit({ tool: "create_recurring_sale_invoices", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
@@ -554,8 +557,10 @@ async function runRecurringClone(
                 const draft = await api.saleInvoices.get(id);
                 if (draft?.id !== id) throw new Error("The new sale invoice could not be verified.");
                 assertCloneMatches(draft, full, clonePayloadDigest, recurringMarker);
+                if (!review) throw new Error("An update was in progress. Review the created draft before confirming.");
+                review.beforeSend();
                 confirming = true;
-                await api.saleInvoices.confirm(id);
+                await api.saleInvoices.confirm(id, { beforeSend: review.beforeSend });
               });
               confirmed = true;
               status = "confirmed";

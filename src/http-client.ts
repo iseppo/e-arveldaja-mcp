@@ -122,6 +122,11 @@ export interface RequestOptions {
    * `GET /invoice_info`); the brake still refuses the request while cooling down.
    */
   excludeFromAuthBrake?: boolean;
+  /**
+   * Runs synchronously right before each send (after the rate-limit wait and
+   * any retry delay). A throw sends nothing and fails the request with that error.
+   */
+  beforeSend?: () => void;
 }
 
 const MAX_RETRIES = 3;
@@ -541,6 +546,7 @@ export class HttpClient {
       await this.waitForRateLimitTurn();
       this.assertRequestAllowed(method);
       this.assertAuthBrakeOpen(method, path);
+      options.beforeSend?.();
 
       // Fresh auth headers for each attempt, signed after the queue wait so
       // the timestamp is the send time.
@@ -730,8 +736,8 @@ export class HttpClient {
     return this.request<T>(path, { method: "POST", body });
   }
 
-  async patch<T = unknown>(path: string, body: unknown): Promise<T> {
-    return this.request<T>(path, { method: "PATCH", body });
+  async patch<T = unknown>(path: string, body: unknown, options?: Pick<RequestOptions, "beforeSend">): Promise<T> {
+    return this.request<T>(path, { method: "PATCH", body, ...(options?.beforeSend ? { beforeSend: options.beforeSend } : {}) });
   }
 
   async delete<T = unknown>(path: string): Promise<T> {
