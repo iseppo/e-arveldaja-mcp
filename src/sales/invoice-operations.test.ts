@@ -127,7 +127,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const outcome = await ops.run({ mode: "execute", action: "confirm", id: 5, planHandle: prepared.value.planHandle });
 
     expect(outcome.ok).toBe(true);
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
     // prepare snapshot, execute snapshot, then the post-confirm reference reread.
     expect(get).toHaveBeenCalledTimes(3);
     expect(invalidateListCache).toHaveBeenCalledTimes(3);
@@ -212,7 +212,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
     expect(executed.ok).toBe(true);
     expect(replayed.ok).toBe(false);
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
     // prepare + execute snapshots and the post-confirm reference reread; the replay reads nothing.
     expect(get).toHaveBeenCalledTimes(3);
     expect(invalidateListCache).toHaveBeenCalledTimes(3);
@@ -335,7 +335,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     const outcome = await ops.run({ mode: "execute", action: "confirm", id: 5, planHandle: prepared.value.planHandle });
     expect(outcome.ok).toBe(true);
-    expect(confirm).toHaveBeenCalledWith(5);
+    expect(confirm).toHaveBeenCalledWith(5, { beforeSend: expect.any(Function) });
   });
 
   it("recurring: prepare returns the dry-run preview + a plan handle without cloning", async () => {
@@ -1411,7 +1411,7 @@ describe("SaleInvoiceOperations confirm after an edit (GEAR N01, live 2026-12)",
     const again = await ops.run({ mode: "prepare", action: "confirm", id: 5 });
     if (!again.ok || again.value.mode !== "prepare") throw new Error("prepare failed");
     expect((await ops.run({ mode: "execute", action: "confirm", id: 5, planHandle: again.value.planHandle })).ok).toBe(true);
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
   });
 
   it("an unknown-outcome update refuses the confirm", async () => {
@@ -1455,6 +1455,6 @@ describe("SaleInvoiceOperations confirm after an edit (GEAR N01, live 2026-12)",
     const p = await ops.run({ mode: "prepare", action: "confirm", id: 5 });
     if (!p.ok || p.value.mode !== "prepare") throw new Error("prepare failed");
     expect((await ops.run({ mode: "execute", action: "confirm", id: 5, planHandle: p.value.planHandle })).ok).toBe(true);
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
   });
 });

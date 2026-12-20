@@ -276,7 +276,7 @@ describe("sale invoice payment reference changes", () => {
   it("confirm: reads before and after the confirm and warns when the reference changed", async () => {
     const { api, tool } = harness([draft({ bank_ref_number: "1000001" }), draft({ status: "CONFIRMED", bank_ref_number: "1000027" })]);
     const body = parseToolPayload<SaleInvoiceWritePayload>((await tool("confirm_sale_invoice").handler({ id: 7 })).content[0]!.text);
-    expect(api.saleInvoices.confirm).toHaveBeenCalledWith(7);
+    expect(api.saleInvoices.confirm).toHaveBeenCalledWith(7, { beforeSend: expect.any(Function) });
     expect(api.saleInvoices.get.mock.invocationCallOrder[0]).toBeLessThan(api.saleInvoices.confirm.mock.invocationCallOrder[0]!);
     expect(api.saleInvoices.get.mock.invocationCallOrder[1]).toBeGreaterThan(api.saleInvoices.confirm.mock.invocationCallOrder[0]!);
     expect(body).toMatchObject({ ok: true, action: "confirmed", bank_ref_number_changed: { before: "1000001", after: "1000027" } });
@@ -291,7 +291,7 @@ describe("sale invoice payment reference changes", () => {
     const failing = harness([new Error("down")]);
     const failingBody = parseToolPayload<SaleInvoiceWritePayload>((await failing.tool("confirm_sale_invoice").handler({ id: 7 })).content[0]!.text);
     expect(failingBody).toMatchObject({ ok: true, action: "confirmed" });
-    expect(failing.api.saleInvoices.confirm).toHaveBeenCalledWith(7);
+    expect(failing.api.saleInvoices.confirm).toHaveBeenCalledWith(7, { beforeSend: expect.any(Function) });
     // No baseline: the after-read is skipped.
     expect(failing.api.saleInvoices.get).toHaveBeenCalledTimes(1);
   });
@@ -337,6 +337,92 @@ describe("sale invoice clear errors", () => {
       expect(tool(name).description).toContain("Do not run update_sale_invoice and confirm_sale_invoice in parallel");
     }
     expect(tool("create_sale_invoice").description).toBeDefined();
+  });
+});
+
+describe("sale invoice confirm hold across keys of one company (Astra review 2 of fb8e66a8)", () => {
+  const longTitle = "x".repeat(201);
+  const failEdit = (tool: ReturnType<typeof harness>["tool"]) =>
+    tool("update_sale_invoice").handler({ id: 7, data: { items: [{ products_id: 5, custom_title: longTitle, amount: 1 }] } });
+  const confirmCategory = async (tool: ReturnType<typeof harness>["tool"]) =>
+    parseToolPayload<ErrorPayload & SaleInvoiceWritePayload>((await tool("confirm_sale_invoice").handler({ id: 7 })).content[0]!.text);
+  /** One API key: its VAT lookup answers `vat` (an Error = the lookup fails), `verified` = its verified company name. */
+  const key = (fingerprint: string, vat: { tax_refnumber?: string; vat_number?: string } | Error, verified: string | null = null) => {
+    const h = harness([draft()], null, createTestRuntimeSafetyContext({ scope: { connectionFingerprint: fingerprint, verifiedCompanyIdentity: verified } }));
+    if (vat instanceof Error) h.api.readonly.getVatInfo.mockRejectedValue(vat);
+    else h.api.readonly.getVatInfo.mockResolvedValue(vat);
+    return h;
+  };
+  const down = new Error("vat_info unavailable");
+
+  it("the failing key knows the company, the second key's lookup fails: the second key is refused until its own fresh read", async () => {
+    const a1 = key("fp-a1", { tax_refnumber: "T-1", vat_number: "EE100000001" });
+    const a2 = key("fp-a2", down);
+    await failEdit(a1.tool);
+    expect((await confirmCategory(a2.tool)).category).toBe("sale_invoice_edit_not_applied");
+    expect(a2.api.saleInvoices.confirm).not.toHaveBeenCalled();
+    await a2.tool("get_sale_invoice").handler({ id: 7 });
+    expect(await confirmCategory(a2.tool)).toMatchObject({ ok: true, action: "confirmed" });
+    // a2's read lifted the hold for a2 only: a1's own failure still needs a1's read.
+    expect((await confirmCategory(a1.tool)).category).toBe("sale_invoice_edit_not_applied");
+  });
+
+  it("the failing key's lookup failed, the second key knows the company: the second key is refused too", async () => {
+    const a1 = key("fp-a1", down);
+    const a2 = key("fp-a2", { tax_refnumber: "T-1", vat_number: "EE100000001" });
+    await failEdit(a1.tool);
+    expect((await confirmCategory(a2.tool)).category).toBe("sale_invoice_edit_not_applied");
+    expect(a2.api.saleInvoices.confirm).not.toHaveBeenCalled();
+  });
+
+  it("a company learnt by a key stays known when its lookup fails later (no fallback to another identity)", async () => {
+    const a1 = key("fp-a1", { tax_refnumber: "T-1" });
+    const a2 = key("fp-a2", { tax_refnumber: "T-1" });
+    // a2 learns its company with an applied edit, before a1's edit fails.
+    expect((await a2.tool("update_sale_invoice").handler({ id: 7, data: { notes: "x" } })).isError).toBeUndefined();
+    await failEdit(a1.tool);
+    a2.api.readonly.getVatInfo.mockRejectedValue(down);
+    expect((await confirmCategory(a2.tool)).category).toBe("sale_invoice_edit_not_applied");
+    // Still a proven match: a2's fresh read releases the hold for both keys.
+    await a2.tool("get_sale_invoice").handler({ id: 7 });
+    expect(await confirmCategory(a1.tool)).toMatchObject({ ok: true, action: "confirmed" });
+  });
+
+  it("a shared verified company name matches the keys when one VAT lookup fails", async () => {
+    const a1 = key("fp-a1", { tax_refnumber: "T-1" }, "acme");
+    const a2 = key("fp-a2", down, "acme");
+    await failEdit(a1.tool);
+    expect((await confirmCategory(a2.tool)).category).toBe("sale_invoice_edit_not_applied");
+    await a2.tool("get_sale_invoice").handler({ id: 7 });
+    expect(await confirmCategory(a1.tool)).toMatchObject({ ok: true, action: "confirmed" });
+  });
+
+  it("an identified other company keeps its own invoice 7 free, and its read leaves the hold intact", async () => {
+    const a1 = key("fp-a1", { tax_refnumber: "T-1" });
+    const b = key("fp-b", { tax_refnumber: "T-2" });
+    await failEdit(a1.tool);
+    await b.tool("get_sale_invoice").handler({ id: 7 });
+    expect(await confirmCategory(b.tool)).toMatchObject({ ok: true, action: "confirmed" });
+    expect((await confirmCategory(a1.tool)).category).toBe("sale_invoice_edit_not_applied");
+  });
+
+  it("an applied edit through another key of the company supersedes the earlier failure", async () => {
+    const a1 = key("fp-a1", { tax_refnumber: "T-1" });
+    const a2 = key("fp-a2", { tax_refnumber: "T-1" });
+    await failEdit(a1.tool);
+    const updated = await a2.tool("update_sale_invoice").handler({ id: 7, data: { notes: "fixed" } });
+    expect(updated.isError).toBeUndefined();
+    const fingerprint = parseToolPayload<SaleInvoiceWritePayload>(updated.content[0]!.text).draft_fingerprint;
+    expect((await a2.tool("confirm_sale_invoice").handler({ id: 7, expected_draft_fingerprint: fingerprint })).isError).toBeUndefined();
+    expect(a2.api.saleInvoices.confirm).toHaveBeenCalledOnce();
+  });
+
+  it("another company's applied edit of its invoice 7 never clears the hold", async () => {
+    const a1 = key("fp-a1", { tax_refnumber: "T-1" });
+    const b = key("fp-b", { tax_refnumber: "T-2" });
+    await failEdit(a1.tool);
+    expect((await b.tool("update_sale_invoice").handler({ id: 7, data: { notes: "other" } })).isError).toBeUndefined();
+    expect((await confirmCategory(a1.tool)).category).toBe("sale_invoice_edit_not_applied");
   });
 });
 
@@ -445,7 +531,7 @@ describe("sale invoice confirm after an edit (GEAR N01, live 2026-12)", () => {
   it("a never-edited draft confirms directly (control)", async () => {
     const { api, tool } = harness([draft(), draft({ status: "CONFIRMED" })]);
     expect(await confirmBody(tool)).toMatchObject({ ok: true, action: "confirmed" });
-    expect(api.saleInvoices.confirm).toHaveBeenCalledExactlyOnceWith(7);
+    expect(api.saleInvoices.confirm).toHaveBeenCalledExactlyOnceWith(7, { beforeSend: expect.any(Function) });
   });
 });
 
@@ -502,19 +588,18 @@ describe("sale invoice confirm hold: scope, admission and release (Astra review 
     expect(api.saleInvoices.confirm).not.toHaveBeenCalled();
   });
 
-  it("F3: a hold released by a read after the confirm was requested refuses that confirm (release time)", async () => {
+  it("F3: a second key not yet identified is refused at admission (fail closed) until its own fresh read", async () => {
     const a = company("fp-a", "EE100000001");
     const a2 = company("fp-a2", "EE100000001");
     await failEdit(a.tool);
     let finishInvalidate!: (value: unknown) => void;
     a.api.saleInvoices.invalidate.mockImplementationOnce(() => new Promise(resolve => { finishInvalidate = resolve; }));
     const invalidating = a.tool("invalidate_sale_invoice").handler({ id: 7 });
-    // a2's admission sees no hold of its own connection; it waits for the lock.
     const confirming = a2.tool("confirm_sale_invoice").handler({ id: 7 });
     await a2.tool("get_sale_invoice").handler({ id: 7 });
     finishInvalidate({ code: 200, messages: [] });
     await invalidating;
-    expect(parseToolPayload<ErrorPayload>((await confirming).content[0]!.text).category).toBe("sale_invoice_edit_unreviewed");
+    expect(parseToolPayload<ErrorPayload>((await confirming).content[0]!.text).category).toBe("sale_invoice_edit_not_applied");
     expect(a2.api.saleInvoices.confirm).not.toHaveBeenCalled();
     expect(await confirmCategory(a2.tool)).toMatchObject({ ok: true, action: "confirmed" });
   });

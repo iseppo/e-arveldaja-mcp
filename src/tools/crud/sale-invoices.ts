@@ -3,6 +3,7 @@ import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import type { CreateSaleInvoiceRequest } from "../../types/mutations.js";
 import type { PlanRecord } from "../../plan-store.js";
 import { withSaleInvoiceLock } from "../../sales/invoice-lock.js";
+import { WriteRefusedBeforeSendError } from "../../mutation-outcome.js";
 import {
   releaseSaleInvoiceHold,
   runTrackedSaleInvoiceEdit,
@@ -12,6 +13,7 @@ import {
   saleInvoiceDraftFingerprint,
   saleInvoiceEditClock,
   saleInvoiceEditScope,
+  saleInvoiceRegisterGuard,
   saleInvoiceHasUnappliedEdit,
 } from "../../sales/invoice-edit-state.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -482,12 +484,16 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
           });
         }
       }
-      // Right before registration, in this ledger's scope.
-      const refusal = saleInvoiceConfirmRefusal(id, await saleInvoiceEditScope(runtime, api), requestedAt, REREAD_DIRECT);
+      // Right before registration, and again right before the request is sent.
+      const scope = await saleInvoiceEditScope(runtime, api);
+      const refusal = saleInvoiceConfirmRefusal(id, scope, requestedAt, REREAD_DIRECT);
       if (refusal) return toolError({ category: refusal.code, error: refusal.message, mutation_occurred: false });
       let result;
-      try { result = await api.saleInvoices.confirm(id); }
-      catch (error) { return uncertainLifecycle("confirm_sale_invoice", "sale_invoice", id, error); }
+      try { result = await api.saleInvoices.confirm(id, { beforeSend: saleInvoiceRegisterGuard(id, scope, requestedAt, REREAD_DIRECT) }); }
+      catch (error) {
+        if (error instanceof WriteRefusedBeforeSendError) return toolError({ category: error.code, error: error.message, mutation_occurred: false });
+        return uncertainLifecycle("confirm_sale_invoice", "sale_invoice", id, error);
+      }
       logAudit({
         tool: "confirm_sale_invoice", action: "CONFIRMED", entity_type: "sale_invoice", entity_id: id,
         summary: `Confirmed sale invoice ${id}`,

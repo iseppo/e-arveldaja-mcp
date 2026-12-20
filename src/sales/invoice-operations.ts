@@ -8,6 +8,7 @@ import {
   saleInvoiceDraftFingerprint,
   saleInvoiceEditClock,
   saleInvoiceEditScope,
+  saleInvoiceRegisterGuard,
   saleInvoiceHasUnappliedEdit,
   type SaleInvoiceEditOutcome,
 } from "./invoice-edit-state.js";
@@ -35,7 +36,7 @@ import { validateSaleInvoiceItemDimensions } from "../account-validation.js";
 import { totalWithAbsoluteDiscount, parseSaleInvoiceItems, prepareSaleInvoiceItemsForHeaderUpdate, saleInvoiceItemTitleErrors, tagNotes, validateUpdateFields } from "../tools/crud/shared.js";
 import { bankRefChange, isSaleInvoiceNotConfirmedError, readBackSaleInvoice, saleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import { logAudit } from "../audit-log.js";
-import { classifyMutationFailure } from "../mutation-outcome.js";
+import { classifyMutationFailure, WriteRefusedBeforeSendError } from "../mutation-outcome.js";
 import { completeDeliveryRequest, deliveryChannelRequired } from "../api/sale-invoices.api.js";
 import {
   saleLedgerScope, matchesSaleEvidence, saleCreateRecoveryFor, saleCreateIntent, heldSaleCreate,
@@ -691,10 +692,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       case "delete": return this.executeSimple("delete", input.id!, () => this.api.saleInvoices.delete(input.id!));
       case "confirm": {
         const editClock = (storedPlan.privatePayload as PlanRecord).edit_clock;
-        const refusal = saleInvoiceConfirmRefusal(input.id!, await saleInvoiceEditScope(this.runtimeSafetyContext, this.api),
-          typeof editClock === "number" ? editClock : 0, REREAD_GUIDED);
+        const scope = await saleInvoiceEditScope(this.runtimeSafetyContext, this.api);
+        const reviewedAt = typeof editClock === "number" ? editClock : 0;
+        const refusal = saleInvoiceConfirmRefusal(input.id!, scope, reviewedAt, REREAD_GUIDED);
         if (refusal) return fail(refusal.code, refusal.message);
-        const outcome = await this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!));
+        const outcome = await this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!,
+          { beforeSend: saleInvoiceRegisterGuard(input.id!, scope, reviewedAt, REREAD_GUIDED) }));
         if (!outcome.ok || outcome.value.mode !== "execute") return outcome;
         // Best-effort reread: only for the reference-change warning.
         const refChange = bankRefChange(confirmSnapshot, (await readBackSaleInvoice(this.api, input.id!)).invoice);
@@ -1067,6 +1070,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   }
 
   private uncertain(action: string, id: number, error: unknown): OperationOutcome<SaleInvoiceOperationResult> {
+    if (error instanceof WriteRefusedBeforeSendError) return fail(error.code, error.message);
     if (classifyMutationFailure(error) !== "indeterminate") throw error;
     logAudit({ tool: "manage_sale_invoice", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice", entity_id: id,
       summary: `Uncertain ${action} of sale invoice ${id}`, details: { action } });

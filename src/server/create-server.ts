@@ -65,6 +65,7 @@ import { createConnectionState } from "../runtime/connection-manager.js";
 import { createAuditLabelResolver, normalizeAuditCompanyName } from "../runtime/audit-label-resolver.js";
 import { buildRuntimeSafetyContext } from "../runtime/runtime-context.js";
 import { createAccountDistributionGuard } from "../equity-journal-policy.js";
+import { recordRejectedSaleInvoiceEdit, saleInvoiceConnectionScope, saleInvoiceEditTarget } from "../sales/invoice-edit-state.js";
 import {
   buildSetupModePayload,
   createSetupModeApiContext,
@@ -389,6 +390,35 @@ export async function createMcpServer(
       "PDF invoice extraction, supplier resolution with business registry lookup, " +
       "and smart booking suggestions based on past invoices.",
   }, { instructions });
+  // MCP validates tool input before any handler runs, so a malformed sale-
+  // invoice edit (e.g. an array where an object is declared) never reaches the
+  // edit tracking in its handler. Strict rejection stays; an edit that names
+  // the active connection (or none) and a clear invoice id is recorded as not
+  // applied, so a confirmation of the old content is refused (Astra review 2).
+  const sdkServer = baseServer as unknown as {
+    validateToolInput?: (tool: unknown, args: unknown, toolName: string) => Promise<unknown>;
+  };
+  const validateToolInput = sdkServer.validateToolInput;
+  if (typeof validateToolInput === "function") {
+    sdkServer.validateToolInput = async (tool, args, toolName) => {
+      try {
+        return await validateToolInput.call(baseServer, tool, args, toolName);
+      } catch (error) {
+        const target = setupMode ? undefined : saleInvoiceEditTarget(toolName, args);
+        const snapshot = target ? captureSnapshot(connectionState, { toolName, isReadOnly: false }) : undefined;
+        if (target && snapshot && !buildConnectionMismatchPayload(target.connection, snapshot.index, connectionNames)) {
+          try {
+            invocationStorage.run(snapshot, () => recordRejectedSaleInvoiceEdit(target.id, saleInvoiceConnectionScope(runtimeSafetyContext)));
+          } catch (recordError) {
+            log("error", `Could not record the rejected sale-invoice edit: ${recordError instanceof Error ? recordError.message : String(recordError)}`);
+          }
+        }
+        throw error;
+      }
+    };
+  } else {
+    log("error", "MCP SDK has no validateToolInput: a sale-invoice edit refused by input validation is not tracked.");
+  }
   // Registration order is a security boundary, not an implementation detail:
   // every tool first receives connection/runtime scoping, then crosses the one
   // public catalog/profile boundary. The optional observation wrapper sits

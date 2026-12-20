@@ -277,6 +277,6 @@ describe("manage_sale_invoice update refused before its operation runs (Astra re
     const fresh = parse(await handler({ mode: "prepare", action: "confirm", id: 5 }));
     const confirmed = await handler({ mode: "execute", action: "confirm", id: 5, plan_handle: fresh.plan_handle });
     expect(confirmed.isError).toBeUndefined();
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(5);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
   });
 });
