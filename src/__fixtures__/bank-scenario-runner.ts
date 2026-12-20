@@ -387,7 +387,18 @@ export class ScenarioRun {
     return ids;
   }
 
-  /** I1 + I3 after the flow: balances explained by held rows; every PROJECT row named. */
+  /** RIK drops the bank reference and IBAN on POST. For I3 alone, link the
+   * created id back to one statement leg by the reference sent on the wire. */
+  private statementCounterpartyIban(id: number): string | undefined {
+    const create = this.world.ledger.mutations.find(m => m.method === "POST" && m.path === "/transactions" && m.created_id === id);
+    const body = create?.body as { accounts_dimensions_id: number; bank_ref_number?: string } | undefined;
+    if (!body?.bank_ref_number) return undefined;
+    const legs = [...this.world.truth.values()].filter(leg => leg.bank.dimensionId === body.accounts_dimensions_id &&
+      (body.bank_ref_number === camtRef(leg) || body.bank_ref_number === `LHVT${leg.id}`));
+    return legs.length === 1 ? legs[0]!.counterparty.iban : undefined;
+  }
+
+  /** I1 + I3 after the flow: balances explained by held rows; every own PROJECT row named. */
   checkLedger(): void {
     const ledger = this.world.ledger;
     const named = this.reconNamedIds();
@@ -395,7 +406,8 @@ export class ScenarioRun {
     const ownIbans = new Set(this.world.banks.map(bank => bank.iban));
     for (const row of project) {
       // Reconcile handles own transfers only: a draft paid to or by a third party waits for invoice matching.
-      if (typeof row.bank_account_no === "string" && !ownIbans.has(row.bank_account_no)) continue;
+      const iban = this.statementCounterpartyIban(row.id);
+      if (iban && !ownIbans.has(iban)) continue;
       if (!named.has(row.id)) this.fail("I3", `PROJECT row ${row.id} (${String(row.date)} ${String(row.amount)} on dim ${String(row.accounts_dimensions_id)}) is left unbooked but the reconcile dry run does not name it`);
     }
     for (const bank of this.world.banks) {

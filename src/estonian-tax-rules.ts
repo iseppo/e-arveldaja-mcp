@@ -2,6 +2,9 @@ import { roundMoney } from "./money.js";
 import { isStrictDate } from "./strict-date.js";
 import { buildLimitedVatGuidance, type LimitedVatGuidance } from "./limited-vat-guidance.js";
 
+/** Statute for limited VAT registration on services from unregistered foreign suppliers. */
+export const LIMITED_REGISTRATION_RULE_CODE = "KMS § 21 lg 1";
+
 // Date-gated Estonian tax reference data + deterministic detectors.
 //
 // This is the "knowledge as data" layer: a single, maintainable source for the
@@ -497,7 +500,7 @@ export const ACCOUNTING_PROCESS_RULES: readonly TaxRuleReference[] = [
  */
 export const LIMITED_TAXPAYER_RULES: readonly TaxRuleReference[] = [
   {
-    code: "KMS § 21 lg 1",
+    code: LIMITED_REGISTRATION_RULE_CODE,
     title: "Piiratud maksukohustuslaseks registreerimine välismaa teenuse saamisel",
     summary:
       "Eestis käibemaksukohustuslasena registreerimata isik, kes saab KMS § 10 lg 5 nimetatud teenuse Eestis registreerimata välismaa ettevõtjalt, peab end registreerima piiratud maksukohustuslaseks alates teenuse saamise päevast. Teenuste puhul piirmäära ei ole; 10 000 € piirmäär kehtib ainult kaupade ühendusesisesele soetamisele (§ 21 lg 2). Erand: ELi väikeettevõtja erikorra tarnija, kelle number lõpeb \"EX\".",

@@ -2163,8 +2163,10 @@ describe("camt import tool", () => {
           expect.objectContaining({
             id: 79,
             match_reasons: ["counterparty_name"],
-            suggested_patch_missing_fields: expect.objectContaining({
-              // Statement-sourced patch values are sandbox-wrapped at output.
+            // The read-only bank reference is never suggested as a patch; it is named
+            // as not kept, sandbox-wrapped like every statement value.
+            suggested_patch_missing_fields: expect.not.objectContaining({ bank_ref_number: expect.anything() }),
+            metadata_not_kept: expect.objectContaining({
               bank_ref_number: expect.stringMatching(/^<<UNTRUSTED_OCR_START:[0-9a-f]+>>\nREF-VOID-1\n/),
             }),
           }),
@@ -2306,8 +2308,10 @@ describe("camt import tool", () => {
             id: 77,
             status: "CONFIRMED",
             match_reasons: expect.arrayContaining(["counterparty_name", "description"]),
-            suggested_patch_missing_fields: expect.objectContaining({
-              // Statement-sourced patch values are sandbox-wrapped at output.
+            // The read-only bank reference is never suggested as a patch; it is named
+            // as not kept, sandbox-wrapped like every statement value.
+            suggested_patch_missing_fields: expect.not.objectContaining({ bank_ref_number: expect.anything() }),
+            metadata_not_kept: expect.objectContaining({
               bank_ref_number: expect.stringMatching(/^<<UNTRUSTED_OCR_START:[0-9a-f]+>>\nREF-VOID-1\n/),
             }),
           }),

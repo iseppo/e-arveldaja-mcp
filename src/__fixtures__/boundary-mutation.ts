@@ -749,6 +749,22 @@ export const CONSTANT_BOUNDARIES = {
     scope: "a cap on one candidate amount (positive values; credit amounts are not fallback candidates); one candidate, the pick among several is by score after this filter",
     harness: "scenario/threshold-probes-receipt-amounts.test.ts",
   },
+  receipt_vat_rate_share_cap: {
+    module: "receipts/amount-adjudication.ts", constant: "MAX_PLAUSIBLE_VAT_RATE", value: 0.27, unit: "ratio",
+    site: "vatCents > restCents * MAX_PLAUSIBLE_VAT_RATE + VAT_RATE_SHARE_SLACK_CENTS",
+    decision: "receipt amounts: a VAT above 27 % (the highest EU standard rate) of the gross minus that VAT, plus 2 cents of rounding slack, belongs to no rate and is never used: the layout, text and merge paths drop it, a final one is vat_above_any_rate_share (vatAboveAnyRateShare; live smoke 2026-12-19, VAT 154.88 read on gross 220.45)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a cap on one VAT against its gross: only larger VATs are outside (the positive side); one receipt's figures, there is no candidate group",
+    harness: "scenario/threshold-probes-receipt-amounts.test.ts",
+  },
+  receipt_vat_rate_share_slack: {
+    module: "receipts/amount-adjudication.ts", constant: "VAT_RATE_SHARE_SLACK_CENTS", value: 2, unit: "cents",
+    site: "vatCents > restCents * MAX_PLAUSIBLE_VAT_RATE + VAT_RATE_SHARE_SLACK_CENTS",
+    decision: "receipt amounts: the VAT-share cap (receipt_vat_rate_share_cap) lets a VAT up to 2 cents above 27 % of the gross minus VAT through, so tiny receipts and summed per-line VAT roundings at 24 % stay plausible",
+    sides: ["positive"], groups: ["single"],
+    scope: "a slack on one VAT against its gross: only larger VATs are outside (the positive side); one receipt's figures, there is no candidate group",
+    harness: "scenario/threshold-probes-receipt-amounts.test.ts",
+  },
   mixed_vat_subtotal: {
     module: "tools/receipt-extraction.ts", constant: "AMOUNT_TRIO_TOLERANCE", definedIn: "receipts/amount-adjudication.ts", value: 0.02, unit: "eur", inputStep: 1,
     site: "readAmountsWithinCents(roundMoney(subtotal + vat), gross, Math.round(AMOUNT_TRIO_TOLERANCE * 100))",
@@ -964,7 +980,8 @@ export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
 
 /** Every detected threshold that is not a registered constant boundary, by constant name. */
 export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
-  // size (52)
+  // size (53)
+  MAX_DOCUMENT_ENTRY_BYTES: "size",
   ARIREGISTER_MAX_BYTES: "size", FAILURE_DETAIL_TEXT_MAX: "size", BINARY_RESPONSE_MAX_BYTES: "size", CACHE_MAX_ENTRIES: "size", CSV_MAX_SIZE_DEFAULT: "size",
   ECB_CACHE_MAX_ENTRIES: "size", ECB_MAX_BODY_BYTES: "size", EMTA_MAX_BODY_BYTES: "size", JOURNAL_TITLE_MAX_LENGTH: "size",
   LHV_PROVISIONAL_ROW_IDS_MAX: "size", LOST_VALUE_MAX_CROPS: "size", LOST_VALUE_MAX_PAGES: "size", LOST_VALUE_OCR_QUEUE_MAX: "size",
@@ -982,10 +999,10 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget", MAX_ATTACHMENT_READS: "budget",
   MAX_MONTH_CANDIDATES: "budget", MAX_POOL_JOURNAL_READS: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   PENDING_DUPLICATE_DETAIL_LIMIT: "budget",
-  // display (10)
+  // display (11)
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
-  PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display",
+  PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display", ZERO_WRITE_HELD_LIST_CHARS: "display",
   // time (7)
   AUDIT_LABEL_FAILURE_RETRY_MS: "time", AUDIT_LOCK_SLOW_WAIT_MS: "time", BUNDLE_LOCK_MAX_WAIT_MS: "time", COMPANY_IDENTITY_RETRY_MS: "time",
   FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time",

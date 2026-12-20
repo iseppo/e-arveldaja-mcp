@@ -1239,9 +1239,9 @@ describe("BaseResource", () => {
       {
         label: "sale invoice deliver",
         make: (c: HttpClient) => new SaleInvoicesApi(c),
-        invoke: (r: unknown) => (r as SaleInvoicesApi).sendEinvoice(5, { send_einvoice: true }),
+        invoke: (r: unknown) => (r as SaleInvoicesApi).sendEinvoice(5, { send_einvoice: true, send_email: false }),
         path: "/sale_invoices/5/deliver", operation: "update", entity: "sale_invoice",
-        body: { send_einvoice: true }, businessKey: "/sale_invoices:5:deliver", caches: ["/sale_invoices", "/journals"],
+        body: { send_einvoice: true, send_email: false }, businessKey: "/sale_invoices:5:deliver", caches: ["/sale_invoices", "/journals"],
       },
       {
         label: "sale invoice confirm",

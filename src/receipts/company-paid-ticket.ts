@@ -1,4 +1,5 @@
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import { salaryPaymentEvidence } from "../banking/salary-payment.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { isValidEeRegistryCode, isValidIban } from "../document-identifiers.js";
 import { RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
@@ -17,6 +18,7 @@ export interface CompanyPaymentEvidence {
 
 export type CompanyPaidTicketDecision =
   | { kind: "company_paid"; evidence: CompanyPaymentEvidence }
+  | { kind: "salary_payment"; transaction_id: number }
   /** Several rows fit: the paying row is not proven. */
   | { kind: "ambiguous"; transaction_ids: number[] }
   /**
@@ -131,6 +133,8 @@ export function companyPaidTicketDecision(input: {
   if (rows.length === 0) return { kind: "no_evidence", reason: "no_bank_row" };
   if (rows.length > 1) return { kind: "ambiguous", transaction_ids: rows.map(row => row.id!).sort((a, b) => a - b) };
   const row = rows[0]!;
+  // Veto after counting, so a payroll conflict cannot turn two candidates into unique proof.
+  if (salaryPaymentEvidence(row).explicitSalary) return { kind: "salary_payment", transaction_id: row.id! };
   // A row naming an identifier printed on this ticket (a bank-link payment's basket number) is this ticket's own.
   if (rowNamesTicket(row, documentTokens)) {
     return { kind: "company_paid", evidence: { transaction_id: row.id!, date: row.date, amount: row.amount } };

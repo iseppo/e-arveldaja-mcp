@@ -82,9 +82,10 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
   it.each(["send", "confirm", "delete", "invalidate"] as const)("classifies lost %s responses", async action => {
     const ops = createSaleInvoiceOperations(makeApi({ [action === "send" ? "sendEinvoice" : action]: vi.fn().mockRejectedValue(new HttpError("lost", "network", "POST", "/confirm")) }), createTestRuntimeSafetyContext());
-    const p = await ops.run({ mode: "prepare", action, id: 5 });
+    const payload = action === "send" ? { payload: { send_einvoice: true } } : {};
+    const p = await ops.run({ mode: "prepare", action, id: 5, ...payload });
     if (!p.ok || p.value.mode !== "prepare") throw Error("missing plan");
-    expect(await ops.run({ mode: "execute", action, id: 5, planHandle: p.value.planHandle })).toMatchObject({ ok: false, error: { retry: "never", mutationMayHaveOccurred: true } });
+    expect(await ops.run({ mode: "execute", action, id: 5, planHandle: p.value.planHandle, ...payload })).toMatchObject({ ok: false, error: { retry: "never", mutationMayHaveOccurred: true } });
   });
 
   const reviewedInvoice = () => ({
@@ -256,6 +257,23 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const executed = await ops.run({ mode: "execute", action: "send", id: 9, planHandle: prepared.value.planHandle, payload: { send_einvoice: true } });
     expect(executed.ok).toBe(true);
     expect(send).toHaveBeenCalledWith(9, expect.objectContaining({ send_einvoice: true }));
+  });
+
+  it("send fills the unselected channel with false and refuses a delivery with no channel (SaleInvoicesDeliveryRequest requires both)", async () => {
+    const send = vi.fn().mockResolvedValue({ delivered: true });
+    const ops = createSaleInvoiceOperations(makeApi({ sendEinvoice: send }), createTestRuntimeSafetyContext());
+    const prepared = await ops.run({ mode: "prepare", action: "send", id: 9, payload: { send_email: true, email_addresses: "a@b.ee" } });
+    if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
+    await ops.run({ mode: "execute", action: "send", id: 9, planHandle: prepared.value.planHandle, payload: { send_email: true, email_addresses: "a@b.ee" } });
+    expect(send).toHaveBeenCalledWith(9, { send_einvoice: false, send_email: true, email_addresses: "a@b.ee" });
+
+    for (const payload of [undefined, {}, { send_einvoice: false, send_email: false }]) {
+      const refused = await ops.run({ mode: "prepare", action: "send", id: 9, ...(payload ? { payload } : {}) });
+      expect(refused).toMatchObject({ ok: false, error: { code: "delivery_channel_required" } });
+    }
+    const stringFlag = await ops.run({ mode: "prepare", action: "send", id: 9, payload: { send_email: "true" } as never });
+    expect(stringFlag).toMatchObject({ ok: false, error: { code: "delivery_channel_required", message: expect.stringContaining('send_email is "true", not true or false.') } });
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it("a plan_handle is consume-once — replaying it fails the second execute", async () => {

@@ -2,9 +2,9 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 42641,
-    "descriptionsBytes": 5395,
-    "inputSchemasBytes": 32614,
+    "toolsListBytes": 42770,
+    "descriptionsBytes": 5596,
+    "inputSchemasBytes": 32542,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10037
@@ -1406,7 +1406,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Apply any missing CAMT metadata onto the kept older transaction and then delete the newly imported duplicate PROJECT transaction.",
+      "description": "Apply any missing CAMT metadata (reference number, counterparty name, description) onto the kept older transaction and then delete the newly imported duplicate PROJECT transaction. The bank reference and counterparty IBAN are read-only in the API and cannot be copied: metadata_not_kept names what the deleted row carried of them.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1430,12 +1430,6 @@
             "description": "Optional CAMT metadata to fill only if the kept transaction still lacks those values",
             "properties": {
               "bank_account_name": {
-                "type": "string"
-              },
-              "bank_account_no": {
-                "type": "string"
-              },
-              "bank_ref_number": {
                 "type": "string"
               },
               "description": {

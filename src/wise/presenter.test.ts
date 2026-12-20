@@ -133,7 +133,7 @@ describe("renderWiseImportCompact", () => {
     const { summary } = renderWiseImportCompact({ data: makeData(500) });
     expect(summary.samples).toHaveLength(3);
     expect(summary.plan_handle).toBe("PLAN-HANDLE-XYZ");
-    expect(summary.totals?.out_total).toBe(roundMoney(Array.from({ length: 500 }, (_, i) => 10 + i).reduce((a, b) => a + b, 0)));
+    expect(summary.totals?.outgoing_eur).toBe(roundMoney(Array.from({ length: 500 }, (_, i) => 10 + i).reduce((a, b) => a + b, 0)));
     expect(summary.counts?.would_create).toBe(500);
     // Free-form CSV fields are OCR-sandbox-wrapped in the samples.
     const sample = summary.samples?.[0] as Record<string, unknown>;
@@ -336,37 +336,49 @@ describe("renderWiseImportCompact — totals currency", () => {
     };
   }
 
-  it("labels in_total / out_total when every summed row shares a currency", () => {
+  it("labels the totals with currency, direction and scope (like the CAMT preview)", () => {
     const { summary } = renderWiseImportCompact({ data: makeData(3) });
-    expect(summary.totals?.currency).toBe("EUR");
-    expect((summary.warnings ?? []).some(w => w.code === "mixed_currency_totals")).toBe(false);
+    expect(summary.totals).toEqual({
+      incoming_eur: expect.any(Number),
+      outgoing_eur: expect.any(Number),
+      display: expect.stringMatching(/^Rows this import would create \(skipped rows not included\): money in [\d.]+ EUR, money out [\d.]+ EUR$/),
+    });
+    expect(summary.totals).not.toHaveProperty("out_total");
   });
 
   // 100 USD + 50 EUR used to render as an unlabelled in_total of 150 on the
   // approval card. The ledger is unaffected, but this is the figure the operator
   // approves against.
-  it("does not label a total that adds up more than one currency, and says so", () => {
+  it("keeps a total per currency instead of adding currencies together", () => {
     const data = makeData(2);
-    const mixed = { ...data, created: [...data.created, foreignCreated(99)] };
+    const usd = foreignCreated(99);
+    const mixed = { ...data, created: [...data.created, usd] };
     const { summary } = renderWiseImportCompact({ data: mixed });
+    const eurOnly = renderWiseImportCompact({ data }).summary;
 
-    // The totals stay on the card, only unlabelled (`totals?.currency` alone
-    // would also pass if the totals vanished).
-    expect(summary.totals).toEqual({ in_total: expect.any(Number), out_total: expect.any(Number) });
-    expect(summary.totals).not.toHaveProperty("currency");
-    const warning = (summary.warnings ?? []).find(w => w.code === "mixed_currency_totals");
-    expect(warning).toBeDefined();
-    expect(warning!.message).toContain("EUR");
-    expect(warning!.message).toContain("USD");
+    const usdKey = `${usd.source_direction === "IN" ? "incoming" : "outgoing"}_usd`;
+    expect(summary.totals?.[usdKey]).toBe(usd.amount);
+    expect(summary.totals?.outgoing_eur).toBe(eurOnly.totals?.outgoing_eur);
+    expect(summary.totals?.incoming_eur).toBe(eurOnly.totals?.incoming_eur);
+    expect(String(summary.totals?.display)).toMatch(/ EUR; money in [\d.]+ USD, money out [\d.]+ USD$/);
   });
 });
 
-describe("renderWiseImportCompact — fee rows vote on the totals currency", () => {
+describe("renderWiseImportCompact — sample direction in words", () => {
+  it("says money in / money out instead of a bare D/C type", () => {
+    const { summary } = renderWiseImportCompact({ data: makeData(1) });
+    const sample = summary.samples?.[0] as Record<string, unknown>;
+    expect(sample.direction).toBe("money out");
+    expect(sample).not.toHaveProperty("type");
+    expect(sample).not.toHaveProperty("source_direction");
+  });
+});
+
+describe("renderWiseImportCompact — fee rows count in their own currency", () => {
   // Fee entries are synthesised: they carry no source_row to read a currency
-  // from, yet source_direction "OUT" puts them in out_total. Without their own
-  // booked_currency they were summed silently, unable to change the label or
-  // trigger the mixed warning.
-  it("counts a fee row booked in another currency as a currency disagreement", () => {
+  // from, yet source_direction "OUT" puts them in the outgoing sum. Without their
+  // own booked_currency they were summed silently into another currency.
+  it("puts a fee row booked in another currency under that currency", () => {
     const data = makeData(2);
     const feeEntry: WiseCreatedEntry = {
       wise_id: "FEE:WISE-0",
@@ -382,11 +394,9 @@ describe("renderWiseImportCompact — fee rows vote on the totals currency", () 
       data: { ...data, created: [...data.created, feeEntry] },
     });
 
-    expect(summary.totals).toEqual({ in_total: expect.any(Number), out_total: expect.any(Number) });
-    expect(summary.totals).not.toHaveProperty("currency");
-    const warning = (summary.warnings ?? []).find(w => w.code === "mixed_currency_totals");
-    expect(warning).toBeDefined();
-    expect(warning!.message).toContain("USD");
+    expect(summary.totals?.outgoing_usd).toBe(1.5);
+    expect(summary.totals?.incoming_usd).toBe(0);
+    expect(summary.totals?.outgoing_eur).toBe(renderWiseImportCompact({ data }).summary.totals?.outgoing_eur);
   });
 });
 

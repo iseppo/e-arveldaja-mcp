@@ -92,9 +92,31 @@ export interface ExplicitAmountSnapshot {
 /** Tolerance for net + VAT = gross, shared with the reconcilers (D3). */
 export const AMOUNT_TRIO_TOLERANCE = 0.02;
 
-/** A VAT of the wrong sign, or larger than the gross, cannot belong to that gross. */
+/**
+ * The highest standard VAT rate in the EU (Hungary, 27 %), above Estonia's 24 %
+ * (and every earlier Estonian rate), as a fraction of the net. A VAT above this
+ * rate of the rest of the gross (above 27/127 ≈ 21 % of the gross; Estonian
+ * 24 % is 24/124 ≈ 19 %) belongs to no rate: it is a misread figure, such as an
+ * item price bound to a VAT column heading.
+ */
+export const MAX_PLAUSIBLE_VAT_RATE = 0.27;
+
+/** Rounding slack of that cap, in cents: a 0.09 receipt with VAT 0.02, per-line VAT roundings summed. */
+export const VAT_RATE_SHARE_SLACK_CENTS = 2;
+
+/**
+ * The VAT is more than any VAT rate of the rest of the gross, beyond the
+ * rounding slack; decided in whole cents, same-signed amounts compared by size.
+ */
+export function vatAboveAnyRateShare(vat: number, gross: number): boolean {
+  const vatCents = Math.round(Math.abs(vat) * 100);
+  const restCents = Math.round(Math.abs(gross) * 100) - vatCents;
+  return vatCents > restCents * MAX_PLAUSIBLE_VAT_RATE + VAT_RATE_SHARE_SLACK_CENTS;
+}
+
+/** A VAT of the wrong sign, larger than the gross, or above any rate's share of it cannot belong to that gross. */
 function isVatImplausibleAgainstGross(vat: number, gross: number): boolean {
-  return gross >= 0 ? (vat < 0 || vat > gross) : (vat > 0 || vat < gross);
+  return (gross >= 0 ? (vat < 0 || vat > gross) : (vat > 0 || vat < gross)) || vatAboveAnyRateShare(vat, gross);
 }
 
 /**

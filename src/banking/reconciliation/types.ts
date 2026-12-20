@@ -194,7 +194,8 @@ export interface SuggestMatchRow {
 /** Compact-only aggregates for the guided surface. The FULL envelope ignores
  * these, so standard/full output stays byte-identical. */
 export interface ReconciliationSuggestCompact {
-  matchedTotalsByCurrency: Record<string, number>;
+  /** Each matched row's amount, currency and direction (money in: a payment for a sale invoice). */
+  matchedTotals: Array<{ currency: string; direction: "incoming" | "outgoing"; amount: number }>;
   accountLabels: string[];
   dateFrom?: string;
   dateTo?: string;

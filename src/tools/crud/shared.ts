@@ -408,14 +408,15 @@ export function invoiceListFilterParams(opts: { dateLabel: string; clientLabel: 
   };
 }
 
-// bank_ref_number is read-only upstream: a PATCH reports success without
-// storing it, so a caller-supplied value is refused rather than "updated".
+// bank_ref_number and bank_account_no are readOnly in the OpenAPI Transactions
+// schema: a PATCH answers 200 without storing them (live 2026-12-15, null
+// readback), so a caller-supplied value is refused rather than "updated".
 const TRANSACTION_METADATA_FIELDS = new Set([
   "bank_account_name",
-  "bank_account_no",
   "description",
   "ref_number",
 ]);
+const TRANSACTION_READ_ONLY_FIELDS = new Set(["bank_ref_number", "bank_account_no"]);
 
 export function validateTransactionUpdateData(data: Record<string, unknown>): string[] {
   const fields = Object.keys(data);
@@ -427,9 +428,9 @@ export function validateTransactionUpdateData(data: Record<string, unknown>): st
   }
 
   for (const field of fields) {
-    if (field === "bank_ref_number") {
+    if (TRANSACTION_READ_ONLY_FIELDS.has(field)) {
       errors.push(
-        `Field "bank_ref_number" is read-only in the e-arveldaja API (a PATCH reports success without storing it), so update_transaction cannot change it. Allowed fields: ${allowedFields}.`
+        `Field "${field}" is read-only in the e-arveldaja API (a PATCH reports success without storing it), so update_transaction cannot change it. Allowed fields: ${allowedFields}.`
       );
       continue;
     }

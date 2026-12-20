@@ -144,8 +144,9 @@ describe("T5 historical purchase VAT review", () => {
       date, cl_currencies_id: "EUR", accounts_dimensions_id: 100, bank_account_name: "New supplier", description: "Service" }, "DBIT");
     const api = createAccountingWorkflowApi({ allowWrites: true, transactionRows: [transaction], transactionDetails: { 42: transaction },
       accountDimensions: [{ id: 100, accounts_id: 1020, is_deleted: false }],
-      accounts: [{ id: 5000, name_est: "Kulud", account_type_est: "Kulud" }],
-      purchaseArticles: [{ id: 501, accounts_id: 5000, name_est: "Service", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+      accounts: [{ id: 5000, name_est: "Kulud", account_type_est: "Kulud" }, { id: 1510, name_est: "Sisendkäibemaks", account_type_est: "Varad" }],
+      // Named so the bank_fees default resolves it: a row with neither article nor account is never created.
+      purchaseArticles: [{ id: 501, accounts_id: 5000, name_est: "Bank fee", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
     });
     const resolveSupplier = vi.spyOn(classificationResolution, "resolveSupplierFromTransaction").mockImplementation(async (_api, _clients, _tx, execute) => {
       if (execute) await api.clients.create({ name: "New supplier" });

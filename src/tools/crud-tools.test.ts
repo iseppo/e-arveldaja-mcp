@@ -242,6 +242,7 @@ describe("M21 create_purchase_invoice non-VAT boundary", () => {
     const getVatInfo = vi.fn().mockResolvedValue({ vat_number: null });
     const getPurchaseArticles = vi.fn().mockResolvedValue([{
       id: 45,
+      accounts_id: 5000,
       name_est: "Sisendkäibemaks",
       name_eng: "Input VAT",
       vat_accounts_id: 1510,
@@ -258,7 +259,7 @@ describe("M21 create_purchase_invoice non-VAT boundary", () => {
           name_est: "Sisendkäibemaks",
           allows_dimensions: false,
           is_valid: true,
-        }]),
+        }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -304,7 +305,7 @@ describe("M21 create_purchase_invoice non-VAT boundary", () => {
 
   it("M21 accepts the same deductible input for a live VAT-registered company", async () => {
     const getVatInfo = vi.fn().mockResolvedValue({ vat_number: "EE123456789" });
-    const getPurchaseArticles = vi.fn().mockResolvedValue([]);
+    const getPurchaseArticles = vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "Kulu", name_eng: "Cost" }]);
     const createAndSetTotals = vi.fn().mockResolvedValue({ id: 72 });
     const { handler } = getCrudToolHarness("create_purchase_invoice", {
       readonly: {
@@ -315,7 +316,7 @@ describe("M21 create_purchase_invoice non-VAT boundary", () => {
           name_est: "Sisendkäibemaks",
           allows_dimensions: false,
           is_valid: true,
-        }]),
+        }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -1995,6 +1996,21 @@ describe("update_transaction", () => {
     expect(api.transactions.update).not.toHaveBeenCalled();
   });
 
+  it("refuses bank_account_no: readOnly in the spec, a PATCH answers 200 with a null readback (live 2026-12-15)", async () => {
+    const { api, handler } = getCrudToolHarness("update_transaction");
+
+    const result = await handler({
+      id: 1,
+      data: '{"bank_account_no":"EE382200221020145685","description":"x"}',
+    }) as { isError?: boolean; content: Array<{ text: string }> };
+
+    expect(result.isError).toBe(true);
+    const payload = parseMcpResponse(result.content[0]!.text) as { error: string; details: string[] };
+    expect(payload.error).toBe("Transaction metadata validation failed");
+    expect(payload.details.join(" ")).toMatch(/"bank_account_no" is read-only/);
+    expect(api.transactions.update).not.toHaveBeenCalled();
+  });
+
   it("allows safe metadata enrichment fields", async () => {
     const { api, handler } = getCrudToolHarness("update_transaction", {
       transactions: {
@@ -2019,6 +2035,22 @@ describe("update_transaction", () => {
       id: 1,
       raw: { code: 1, messages: ["ok"] },
     });
+  });
+});
+
+describe("send_sale_invoice delivery body", () => {
+  it("sends both channel flags, the unselected one false, and refuses a send with no channel before any request", async () => {
+    const sendEinvoice = vi.fn().mockResolvedValue({ code: 0, messages: [] });
+    const { handler } = getCrudToolHarness("send_sale_invoice", { saleInvoices: { sendEinvoice } });
+    await handler({ id: 5, send_einvoice: true });
+    expect(sendEinvoice).toHaveBeenCalledWith(5, { send_einvoice: true, send_email: false });
+
+    for (const args of [{ id: 5 }, { id: 5, send_einvoice: false, send_email: false }]) {
+      const result = await handler(args) as { isError?: boolean; content: Array<{ text: string }> };
+      expect(result.isError).toBe(true);
+      expect(parseMcpResponse(result.content[0]!.text)).toMatchObject({ category: "delivery_channel_required" });
+    }
+    expect(sendEinvoice).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -2658,7 +2690,7 @@ describe("H04 confirmed accounting record update boundaries", () => {
   it("H04 draft purchase invoice forwards journal date and caller items exactly", async () => {
     const patch = {
       journal_date: "2026-07-15",
-      items: [{ custom_title: "Hosting", cl_purchase_articles_id: 66, total_net_price: 10, amount: 2, cl_fringe_benefits_id: 1, vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+      items: [{ custom_title: "Hosting", cl_purchase_articles_id: 66, purchase_accounts_id: 7910, total_net_price: 10, amount: 2, cl_fringe_benefits_id: 1, vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
     };
     const { api, handler } = getCrudToolHarness("update_purchase_invoice", {
       readonly: purchaseUpdateReadonly(),
@@ -3161,8 +3193,8 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     const { handler } = getCrudToolHarness("create_purchase_invoice", {
       readonly: {
         getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
-        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
-        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }]),
+        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
+        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -3219,8 +3251,8 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     const { handler } = getCrudToolHarness("create_purchase_invoice", {
       readonly: {
         getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
-        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
-        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }]),
+        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
+        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -3245,8 +3277,8 @@ describe("D01 external-text stripping at CRUD write boundaries", () => {
     const { handler } = getCrudToolHarness("create_purchase_invoice", {
       readonly: {
         getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
-        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
-        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }]),
+        getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
+        getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }, { id: 5000, name_est: "Kulu", allows_dimensions: false, is_valid: true }]),
         getAccountDimensions: vi.fn().mockResolvedValue([]),
       },
       purchaseInvoices: { createAndSetTotals },
@@ -4727,7 +4759,7 @@ describe("M1 update_transaction preserves importer markers", () => {
     const marker = camtStored().description.split("\n").pop()!;
     expect(reimportIds(applied(camtStored(), { description: `Invoice 5 (paid)\n${marker}`, bank_ref_number: "BREF-1" }))).toEqual([]);
     for (const data of [
-      { description: "Invoice 5 (paid)" }, { description: null }, { ref_number: "RF18" }, { bank_account_name: "Other" }, { bank_account_no: "EE382200221020145685" },
+      { description: "Invoice 5 (paid)" }, { description: null }, { ref_number: "RF18" }, { bank_account_name: "Other" },
     ]) {
       const { handler, update } = harness(camtStored());
       const result = await handler({ id: 9, data }) as { isError?: boolean; content: Array<{ text: string }> };

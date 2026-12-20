@@ -3,7 +3,7 @@ import { ambiguousInvoiceMessage } from "./invoice-presentation.js";
 import { buildBatchExecutionContract, type BatchExecutionContract } from "../batch-execution.js";
 import { buildWorkflowEnvelope, type WorkflowEnvelope } from "../workflow-response.js";
 import { toolError } from "../tool-error.js";
-import { roundMoney } from "../money.js";
+import { directionTotals } from "../money.js";
 import { cappedWarnings, compactImportStatus, createOperationSummary, type OperationSummaryV1 } from "../operation-summary.js";
 import type { CompactReviewItem, CompactWarning, OperationFailure } from "../operation-outcome.js";
 import {
@@ -843,27 +843,18 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
       : data.interAccountResults.filter(result => result.status === "already_journalized" && !autoMatchedIds.has(result.wise_id)).length,
     invoice_currency_fixes: data.invoiceFixCandidates.length,
   };
-  // A Wise statement can hold rows booked in different currencies, and these are
-  // plain sums of `amount` — 100 USD + 50 EUR became an unlabelled 150 on the
-  // approval card. Label the total when every summed row agrees, and say so
-  // plainly when they do not; the ledger is unaffected either way, but this is
-  // the figure the operator approves against.
-  // Fee rows are synthesised and carry no source_row, but they DO land in
-  // outEntries and in out_total — so they must vote, or a fee booked in a
-  // currency no statement row uses would be added to the total without being
-  // able to change the label or trigger the warning.
-  const totalCurrencies = new Set(
-    [...inEntries, ...outEntries]
-      .map(entry => entry.booked_currency
-        ?? (entry.source_row ? bookedCurrencyForWiseRow(entry.source_row) : undefined))
-      .filter((currency): currency is string => currency !== undefined && currency.length > 0),
+  // Totals per booked currency and direction, like the CAMT preview: 100 USD +
+  // 50 EUR used to sum to an unlabelled 150. Fee rows are synthesised and carry
+  // no source_row, but they land in the outgoing sum, so their own
+  // booked_currency counts.
+  const totals = directionTotals(
+    [...inEntries, ...outEntries].map(entry => ({
+      currency: entry.booked_currency ?? (entry.source_row ? bookedCurrencyForWiseRow(entry.source_row) : undefined),
+      direction: entry.source_direction === "IN" ? "incoming" : "outgoing",
+      amount: entry.amount,
+    })),
+    `${dryRun ? "Rows this import would create" : "Rows this import created"} (skipped rows not included)`,
   );
-  const totalsCurrency = totalCurrencies.size === 1 ? [...totalCurrencies][0]! : undefined;
-  const totals: Record<string, number | string> = {
-    in_total: roundMoney(inEntries.reduce((sum, entry) => sum + entry.amount, 0)),
-    out_total: roundMoney(outEntries.reduce((sum, entry) => sum + entry.amount, 0)),
-    ...(totalsCurrency !== undefined ? { currency: totalsCurrency } : {}),
-  };
 
   // Ownership transfers that could not be auto-verified surface as warnings —
   // never dropped from the lean surface. Rows held for their counterpart
@@ -950,12 +941,6 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
   for (const code of ["wise_untagged_ledger_unique", "wise_transfer_journal_unique_legacy"] as const) {
     warnings.push(...cappedWarnings(code, autoMatched.filter(entry => entry.auto_match.code === code).map(autoMatchWarning), autoMatchMoreHint));
   }
-  if (totalCurrencies.size > 1) {
-    warnings.push({
-      code: "mixed_currency_totals",
-      message: `in_total / out_total add up rows booked in ${[...totalCurrencies].sort().join(", ")}, so they are not a single-currency figure; read the per-row amounts before approving.`,
-    });
-  }
 
   // A stopped import has at most one uncertain write. Keep it ahead of
   // ordinary failures even when the response budget trims the blocker list.
@@ -971,8 +956,8 @@ export function renderWiseImportCompact(input: WiseCompactInput): WiseImportComp
     ...(row.source_row ? { currency: bookedCurrencyForWiseRow(row.source_row) } : {}),
     // A non-EUR row: the frozen ECB rate and the EUR amount it books.
     ...(row.eur_amount !== undefined ? { currency_rate: row.currency_rate, eur_amount: row.eur_amount } : {}),
-    type: row.type,
-    source_direction: row.source_direction,
+    // In words: a bare `type: "D"` reads as a ledger debit (money out), but D is money in.
+    direction: row.source_direction === "IN" ? "money in" : "money out",
     // Free-form CSV fields are OCR-sandbox-wrapped at this output layer; identity
     // and dedup operate on the raw row upstream, so wrapping here is safe.
     ...(row.source_row

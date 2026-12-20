@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import * as purchaseVatDefaults from "./purchase-vat-defaults.js";
 import type { PurchaseInvoiceItem } from "../types/api.js";
 
@@ -561,5 +561,58 @@ describe("GitHub #63: the non-deductible VAT form for non-VAT companies", () => 
       const item = { custom_title: "Internet", purchase_accounts_id: 5230, total_net_price: 100, vat_rate_dropdown: "24" };
       expect(applyPurchaseVatDefaults([], item, true, { allowNonDeductible: true })).toEqual(applyPurchaseVatDefaults([], item, true));
     });
+  });
+});
+
+describe("applyPurchaseVatDefaultsAndValidateDimensions: an item without purchase_accounts_id", () => {
+  // purchase_accounts_id is readOnly in the OpenAPI PurchaseInvoicesItems schema: RIK derives an omitted one
+  // from the article, and the exact post-create read-back would then leave the draft behind.
+  const api = (accounts: unknown[], dimensions: unknown[] = []) => ({
+    readonly: {
+      getAccounts: vi.fn().mockResolvedValue(accounts),
+      getAccountDimensions: vi.fn().mockResolvedValue(dimensions),
+    },
+  }) as never;
+  const item = { cl_purchase_articles_id: 15, custom_title: "Licence", total_net_price: 100, vat_rate_dropdown: "24" };
+
+  it("takes the article's account and dimension before the write, and the chart checks see them", async () => {
+    const { items, dimErrors } = await purchaseVatDefaults.applyPurchaseVatDefaultsAndValidateDimensions(
+      api([{ id: 1940, allows_dimensions: true, is_valid: true }, { id: 1510, allows_dimensions: false, is_valid: true }],
+        [{ id: 23393, accounts_id: 1940, is_deleted: false }, { id: 23394, accounts_id: 1940, is_deleted: false }]),
+      [{ id: 15, accounts_id: 1940, dimensions__id: 23393, level: 2, name_est: "Litsentsid", name_eng: "Licences", cl_account_groups: [], vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+      [item], true);
+    expect(dimErrors).toEqual([]);
+    expect(items[0]).toMatchObject({ purchase_accounts_id: 1940, purchase_accounts_dimensions_id: 23393 });
+  });
+
+  it("refuses when the article gives no account (unknown article or none on it), so nothing is created", async () => {
+    for (const articles of [[], [{ id: 15, level: 2, name_est: "X", name_eng: "X", cl_account_groups: [] }]]) {
+      const { items, dimErrors } = await purchaseVatDefaults.applyPurchaseVatDefaultsAndValidateDimensions(
+        api([{ id: 1510, allows_dimensions: false, is_valid: true }]), articles, [item], true);
+      expect(dimErrors).toEqual([expect.stringMatching(/^Item 1 has no purchase_accounts_id/)]);
+      expect(items[0]).not.toHaveProperty("purchase_accounts_id");
+    }
+  });
+
+  it("keeps an explicit account and dimension", async () => {
+    const { items, dimErrors } = await purchaseVatDefaults.applyPurchaseVatDefaultsAndValidateDimensions(
+      api([{ id: 5230, allows_dimensions: false, is_valid: true }, { id: 1510, allows_dimensions: false, is_valid: true }]),
+      [{ id: 15, accounts_id: 1940, dimensions__id: 23393, level: 2, name_est: "X", name_eng: "X", cl_account_groups: [] }],
+      [{ ...item, purchase_accounts_id: 5230 }], true);
+    expect(dimErrors).toEqual([]);
+    expect(items[0]).toMatchObject({ purchase_accounts_id: 5230 });
+    expect(items[0]).not.toHaveProperty("purchase_accounts_dimensions_id");
+  });
+
+  it("gives an item on the article's own account the article's dimension, and keeps an explicit one", async () => {
+    const chart = api([{ id: 1940, allows_dimensions: true, is_valid: true }, { id: 1510, allows_dimensions: false, is_valid: true }],
+      [{ id: 23393, accounts_id: 1940, is_deleted: false }, { id: 23394, accounts_id: 1940, is_deleted: false }]);
+    const articles = [{ id: 15, accounts_id: 1940, dimensions__id: 23393, level: 2, name_est: "X", name_eng: "X", cl_account_groups: [], vat_accounts_id: 1510, cl_vat_articles_id: 1 }];
+    const filled = await purchaseVatDefaults.applyPurchaseVatDefaultsAndValidateDimensions(chart, articles, [{ ...item, purchase_accounts_id: 1940 }], true);
+    expect(filled.dimErrors).toEqual([]);
+    expect(filled.items[0]).toMatchObject({ purchase_accounts_id: 1940, purchase_accounts_dimensions_id: 23393 });
+    const kept = await purchaseVatDefaults.applyPurchaseVatDefaultsAndValidateDimensions(chart, articles,
+      [{ ...item, purchase_accounts_id: 1940, purchase_accounts_dimensions_id: 23394 }], true);
+    expect(kept.items[0]).toMatchObject({ purchase_accounts_dimensions_id: 23394 });
   });
 });

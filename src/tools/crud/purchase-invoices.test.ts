@@ -35,8 +35,11 @@ function harness(rows: Array<Partial<PurchaseInvoice>>, draft?: Partial<Purchase
     purchaseInvoices,
     readonly: {
       getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }),
-      getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
-      getAccounts: vi.fn().mockResolvedValue([{ id: 1510, name_est: "X", allows_dimensions: false, is_valid: true }]),
+      getPurchaseArticles: vi.fn().mockResolvedValue([{ id: 45, accounts_id: 5000, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1, vat_rate_dropdown: "24" }]),
+      getAccounts: vi.fn().mockResolvedValue([
+        { id: 1510, name_est: "X", allows_dimensions: false, is_valid: true },
+        { id: 5000, name_est: "Kulu", account_type_est: "Kulud", allows_dimensions: false, is_valid: true },
+      ]),
       getAccountDimensions: vi.fn().mockResolvedValue([]),
     },
   };
@@ -77,6 +80,19 @@ it("create_purchase_invoice refuses an unsupported reverse-charge option before 
     items: [{ cl_purchase_articles_id: 45, custom_title: "Service", total_net_price: 193.55, vat_rate_dropdown: "0", reversed_vat_id: 99 }] })))
     .rejects.toThrow(/reversed_vat_id" must be a reverse-charge option 1-9/);
   expect(w.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
+});
+
+it("create_purchase_invoice sends the article's account for an item without one, and refuses an article without an account before any write", async () => {
+  const w = harness([]);
+  await w.create(createArgs());
+  expect((w.api.purchaseInvoices.createAndSetTotals.mock.calls[0] as unknown[])[0]).toMatchObject({ items: [{ cl_purchase_articles_id: 45, purchase_accounts_id: 5000 }] });
+
+  const refused = harness([]);
+  refused.api.readonly.getPurchaseArticles.mockResolvedValue([{ id: 45, name_est: "X", name_eng: "X", vat_accounts_id: 1510, cl_vat_articles_id: 1 }]);
+  const result = await refused.create(createArgs());
+  expect(result.isError).toBe(true);
+  expect(parseToolPayload<{ details: string[] }>(result.content[0]!.text).details).toEqual([expect.stringMatching(/^Item 1 has no purchase_accounts_id/)]);
+  expect(refused.api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
 });
 
 describe("create_purchase_invoice duplicate guard (Astra D2)", () => {

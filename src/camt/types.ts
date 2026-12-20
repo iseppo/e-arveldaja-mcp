@@ -190,7 +190,10 @@ export interface CamtPossibleDuplicateMatch {
   ref_number?: string | null;
   match_reasons: string[];
   /** The statement values for the existing row's empty fields (duplicate-identity.ts possibleDuplicateMatches). */
-  suggested_patch_missing_fields: Partial<Pick<Transaction, "bank_ref_number" | "ref_number" | "bank_account_no" | "bank_account_name" | "description">>;
+  suggested_patch_missing_fields: Partial<Pick<Transaction, "ref_number" | "bank_account_name" | "description">>;
+  /** Statement bank reference / IBAN the existing row lacks. Both fields are readOnly in the API, so the
+   * cleanup cannot copy them: deleting the new row loses them (shown so the owner decides knowingly). */
+  metadata_not_kept?: Partial<Pick<Transaction, "bank_ref_number" | "bank_account_no">>;
 }
 
 // --- Client resolution / create payload --------------------------------------

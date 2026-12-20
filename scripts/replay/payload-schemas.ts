@@ -192,9 +192,8 @@ const CamtSkippedRowSchema = z.strictObject({
   reconciliation: CamtDayReconciliationNoteSchema.optional(),
 });
 
+// bank_ref_number / bank_account_no are read-only in the API: never a patch, only metadata_not_kept.
 const PartialTransactionSchema = z.strictObject({
-  bank_ref_number: z.string().nullable().optional(),
-  bank_account_no: z.string().nullable().optional(),
   bank_account_name: z.string().nullable().optional(),
   ref_number: z.string().nullable().optional(),
   description: z.string().nullable().optional(),
@@ -205,6 +204,7 @@ const CamtPossibleDuplicateMatchPayloadSchema = z.strictObject({
   id: z.number(),
   match_reasons: z.array(z.string()),
   suggested_patch_missing_fields: PartialTransactionSchema,
+  metadata_not_kept: z.strictObject({ bank_ref_number: z.string().nullable().optional(), bank_account_no: z.string().nullable().optional() }).optional(),
   counterparty: z.string().optional(),
   description: z.string().optional(),
   ref_number: z.string().optional(),

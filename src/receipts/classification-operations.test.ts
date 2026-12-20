@@ -80,7 +80,7 @@ const ACCOUNTS = [{
   id: 5230,
   name_est: "Bank fees",
   account_type_est: "Kulud",
-}];
+}, { id: 1510, name_est: "Sisendkäibemaks", account_type_est: "Varad" }];
 
 describe("classification operations — analyzeUnmatched", () => {
   it("returns RAW (unwrapped) groups with category counts", async () => {
@@ -264,6 +264,12 @@ const SAAS_ACCOUNTS = [{
   name_eng: "Software expense",
   account_type_est: "Kulud",
   account_type_eng: "Expenses",
+}, {
+  id: 1510,
+  name_est: "Sisendkäibemaks",
+  name_eng: "Input VAT",
+  account_type_est: "Varad",
+  account_type_eng: "Assets",
 }];
 
 function saasGroup(overrides: Record<string, unknown> = {}) {
@@ -1148,11 +1154,53 @@ describe("classification operations — guided compact round trip", () => {
   });
 });
 
+describe("classification operations — an article on a dimensioned account", () => {
+  // The default suggestion takes the account from the article (keyword match)
+  // but never its dimension; RIK rejects (409) or the read-back discards the
+  // draft when a dimensioned account goes without one.
+  const feeTx = withSignedCamtMarker({ ...BANK_FEE_TX, clients_id: 9, cl_currencies_id: "EUR", description: "Bank monthly fee" }, "DBIT");
+  const group = () => ({ category: "bank_fees", apply_mode: "purchase_invoice", normalized_counterparty: "lhv bank", display_counterparty: "LHV Bank",
+    recurring: false, similar_amounts: false, total_amount: 15, suggested_booking: { purchase_article_id: 501, liability_account_id: 2310, reason: "Bank fee" },
+    reasons: ["keyword"], transactions: [feeTx] });
+  function setup(article: Record<string, unknown>) {
+    return makeOperations({ allowWrites: true,
+      transactionRows: [feeTx],
+      transactionDetails: { 1: feeTx },
+      clientRows: [{ ...SAAS_CLIENT, id: 9, name: "LHV Bank", cl_code_country: "EE" }],
+      purchaseArticles: [{ ...PURCHASE_ARTICLES[0], ...article }],
+      accounts: ACCOUNTS.map(account => account.id === 5230 ? { ...account, allows_dimensions: true } : account),
+      // Two dimensions on 5230: only the article can say which one.
+      accountDimensions: [{ id: 100, accounts_id: 1020, is_deleted: false }, { id: 23393, accounts_id: 5230, is_deleted: false }, { id: 23394, accounts_id: 5230, is_deleted: false }],
+    });
+  }
+
+  it("books the article's account with the article's dimension", async () => {
+    const { operations, api } = setup({ dimensions__id: 23393 });
+    const handle = await dryRunHandle(operations, [group()]);
+    const result = await operations.applyClassifications({ classificationsJson: { groups: [group()] }, execute: true, planHandle: handle });
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.results[0]!.status).toBe("applied");
+    expect(api.purchaseInvoices.createAndSetTotals.mock.calls[0]![0].items[0]).toMatchObject({ purchase_accounts_id: 5230, purchase_accounts_dimensions_id: 23393 });
+  });
+
+  it("holds an article without a dimension on an account that needs one, with no writes", async () => {
+    const { operations, api } = setup({});
+    const preview = await operations.applyClassifications({ classificationsJson: { groups: [group()] } });
+    if (!preview.ok) throw new Error(preview.error.code);
+    const handle = preview.value.planHandle!;
+    const result = await operations.applyClassifications({ classificationsJson: { groups: [group()] }, execute: true, planHandle: handle });
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.results[0]!.status).toBe("skipped");
+    expect(result.value.results[0]!.notes.join(" ")).toMatch(/requires manual review before booking\. Item 1: account 5230 .*purchase_accounts_dimensions_id is required/);
+    expectNoWrites(api);
+  });
+});
+
 describe("classification operations — a payment matching an open purchase invoice is never auto-booked", () => {
   const SAAS_TX = withSignedCamtMarker({ id: 42, status: "PROJECT", is_deleted: false, type: "C", amount: 25, date: "2026-03-22", accounts_dimensions_id: 100, bank_account_name: "OpenAI", clients_id: 7, cl_currencies_id: "EUR", description: "OpenAI subscription" }, "DBIT");
   const SAAS_CLIENT = { id: 7, name: "OpenAI Ireland Limited", is_supplier: true, is_client: false, cl_code_country: "IE", is_member: false, send_invoice_to_email: false, send_invoice_to_accounting_email: false, is_deleted: false };
   const ARTS = [{ id: 501, name_est: "Software", name_eng: "Software", accounts_id: 5230, vat_accounts_id: 1510, cl_vat_articles_id: 1, is_disabled: false, priority: 1 }];
-  const ACCS = [{ id: 5230, name_est: "Software expense", name_eng: "Software expense", account_type_est: "Kulud", account_type_eng: "Expenses" }];
+  const ACCS = [{ id: 5230, name_est: "Software expense", name_eng: "Software expense", account_type_est: "Kulud", account_type_eng: "Expenses" }, { id: 1510, name_est: "Sisendkäibemaks", account_type_est: "Varad" }];
   const HIST = { id: 88, status: "CONFIRMED", payment_status: "PAID", clients_id: 7, client_name: "OpenAI Ireland Limited", create_date: "2026-02-22", gross_price: 25 };
   const ITEMS = [{ custom_title: "Subscription", cl_purchase_articles_id: 501, purchase_accounts_id: 5230, vat_rate_dropdown: "24", vat_accounts_id: 1510 }];
   const OPEN = { id: 90, status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: 7, client_name: "OpenAI Ireland Limited", number: "INV-2026-03", create_date: "2026-03-22", gross_price: 25, base_gross_price: 25, cl_currencies_id: "EUR" };
@@ -1648,7 +1696,7 @@ describe("classification operations — a supplier-history VAT rate must be in f
   const TX = withSignedCamtMarker({ id: 42, status: "PROJECT", is_deleted: false, type: "C", amount: 25, date: "2025-09-15", accounts_dimensions_id: 100, bank_account_name: "OpenAI", clients_id: 7, cl_currencies_id: "EUR", description: "OpenAI subscription" }, "DBIT");
   const CLIENT = { id: 7, name: "OpenAI Ireland Limited", is_supplier: true, is_client: false, cl_code_country: "IE", is_member: false, send_invoice_to_email: false, send_invoice_to_accounting_email: false, is_deleted: false };
   const ARTS = [{ id: 501, name_est: "Software", name_eng: "Software", accounts_id: 5230, vat_accounts_id: 1510, cl_vat_articles_id: 1, is_disabled: false, priority: 1 }];
-  const ACCS = [{ id: 5230, name_est: "Software expense", name_eng: "Software expense", account_type_est: "Kulud", account_type_eng: "Expenses" }];
+  const ACCS = [{ id: 5230, name_est: "Software expense", name_eng: "Software expense", account_type_est: "Kulud", account_type_eng: "Expenses" }, { id: 1510, name_est: "Sisendkäibemaks", account_type_est: "Varad" }];
   const HIST = { id: 88, status: "CONFIRMED", payment_status: "PAID", clients_id: 7, client_name: "OpenAI Ireland Limited", create_date: "2025-06-15", gross_price: 25 };
   const group = { category: "saas_subscriptions", apply_mode: "purchase_invoice", normalized_counterparty: "openai", display_counterparty: "OpenAI", recurring: true, similar_amounts: true, total_amount: 25, suggested_booking: { purchase_article_id: 501, purchase_account_id: 5230, liability_account_id: 2310, reason: "Recurring SaaS" }, reasons: ["keyword"], transactions: [TX] };
 
@@ -1692,7 +1740,7 @@ describe("classification operations — a document-reference candidate is never 
   // the classification's possible-match threshold 70.
   const TICKET = { id: 701, status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: 77, client_name: "Bussiliin OÜ", number: "BL-990011701", create_date: "2026-02-01", gross_price: 25.2, base_gross_price: 25.2, cl_currencies_id: "EUR", notes: `Ostukorvi/tellimuse nr: ${CART}` };
   const ARTS = [{ id: 501, name_est: "Travel", name_eng: "Travel", accounts_id: 5230, vat_accounts_id: 1510, cl_vat_articles_id: 1, is_disabled: false, priority: 1 }];
-  const ACCS = [{ id: 5230, name_est: "Travel expense", name_eng: "Travel expense", account_type_est: "Kulud", account_type_eng: "Expenses" }];
+  const ACCS = [{ id: 5230, name_est: "Travel expense", name_eng: "Travel expense", account_type_est: "Kulud", account_type_eng: "Expenses" }, { id: 1510, name_est: "Sisendkäibemaks", account_type_est: "Varad" }];
 
   function setup(tx: ReturnType<typeof cardTx>, invoice = TICKET) {
     return makeOperations({
@@ -1813,6 +1861,7 @@ describe("classification operations — ledger context (F6)", () => {
     { id: 2110, name_est: "Laenud", account_type_est: "Kohustused", is_valid: true, transaction_in_bindable: true, transaction_out_bindable: true },
     { id: 1410, name_est: "Laenunõuded", account_type_est: "Varad" },
     { id: 1020, name_est: "Arvelduskontod", account_type_est: "Varad", is_valid: true, transaction_in_bindable: true, transaction_out_bindable: true },
+    { id: 1510, name_est: "Sisendkäibemaks", account_type_est: "Varad" },
   ];
 
   /** A PROJECT row with a genuine, checksum-valid CAMT marker. */

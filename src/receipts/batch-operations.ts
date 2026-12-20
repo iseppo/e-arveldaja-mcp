@@ -65,7 +65,8 @@ import { loadOwnIbans } from "../tools/own-company-identity.js";
 import { createAndMaybeMatchPurchaseInvoice, prepareReceiptInvoiceItems } from "../tools/receipt-inbox-booking.js";
 import { ALREADY_BOOKED_STATUSES, buildReceiptBatchSummary } from "../tools/receipt-inbox-summary.js";
 import { checkCurrencyEquivalent } from "../currency-equivalent-check.js";
-import { companyVatStatusFromInfo, requireKnownCompanyVatStatus } from "../company-vat-status.js";
+import { resolveCompanyVatStatus, requireKnownCompanyVatStatus } from "../company-vat-status.js";
+import { createDocumentInterpreter, documentWords } from "../ee-documents.js";
 import { limitedVatPointOfUseNote } from "../limited-vat.js";
 import { isInvoiceImage, textHazardSignals } from "../tools/document-text-hazards.js";
 import { groupByDigest } from "../file-digest-groups.js";
@@ -489,15 +490,20 @@ const OWN_IDENTITY_UNAVAILABLE_REASON =
   "from your VAT number either, so it cannot be ruled out that this document's supplier is your own company; nothing was created. " +
   "Retry later, or choose the supplier yourself.";
 
-/** The company-bank decision for a payerless travel ticket (src/receipts/company-paid-ticket.ts); read-only. */
-async function payerlessTicketDecision(
-  api: ApiContext,
+/** "Arve" on a ticket (including in its filename) does not identify who paid. This additional
+ * proof requirement stays in force even if the supplier knowledge is disabled or unreadable. */
+function hasTravelTicketLayout(text: string): boolean {
+  const words = " " + documentWords(text) + " ";
+  return words.includes(" sõidupilet ") ||
+    (words.includes(" pileti nr ") && (words.includes(" reisi kokkuvõte ") || words.includes(" ostukorvi nr ")));
+}
+
+function payerlessTicketDecision(
+  supplier: SupplierResolution["client"],
   context: ReceiptProcessingContext,
   extracted: ExtractedReceiptFields,
   options: ProcessSingleReceiptOptions,
-  ownCompanyOptions: Parameters<typeof resolveSupplierInternal>[4],
-): Promise<CompanyPaidTicketDecision> {
-  const supplier = (await resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)).client;
+): CompanyPaidTicketDecision {
   if (supplier?.id === undefined) return { kind: "no_evidence", reason: "no_supplier_history" };
   return companyPaidTicketDecision({
     supplier,
@@ -518,10 +524,12 @@ function sharedPaymentRowNote(transactionId: number): string {
 }
 
 function payerlessTicketNote(decision: CompanyPaidTicketDecision | undefined): string {
-  const head = "Travel ticket without a payer line";
+  const head = "Travel ticket requiring bank evidence";
   const ask = "Who paid it is not proven, so nothing was created: if the company paid it, book it as a purchase invoice " +
     "(or import that bank statement first and run the batch again); if you paid it yourself, book it as an owner expense.";
   switch (decision?.kind) {
+    case "salary_payment":
+      return `${head}: bank transaction ${decision.transaction_id} indicates a salary payment. ${ask}`;
     case "company_paid":
       return `${head}, treated as the company's purchase: its supplier has confirmed purchase invoices here and bank transaction ${decision.evidence.transaction_id} ` +
         `(${decision.evidence.amount.toFixed(2)}, ${decision.evidence.date}) is the one unmatched company payment of this amount naming that supplier or this ticket.`;
@@ -612,10 +620,15 @@ async function processSingleReceipt(
     // A travel ticket that names no payer is neither proven owner-paid nor proven company-paid. It is created as the
     // company's purchase only on company bank evidence; without it the batch holds it for the payer question, never
     // routing it to the owner-expense (1360) flow by default (owner, 2026-12-19).
-    const payerlessTicket = documentClassification === "owner_paid_expense_reimbursement" &&
+    const payerlessTicket = (documentClassification === "owner_paid_expense_reimbursement" || documentClassification === "unclassifiable") &&
       isPayerlessTravelTicket(extracted.raw_text ?? file.name, file.name);
-    const ticketDecision = payerlessTicket && !options.ownIdentityUnavailable && hasAutoBookableReceiptFields(extracted)
-      ? await payerlessTicketDecision(api, context, extracted, options, ownCompanyOptions)
+    const ticketInvoice = documentClassification === "purchase_invoice" && hasTravelTicketLayout(extracted.raw_text ?? "");
+    // The bank proof and the duplicate checks must refer to the same resolved client.
+    const ticketSupplier = (payerlessTicket || ticketInvoice) && !options.ownIdentityUnavailable && hasAutoBookableReceiptFields(extracted)
+      ? await resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)
+      : undefined;
+    const ticketDecision = ticketSupplier
+      ? payerlessTicketDecision(ticketSupplier.client, context, extracted, options)
       : undefined;
     const companyPayment = ticketDecision?.kind === "company_paid" ? ticketDecision.evidence : undefined;
     // One bank row proves one ticket: a later file of the run cannot take it, even when this file is held below.
@@ -625,11 +638,11 @@ async function processSingleReceipt(
       return buildNeedsReviewResult(file, classification, extracted, summarize(), [...notes,
         "The company bank row that made this travel ticket a company purchase changed after review; nothing was created. Re-run the dry run."]);
     }
-    if (payerlessTicket) notes.push(payerlessTicketNote(ticketDecision));
+    if (payerlessTicket || ticketInvoice) notes.push(payerlessTicketNote(ticketDecision));
     // A held file, or a matched one that left nearby attached invoices unexamined, keeps its (read-only) supplier,
     // so a later file of the batch still finds it in the sibling-duplicate search (Astra EV4 B3, EV5B #2).
     const readOnlySupplier = () => classification === "purchase_invoice" && !options.ownIdentityUnavailable && hasAutoBookableReceiptFields(extracted)
-      ? resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)
+      ? ticketSupplier ?? resolveSupplierInternal(api, context.clients, extracted, false, ownCompanyOptions)
       : Promise.resolve(undefined);
     if (attached?.kind === "attached") {
       const unresolvedNearby = attached.unresolved_invoice_ids;
@@ -689,7 +702,7 @@ async function processSingleReceipt(
     }
     if (payerlessTicket && !companyPayment) {
       maybeAddLlmFallbackNote(notes, llmFallback);
-      return buildNeedsReviewResult(file, classification, extracted, llmFallback, notes);
+      return buildNeedsReviewResult(file, classification, extracted, llmFallback, notes, { supplier_resolution: ticketSupplier });
     }
     if (classification !== "purchase_invoice") {
       const referencedInvoice =
@@ -739,7 +752,7 @@ async function processSingleReceipt(
       });
     }
 
-    const supplierResolution = await resolveSupplierInternal(
+    const supplierResolution = ticketSupplier ?? await resolveSupplierInternal(
       api,
       context.clients,
       extracted,
@@ -979,6 +992,13 @@ async function processSingleReceipt(
       }
     }
 
+    // An invoice-shaped ticket still gets the ordinary invoice duplicate checks above, even with no bank row.
+    if (ticketInvoice && !companyPayment) {
+      return buildNeedsReviewResult(file, classification, extracted, summarize(), notes, {
+        supplier_resolution: supplierResolution, booking_suggestion: bookingSuggestion,
+      });
+    }
+
     if (!bookingSuggestion) {
       const fallback = summarize();
       notes.push("Could not find a purchase article / account suggestion for this receipt.");
@@ -1153,6 +1173,7 @@ async function processSingleReceipt(
       options.legacyExecuteCreate,
       options.consumedTransactionIds,
       options.approvedBankTransactionId,
+      companyPayment?.transaction_id,
     ).finally(() => {
       if (companyPayment) options.consumedTransactionIds.add(companyPayment.transaction_id);
     });
@@ -1258,9 +1279,8 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         this.api.transactions.invalidateListCache();
         this.api.journals.invalidateListCache();
       }
-      const vatInfo = await this.api.readonly.getVatInfo(input.dryRun ? undefined : { fresh: true });
-      const ownCompanyVat = vatInfo.vat_number?.trim() || undefined;
-      const resolvedVatStatus = await companyVatStatusFromInfo(vatInfo);
+      const resolvedVatStatus = await resolveCompanyVatStatus(this.api, { freshVatInfo: !input.dryRun });
+      const ownCompanyVat = resolvedVatStatus.vat_number ?? undefined;
       const companyVatStatus = requireKnownCompanyVatStatus(resolvedVatStatus);
       const context: ReceiptProcessingContext = {
         clients: await this.api.clients.listAll(),
@@ -1435,15 +1455,21 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
           skippedInvalidFiles: scan.skipped.length,
           results,
         });
+        // Advisory only. Decisions, plan handles, writes and the summary are already final.
+        const { interpret, unavailable: knowledgeUnavailable } = createDocumentInterpreter();
         return ok({
           mode: dryRun ? "DRY_RUN" : "EXECUTED",
           executionMode: input.executionMode,
           scan,
-          results,
+          results: results.map(result => {
+            const knowledge = result.extracted && interpret(result.extracted, resolvedVatStatus);
+            return knowledge ? { ...result, document_knowledge: knowledge } : result;
+          }),
           summary,
           manifest: snapshot.manifest,
           snapshotFiles: snapshot.files.map(entry => ({ file: entry.file, sha256: entry.sha256 })),
           ...(planHandles !== undefined ? { planHandles } : {}),
+          ...(knowledgeUnavailable ? { document_knowledge_unavailable: knowledgeUnavailable } : {}),
         });
       };
 

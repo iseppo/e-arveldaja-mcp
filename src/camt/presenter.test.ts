@@ -8,6 +8,7 @@ import {
   renderCamtImportPayload,
   renderCamtImportSlim,
   renderCamtParsePayload,
+  camtHoldWarningText,
   type CamtImportRenderData,
   type CamtParsePayload,
 } from "./presenter.js";
@@ -197,6 +198,34 @@ describe("renderCamtImportCompact — labelled statement totals", () => {
   it("says so when the statement has no entries", () => {
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: withEntries([]) });
     expect(summary.totals).toEqual({ display: "Whole statement incl. rows not created: no entries" });
+  });
+
+  it("says each sample row's direction in words, not as a bare D/C type", () => {
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: makeData(1) });
+    const sample = summary.samples?.[0] as Record<string, unknown>;
+    expect(sample.direction).toBe("money in");
+    expect(sample).not.toHaveProperty("type");
+  });
+
+  it("parse_camt053's summary labels its totals and counts the same way", () => {
+    const parsed = withEntries([
+      { ...cleanEntry(290), direction: "CRDT" },
+      { ...cleanEntry(70), direction: "DBIT" },
+    ]).projection.parsed;
+    parsed.summary = { entry_count: 2, credit_count: 1, credit_total: 300, debit_count: 1, debit_total: 80, duplicate_count: 0 };
+    const payload = renderCamtParsePayload(parsed as never);
+    expect(payload.summary).toEqual({
+      entry_count: 2,
+      incoming_count: 1,
+      outgoing_count: 1,
+      duplicate_count: 0,
+      totals: {
+        incoming_eur: 300,
+        outgoing_eur: 80,
+        display: "Whole statement (parsed only, nothing created): money in 300.00 EUR, money out 80.00 EUR",
+      },
+    });
+    expect(payload.summary).not.toHaveProperty("credit_total");
   });
 });
 
@@ -451,7 +480,8 @@ describe("CAMT full-envelope untrusted-text wrapping", () => {
         existing_transactions: [{
           id: 9, status: "CONFIRMED", counterparty: "Vendor", description: "d", ref_number: "RF-EXIST",
           match_reasons: ["counterparty_name"],
-          suggested_patch_missing_fields: { bank_ref_number: "REF", ref_number: "RF1", bank_account_no: "EE47", bank_account_name: "Vendor", description: "desc" },
+          suggested_patch_missing_fields: { ref_number: "RF1", bank_account_name: "Vendor", description: "desc" },
+          metadata_not_kept: { bank_ref_number: "REF", bank_account_no: "EE47" },
         }],
         recommended_default_action: "link_confirmed_transaction_then_delete_new_project_transaction",
         recommendation_note: "n",
@@ -461,9 +491,10 @@ describe("CAMT full-envelope untrusted-text wrapping", () => {
     if (!("existing_transactions" in needsReview)) throw new Error("expected the possible-duplicate review row");
     const match = needsReview.existing_transactions[0]!;
     expect(match.ref_number).toMatch(OCR);
-    for (const value of Object.values(match.suggested_patch_missing_fields)) {
+    for (const value of [...Object.values(match.suggested_patch_missing_fields), ...Object.values(match.metadata_not_kept ?? {})]) {
       expect(value).toMatch(OCR);
     }
+    expect(Object.keys(match.metadata_not_kept ?? {})).toEqual(["bank_ref_number", "bank_account_no"]);
   });
 });
 
@@ -521,6 +552,47 @@ describe("renderCamtImportCompact — zero-create dry run", () => {
     const gate = warnings.find(warning => warning.code === "cross_source_balance_gate")!.message;
     expect(gate).toContain("held cross_source_balance_gate");
     expect(gate).toMatch(/Rows: 2026-02-07 -\d+\.\d{2} <<UNTRUSTED_OCR_START:[0-9a-f]{32}>>\nSynthetic Payee OÜ\n/);
+  });
+
+  it("keeps each hold code's count and reason with 200+ held rows, listing what fits and pointing to narrower dates", () => {
+    const counterparty = (index: number) => `Some Counterparty Name ${index} OÜ`;
+    const held = (code: "cross_source_ambiguous" | "cross_source_possible_duplicate", count: number, offset: number) =>
+      Array.from({ length: count }, (_, i): CamtImportProjection["skipped"][number] => ({
+        date: "2026-11-21", amount: offset + i, duplicate_transaction_ids: [14534330 + offset + i], reason: "r",
+        skip_code: code, direction: "DBIT" as const, counterparty: counterparty(i),
+      }));
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate([
+      ...held("cross_source_ambiguous", 200, 100), ...held("cross_source_possible_duplicate", 150, 1000),
+    ]) });
+    expect(mcpPayloadBytes(summary)).toBeLessThan(RESPONSE_BUDGETS.batch.target);
+    expect(summary.warnings?.some(w => w.code === "warnings_truncated")).toBe(false);
+    for (const [code, count] of [["cross_source_ambiguous", 200], ["cross_source_possible_duplicate", 150]] as const) {
+      const message = summary.warnings?.find(w => w.code === code)?.message ?? "";
+      expect(message.startsWith(`${count} ${camtHoldWarningText(code)}`)).toBe(true);
+      expect(message).toContain("date_from/date_to");
+    }
+    const ambiguous = summary.warnings?.find(w => w.code === "cross_source_ambiguous")?.message ?? "";
+    expect(ambiguous).toContain("2026-11-21 -100.00");
+    expect(ambiguous).toMatch(/; \d+ more not listed; /);
+  });
+
+  it("names every held row of every hold code, uncapped, since no plan can be paged (live smoke 2026-12-19)", () => {
+    const ambiguous = [1, 2, 3, 4].map((index): CamtImportProjection["skipped"][number] => ({
+      date: `2026-11-2${index}`, amount: 200 + index, duplicate_transaction_ids: [14534330 + index], reason: "r",
+      skip_code: "cross_source_ambiguous", direction: "DBIT" as const,
+    }));
+    const possible = { date: "2026-12-15", amount: 100, duplicate_transaction_ids: [14645123], reason: "r", skip_code: "cross_source_possible_duplicate" as const, direction: "DBIT" as const };
+    const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate([...ambiguous, possible]) });
+    const message = summary.warnings?.find(w => w.code === "cross_source_ambiguous")?.message ?? "";
+    for (const index of [1, 2, 3, 4]) expect(message).toContain(`2026-11-2${index} -${200 + index}.00 (transaction ${14534330 + index})`);
+    expect(message).not.toContain("date_from/date_to");
+    expect(summary.warnings?.find(w => w.code === "cross_source_possible_duplicate")?.message).toContain("2026-12-15 -100.00 (transaction 14645123)");
+
+    // With a plan to page, the listing stays capped and names no transactions.
+    const data = makeData(1);
+    const withPlan = { ...data, projection: { ...data.projection, skipped: ambiguous } };
+    const planned = renderCamtImportCompact({ mode: "DRY_RUN", data: withPlan }).summary;
+    expect(planned.warnings?.find(w => w.code === "cross_source_ambiguous")?.message).not.toContain("Rows:");
   });
 
   it("is needs_review with a partial-legacy row", () => {

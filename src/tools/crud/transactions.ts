@@ -1157,9 +1157,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     });
   });
 
-  registerTool(server, "update_transaction", "Update transaction metadata fields such as counterparty name, bank account number, description, or payment reference. Importer markers in the stored description are preserved. The bank reference (bank_ref_number) is read-only in the API and is refused. Verify the change with a fresh get_transaction before reporting it as repaired.", {
+  registerTool(server, "update_transaction", "Update transaction metadata fields: counterparty name, description, or payment reference. Importer markers in the stored description are preserved. The bank reference (bank_ref_number) and counterparty account number (bank_account_no) are read-only in the API and are refused. Verify the change with a fresh get_transaction before reporting it as repaired.", {
     id: coerceId.describe("Transaction ID"),
-    data: jsonObjectInput.describe("Object with allowed metadata fields only: bank_account_name, bank_account_no, description (max 150 chars incl. preserved importer markers), ref_number (canonicalized like create_transaction). bank_ref_number is read-only and refused."),
+    data: jsonObjectInput.describe("Object with allowed metadata fields only: bank_account_name, description (max 150 chars incl. preserved importer markers), ref_number (canonicalized like create_transaction). bank_ref_number and bank_account_no are read-only and refused."),
   }, { ...mutate, title: "Update Transaction" }, async ({ id, data }) => {
     const parsed = desandboxAllStrings(parseJsonObject(data, "data"));
     const validationErrors = validateTransactionUpdateData(parsed);

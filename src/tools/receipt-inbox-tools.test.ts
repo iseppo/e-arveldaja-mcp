@@ -134,7 +134,9 @@ function setupReceiptTool(
       : undefined,
     missingTransactionDetail: "undefined",
     purchaseArticles: options.purchaseArticles,
-    accounts: options.accounts,
+    // Auto-booked purchase rows are chart-checked like every purchase create, so the
+    // articles' input-VAT account 1510 must be in the chart.
+    accounts: options.accounts && [...options.accounts, { id: 1510, name_est: "Sisendkäibemaks", account_type_est: "Varad" }],
     // Apply re-checks the ledger per bank dimension, so dimension 100 must resolve.
     accountDimensions: [{ id: 100, accounts_id: 1020, is_deleted: false }],
     transactions: options.getImpl

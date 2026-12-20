@@ -251,6 +251,7 @@ export interface ReceiptBatchFullPayload {
   results: Array<SanitizedReceiptResult | PublicReceiptRow>;
   already_booked?: ReceiptAlreadyBookedSummary;
   execution: ReturnType<typeof buildReceiptBatchExecution>;
+  document_knowledge_unavailable?: NonNullable<ReceiptBatchResult["document_knowledge_unavailable"]>;
 }
 
 function missingReceiptReference(manifest: ReadonlyArray<ReceiptApprovedManifestEntry | Record<string, unknown>>): boolean {
@@ -333,6 +334,7 @@ export function renderReceiptBatchFull(input: ReceiptBatchFullInput): ReceiptBat
     skipped: projection !== undefined ? projection.skipped : scan.skipped,
     results: outputResults,
     ...(alreadyBooked !== undefined ? { already_booked: alreadyBooked } : {}),
+    ...(result.document_knowledge_unavailable ? { document_knowledge_unavailable: result.document_knowledge_unavailable } : {}),
     execution: buildReceiptBatchExecution({
       mode,
       summary,

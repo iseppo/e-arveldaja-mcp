@@ -60,7 +60,8 @@ import {
 // Note prose is otherwise server-authored and stays unfenced — a new notes.push
 // that interpolates untrusted text must wrap that span itself.
 import { canonicalBusinessText } from "../mcp-json.js";
-import { applyPurchaseVatDefaults, getPurchaseArticlesWithVat } from "../tools/purchase-vat-defaults.js";
+import { applyPurchaseVatDefaults, fillArticleAccount, getPurchaseArticlesWithVat } from "../tools/purchase-vat-defaults.js";
+import { validateItemDimensions } from "../account-validation.js";
 import {
   type TransactionClassificationCategory,
   categorizeTransactionGroup,
@@ -657,6 +658,22 @@ function historyApplicable(history: CounterpartyHistorySuggestion, transaction: 
 }
 
 /**
+ * The same account checks as every other purchase create: an item without an account takes its
+ * article's account and dimension (purchase_accounts_id is readOnly upstream, so RIK would derive
+ * them and the exact read-back would fail), then the chart and its dimensions are checked (a unique
+ * dimension is filled in). Mutates the item; returns the refusals.
+ */
+function purchaseItemAccountErrors(
+  item: PurchaseInvoiceItem,
+  purchaseArticles: Awaited<ReturnType<typeof getPurchaseArticlesWithVat>>,
+  accounts: Account[],
+  accountDimensions: AccountDimension[],
+): string[] {
+  const articleError = fillArticleAccount(purchaseArticles, item, 0);
+  return articleError ? [articleError] : validateItemDimensions([item], accounts, accountDimensions);
+}
+
+/**
  * A purchase row resolved from supplier history on an equity account (share capital, retained
  * earnings/result, any Omakapital account) is never created automatically (Astra rr1 A7): the invoice
  * would debit equity past the equity guards, which see only the bank row's purchase-invoice link.
@@ -842,7 +859,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
    */
   private async computeApplyFingerprint(
     groups: ClassifiedTransactionGroupResult[],
-    context: { clients: Client[]; purchaseInvoices: unknown[]; openPurchases: PurchaseInvoice[]; purchaseArticlesWithVat: Awaited<ReturnType<typeof getPurchaseArticlesWithVat>>; accounts: unknown[]; isVatRegistered: boolean },
+    context: { clients: Client[]; purchaseInvoices: unknown[]; openPurchases: PurchaseInvoice[]; purchaseArticlesWithVat: Awaited<ReturnType<typeof getPurchaseArticlesWithVat>>; accounts: unknown[]; accountDimensions: AccountDimension[]; isVatRegistered: boolean },
     cache: Map<number, GatherOutcome>,
     bookings: Map<string, PlanRecord>,
   ): Promise<PlanRecord> {
@@ -944,7 +961,6 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           txFingerprints.push({ ...(liveState as Record<string, PlanData>), booking: null, apply_mode_resolved: resolved.applyMode });
           continue;
         }
-        const article = context.purchaseArticlesWithVat.find(item => item.id === resolved.suggestion.purchase_article_id);
         const vatConfig = getAutoBookedVatConfig(context.isVatRegistered, {
           item: {
             vat_rate_dropdown: resolved.suggestion.vat_rate_dropdown,
@@ -956,7 +972,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           context.purchaseArticlesWithVat,
           {
             cl_purchase_articles_id: resolved.suggestion.purchase_article_id,
-            purchase_accounts_id: resolved.suggestion.purchase_account_id ?? article?.accounts_id,
+            purchase_accounts_id: resolved.suggestion.purchase_account_id,
             purchase_accounts_dimensions_id: resolved.suggestion.purchase_account_dimensions_id,
             custom_title: transaction.description ?? `Auto-booked ${group.category}`,
             unit_net_price: netAmount,
@@ -966,12 +982,17 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           },
           context.isVatRegistered,
         );
+        const accountErrors = purchaseItemAccountErrors(purchaseItem, context.purchaseArticlesWithVat, context.accounts as Account[], context.accountDimensions);
         if (context.isVatRegistered && vatRateNotInForceRefusal(vatConfig, transaction.date) !== undefined) {
           txFingerprints.push({ ...(liveState as Record<string, PlanData>), booking: null, vat_rate_not_in_force: vatConfig.vat_rate_dropdown ?? null });
           continue;
         }
         if (purchaseItemEquityRefusal(purchaseItem.purchase_accounts_id, context.accounts as Account[]) !== undefined) {
           txFingerprints.push({ ...(liveState as Record<string, PlanData>), booking: null, equity_account_refused: purchaseItem.purchase_accounts_id ?? null });
+          continue;
+        }
+        if (accountErrors.length > 0) {
+          txFingerprints.push({ ...(liveState as Record<string, PlanData>), booking: null, account_validation_failed: accountErrors });
           continue;
         }
         const booking = classificationBooking(supplier, resolved.suggestion, purchaseItem, transaction,
@@ -1430,17 +1451,18 @@ class ClassificationOperationsImpl implements ClassificationOperations {
       api.saleInvoices.invalidateListCache();
       api.transactions.invalidateListCache();
     }
-    const [clients, purchaseArticlesWithVat, purchaseInvoices, accounts] = await Promise.all([
+    const [clients, purchaseArticlesWithVat, purchaseInvoices, accounts, accountDimensions] = await Promise.all([
       api.clients.listAll(),
       getPurchaseArticlesWithVat(api),
       api.purchaseInvoices.listAll(),
       api.readonly.getAccounts({ fresh: !dryRun }),
+      api.readonly.getAccountDimensions(),
     ]);
     const isVatRegistered = await isCompanyVatRegistered(api, { freshVatInfo: !dryRun });
     const openPurchases = purchaseInvoices.filter(invoice =>
       invoice.status === "CONFIRMED" && invoice.payment_status !== "PAID",
     );
-    const fingerprintContext = { clients, purchaseInvoices, openPurchases, purchaseArticlesWithVat, accounts, isVatRegistered };
+    const fingerprintContext = { clients, purchaseInvoices, openPurchases, purchaseArticlesWithVat, accounts, accountDimensions, isVatRegistered };
 
     // Single read-only pass: fetch every transaction ONCE, build the canonical
     // fingerprint, and cache each fetch so the mutation loop reuses it (no
@@ -1804,7 +1826,6 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             continue;
           }
 
-          const article = purchaseArticlesWithVat.find(item => item.id === resolved.suggestion.purchase_article_id);
           const vatConfig = getAutoBookedVatConfig(isVatRegistered, {
             item: {
               vat_rate_dropdown: resolved.suggestion.vat_rate_dropdown,
@@ -1822,7 +1843,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             purchaseArticlesWithVat,
             {
               cl_purchase_articles_id: resolved.suggestion.purchase_article_id,
-              purchase_accounts_id: resolved.suggestion.purchase_account_id ?? article?.accounts_id,
+              purchase_accounts_id: resolved.suggestion.purchase_account_id,
               purchase_accounts_dimensions_id: resolved.suggestion.purchase_account_dimensions_id,
               custom_title: transaction.description ?? `Auto-booked ${group.category}`,
               unit_net_price: netAmount,
@@ -1832,6 +1853,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             },
             isVatRegistered,
           );
+          const accountErrors = purchaseItemAccountErrors(purchaseItem, purchaseArticlesWithVat, accounts, accountDimensions);
           const vatRateRefusal = isVatRegistered ? vatRateNotInForceRefusal(vatConfig, transaction.date) : undefined;
           if (vatRateRefusal !== undefined) {
             notes.push(`Transaction ${transaction.id} requires manual review before booking. ${vatRateRefusal}`);
@@ -1840,6 +1862,10 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           const equityRefusal = purchaseItemEquityRefusal(purchaseItem.purchase_accounts_id, accounts);
           if (equityRefusal !== undefined) {
             notes.push(`Transaction ${transaction.id} requires manual review before booking. ${equityRefusal}`);
+            continue;
+          }
+          if (accountErrors.length > 0) {
+            notes.push(`Transaction ${transaction.id} requires manual review before booking. ${accountErrors.join(" ")}`);
             continue;
           }
 

@@ -159,3 +159,40 @@ export function eurGross(inv: { base_gross_price?: number | null; gross_price?: 
 export function signedByInvoiceType(amount: number, inv: { sale_invoice_type?: string }): number {
   return inv.sale_invoice_type === "CREDIT_INVOICE" ? -Math.abs(amount) : amount;
 }
+
+/**
+ * Money totals as an assistant reads them: per currency, with the direction
+ * from the account holder's view and the scope spelled out. A bare
+ * `credit_total: 400` was read as 4 € (GEAR P12) and CRDT/DBIT got swapped
+ * with ledger debit/credit (P01). The currency comes from the summed rows
+ * themselves (`UNKNOWN` when a row has none), never from a default.
+ */
+export type DirectionTotals =
+  & { readonly display: string }
+  & { readonly [key: `incoming_${string}` | `outgoing_${string}`]: number };
+
+export function directionTotals(
+  rows: Iterable<{ readonly currency: string | null | undefined; readonly direction: "incoming" | "outgoing"; readonly amount: number }>,
+  scope: string,
+): DirectionTotals {
+  const byCurrency = new Map<string, { incoming: number; outgoing: number }>();
+  for (const row of rows) {
+    const currency = row.currency || "UNKNOWN";
+    const sums = byCurrency.get(currency) ?? { incoming: 0, outgoing: 0 };
+    sums[row.direction] += row.amount;
+    byCurrency.set(currency, sums);
+  }
+  const currencies = [...byCurrency.keys()].sort((left, right) =>
+    Number(right === "EUR") - Number(left === "EUR") || left.localeCompare(right));
+  const totals: Record<string, number | string> = {};
+  const parts: string[] = [];
+  for (const currency of currencies) {
+    const incoming = roundMoney(byCurrency.get(currency)!.incoming);
+    const outgoing = roundMoney(byCurrency.get(currency)!.outgoing);
+    totals[`incoming_${currency.toLowerCase()}`] = incoming;
+    totals[`outgoing_${currency.toLowerCase()}`] = outgoing;
+    parts.push(`money in ${incoming.toFixed(2)} ${currency}, money out ${outgoing.toFixed(2)} ${currency}`);
+  }
+  totals.display = `${scope}: ${parts.length > 0 ? parts.join("; ") : "no entries"}`;
+  return totals as DirectionTotals;
+}

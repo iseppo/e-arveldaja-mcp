@@ -38,6 +38,7 @@ export function clearAllVatWarnings(): void {
 }
 
 type PurchaseArticleWithVat = PurchaseArticle & {
+  dimensions__id?: number | null;
   vat_accounts_id?: number | null;
   cl_vat_articles_id?: number | null;
   vat_rate_dropdown?: string | null;
@@ -292,6 +293,34 @@ export function applyPurchaseVatDefaults(
 }
 
 /**
+ * purchase_accounts_id is readOnly in the OpenAPI PurchaseInvoicesItems
+ * schema: when omitted, RIK derives it (and the article's dimension) from the
+ * article, and the draft read-back (exact per row) would then fail after the
+ * POST and leave the draft behind. An item without an account takes the
+ * article's account; an item on the article's account without a dimension
+ * takes the article's dimension (e.g. 1940 with dimensions__id 23393). The
+ * chart checks then see both before any write (mutates the item). Returns the
+ * refusal for an item with no account whose article has none either.
+ */
+export function fillArticleAccount(
+  purchaseArticles: PurchaseArticleWithVat[],
+  item: PurchaseInvoiceItem,
+  index: number,
+): string | undefined {
+  const article = purchaseArticles.find(candidate => candidate.id === item.cl_purchase_articles_id);
+  const accountId = toNumber(article?.accounts_id);
+  if (item.purchase_accounts_id == null) {
+    if (accountId === undefined) {
+      return `Item ${index + 1} has no purchase_accounts_id and its purchase article has no account to take it from. Give the item its purchase_accounts_id.`;
+    }
+    item.purchase_accounts_id = accountId;
+  }
+  const dimensionId = toNumber(article?.dimensions__id);
+  if (dimensionId !== undefined && item.purchase_accounts_id === accountId) item.purchase_accounts_dimensions_id ??= dimensionId;
+  return undefined;
+}
+
+/**
  * Apply purchase VAT defaults to every item, then validate the referenced
  * accounts and dimensions against the live chart (validateItemDimensions may
  * auto-fill a unique dimension on the returned items). An empty `dimErrors`
@@ -309,12 +338,13 @@ export async function applyPurchaseVatDefaultsAndValidateDimensions(
 ): Promise<{ items: PurchaseInvoiceItem[]; dimErrors: string[]; accounts: Account[] }> {
   const lineGross = isVatRegistered ? { items: rawItems } : nonVatLineGross(rawItems, options);
   const items = lineGross.items.map(item => applyPurchaseVatDefaults(purchaseArticles, item, isVatRegistered, options));
+  const articleAccountErrors = items.flatMap((item, index) => fillArticleAccount(purchaseArticles, item, index) ?? []);
   const freshChart = !isVatRegistered && items.some(hasVatAccountFields);
   const [accounts, accountDimensions] = await Promise.all([
     freshChart ? api.readonly.getAccounts({ fresh: true }) : api.readonly.getAccounts(),
     api.readonly.getAccountDimensions(),
   ]);
-  const dimErrors = validateItemDimensions(items, accounts, accountDimensions);
+  const dimErrors = [...articleAccountErrors, ...validateItemDimensions(items, accounts, accountDimensions)];
   if (lineGross.error) dimErrors.push(lineGross.error);
   if (!isVatRegistered && classifyNonVatInvoiceForm(items, accounts) === "unproven") {
     dimErrors.push("Non-VAT items carrying a VAT account must all be the non-deductible form: VAT account and dimension = the item's cost account and dimension " +

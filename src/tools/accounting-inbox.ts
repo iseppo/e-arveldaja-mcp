@@ -36,6 +36,7 @@ import {
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import { camtContainmentIdentity, camtDuplicateStructuredCorroborators, camtMovementIdentity, storedBankReferenceLookupKey } from "../camt/duplicate-identity.js";
+import { extractCamtDescriptionMetadata } from "../camt/marker-identity.js";
 import { recordRetainedCamtStatements } from "../camt/statement-context.js";
 import { createAccountingOperations } from "../accounting-operations.js";
 import { buildOwnerExpenseVatReviewGuidance, ownerExpenseQuestionEffect, Q_OWNER_CAR_M1, Q_OWNER_CAR_PRIVATE_USE_EXCLUDED, type ReviewGuidance } from "../estonian-accounting-guidance.js";
@@ -1833,13 +1834,32 @@ function reviewGuidanceFromRecord(record: Record<string, unknown>): ReviewGuidan
   };
 }
 
+// bank_ref_number and bank_account_no are readOnly in the OpenAPI Transactions
+// schema (a PATCH answers 200 and stores nothing, live 2026-12-15), so they are
+// never patched; what the deleted row carries of them is reported as lost.
 const CAMT_DUPLICATE_PATCH_FIELDS = [
-  "bank_ref_number",
   "ref_number",
-  "bank_account_no",
   "bank_account_name",
   "description",
 ] as const;
+const CAMT_READ_ONLY_BANK_FIELDS = ["bank_ref_number", "bank_account_no"] as const;
+
+/** The bank reference / IBAN the deleted duplicate carries (its own field or its
+ * CAMT marker) that the kept row has in neither: cleanup cannot copy them. */
+function camtMetadataNotKept(kept: Transaction, duplicate: Transaction): Partial<Pick<Transaction, "bank_ref_number" | "bank_account_no">> {
+  const keptMarker = extractCamtDescriptionMetadata(kept.description);
+  const duplicateMarker = extractCamtDescriptionMetadata(duplicate.description);
+  const lost: Partial<Pick<Transaction, "bank_ref_number" | "bank_account_no">> = {};
+  for (const field of CAMT_READ_ONLY_BANK_FIELDS) {
+    const normalize = (value: string | null | undefined) =>
+      field === "bank_account_no" ? (value ?? "").replace(/\s+/g, "").toUpperCase() : (value ?? "").trim();
+    const value = duplicate[field]?.trim() || duplicateMarker[field]?.trim();
+    if (!value) continue;
+    if (normalize(kept[field]) === normalize(value) || normalize(keptMarker[field]) === normalize(value)) continue;
+    lost[field] = value;
+  }
+  return lost;
+}
 
 /**
  * Prove that the PROJECT transaction `cleanup_camt_possible_duplicate` is about
@@ -2211,6 +2231,8 @@ function prepareReviewAction(
     const confirmedMatch = confirmedMatches.length === 1 ? confirmedMatches[0] : undefined;
     const keepTransactionId = confirmedMatch ? numberAt(confirmedMatch, "id") : undefined;
     if (newTransactionId !== undefined && keepTransactionId !== undefined) {
+      const metadataNotKept = confirmedMatch ? recordAt(confirmedMatch, "metadata_not_kept") : undefined;
+      const lostFields = metadataNotKept ? CAMT_READ_ONLY_BANK_FIELDS.filter(field => metadataNotKept[field] != null) : [];
       return {
         status: "ready_for_approval",
         recommendation: resolution.recommendation,
@@ -2229,7 +2251,11 @@ function prepareReviewAction(
         },
         suggested_workflow: resolution.suggested_workflow,
         suggested_tools: ["cleanup_camt_possible_duplicate"],
-        next_step_summary: `With approval, fill the missing CAMT metadata onto confirmed transaction ${keepTransactionId} where needed and then delete duplicate PROJECT transaction ${newTransactionId}.`,
+        ...(lostFields.length > 0 ? { metadata_not_kept: metadataNotKept } : {}),
+        next_step_summary: `With approval, fill the missing CAMT metadata onto confirmed transaction ${keepTransactionId} where needed and then delete duplicate PROJECT transaction ${newTransactionId}.` +
+          (lostFields.length > 0
+            ? ` The statement's ${lostFields.join(" and ")} cannot be copied (read-only in the e-arveldaja API) and will not be on the kept transaction; tell the owner before approval.`
+            : ""),
       };
     }
   }
@@ -3640,14 +3666,12 @@ export function registerAccountingInboxTools(
 
   registerTool(server,
     "cleanup_camt_possible_duplicate",
-    "Apply any missing CAMT metadata onto the kept older transaction and then delete the newly imported duplicate PROJECT transaction.",
+    "Apply any missing CAMT metadata (reference number, counterparty name, description) onto the kept older transaction and then delete the newly imported duplicate PROJECT transaction. The bank reference and counterparty IBAN are read-only in the API and cannot be copied: metadata_not_kept names what the deleted row carried of them.",
     {
       keep_transaction_id: z.number().int().describe("Existing authoritative transaction ID to keep"),
       delete_transaction_id: z.number().int().describe("New duplicate PROJECT transaction ID to delete"),
       patch_missing_fields: z.object({
-        bank_ref_number: z.string().optional(),
         ref_number: z.string().optional(),
-        bank_account_no: z.string().optional(),
         bank_account_name: z.string().optional(),
         description: z.string().optional(),
       }).optional().describe("Optional CAMT metadata to fill only if the kept transaction still lacks those values"),
@@ -3696,6 +3720,11 @@ export function registerAccountingInboxTools(
         );
       }
 
+      const metadataNotKept = camtMetadataNotKept(keptTransaction, duplicateTransaction);
+      const lostReport = Object.keys(metadataNotKept).length === 0 ? {} : {
+        metadata_not_kept: Object.fromEntries(Object.entries(metadataNotKept).map(([key, value]) => [key, sandboxExternalText(value)])),
+        metadata_not_kept_note: "The deleted row's bank reference / counterparty IBAN could not be copied (read-only in the e-arveldaja API); the kept transaction does not carry them.",
+      };
       const appliedPatch: Partial<Transaction> = {};
       const requestedPatch = patch_missing_fields ?? {};
       for (const field of CAMT_DUPLICATE_PATCH_FIELDS) {
@@ -3754,6 +3783,7 @@ export function registerAccountingInboxTools(
               delete_transaction_id,
               updated_keep_transaction: Object.keys(appliedPatch).length > 0,
               applied_patch: appliedPatch,
+              ...lostReport,
               deleted: false,
               partial: true,
               error: deleteError,
@@ -3773,6 +3803,7 @@ export function registerAccountingInboxTools(
           kept_transaction_id: keep_transaction_id,
           identity: identityCheck.identity,
           corroboration: identityCheck.corroboration,
+          ...(Object.keys(metadataNotKept).length > 0 ? { metadata_not_kept: Object.keys(metadataNotKept) } : {}),
         },
       });
 
@@ -3785,6 +3816,7 @@ export function registerAccountingInboxTools(
             delete_transaction_id,
             updated_keep_transaction: Object.keys(appliedPatch).length > 0,
             applied_patch: appliedPatch,
+            ...lostReport,
             deleted: true,
             partial: false,
             delete_result: deleteResult,
