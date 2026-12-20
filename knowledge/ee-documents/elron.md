@@ -11,4 +11,4 @@
 
 # Elron
 
-Sõidupilet võib kanda pealkirja „Sõidupilet/Arve“. QR-koodi alguses olev `$$` kuulub koodi sisse. Loe valuutat ja summat realt „Hind kokku“ ning maksu realt „Käibemaks“. Kontrolli maksjat pangarealt.
+Sõidupilet võib kanda pealkirja „Sõidupilet/Arve“. QR-koodi alguses olev `$$` kuulub koodi sisse. Loe valuutat ja summat realt „Hind kokku“ ning maksu realt „Käibemaks“. Küsi omanikult, kes pileti eest maksis.
