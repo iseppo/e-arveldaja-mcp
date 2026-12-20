@@ -2,8 +2,8 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 237633,
-    "descriptionsBytes": 35223,
+    "toolsListBytes": 237862,
+    "descriptionsBytes": 35452,
     "inputSchemasBytes": 165904,
     "largestTool": {
       "name": "book_lightyear_trades",
@@ -212,7 +212,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Switch active e-arveldaja connection. Clears caches; interrupted in-flight tools are blocked from further API requests.",
+      "description": "Switch active e-arveldaja connection. Clears caches; interrupted in-flight tools are blocked from further API requests. Approval given before a switch, or in an earlier conversation, never carries over: the first write afterwards stops until the owner approves a fresh preview for the new company. Switch only when the owner asked for that company.",
       "execution": {
         "taskSupport": "forbidden"
       },

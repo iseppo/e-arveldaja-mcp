@@ -10,7 +10,16 @@
 export interface ConnectionState {
   activeIndex: number;
   generation: number;
+  /**
+   * Set by switch_connection: calls admitted while it is set may not write
+   * unless they carry the owner's confirmation. Cleared only by a confirmed
+   * call's successful RIK write in the same generation. Never set on a server
+   * that has not switched (single-company users never see the stop).
+   */
+  unconfirmedSwitch?: PendingCompanySwitch;
 }
+
+export interface PendingCompanySwitch { readonly fromIndex: number; readonly toIndex: number }
 
 export interface ConnectionSnapshot {
   index: number;
@@ -21,6 +30,12 @@ export interface ConnectionSnapshot {
   isReadOnly?: boolean;
   /** Wall-clock ms at capture. Used to detect stale in-flight entries if a handler hangs. */
   capturedAtMs?: number;
+  /** The switch awaiting the owner's confirmation when this call was admitted (fixed for the call). */
+  pendingSwitch?: PendingCompanySwitch;
+  /** The call carried owner_confirmed_company_switch: true. */
+  companySwitchConfirmed?: boolean;
+  /** Set once the switch stop refused this call: every later request of the call is refused too. */
+  companySwitchBlocked?: PendingCompanySwitch;
 }
 
 /**
@@ -61,6 +76,144 @@ export class ConnectionSwitchInterruptedError extends Error {
   }
 }
 
+/** The tool argument with which the owner confirms writing into the company switched to. */
+export const COMPANY_SWITCH_CONFIRMATION_ARG = "owner_confirmed_company_switch";
+
+/** Thrown before the first RIK write after an unconfirmed switch_connection. */
+export class CompanySwitchConfirmationRequiredError extends Error {
+  constructor() {
+    super("Writing after switch_connection needs the owner's confirmation. No write was made.");
+    this.name = "CompanySwitchConfirmationRequiredError";
+  }
+}
+
+/**
+ * Refuses a call admitted while a switch awaited the owner's confirmation and
+ * not carrying it. Runs before the first write and before a plan handle is
+ * consumed, so the refused call has sent nothing and its plan stays usable.
+ * The refusal is terminal: it marks the call, and every later check of the
+ * same call refuses too (a batch cannot go on to its next row).
+ * The server cannot know what the owner saw, so the stop only forces the
+ * question back to the owner instead of letting pre-switch approval carry over.
+ */
+export function assertCallMayWriteAfterSwitch(snapshot: ConnectionSnapshot): void {
+  const stop = snapshot.companySwitchBlocked ?? (snapshot.companySwitchConfirmed ? undefined : snapshot.pendingSwitch);
+  if (!stop) return;
+  snapshot.companySwitchBlocked = stop;
+  throw new CompanySwitchConfirmationRequiredError();
+}
+
+/**
+ * Request-guard check before every RIK request. Writes (non-GET) need the
+ * call's own confirmation when it was admitted with a pending switch; after a
+ * refusal even reads stop. Without an invocation the shared state decides.
+ */
+export function assertWriteAllowedAfterSwitch(
+  state: ConnectionState,
+  snapshot: ConnectionSnapshot | undefined,
+  method: string,
+): void {
+  if (!snapshot) {
+    if (state.unconfirmedSwitch && method !== "GET") throw new CompanySwitchConfirmationRequiredError();
+    return;
+  }
+  if (method !== "GET" || snapshot.companySwitchBlocked) assertCallMayWriteAfterSwitch(snapshot);
+}
+
+/**
+ * A write answered with a status that means it was applied. 202 (accepted,
+ * maybe never applied) and any other 2xx are not. A GET is never a write.
+ */
+export function isCompletedWriteStatus(method: string, status: number | undefined): boolean {
+  switch (method) {
+    case "POST": return status === 200 || status === 201;
+    case "PUT": return status === 200 || status === 201 || status === 204;
+    case "PATCH":
+    case "DELETE": return status === 200 || status === 204;
+    default: return false;
+  }
+}
+
+/**
+ * After a RIK write succeeded: a confirmed call clears the pending switch it
+ * was admitted with, for calls admitted later. Calls already running keep
+ * their own captured requirement.
+ */
+export function recordWriteSucceededAfterSwitch(
+  state: ConnectionState,
+  snapshot: ConnectionSnapshot | undefined,
+  method: string,
+  status: number | undefined,
+): void {
+  if (!isCompletedWriteStatus(method, status) || !snapshot?.companySwitchConfirmed || !snapshot.pendingSwitch) return;
+  if (state.generation === snapshot.generation && state.unconfirmedSwitch === snapshot.pendingSwitch) {
+    state.unconfirmedSwitch = undefined;
+  }
+}
+
+export interface CompanySwitchConfirmationPayload {
+  category: "owner_confirmation_required_after_company_switch";
+  error: string;
+  previous_connection: { index: number; name: string; company: string | null };
+  active_connection: { index: number; name: string; company: string | null };
+  required_argument: typeof COMPANY_SWITCH_CONFIRMATION_ARG;
+  next_action: string;
+}
+
+/** The structured stop returned instead of a tool result whose write the switch guard stopped. */
+export function buildCompanySwitchConfirmationPayload(
+  fromIndex: number,
+  toIndex: number,
+  connectionNames: readonly string[],
+  companyName: (index: number) => string | null,
+): CompanySwitchConfirmationPayload {
+  const describe = (index: number) => ({
+    index,
+    name: connectionNames[index] ?? `connection:${index}`,
+    company: companyName(index),
+  });
+  const from = describe(fromIndex);
+  const to = describe(toIndex);
+  const label = (c: typeof from) => `[${c.index}] "${c.name}"${c.company ? ` (${c.company})` : ""}`;
+  const target = to.company ?? to.name;
+  return {
+    category: "owner_confirmation_required_after_company_switch",
+    error:
+      `Stopped before writing: switch_connection moved this server from ${label(from)} to ${label(to)}, ` +
+      `and the owner has not approved writing into ${target}. Approval given before the switch, or in an earlier ` +
+      `conversation, does not carry over. No write was made.`,
+    previous_connection: from,
+    active_connection: to,
+    required_argument: COMPANY_SWITCH_CONFIRMATION_ARG,
+    next_action:
+      `Ask the owner which company to use. Show the owner a fresh preview made on that connection (a plan_handle ` +
+      `this call carried was not used), and repeat the write with ${COMPANY_SWITCH_CONFIRMATION_ARG}: true only after ` +
+      `the owner approved that preview for ${target}.`,
+  };
+}
+
+/**
+ * Added to a result while the same switch still awaits the owner's confirmation.
+ * Only an explicit preview is called one; any other result (e.g. a local save
+ * that already happened) gets only the remaining RIK approval requirement.
+ */
+export function buildCompanySwitchPendingNotice(stop: CompanySwitchConfirmationPayload, preview: boolean) {
+  const target = stop.active_connection.company ?? stop.active_connection.name;
+  const requirement = preview
+    ? `The write that follows this preview stops unless it carries ${COMPANY_SWITCH_CONFIRMATION_ARG}: true, ` +
+      `given only after the owner approved this preview for ${target}. `
+    : `The next write into ${target} in e-arveldaja stops unless it carries ${COMPANY_SWITCH_CONFIRMATION_ARG}: true, ` +
+      `given only after the owner approved writing into ${target}. `;
+  return {
+    category: "owner_confirmation_pending_after_company_switch" as const,
+    note: `switch_connection moved this server to ${target}. ` + requirement +
+      `Approval given before the switch, or in an earlier conversation, does not carry over.`,
+    previous_connection: stop.previous_connection,
+    active_connection: stop.active_connection,
+    required_argument: stop.required_argument,
+  };
+}
+
 export function captureSnapshot(
   state: ConnectionState,
   opts?: { toolName?: string; isReadOnly?: boolean },
@@ -71,6 +224,7 @@ export function captureSnapshot(
     toolName: opts?.toolName,
     isReadOnly: opts?.isReadOnly,
     capturedAtMs: Date.now(),
+    ...(state.unconfirmedSwitch ? { pendingSwitch: state.unconfirmedSwitch } : {}),
   };
 }
 

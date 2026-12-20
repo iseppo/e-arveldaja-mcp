@@ -33,7 +33,7 @@ import { createElicitor } from "../elicitation.js";
 import { persistStartupCredentialImport } from "../tools/credential-tools.js";
 import { toolError } from "../tool-error.js";
 import { z } from "zod";
-import { toMcpJson } from "../mcp-json.js";
+import { parseMcpResponse, toMcpJson } from "../mcp-json.js";
 import { setLogger, log } from "../logger.js";
 import {
   maybeImportCredentialsOnStartup,
@@ -54,6 +54,11 @@ import {
   assertSnapshotCurrent,
   resolveDefaultConnectionIndex,
   buildConnectionMismatchPayload,
+  assertWriteAllowedAfterSwitch,
+  recordWriteSucceededAfterSwitch,
+  buildCompanySwitchConfirmationPayload,
+  buildCompanySwitchPendingNotice,
+  COMPANY_SWITCH_CONFIRMATION_ARG,
 } from "../connection-safety.js";
 import { createInvocationStorage, createScopedApiContext } from "../runtime/invocation-scope.js";
 import { createConnectionState } from "../runtime/connection-manager.js";
@@ -202,6 +207,36 @@ export function reportStartupCredentialImportOutcome(outcome: StartupCredentialI
 const CONNECTION_GUARD_SCHEMA = z.union([z.number().int(), z.string()]).optional().describe(
   "Expected connection (index or name from list_connections). Refused before any API request if it is not the active connection.",
 );
+const COMPANY_SWITCH_CONFIRMATION_SCHEMA = z.boolean().optional().describe(
+  "Only the owner may give this: true after the owner approved a preview made on the active connection after switch_connection. " +
+  "Approval given before a switch, or in an earlier conversation, never carries over.",
+);
+
+/**
+ * The call explicitly asked for a preview: `dry_run: true`, or a dry-run / prepare / preview mode.
+ * `execute: false` alone is not one (a guide or status mode ignores it); such a preview returns a plan_handle.
+ */
+function isPreviewCall(params: unknown): boolean {
+  if (!params || typeof params !== "object") return false;
+  const { dry_run: dryRun, mode } = params as Record<string, unknown>;
+  return dryRun === true ||
+    (typeof mode === "string" && (mode === "prepare" || mode === "preview" || mode.includes("dry_run")));
+}
+
+/** The text is a tool payload that returns a plan_handle (at any depth), not prose naming one. */
+function carriesPlanHandle(text: string): boolean {
+  if (!text.includes("plan_handle")) return false;
+  let payload: unknown;
+  try { payload = parseMcpResponse(text); } catch { return false; }
+  const visit = (value: unknown, depth: number): boolean => {
+    if (!value || typeof value !== "object" || depth > 8) return false;
+    if (Array.isArray(value)) return value.some(item => visit(item, depth + 1));
+    const record = value as Record<string, unknown>;
+    if (typeof record.plan_handle === "string" && record.plan_handle.length > 0) return true;
+    return Object.values(record).some(item => visit(item, depth + 1));
+  };
+  return visit(payload, 0);
+}
 
 /** True for the zod raw-shape form of `inputSchema` (a plain object of field schemas). */
 function isPlainRawShape(schema: unknown): schema is Record<string, unknown> {
@@ -315,14 +350,17 @@ export async function createMcpServer(
    * survives the async boundary without needing a unique token.
    */
   const inFlightMutations = new Set<ConnectionSnapshot>();
-  const requestGuard = () => {
+  const requestGuard = (method: string) => {
     const snapshot = invocationStorage.getStore();
     if (snapshot) {
       assertSnapshotCurrent(connectionState, snapshot);
     }
+    assertWriteAllowedAfterSwitch(connectionState, snapshot, method);
   };
+  const onWriteSucceeded = (method: string, status: number | undefined) =>
+    recordWriteSucceededAfterSwitch(connectionState, invocationStorage.getStore(), method, status);
   const connectionContexts = allConfigs.map((namedConfig, index) =>
-    buildApiContext(new HttpClient(namedConfig.config, `connection:${index}`, requestGuard))
+    buildApiContext(new HttpClient(namedConfig.config, `connection:${index}`, requestGuard, onWriteSucceeded))
   );
   // toolExposure decides which optional/redundant tools enter tools/list;
   // resolved here (before the server instructions) so both the setup-mode
@@ -392,6 +430,7 @@ export async function createMcpServer(
             toolSpec!.inputSchema = {
               ...(toolSpec!.inputSchema as Record<string, unknown>),
               connection: CONNECTION_GUARD_SCHEMA,
+              [COMPANY_SWITCH_CONFIRMATION_ARG]: COMPANY_SWITCH_CONFIRMATION_SCHEMA,
             };
           }
           // Refuse undeclared arguments instead of letting zod strip them: a
@@ -434,15 +473,20 @@ export async function createMcpServer(
       && toolName !== "get_server_status"
       && feature !== "setup"
       && feature !== "connection";
+    // Credential and connection tools never write company data: the switch stop does not apply.
+    const companySwitchStopApplies = feature !== "setup" && feature !== "connection";
     return (async (...args: unknown[]) => {
       const snapshot = captureSnapshot(connectionState, { toolName, isReadOnly });
+      if (!companySwitchStopApplies) delete snapshot.pendingSwitch;
       const extra = args.length >= 2 ? args[1] as any : undefined;
       if (guardConnection && args[0] && typeof args[0] === "object") {
         const params = args[0] as Record<string, unknown>;
         const expected = params.connection;
-        // Strip the guard argument so handlers that forward their params to
-        // the API never see it.
+        // Strip the guard arguments so handlers that forward their params to
+        // the API never see them.
         delete params.connection;
+        snapshot.companySwitchConfirmed = params[COMPANY_SWITCH_CONFIRMATION_ARG] === true;
+        delete params[COMPANY_SWITCH_CONFIRMATION_ARG];
         const mismatch = buildConnectionMismatchPayload(expected, snapshot.index, connectionNames);
         if (mismatch) {
           log("warning", `Tool "${toolName}" refused: ${mismatch.error}`);
@@ -482,9 +526,19 @@ export async function createMcpServer(
           const runInExtra = extra
             ? () => runWithExtra(extra, () => handler(...args))
             : () => handler(...args);
-          return runInExtra();
+          const result = await runInExtra();
+          // A handler that records per-row errors still gets the stop. The
+          // refused call sent no write: its own unconfirmed pending switch
+          // refused its first write (or plan consumption) and every request
+          // after it, so the stop hides no partial or uncertain write.
+          if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
+          // A confirmed call too: one that only read leaves the same switch pending.
+          return snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
+            ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0])
+            : result;
         });
       } catch (error) {
+        if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
         // When a mutation is interrupted by a connection switch, leave a
         // dedicated audit entry so the orphan is visible in audit history.
         // The request was blocked at requestGuard and never reached the API
@@ -538,6 +592,34 @@ export async function createMcpServer(
         }
       }
     }) as unknown as T;
+  }
+
+  function companySwitchPayload({ fromIndex, toIndex }: { fromIndex: number; toIndex: number }) {
+    return buildCompanySwitchConfirmationPayload(fromIndex, toIndex, connectionNames, (index) =>
+      auditResolver.getVerifiedCompanyIdentity(index) ?? allConfigs[index]?.verifiedCompanyName ?? null);
+  }
+
+  function companySwitchStop(toolName: string, snapshot: ConnectionSnapshot) {
+    const payload = companySwitchPayload(snapshot.companySwitchBlocked!);
+    log("warning", `Tool "${toolName}" stopped: ${payload.error}`);
+    return toolError(payload);
+  }
+
+  /**
+   * While the same switch still awaits confirmation, a result says so. Only an
+   * explicit preview (a returned plan_handle, or a dry_run / prepare / preview
+   * call) is called a preview. Any other non-readonly result (a local save,
+   * for example) gets only the remaining RIK approval requirement. A readonly
+   * result without a preview signal gets nothing.
+   */
+  function withCompanySwitchNotice(result: unknown, isReadOnly: boolean, pending: { fromIndex: number; toIndex: number }, params: unknown) {
+    const response = result as { content?: unknown; isError?: boolean } | undefined;
+    if (!response || response.isError || !Array.isArray(response.content)) return result;
+    const preview = isPreviewCall(params) ||
+      response.content.some(item => typeof item?.text === "string" && carriesPlanHandle(item.text));
+    if (isReadOnly && !preview) return result;
+    const notice = buildCompanySwitchPendingNotice(companySwitchPayload(pending), preview);
+    return { ...response, content: [...response.content, { type: "text", text: toMcpJson(notice) }] };
   }
 
   function wrapResourceHandler<T extends (...args: any[]) => any>(handler: T): T {

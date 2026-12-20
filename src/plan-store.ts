@@ -104,6 +104,8 @@ export function planHandleExpiresAt(handle: string): string | undefined {
 
 export interface ExecutionPlanStoreOptions {
   readonly getActiveScope: () => RuntimeSafetyScope;
+  /** Runs before a handle is burned; a throw leaves the plan usable (the company-switch stop). */
+  readonly beforeConsume?: () => void;
   readonly now?: () => number;
   readonly handleFactory?: () => Uint8Array;
   readonly ttlMs?: number;
@@ -244,6 +246,7 @@ export class ExecutionPlanStore {
   readonly #active = new Map<string, StoredExecutionPlan>();
   readonly #tombstones = new Map<string, Tombstone>();
   readonly #getActiveScope: () => RuntimeSafetyScope;
+  readonly #beforeConsume: (() => void) | undefined;
   readonly #now: () => number;
   readonly #handleFactory: () => Uint8Array;
   readonly #ttlMs: number;
@@ -252,6 +255,7 @@ export class ExecutionPlanStore {
 
   constructor(options: ExecutionPlanStoreOptions) {
     this.#getActiveScope = options.getActiveScope;
+    this.#beforeConsume = options.beforeConsume;
     this.#now = options.now ?? Date.now;
     this.#handleFactory = options.handleFactory ?? randomStoreHandleBytes;
     this.#ttlMs = options.ttlMs ?? EXECUTION_PLAN_TTL_MS;
@@ -379,6 +383,7 @@ export class ExecutionPlanStore {
 
   consume(handle: string, expectedDomain: string): StoredExecutionPlan {
     this.#validateHandle(handle);
+    this.#beforeConsume?.();
     const now = this.#readNow();
     const plan = this.#active.get(handle);
     if (!plan) {

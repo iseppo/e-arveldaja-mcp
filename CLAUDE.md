@@ -41,6 +41,14 @@ The active connection is in-process state: a server respawned by the MCP host st
 With 2+ connections every non-readonly tool gains an optional `connection` argument
 (index or name); a mismatch with the active connection is refused (`connection_mismatch`)
 before any API request. Pass it on every write in multi-company sessions (GitHub #61).
+After a `switch_connection` every call admitted while the stop is armed (captured in its
+snapshot as `pendingSwitch`) stops before its first RIK write (any non-GET) or plan-handle consume with
+`owner_confirmation_required_after_company_switch` (both companies named, nothing sent, plan not spent)
+unless that call carries `owner_confirmed_company_switch: true` (owner-only, after a fresh preview on that
+company). A refusal is terminal for the whole call; only a confirmed call's successful write in the same
+generation clears the stop, for later calls (GEAR S18; `assertWriteAllowedAfterSwitch`).
+Threat model: it catches an agent that switched and carried on by mistake, not a forged flag, and holds
+only within one running server process (restart, a second process and local files are outside it).
 Connection names are unique: when two distinct credentials derive the same name
 (e.g. `apikey.txt` + `apikey.TXT`, or `env-local` from two working dirs), later ones
 in load order get a deterministic `-2`, `-3`, … suffix, so a name-pinned call is never ambiguous.

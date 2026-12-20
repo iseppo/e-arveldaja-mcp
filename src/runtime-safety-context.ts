@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { types as utilTypes } from "node:util";
 import { getBaseUrlForServer, TOOL_EXPOSURE_KEYS, type NamedConfig, type ToolExposureConfig } from "./config.js";
 import { buildConnectionFingerprint } from "./connection-fingerprint.js";
-import type { ConnectionSnapshot } from "./connection-safety.js";
+import { assertCallMayWriteAfterSwitch, type ConnectionSnapshot } from "./connection-safety.js";
 import { ExecutionPlanStore, type ExecutionPlanStoreOptions } from "./plan-store.js";
 import { FileReferenceStore, type FileReferenceStoreOptions } from "./file-reference-store.js";
 import { OperationResultStore, type OperationResultStoreOptions } from "./operation-result-store.js";
@@ -204,6 +204,11 @@ export function createRuntimeSafetyContext(
   const planStore = new ExecutionPlanStore({
     ...options.planStore,
     getActiveScope,
+    // After switch_connection an unconfirmed execute stops before its plan is spent.
+    beforeConsume: () => {
+      const snapshot = options.invocationStorage.getStore();
+      if (snapshot) assertCallMayWriteAfterSwitch(snapshot);
+    },
   });
   const fileReferenceStore = new FileReferenceStore({
     ...options.fileReferenceStore,

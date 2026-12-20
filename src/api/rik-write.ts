@@ -1,5 +1,6 @@
 import type { AuditEntityType } from "../audit-log.js";
-import type { HttpClient } from "../http-client.js";
+import { isCompletedWriteStatus } from "../connection-safety.js";
+import { writeResponseStatus, type HttpClient } from "../http-client.js";
 import {
   classifyMutationFailure, isMutationIndeterminate, MutationIndeterminateError,
   type MutationOperation, type MutationFailureClass,
@@ -61,12 +62,16 @@ function dispatch(client: HttpClient, wire: WireRequest): Promise<ApiResponse> {
 
 async function attempt(client: HttpClient, wire: WireRequest, invalidate: Invalidate, caches: readonly string[]): Promise<Attempt> {
   let response: ApiResponse;
+  let status: number | undefined;
   try {
     response = await dispatch(client, wire);
+    status = writeResponseStatus(response);
     // Live RIK answers a successful write with HTTP 200 and body code 0
     // (2026-12-14: {"code":0,"created_object_id":…,"messages":["Outgoing payment has been saved."]}).
     // 204 is the client's own empty-body answer; 200/201 are kept as transport-style codes.
-    if (!response || !(response.code === 0 || response.code === 200 || response.code === 204 ||
+    // HTTP 202 (accepted, maybe never applied) or another unexpected 2xx is an unknown outcome.
+    if ((status !== undefined && !isCompletedWriteStatus(wire.method, status)) ||
+        !response || !(response.code === 0 || response.code === 200 || response.code === 204 ||
         (wire.method === "POST" && response.code === 201)) ||
         (wire.method === "POST" && response.created_object_id != null &&
           (!Number.isSafeInteger(response.created_object_id) || response.created_object_id <= 0)) ||
@@ -83,7 +88,14 @@ async function attempt(client: HttpClient, wire: WireRequest, invalidate: Invali
   }
   caches.forEach(invalidate);
   journalPostingsAfterWrite(client.cacheNamespace, wire.path);
+  // A create without a valid returned ID is still ambiguous to its caller
+  // (booking-guard verifies it by re-reading): it does not count as a write.
+  if (wire.method !== "POST" || isCreatedId(response.created_object_id)) client.onWriteSucceeded?.(wire.method, status);
   return { status: "success", response };
+}
+
+function isCreatedId(id: unknown): boolean {
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
 }
 
 function classified(error: unknown): error is MutationIndeterminateError {

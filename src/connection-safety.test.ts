@@ -7,6 +7,12 @@ import {
   buildSwitchBlockedPayload,
   resolveDefaultConnectionIndex,
   buildConnectionMismatchPayload,
+  buildCompanySwitchConfirmationPayload,
+  buildCompanySwitchPendingNotice,
+  assertWriteAllowedAfterSwitch,
+  recordWriteSucceededAfterSwitch,
+  CompanySwitchConfirmationRequiredError,
+  type ConnectionState,
 } from "./connection-safety.js";
 
 describe("captureSnapshot", () => {
@@ -209,5 +215,70 @@ describe("buildConnectionMismatchPayload", () => {
     });
     expect(buildConnectionMismatchPayload(0, 1, names)?.expected_connection).toBe(0);
     expect(buildConnectionMismatchPayload("", 1, names)?.category).toBe("connection_mismatch");
+  });
+});
+
+describe("company-switch stop (per call)", () => {
+  const switched = (): ConnectionState => ({ activeIndex: 1, generation: 1, unconfirmedSwitch: { fromIndex: 0, toIndex: 1 } });
+
+  it("binds the requirement at admission: a confirmed check or a failed write clears nothing", () => {
+    const state = switched();
+    const batch = captureSnapshot(state, { toolName: "batch_confirm_journals" });
+    const confirmed = { ...captureSnapshot(state, { toolName: "create_client" }), companySwitchConfirmed: true };
+
+    assertWriteAllowedAfterSwitch(state, confirmed, "POST");
+    expect(state.unconfirmedSwitch).toBeDefined();
+    recordWriteSucceededAfterSwitch(state, confirmed, "GET", 200);
+    expect(state.unconfirmedSwitch).toBeDefined();
+    // Accepted is not completed: 202, another 2xx or an unknown status clears nothing.
+    for (const status of [202, 206, 204, undefined]) recordWriteSucceededAfterSwitch(state, confirmed, "POST", status);
+    recordWriteSucceededAfterSwitch(state, confirmed, "PATCH", 201);
+    expect(state.unconfirmedSwitch).toBeDefined();
+
+    recordWriteSucceededAfterSwitch(state, confirmed, "POST", 200);
+    expect(state.unconfirmedSwitch).toBeUndefined();
+    // The batch admitted before the confirmed write keeps its own requirement.
+    assertWriteAllowedAfterSwitch(state, batch, "GET");
+    expect(() => assertWriteAllowedAfterSwitch(state, batch, "PATCH")).toThrow(CompanySwitchConfirmationRequiredError);
+    // A call admitted afterwards writes.
+    assertWriteAllowedAfterSwitch(state, captureSnapshot(state), "POST");
+  });
+
+  it("makes a refusal terminal for the call, reads included", () => {
+    const state = switched();
+    const call = captureSnapshot(state);
+    expect(() => assertWriteAllowedAfterSwitch(state, call, "POST")).toThrow(CompanySwitchConfirmationRequiredError);
+    expect(() => assertWriteAllowedAfterSwitch(state, call, "GET")).toThrow(CompanySwitchConfirmationRequiredError);
+  });
+
+  it("clears only the same switch in the same generation", () => {
+    const state = switched();
+    const confirmed = { ...captureSnapshot(state), companySwitchConfirmed: true };
+    state.generation = 2;
+    state.unconfirmedSwitch = { fromIndex: 1, toIndex: 0 };
+    recordWriteSucceededAfterSwitch(state, confirmed, "POST", 200);
+    expect(state.unconfirmedSwitch).toEqual({ fromIndex: 1, toIndex: 0 });
+  });
+
+  it("checks the generation and the pending switch's identity independently", () => {
+    const sameSwitchNewGeneration = switched();
+    const first = { ...captureSnapshot(sameSwitchNewGeneration), companySwitchConfirmed: true };
+    sameSwitchNewGeneration.generation = 2;
+    recordWriteSucceededAfterSwitch(sameSwitchNewGeneration, first, "POST", 200);
+    expect(sameSwitchNewGeneration.unconfirmedSwitch).toBe(first.pendingSwitch);
+
+    const sameGenerationOtherSwitch = switched();
+    const second = { ...captureSnapshot(sameGenerationOtherSwitch), companySwitchConfirmed: true };
+    sameGenerationOtherSwitch.unconfirmedSwitch = { fromIndex: 0, toIndex: 1 };
+    recordWriteSucceededAfterSwitch(sameGenerationOtherSwitch, second, "POST", 200);
+    expect(sameGenerationOtherSwitch.unconfirmedSwitch).toBeDefined();
+  });
+
+  it("calls only an explicit preview a preview", () => {
+    const stop = buildCompanySwitchConfirmationPayload(0, 1, ["a", "b"], index => (index === 1 ? "B OÜ" : null));
+    expect(buildCompanySwitchPendingNotice(stop, true).note).toContain("this preview");
+    const other = buildCompanySwitchPendingNotice(stop, false).note;
+    expect(other).not.toContain("preview");
+    expect(other).toContain("next write into B OÜ");
   });
 });

@@ -183,6 +183,14 @@ async function readBodyBounded(response: Response, maxBytes: number): Promise<Bu
   }
 }
 
+/** The HTTP status of each successful write answer, keyed by the returned body. */
+const writeStatuses = new WeakMap<object, number>();
+
+/** The HTTP status a successful non-GET request was answered with (undefined for other values). */
+export function writeResponseStatus(result: unknown): number | undefined {
+  return typeof result === "object" && result !== null ? writeStatuses.get(result) : undefined;
+}
+
 export class HttpClient {
   public readonly connectionFingerprint: string;
   /** API environment (demo vs live server), normalised like the fingerprint's. */
@@ -196,15 +204,23 @@ export class HttpClient {
   constructor(
     private config: Config,
     public readonly cacheNamespace = "connection:0",
-    private readonly requestGuard?: () => void,
+    private readonly requestGuard?: (method: HttpMethod) => void,
+    /**
+     * Called only by the RIK write adapter (src/api/rik-write.ts), after it
+     * validated the answer as a definite write: an HTTP success whose body
+     * contradicts it, or a create without a valid ID, is an unknown outcome.
+     * The company-switch stop clears on a confirmed call's definite write,
+     * and only on a completed HTTP status (see isCompletedWriteStatus).
+     */
+    readonly onWriteSucceeded?: (method: HttpMethod, status: number | undefined) => void,
   ) {
     this.connectionFingerprint = buildConnectionFingerprint(config);
     this.apiBaseUrl = config.baseUrl.trim().replace(/\/+$/, "");
     this.authBrake = authBrakeFor(this.apiBaseUrl);
   }
 
-  private assertRequestAllowed(): void {
-    this.requestGuard?.();
+  private assertRequestAllowed(method: HttpMethod): void {
+    this.requestGuard?.(method);
   }
 
   private async waitForRateLimitTurn(): Promise<void> {
@@ -520,10 +536,10 @@ export class HttpClient {
     const signingPath = url.pathname;
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      this.assertRequestAllowed();
+      this.assertRequestAllowed(method);
 
       await this.waitForRateLimitTurn();
-      this.assertRequestAllowed();
+      this.assertRequestAllowed(method);
       this.assertAuthBrakeOpen(method, path);
 
       // Fresh auth headers for each attempt, signed after the queue wait so
@@ -561,7 +577,7 @@ export class HttpClient {
             attempt < MAX_RETRIES
           ) {
             if (method === "PUT") retry.uncertainPut ??= HttpClient.formatNetworkError(method, path, error);
-            this.assertRequestAllowed();
+            this.assertRequestAllowed(method);
             await HttpClient.sleep(INITIAL_RETRY_DELAY_MS * (2 ** attempt));
             continue;
           }
@@ -582,7 +598,7 @@ export class HttpClient {
 
         if (!response.ok) {
           if (HttpClient.shouldRetryStatus(method, response.status) && attempt < MAX_RETRIES) {
-            this.assertRequestAllowed();
+            this.assertRequestAllowed(method);
             await HttpClient.sleep(retryDelayMs(attempt, response));
             continue;
           }
@@ -636,7 +652,9 @@ export class HttpClient {
         }
 
         if (response.status === 204) {
-          return { code: 204, messages: [] } as T;
+          const empty = { code: 204, messages: [] };
+          if (method !== "GET") writeStatuses.set(empty, 204);
+          return empty as T;
         }
 
         const contentType = response.headers.get("content-type") ?? "";
@@ -648,7 +666,9 @@ export class HttpClient {
           // error so ambiguous-write recovery (TransactionsApi.confirm) treats
           // it as an indeterminate commit rather than a raw TypeError.
           try {
-            return await response.json() as T;
+            const parsed: unknown = await response.json();
+            if (method !== "GET" && typeof parsed === "object" && parsed !== null) writeStatuses.set(parsed, response.status);
+            return parsed as T;
           } catch (bodyError) {
             throw HttpClient.formatNetworkError(method, path, bodyError);
           }

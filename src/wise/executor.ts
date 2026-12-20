@@ -49,6 +49,7 @@ import { createBankTransaction, effectiveBankTransactionFields } from "../bank-t
 import { accountBindingRefusal } from "../banking/account-binding-refusal.js";
 import { hasPayrollWording, payrollLiabilityCandidates, resolvePayrollLiability, salaryPaymentEvidence } from "../banking/salary-payment.js";
 import { isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
+import { CompanySwitchConfirmationRequiredError } from "../connection-safety.js";
 import { BookingGuard, companyLedgerLockScope } from "../booking-guard.js";
 import { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import { LockBusyError, withOwnedFileLock } from "../file-lock.js";
@@ -2155,6 +2156,8 @@ async function runWiseImport(
         }
 
       } catch (err) {
+        // The company-switch stop ends the whole import (nothing was sent).
+        if (err instanceof CompanySwitchConfirmationRequiredError) throw err;
         if (err instanceof ReviewedDraftConflict) {
           skipped.push({ wise_id: command.wise_id, kind: "error", reason: err.message, reviewed_draft_conflict_id: err.wiseId });
           blockedRows.add(command.row_index);

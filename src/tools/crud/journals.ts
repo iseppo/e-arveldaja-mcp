@@ -40,6 +40,7 @@ import {
   validateUpdateFields,
 } from "./shared.js";
 import { isMutationIndeterminate } from "../../mutation-outcome.js";
+import { CompanySwitchConfirmationRequiredError } from "../../connection-safety.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../../api/journals.api.js";
 import { salaryJournalCheck } from "../../banking/salary-payment-guard.js";
 import { acquireEquityLock, equityJournalGuardApplies, evaluateEquityJournalPolicy, evaluateJournalRemoval, type EquityPolicyFlags, withEquityLock } from "../../equity-journal-policy.js";
@@ -806,6 +807,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           });
           results.push({ id, status: "confirmed", ...(salaryWarnings.length > 0 ? { warnings: salaryWarnings } : {}) });
         } catch (error: unknown) {
+          // The company-switch stop ends the whole batch (nothing was sent).
+          if (error instanceof CompanySwitchConfirmationRequiredError) throw error;
           const message = error instanceof Error ? error.message : String(error);
           if (isMutationIndeterminate(error)) {
             // The confirm may have committed: never report it as a plain failure.

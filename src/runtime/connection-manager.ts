@@ -16,7 +16,7 @@ export function createConnectionState(activeIndex = 0): ConnectionState {
 
 /**
  * Perform the connection switch atomically: bump the generation, repoint the
- * active index, and clear BOTH the previous and target connection caches so one
+ * active index, arm the owner-confirmation stop for the first write, and clear BOTH the previous and target connection caches so one
  * company's data is never served to another. Returns the fresh snapshot for the
  * now-active connection.
  *
@@ -31,6 +31,7 @@ export function switchActiveConnection(
 ): ConnectionSnapshot {
   state.generation += 1;
   state.activeIndex = targetIndex;
+  state.unconfirmedSwitch = { fromIndex: previousIndex, toIndex: targetIndex };
   clearConnectionCaches(previousIndex);
   clearConnectionCaches(targetIndex);
   return captureSnapshot(state);
