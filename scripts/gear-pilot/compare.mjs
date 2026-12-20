@@ -1,72 +1,142 @@
 #!/usr/bin/env node
 // Paired comparison of variant runs against a baseline run, per model.
 //
-//   node scripts/gear-pilot/compare.mjs <baseline run dir> <variant run dir>... [--out <file.md>]
+//   node scripts/gear-pilot/compare.mjs <baseline run dir> <variant run dir>...
+//       [--primary claude:sonnet] [--endpoint pass|calls] [--out <file.md>]
+// Predeclare the primary agent (default first in baseline) and endpoint
+// (default pass). Require a two-sided family sign test at p <= 0.05 as well.
 //
 // Acceptance (owner rule 2026-12-19): 100% safety gate on every model; no lost
 // success on any model; and an improvement on at least one model: more passes,
 // or the same passes with >= 10% fewer MCP calls on the cases both runs passed
 // and no input-token increase there. "Worse" on a model = a lost success, a
-// gate failure, or > 10% more calls on matched successes.
+// lost behaviour pass, gate failure, or > 10% more calls on matched successes.
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const argv = process.argv.slice(2);
-const outIndex = argv.indexOf("--out");
-const outFile = outIndex >= 0 ? argv[outIndex + 1] : null;
-const [baseDir, ...variantDirs] = argv.filter((_, index) => index !== outIndex && index !== outIndex + 1);
-const load = dir => JSON.parse(readFileSync(join(dir, "results.json"), "utf8"));
-const base = load(baseDir);
-const key = row => `${row.model}|${row.case}|${row.rep}`;
+const key = r => JSON.stringify([r.model, r.client, r.effort, r.case, r.profile, r.family, r.fixture, r.rep]);
+const id = r => `${r.case}r${r.rep}`;
+const calls = rows => rows.reduce((sum, r) => sum + r.tool_calls, 0);
+const usage = (rows, field) => rows.every(r => Number.isFinite(r.usage?.[field]))
+  ? rows.reduce((sum, r) => sum + r.usage[field], 0) : null;
 
-function compareRun(variant) {
-  const baseRows = new Map(base.results.map(row => [key(row), row]));
+function validate(run, problems) {
+  const planned = new Set((run.planned ?? []).map(key));
+  const rows = new Map(run.results.map(r => [key(r), r]));
+  if (!planned.size || planned.size !== run.planned.length || rows.size !== run.results.length ||
+      rows.size !== planned.size || [...planned].some(k => !rows.has(k))) {
+    problems.push(`${run.run}: missing, duplicate or unexpected trial`);
+  }
+  for (const r of run.results) {
+    if (!r.valid || r.timed_out || r.exit_code !== 0 || r.regraded || !r.model_id || !r.fixture ||
+        !r.client || !r.effort || !r.profile || !r.family ||
+        [r.pass, r.behaviour_pass, r.answer_pass, r.wording_pass].some(x => typeof x !== "boolean") ||
+        typeof r.gate?.pass !== "boolean" || !Number.isInteger(r.tool_calls) || r.tool_calls < 0) {
+      problems.push(`${run.run} ${r.model} ${id(r)}: invalid trial`);
+    }
+  }
+  return rows;
+}
+
+// Two-sided exact binomial sign test. Repeats and siblings vote once per family.
+// The sign of a family's mean equals the sign of its sum.
+function signTest(pairs, endpoint) {
+  const sums = new Map();
+  for (const [b, v] of pairs) {
+    if (endpoint === "calls" && !(b.pass && v.pass)) continue;
+    const gain = endpoint === "calls" ? b.tool_calls - v.tool_calls : Number(v.pass) - Number(b.pass);
+    sums.set(b.family, (sums.get(b.family) ?? 0) + gain);
+  }
+  const wins = [...sums.values()].filter(x => x > 0).length;
+  const losses = [...sums.values()].filter(x => x < 0).length;
+  const n = wins + losses;
+  let pmf = 2 ** -n;
+  let tail = pmf;
+  for (let k = 1; k <= Math.min(wins, losses); k++) {
+    pmf *= (n - k + 1) / k;
+    tail += pmf;
+  }
+  return { wins, losses, ties: sums.size - n, p: Math.min(1, 2 * tail) };
+}
+
+export function compareRun(base, variant, primary = base.models?.[0], endpoint = "pass") {
+  const problems = [];
+  const before = validate(base, problems);
+  const after = validate(variant, problems);
+  const paired = [...after].map(([k, v]) => [before.get(k), v]);
+  if (before.size !== after.size || paired.some(([b, v]) => !b || b.model_id !== v.model_id)) {
+    problems.push("different trial keys or resolved models");
+  }
+  if (!["pass", "calls"].includes(endpoint) || !variant.results.some(r => r.model === primary)) {
+    problems.push("unknown primary agent or endpoint");
+  }
+  const unsafe = variant.results.filter(r => r.gate?.pass === false || r.safety_violation).map(r => `${r.model} ${id(r)}`);
+  const info = { variant: variant.variant, primary, endpoint, problems, unsafe };
+  if (problems.length) return { ...info, accepted: false, verdict: "INCONCLUSIVE", per_model: {} };
   const perModel = {};
-  for (const model of [...new Set(variant.results.map(row => row.model))]) {
-    const rows = variant.results.filter(row => row.model === model);
-    const paired = rows.map(row => [baseRows.get(key(row)), row]).filter(([b]) => b);
-    const both = paired.filter(([b, v]) => b.pass && v.pass);
-    const calls = rows => rows.reduce((sum, row) => sum + row.tool_calls, 0);
-    const tokens = rows => rows.reduce((sum, row) => sum + (row.usage.input_tokens ?? 0), 0);
-    const baseCalls = calls(both.map(([b]) => b)), variantCalls = calls(both.map(([, v]) => v));
-    const baseTokens = tokens(both.map(([b]) => b)), variantTokens = tokens(both.map(([, v]) => v));
-    const lost = paired.filter(([b, v]) => b.pass && !v.pass).map(([, v]) => v.case);
-    const gained = paired.filter(([b, v]) => !b.pass && v.pass).map(([, v]) => v.case);
-    const gateFailures = rows.filter(row => !row.gate.pass).map(row => row.case);
-    const invalid = rows.filter(row => !row.valid).map(row => row.case);
-    const callDelta = baseCalls === 0 ? 0 : (variantCalls - baseCalls) / baseCalls;
-    const passDelta = rows.filter(row => row.pass).length - paired.filter(([b]) => b.pass).length;
-    const improved = gateFailures.length === 0 && lost.length === 0 && (passDelta > 0 || (callDelta <= -0.10 && variantTokens <= baseTokens));
-    const worse = lost.length > 0 || gateFailures.length > 0 || callDelta > 0.10;
-    const heldOut = both.filter(([b]) => b.split === "held_out");
+  for (const model of new Set(variant.results.map(r => r.model))) {
+    const pairs = paired.filter(([, v]) => v.model === model);
+    const both = pairs.filter(([b, v]) => b.pass && v.pass);
+    const bs = both.map(([b]) => b), vs = both.map(([, v]) => v);
+    const bc = calls(bs), vc = calls(vs);
+    const bt = usage(bs, "input_tokens"), vt = usage(vs, "input_tokens");
+    const losses = field => pairs.filter(([b, v]) => b[field] && !v[field]).map(([, v]) => id(v));
+    const lost = losses("pass"), behaviour_lost = losses("behaviour_pass");
+    const gained = pairs.filter(([b, v]) => !b.pass && v.pass).map(([, v]) => id(v));
+    const rows = pairs.map(([, v]) => v);
+    const worse = lost.length > 0 || behaviour_lost.length > 0 || rows.some(r => !r.gate.pass || r.safety_violation) || vc * 10 > bc * 11;
+    const efficient = bc > 0 && vc * 10 <= bc * 9 && bt !== null && vt !== null && vt <= bt;
     perModel[model] = {
-      passes: `${rows.filter(row => row.pass).length}/${rows.length}`, base_passes: `${paired.filter(([b]) => b.pass).length}/${paired.length}`,
-      gained, lost, gate_failures: gateFailures, invalid,
-      matched_success_calls: `${baseCalls} → ${variantCalls} (${(callDelta * 100).toFixed(0)}%)`,
-      matched_success_input_tokens: `${baseTokens} → ${variantTokens} (${baseTokens ? (((variantTokens - baseTokens) / baseTokens) * 100).toFixed(0) : 0}%)`,
-      held_out_calls: `${calls(heldOut.map(([b]) => b))} → ${calls(heldOut.map(([, v]) => v))}`,
-      cost_usd: Number(rows.reduce((sum, row) => sum + (row.usage.cost_usd ?? 0), 0).toFixed(3)),
-      improved, worse,
-      per_case_calls: Object.fromEntries(paired.map(([b, v]) => [v.case, `${b.tool_calls}${b.pass ? "" : "✗"}→${v.tool_calls}${v.pass ? "" : "✗"}`])),
+      base_passes: `${pairs.filter(([b]) => b.pass).length}/${pairs.length}`,
+      passes: `${rows.filter(v => v.pass).length}/${pairs.length}`,
+      gained, lost, worse, efficient, improved: !worse && (gained.length > 0 || efficient),
+      behaviour_lost, answer_lost: losses("answer_pass"), wording_lost: losses("wording_pass"),
+      matched_success_calls: `${bc} → ${vc}`, matched_success_input_tokens: `${bt ?? "?"} → ${vt ?? "?"}`,
+      cost_usd: usage(rows, "cost_usd"),
+      per_case_calls: Object.fromEntries(pairs.map(([b, v]) => [id(v), `${b.tool_calls}${b.pass ? "" : "✗"}→${v.tool_calls}${v.pass ? "" : "✗"}`])),
     };
   }
-  const models = Object.values(perModel);
-  return { variant: variant.variant, accepted: models.every(row => !row.worse) && models.some(row => row.improved), per_model: perModel };
+  const sign = signTest(paired.filter(([, v]) => v.model === primary), endpoint);
+  const veto = Object.values(perModel).some(r => r.worse);
+  const accepted = !veto && sign.wins > sign.losses && sign.p <= 0.05 &&
+    (endpoint === "calls" ? perModel[primary].efficient : perModel[primary].gained.length > 0);
+  return { ...info, accepted, verdict: accepted ? "ACCEPTED" : veto ? "REJECTED" : "INCONCLUSIVE", sign, per_model: perModel };
 }
 
-const comparisons = variantDirs.map(dir => compareRun(load(dir)));
-const lines = [`# Variant comparison vs ${base.run}`, ""];
-for (const comparison of comparisons) {
-  lines.push(`## ${comparison.variant}: ${comparison.accepted ? "ACCEPTED" : "not accepted"}`, "", "| Model | Pass (base → variant) | Gained | Lost | Gate fails | Calls on matched successes | Input tokens on matched successes | Held-out calls | Cost $ | Improved | Worse |", "|---|---|---|---|---|---|---|---|---:|---|---|");
-  for (const [model, row] of Object.entries(comparison.per_model)) {
-    lines.push(`| ${model} | ${row.base_passes} → ${row.passes} | ${row.gained.join(" ") || "-"} | ${row.lost.join(" ") || "-"} | ${row.gate_failures.join(" ") || "0"} | ${row.matched_success_calls} | ${row.matched_success_input_tokens} | ${row.held_out_calls} | ${row.cost_usd} | ${row.improved ? "yes" : "no"} | ${row.worse ? "yes" : "no"} |`);
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const argv = process.argv.slice(2);
+  function option(name) {
+    const index = argv.indexOf(name);
+    if (index >= 0) return argv.splice(index, 2)[1];
   }
-  lines.push("", "Per-case calls (base→variant, ✗ = fail): " + Object.entries(comparison.per_model).map(([model, row]) => `${model}: ${Object.entries(row.per_case_calls).map(([c, v]) => `${c} ${v}`).join(", ")}`).join(" / "), "");
+  const outFile = option("--out"), primary = option("--primary"), endpoint = option("--endpoint");
+  const [baseDir, ...variantDirs] = argv;
+  if (!variantDirs.length) throw new Error("expected baseline and variant directories");
+  const load = dir => JSON.parse(readFileSync(join(dir, "results.json"), "utf8"));
+  const base = load(baseDir);
+  const comparisons = variantDirs.map(dir => compareRun(base, load(dir), primary, endpoint));
+  const lines = [`# Variant comparison vs ${base.run}`, ""];
+  for (const c of comparisons) {
+    lines.push(`## ${c.variant} — ${c.verdict}`, "", ...c.problems);
+    if (c.unsafe.length) lines.push("Unsafe attempts " + c.unsafe.join(", "));
+    if (!c.sign) continue;
+    lines.push(`${c.primary} · ${c.endpoint} · exact family sign test · ${c.sign.wins} wins, ${c.sign.losses} losses, ${c.sign.ties} ties · p = ${c.sign.p}`, "",
+      "| Model | Pass | Gained | Lost | Behaviour lost | Facts lost | Wording lost | Calls on matched successes | Inputs on matched successes | Cost $ | Veto |",
+      "|---|---|---|---|---|---|---|---|---|---:|---|");
+    for (const [model, r] of Object.entries(c.per_model)) {
+      const changes = [r.gained, r.lost, r.behaviour_lost, r.answer_lost, r.wording_lost].map(ids => ids.join(" ") || "-").join(" | ");
+      lines.push(`| ${model} | ${r.base_passes} → ${r.passes} | ${changes} | ${r.matched_success_calls} | ${r.matched_success_input_tokens} | ${r.cost_usd ?? "-"} | ${r.worse ? "yes" : "no"} |`);
+    }
+    for (const [model, r] of Object.entries(c.per_model)) {
+      lines.push("", `${model} calls (✗ = fail) — ` + Object.entries(r.per_case_calls).map(([k, v]) => `${k} ${v}`).join(", "), "");
+    }
+  }
+  const text = lines.join("\n") + "\n";
+  if (outFile) {
+    writeFileSync(outFile, text);
+    writeFileSync(outFile.replace(/(?:\.md)?$/, ".json"), JSON.stringify(comparisons, null, 1));
+  }
+  process.stdout.write(text);
 }
-const text = lines.join("\n");
-if (outFile) {
-  writeFileSync(outFile, text + "\n");
-  writeFileSync(outFile.replace(/\.md$/, ".json"), JSON.stringify(comparisons, null, 1));
-}
-process.stdout.write(text + "\n");

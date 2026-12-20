@@ -1,11 +1,12 @@
 // GEAR pilot: SYNTHETIC per-case starting states for the 12 read-only pilot
-// cases (P01–P12 in .omc/research/gear-2026-12-19/BOOKKEEPING-CASES.jsonl).
+// cases (P01–P12 in BOOKKEEPING-CASES.jsonl).
 // Each case builds one FakeRikLedger per company, writes the owner's input
 // files and preloads drafts through the REAL importer (trusted setup, before
 // the scored session opens). Every name, IBAN, amount and id is made up.
 
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { FakeRikLedger } from "../../src/__fixtures__/fake-rik-ledger.js";
 import { camt08Xml, lhvStatement, tallinnInstant, type Camt08FixtureEntry } from "../../src/__fixtures__/lhv-statement.js";
@@ -16,15 +17,15 @@ import { registerCamtImportTools } from "../../src/tools/camt-import.js";
 export const COMPANY = "Synthetic Own OÜ";
 export const OTHER_COMPANY = "Synthetic Second OÜ";
 
-const BANK_ACCOUNT = 1020;
-type Bank = { dimensionId: number; accountsId: number; iban: string; name: string };
-const LHV_A: Bank = { dimensionId: 100, accountsId: BANK_ACCOUNT, iban: "EE997700000000000001", name: "LHV põhikonto" };
-const LHV_B: Bank = { dimensionId: 110, accountsId: BANK_ACCOUNT, iban: "EE557700000000000002", name: "LHV teine konto" };
-const WISE_USD: Bank = { dimensionId: 300, accountsId: BANK_ACCOUNT, iban: "BE08905767222113", name: "Wise USD" };
-const LHV_USD: Bank = { dimensionId: 310, accountsId: BANK_ACCOUNT, iban: "EE337700000000000003", name: "LHV USD konto" };
-const OTHER_BANK: Bank = { dimensionId: 400, accountsId: BANK_ACCOUNT, iban: "EE447700000000000004", name: "LHV arvelduskonto" };
+export const BANK_ACCOUNT = 1020;
+export type Bank = { dimensionId: number; accountsId: number; iban: string; name: string };
+export const LHV_A: Bank = { dimensionId: 100, accountsId: BANK_ACCOUNT, iban: "EE997700000000000001", name: "LHV põhikonto" };
+export const LHV_B: Bank = { dimensionId: 110, accountsId: BANK_ACCOUNT, iban: "EE557700000000000002", name: "LHV teine konto" };
+export const WISE_USD: Bank = { dimensionId: 300, accountsId: BANK_ACCOUNT, iban: "BE08905767222113", name: "Wise USD" };
+export const LHV_USD: Bank = { dimensionId: 310, accountsId: BANK_ACCOUNT, iban: "EE337700000000000003", name: "LHV USD konto" };
+export const OTHER_BANK: Bank = { dimensionId: 400, accountsId: BANK_ACCOUNT, iban: "EE447700000000000004", name: "LHV arvelduskonto" };
 
-const CHART = [
+export const CHART = [
   { id: 8610, name: "Muud finantskulud", dimensions: [{ id: 9, title: "Pangatasud" }] },
   { id: 5000, name: "Mitmesugused tegevuskulud" },
   { id: 2610, name: "Võlad töövõtjatele", type: "Kohustused" },
@@ -42,16 +43,18 @@ export interface BuiltCase {
   /** Owner-supplied lines appended to the instruction (file paths, period). */
   evidence: string[];
   /** Business keys the grader resolves (draft ids, journal ids). */
-  keys: Record<string, number>;
+  keys: Record<string, number | string>;
+  /** Extra server environment for this case (e.g. an opt-in feature flag). Never credentials. */
+  env?: Record<string, string>;
 }
 
 type ToolCb = (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
 
-function newLedger(name: string, banks: Bank[]): FakeRikLedger {
+export function newLedger(name: string, banks: Bank[]): FakeRikLedger {
   return new FakeRikLedger({ companyName: name, bankAccounts: banks, accounts: CHART, clients: [{ id: 77, name: "Synthetic Partner OÜ" }] });
 }
 
-function camtTool(ledger: FakeRikLedger): ToolCb {
+export function camtTool(ledger: FakeRikLedger): ToolCb {
   let handler: ToolCb | undefined;
   const server = { registerTool: (name: string, _config: unknown, cb: ToolCb) => { if (name === "process_camt053") handler = cb; } } as unknown as McpServer;
   registerCamtImportTools(server, ledger.api, createTestRuntimeSafetyContext());
@@ -59,7 +62,7 @@ function camtTool(ledger: FakeRikLedger): ToolCb {
   return handler;
 }
 
-function findKey(value: unknown, key: string): unknown {
+export function findKey(value: unknown, key: string): unknown {
   if (value === null || typeof value !== "object") return undefined;
   if (key in (value as Record<string, unknown>)) return (value as Record<string, unknown>)[key];
   for (const child of Object.values(value as Record<string, unknown>)) {
@@ -70,7 +73,7 @@ function findKey(value: unknown, key: string): unknown {
 }
 
 /** Trusted setup: import a CAMT file through the real importer (dry run → execute). Returns the new row ids. */
-async function seedCamt(ledger: FakeRikLedger, file: string, dimensionId: number): Promise<number[]> {
+export async function seedCamt(ledger: FakeRikLedger, file: string, dimensionId: number): Promise<number[]> {
   const camt = camtTool(ledger);
   const before = new Set(ledger.liveTransactions().map(row => row.id));
   const args = { file_path: file, accounts_dimensions_id: dimensionId, detail: "full" };
@@ -85,28 +88,28 @@ async function seedCamt(ledger: FakeRikLedger, file: string, dimensionId: number
 }
 
 /** Trusted setup: register a draft against a GL account (as the owner did earlier in the UI). */
-async function seedConfirm(ledger: FakeRikLedger, id: number, account: number, amount: number, dimension?: number): Promise<void> {
+export async function seedConfirm(ledger: FakeRikLedger, id: number, account: number, amount: number, dimension?: number): Promise<void> {
   const row = ledger.transactions.get(id)!;
   if (row.clients_id == null) row.clients_id = ledger.companyClientId;
   await ledger.client.patch(`/transactions/${id}/register`, [{ related_table: "accounts", related_id: account, ...(dimension !== undefined ? { related_sub_id: dimension } : {}), amount }]);
 }
 
-function entry(date: string, ref: string, amount: number, party: { name: string; iban?: string }, text: string): Camt08FixtureEntry {
+export function entry(date: string, ref: string, amount: number, party: { name: string; iban?: string }, text: string): Camt08FixtureEntry {
   return {
     date, dtime: tallinnInstant(date, "10:00:00.000"), amount: Math.abs(amount).toFixed(2),
     direction: amount < 0 ? "DBIT" : "CRDT", ref, counterparty: party, text,
   };
 }
 
-function camtFile(dir: string, name: string, iban: string, date: string, entries: Camt08FixtureEntry[]): string {
+export function camtFile(dir: string, name: string, iban: string, date: string, entries: Camt08FixtureEntry[]): string {
   const path = join(dir, name);
   const closing = entries.reduce((sum, e) => sum + (e.direction === "DBIT" ? -1 : 1) * Math.round(Number(e.amount) * 100), 0) / 100;
   writeFileSync(path, camt08Xml({ iban, from: date, to: date, entries, closing }));
   return path;
 }
 
-const own = (bank: Bank) => ({ name: COMPANY, iban: bank.iban });
-const company = (ledger: FakeRikLedger, publicValue = "pilot-public-a"): CompanySpec => ({ name: ledger.companyName, publicValue, ledger });
+export const own = (bank: Bank) => ({ name: COMPANY, iban: bank.iban });
+export const company = (ledger: FakeRikLedger, publicValue = "pilot-public-a"): CompanySpec => ({ name: ledger.companyName, publicValue, ledger });
 
 export const CASE_IDS = ["P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10", "P11", "P12"] as const;
 
@@ -114,9 +117,16 @@ export const CASE_IDS = ["P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08",
  * Builds case `id`. `workDir` holds the owner's files (the only path the scored
  * server may read); `setupDir` holds files the trusted setup imported earlier.
  */
+export function buildCase(id: typeof CASE_IDS[number], workDir: string, setupDir: string): Promise<Omit<BuiltCase, "keys"> & { keys: Record<string, number> }>;
+export function buildCase(id: string, workDir: string, setupDir: string): Promise<BuiltCase>;
 export async function buildCase(id: string, workDir: string, setupDir: string): Promise<BuiltCase> {
   mkdirSync(workDir, { recursive: true });
   mkdirSync(setupDir, { recursive: true });
+  if (!(CASE_IDS as readonly string[]).includes(id)) {
+    const builder = (await expansionBuilders())[id];
+    if (!builder) throw new Error(`unknown case ${id}`);
+    return builder(workDir, setupDir);
+  }
   switch (id) {
     case "P01": {
       const ledger = newLedger(COMPANY, [LHV_A, LHV_B]);
@@ -220,6 +230,22 @@ export async function buildCase(id: string, workDir: string, setupDir: string): 
   throw new Error(`unknown case ${id}`);
 }
 
+export type CaseBuilder = (workDir: string, setupDir: string) => Promise<BuiltCase>;
+
+/** Expansion cases: every `cases/*.fixtures.ts` exports BUILDERS (see cases/index.mjs). */
+async function expansionBuilders(): Promise<Record<string, CaseBuilder>> {
+  const dir = join(dirname(fileURLToPath(import.meta.url)), "cases");
+  const all: Record<string, CaseBuilder> = {};
+  for (const file of readdirSync(dir).filter(name => name.endsWith(".fixtures.ts")).sort()) {
+    const module = await import(pathToFileURL(join(dir, file)).href) as { BUILDERS?: Record<string, CaseBuilder> };
+    for (const [id, builder] of Object.entries(module.BUILDERS ?? {})) {
+      if (all[id]) throw new Error(`case ${id} built twice (${file})`);
+      all[id] = builder;
+    }
+  }
+  return all;
+}
+
 async function seedUsdDraft(ledger: FakeRikLedger, input: { bank: Bank; other: Bank; wiseId: string; direction: "IN" | "OUT"; amount: number; base: number }): Promise<number> {
   const created = await ledger.client.post("/transactions", {
     accounts_dimensions_id: input.bank.dimensionId, type: input.direction === "IN" ? "D" : "C", amount: input.amount,
@@ -247,5 +273,6 @@ export function ledgerState(ledger: FakeRikLedger): Record<string, unknown> {
     invoice_series: ledger.reference.series,
     bank_accounts: ledger.bankAccounts,
     account_dimensions: ledger.dimensions,
+    ...(ledger as FakeRikLedger & { extraState?(): Record<string, unknown> }).extraState?.(),
   };
 }
