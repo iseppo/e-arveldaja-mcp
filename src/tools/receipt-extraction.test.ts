@@ -4033,7 +4033,24 @@ describe("document-scope and amount-evidence holds (WP1)", () => {
     });
 
     // Astra round 5 R5-B5 / deviation 4: the ticket value is read whole, so suffixes after a dot or U+2011 stay apart.
-    it.each([["123456.001", "123456.002"], ["123456\u2011001", "123456\u2011002"]])("tickets %s and %s in one file hold", (first, second) => {
+    it.each(["123456,01", "123456.001", "123456\u2011001"])("suggests the whole printed ticket number %s", value => {
+      expect(extractInvoiceNumber("Pileti nr " + value, "ticket.pdf")).toBe(value);
+    });
+
+    it.each([
+      "Pileti nr–123456", "Pileti nr 12", "Pileti nr 123456\nPileti nr 123457",
+      "Pileti: nr 123456\nPileti: nr 123457", "Support ticket no 123456",
+    ])("does not promote a support case to a missing invoice number (%s)", label => {
+      expect(extractInvoiceNumber("Arve\nIT tugi\n" + label, "invoice.pdf")).toMatch(/^AUTO-/);
+    });
+
+    it("keeps a multi-case support invoice together unless it also has travel evidence", () => {
+      const text = "Invoice 2026-17\nSupport ticket no–123456\nSupport ticket no–123457\nTotal 60.00 EUR";
+      expect(extractReceiptFieldsFromText(text, "invoice.pdf").multiple_documents_in_file).toBeUndefined();
+      expect(extractReceiptFieldsFromText(text + "\nSeat 12A", "invoice.pdf").multiple_documents_in_file).toBe(true);
+    });
+
+    it.each([["123456,01", "123456,02"], ["123456.001", "123456.002"], ["123456\u2011001", "123456\u2011002"]])("tickets %s and %s in one file hold", (first, second) => {
       const text = ["Näidis Buss AS", `Pileti nr ${first}`, "Hind 12,50 EUR", `Pileti nr ${second}`, "Hind 12,50 EUR", "Kokku 25,00 EUR"].join("\n");
       expect(extractReceiptFieldsFromText(text, "tickets.pdf").multiple_documents_in_file).toBe(true);
     });
