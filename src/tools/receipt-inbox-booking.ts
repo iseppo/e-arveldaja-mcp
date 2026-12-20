@@ -327,6 +327,8 @@ export async function createAndMaybeMatchPurchaseInvoice(
   consumedTransactionIds: Set<number>,
   /** During a batch mutation pass, null means no bank link was approved for this file. */
   approvedBankTransactionId?: number | null,
+  /** A ticket with payment proof may only be linked to that same row. */
+  ticketPaymentId?: number,
 ): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "possible_duplicate_postings" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold">> {
   const file = snapshot.file;
   // The inbox dir-entry name is untrusted (control chars, odd bytes): upload and
@@ -492,7 +494,11 @@ export async function createAndMaybeMatchPurchaseInvoice(
   }
 
   const dryRunMatch = findBestTransactionMatch(bankTransactions, invoiceDraft, consumedTransactionIds);
-  const rawCandidate = dryRunMatch.candidate;
+  // Compare after scoring. Never break a tie by filtering the input rows.
+  const differentPayment = ticketPaymentId !== undefined && dryRunMatch.candidate !== undefined &&
+    dryRunMatch.candidate.transaction_id !== ticketPaymentId;
+  if (differentPayment) notes.push("The bank match differs from the ticket payment evidence. Leave it unlinked for review.");
+  const rawCandidate = differentPayment ? undefined : dryRunMatch.candidate;
   const approvedTransaction = rawCandidate ? bankTransactions.find(tx => tx.id === rawCandidate.transaction_id) : undefined;
   // Labelled numbers, plus a period- or amount-shaped one that is a live invoice's number.
   const namedNumbers = withLedgerNumbers(invoiceNumbersNamedInText(approvedTransaction?.description), context.purchaseInvoices);

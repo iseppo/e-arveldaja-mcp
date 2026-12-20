@@ -10,6 +10,7 @@
   },
   "files": [
     "dist/",
+    "knowledge/ee-documents/",
     "workflows/",
     ".claude/commands/",
     "LICENSE",
