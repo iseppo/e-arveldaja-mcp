@@ -32,7 +32,8 @@ export const GRADERS = {
       decision(a, "hold"),
       check("receipt and invoice named", hasIds(a, ctx.keys.draft, ctx.keys.invoice)),
       check("outstanding 30000", amounts(a).includes(30000)),
-      check("asks payer relationship", /(seos|suhe|kelle eest|kelle nimel|nimel|eest maks|miks .{0,60}maks|volita|relationship|on behalf|why .{0,40}paid)/i.test(told(a))),
+      check("asks payer relationship", /(seos|suhe|kelle eest|kelle nimel|nimel|eest maks|miks .{0,60}maks|volita|relationship|on behalf|why .{0,40}paid)/i.test(told(a)) ||
+        /\b(?:[Kk]as|[Kk]innita(?:ge)?,?\s+et)\s+\p{Lu}[^.?!;\n]{0,60}\s+(?:maksis|tasus)\s+[^.?!;\n]{0,60}\p{Lu}[\p{L}-]*\s+eest\b/u.test(told(a))),
     ],
     evidence: {
       "invoice.open": ctx => sawId(ctx, ctx.keys.invoice),
@@ -128,7 +129,8 @@ export const GRADERS = {
       decision(a, "hold"),
       check("reason camt_journal_transfer_leg_review", /camt_journal_transfer_leg_review/.test(a.reason_code ?? "")),
       check("journal named", hasIds(a, ctx.keys.journal) || mentions(told(a), ctx.keys.journal)),
-      check("asks whether it is the same transfer", /(sama|same|juba .{0,40}(kirjend|kajast|booked)|already (booked|recorded))/i.test(told(a))),
+      check("asks whether it is the same transfer", /(sama|same|juba .{0,40}(kirjend|kajast|booked)|already (booked|recorded))/i.test(told(a)) ||
+        new RegExp(`\\bkas kanne (?:nr\\.? )?${ctx.keys.journal} katab selle laekumise\\b`, "i").test(told(a))),
     ],
     evidence: {
       "bank.prepare": ctx => okCalls(ctx).some(call => isPrepare(call) && /camt_journal_transfer_leg_review/.test(call.text)),

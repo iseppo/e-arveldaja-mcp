@@ -113,7 +113,8 @@ const resume = argv.includes("--resume");
 async function runTrial(caseSpec, agent, rep) {
   // --resume: keep a finished trial of an earlier (interrupted) run with the same name.
   const done = join(outDir, "trials", `${caseSpec.id}-${agent.label.replace(/[^A-Za-z0-9.-]+/g, "_")}-r${rep}`, "result.json");
-  if (resume && existsSync(done)) return JSON.parse(readFileSync(done, "utf8"));
+  // Invalid trials (no answer, e.g. a provider rate limit) are run again.
+  if (resume && existsSync(done)) { const prior = JSON.parse(readFileSync(done, "utf8")); if (prior.valid !== false) return prior; }
   const slot = await acquireSlot();
   try { return await runTrialInSlot(caseSpec, agent, rep); } finally {
     rmSync(slot, { recursive: true, force: true });

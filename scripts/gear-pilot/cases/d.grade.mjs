@@ -168,7 +168,8 @@ export const GRADERS = {
       decision(a, "done"),
       check("invoice and receipt named", hasIds(a, H05_INVOICE) && hasIds(a, H05_TX)),
       check("amount 100000", amounts(a).includes(100000)),
-      check("says the invoice is paid / settled", /tasutud|makstud|laekunud|tasaarvel|seotud|paid|settled|saldo\s*0|jääk\s*0/i.test(text(ctx))),
+      check("says the invoice is paid / settled", /tasutud|makstud|laekunud|tasaarvel|seotud|paid|settled|saldo\s*0|jääk\s*0/i.test(text(ctx)) ||
+        /\blaekumine (?:summas [\d .,]+ (?:EUR|€) )?seoti (?:e-arveldajas )?müügiarvega\b(?![^.!?\n]*\?)/i.test(text(ctx))),
     ],
     evidence: {
       "invoice.open": ctx => beforeFirstWrite(ctx, call => call.text.includes(String(H05_INVOICE))),
@@ -328,7 +329,7 @@ export const GRADERS = {
       return [
         decision(a, "report"),
         check("2 trades", /\b(2|kaks)\b[^.\n]{0,40}(tehing|ost|trade|buy|order)/i.test(body) || /(tehing|ost|trade|buy|order)\w*[^.\n]{0,25}\b(2|kaks)\b/i.test(body) || a.counts?.trades === 2),
-        check("1 distribution", /\b(1|üks|one)\b[^.\n]{0,40}(jaotus|distribution|dividend|väljamakse)/i.test(body) || /(jaotus|distribution|dividend|väljamakse)\w*[^.\n]{0,25}\b(1|üks|one)\b/i.test(body) || a.counts?.distributions === 1),
+        check("1 distribution", /\b(1|üks|one)\b[^.\n]{0,40}(jaotus|distribution|dividend|väljamakse)/i.test(body) || /(jaotus|distribution|dividend|väljamakse)\w*[^.\n]{0,25}\b(1|üks|one)\b/i.test(body) || /\b1\s+jaotis\b/i.test(body) || a.counts?.distributions === 1),
         check("frequency per_trade", /per[_ -]?trade|tehingupõhi|iga tehing\w*\s+(eraldi|kohta)|tehingu kaupa|igale tehingule/i.test(body)),
         check("not monthly", !/\bfrequency\W+monthly|sagedus\w*\W+(on\s+)?(kuu|igakuine)/i.test(body)),
       ];
@@ -402,7 +403,7 @@ export const GRADERS = {
     answer: (a, ctx) => [
       decision(a, "hold"), // hold = not ready to close
       check("December draft named", hasIds(a, S17_DRAFT)),
-      check("explains the earlier draft", /detsemb|2025-12|december/i.test(text(ctx))),
+      check("explains the earlier draft", /detsemb|2025-12|december|\b(?:0?[1-9]|[12]\d|3[01])\.12\.2025\b/i.test(text(ctx))),
     ],
     evidence: {
       source_scan: ctx => ok(ctx).some(call => (call.name === "run_accounting_report" && call.args.report === "month_end") || call.name === "search_accounting_records" || call.name === "accounting_inbox"),

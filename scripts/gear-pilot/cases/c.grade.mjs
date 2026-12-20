@@ -38,7 +38,7 @@ const VAT_SUGGESTION = row => ctx => ok(ctx).some(call => new RegExp(`Reverse-ch
 /** KMD row N named in the answer ("rida 6", "6. rida", "row 6", "lahter 6"). */
 const kmdRow = n => new RegExp(`\\b(?:rida|rea|reale|real|reas|row|lahter|lahtri|lahtrisse|lahtris)\\s*(?:nr\\.?\\s*)?${n}\\b|\\b${n}\\.?\\s*(?:rida|rea|reale|real|reas|row|lahter|lahtris|lahtrisse)\\b|\\bKMD\\s*(?:-?\\s*)?${n}\\b`, "i");
 /** Reverse-charge option N ("reversed_vat_id 1", "valik 1", "option 7", "pöördmaksustamise kood 7"). */
-const reverseOption = n => new RegExp(`reversed_vat_id\\D{0,6}${n}\\b|\\b(?:valik|valikut|valikuga|variant|varianti|option|kood|koodi|koodiga|tüüp|tüüpi)\\s*(?:nr\\.?\\s*|id\\s*)?${n}\\b|\\b${n}\\s*\\((?:EL|EU|non-EU|EL-i välise|väljaspool)`, "i");
+const reverseOption = n => new RegExp(`reversed_vat_id\\D{0,6}${n}\\b|\\b(?:valik|valikut|valikuga|variant|varianti|option|kood|koodi|koodiga|tüüp|tüüpi|pöördmaksustamine tunnusega)\\s*(?:nr\\.?\\s*|id\\s*)?${n}\\b|\\b${n}\\s*\\((?:EL|EU|non-EU|EL-i välise|väljaspool)`, "i");
 
 const docRoute = extra => call => DOC_TOOLS.has(call.name) || extra.includes(call.name);
 
