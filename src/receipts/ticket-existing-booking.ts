@@ -7,8 +7,11 @@ import { findDuplicateInvoices } from "../tools/receipt-inbox-matching.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
 import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import type { AccountDimension, BankAccount, Client, Journal, PurchaseInvoice } from "../types/api.js";
-import { labelledTicketIdentifiers, textNamesSupplier } from "./company-paid-ticket.js";
-import { completeReferences, isWholeTicketReference, textTicketReferences, ticketReferenceKey } from "./ticket-references.js";
+import { labelledTicketIdentifiers, rowNamesOtherTicket, textNamesSupplier } from "./company-paid-ticket.js";
+import {
+  completeReferences, documentPrintsWhole, documentTicketReferences, isWholeTicketReference, textTicketReferences, ticketReferenceKey,
+  type TicketReference,
+} from "./ticket-references.js";
 
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { dayDiff } from "./term-days.js";
@@ -22,10 +25,13 @@ import { dayDiff } from "./term-days.js";
  * - the intake cash scan (`checkIntakeCashDuplicates`: a bank posting of about the same EUR amount nearby), kept only
  *   when that journal is the supplier's (its client, or its title names the supplier);
  * - the purchase-invoice duplicate rule (`findDuplicateInvoices`).
- * Only a verified identity says "already booked": a whole ticket, basket or order number (never a short number or a
- * fragment, on either side) in the title or reference of the supplier's own entry of a purchase kind, or a purchase
- * invoice the batch's duplicate-skip rule corroborates (`corroboratedNumberMatch`); and no check found a conflicting
- * date, amount, currency or client for that entry (a conflict found by any check vetoes the match). The same
+ * Only a verified identity says "already booked": a whole ticket, basket or order number the ticket prints (never a
+ * short number, a fragment, or a booking number the ticket does not print complete) in the title or reference of the
+ * supplier's own entry of a purchase kind, or a purchase invoice with exactly this date, currency and gross whose number
+ * the batch's duplicate-skip rule corroborates (`corroboratedNumberMatch`, the number printed complete on the ticket) or
+ * whose registration carries such a reference; and no check found a conflicting date, amount, currency, client or other
+ * ticket identity for that entry (a conflict found by any check vetoes the match). Every complete field of an entry is
+ * evaluated before a search hit's strength. The same
  * supplier, amount and date without such a number is only a possible match: two tickets of one price are often
  * bought in the same week. Every weaker candidate is listed with its reasons for comparison. A check that could not
  * run is named, never read as "no match". Advisory: it never lifts or adds a hold.
@@ -84,6 +90,35 @@ function purchaseInvoiceConflicts(
     reasons.push(`it is dated ${invoice.create_date ?? "unknown"}, not near ${input.date}`);
   }
   return reasons;
+}
+
+/**
+ * What full corroboration of a purchase invoice still lacks: the exact date, currency and gross (a repeated number
+ * within the window is not enough). Empty: it is fully corroborated.
+ */
+function corroborationGaps(invoice: PurchaseInvoice | undefined, input: TicketExistingBookingInput, currency: string): string[] {
+  if (!invoice) return [];
+  const gaps: string[] = [];
+  if (input.gross === undefined) gaps.push("this ticket's amount could not be read");
+  if (!input.date) gaps.push("this ticket's date could not be read");
+  else if (invoice.create_date !== input.date) {
+    const distance = invoice.create_date ? dayDiff(invoice.create_date, input.date) : undefined;
+    if (distance !== undefined && distance <= RECEIPT_COMPANY_PAYMENT_WINDOW_DAYS) gaps.push(`it is dated ${invoice.create_date}, not ${input.date}`);
+  }
+  if (!invoice.cl_currencies_id && currency !== "EUR") gaps.push("its currency could not be read");
+  return gaps;
+}
+
+/** The references a ticket prints and the ticket identities an entry's complete fields name instead (empty: none). */
+function otherTicketIn(
+  ticket: readonly TicketReference[],
+  ticketKeys: ReadonlySet<string>,
+  fields: ReadonlyArray<readonly [string | null | undefined, "title" | "document_number"]>,
+): string[] {
+  const references = fields.flatMap(([text, field]) => completeReferences(textTicketReferences(text, field)));
+  if (!rowNamesOtherTicket(references, ticket, ticketKeys)) return [];
+  return [...new Set(references.filter(reference => !ticketKeys.has(reference.key) && reference.role !== "number")
+    .map(reference => reference.value))];
 }
 
 // Journals that can book a ticket: a manual entry or a bank row's registration (a purchase invoice is checked as one).
@@ -177,10 +212,16 @@ export async function findTicketExistingBooking(
     return postedJournals.get(journalId);
   };
 
-  // 1. Find. A registration journal of a purchase invoice stands for that invoice.
+  // 1. Find. A registration journal of a purchase invoice stands for that invoice. The booking number is searched;
+  // it ties an entry to this ticket only when the ticket prints it complete (a cut "123456" of "123456.001" never).
   const rawText = input.rawText ?? "";
   const searched = [input.invoiceNumber, ...extractOrderReferences(rawText), ...labelledTicketIdentifiers(rawText)];
-  const ticketKeys = new Set(searched.filter((value): value is string => isWholeTicketReference(value)).map(ticketReferenceKey));
+  const ticket = completeReferences(documentTicketReferences(rawText, input.invoiceNumber));
+  const ticketKeys = new Set([
+    ...ticket.map(reference => reference.key),
+    ...extractOrderReferences(rawText).filter(value => isWholeTicketReference(value) && documentPrintsWhole(rawText, value)).map(ticketReferenceKey),
+  ]);
+  const numberPrinted = documentPrintsWhole(rawText, input.invoiceNumber);
   const carriesTicket = (...texts: Array<string | null | undefined>) =>
     texts.some(text => completeReferences(textTicketReferences(text)).some(reference => ticketKeys.has(reference.key)));
   const referenceScan = await checkJournalReferences(api, searched);
@@ -248,14 +289,22 @@ export async function findTicketExistingBooking(
     let verified: boolean;
     if (found.kind === "purchase_invoice") {
       const invoice = input.purchaseInvoices.find(row => row.id === found.id);
-      const conflicts = purchaseInvoiceConflicts(invoice, supplierId, input, currency);
-      verified = conflicts.length === 0 && (corroborated?.id === found.id || found.reference === "whole");
+      // A repeated number is this ticket only fully corroborated (exact date, currency and gross, the number printed
+      // complete on the ticket); a whole printed reference on its registration needs the same comparisons.
+      const conflicts = [...purchaseInvoiceConflicts(invoice, supplierId, input, currency), ...corroborationGaps(invoice, input, currency)];
+      verified = conflicts.length === 0 && ((corroborated?.id === found.id && numberPrinted) || found.reference === "whole");
       reasons.push(...conflicts);
     } else {
-      const facts = journalFacts(await journalRow(found.id), input, supplierId, currency,
+      const row = await journalRow(found.id);
+      // Every complete field first: a short or partial hit does not hide a whole reference elsewhere in the entry.
+      if (row && carriesTicket(row.document_number, row.title)) found.reference = "whole";
+      const facts = journalFacts(row, input, supplierId, currency,
         found.reference === "whole" ? await journalWithPostings(found.id) : undefined);
+      // An entry naming another ticket, basket or order number is not this ticket's booking (a basket can hold several trips).
+      const other = otherTicketIn(ticket, ticketKeys, [[row?.title, "title"], [row?.document_number, "document_number"]]);
+      if (other.length > 0) facts.conflicts.push(`it names another ticket or basket number (${other.join(", ")})`);
       verified = found.reference === "whole" && facts.conflicts.length === 0 && facts.missing.length === 0;
-      if (found.reference !== undefined) reasons.push(...facts.conflicts, ...(found.reference === "whole" ? facts.missing : []));
+      if (found.reference !== undefined || other.length > 0) reasons.push(...facts.conflicts, ...(found.reference === "whole" ? facts.missing : []));
       if (found.cash && found.reference !== "whole") {
         const last = found.notes.length - 1;
         found.notes[last] = `${found.notes[last]}; no ticket or basket number ties it to this ticket`;
