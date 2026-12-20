@@ -5,7 +5,7 @@
 //        [--agents claude:sonnet,claude:opus,codex:gpt-6.2-astra,opencode:google-vertex/gemini-3.8-flash]
 //        [--models sonnet,opus]          (legacy: same as --agents claude:<model>,…)
 //        [--variant baseline|<dir with variant.json>] [--reps 1] [--concurrency 3] [--name <run name>] [--out <dir>]
-//        [--timeout-sec 600] [--budget-usd 3] [--effort <level>] [--nice 19]
+//        [--timeout-sec 600] [--budget-usd 3] [--effort <level>] [--nice 19] [--resume]
 //
 // Each trial: a fresh trial dir, the offline server (launch-server.ts, the case's
 // profile) as the ONLY MCP server of the client (clients.mjs), then the deterministic
@@ -108,7 +108,12 @@ async function acquireSlot() {
   }
 }
 
+const resume = argv.includes("--resume");
+
 async function runTrial(caseSpec, agent, rep) {
+  // --resume: keep a finished trial of an earlier (interrupted) run with the same name.
+  const done = join(outDir, "trials", `${caseSpec.id}-${agent.label.replace(/[^A-Za-z0-9.-]+/g, "_")}-r${rep}`, "result.json");
+  if (resume && existsSync(done)) return JSON.parse(readFileSync(done, "utf8"));
   const slot = await acquireSlot();
   try { return await runTrialInSlot(caseSpec, agent, rep); } finally { rmSync(slot, { recursive: true, force: true }); }
 }
