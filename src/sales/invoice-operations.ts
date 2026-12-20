@@ -1,24 +1,6 @@
 import { withSaleInvoiceLock } from "./invoice-lock.js";
-import {
-  releaseSaleInvoiceHold,
-  runTrackedSaleInvoiceEdit,
-  saleInvoiceConfirmAdmissionRefusal,
-  saleInvoiceConfirmRefusal,
-  saleInvoiceConnectionScope,
-  saleInvoiceDraftFingerprint,
-  saleInvoiceEditClock,
-  saleInvoiceEditScope,
-  saleInvoiceRegisterGuard,
-  saleInvoiceHasUnappliedEdit,
-  type SaleInvoiceEditOutcome,
-} from "./invoice-edit-state.js";
-
-/** Whether an update execute applied: only mutation_indeterminate leaves the outcome open. */
-function operationEditOutcome(outcome: OperationOutcome<SaleInvoiceOperationResult>): SaleInvoiceEditOutcome {
-  return outcome.ok ? "applied" : outcome.error.code === "mutation_indeterminate" ? "unknown" : "failed";
-}
-
-const REREAD_GUIDED = "Prepare the confirmation again (manage_sale_invoice prepare action='confirm' reads the invoice fresh)";
+import { createHash } from "node:crypto";
+import { beginSaleEdit, captureSaleReview, isSaleDraft } from "./invoice-review.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -59,7 +41,7 @@ const MUTATION_ACTIONS = new Set<SaleInvoiceMutationAction>(["create", "update",
 
 /** Bind all invoice contents without storing line items in the bounded plan. */
 function invoiceSnapshotDigest(invoice: SaleInvoice): string {
-  return saleInvoiceDraftFingerprint(invoice);
+  return createHash("sha256").update(canonicalPlanJson(invoice)).digest("hex");
 }
 
 /**
@@ -287,15 +269,14 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       case "read": return this.read(input);
       case "prepare": return this.prepare(input);
       case "execute": {
-        const id = input.id;
-        if (id === undefined || input.action === "create" || input.action === "recurring") return this.execute(input);
-        if (input.action === "update") return this.trackUpdate(id, () => this.execute(input), operationEditOutcome);
-        if (input.action === "confirm") {
-          // Before queueing: an unreleased hold refuses at once.
-          const held = saleInvoiceConfirmAdmissionRefusal(id, saleInvoiceConnectionScope(this.runtimeSafetyContext), REREAD_GUIDED);
-          if (held) return fail(held.code, held.message);
+        const endEdit = input.action === "update" ? beginSaleEdit() : undefined;
+        try {
+          return input.id !== undefined && input.action !== "create" && input.action !== "recurring"
+            ? await withSaleInvoiceLock(input.id, () => this.execute(input))
+            : await this.execute(input);
+        } finally {
+          endEdit?.();
         }
-        return withSaleInvoiceLock(id, () => this.execute(input));
       }
       default:
         return fail("invalid_mode", `Unknown mode "${String((input as { mode?: unknown }).mode)}".`);
@@ -325,16 +306,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         });
         return ok({ mode: "read", action: "list", data: result });
       }
-      case "get": {
-        // After an edit that did not apply, read live: a PROJECT draft releases the confirm hold.
-        if (saleInvoiceHasUnappliedEdit(input.id!)) this.api.saleInvoices.invalidateItemCache(input.id!);
-        const readStartedAt = saleInvoiceEditClock();
-        const invoice = await this.api.saleInvoices.get(input.id!);
-        if (saleInvoiceHasUnappliedEdit(input.id!)) {
-          releaseSaleInvoiceHold(input.id!, await saleInvoiceEditScope(this.runtimeSafetyContext, this.api), readStartedAt, invoice);
-        }
-        return ok({ mode: "read", action: "get", data: invoice });
-      }
+      case "get":
+        return ok({ mode: "read", action: "get", data: await this.api.saleInvoices.get(input.id!) });
       case "document":
         try {
           return ok({ mode: "read", action: "document", data: await this.api.saleInvoices.getSystemPdf(input.id!) });
@@ -483,20 +456,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         : null;
       lines = { proposed: renderExternalEntity("sale_invoice", { items, net_price: net }) };
     }
+    const review = input.action === "confirm" ? captureSaleReview(this.runtimeSafetyContext) : undefined;
     let invoiceSnapshot: SaleInvoice | undefined;
     if (input.action !== "create") {
-      const readStartedAt = saleInvoiceEditClock();
       try { invoiceSnapshot = await this.freshInvoiceSnapshot(input.id!); }
       catch { return fail("invoice_snapshot_unavailable", "The sale invoice could not be read for review. Nothing was written."); }
-      // The preview shows this fresh read to the owner.
-      if (saleInvoiceHasUnappliedEdit(input.id!)) {
-        releaseSaleInvoiceHold(input.id!, await saleInvoiceEditScope(this.runtimeSafetyContext, this.api), readStartedAt, invoiceSnapshot);
-      }
     }
-    // The edit order point this review stands at, after its own read released
-    // any hold: a confirm plan is refused when an edit of the invoice settles,
-    // or a hold is released, after it (src/sales/invoice-edit-state.ts).
-    const editClock = saleInvoiceEditClock();
     if (input.action === "update" && invoiceSnapshot) {
       const refused = this.validateDraft(input, invoiceSnapshot);
       if (refused) return refused;
@@ -518,7 +483,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       totals: {},
       exclusions: [],
       reviews: [],
-      privatePayload: { action: input.action, ...(input.id !== undefined ? { invoice_id: input.id } : {}), edit_clock: editClock },
+      privatePayload: { action: input.action, ...(input.id !== undefined ? { invoice_id: input.id } : {}) },
     };
     // Create-preview: resolve the inline customer READ-ONLY (creation disabled)
     // so the operator reviews the customer identity — EXISTING (id) vs NEW
@@ -534,10 +499,15 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       return fail(clientPreview.code, clientPreview.message);
     }
     const { client_resolution, clients_id } = clientPreview.projection;
+    const fingerprint = review?.fingerprint(invoiceSnapshot!);
+    if (input.action === "confirm" && (!isSaleDraft(input.id!, invoiceSnapshot) || !fingerprint)) {
+      return fail("invoice_snapshot_unavailable", "Prepare confirmation on a PROJECT draft after all sale invoice updates finish. Nothing was written.");
+    }
     const planHandle = this.runtimeSafetyContext.planStore.issue(SALE_INVOICE_PLAN_DOMAIN, {
       ...planInput,
       // Bind only the decision and stable ID. The display name has a random nonce.
       privatePayload: { ...planInput.privatePayload as PlanRecord,
+        ...(fingerprint ? { draft_fingerprint: fingerprint } : {}),
         ...(client_resolution ? { reviewed_client: clients_id ?? client_resolution } : {}) },
     });
     // Return every line for review, but do not duplicate the full invoice in
@@ -662,6 +632,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     let recurringSourceIds: ReadonlySet<number> | undefined;
     let recurringPayloadDigests: ReadonlyMap<number, string> | undefined;
     let confirmSnapshot: SaleInvoice | undefined;
+    const review = input.action === "confirm" ? captureSaleReview(this.runtimeSafetyContext) : undefined;
     if (input.action === "recurring") {
       // Recompute the reviewed preview (read-only dry run) so the bound
       // would-create set is compared against what execute would do NOW.
@@ -691,13 +662,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       case "update": return this.executeUpdate(input, confirmSnapshot!);
       case "delete": return this.executeSimple("delete", input.id!, () => this.api.saleInvoices.delete(input.id!));
       case "confirm": {
-        const editClock = (storedPlan.privatePayload as PlanRecord).edit_clock;
-        const scope = await saleInvoiceEditScope(this.runtimeSafetyContext, this.api);
-        const reviewedAt = typeof editClock === "number" ? editClock : 0;
-        const refusal = saleInvoiceConfirmRefusal(input.id!, scope, reviewedAt, REREAD_GUIDED);
-        if (refusal) return fail(refusal.code, refusal.message);
+        const expected = (storedPlan.privatePayload as PlanRecord).draft_fingerprint;
+        if (!review || !isSaleDraft(input.id!, confirmSnapshot) || typeof expected !== "string" || review.fingerprint(confirmSnapshot!) !== expected) {
+          return fail("plan_drift", "The draft review is no longer valid. Prepare the confirmation again and review the current draft. Nothing was written.");
+        }
         const outcome = await this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!,
-          { beforeSend: saleInvoiceRegisterGuard(input.id!, scope, reviewedAt, REREAD_GUIDED) }));
+          { beforeSend: review.beforeSend }));
         if (!outcome.ok || outcome.value.mode !== "execute") return outcome;
         // Best-effort reread: only for the reference-change warning.
         const refChange = bankRefChange(confirmSnapshot, (await readBackSaleInvoice(this.api, input.id!)).invoice);
@@ -1048,19 +1018,6 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     });
   }
 
-  /**
-   * An update execute of invoice `id`, admitted now and run under its lock,
-   * recorded as applied or not for later confirms (src/sales/invoice-edit-state.ts).
-   * The façade wraps its whole execute-update call in this, so a refusal before
-   * the operation runs (payload parsing, argument checks) counts as a failed edit.
-   */
-  trackUpdate<T>(id: number, run: () => Promise<T>, outcomeOf: (result: T) => SaleInvoiceEditOutcome): Promise<T> {
-    return runTrackedSaleInvoiceEdit(id, {
-      admission: saleInvoiceConnectionScope(this.runtimeSafetyContext),
-      resolve: () => saleInvoiceEditScope(this.runtimeSafetyContext, this.api),
-    }, run, outcomeOf);
-  }
-
   /** Both the approval card and the final check must bypass cached drafts. */
   private async freshInvoiceSnapshot(id: number): Promise<SaleInvoice> {
     this.api.saleInvoices.invalidateListCache();
@@ -1070,7 +1027,9 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   }
 
   private uncertain(action: string, id: number, error: unknown): OperationOutcome<SaleInvoiceOperationResult> {
-    if (error instanceof WriteRefusedBeforeSendError) return fail(error.code, error.message);
+    if (error instanceof WriteRefusedBeforeSendError) {
+      return fail("plan_drift", "A sale invoice update invalidated this review. Prepare the confirmation again. Nothing was written.");
+    }
     if (classifyMutationFailure(error) !== "indeterminate") throw error;
     logAudit({ tool: "manage_sale_invoice", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice", entity_id: id,
       summary: `Uncertain ${action} of sale invoice ${id}`, details: { action } });

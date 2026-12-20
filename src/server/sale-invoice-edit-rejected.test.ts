@@ -5,15 +5,13 @@ import { createMcpServer } from "./create-server.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
 import { resetAuthBrakes } from "../api-health.js";
-import { resetSaleInvoiceEditStateForTests } from "../sales/invoice-edit-state.js";
+import { SaleInvoicesApi } from "../api/sale-invoices.api.js";
+import { HttpError } from "../http-client.js";
+import * as identity from "../company-identity.js";
+import type { SaleInvoiceReviewPayload } from "../tools/crud/sale-invoices.js";
 import type { NamedConfig } from "../config.js";
 
 vi.mock("../audit-log.js", async importOriginal => ({ ...await importOriginal<typeof import("../audit-log.js")>(), logAudit: vi.fn() }));
-
-// Astra review 2 of fb8e66a8, finding 2: an edit whose arguments MCP input
-// validation rejects never reaches its handler, so the handler cannot record
-// it. Strict rejection stays; the server records the edit as not applied, so a
-// confirmation of the old content is refused until a fresh read.
 
 const CONFIG: NamedConfig = {
   name: "rejected-edit",
@@ -53,10 +51,16 @@ async function connect() {
 
 const textOf = (response: { content?: unknown; [key: string]: unknown }) => (response.content as Array<{ text: string }>)[0]!.text;
 
-describe("a sale-invoice edit rejected by MCP input validation holds the confirmation", () => {
+async function review(client: Client) {
+  const result = await client.callTool({ name: "get_sale_invoice", arguments: { id: 7 } });
+  const { draft_fingerprint } = parseToolPayload<SaleInvoiceReviewPayload>(textOf(result));
+  expect(draft_fingerprint).toBeTruthy();
+  return { id: 7, expected_draft_fingerprint: draft_fingerprint };
+}
+
+describe("MCP sale invoice reviews", () => {
   let requests: Array<{ method: string; path: string }>;
   beforeEach(() => {
-    resetSaleInvoiceEditStateForTests();
     resetApiCaches();
     resetAuthBrakes();
     requests = [];
@@ -68,18 +72,18 @@ describe("a sale-invoice edit rejected by MCP input validation holds the confirm
   });
   const registers = () => requests.filter(request => request.path === "/sale_invoices/7/register").length;
 
-  it("update_sale_invoice with data as an array: rejected strictly, then confirm_sale_invoice is refused until a fresh read", async () => {
+  it.each([7, "007"])("strict rejection of edit %s revokes a real review, even for an unchanged draft", async id => {
     const { client, close } = await connect();
     try {
-      const rejected = await client.callTool({ name: "update_sale_invoice", arguments: { id: 7, data: [] } });
+      const old = await review(client);
+      const rejected = await client.callTool({ name: "update_sale_invoice", arguments: { id, data: [] } });
       expect(rejected.isError).toBe(true);
       expect(textOf(rejected)).toContain("Input validation error");
       expect(requests.filter(request => request.method !== "GET")).toEqual([]);
-      const refused = await client.callTool({ name: "confirm_sale_invoice", arguments: { id: 7 } });
-      expect(parseToolPayload<{ category?: string }>(textOf(refused)).category).toBe("sale_invoice_edit_not_applied");
+      const refused = await client.callTool({ name: "confirm_sale_invoice", arguments: old });
+      expect(textOf(refused)).toContain("draft_changed");
       expect(registers()).toBe(0);
-      await client.callTool({ name: "get_sale_invoice", arguments: { id: 7 } });
-      const confirmed = await client.callTool({ name: "confirm_sale_invoice", arguments: { id: 7 } });
+      const confirmed = await client.callTool({ name: "confirm_sale_invoice", arguments: await review(client) });
       expect(confirmed.isError ?? false).toBe(false);
       expect(registers()).toBe(1);
     } finally {
@@ -104,22 +108,81 @@ describe("a sale-invoice edit rejected by MCP input validation holds the confirm
         arguments: { mode: "execute", action: "confirm", id: 7, plan_handle: prepared.plan_handle },
       });
       expect(refused.isError).toBe(true);
-      expect(textOf(refused)).toContain("sale_invoice_edit_not_applied");
+      expect(textOf(refused)).toContain("plan_drift");
       expect(registers()).toBe(0);
     } finally {
       await close();
     }
   });
 
-  it("a rejected call that names another connection, or no clear invoice id, records nothing (control)", async () => {
+  it("a late 409 and a queued success cannot undo a third, rejected edit", async () => {
+    const { client, close } = await connect();
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const update = vi.spyOn(SaleInvoicesApi.prototype, "update").mockImplementationOnce(async () => {
+      await waiting;
+      throw new HttpError("API error 409", 409, "PATCH", "/sale_invoices/7");
+    });
+    try {
+      const old = await review(client);
+      const first = client.callTool({ name: "update_sale_invoice", arguments: { id: 7, data: { notes: "first" } } });
+      await vi.waitFor(() => expect(update).toHaveBeenCalledOnce());
+      const second = client.callTool({ name: "update_sale_invoice", arguments: { id: 7, data: { term_days: 14 } } });
+      const third = await client.callTool({ name: "update_sale_invoice", arguments: { id: 7, data: [] } });
+      expect(textOf(third)).toContain("Input validation error");
+      release();
+      expect((await first).isError).toBe(true);
+      expect((await second).isError).not.toBe(true);
+      expect(update).toHaveBeenCalledTimes(2);
+      const refused = await client.callTool({ name: "confirm_sale_invoice", arguments: old });
+      expect(textOf(refused)).toContain("draft_changed");
+      expect(registers()).toBe(0);
+    } finally {
+      release();
+      await close();
+    }
+  });
+
+  it("requires the review argument even when there has been no edit", async () => {
     const { client, close } = await connect();
     try {
-      expect((await client.callTool({ name: "update_sale_invoice", arguments: { id: 7, data: [], connection: "someone-else" } })).isError).toBe(true);
-      expect((await client.callTool({ name: "update_sale_invoice", arguments: { id: "seven", data: [] } })).isError).toBe(true);
-      const confirmed = await client.callTool({ name: "confirm_sale_invoice", arguments: { id: 7 } });
-      expect(confirmed.isError ?? false).toBe(false);
-      expect(registers()).toBe(1);
+      const result = await client.callTool({ name: "confirm_sale_invoice", arguments: { id: 7 } });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain("expected_draft_fingerprint");
+      expect(registers()).toBe(0);
     } finally {
+      await close();
+    }
+  });
+
+  it("an edit waiting on a hidden lookup stops the queued registration and prevents new tokens", async () => {
+    const { client, close } = await connect();
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const old = await review(client);
+      const original = SaleInvoicesApi.prototype.confirm;
+      let updating!: ReturnType<Client["callTool"]>;
+      let lookupStarted = false;
+      vi.spyOn(SaleInvoicesApi.prototype, "confirm").mockImplementationOnce(function (this: SaleInvoicesApi, id, options) {
+        const queued = original.call(this, id, options);
+        vi.spyOn(identity, "ensureCompanyIdentity").mockImplementationOnce(async () => {
+          lookupStarted = true;
+          await waiting;
+        });
+        updating = client.callTool({ name: "update_sale_invoice", arguments: { id, data: { notes: "replacement" } } });
+        return queued;
+      });
+      const result = await client.callTool({ name: "confirm_sale_invoice", arguments: old });
+      expect(lookupStarted).toBe(true);
+      expect(textOf(result)).toContain("draft_changed");
+      const during = await client.callTool({ name: "get_sale_invoice", arguments: { id: 7 } });
+      expect(parseToolPayload<SaleInvoiceReviewPayload>(textOf(during)).draft_fingerprint).toBeUndefined();
+      release();
+      expect((await updating).isError).not.toBe(true);
+      expect(registers()).toBe(0);
+    } finally {
+      release();
       await close();
     }
   });

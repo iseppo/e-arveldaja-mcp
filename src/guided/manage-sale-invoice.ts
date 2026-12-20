@@ -9,6 +9,7 @@ import { coerceId, jsonObjectInput, parseJsonObject } from "../tools/crud-tools.
 import type { ApiContext } from "../tools/crud-tools.js";
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { createSaleInvoiceOperations } from "../sales/invoice-operations.js";
+import { revokeSaleReviews } from "../sales/invoice-review.js";
 import { failureResponsePayload } from "../operation-outcome.js";
 import { type SaleInvoiceBankRefChange, type SaleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import type {
@@ -106,7 +107,7 @@ export function registerManageSaleInvoiceTool(
 
   registerTool(server,
     "manage_sale_invoice",
-    "Sale invoices: read with action=list/get/document/xml/delivery_options. Check pending bank receipts separately before reporting balances. For changes prepare, then after explicit approval execute with plan_handle, same action, id and payload. Changed or unreadable snapshots block confirm/send/delete/invalidate. Re-prepare after drift. Updates reject server fields. Finish update before confirm. Send is REAL. Recurring clones confirmed invoices as drafts. Check vat_check after create/update and refresh the PDF after reference changes.",
+    "Sale invoices: read with action=list/get/document/xml/delivery_options. Check pending bank receipts separately before reporting balances. For changes prepare, then after explicit approval execute with plan_handle, same action, id and payload. Changed or unreadable snapshots block confirm/send/delete/invalidate. Re-prepare after drift. Updates reject server fields. After any sale invoice update attempt, prepare confirm again and review the PROJECT draft. Send is REAL. Recurring clones confirmed invoices as drafts. Check vat_check after create/update and refresh the PDF after reference changes.",
     {
       mode: z.enum(["read", "prepare", "execute"]).optional().describe("read (default), prepare (mint plan handle), or execute (consume it)."),
       action: z.string().optional().describe("read: list|get|document|xml|delivery_options. prepare/execute: create|update|delete|confirm|invalidate|send|recurring."),
@@ -126,16 +127,8 @@ export function registerManageSaleInvoiceTool(
     },
     { ...batch, title: "Manage Sale Invoice" },
     async (args: ManageArgs) => {
-      // An identifiable update execute is one tracked edit from here on:
-      // a refusal before the operation runs (payload parsing, argument
-      // checks) holds a confirmation prepared earlier like a failed update.
-      if (args.mode === "execute" && args.action === "update" && typeof args.id === "number" && Number.isSafeInteger(args.id) && args.id > 0) {
-        return operations.trackUpdate(args.id, () => handle(args), result => result.isError ? "failed" : "applied");
-      }
-      return handle(args);
-    });
-
-  async function handle(args: ManageArgs) {
+      // Include argument and payload errors that never reach the operation.
+      if (args.mode === "execute" && args.action === "update") revokeSaleReviews();
       const mode = args.mode ?? "read";
       if (args.unrelated_invoice_ids !== undefined && (!args.release_indeterminate || !Array.isArray(args.unrelated_invoice_ids)
         || !args.unrelated_invoice_ids.length || args.unrelated_invoice_ids.some(id => !Number.isSafeInteger(id) || id < 1 || id === args.adopt_invoice_id)
@@ -219,5 +212,6 @@ export function registerManageSaleInvoiceTool(
         mutation_occurred: true,
       };
       return textResult({ ...executed });
-  }
+    },
+  );
 }

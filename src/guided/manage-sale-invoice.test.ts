@@ -1,14 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { executeNextStep, registerManageSaleInvoiceTool, type ManageSaleInvoiceExecutePayload } from "./manage-sale-invoice.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import { resetSaleInvoiceEditStateForTests } from "../sales/invoice-edit-state.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
-
-beforeEach(() => resetSaleInvoiceEditStateForTests());
 
 type Handler = (args: Record<string, unknown>) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
 
@@ -244,26 +241,27 @@ describe("manage_sale_invoice confirm after a failed edit (GEAR N01)", () => {
   it("an update execute the API rejects refuses the confirm reviewed before it; nothing is registered", async () => {
     const confirm = vi.fn().mockResolvedValue({});
     const update = vi.fn().mockRejectedValue(Object.assign(new Error("API error 409"), { status: 409 }));
-    const handler = setup(makeApi({ confirm, update, get: vi.fn(async (id: number) => ({ id, status: "PROJECT", items: [] })) }));
+    const handler = setup(makeApi({ confirm, update, get: vi.fn(async (id: number) => ({ id, status: "PROJECT", items: [{ products_id: 1, amount: 1, custom_title: "Service" }] })) }));
     const payload = { notes: "new text" };
     const pu = parse(await handler({ mode: "prepare", action: "update", id: 5, payload }));
     const pc = parse(await handler({ mode: "prepare", action: "confirm", id: 5 }));
     await handler({ mode: "execute", action: "update", id: 5, plan_handle: pu.plan_handle, payload }).catch(() => undefined);
     const result = await handler({ mode: "execute", action: "confirm", id: 5, plan_handle: pc.plan_handle });
     expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toContain("sale_invoice_edit_not_applied");
+    expect(result.content[0]!.text).toContain("plan_drift");
     expect(confirm).not.toHaveBeenCalled();
   });
 });
 
-describe("manage_sale_invoice update refused before its operation runs (Astra review of a4e88177, F1)", () => {
+describe("manage_sale_invoice update refused before the write", () => {
   it.each([
     ["payload is the JSON string \"[]\"", { payload: "[]" }],
     ["release_indeterminate on execute", { payload: { notes: "new text" }, release_indeterminate: "marker" }],
+    ["valid update plan and payload but missing id", { payload: { notes: "new text" }, id: undefined }],
   ])("%s: the confirm reviewed before it registers nothing until a fresh confirm preview", async (_label, extra) => {
     const confirm = vi.fn().mockResolvedValue({});
     const update = vi.fn().mockResolvedValue({});
-    const handler = setup(makeApi({ confirm, update, get: vi.fn(async (id: number) => ({ id, status: "PROJECT", items: [] })) }));
+    const handler = setup(makeApi({ confirm, update, get: vi.fn(async (id: number) => ({ id, status: "PROJECT", items: [{ products_id: 1, amount: 1, custom_title: "Service" }] })) }));
     const payload = { notes: "new text" };
     const pu = parse(await handler({ mode: "prepare", action: "update", id: 5, payload }));
     const pc = parse(await handler({ mode: "prepare", action: "confirm", id: 5 }));
@@ -272,7 +270,7 @@ describe("manage_sale_invoice update refused before its operation runs (Astra re
     expect(update).not.toHaveBeenCalled();
     const refused = await handler({ mode: "execute", action: "confirm", id: 5, plan_handle: pc.plan_handle });
     expect(refused.isError).toBe(true);
-    expect(refused.content[0]!.text).toContain("sale_invoice_edit_not_applied");
+    expect(refused.content[0]!.text).toContain("plan_drift");
     expect(confirm).not.toHaveBeenCalled();
     const fresh = parse(await handler({ mode: "prepare", action: "confirm", id: 5 }));
     const confirmed = await handler({ mode: "execute", action: "confirm", id: 5, plan_handle: fresh.plan_handle });

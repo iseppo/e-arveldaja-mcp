@@ -83,10 +83,4 @@ export type SaleInvoiceOperationResult = SaleInvoiceReadResult | SaleInvoicePrep
 
 export interface SaleInvoiceOperations {
   run(input: SaleInvoiceOperationInput): Promise<OperationOutcome<SaleInvoiceOperationResult>>;
-  /**
-   * Run a whole update-execute call of invoice `id` as one tracked edit under
-   * its lock (admitted before queueing); `run` may call `run({mode:"execute",
-   * action:"update"})` inside. See src/sales/invoice-edit-state.ts.
-   */
-  trackUpdate<T>(id: number, run: () => Promise<T>, outcomeOf: (result: T) => "applied" | "failed" | "unknown"): Promise<T>;
 }

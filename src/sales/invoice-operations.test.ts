@@ -1,13 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createSaleInvoiceOperations } from "./invoice-operations.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import { HttpError } from "../http-client.js";
-import { resetSaleInvoiceEditStateForTests } from "./invoice-edit-state.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
-
-beforeEach(() => resetSaleInvoiceEditStateForTests());
 
 function makeApi(
   saleInvoices: Record<string, unknown> = {},
@@ -19,7 +16,7 @@ function makeApi(
       listAll: vi.fn().mockResolvedValue([]),
       invalidateListCache: vi.fn(),
       list: vi.fn().mockResolvedValue({ current_page: 1, total_pages: 1, items: [] }),
-      get: vi.fn(async (id: number) => ({ id, status: "PROJECT" })),
+      get: vi.fn(async (id: number) => ({ id, status: "PROJECT", items: [{ products_id: 1, amount: 1, custom_title: "Service" }] })),
       create: vi.fn().mockResolvedValue({ created_object_id: 500 }),
       update: vi.fn().mockResolvedValue({}),
       delete: vi.fn().mockResolvedValue({}),
@@ -1340,7 +1337,7 @@ describe("SaleInvoiceOperations VAT readback, reference changes and clear errors
   });
 
   it("confirm: warns when confirming changed the payment reference; unchanged stays plain", async () => {
-    const before = { id: 5, status: "PROJECT", gross_price: 10, bank_ref_number: "1000001", items: [] };
+    const before = draftWithVat();
     const get = vi.fn().mockResolvedValueOnce(before).mockResolvedValueOnce(before).mockResolvedValueOnce({ ...before, status: "CONFIRMED", bank_ref_number: "1000027" });
     const confirm = vi.fn().mockResolvedValue({});
     const ops = createSaleInvoiceOperations(makeApi({ get, confirm }), createTestRuntimeSafetyContext());
@@ -1404,7 +1401,7 @@ describe("SaleInvoiceOperations confirm after an edit (GEAR N01, live 2026-12)",
     const { ops, update: u, confirm: c } = await plans(api);
     await expect(ops.run(u)).rejects.toBeInstanceOf(HttpError);
     const outcome = await ops.run(c);
-    expect(outcome).toMatchObject({ ok: false, error: { code: "sale_invoice_edit_not_applied" } });
+    expect(outcome).toMatchObject({ ok: false, error: { code: "plan_drift" } });
     if (outcome.ok) throw new Error("confirmed");
     expect(outcome.error.message).toContain("Prepare the confirmation again");
     expect(confirm).not.toHaveBeenCalled();
@@ -1420,9 +1417,7 @@ describe("SaleInvoiceOperations confirm after an edit (GEAR N01, live 2026-12)",
     const { ops, update: u, confirm: c } = await plans(makeApi({ get: vi.fn(async () => draftRow()), update, confirm }));
     expect(await ops.run(u)).toMatchObject({ ok: false, error: { code: "mutation_indeterminate" } });
     const outcome = await ops.run(c);
-    expect(outcome).toMatchObject({ ok: false, error: { code: "sale_invoice_edit_not_applied" } });
-    if (outcome.ok) throw new Error("confirmed");
-    expect(outcome.error.message).toContain("unknown outcome");
+    expect(outcome).toMatchObject({ ok: false, error: { code: "plan_drift" } });
     expect(confirm).not.toHaveBeenCalled();
   });
 
@@ -1437,7 +1432,7 @@ describe("SaleInvoiceOperations confirm after an edit (GEAR N01, live 2026-12)",
     expect(confirm).not.toHaveBeenCalled();
     reject(new HttpError("API error 409", 409, "PATCH", "/sale_invoices/5"));
     await expect(updating).rejects.toBeInstanceOf(HttpError);
-    expect(await confirming).toMatchObject({ ok: false, error: { code: "sale_invoice_edit_not_applied" } });
+    expect(await confirming).toMatchObject({ ok: false, error: { code: "plan_drift" } });
     expect(confirm).not.toHaveBeenCalled();
   });
 
@@ -1445,8 +1440,47 @@ describe("SaleInvoiceOperations confirm after an edit (GEAR N01, live 2026-12)",
     const confirm = vi.fn().mockResolvedValue({});
     const { ops, update: u, confirm: c } = await plans(makeApi({ get: vi.fn(async () => draftRow()), confirm }));
     expect((await ops.run(u)).ok).toBe(true);
-    expect(await ops.run(c)).toMatchObject({ ok: false, error: { code: "sale_invoice_edit_unreviewed" } });
+    expect(await ops.run(c)).toMatchObject({ ok: false, error: { code: "plan_drift" } });
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it.each([{ status: "CONFIRMED" }, { status: undefined }, { id: 6 }, { id: undefined }, { is_deleted: true }, { items: [] }, { items: undefined }])(
+    "does not prepare confirmation without a matching PROJECT draft (%j)", async change => {
+      const get = vi.fn(async () => ({ ...draftRow(), ...change }));
+      const ops = createSaleInvoiceOperations(makeApi({ get }), createTestRuntimeSafetyContext());
+      expect(await ops.run({ mode: "prepare", action: "confirm", id: 5 })).toMatchObject({
+        ok: false, error: { code: "invoice_snapshot_unavailable" },
+      });
+    });
+
+  it("a review read that spans a failed edit issues no usable plan", async () => {
+    const get = vi.fn(async () => draftRow());
+    const update = vi.fn().mockRejectedValue(new HttpError("API error 409", 409, "PATCH", "/sale_invoices/5"));
+    const { ops, update: u } = await plans(makeApi({ get, update }));
+    let finish!: () => void;
+    get.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(draftRow()); }));
+    const reviewing = ops.run({ mode: "prepare", action: "confirm", id: 5 });
+    await expect(ops.run(u)).rejects.toBeInstanceOf(HttpError);
+    finish();
+    expect(await reviewing).toMatchObject({ ok: false, error: { code: "invoice_snapshot_unavailable" } });
+  });
+
+  it("an update while registration waits for dispatch stops the send as plan drift", async () => {
+    const register = vi.fn();
+    let dispatch!: () => void;
+    const confirm = vi.fn(async (_id: number, options: { beforeSend: () => void }) => {
+      await new Promise<void>(resolve => { dispatch = resolve; });
+      options.beforeSend();
+      return register();
+    });
+    const { ops, update: u, confirm: c } = await plans(makeApi({ get: vi.fn(async () => draftRow()), confirm }));
+    const confirming = ops.run(c);
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
+    const updating = ops.run(u);
+    dispatch();
+    expect(await confirming).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+    expect(register).not.toHaveBeenCalled();
+    expect((await updating).ok).toBe(true);
   });
 
   it("a never-edited draft confirms (control)", async () => {

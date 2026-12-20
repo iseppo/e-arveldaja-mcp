@@ -4,6 +4,7 @@ import { computeRecurringClone, registerRecurringInvoiceTools, type RecurringInv
 import { canonicalBusinessText } from "../mcp-json.js";
 import { parseMcpResponse, parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
+import { revokeSaleReviews } from "../sales/invoice-review.js";
 import { saleCreateIntent, saleCreateRecoveryFor, saleLedgerScope } from "../sales/create-recovery.js";
 
 function buildSaleInvoice(overrides: Record<string, unknown> = {}) {
@@ -350,6 +351,22 @@ describe("recurring invoices tool", () => {
     expect(preview.would_create).toBe(0);
     await computeRecurringClone(api, params, options);
     expect(api.saleInvoices.create).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the created draft if an edit arrives while auto-confirm waits to send", async () => {
+    const sent = vi.fn();
+    const confirmImpl = vi.fn(async (_id: number, options: { beforeSend: () => void }) => {
+      revokeSaleReviews();
+      options.beforeSend();
+      sent();
+    });
+    const { api } = setupRecurringTool({ confirmImpl });
+    const result = await computeRecurringClone(api, {
+      source_month: "2026-01", target_date: "2026-02-01", target_journal_date: "2026-02-01", auto_confirm: true,
+    }, { dryRun: false });
+    expect(confirmImpl).toHaveBeenCalledOnce();
+    expect(sent).not.toHaveBeenCalled();
+    expect(result.results[0]).toMatchObject({ status: "confirm_error", created_id: 321 });
   });
 
   it.each([false,true])("verifies the actual VAT buckets with vat20_price omitted (mismatch %s)", async mismatch => {

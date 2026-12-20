@@ -65,7 +65,8 @@ import { createConnectionState } from "../runtime/connection-manager.js";
 import { createAuditLabelResolver, normalizeAuditCompanyName } from "../runtime/audit-label-resolver.js";
 import { buildRuntimeSafetyContext } from "../runtime/runtime-context.js";
 import { createAccountDistributionGuard } from "../equity-journal-policy.js";
-import { recordRejectedSaleInvoiceEdit, saleInvoiceConnectionScope, saleInvoiceEditTarget } from "../sales/invoice-edit-state.js";
+import { beginSaleEdit, revokeSaleReviews } from "../sales/invoice-review.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   buildSetupModePayload,
   createSetupModeApiContext,
@@ -390,35 +391,6 @@ export async function createMcpServer(
       "PDF invoice extraction, supplier resolution with business registry lookup, " +
       "and smart booking suggestions based on past invoices.",
   }, { instructions });
-  // MCP validates tool input before any handler runs, so a malformed sale-
-  // invoice edit (e.g. an array where an object is declared) never reaches the
-  // edit tracking in its handler. Strict rejection stays; an edit that names
-  // the active connection (or none) and a clear invoice id is recorded as not
-  // applied, so a confirmation of the old content is refused (Astra review 2).
-  const sdkServer = baseServer as unknown as {
-    validateToolInput?: (tool: unknown, args: unknown, toolName: string) => Promise<unknown>;
-  };
-  const validateToolInput = sdkServer.validateToolInput;
-  if (typeof validateToolInput === "function") {
-    sdkServer.validateToolInput = async (tool, args, toolName) => {
-      try {
-        return await validateToolInput.call(baseServer, tool, args, toolName);
-      } catch (error) {
-        const target = setupMode ? undefined : saleInvoiceEditTarget(toolName, args);
-        const snapshot = target ? captureSnapshot(connectionState, { toolName, isReadOnly: false }) : undefined;
-        if (target && snapshot && !buildConnectionMismatchPayload(target.connection, snapshot.index, connectionNames)) {
-          try {
-            invocationStorage.run(snapshot, () => recordRejectedSaleInvoiceEdit(target.id, saleInvoiceConnectionScope(runtimeSafetyContext)));
-          } catch (recordError) {
-            log("error", `Could not record the rejected sale-invoice edit: ${recordError instanceof Error ? recordError.message : String(recordError)}`);
-          }
-        }
-        throw error;
-      }
-    };
-  } else {
-    log("error", "MCP SDK has no validateToolInput: a sale-invoice edit refused by input validation is not tracked.");
-  }
   // Registration order is a security boundary, not an implementation detail:
   // every tool first receives connection/runtime scoping, then crosses the one
   // public catalog/profile boundary. The optional observation wrapper sits
@@ -426,6 +398,27 @@ export async function createMcpServer(
   // bypassing either boundary.
   const scopedServer = new Proxy(baseServer, {
     get(target, prop, receiver) {
+      if (prop === "connect") {
+        return (transport: Transport) => {
+          // Transport.start runs after the SDK installs its public callbacks.
+          // Observe edits before validation, including a rejected payload or missing id.
+          const start = transport.start;
+          transport.start = async () => {
+            transport.start = start;
+            const receive = transport.onmessage;
+            if (!receive) throw new Error("Missing MCP transport message handler");
+            transport.onmessage = (message, extra) => {
+              if ("method" in message && message.method === "tools/call" && message.params) {
+                const { name, arguments: args } = message.params;
+                if (isSaleEdit(name, args)) revokeSaleReviews();
+              }
+              receive(message, extra);
+            };
+            await start.call(transport);
+          };
+          return target.connect(transport);
+        };
+      }
       if (prop === "registerTool") {
         return (...toolArgs: unknown[]) => {
           const toolName = typeof toolArgs[0] === "string" ? toolArgs[0] : "unknown_tool";
@@ -479,6 +472,12 @@ export async function createMcpServer(
   const server = options.wrapServer?.(scopedServer) ?? scopedServer;
   const publicServer = createPublicToolRegistrar(server, toolProfile);
 
+  function isSaleEdit(name: unknown, args: unknown): boolean {
+    return name === "update_sale_invoice" || (name === "manage_sale_invoice"
+      && !!args && typeof args === "object" && "mode" in args && args.mode === "execute"
+      && "action" in args && args.action === "update");
+  }
+
   function wrapToolHandler<T extends (...args: any[]) => any>(toolName: string, isReadOnly: boolean, guardConnection: boolean, handler: T): T {
     // The audit-label lookup sends a hidden GET /invoice_info. Tools that never
     // call the API — get_server_status and the catalog's setup/connection
@@ -519,6 +518,8 @@ export async function createMcpServer(
       if (trackMutation) {
         inFlightMutations.add(snapshot);
       }
+      // Do not issue a new review while the edit waits for hidden identity reads.
+      const finishEdit = isSaleEdit(toolName, args[0]) ? beginSaleEdit() : undefined;
       try {
         return await invocationStorage.run(snapshot, async () => {
           if (resolvesAuditLabel) {
@@ -603,6 +604,7 @@ export async function createMcpServer(
           connectionNames,
         });
       } finally {
+        finishEdit?.();
         if (trackMutation) {
           inFlightMutations.delete(snapshot);
         }
