@@ -83,7 +83,14 @@ async function attempt(client: HttpClient, wire: WireRequest, invalidate: Invali
   }
   caches.forEach(invalidate);
   journalPostingsAfterWrite(client.cacheNamespace, wire.path);
+  // A create without a valid returned ID is still ambiguous to its caller
+  // (booking-guard verifies it by re-reading): it does not count as a write.
+  if (wire.method !== "POST" || isCreatedId(response.created_object_id)) client.onWriteSucceeded?.(wire.method);
   return { status: "success", response };
+}
+
+function isCreatedId(id: unknown): boolean {
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
 }
 
 function classified(error: unknown): error is MutationIndeterminateError {

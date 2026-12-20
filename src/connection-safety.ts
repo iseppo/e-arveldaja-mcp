@@ -177,13 +177,21 @@ export function buildCompanySwitchConfirmationPayload(
   };
 }
 
-/** Added to the result of a call that wrote nothing (a preview) while the switch awaits the owner's confirmation. */
-export function buildCompanySwitchPendingNotice(stop: CompanySwitchConfirmationPayload) {
+/**
+ * Added to a result while the same switch still awaits the owner's confirmation.
+ * Only an explicit preview is called one; any other result (e.g. a local save
+ * that already happened) gets only the remaining RIK approval requirement.
+ */
+export function buildCompanySwitchPendingNotice(stop: CompanySwitchConfirmationPayload, preview: boolean) {
   const target = stop.active_connection.company ?? stop.active_connection.name;
+  const requirement = preview
+    ? `The write that follows this preview stops unless it carries ${COMPANY_SWITCH_CONFIRMATION_ARG}: true, ` +
+      `given only after the owner approved this preview for ${target}. `
+    : `The next write into ${target} in e-arveldaja stops unless it carries ${COMPANY_SWITCH_CONFIRMATION_ARG}: true, ` +
+      `given only after the owner approved writing into ${target}. `;
   return {
     category: "owner_confirmation_pending_after_company_switch" as const,
-    note: `switch_connection moved this server to ${target}. The write that follows this preview stops unless it carries ` +
-      `${COMPANY_SWITCH_CONFIRMATION_ARG}: true, given only after the owner approved this preview for ${target}. ` +
+    note: `switch_connection moved this server to ${target}. ` + requirement +
       `Approval given before the switch, or in an earlier conversation, does not carry over.`,
     previous_connection: stop.previous_connection,
     active_connection: stop.active_connection,

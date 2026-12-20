@@ -33,7 +33,7 @@ import { createElicitor } from "../elicitation.js";
 import { persistStartupCredentialImport } from "../tools/credential-tools.js";
 import { toolError } from "../tool-error.js";
 import { z } from "zod";
-import { toMcpJson } from "../mcp-json.js";
+import { parseMcpResponse, toMcpJson } from "../mcp-json.js";
 import { setLogger, log } from "../logger.js";
 import {
   maybeImportCredentialsOnStartup,
@@ -212,6 +212,29 @@ const COMPANY_SWITCH_CONFIRMATION_SCHEMA = z.boolean().optional().describe(
   "Approval given before a switch, or in an earlier conversation, never carries over.",
 );
 
+/** The call explicitly asked for a preview: `dry_run: true`, `execute: false`, or a dry-run / prepare / preview mode. */
+function isPreviewCall(params: unknown): boolean {
+  if (!params || typeof params !== "object") return false;
+  const { dry_run: dryRun, execute, mode } = params as Record<string, unknown>;
+  return dryRun === true || execute === false ||
+    (typeof mode === "string" && (mode === "prepare" || mode === "preview" || mode.includes("dry_run")));
+}
+
+/** The text is a tool payload that returns a plan_handle (at any depth), not prose naming one. */
+function carriesPlanHandle(text: string): boolean {
+  if (!text.includes("plan_handle")) return false;
+  let payload: unknown;
+  try { payload = parseMcpResponse(text); } catch { return false; }
+  const visit = (value: unknown, depth: number): boolean => {
+    if (!value || typeof value !== "object" || depth > 8) return false;
+    if (Array.isArray(value)) return value.some(item => visit(item, depth + 1));
+    const record = value as Record<string, unknown>;
+    if (typeof record.plan_handle === "string" && record.plan_handle.length > 0) return true;
+    return Object.values(record).some(item => visit(item, depth + 1));
+  };
+  return visit(payload, 0);
+}
+
 /** True for the zod raw-shape form of `inputSchema` (a plain object of field schemas). */
 function isPlainRawShape(schema: unknown): schema is Record<string, unknown> {
   return typeof schema === "object" && schema !== null && !Array.isArray(schema) && !("_def" in schema) && !("_zod" in schema);
@@ -331,10 +354,10 @@ export async function createMcpServer(
     }
     assertWriteAllowedAfterSwitch(connectionState, snapshot, method);
   };
-  const onRequestSucceeded = (method: string) =>
+  const onWriteSucceeded = (method: string) =>
     recordWriteSucceededAfterSwitch(connectionState, invocationStorage.getStore(), method);
   const connectionContexts = allConfigs.map((namedConfig, index) =>
-    buildApiContext(new HttpClient(namedConfig.config, `connection:${index}`, requestGuard, onRequestSucceeded))
+    buildApiContext(new HttpClient(namedConfig.config, `connection:${index}`, requestGuard, onWriteSucceeded))
   );
   // toolExposure decides which optional/redundant tools enter tools/list;
   // resolved here (before the server instructions) so both the setup-mode
@@ -506,8 +529,9 @@ export async function createMcpServer(
           // refused its first write (or plan consumption) and every request
           // after it, so the stop hides no partial or uncertain write.
           if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
-          return snapshot.pendingSwitch && !snapshot.companySwitchConfirmed
-            ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch)
+          // A confirmed call too: one that only read leaves the same switch pending.
+          return snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
+            ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0])
             : result;
         });
       } catch (error) {
@@ -579,14 +603,19 @@ export async function createMcpServer(
   }
 
   /**
-   * A preview made while the switch awaits confirmation says so: a
-   * non-readonly call (dry run, prepare) or a readonly one that issued a plan.
+   * While the same switch still awaits confirmation, a result says so. Only an
+   * explicit preview (a returned plan_handle, or a dry_run / prepare / preview
+   * call) is called a preview. Any other non-readonly result (a local save,
+   * for example) gets only the remaining RIK approval requirement. A readonly
+   * result without a preview signal gets nothing.
    */
-  function withCompanySwitchNotice(result: unknown, isReadOnly: boolean, pending: { fromIndex: number; toIndex: number }) {
+  function withCompanySwitchNotice(result: unknown, isReadOnly: boolean, pending: { fromIndex: number; toIndex: number }, params: unknown) {
     const response = result as { content?: unknown; isError?: boolean } | undefined;
     if (!response || response.isError || !Array.isArray(response.content)) return result;
-    if (isReadOnly && !response.content.some(item => typeof item?.text === "string" && item.text.includes("plan_handle"))) return result;
-    const notice = buildCompanySwitchPendingNotice(companySwitchPayload(pending));
+    const preview = isPreviewCall(params) ||
+      response.content.some(item => typeof item?.text === "string" && carriesPlanHandle(item.text));
+    if (isReadOnly && !preview) return result;
+    const notice = buildCompanySwitchPendingNotice(companySwitchPayload(pending), preview);
     return { ...response, content: [...response.content, { type: "text", text: toMcpJson(notice) }] };
   }
 

@@ -41,8 +41,11 @@ interface Company {
   reads: string[];
   /** Awaited before answering the matching GET (a test barrier). */
   holdRead?: { path: string; until: Promise<void>; reached: () => void };
-  /** Answer for the next POST /clients: an HTTP status, or "network" for a dropped connection. */
-  failNextClient?: number | "network";
+  /**
+   * Answer for the next POST /clients: an HTTP status, "network" for a dropped connection,
+   * "body409" for HTTP 200 whose body says 409, "noId" for a success without created_object_id.
+   */
+  failNextClient?: number | "network" | "body409" | "noId";
 }
 
 function company(name: string, iban: string, dimensionId: number): Company {
@@ -76,6 +79,8 @@ function fakeRik(byPublicValue: Record<string, Company>) {
         target.failNextClient = undefined;
         target.writes.push(`${method} ${path} (${failure})`);
         if (failure === "network") throw new TypeError("fetch failed");
+        if (failure === "body409") return ok({ code: 409, messages: ["Synthetic conflict"] });
+        if (failure === "noId") return ok({ code: 200, messages: [] });
         return new Response(JSON.stringify({ code: failure, messages: ["Synthetic refusal"] }), { status: failure, headers: { "content-type": "application/json" } });
       }
       target.writes.push(`${method} ${path}`);
@@ -380,6 +385,82 @@ describe("owner confirmation after switch_connection (GEAR S18)", () => {
       expect((after.content as Array<{ text: string }>).map(item => item.text).join("\n")).not.toContain("owner_confirmation_pending_after_company_switch");
     } finally {
       await close();
+    }
+  });
+  it("an indeterminate confirmed first write keeps the stop: HTTP 200 with body code 409, and a create without an ID", async () => {
+    const { client, close } = await connect([SECOND, OWN]);
+    try {
+      await client.callTool({ name: "switch_connection", arguments: { index: 1 } });
+
+      own.failNextClient = "body409";
+      const unknown = await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: true } });
+      expect(unknown.isError).toBe(true);
+      expect(JSON.stringify(payloadOf(unknown))).toContain("mutation_indeterminate");
+      expect(payloadOf(unknown).category).not.toBe("owner_confirmation_required_after_company_switch");
+
+      const stopped = await client.callTool({ name: "create_client", arguments: { ...newClient, name: "Another Person" } });
+      expect(stopped.isError).toBe(true);
+      expect(payloadOf(stopped).category).toBe("owner_confirmation_required_after_company_switch");
+      expect(own.writes).toEqual(["POST /clients (body409)"]);
+
+      // A create answered without a valid ID is not a verified write either.
+      own.failNextClient = "noId";
+      await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: true } });
+      expect(payloadOf(await client.callTool({ name: "create_client", arguments: newClient })).category)
+        .toBe("owner_confirmation_required_after_company_switch");
+      expect(own.writes).toEqual(["POST /clients (body409)", "POST /clients (noId)"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("a confirmed call that only read keeps the stop and its preview carries the notice", async () => {
+    const file = join(folder, "valjavote-own-12-14.xml");
+    writeFileSync(file, camt08Xml({
+      iban: OWN_IBAN,
+      from: "2026-12-14",
+      to: "2026-12-14",
+      entries: [{ date: "2026-12-14", amount: "60.00", direction: "DBIT", ref: "S18REF000000000000000000000003", counterparty: { name: "Kontoritarbed OÜ", iban: "EE121010220000000011" }, text: "Arve 2026-313" }],
+    }));
+    const { client, close } = await connect([SECOND, OWN], "guided");
+    try {
+      await client.callTool({ name: "switch_connection", arguments: { index: 1 } });
+      const prepared = await client.callTool({
+        name: "process_bank_input",
+        arguments: { file_path: file, mode: "prepare", connection: 1, owner_confirmed_company_switch: true },
+      });
+      const texts = (prepared.content as Array<{ text: string }>).map(item => item.text);
+      const notice = parseToolPayload<Record<string, unknown>>(texts.at(-1)!);
+      expect(notice).toMatchObject({ category: "owner_confirmation_pending_after_company_switch", active_connection: { index: 1 } });
+      expect(String(notice.note)).toContain("this preview");
+      const handle = (payloadOf(prepared).summary as { plan_handle: string }).plan_handle;
+
+      const stopped = await client.callTool({ name: "process_bank_input", arguments: { file_path: file, mode: "execute", plan_handle: handle, connection: 1 } });
+      expect(payloadOf(stopped).category).toBe("owner_confirmation_required_after_company_switch");
+      expect(own.writes).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("a result that is not a preview gets only the remaining RIK approval requirement", async () => {
+    const previousRules = process.env.EARVELDAJA_RULES_DIR;
+    process.env.EARVELDAJA_RULES_DIR = join(folder, "accounting-rules");
+    const { client, close } = await connect([SECOND, OWN]);
+    try {
+      await client.callTool({ name: "switch_connection", arguments: { index: 1 } });
+      const saved = await client.callTool({ name: "save_auto_booking_rule", arguments: { match: "Kontoritarbed", purchase_accounts_id: 4000 } });
+      expect(saved.isError ?? false).toBe(false);
+      expect(payloadOf(saved)).toMatchObject({ saved: true });
+      const texts = (saved.content as Array<{ text: string }>).map(item => item.text);
+      const notice = parseToolPayload<Record<string, unknown>>(texts.at(-1)!);
+      expect(notice).toMatchObject({ category: "owner_confirmation_pending_after_company_switch", required_argument: "owner_confirmed_company_switch" });
+      expect(String(notice.note)).not.toContain("preview");
+      expect(String(notice.note)).toContain("next write into Synthetic Own OÜ");
+    } finally {
+      await close();
+      if (previousRules === undefined) delete process.env.EARVELDAJA_RULES_DIR;
+      else process.env.EARVELDAJA_RULES_DIR = previousRules;
     }
   });
 });

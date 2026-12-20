@@ -7,6 +7,8 @@ import {
   buildSwitchBlockedPayload,
   resolveDefaultConnectionIndex,
   buildConnectionMismatchPayload,
+  buildCompanySwitchConfirmationPayload,
+  buildCompanySwitchPendingNotice,
   assertWriteAllowedAfterSwitch,
   recordWriteSucceededAfterSwitch,
   CompanySwitchConfirmationRequiredError,
@@ -252,5 +254,27 @@ describe("company-switch stop (per call)", () => {
     state.unconfirmedSwitch = { fromIndex: 1, toIndex: 0 };
     recordWriteSucceededAfterSwitch(state, confirmed, "POST");
     expect(state.unconfirmedSwitch).toEqual({ fromIndex: 1, toIndex: 0 });
+  });
+
+  it("checks the generation and the pending switch's identity independently", () => {
+    const sameSwitchNewGeneration = switched();
+    const first = { ...captureSnapshot(sameSwitchNewGeneration), companySwitchConfirmed: true };
+    sameSwitchNewGeneration.generation = 2;
+    recordWriteSucceededAfterSwitch(sameSwitchNewGeneration, first, "POST");
+    expect(sameSwitchNewGeneration.unconfirmedSwitch).toBe(first.pendingSwitch);
+
+    const sameGenerationOtherSwitch = switched();
+    const second = { ...captureSnapshot(sameGenerationOtherSwitch), companySwitchConfirmed: true };
+    sameGenerationOtherSwitch.unconfirmedSwitch = { fromIndex: 0, toIndex: 1 };
+    recordWriteSucceededAfterSwitch(sameGenerationOtherSwitch, second, "POST");
+    expect(sameGenerationOtherSwitch.unconfirmedSwitch).toBeDefined();
+  });
+
+  it("calls only an explicit preview a preview", () => {
+    const stop = buildCompanySwitchConfirmationPayload(0, 1, ["a", "b"], index => (index === 1 ? "B OÜ" : null));
+    expect(buildCompanySwitchPendingNotice(stop, true).note).toContain("this preview");
+    const other = buildCompanySwitchPendingNotice(stop, false).note;
+    expect(other).not.toContain("preview");
+    expect(other).toContain("next write into B OÜ");
   });
 });
