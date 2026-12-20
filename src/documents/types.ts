@@ -3,7 +3,7 @@ import type { PlanData, PlanRecord } from "../plan-store.js";
 import type { Resolution } from "../resolution/types.js";
 import type { SupplierRef } from "../resolution/supplier-default-resolution.js";
 import type { ExtractedReceiptFields } from "../tools/receipt-extraction.js";
-import type { DocumentKnowledge } from "../ee-documents.js";
+import type { DocumentKnowledge, DocumentKnowledgeUnavailable } from "../ee-documents.js";
 import type { ExtractionConfidenceSignals, InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import type { FileInputSnapshot, FileInputSource } from "../file-input-snapshot.js";
 import type { BookingSuggestionCore } from "./booking-suggestion.js";
@@ -78,6 +78,7 @@ export interface PrepareAccountingDocumentInput {
 /** Compact extraction summary — carries NO raw OCR text. */
 export interface DocumentExtraction {
   readonly document_knowledge?: DocumentKnowledge;
+  readonly document_knowledge_unavailable?: DocumentKnowledgeUnavailable;
   readonly image_source?: true;
   readonly source_sha256: string;
   readonly page_count: number;

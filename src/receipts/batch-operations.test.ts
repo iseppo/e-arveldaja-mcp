@@ -34,6 +34,9 @@ import { firstText } from "../__fixtures__/mcp-result.js";
 import { sanitizeReceiptResultForOutput } from "../tools/receipt-inbox-output.js";
 import { receiptAttachmentDigestStore } from "./attachment-digest-store.js";
 import { createHash } from "crypto";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as accountingRules from "../accounting-rules.js";
 
 // The typed operation is exercised DIRECTLY (no mock McpServer): narrow api / fs
@@ -4585,5 +4588,79 @@ describe("a payerless travel ticket is the company's purchase only on company ba
     expect(run).toMatchObject({ ok: false, error: { code: "plan_drift" } });
     expect(spies.createAndSetTotals).not.toHaveBeenCalled();
     expect(spies.uploadDocument).not.toHaveBeenCalled();
+  });
+
+  it("an unreadable company override is reported at batch level and leaves decisions and shipped guidance intact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ee-docs-batch-"));
+    writeFileSync(join(dir, "ee-documents.json"), "{not json");
+    vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
+    try {
+      await primeKnownTicket(knownTickets[1]!);
+      const { api } = ticketApi(() => [bankRow(41, { bank_account_name: knownTickets[1]!.supplier })]);
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error(dry.error.code);
+      expect(dry.value.document_knowledge_unavailable).toMatchObject({ reason: "company_overrides_invalid" });
+      expect(dry.value.results[0]).toMatchObject({
+        status: "dry_run_preview", document_knowledge: { id: "elron" }, company_payment_evidence: { transaction_id: 41 },
+      });
+      const full = renderReceiptBatchFull({
+        result: dry.value, accountsDimensionsId: 1, workflowFolderPath: "/receipts", publicFile: file => ({ display_name: file.name }),
+      });
+      expect(full.document_knowledge_unavailable).toMatchObject({ reason: "company_overrides_invalid" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Review MINOR-1 (0.55.0): the unclassifiable "Sõidupilet" path and the ticket-invoice path need the same
+  // company bank proof as the owner-paid path above.
+  describe.each([
+    { path: "unclassifiable plain Sõidupilet", documentClassification: "unclassifiable", head: "Sõidupilet" },
+    { path: "ticket classified as an invoice", documentClassification: "purchase_invoice", head: "Sõidupilet/Arve" },
+  ] as const)("$path", ({ documentClassification, head }) => {
+    const fields = (number: string, date: string) => ({
+      supplier_name: "Näidis Buss AS", invoice_number: number, invoice_date: date, total_net: 100, total_vat: 24,
+      total_gross: 124, currency: "EUR", description: "Pilet", raw_text: `${head} ${number}\nKokku: 124,00 EUR\nVedaja: Näidis Buss AS`,
+    });
+    beforeEach(() => {
+      vi.mocked(classifyReceiptDocument).mockReturnValue(documentClassification);
+      vi.mocked(extractReceiptFieldsFromText).mockImplementation(((_text: string, name: string) =>
+        name === "pilet-b.pdf" ? fields("2603250002", "2026-03-25") : fields("2603200001", "2026-03-20")) as never);
+    });
+    async function dryResults(api: ReturnType<typeof ticketApi>["api"]) {
+      const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+      if (!dry.ok) throw new Error(dry.error.code);
+      return dry.value.results;
+    }
+
+    it("one fitting company row proves it", async () => {
+      const results = await dryResults(ticketApi(() => [bankRow(41)]).api);
+      expect(results[0]).toMatchObject({ classification: "purchase_invoice", status: "dry_run_preview", company_payment_evidence: { transaction_id: 41 } });
+    });
+
+    it.each([
+      { proof: "no confirmed purchase from the supplier", rows: () => [bankRow(41)], invoices: [{ ...HISTORY, status: "PROJECT" }] },
+      { proof: "the only row is 8 days away", rows: () => [bankRow(41, { date: "2026-03-28" })], invoices: [HISTORY] },
+      { proof: "two rows fit", rows: () => [bankRow(41), bankRow(42, { date: "2026-03-22" })], invoices: [HISTORY] },
+      { proof: "the row may already pay another invoice (cross-run claim)", rows: () => [bankRow(41)], invoices: [HISTORY,
+        { ...HISTORY, id: 30, number: "2603160001", create_date: "2026-03-16", journal_date: "2026-03-16", gross_price: 124, status: "PROJECT", payment_status: "NOT_PAID" }] },
+    ])("held when $proof", async ({ rows, invoices }) => {
+      const { api, spies } = ticketApi(rows);
+      (api as unknown as TicketApi).purchaseInvoices.listAll.mockResolvedValue(invoices);
+      const results = await dryResults(api);
+      expect(results[0]).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
+      expect(results[0]!.company_payment_evidence).toBeUndefined();
+      expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+    });
+
+    it("one row proves one ticket: a second ticket of the run cannot take it", async () => {
+      vi.mocked(readdir).mockResolvedValue([
+        { name: "pilet-a.pdf", isFile: () => true }, { name: "pilet-b.pdf", isFile: () => true },
+      ] as never);
+      const [first, second] = await dryResults(ticketApi(() => [bankRow(41)]).api);
+      expect(first).toMatchObject({ status: "dry_run_preview", company_payment_evidence: { transaction_id: 41 } });
+      expect(second).toMatchObject({ classification: "purchase_invoice", status: "needs_review" });
+      expect(second!.company_payment_evidence).toBeUndefined();
+    });
   });
 });

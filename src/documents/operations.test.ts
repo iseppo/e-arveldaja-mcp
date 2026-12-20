@@ -94,6 +94,28 @@ describe("AccountingDocumentOperations.prepare", () => {
     expect(outcome.value.planHandle).toBeUndefined();
   });
 
+  it("reports an unreadable company document override in the preview and keeps the shipped guidance", async () => {
+    mockedParseDocument.mockResolvedValue(parseOfLines([
+      "Invoice", "Invoice number 9ABC-123", "Anthropic Ireland, Limited", "Date of issue March 1, 2026",
+      "Team plan 0% [1] €10", "Total €10", "[1] Tax to be paid on reverse charge basis", "9ABC-123",
+    ]));
+    const rulesDir = mkdtempSync(join(tmpdir(), "doc-op-rules-"));
+    tempDirs.push(rulesDir);
+    writeFileSync(join(rulesDir, "ee-documents.json"), "{not json");
+    vi.stubEnv("EARVELDAJA_RULES_DIR", rulesDir);
+    try {
+      const { path } = writeTempPdf();
+      const { ops, api } = setup({ clientRows: [], purchaseInvoiceRows: [] });
+      api.readonly.getVatInfo.mockResolvedValue({});
+      const outcome = await ops.prepare({ source: { file_path: path } });
+      if (!outcome.ok) throw new Error(outcome.error.message);
+      expect(outcome.value.extraction.document_knowledge).toMatchObject({ id: "anthropic" });
+      expect(outcome.value.extraction.document_knowledge_unavailable).toMatchObject({ reason: "company_overrides_invalid" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("R7-DOC: document review uses printed Irish VAT when a USA supplier has no stored VAT", async () => {
     mockedParseDocument.mockResolvedValue(parseOfLines([
       "ACME OÜ", "Reg. nr 17487472", "VAT IE1234567T", "Arve INV-1", "Total EUR 100.00", "Reverse charge applies",

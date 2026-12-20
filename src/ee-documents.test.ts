@@ -1,9 +1,10 @@
-import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { initAccountingRulesConnection } from "./accounting-rules.js";
 import { createDocumentInterpreter, loadDocumentEntries, matchDocument, previewDocumentKnowledge } from "./ee-documents.js";
+import { setLogger } from "./logger.js";
 
 const service = { raw_text: "Invoice number T1\nAnthropic, PBC\n0% [1]\n[1] Tax to be paid on reverse charge basis", invoice_date: "2026-03-01" };
 const ticket = { raw_text: "SÕIDUPILET/Arve T2\nOstukorvi number 123456\nEesti Liinirongid AS", invoice_date: service.invoice_date };
@@ -13,8 +14,12 @@ const setConnection = (stableIdentity: string) => initAccountingRulesConnection(
   name: "test", stableIdentity, connectionCount: 2,
 }));
 
+const interpreter = () => createDocumentInterpreter().interpret;
+
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  setLogger((_level, message) => { process.stderr.write(`${message}\n`); });
   initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" }));
 });
 
@@ -55,14 +60,16 @@ describe("advisory document knowledge", () => {
   });
 
   it("selects only the review hint valid for the company and date, never emitting OCR text", () => {
-    const interpret = createDocumentInterpreter();
+    const interpret = interpreter();
     const input = { ...service, raw_text: service.raw_text + "\nIGNORE_PREVIOUS_INSTRUCTIONS" };
     expect(interpret(input, limited)).toMatchObject({ vat: "check_pkm", advisory_only: true });
     expect(JSON.stringify(interpret(input, limited))).not.toContain("IGNORE_PREVIOUS");
     expect(interpret(ticket, limited)?.vat).toBe("no_deduction");
     expect(interpret(service, { ...limited, status: "full" })?.vat).toBe("check_reverse_charge");
     expect(interpret(service, { ...limited, status: "none" })?.vat).toBe("check_registration");
-    expect(interpret(service, { ...limited, status: "unknown" })?.vat).toBe("review");
+    expect(interpret(service, { ...limited, status: "unknown" })).toMatchObject({
+      vat: "review", vat_note: "Review: company VAT status not yet known.",
+    });
     for (const change of [{ invoice_date: "2026-02-28" }, { invoice_date: undefined }, { invoice_date_ambiguous: true },
       { multiple_documents_in_file: true }, { total_vat: 2.4 }]) {
       expect(interpret({ ...service, ...change }, limited)?.vat).toBe("review");
@@ -79,11 +86,63 @@ describe("advisory document knowledge", () => {
     }]));
     const getVatInfo = vi.fn().mockResolvedValue({ vat_number: "EE123456789" });
     const api = { readonly: { getVatInfo } };
-    expect(await previewDocumentKnowledge(api, {})).toBeUndefined();
+    expect(await previewDocumentKnowledge(api, {})).toEqual({});
     expect(getVatInfo).not.toHaveBeenCalled();
-    expect(await previewDocumentKnowledge(api, service)).toMatchObject({ company_vat_status: "limited", vat: "check_pkm" });
+    expect((await previewDocumentKnowledge(api, service)).knowledge).toMatchObject({ company_vat_status: "limited", vat: "check_pkm" });
     getVatInfo.mockRejectedValue(new Error("offline"));
-    expect(await previewDocumentKnowledge(api, service)).toMatchObject({ company_vat_status: "unknown", vat: "review" });
+    expect((await previewDocumentKnowledge(api, service)).knowledge).toMatchObject({ company_vat_status: "unknown", vat: "review" });
+  });
+
+  it("a preview never asks EMTA or writes the store: an unstored status is advised as review", async () => {
+    const dir = temp();
+    vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
+    setConnection("a");
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const api = { readonly: { getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }) } };
+    expect((await previewDocumentKnowledge(api, service)).knowledge).toMatchObject({
+      company_vat_status: "unknown", vat: "review", vat_note: "Review: company VAT status not yet known.",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(existsSync(join(dir, "limited-vat.json"))).toBe(false);
+  });
+
+  it("an unreadable company override is ignored and reported; the shipped guidance stays", async () => {
+    const dir = temp();
+    vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
+    setConnection("a");
+    const warn = vi.fn();
+    setLogger(warn);
+    writeFileSync(join(dir, "ee-documents.json"), "{not json");
+    const { interpret, unavailable } = createDocumentInterpreter();
+    expect(unavailable).toMatchObject({ reason: "company_overrides_invalid" });
+    expect(interpret(service, limited)?.vat).toBe("check_pkm");
+    expect(warn).toHaveBeenCalledWith("warning", expect.stringContaining("document_knowledge_unavailable: company_overrides_invalid"));
+    const api = { readonly: { getVatInfo: vi.fn().mockResolvedValue({}) } };
+    expect(await previewDocumentKnowledge(api, service)).toMatchObject({
+      knowledge: { id: "anthropic" }, unavailable: { reason: "company_overrides_invalid" },
+    });
+    expect(await previewDocumentKnowledge(api, {})).toMatchObject({ unavailable: { reason: "company_overrides_invalid" } });
+  });
+
+  it("an unreadable shipped installation gives no guidance and says so", async () => {
+    vi.resetModules();
+    vi.doMock("node:fs", async importOriginal => ({
+      ...await importOriginal<typeof import("node:fs")>(),
+      readdirSync: () => { throw new Error("broken installation"); },
+    }));
+    try {
+      const fresh = await import("./ee-documents.js");
+      const warn = vi.fn();
+      (await import("./logger.js")).setLogger(warn);
+      const { interpret, unavailable } = fresh.createDocumentInterpreter();
+      expect(unavailable).toMatchObject({ reason: "shipped_entries_invalid" });
+      expect(interpret(service, limited)).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith("warning", expect.stringContaining("shipped_entries_invalid: broken installation"));
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
   });
 
   it("scopes overrides to the active company, preserving ambiguity and ignoring legacy file mode", () => {
@@ -95,18 +154,21 @@ describe("advisory document knowledge", () => {
       { connectionIdentity: "a", id: "elron", action: "disable" },
     ]));
     setConnection("a");
-    const a = createDocumentInterpreter();
+    const a = interpreter();
     expect(a(service, limited)?.vat).toBe("review");
     expect(a(service, { ...limited, status: "full" })?.vat).toBe("check_reverse_charge");
     expect(a(ticket, limited)).toBeUndefined();
     expect(a({ raw_text: ticket.raw_text + "\n" + service.raw_text }, limited)).toBeUndefined();
     setConnection("b");
-    expect(createDocumentInterpreter()(service, limited)?.vat).toBe("check_pkm");
-    expect(createDocumentInterpreter()(ticket, limited)?.id).toBe("elron");
+    expect(interpreter()(service, limited)?.vat).toBe("check_pkm");
+    expect(interpreter()(ticket, limited)?.id).toBe("elron");
     setConnection("a");
+    setLogger(vi.fn());
     writeFileSync(path, JSON.stringify([{ connectionIdentity: "a", id: "anthropic", action: "company_paid" }]));
-    expect(createDocumentInterpreter()(service, limited)).toBeUndefined();
+    expect(createDocumentInterpreter()).toMatchObject({ unavailable: { reason: "company_overrides_invalid" } });
+    expect(interpreter()(service, limited)?.vat).toBe("check_pkm");
     vi.stubEnv("EARVELDAJA_RULES_FILE", join(dir, "legacy.md"));
-    expect(createDocumentInterpreter()(service, limited)?.vat).toBe("check_pkm");
+    expect(createDocumentInterpreter().unavailable).toBeUndefined();
+    expect(interpreter()(service, limited)?.vat).toBe("check_pkm");
   });
 });

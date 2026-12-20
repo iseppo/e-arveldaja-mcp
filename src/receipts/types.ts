@@ -1,3 +1,4 @@
+import type { DocumentKnowledgeUnavailable } from "../ee-documents.js";
 import type { ReceiptDirectoryAccessOptions } from "../tools/receipt-inbox-files.js";
 import type {
   ReceiptApprovedManifestEntry,
@@ -111,4 +112,6 @@ export interface ReceiptBatchResult {
     readonly create: string;
     readonly create_and_confirm: string;
   };
+  /** Layout and VAT guidance is missing or incomplete; booking decisions are unaffected. */
+  readonly document_knowledge_unavailable?: DocumentKnowledgeUnavailable;
 }

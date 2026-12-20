@@ -3,10 +3,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { checkBundleRecordIdentity, readBoundedBundleJson, resolveBundleStorePath } from "./accounting-rules.js";
-import { resolveCompanyVatStatus, type ResolvedCompanyVatStatus } from "./company-vat-status.js";
+import { cachedCompanyVatStatus, type ResolvedCompanyVatStatus } from "./company-vat-status.js";
 import { isValidEeRegistryCode } from "./document-identifiers.js";
+import { log } from "./logger.js";
 import { isStrictDate } from "./strict-date.js";
 import type { ExtractedReceiptFields } from "./tools/receipt-extraction.js";
+import type { CompanyVatInfo } from "./types/api.js";
 
 // Only these review hints can reach a tool. Never interpolate document text,
 // the Markdown body or operator-supplied strings into a hint.
@@ -30,6 +32,7 @@ const vatNotes = {
   check_registration: "No input VAT deduction. Check whether this service triggers limited registration under KMS §21.",
   review: "Review VAT status and treatment for the document date.",
 };
+const STATUS_NOT_KNOWN_NOTE = "Review: company VAT status not yet known.";
 
 export const documentWords = (s: string) => s.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const phrases = z.array(z.string().refine(value => documentWords(value).length > 0)).min(1);
@@ -60,6 +63,17 @@ export interface DocumentKnowledge {
   vat: keyof typeof vatNotes;
   vat_note: string;
   advisory_only: true;
+}
+
+const unavailableNotes = {
+  shipped_entries_invalid: "The shipped document knowledge could not be read, so no layout or VAT guidance is given.",
+  company_overrides_invalid: "This company's ee-documents.json could not be read, so it was ignored and the shipped guidance is shown without its changes.",
+};
+
+/** Why guidance is missing or incomplete. Booking decisions never depend on it. */
+export interface DocumentKnowledgeUnavailable {
+  reason: keyof typeof unavailableNotes;
+  note: string;
 }
 
 const MAX_DOCUMENT_ENTRY_BYTES = 16 * 1024;
@@ -108,27 +122,42 @@ function companyOverrides() {
 }
 
 let shipped: Entry[] | undefined;
-function currentMatcher(): (fields: Fields) => Entry | undefined {
+type Matcher = { match: (fields: Fields) => Entry | undefined; unavailable?: DocumentKnowledgeUnavailable };
+
+function unavailable(reason: DocumentKnowledgeUnavailable["reason"], error: unknown): DocumentKnowledgeUnavailable {
+  log("warning", `document_knowledge_unavailable: ${reason}: ${error instanceof Error ? error.message : String(error)}`);
+  return { reason, note: unavailableNotes[reason] };
+}
+
+// A bad installation or override must never break intake, including
+// rendering the result of an already completed write. Each failure is reported.
+function currentMatcher(): Matcher {
+  let entries: Entry[];
   try {
-    const entries = shipped ??= loadDocumentEntries();
-    const active = companyOverrides();
-    return fields => {
-      // Disabling an entry must not turn an ambiguous match into a unique one.
-      const entry = matchDocument(entries, fields);
-      if (!entry || !active.length) return entry;
-      const actions = new Set(active.filter(rule => rule.id === entry.id).map(rule => rule.action));
-      if (actions.has("disable")) return;
-      const vat = { ...entry.vat };
-      if (actions.has("review_full")) vat.full = "review";
-      if (actions.has("review_limited")) vat.limited = "review";
-      if (actions.has("review_none")) vat.none = "review";
-      return { ...entry, vat };
-    };
-  } catch {
-    // A bad installation or override must never break intake, including
-    // rendering the result of an already completed write.
-    return () => undefined;
+    entries = shipped ??= loadDocumentEntries();
+  } catch (error) {
+    return { match: () => undefined, unavailable: unavailable("shipped_entries_invalid", error) };
   }
+  let active: z.infer<typeof override>[] = [];
+  let overridesUnavailable: DocumentKnowledgeUnavailable | undefined;
+  try {
+    active = companyOverrides();
+  } catch (error) {
+    overridesUnavailable = unavailable("company_overrides_invalid", error);
+  }
+  const match = (fields: Fields) => {
+    // Disabling an entry must not turn an ambiguous match into a unique one.
+    const entry = matchDocument(entries, fields);
+    if (!entry || !active.length) return entry;
+    const actions = new Set(active.filter(rule => rule.id === entry.id).map(rule => rule.action));
+    if (actions.has("disable")) return;
+    const vat = { ...entry.vat };
+    if (actions.has("review_full")) vat.full = "review";
+    if (actions.has("review_limited")) vat.limited = "review";
+    if (actions.has("review_none")) vat.none = "review";
+    return { ...entry, vat };
+  };
+  return { match, ...(overridesUnavailable ? { unavailable: overridesUnavailable } : {}) };
 }
 
 function describe(entry: Entry, fields: Fields, { status, effective_from }: Status): DocumentKnowledge {
@@ -139,22 +168,34 @@ function describe(entry: Entry, fields: Fields, { status, effective_from }: Stat
   if (fields.total_vat && (vat === "check_pkm" || vat === "check_reverse_charge")) vat = "review";
   return {
     id: entry.id, kind: entry.kind, reading: entry.reading, reading_note: readingNotes[entry.reading],
-    company_vat_status: status, vat, vat_note: vatNotes[vat], advisory_only: true,
+    company_vat_status: status, vat, vat_note: status === "unknown" ? STATUS_NOT_KNOWN_NOTE : vatNotes[vat], advisory_only: true,
   };
 }
 
 /** Reuse one company snapshot for a batch. No company-specific global cache. */
 export function createDocumentInterpreter() {
-  const match = currentMatcher();
-  return (fields: Fields, status: Status): DocumentKnowledge | undefined => {
+  const { match, unavailable } = currentMatcher();
+  const interpret = (fields: Fields, status: Status): DocumentKnowledge | undefined => {
     const entry = match(fields);
     return entry && describe(entry, fields, status);
   };
+  return { interpret, ...(unavailable ? { unavailable } : {}) };
 }
 
-export async function previewDocumentKnowledge(api: Parameters<typeof resolveCompanyVatStatus>[0], fields: Fields) {
-  const entry = currentMatcher()(fields);
-  if (!entry) return;
-  const status = await resolveCompanyVatStatus(api).catch(() => ({ status: "unknown" as const, effective_from: null }));
-  return describe(entry, fields, status);
+/**
+ * No side effects: only the stored VAT status (owner decision or an earlier
+ * EMTA answer), never a new EMTA lookup or a store write. Without one the
+ * VAT advice is `review`.
+ */
+export async function previewDocumentKnowledge(
+  api: { readonly: { getVatInfo(): Promise<CompanyVatInfo> } },
+  fields: Fields,
+): Promise<{ knowledge?: DocumentKnowledge; unavailable?: DocumentKnowledgeUnavailable }> {
+  const { match, unavailable } = currentMatcher();
+  const entry = match(fields);
+  const tail = unavailable ? { unavailable } : {};
+  if (!entry) return tail;
+  const status = await api.readonly.getVatInfo().then(info => cachedCompanyVatStatus(info))
+    .catch(() => ({ status: "unknown" as const, effective_from: null }));
+  return { knowledge: describe(entry, fields, status), ...tail };
 }

@@ -1456,7 +1456,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
           results,
         });
         // Advisory only. Decisions, plan handles, writes and the summary are already final.
-        const interpret = createDocumentInterpreter();
+        const { interpret, unavailable: knowledgeUnavailable } = createDocumentInterpreter();
         return ok({
           mode: dryRun ? "DRY_RUN" : "EXECUTED",
           executionMode: input.executionMode,
@@ -1469,6 +1469,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
           manifest: snapshot.manifest,
           snapshotFiles: snapshot.files.map(entry => ({ file: entry.file, sha256: entry.sha256 })),
           ...(planHandles !== undefined ? { planHandles } : {}),
+          ...(knowledgeUnavailable ? { document_knowledge_unavailable: knowledgeUnavailable } : {}),
         });
       };
 

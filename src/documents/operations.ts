@@ -760,10 +760,11 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       }
 
       // Outside the approval projection. A layout match never resolves a supplier or changes a blocker.
-      const knowledge = await previewDocumentKnowledge(this.api, extracted);
+      const { knowledge, unavailable } = await previewDocumentKnowledge(this.api, extracted);
       const preview: AccountingDocumentPreview = {
         extraction: {
           ...(knowledge ? { document_knowledge: knowledge } : {}),
+          ...(unavailable ? { document_knowledge_unavailable: unavailable } : {}),
           source_sha256: material.source_sha256,
           page_count: parsedDocument.pageCount,
           ...(isInvoiceImage(parsedDocument, material.fileName) ? { image_source: true as const } : {}),

@@ -150,6 +150,8 @@ function renderPreview(preview: AccountingDocumentPreview) {
         ...(preview.extraction.partial_ocr_failure ? { partial_ocr_failure: true } : {}),
         confidence_signals: preview.extraction.confidence_signals,
         ...(preview.extraction.document_knowledge ? { document_knowledge: preview.extraction.document_knowledge } : {}),
+        ...(preview.extraction.document_knowledge_unavailable
+          ? { document_knowledge_unavailable: preview.extraction.document_knowledge_unavailable } : {}),
         supplier_name: wrapUntrustedOcr((fields.supplier_name as string | undefined) ?? undefined),
         description: wrapUntrustedOcr((fields.description as string | undefined) ?? undefined),
         supplier_reg_code: fields.supplier_reg_code,
