@@ -134,14 +134,17 @@ describe("OpenAPI ListOfTransactions, TransactionsDistribution and Journals", ()
     await client.patch(path + "/invalidate", {});
     await client.patch(path, { postings: [postings[0]] });
     await expect(client.patch(path + "/register", {})).rejects.toMatchObject({ status: 409 });
-    await client.delete(path);
-    // OpenAPI documents Journals.is_deleted. With no evidence of list exclusion,
-    // keep the fixture's original behavior of listing soft-deleted ENTRY rows.
-    expect(await client.get("/journals?operation_type=ENTRY")).toMatchObject({
-      items: [{ id, operation_type: "ENTRY", is_deleted: true }],
-    });
-    await expect(client.get(path)).rejects.toMatchObject({ status: 409, upstream_not_found: true });
-    await expect(client.patch(path, {})).rejects.toMatchObject({ status: 409, upstream_not_found: true });
+    await client.patch(`/journals/${initial}/invalidate`, {});
+    // Keep soft-deleted journals visible in lists only (Journals.is_deleted).
+    for (const [operation, journalId] of [["ENTRY", id], ["INITIAL", initial]] as const) {
+      const journalPath = `/journals/${journalId}`;
+      await client.delete(journalPath);
+      expect(await client.get(`/journals?operation_type=${operation}`)).toMatchObject({
+        items: [{ id: journalId, operation_type: operation, is_deleted: true }],
+      });
+      await expect(client.get(journalPath)).rejects.toMatchObject({ status: 409, upstream_not_found: true });
+      await expect(client.patch(journalPath, {})).rejects.toMatchObject({ status: 409, upstream_not_found: true });
+    }
   });
 });
 

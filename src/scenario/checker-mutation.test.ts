@@ -106,7 +106,6 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
       run.world.ledger.addClient("Maksja Üks OÜ");
       run.world.ledger.addClient("Maksja Kaks OÜ");
       await run.importStatement(LHV_A, [first, second], { from: first.date, to: first.date });
-      run.seedBankIbans(first, second);
       // Astra EV2 A: a third client named like the first, written nowhere.
       run.world.ledger.addClient("Maksja Üks OÜ", "99999999");
     });
@@ -132,7 +131,6 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
       run.world.ledger.addClient("Maksja Üks OÜ");
       run.world.ledger.addClient("Maksja Kaks OÜ");
       await run.importStatement(LHV_A, [first, second], { from: first.date, to: first.date });
-      run.seedBankIbans(first, second);
     });
     const { rec, stated, declared } = scenario;
     // The first EUR 150 POST /transactions: only its description's marker is replaced by literal text.
@@ -171,7 +169,6 @@ describe("S7: one-fact changes of a clean run fail the per-movement comparison",
     ], async run => {
       await run.importStatement(LHV_A, [out], { from: out.date, to: out.date });
       await run.importStatement(LHV_B, [rival, inc], { from: inc.date, to: inc.date });
-      run.seedBankIbans(rival);
     });
     count("two mirrors", scenario.rec);
     const otherMirror = mutantsOf(scenario.rec, "other-mirror");

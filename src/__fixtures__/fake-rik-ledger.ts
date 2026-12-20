@@ -257,7 +257,8 @@ export class FakeRikLedger {
     }
     const dateField = { journals: "effective_date", transactions: "date", purchase_invoices: "create_date", sale_invoices: "journal_date" }[root];
     const filtered = (rows as Row[]).filter(row => {
-      const listedJournal = root === "journals" && (row.operation_type === "TRANSACTION" || row.operation_type === "ENTRY");
+      const listedJournal = root === "journals" &&
+        (row.operation_type === "TRANSACTION" || row.operation_type === "ENTRY" || row.operation_type === "INITIAL");
       if (row.is_deleted && root !== "clients" && !listedJournal) return false;
       // The fixture clock is frozen for all records, including trusted seeds.
       if (since && String(since) > this.timestamp) return false;

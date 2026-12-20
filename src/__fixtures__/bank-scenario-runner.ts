@@ -211,24 +211,6 @@ export class ScenarioRun {
     return source;
   }
 
-  /** Trusted bank enrichment for selected drafts. RIK ignores bank_account_no on
-   * POST/PATCH (reference_register_no_docnumber). Identify the create by the
-   * statement reference, never by amount or by the order of equal payments. */
-  seedBankIbans(...legs: Leg[]): void {
-    const { ledger } = this.world;
-    for (const leg of legs) {
-      const creates = ledger.mutations.filter(m => {
-        if (m.method !== "POST" || m.path !== "/transactions" || m.created_id === undefined) return false;
-        const body = m.body as { accounts_dimensions_id: number; bank_ref_number?: string };
-        return body.accounts_dimensions_id === leg.bank.dimensionId &&
-          (body.bank_ref_number === camtRef(leg) || body.bank_ref_number === `LHVT${leg.id}`);
-      });
-      const row = creates.length === 1 ? ledger.transactions.get(creates[0]!.created_id!) : undefined;
-      if (row?.status !== "PROJECT" || !leg.counterparty.iban) throw new Error(`Expected one draft and a bank IBAN for leg ${leg.id}`);
-      row.bank_account_no = leg.counterparty.iban;
-    }
-  }
-
   /** Imports an already rendered source again (I2: nothing new). */
   async reimport(source: ImportedSource, extraArgs: Record<string, unknown> = {}): Promise<void> {
     const before = this.world.ledger.liveTransactions().length;
@@ -405,7 +387,18 @@ export class ScenarioRun {
     return ids;
   }
 
-  /** I1 + I3 after the flow: balances explained by held rows; every PROJECT row named. */
+  /** RIK drops the bank reference and IBAN on POST. For I3 alone, link the
+   * created id back to one statement leg by the reference sent on the wire. */
+  private statementCounterpartyIban(id: number): string | undefined {
+    const create = this.world.ledger.mutations.find(m => m.method === "POST" && m.path === "/transactions" && m.created_id === id);
+    const body = create?.body as { accounts_dimensions_id: number; bank_ref_number?: string } | undefined;
+    if (!body?.bank_ref_number) return undefined;
+    const legs = [...this.world.truth.values()].filter(leg => leg.bank.dimensionId === body.accounts_dimensions_id &&
+      (body.bank_ref_number === camtRef(leg) || body.bank_ref_number === `LHVT${leg.id}`));
+    return legs.length === 1 ? legs[0]!.counterparty.iban : undefined;
+  }
+
+  /** I1 + I3 after the flow: balances explained by held rows; every own PROJECT row named. */
   checkLedger(): void {
     const ledger = this.world.ledger;
     const named = this.reconNamedIds();
@@ -413,7 +406,8 @@ export class ScenarioRun {
     const ownIbans = new Set(this.world.banks.map(bank => bank.iban));
     for (const row of project) {
       // Reconcile handles own transfers only: a draft paid to or by a third party waits for invoice matching.
-      if (typeof row.bank_account_no === "string" && !ownIbans.has(row.bank_account_no)) continue;
+      const iban = this.statementCounterpartyIban(row.id);
+      if (iban && !ownIbans.has(iban)) continue;
       if (!named.has(row.id)) this.fail("I3", `PROJECT row ${row.id} (${String(row.date)} ${String(row.amount)} on dim ${String(row.accounts_dimensions_id)}) is left unbooked but the reconcile dry run does not name it`);
     }
     for (const bank of this.world.banks) {
