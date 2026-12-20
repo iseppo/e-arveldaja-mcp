@@ -12,7 +12,10 @@ import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinked
 import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, unknownNamedNumber, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
 import { journalReferenceKey } from "../journal-reference-scan.js";
-import { withPurchaseDocumentLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
+import { assessTravelTicketDocument, TRAVEL_TICKET_PAYER_UNPROVEN } from "../receipts/company-paid-ticket.js";
+import type { OwnerReceiptHold } from "../receipts/owner-booking.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
 import { registeredMaterialFingerprint } from "../purchase-invoice-draft-fingerprint.js";
 import { MutationIndeterminateError, describeMutationCause, classifyMutationFailure } from "../mutation-outcome.js";
@@ -329,6 +332,8 @@ export async function createAndMaybeMatchPurchaseInvoice(
   approvedBankTransactionId?: number | null,
   /** A ticket with payment proof may only be linked to that same row. */
   ticketPaymentId?: number,
+  /** For a ticket: proves that row again on fresh evidence under the lock (undefined: proven; else the hold note). */
+  ticketRecheck?: () => Promise<string | undefined>,
 ): Promise<Pick<ReceiptBatchFileResult, "created_invoice" | "creation_partial" | "bank_match" | "bank_partial" | "notes" | "status" | "error" | "possible_duplicate_journal_ids" | "possible_duplicate_postings" | "referencing_journal_ids" | "referencing_journals" | "journal_reference_scan_unavailable" | "owner_receipt_hold">> {
   const file = snapshot.file;
   // The inbox dir-entry name is untrusted (control chars, odd bytes): upload and
@@ -674,8 +679,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // Keep duplicate scans, create/readback, upload and upload-failure cleanup in
   // one FIFO. A waiter must not mistake a soon-to-be-deleted draft for the
   // completed intake of the first writer.
-  const creationOutcome = await withPurchaseDocumentLock(api, snapshot.sha256, async ownerHold => {
-    if (ownerHold) return { notes: [...notes, ownerHold.message], status: "needs_review" as const, owner_receipt_hold: ownerHold };
+  const createLocked = async () => {
     api.journals.invalidateListCache();
     const held = await holdIfAlreadyBooked();
     if (held) return held;
@@ -747,6 +751,22 @@ export async function createAndMaybeMatchPurchaseInvoice(
       }
     }
     return undefined;
+    };
+  type CreationOutcome = Awaited<ReturnType<typeof createLocked>>;
+  const creationOutcome = await withTicketCheckedCreate<CreationOutcome | { notes: string[]; status: "needs_review"; owner_receipt_hold?: OwnerReceiptHold }, undefined>(api, snapshot.sha256, {
+    ownerHold: ownerHold => ({ notes: [...notes, ownerHold.message], status: "needs_review" as const, owner_receipt_hold: ownerHold }),
+    preflight: async () => ({ context: undefined }),
+    // The required ticket decision: a travel ticket is written only on the company bank row bound at review, proven
+    // again on fresh evidence by the caller (`ticketRecheck`); without both it is held.
+    ticket: async () => {
+      // A caller that proved a ticket (the batch, also for tickets it recognized by classification) always re-checks.
+      if (ticketRecheck === undefined && !assessTravelTicketDocument(extracted.raw_text, file.name).isTicket) return { pass: true as const };
+      const held = ticketPaymentId === undefined || ticketRecheck === undefined
+        ? `${TRAVEL_TICKET_PAYER_UNPROVEN} No company bank payment was bound to it at review. Nothing was created.`
+        : await ticketRecheck();
+      return held === undefined ? { pass: true as const } : { stop: { notes: [...notes, held], status: "needs_review" as const } };
+    },
+    write: () => createLocked(),
   });
   if (creationOutcome) return creationOutcome;
 

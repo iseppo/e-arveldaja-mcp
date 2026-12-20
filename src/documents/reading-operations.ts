@@ -96,8 +96,9 @@ import {
 } from "../document-reading-card.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
 import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
-import { withPurchaseDocumentLock, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
-import { isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE } from "../receipts/company-paid-ticket.js";
+import { withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { decideTicketPayer, withTicketCheckedCreate } from "./ticket-payer.js";
+import { assessTravelTicketDocument, isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE } from "../receipts/company-paid-ticket.js";
 export { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
 
 export const READING_PLAN_DOMAIN = "accounting_document_reading";
@@ -1169,15 +1170,27 @@ class ReadingDocumentOperations {
         "The active company identity differs from the one the reading was verified for. Run mode='verify' again.", "never");
     }
 
-    return withPurchaseDocumentLock(this.api, snapshot.identity.digest_sha256, async hold => {
-      if (hold) return fail(hold.code, hold.message, "never");
-      const material = await materializeSnapshot(snapshot, input.source, this.runtimeSafetyContext);
-      try {
-        const parsed = await parseDocument(material.path);
-        // Also at create (a handle issued before this check): a travel ticket is booked only through prepare.
-        if (isTravelTicketDocument(parsed.text, material.fileName)) {
-          return fail(TRAVEL_TICKET_CODES.needsPrepare, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE, "never");
+    type ReadingCreateContext = { material: Awaited<ReturnType<typeof materializeSnapshot>>; parsed: Awaited<ReturnType<typeof parseDocument>> };
+    return withTicketCheckedCreate<OperationOutcome<CreateReadingResult>, ReadingCreateContext>(this.api, snapshot.identity.digest_sha256, {
+      ownerHold: hold => fail(hold.code, hold.message, "never"),
+      preflight: async () => {
+        const material = await materializeSnapshot(snapshot, input.source, this.runtimeSafetyContext);
+        try {
+          return { context: { material, parsed: await parseDocument(material.path) } };
+        } catch (error) {
+          await material.cleanup();
+          throw error;
         }
+      },
+      // Also at create (a handle issued before this check): this path books ordinary documents only; a travel ticket
+      // is booked through prepare.
+      ticket: async ({ material, parsed }) => {
+        const decided = await decideTicketPayer(this.api, { reading: assessTravelTicketDocument(parsed.text, material.fileName), route: "document_only",
+          text: parsed.text, values: {}, purchaseInvoices: [], clients: [] });
+        return decided.outcome === "ordinary" ? { pass: true as const } : { stop: fail(TRAVEL_TICKET_CODES.needsPrepare, TRAVEL_TICKET_NEEDS_PREPARE_MESSAGE, "never") };
+      },
+      cleanup: ({ material }) => material.cleanup(),
+      write: async ({ material, parsed }) => {
         const packet = await readingPacketOf(parsed, material.path, material.source_sha256, READING_PARSER_VERSION, this.proveBlank);
         if (packet.packet_digest !== plan.packet_digest) return ok<CreateReadingResult>({ status: "held", holds: [{ code: "packet_changed" }] });
         // The digest leaves out the blank proof: a different blank set means other lost rows than the card was built on.
@@ -1367,9 +1380,7 @@ class ReadingDocumentOperations {
           ...(readbackMismatch ? { readbackMismatch } : {}),
           ...(plan.booking === null ? { bookingComputedAtCreate: booking.effective.fingerprint } : {}),
         });
-      } finally {
-        await material.cleanup();
-      }
+      },
     });
   }
 

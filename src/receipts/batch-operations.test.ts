@@ -4404,6 +4404,30 @@ describe("a payerless travel ticket is the company's purchase only on company ba
     expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
   });
 
+  // ROOTCAUSE step 4: the row is proven again under the create lock on fresh invoices and the batch's bank rows.
+  it("a same-supplier invoice of the amount that appears just before the create claims the row: held under the lock, nothing created", async () => {
+    const { api, spies } = ticketApi(() => [bankRow(41)]);
+    const { ops, context } = makeOperationsWithContext(api);
+    const issue = vi.spyOn(context.planStore, "issue");
+    const dry = await ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });
+    if (!dry.ok) throw new Error("dry run failed");
+    // The plan binds how the row proved it (tickets only).
+    expect(issue.mock.calls[0]![1].reviews).toMatchObject([{ company_payment_transaction_id: 41, company_payment_proof: { basis: "supplier_only", references: [] } }]);
+    const { ownerReceiptHold } = await import("./owner-booking.js");
+    const typed = api as unknown as TicketApi;
+    // Armed by the lock's first step: only the check inside the lock can see the newcomer.
+    vi.mocked(ownerReceiptHold).mockImplementationOnce(async () => {
+      typed.purchaseInvoices.listAll.mockResolvedValue([HISTORY, { ...HISTORY, id: 3, number: "OTHER-9", status: "PROJECT", payment_status: "NOT_PAID",
+        create_date: "2026-03-21", journal_date: "2026-03-21", gross_price: 124 }]);
+      return undefined;
+    });
+    const run = await ops.runBatch({ ...baseRun, executionMode: "create", dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create });
+    if (!run.ok) throw new Error(run.error.code);
+    expect(run.value.results[0]).toMatchObject({ status: "needs_review" });
+    expect(run.value.results[0]!.notes.join(" ")).toContain("bank transaction 41, which proved at review that the company paid it, no longer proves it");
+    expect(spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
   it("no company bank row (e.g. paid by the owner's own card): held for the payer question, never routed as owner-paid, nothing created", async () => {
     const { api, spies } = ticketApi(() => []);
     const dry = await makeOperations(api).runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true });

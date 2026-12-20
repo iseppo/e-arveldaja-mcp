@@ -192,6 +192,8 @@ export interface ReceiptBatchFileResult {
    * re-derives it and holds the file when it differs.
    */
   company_payment_evidence?: import("../receipts/company-paid-ticket.js").CompanyPaymentEvidence;
+  /** How that row proves the ticket (bound into the plan with it): a complete ticket reference, or the supplier alone. */
+  company_payment_proof?: { basis: import("../receipts/company-paid-ticket.js").CompanyPaymentBasis; references: string[] };
   bank_match?: {
     ambiguous?: boolean;
     top_confidence?: number;

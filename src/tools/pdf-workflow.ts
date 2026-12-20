@@ -42,8 +42,9 @@ import {
   type RenderedDuplicatePostingSuspect,
 } from "../bank-posting-duplicate-guard.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
-import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock } from "../documents/purchase-invoice-lock.js";
-import { isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PDF_REFUSAL_MESSAGE } from "../receipts/company-paid-ticket.js";
+import { purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
+import { decideTicketPayer, withTicketCheckedCreate } from "../documents/ticket-payer.js";
+import { assessTravelTicketDocument, isTravelTicketDocument, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PDF_REFUSAL_MESSAGE } from "../receipts/company-paid-ticket.js";
 import { INVOICE_DOCUMENT_EXTENSIONS, MAX_INVOICE_DOCUMENT_SIZE, prepareInvoiceDocumentUpload } from "../documents/invoice-document-input.js";
 import { amountReviewMessage, validateInvoiceData } from "../documents/invoice-validation.js";
 import { DOCUMENT_CHECK_FIELDS, attributableSupplierVatNumbers, documentFieldMismatches, documentFieldWarnings, reverseChargeRowCheck, type DocumentFieldMismatch, type ReverseChargeRowMismatch } from "../documents/direct-create-checks.js";
@@ -778,8 +779,18 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       } catch {
         orderReferenceNote = undefined;
       }
-      return await withPurchaseDocumentLock(api, documentUpload.source_sha256, async hold => {
-      if (hold) return toolError({ category: hold.code, error: hold.message, retry: "never", mutation_occurred: false } satisfies CreatePurchaseInvoiceFromPdfFailurePayload);
+      return await withTicketCheckedCreate(api, documentUpload.source_sha256, {
+      ownerHold: hold => toolError({ category: hold.code, error: hold.message, retry: "never", mutation_occurred: false } satisfies CreatePurchaseInvoiceFromPdfFailurePayload),
+      preflight: async () => ({ context: undefined }),
+      // Under the lock too: this tool passes ordinary documents only (a ticket's payer rule lives elsewhere).
+      ticket: async () => {
+        const decided = await decideTicketPayer(api, { reading: assessTravelTicketDocument(parsed.text, documentUpload.fileName), route: "document_only",
+          text: parsed.text, values: {}, purchaseInvoices: [], clients: [] });
+        return decided.outcome === "ordinary" ? { pass: true as const } : { stop: toolError({
+          category: TRAVEL_TICKET_CODES.needsPrepare, error: TRAVEL_TICKET_PDF_REFUSAL_MESSAGE, retry: "never", mutation_occurred: false,
+        } satisfies CreatePurchaseInvoiceFromPdfFailurePayload) };
+      },
+      write: async () => {
       const supplier = await api.clients.get(params.supplier_client_id);
       const allClients = await api.clients.listAll().catch(() => [supplier]);
       const own = await resolveOwnCompanyIdentifiers(api, allClients, { fresh: true });
@@ -1092,6 +1103,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
           } satisfies CreatePurchaseInvoiceFromPdfPayload),
         }],
       };
+            },
       });
       } finally {
         await documentUpload.cleanup();

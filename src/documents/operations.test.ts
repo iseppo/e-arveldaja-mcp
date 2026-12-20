@@ -1764,6 +1764,32 @@ describe("AccountingDocumentOperations.create", () => {
       expectNoWrites(api);
     });
 
+    // ROOTCAUSE step 5: the plan binds how the row proved it; the same row for another reason is a fresh review.
+    it("the same row now names the ticket instead of only the supplier: plan drift, zero writes", async () => {
+      let rows: () => unknown[] = () => [row41];
+      const { api, ops, files } = worldSetup(() => rows());
+      const handle = await prepared(ops, files.A, TICKETS.A);
+      rows = () => [{ ...row41, description: "ACME OÜ Pileti nr 2603160001\n[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]" }];
+      const created = await ops.create(createInput(files.A, TICKETS.A, handle));
+      expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+      if (!created.ok) expect(created.error.message).toContain("bank transaction 41 still fits, but no longer for the same reason");
+      expectNoWrites(api);
+    });
+
+    it("a plan whose bank proof lacks its basis (an earlier version's plan) is refused at create, zero writes", async () => {
+      const { api, runtime, ops, files } = worldSetup(() => [row41]);
+      const handle = await prepared(ops, files.A, TICKETS.A);
+      const consume = runtime.planStore.consume.bind(runtime.planStore);
+      vi.spyOn(runtime.planStore, "consume").mockImplementation(((planHandle: string, domain: string) => {
+        const plan = consume(planHandle as never, domain as never);
+        return { ...plan, privatePayload: { ...(plan.privatePayload as object), ticket_payer: { company_payment_transaction_id: 41 } } };
+      }) as never);
+      const created = await ops.create(createInput(files.A, TICKETS.A, handle));
+      expect(created).toMatchObject({ ok: false, error: { code: "plan_drift" } });
+      if (!created.ok) expect(created.error.message).toContain("a plan from an earlier version");
+      expectNoWrites(api);
+    });
+
     // Astra round 2 B1: the second reading slips one glyph ("PiIeti nr") and no longer reads as a ticket. The plan's
     // payer proof still binds create: the readings disagree, so nothing is written (the row is gone meanwhile too).
     it("the plan carries a ticket proof but the create-time reading no longer reads as a ticket: plan drift, zero writes", async () => {

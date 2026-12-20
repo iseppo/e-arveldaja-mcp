@@ -43,8 +43,8 @@ import { amountReviewMessage, validateInvoiceData } from "./invoice-validation.j
 import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
 import { checkJournalReferences, formatJournalReferenceWarnings, type RegisteredInvoiceAttachment } from "../journal-reference-scan.js";
 import { currentAttachmentState } from "../receipts/already-booked.js";
-import { isTravelTicketDocument } from "../receipts/company-paid-ticket.js";
-import { assessTicketPayer, type TicketPayerAssessment } from "./ticket-payer.js";
+import { assessTravelTicketDocument, isTravelTicketDocument } from "../receipts/company-paid-ticket.js";
+import { assessTicketPayer, decideTicketPayer, ticketPayerBinding, ticketPlanDrift, withTicketCheckedCreate, type TicketPayerAssessment, type TicketPrintedValues } from "./ticket-payer.js";
 import {
   checkIntakeCashDuplicates,
   type DuplicatePostingCandidate,
@@ -69,7 +69,7 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { draftFingerprint, draftReadbackMismatches } from "./purchase-draft-verification.js";
-import { planConfirmDuplicateRefusal, purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseDocumentLock, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
+import { planConfirmDuplicateRefusal, purchaseIntakeDuplicateRefusal, scanPurchaseIntakeDuplicates, withPurchaseInvoiceLock } from "./purchase-invoice-lock.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
 import { otherNumberAmountDateMatches } from "../tools/receipt-inbox-matching.js";
 import { checkInvoiceEcbRate, creationRateCheckInput } from "../fx/invoice-rate-check.js";
@@ -396,6 +396,13 @@ export async function wrongCompanySignal(
 /** Downloads a prepare may spend to tell whether this file is already a referenced purchase invoice's attachment. */
 const MAX_REFERENCED_INVOICE_ATTACHMENT_CHECKS = 3;
 
+/** What the guided create's preflight hands to its ticket decision and its write. */
+type GuidedCreateContext = {
+  readonly stored: Record<string, unknown>;
+  readonly effective: Extract<Awaited<ReturnType<typeof computeEffectiveBooking>>, { ok: true }>;
+  readonly parsedAtCreate: Awaited<ReturnType<typeof parseDocument>>;
+};
+
 class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
   constructor(
     private readonly api: ApiContext,
@@ -569,7 +576,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       let ticketPayer: TicketPayerAssessment | undefined;
       if (travelTicket && input.booking === undefined) {
         ticketPayer = await assessTicketPayer(this.api, {
-          text: parsedDocument.text,
+          text: parsedDocument.text, fileName: material.fileName,
           values: {
             ...(resolvedClientId !== undefined ? { supplierClientId: resolvedClientId } : {}),
             ...ticketPrinted,
@@ -760,10 +767,10 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         }
         // The payer proof on the values that will be booked: the reviewed supplier, derived gross, currency, date and
         // number. A reviewed value that differs from the printed ticket is not proven by a bank row of that value.
-        let ticketPayerBinding: PlanRecord | undefined;
+        let boundTicketPayer: PlanRecord | undefined;
         if (travelTicket) {
           ticketPayer = await assessTicketPayer(this.api, {
-            text: parsedDocument.text,
+            text: parsedDocument.text, fileName: material.fileName,
             values: {
               supplierClientId: input.booking.supplierClientId, gross: effective.value.comparisonGross,
               currency: effective.value.currencyCode, date: effective.value.invoiceData.create_date,
@@ -775,9 +782,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
           });
           if (ticketPayer.blocker) blockers.push(ticketPayer.blocker);
           if (ticketPayer.warning) warnings.push(ticketPayer.warning);
-          ticketPayerBinding = ticketPayer.evidence
-            ? { company_payment_transaction_id: ticketPayer.evidence.transaction_id }
-            : { owner_confirmed: input.booking.companyPaidTicketConfirmed === true };
+          boundTicketPayer = ticketPayerBinding(ticketPayer, ticketPrinted, input.booking.companyPaidTicketConfirmed === true) as unknown as PlanRecord;
         }
         const planInput: ExecutionPlanInput = {
           normalizedArgs: effective.value.fingerprint,
@@ -799,7 +804,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
             source_paths: [planBoundFileReference(input.source, snapshot, FILE_REFERENCE_OPERATIONS.receipt)],
             ...(orderReferenceNote !== undefined ? { order_reference_note: orderReferenceNote } : {}),
             ...(supplierIdentifierAcknowledged ? { supplier_identifier_acknowledged: { ...supplierIdentifierAcknowledged } } : {}),
-            ...(ticketPayerBinding ? { ticket_payer: ticketPayerBinding } : {}),
+            ...(boundTicketPayer ? { ticket_payer: boundTicketPayer } : {}),
           },
         };
         // ...but a bound booking is not by itself approval. When the supplier
@@ -918,8 +923,9 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
     }
     const material = await materializeSnapshot(snapshot, input.source, this.runtimeSafetyContext);
     try {
-      return await withPurchaseDocumentLock<OperationOutcome<AccountingDocumentExecution>>(this.api, material.source_sha256, async hold => {
-      if (hold) return fail(hold.code, hold.message, "never");
+      return await withTicketCheckedCreate<OperationOutcome<AccountingDocumentExecution>, GuidedCreateContext>(this.api, material.source_sha256, {
+      ownerHold: hold => fail(hold.code, hold.message, "never"),
+      preflight: async () => {
       // P0-1 drift gate: recompute the canonical effective model FRESH (live
       // supplier name, live VAT defaults, live dimension validation) and
       // compare it byte-for-byte against the model the operator reviewed at
@@ -935,7 +941,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         : undefined;
       const booking = { ...input, notes: appendOrderReferenceNote(input.notes, storedOrderReferenceNote) };
       const effective = await this.computeEffectiveBooking(booking, material.source_sha256, material.fileName);
-      if (!effective.ok) return effective;
+      if (!effective.ok) return { stop: effective };
       const acknowledged = isRecord(stored.supplier_identifier_acknowledged) ? stored.supplier_identifier_acknowledged : undefined;
       if (
         canonicalPlanJson(storedPlan.normalizedArgs) !== canonicalPlanJson(effective.value.fingerprint) ||
@@ -944,7 +950,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         const differing = driftedPlanFields(storedPlan.normalizedArgs, effective.value.fingerprint);
         const supplierAck = acknowledged !== undefined && acknowledged.client_id !== input.supplierClientId ? ["supplier_client_id (acknowledged)"] : [];
         const names = [...new Set([...differing, ...supplierAck])];
-        return fail("plan_drift", `The reviewed booking plan no longer matches the requested create model.${names.length > 0 ? ` Fields that differ: ${names.join(", ")}.` : ""} Re-run mode='prepare' with the final booking fields and review again. Every booking field, the totals (vat_price, gross_price) included, is bound at that prepare, so create must repeat the same values.`, "never");
+        return { stop: fail("plan_drift", `The reviewed booking plan no longer matches the requested create model.${names.length > 0 ? ` Fields that differ: ${names.join(", ")}.` : ""} Re-run mode='prepare' with the final booking fields and review again. Every booking field, the totals (vat_price, gross_price) included, is bound at that prepare, so create must repeat the same values.`, "never") };
       }
       // The acknowledged client must still carry the printed identifier and
       // must still not be the active company: re-read it and the own
@@ -957,7 +963,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         const own = await resolveOwnCompanyIdentifiers(this.api, allClients, { fresh: true });
         const kind = acknowledged.matched === "vat_no" ? "vat_no" : "reg_code";
         if (clientIdentifier(client, kind) !== acknowledged.identifier) {
-          return fail("plan_drift", "The supplier's registry code or VAT number no longer matches the printed identifier that acknowledged the contested supplier ids. Re-run mode='prepare' and review again.", "never");
+          return { stop: fail("plan_drift", "The supplier's registry code or VAT number no longer matches the printed identifier that acknowledged the contested supplier ids. Re-run mode='prepare' and review again.", "never") };
         }
         // The same own-ID veto as at prepare, over the acknowledged identifier
         // alone; nothing is acknowledged when neither own id can be read.
@@ -967,7 +973,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
           own,
         );
         if (recheck?.matched !== kind || recheck.identifier !== acknowledged.identifier) {
-          return fail("plan_drift", "The acknowledged supplier now carries one of the active company's own identifiers, or the company's own identifiers cannot be read. Re-run mode='prepare' and review again.", "never");
+          return { stop: fail("plan_drift", "The acknowledged supplier now carries one of the active company's own identifiers, or the company's own identifiers cannot be read. Re-run mode='prepare' and review again.", "never") };
         }
       }
       // Re-check the document before any write, on a parse of the snapshot
@@ -977,49 +983,40 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       const parsedAtCreate = await parseDocument(material.path);
       const coverageGap = pageCoverageGap(parsedAtCreate);
       if (coverageGap) {
-        return fail("page_coverage_incomplete", `${creationGatingSignalWarning("page_coverage_incomplete", { page_coverage: coverageGap })} Nothing was written.`, "never");
+        return { stop: fail("page_coverage_incomplete", `${creationGatingSignalWarning("page_coverage_incomplete", { page_coverage: coverageGap })} Nothing was written.`, "never") };
       }
       const wrongCompany = await this.wrongCompanySignal(material.path, material.fileName, parsedAtCreate);
       if (wrongCompany !== undefined) {
-        return fail(wrongCompany, CREATION_GATING_SIGNAL_WARNINGS[wrongCompany], "never");
+        return { stop: fail(wrongCompany, CREATION_GATING_SIGNAL_WARNINGS[wrongCompany], "never") };
       }
-      // A travel ticket's payer proof is re-run on fresh bank rows and purchase invoices under the purchase write lock
-      // whenever the plan carries it OR this reading detects a ticket: the row the plan bound must still be the one
-      // unique proof (another ticket's draft may now claim it, the row may be gone, look like salary or have a rival).
-      // When the review's reading and this one disagree about whether it is a ticket (an OCR slip such as "PiIeti"),
-      // nothing is written. The owner's bound confirmation (company_paid_ticket_confirmed, in the fingerprint) needs
-      // no bank row.
-      const plannedTicket = isRecord(stored.ticket_payer);
-      const ticketAtCreate = isTravelTicketDocument(parsedAtCreate.text, material.fileName);
-      if ((plannedTicket || ticketAtCreate) && input.companyPaidTicketConfirmed !== true) {
-        if (plannedTicket !== ticketAtCreate) {
-          return fail("plan_drift", (plannedTicket
-            ? "Travel ticket: the review read this document as a travel ticket, but it reads differently now"
-            : "Travel ticket: this document reads as a travel ticket now, but the review did not read it as one") +
-            ", so who paid it cannot be checked the same way. Nothing was written. Re-run mode='prepare' and review again.", "never");
-        }
-        const bound = isRecord(stored.ticket_payer) && typeof stored.ticket_payer.company_payment_transaction_id === "number"
-          ? stored.ticket_payer.company_payment_transaction_id : undefined;
-        if (bound === undefined) {
-          return fail("plan_drift", "Travel ticket: the reviewed plan carries no company bank payment proving who paid it. Nothing was written. " +
-            "Re-run mode='prepare' and review again.", "never");
-        }
-        this.api.purchaseInvoices.invalidateListCache();
-        const recheck = await assessTicketPayer(this.api, {
-          text: parsedAtCreate.text,
-          values: {
-            supplierClientId: input.supplierClientId, gross: effective.value.comparisonGross, currency: effective.value.currencyCode,
-            date: effective.value.invoiceData.create_date,
-            ...(effective.value.invoiceData.number ? { invoiceNumber: effective.value.invoiceData.number } : {}),
-          },
-          ownerConfirmed: false, purchaseInvoices: await this.api.purchaseInvoices.listAll(), clients: [], fresh: true,
-        });
-        if (recheck.evidence?.transaction_id !== bound) {
-          return fail("plan_drift", `Travel ticket: bank transaction ${bound}, which proved at review that the company paid it, no longer proves it. ` +
-            (recheck.evidence ? `Bank transaction ${recheck.evidence.transaction_id} fits it now instead.` : recheck.reason ?? "") +
-            " Nothing was written. Re-run mode='prepare' and review again.", "never");
-        }
-      }
+      return { context: { stored, effective, parsedAtCreate } };
+      },
+      // The required ticket decision, under the same lock, after the preflight and before any write.
+      ticket: async ({ stored, effective, parsedAtCreate }) => {
+      // The required ticket decision on fresh bank rows and purchase invoices: the plan bound what mattered at review
+      // (whether it is a ticket, the proving row, its basis and references, the printed values), and each must hold
+      // again (`ticketPlanDrift`). The owner's bound confirmation (company_paid_ticket_confirmed, in the fingerprint)
+      // stands for the payer proof alone.
+      if (input.companyPaidTicketConfirmed === true) return { pass: true };
+      const binding = isRecord(stored.ticket_payer) ? stored.ticket_payer : undefined;
+      const reading = assessTravelTicketDocument(parsedAtCreate.text, material.fileName);
+      if (binding === undefined && !reading.isTicket) return { pass: true };
+      this.api.purchaseInvoices.invalidateListCache();
+      const decided = await decideTicketPayer(this.api, {
+        reading, route: "guided", text: parsedAtCreate.text,
+        values: {
+          supplierClientId: input.supplierClientId, gross: effective.value.comparisonGross, currency: effective.value.currencyCode,
+          date: effective.value.invoiceData.create_date,
+          ...(effective.value.invoiceData.number ? { invoiceNumber: effective.value.invoiceData.number } : {}),
+        },
+        ...(isRecord(binding?.printed) ? { printed: binding.printed as TicketPrintedValues } : {}),
+        purchaseInvoices: await this.api.purchaseInvoices.listAll(), clients: [], fresh: true,
+      });
+      const drift = ticketPlanDrift(binding, decided);
+      return drift ? { stop: fail("plan_drift", drift, "never") } : { pass: true };
+      return { pass: true };
+      },
+      write: async ({ effective }) => {
       const { invoiceData, isVatReg, blockOnDuplicate, allowDuplicateInvoiceNumber, grossAmountEur, accounts } = effective.value;
       const supplierName = effective.value.supplierName;
       const invoiceNumber = invoiceData.number;
@@ -1144,6 +1141,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         ...(draftReadbackUnavailable ? { draftReadbackUnavailable: true as const } : {}),
       };
       return ok(execution);
+      },
       });
     } finally {
       await material.cleanup();
