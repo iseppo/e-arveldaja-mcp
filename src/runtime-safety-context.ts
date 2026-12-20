@@ -209,6 +209,10 @@ export function createRuntimeSafetyContext(
       const snapshot = options.invocationStorage.getStore();
       if (snapshot) assertCallMayWriteAfterSwitch(snapshot);
     },
+    afterIssue: () => {
+      const snapshot = options.invocationStorage.getStore();
+      if (snapshot) snapshot.issuedPlanHandle = true;
+    },
   });
   const fileReferenceStore = new FileReferenceStore({
     ...options.fileReferenceStore,

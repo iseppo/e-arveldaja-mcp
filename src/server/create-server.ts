@@ -33,7 +33,7 @@ import { createElicitor } from "../elicitation.js";
 import { persistStartupCredentialImport } from "../tools/credential-tools.js";
 import { toolError } from "../tool-error.js";
 import { z } from "zod";
-import { parseMcpResponse, toMcpJson } from "../mcp-json.js";
+import { toMcpJson } from "../mcp-json.js";
 import { setLogger, log } from "../logger.js";
 import {
   maybeImportCredentialsOnStartup,
@@ -223,20 +223,6 @@ function isPreviewCall(params: unknown): boolean {
     (typeof mode === "string" && (mode === "prepare" || mode === "preview" || mode.includes("dry_run")));
 }
 
-/** The text is a tool payload that returns a plan_handle (at any depth), not prose naming one. */
-function carriesPlanHandle(text: string): boolean {
-  if (!text.includes("plan_handle")) return false;
-  let payload: unknown;
-  try { payload = parseMcpResponse(text); } catch { return false; }
-  const visit = (value: unknown, depth: number): boolean => {
-    if (!value || typeof value !== "object" || depth > 8) return false;
-    if (Array.isArray(value)) return value.some(item => visit(item, depth + 1));
-    const record = value as Record<string, unknown>;
-    if (typeof record.plan_handle === "string" && record.plan_handle.length > 0) return true;
-    return Object.values(record).some(item => visit(item, depth + 1));
-  };
-  return visit(payload, 0);
-}
 
 /** True for the zod raw-shape form of `inputSchema` (a plain object of field schemas). */
 function isPlainRawShape(schema: unknown): schema is Record<string, unknown> {
@@ -534,7 +520,7 @@ export async function createMcpServer(
           if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
           // A confirmed call too: one that only read leaves the same switch pending.
           return snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
-            ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0])
+            ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0], snapshot.issuedPlanHandle === true)
             : result;
         });
       } catch (error) {
@@ -612,11 +598,10 @@ export async function createMcpServer(
    * for example) gets only the remaining RIK approval requirement. A readonly
    * result without a preview signal gets nothing.
    */
-  function withCompanySwitchNotice(result: unknown, isReadOnly: boolean, pending: { fromIndex: number; toIndex: number }, params: unknown) {
+  function withCompanySwitchNotice(result: unknown, isReadOnly: boolean, pending: { fromIndex: number; toIndex: number }, params: unknown, issuedPlanHandle: boolean) {
     const response = result as { content?: unknown; isError?: boolean } | undefined;
     if (!response || response.isError || !Array.isArray(response.content)) return result;
-    const preview = isPreviewCall(params) ||
-      response.content.some(item => typeof item?.text === "string" && carriesPlanHandle(item.text));
+    const preview = isPreviewCall(params) || issuedPlanHandle;
     if (isReadOnly && !preview) return result;
     const notice = buildCompanySwitchPendingNotice(companySwitchPayload(pending), preview);
     return { ...response, content: [...response.content, { type: "text", text: toMcpJson(notice) }] };

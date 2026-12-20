@@ -106,6 +106,8 @@ export interface ExecutionPlanStoreOptions {
   readonly getActiveScope: () => RuntimeSafetyScope;
   /** Runs before a handle is burned; a throw leaves the plan usable (the company-switch stop). */
   readonly beforeConsume?: () => void;
+  /** Runs after a handle is issued (marks the call as a preview for the company-switch notice). */
+  readonly afterIssue?: () => void;
   readonly now?: () => number;
   readonly handleFactory?: () => Uint8Array;
   readonly ttlMs?: number;
@@ -247,6 +249,7 @@ export class ExecutionPlanStore {
   readonly #tombstones = new Map<string, Tombstone>();
   readonly #getActiveScope: () => RuntimeSafetyScope;
   readonly #beforeConsume: (() => void) | undefined;
+  readonly #afterIssue: (() => void) | undefined;
   readonly #now: () => number;
   readonly #handleFactory: () => Uint8Array;
   readonly #ttlMs: number;
@@ -256,6 +259,7 @@ export class ExecutionPlanStore {
   constructor(options: ExecutionPlanStoreOptions) {
     this.#getActiveScope = options.getActiveScope;
     this.#beforeConsume = options.beforeConsume;
+    this.#afterIssue = options.afterIssue;
     this.#now = options.now ?? Date.now;
     this.#handleFactory = options.handleFactory ?? randomStoreHandleBytes;
     this.#ttlMs = options.ttlMs ?? EXECUTION_PLAN_TTL_MS;
@@ -334,6 +338,7 @@ export class ExecutionPlanStore {
       if (this.#active.has(handle) || this.#tombstones.has(handle)) continue;
       this.#active.set(handle, plan);
       liveHandleExpiry.set(handle, expiresAt);
+      this.#afterIssue?.();
       return handle;
     }
     throw new PlanStoreError("plan_handle_collision");

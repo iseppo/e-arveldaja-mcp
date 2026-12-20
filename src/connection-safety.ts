@@ -36,6 +36,8 @@ export interface ConnectionSnapshot {
   companySwitchConfirmed?: boolean;
   /** Set once the switch stop refused this call: every later request of the call is refused too. */
   companySwitchBlocked?: PendingCompanySwitch;
+  /** This call issued a plan handle (a preview awaiting approval). Set by the plan store. */
+  issuedPlanHandle?: boolean;
 }
 
 /**
