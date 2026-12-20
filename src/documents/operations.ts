@@ -39,7 +39,7 @@ import { resolveSupplierDefault } from "../resolution/supplier-default-resolutio
 import { computeBookingSuggestion } from "./booking-suggestion.js";
 import { parsedBuyerMismatch, textItemsWithPageNums } from "./buyer-evidence.js";
 import { logDocumentPurchaseInvoiceAudit, documentCreationFailure, uploadSourceDocumentOrDelete } from "./source-document-operations.js";
-import { validateInvoiceData } from "./invoice-validation.js";
+import { amountReviewMessage, validateInvoiceData } from "./invoice-validation.js";
 import { describeIntakePostings, detectDuplicatePurchaseInvoice, hasIntakePostingSuspects } from "./duplicate-evidence.js";
 import { checkJournalReferences, formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import {
@@ -565,7 +565,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
         warnings.push({ code: "total_gross_conflict", message: "Layout and text extraction disagree on the gross total; verify the payable amount before booking." });
       }
       if (signals.amounts_inconsistent) {
-        warnings.push({ code: "amounts_inconsistent", message: "The extracted net, VAT and gross do not reconcile; verify the totals before booking." });
+        warnings.push({ code: "amounts_inconsistent", message: amountReviewMessage(extracted) });
       }
       if (signals.vat_rate_implausible) {
         warnings.push({ code: "vat_rate_implausible", message: "The extracted VAT matches no VAT rate in force on the invoice date (or the document mixes rates); verify the VAT before booking." });
@@ -762,6 +762,7 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
       // Outside the approval projection. A layout match never resolves a supplier or changes a blocker.
       const { knowledge, unavailable } = await previewDocumentKnowledge(this.api, extracted);
       const preview: AccountingDocumentPreview = {
+        ...(input.includeSourceText && !input.booking ? { sourceText: parsedDocument.text } : {}),
         extraction: {
           ...(knowledge ? { document_knowledge: knowledge } : {}),
           ...(unavailable ? { document_knowledge_unavailable: unavailable } : {}),

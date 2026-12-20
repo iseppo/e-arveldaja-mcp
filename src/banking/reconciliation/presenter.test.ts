@@ -443,9 +443,20 @@ describe("renderExactMatchCompact", () => {
     const { summary } = renderExactMatchCompact({ mode: "DRY_RUN", projection, planHandle: "P" });
     expect(summary.counts?.third_party_payer_reviews).toBe(1);
     expect(summary.counts?.would_confirm).toBe(0);
+    expect(summary.status).toBe("needs_review");
+    expect(summary.next_action).toBeUndefined();
+    expect(summary.message).toContain("leave 1 for review");
     const warning = summary.warnings?.find(w => w.code === "third_party_payer");
     expect(warning?.item_id).toBe("1210");
     expect(warning?.message).toContain("2327264");
+  });
+
+  it("keeps the approved subset actionable when a different payer needs review", () => {
+    const projection = makeExactProjection(1, { thirdPartyPayerReviews: [thirdPartyReview] });
+    const { summary } = renderExactMatchCompact({ mode: "DRY_RUN", projection, planHandle: "P" });
+    expect(summary.status).toBe("ready_for_approval");
+    expect(summary.next_action?.approval_required).toBe(true);
+    expect(summary.message).toContain("leave 1 for review");
   });
 
   it("names confirm_transaction in third-party-payer follow-ups only where it is registered", () => {
@@ -461,6 +472,7 @@ describe("renderExactMatchCompact", () => {
         expect(message).toContain("EARVELDAJA_PROFILE");
       }
       expect(messages[0]).toContain("reassign_client_to_invoice: true");
+      expect(messages[0]).toContain("on whose behalf");
     }
     const standard = runWithToolProfile("standard", () => renderExactMatchCompact({ mode: "DRY_RUN", projection, planHandle: "P" }));
     // Where confirm_transaction is registered, the review row's own next_action is kept verbatim.

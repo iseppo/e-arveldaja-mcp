@@ -859,7 +859,7 @@ export function buildReconExactResultDetailItems(
 // performs. Name it only when it is registered on the active profile; the guided
 // profiles have no such route, so they get a tool-free description instead.
 const GUIDED_THIRD_PARTY_PAYER_NEXT_ACTION =
-  "If the payment settles this invoice, it must be confirmed against the invoice with reassign_client_to_invoice: true "
+  "Ask on whose behalf the payer paid. Only after verifying this settlement and obtaining approval, confirm against the invoice with reassign_client_to_invoice: true "
   + "(books the receipt under the invoice's client), which this profile cannot do: list the proposed distribution and "
   + "confirm it on the standard or full profile (EARVELDAJA_PROFILE). Otherwise match manually.";
 const GUIDED_INVOICE_CLIENT_MISSING_NEXT_ACTION =
@@ -1102,14 +1102,17 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     period: reconDateRange(projection.confirms.map(descriptor => descriptor.date)),
   });
 
+  // Payer conflicts and blocked duplicates are separate partitions, not skips.
+  const reviewCount = projection.skipped.length + projection.thirdPartyPayerReviews.length + projection.blockedDuplicateSuspects.length;
+  const reviewOnly = reviewCount > 0 && projection.confirms.length === 0;
   const message = dryRun
-    ? `Exact-match dry run would confirm ${confirmedCount} transaction(s), leave ${projection.skipped.length} for review, and report ${errorCount} error(s).`
-    : `Exact-match confirm completed ${confirmedCount} transaction(s), left ${projection.skipped.length} for review, and reported ${errorCount} error(s).`;
+    ? `Exact-match dry run would confirm ${confirmedCount} transaction(s), leave ${reviewCount} for review, and report ${errorCount} error(s).`
+    : `Exact-match confirm completed ${confirmedCount} transaction(s), left ${reviewCount} for review, and reported ${errorCount} error(s).`;
 
   const status = dryRun
-    ? "ready_for_approval" as const
+    ? (reviewOnly ? "needs_review" as const : "ready_for_approval" as const)
     : (errorCount > 0 ? "partial" as const
-      : (projection.skipped.length > 0 || input.ledgerChecks?.unverified?.length || input.ledgerChecks?.warnings?.length) ? "needs_review" as const
+      : (reviewCount > 0 || input.ledgerChecks?.unverified?.length || input.ledgerChecks?.warnings?.length) ? "needs_review" as const
       : "completed" as const);
 
   const details = !dryRun && input.operationHandle !== undefined
@@ -1135,7 +1138,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     // The compact surface serves the guided profiles, where the standalone
     // auto_confirm_exact_matches is not registered: the reviewed plan is
     // executed through reconcile_bank_transactions mode="execute_auto_confirm".
-    ...(dryRun && input.planHandle !== undefined
+    ...(dryRun && !reviewOnly && input.planHandle !== undefined
       ? {
           next_action: {
             tool: "reconcile_bank_transactions",

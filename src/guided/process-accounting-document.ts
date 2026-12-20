@@ -73,9 +73,10 @@ function supplierNeedsInput(resolution: Exclude<Resolution<SupplierRef>, { statu
 /** The mode='prepare' payload (legacy path). */
 export type ProcessAccountingDocumentPreviewPayload = ReturnType<typeof renderPreview>;
 
-// Compact, OCR-sandboxed projection of the typed preview. NO raw OCR text; only
-// structured fields, with every untrusted supplier/OCR string wrapped here.
+// The compact default has no raw OCR. Optional extraction evidence uses the
+// same source snapshot, size cap and nonce sandbox as the granular reader.
 function renderPreview(preview: AccountingDocumentPreview) {
+  const source = preview.sourceText === undefined ? undefined : capUntrustedText(preview.sourceText);
   const fields = preview.extraction.fields as Record<string, unknown>;
   const supplier = preview.supplierResolution.status === "resolved"
     ? {
@@ -143,6 +144,10 @@ function renderPreview(preview: AccountingDocumentPreview) {
       ...(preview.planHandle !== undefined ? { plan_handle: preview.planHandle } : {}),
       ...(bookingReview !== undefined ? { booking_review: bookingReview } : {}),
       supplier,
+      ...(source ? { advanced_detail: {
+        raw_text: wrapUntrustedOcr(source.text) ?? "",
+        ...(source.truncated ? { raw_text_truncated: true, raw_text_length: source.original_length } : {}),
+      } } : {}),
       extraction: {
         source_sha256: preview.extraction.source_sha256,
         page_count: preview.extraction.page_count,
@@ -206,9 +211,13 @@ function renderPreview(preview: AccountingDocumentPreview) {
       blockers: preview.blockers,
       warnings: preview.warnings,
       next_step: status === "ready_for_approval"
-        ? "Review the bound booking_review model above — it is the EXACT write model create will execute. After explicit approval, call mode='create' with this plan_handle, the same source, source_sha256, and the SAME booking fields; any changed field is rejected as plan_drift. That approval also covers mode='confirm' afterward unless create reports changed effects or new warnings/duplicate signals."
+        ? "Review booking_review. One explicit approval can cover draft creation, upload and confirmation. Call mode='create' with plan_handle, the same file, source_sha256 and identical approved booking fields (changes cause plan_drift). Confirm only within approval. Recheck changed effects or new warnings/duplicates with the owner."
         : status === "extracted"
-          ? "Review these extracted values with the operator. This extraction preview is NOT create approval and carries no plan handle. When the operator has confirmed the final booking values, call mode='prepare' again with the same source PLUS the final booking fields (supplier_client_id, invoice_number, invoice_date, journal_date, term_days, items, vat_price, gross_price, ref_number, bank_account_no, …) to obtain the create plan handle."
+          ? "Extraction only, no approval. item_count counts supplied items, not printed lines. " +
+            (source?.truncated ? "Text truncated. Verify the full document before proceeding. "
+              : source ? "Check the document text against the extracted values. "
+              : "For printed lines or references, repeat prepare with include_source_text=true. ") +
+            "For a booking plan, repeat prepare with the file and reviewed supplier_client_id, invoice_number, invoice_date, journal_date, term_days, items, exact totals and payment details."
           : preview.blockers.some(blocker => blocker.code === "supplier_identifier_ambiguous")
             ? "Resolve the flagged items (supplier/validation) before booking. supplier_identifier_ambiguous: when the operator confirms the supplier is the client whose registry code or VAT number this document prints, call mode='prepare' again with the final booking fields and that client's supplier_client_id — it acknowledges the contested identifier (recorded in booking_review.supplier_identifier_acknowledged). A client matching none of the printed identifiers keeps the blocker."
             : "Resolve the flagged items (supplier/validation) before booking.",
@@ -218,6 +227,7 @@ function renderPreview(preview: AccountingDocumentPreview) {
 }
 
 interface DocArgs {
+  include_source_text?: boolean;
   vision?: VisionRequest;
   mode?: "prepare" | "create" | "confirm" | "read" | "verify";
   document_reading?: unknown;
@@ -261,7 +271,7 @@ export interface ProcessAccountingDocumentDeps {
   blankLeaderProof?: BlankLeaderProof;
 }
 
-const LEGACY_DESCRIPTION = "Unified single-document purchase-invoice entry point. Give it one supplier invoice (PDF/JPG/PNG) and it extracts the data, validates totals, safely resolves the supplier, checks duplicate risk, and proposes a booking. Flow: (1) mode='prepare' with only the file → extraction preview (NO plan handle — an OCR preview is never create approval); (2) after the operator reviews the values, mode='prepare' again with the file PLUS the final booking fields (supplier_client_id, invoice_number, dates, term_days, items, totals, ref_number, bank_account_no, notes) → the server binds the exact write model and returns the plan_handle; (3) after explicit approval, mode='create' with that plan_handle, source_sha256 and the SAME booking fields — any changed field is rejected as plan_drift; (4) mode='confirm' with the returned confirm_plan handle registers the draft; the create approval covers it unless create reports changed effects or new warnings/duplicate signals.";
+const LEGACY_DESCRIPTION = "Unified single-document purchase-invoice entry point. Prepare a PDF/JPG/PNG to check supplier, totals and duplicates (include_source_text=true for printed lines and references). Extraction alone never approves creation. Repeat prepare with reviewed booking fields and items for a plan_handle. After explicit approval, create with that handle, source_sha256, the same file and identical booking fields. Confirm with confirm_plan only if approved. Recheck changed effects or new warnings/duplicates with the owner.";
 
 const READING_DESCRIPTION = " Verified reading (you read the document yourself): (a) mode='read' with the file → the text packet, reading instructions and proof questions; (b) mode='verify' with the file, document_reading and proof → the server checks every value against the printed text and returns a review card and, when nothing blocks, the create plan_handle; (c) after the owner's approval, mode='create' with that plan_handle, the same file and owner_answers (one answer per card row) → a DRAFT and a confirm_plan; (d) mode='confirm' with confirm_plan registers the draft only if it is unchanged since create.";
 
@@ -422,29 +432,30 @@ export function registerProcessAccountingDocumentTool(
     (reading ? LEGACY_DESCRIPTION + READING_DESCRIPTION : LEGACY_DESCRIPTION) + visual.description,
     {
       mode: (reading ? z.enum(["prepare", "create", "confirm", "read", "verify"]) : z.enum(["prepare", "create", "confirm"])).optional().describe("Workflow phase. Defaults to prepare (preview)."),
-      file_ref: z.string().optional().describe("Opaque Accounting Inbox receipt_input file reference. Provide exactly one of file_ref or file_path."),
-      file_path: z.string().optional().describe("Advanced: absolute path / base64 input to the invoice document. Provide exactly one of file_ref or file_path."),
-      plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed booking-binding mode='prepare' (the prepare that included the final booking fields). REQUIRED for mode='create': the handle binds the full canonical write model — consume-once, scope-bound, and drift-checked field by field at create. (For mode='confirm', pass the confirm_plan handle returned by create.)"),
+      file_ref: z.string().optional().describe("Accounting Inbox receipt_input reference instead of file_path."),
+      file_path: z.string().optional().describe("Absolute document path or base64 instead of file_ref."),
+      include_source_text: z.boolean().optional().describe("Extraction-only prepare without items. Return capped, untrusted document text for review."),
+      plan_handle: z.string().optional().describe("Required single-use handle. Create uses prepare's booking plan (changed fields fail plan_drift). Confirm uses create's confirm_plan."),
       source_sha256: z.string().optional().describe("mode='create': the source_sha256 from the reviewed preview; binds the booking to the reviewed bytes."),
       invoice_id: coerceId.optional().describe("mode='confirm': optional; the confirm_plan handle already names the invoice, and a given id must match it."),
       acknowledged_duplicate_invoice_ids: z.array(z.number().int().positive()).min(1).max(50).optional().describe("mode='confirm' with the plan_handle of a duplicate refusal's confirm_plan only, after the owner compared and answered 'not a duplicate': exactly confirm_plan.acknowledged_duplicate_invoice_ids."),
-      supplier_client_id: coerceId.optional().describe("Booking-binding prepare + mode='create': the resolved supplier client ID. (In an extraction-only prepare it acts as a supplier-resolution override.)"),
-      invoice_number: z.string().optional().describe("Booking-binding prepare + mode='create': invoice number."),
-      invoice_date: z.string().optional().describe("Booking-binding prepare + mode='create': invoice date (YYYY-MM-DD)."),
-      journal_date: z.string().optional().describe("Booking-binding prepare + mode='create': turnover/booking date (YYYY-MM-DD)."),
-      term_days: z.number().optional().describe("Booking-binding prepare + mode='create': payment term days."),
-      items: jsonObjectArrayInput.optional().describe("Reviewed invoice items. In mode='prepare' their presence switches to booking-binding prepare (binds the exact write model and returns the create plan_handle); REQUIRED again unchanged in mode='create'."),
+      supplier_client_id: coerceId.optional().describe("Resolved supplier ID. Overrides resolution during extraction."),
+      invoice_number: z.string().optional().describe("Printed invoice number."),
+      invoice_date: z.string().optional().describe("Invoice date (YYYY-MM-DD)."),
+      journal_date: z.string().optional().describe("Turnover/booking date (YYYY-MM-DD)."),
+      term_days: z.number().optional().describe("Payment term in days."),
+      items: jsonObjectArrayInput.optional().describe("Prepare with items binds the booking. Include supplier_client_id, invoice_number, invoice_date, journal_date and term_days. Repeat unchanged at create."),
       vat_price: z.number().optional().describe("Booking-binding prepare + mode='create' (a total first given at create is plan_drift): EXACT total VAT from the invoice; never recalculate. Folded VAT or entertainment booked at gross cost (no input-VAT account): 0."),
-      gross_price: z.number().optional().describe("Booking-binding prepare + mode='create': EXACT total gross from the invoice; never recalculate."),
-      liability_accounts_id: z.number().optional().describe("Booking-binding prepare + mode='create': liability account (default 2310)."),
-      notes: z.string().optional().describe("Booking-binding prepare + mode='create': optional notes. Do NOT use the source document filename."),
-      ref_number: z.string().optional().describe("Booking-binding prepare + mode='create': the printed payment reference (viitenumber; summary.extraction.ref_number)."),
-      bank_account_no: z.string().optional().describe("Booking-binding prepare + mode='create': supplier IBAN (summary.extraction.supplier_iban)."),
-      currency: z.string().optional().describe("Booking-binding prepare + mode='create': currency code (default EUR)."),
-      currency_rate: z.number().positive().optional().describe("Booking-binding prepare + mode='create': foreign units per 1 EUR (e.g. USD 1.08); required when currency != EUR."),
-      base_net_price: z.number().optional().describe("Booking-binding prepare + mode='create': EUR equivalent of net_price."),
-      base_vat_price: z.number().optional().describe("Booking-binding prepare + mode='create': EUR equivalent of vat_price."),
-      base_gross_price: z.number().optional().describe("Booking-binding prepare + mode='create': EUR equivalent of gross_price at currency_rate (the ECB rate of the invoice date)."),
+      gross_price: z.number().optional().describe("Exact printed gross. Never recalculate."),
+      liability_accounts_id: z.number().optional().describe("Liability account (default 2310)."),
+      notes: z.string().optional().describe("Do NOT use the source document filename."),
+      ref_number: z.string().optional().describe("Printed viitenumber (summary.extraction.ref_number)."),
+      bank_account_no: z.string().optional().describe("Supplier IBAN (summary.extraction.supplier_iban)."),
+      currency: z.string().optional().describe("Currency code (default EUR)."),
+      currency_rate: z.number().positive().optional().describe("Required for non-EUR. Invoice-date ECB rate in foreign units per 1 EUR."),
+      base_net_price: z.number().optional().describe("Net in EUR."),
+      base_vat_price: z.number().optional().describe("VAT in EUR."),
+      base_gross_price: z.number().optional().describe("Gross in EUR at currency_rate."),
       block_on_duplicate: z.boolean().optional().describe("Booking-binding prepare + mode='create': refuse creation when the cash outflow looks like an already-booked duplicate (default false: warn only)."),
       allow_duplicate_invoice_number: z.boolean().optional().describe("Booking-binding prepare + mode='create': explicit acknowledgement that the supplier reuses this invoice number (e.g. across years) — an existing live invoice with the same supplier and number becomes a warning instead of a blocker (default false). Bound into the plan; pass the SAME value at create."),
       ...readingShape,
@@ -453,6 +464,9 @@ export function registerProcessAccountingDocumentTool(
     { ...createAnnotation, ...batch, openWorldHint: true, title: "Process Accounting Document" },
     async (args: DocArgs) => {
       const mode = args.mode ?? "prepare";
+      if (args.include_source_text && (mode !== "prepare" || args.items !== undefined)) {
+        return textResult({ error: "include_source_text requires prepare without items.", category: "extraction_only", mutation_occurred: false }, true);
+      }
       if (args.vision && (!visual.enabled || mode !== "prepare" ||
           Object.keys(args).some(key => !["vision", "mode", "file_ref", "file_path"].includes(key)))) {
         return visionFailure("vision_preview_only");
@@ -721,6 +735,7 @@ export function registerProcessAccountingDocumentTool(
         const outcome = await operations.prepare({
           source,
           snapshot,
+          includeSourceText: args.include_source_text,
           ...(args.supplier_client_id !== undefined ? { overrides: { supplier_client_id: args.supplier_client_id } } : {}),
           ...(booking !== undefined ? { booking } : {}),
         });
@@ -768,7 +783,7 @@ export function registerProcessAccountingDocumentTool(
             const chosenRaw = elicited.content.supplier_client_id;
             const chosen = typeof chosenRaw === "string" || typeof chosenRaw === "number" ? Number(chosenRaw) : NaN;
             if (Number.isInteger(chosen) && choices.some(c => c.id === String(chosen))) {
-              const reRun = await operations.prepare({ source, snapshot, overrides: { supplier_client_id: chosen } });
+              const reRun = await operations.prepare({ source, snapshot, includeSourceText: args.include_source_text, overrides: { supplier_client_id: chosen } });
               if (reRun.ok) preview = reRun.value;
             }
           }
@@ -871,7 +886,7 @@ export function registerProcessAccountingDocumentTool(
             }
           : {}),
         note: execution.confirmPlan
-          ? "Purchase invoice created as DRAFT and the source document uploaded. The approval that covered create also covers registration: call mode='confirm' with confirm_plan.plan_handle, unless draft_review differs from the approved booking or this result carries warnings or duplicate signals (referencing_journal_ids, possible_duplicate_postings) that were not on the approved card — then show them and ask first."
+          ? "Purchase invoice created as DRAFT and the source document uploaded. The approval that covered create also covers registration if both were explicitly approved. Call mode='confirm' with confirm_plan.plan_handle only in that scope. If draft_review differs or new warnings or duplicate signals appear (referencing_journal_ids, possible_duplicate_postings), show them and ask first."
           : "Purchase invoice created and the source document uploaded, but no confirm authority was issued. Stop at this invoice id: do not create it again or retry automatically. Report the retained draft and the reason (draft_readback_mismatch / draft_readback_unavailable); it needs a fresh review before anyone confirms it in e-arveldaja.",
         ...(execution.readbackMismatch ? { draft_readback_mismatch: execution.readbackMismatch } : {}),
         ...(execution.draftReadbackUnavailable ? { draft_readback_unavailable: true } : {}),

@@ -47,7 +47,7 @@ import type {
  * client first; `bank_account_name` (the real payer) is never touched.
  */
 export const THIRD_PARTY_PAYER_NEXT_ACTION =
-  "Review the payer: if the payment settles this invoice, run confirm_transaction <id> with distributions "
+  "Review the payer: ask on whose behalf the payer paid. Only after verifying this settlement and obtaining approval, run confirm_transaction <id> with distributions "
   + "[{related_table, related_id, amount}] and reassign_client_to_invoice: true (books the receipt under the "
   + "invoice's client; the bank payer name is kept). Otherwise match manually.";
 

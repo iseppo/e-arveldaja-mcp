@@ -57,7 +57,7 @@ export function registerSearchAccountingRecordsTool(
 
   registerTool(server,
     "search_accounting_records",
-    "Search persisted accounting records by a bounded entity + filters. entity ∈ journals|transactions|clients|purchase_invoices|sale_invoices|products. Filters are per-entity (page, date_from/date_to, status, payment_status, clients_id); clients also accept query (fuzzy name search, e.g. find a supplier/customer id by name). Brief view by default; view='full' returns every field. Use inspect_accounting_record for one record's detail.",
+    "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. Use full for allocations or inspect_accounting_record by id.",
     {
       entity: z.enum(RECORD_ENTITIES).describe("Which record set to search."),
       page: z.number().int().positive().optional().describe("Page number (default 1)."),

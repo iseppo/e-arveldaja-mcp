@@ -90,6 +90,22 @@ function makeData(rows: number, errorCount = 0): CamtImportRenderData {
 }
 
 describe("renderCamtImportCompact", () => {
+  it("explains how to reuse only a clean file preview's plan after approval", () => {
+    const preview = (data: CamtImportRenderData) => renderCamtImportCompact({ mode: "DRY_RUN", data }).summary;
+    const clean = makeData(1);
+    expect(preview(clean).message).toContain("After explicit approval, use mode='execute' with plan_handle, the same file_path or file_ref, statement_period or date_from/date_to, and options.");
+
+    const mixed = makeData(1);
+    mixed.projection.skipped.push({ date: "2026-02-01", amount: 10, duplicate_transaction_ids: [], reason: "held", skip_code: "camt_unsplit_entry" });
+    const warned = makeData(1);
+    warned.results[0] = { ...warned.results[0]!, counterparty_iban_omitted: true };
+    for (const summary of [
+      preview(mixed), preview(warned), preview(makeData(0)), preview(makeData(2, 1)),
+      preview({ ...clean, inlineSource: true }), preview({ ...clean, planHandle: undefined }),
+      renderCamtImportCompact({ mode: "EXECUTED", data: clean }).summary,
+    ]) expect(summary.message).not.toContain("mode='execute'");
+  });
+
   it("reports signed IBAN omission even when no description is shortened", () => {
     const data = makeData(1);
     data.results[0] = { ...data.results[0]!, counterparty_iban_omitted: true };
@@ -411,7 +427,7 @@ describe("CAMT journal reviews and automatic matches in the compact summary", ()
       },
     ];
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: { ...data, projection: { ...data.projection, skipped } } });
-    expect(summary.counts).toMatchObject({ skipped: 6, journal_reviews: 5, auto_matched: 1, possible_duplicates: 0 });
+    expect(summary.counts).toMatchObject({ skipped: 6, journal_reviews: 5, held_for_review: 5, auto_matched: 1, possible_duplicates: 0 });
     expect(summary.warnings?.slice(0, 4).map(w => w.code)).toEqual([
       "camt_duplicate_journal_conflict", "camt_journal_direction_conflict", "camt_journal_posting_review", "camt_journal_review_more",
     ]);
@@ -531,6 +547,8 @@ describe("renderCamtImportCompact — zero-create dry run", () => {
     }));
     const { summary } = renderCamtImportCompact({ mode: "DRY_RUN", data: zeroCreate(reviews) });
     expect(summary.status).toBe("needs_review");
+    expect(summary.counts?.held_for_review).toBe(4);
+    expect(summary.message).toContain("4 skipped rows need review");
     const more = summary.warnings?.find(w => w.code === "camt_journal_review_more")?.message ?? "";
     expect(more).toContain("date_from/date_to");
     expect(more).not.toContain("get_execution_plan_page");

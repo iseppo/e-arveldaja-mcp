@@ -143,7 +143,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
   // =====================
 
   registerTool(server, "list_journals",
-    "List journal entries. Paginated. Brief view omits postings; use view='full' for headers or get_journal for postings.",
+    "List journal headers by page. Use get_journal for postings. Trace advances through later drawdowns and remaining balances, depreciation to the acquisition, and salary to bank allocations.",
     {
       ...pageParam.shape,
       ...viewParam,

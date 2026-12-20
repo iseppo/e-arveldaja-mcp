@@ -57,6 +57,7 @@ export interface ManageSaleInvoiceExecutePayload {
   action: SaleInvoiceMutationAction;
   id?: number;
   result: unknown;
+  next_step?: string;
   /** create / update: VAT check of a fresh readback (e-arveldaja can keep VAT that was asked to be removed). */
   vat_check?: SaleInvoiceVatCheck;
   /** update / confirm: present only when the payment reference changed. */
@@ -105,7 +106,7 @@ export function registerManageSaleInvoiceTool(
 
   registerTool(server,
     "manage_sale_invoice",
-    "Unified sale-invoice entry point. mode='read' (action list/get/document/xml/delivery_options) reads invoices. Mutations use the two-call gate: mode='prepare' (action create/update/delete/confirm/invalidate/send/recurring) returns a plan_handle; after explicit approval mode='execute' with that plan_handle and the same action, id and payload runs it. Confirm, send, delete and invalidate show a fresh invoice snapshot and refuse changed contents or an unavailable fresh read. Prepare again after plan_drift. Updates reject server-managed fields. send dispatches a REAL e-invoice and is never one-shot. recurring clones previous-month confirmed invoices into DRAFT recurring invoices (params in payload). create/update answers carry vat_check from a fresh readback; update/confirm warn when the payment reference changed (re-download the PDF before sending). Do not run update and confirm in parallel: execute confirm only after the update execute returned ok.",
+    "Sale invoices: read with action=list/get/document/xml/delivery_options. Check pending bank receipts separately before reporting balances. For changes prepare, then after explicit approval execute with plan_handle, same action, id and payload. Changed or unreadable snapshots block confirm/send/delete/invalidate. Re-prepare after drift. Updates reject server fields. Finish update before confirm. Send is REAL. Recurring clones confirmed invoices as drafts. Check vat_check after create/update and refresh the PDF after reference changes.",
     {
       mode: z.enum(["read", "prepare", "execute"]).optional().describe("read (default), prepare (mint plan handle), or execute (consume it)."),
       action: z.string().optional().describe("read: list|get|document|xml|delivery_options. prepare/execute: create|update|delete|confirm|invalidate|send|recurring."),
@@ -114,7 +115,7 @@ export function registerManageSaleInvoiceTool(
       unrelated_invoice_ids: z.array(z.number().int().positive()).min(1).optional().describe("With release_indeterminate only. After owner verification, list every other candidate ID known to be unrelated. No invoice or plan is created."),
       adopt_invoice_id: z.number().int().positive().optional().describe("With release_indeterminate, acknowledge the matching invoice after owner verification. No invoice or plan is created."),
       release_indeterminate: z.string().optional().describe("prepare create only: unless adopting, explicitly release an uncertain-create marker after the owner checks no invoice exists and the earlier POST can no longer complete. No plan is issued. Omit payload to reconcile a recurring clone or a late match after release."),
-      payload: jsonObjectInput.optional().describe("create/update fields (items: custom_title at most 200 characters; vat_rate 0 = no VAT), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."),
+      payload: jsonObjectInput.optional().describe("create/update fields (items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."),
       view: z.enum(["brief", "full"]).optional().describe("read=list: brief (default) or full."),
       page: z.number().int().positive().optional().describe("read=list: page number."),
       date_from: z.string().optional().describe("read=list: revenue date on/after (YYYY-MM-DD)."),
@@ -199,6 +200,9 @@ export function registerManageSaleInvoiceTool(
       const value = outcome.value;
       const executed: ManageSaleInvoiceExecutePayload = {
         mode: "execute", action, ...(value.id !== undefined ? { id: value.id } : {}), result: value.result,
+        ...(action === "create" ? {
+          next_step: "Verify draft status, customer, lines and totals with mode='read', action='get', id=result.created_object_id. Never retry an unverified create.",
+        } : {}),
         ...(value.vatCheck !== undefined ? { vat_check: value.vatCheck } : {}),
         ...(value.bankRefNumberChanged !== undefined ? { bank_ref_number_changed: value.bankRefNumberChanged } : {}),
         ...(value.warnings !== undefined ? { warnings: [...value.warnings] } : {}),

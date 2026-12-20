@@ -16,6 +16,17 @@ function parseVatRate(rateValue?: string): number | undefined {
   return Number.isFinite(rate) ? rate : undefined;
 }
 
+/** An extraction hold may reflect signs or competing labels even when the totals add up. */
+export function amountReviewMessage({ total_net, total_vat, total_gross }: {
+  total_net?: number; total_vat?: number; total_gross?: number;
+}): string {
+  if (total_net !== undefined && total_vat !== undefined && total_gross !== undefined &&
+      readAmountsWithinCents(roundMoney(total_net + total_vat), total_gross, 0)) {
+    return "Net + VAT matches gross. Check signs, labels and any credit note against its original before booking. Distinguish the credit number from the original invoice reference.";
+  }
+  return "Verify net, VAT and gross against the document before booking.";
+}
+
 interface ValidateInvoiceDataParams {
   total_net: number;
   total_vat: number;
@@ -30,7 +41,7 @@ interface ValidateInvoiceDataParams {
   vat_no?: string;
 }
 
-/** The validate_invoice_data payload; summary and note are absent when items is not a JSON array. */
+/** The validate_invoice_data payload; malformed items omit summary and note. */
 export type ValidateInvoiceDataPayload = {
   valid: boolean;
   errors: string[];
@@ -40,13 +51,8 @@ export type ValidateInvoiceDataPayload = {
 };
 
 /**
- * Pure invoice-totals / dates / FX-guardrail validation core, EXTRACTED
- * verbatim from the `validate_invoice_data` handler body (behavior-preserving —
- * the tool handler is now `toMcpJson(validateInvoiceData(args))`). Returns the
- * exact payload the tool emitted, so `validate_invoice_data` stays byte-identical
- * while the typed AccountingDocumentOperations reuse the same core. Any embedded
- * `wrapUntrustedOcr` on echoed argument values is a value-guard for the message
- * strings and is unchanged; it is not raw-OCR surfacing.
+ * Shared validation for validate_invoice_data and AccountingDocumentOperations.
+ * Echoed free-form argument values are wrapped at their use in messages.
  */
 export function validateInvoiceData(params: ValidateInvoiceDataParams): ValidateInvoiceDataPayload {
   const { total_net, total_vat, total_gross, items, invoice_date, due_date, cl_currencies_id, currency_rate, reg_code, vat_no } = params;
@@ -58,6 +64,9 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
   }
   const rows = parsed.map(row => ({ ...row }));
   for (const [index, row] of rows.entries()) {
+    if (row.vat_rate_dropdown !== undefined && typeof row.vat_rate_dropdown !== "string") {
+      errors.push(`Item ${index + 1}: vat_rate_dropdown must be a string, e.g. "0" or "24".`);
+    }
     for (const key of ["total_net_price", "unit_net_price", "amount"]) {
       if (row[key] == null) continue;
       row[key] = asNumber(row[key]);
@@ -259,7 +268,7 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
       item_count: parsedItems.length,
     },
     ...(valid
-      ? { note: "Validation passed. Proceed with create_purchase_invoice_from_pdf." }
+      ? { note: "Validation passed. Verify supplier, VAT treatment and duplicates. Creation is a write requiring explicit approval." }
       : { note: "Fix the errors above before creating the invoice." }),
   };
 }

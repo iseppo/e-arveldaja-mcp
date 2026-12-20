@@ -205,7 +205,7 @@ export function registerRunAccountingReportTool(
 
   registerTool(server,
     "run_accounting_report",
-    "Unified accounting-report entry point. report='trial_balance' | 'balance_sheet' | 'profit_and_loss' (both need period.from/to via date_from/date_to) | 'aging' (as_of_date) | 'month_end' (month YYYY-MM) | 'missing_documents' (RPS source-document check; optional date_from/date_to) | 'receipt_client_alignment' (read-only audit: confirmed bank receipts whose payer client differs from the linked invoice's client, so the receivable/payable leg sits in the wrong client sub-ledger; date_from/date_to optional, defaults to the last 12 months). Compact by default; detail='full' returns every line.",
+    "Accounting reports. Use month_end for open drafts, possible payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
     {
       report: z.enum(["trial_balance", "balance_sheet", "profit_and_loss", "aging", "month_end", "missing_documents", "receipt_client_alignment"]).describe("Which report to run."),
       date_from: z.string().optional().describe("Period start (YYYY-MM-DD). Required for profit_and_loss; optional for trial_balance."),
