@@ -615,12 +615,18 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
       counterparty: wrapUntrustedOcr(match.counterparty ?? undefined),
       description: wrapUntrustedOcr(match.description ?? undefined),
       ref_number: wrapUntrustedOcr(match.ref_number ?? undefined),
-      // Every patch value (bank_ref_number, ref_number, bank_account_no,
-      // bank_account_name, description) is copied from the statement entry.
+      // Every patch value (ref_number, bank_account_name, description) and
+      // every lost value (bank_ref_number, bank_account_no) is statement text.
       suggested_patch_missing_fields: Object.fromEntries(
         Object.entries(match.suggested_patch_missing_fields ?? {}).map(([key, value]) =>
           [key, typeof value === "string" && value ? wrapUntrustedOcr(value) : value]),
       ),
+      ...(match.metadata_not_kept ? {
+        metadata_not_kept: Object.fromEntries(
+          Object.entries(match.metadata_not_kept).map(([key, value]) =>
+            [key, typeof value === "string" && value ? wrapUntrustedOcr(value) : value]),
+        ),
+      } : {}),
     })),
   }));
 

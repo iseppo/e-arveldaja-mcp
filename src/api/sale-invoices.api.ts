@@ -3,6 +3,23 @@ import type { SaleInvoice, SaleInvoiceDeliveryOptions, SaleInvoiceDeliveryReques
 import type { CreateSaleInvoiceRequest, UpdateSaleInvoiceRequest } from "../types/mutations.js";
 import { BaseResource } from "./base-resource.js";
 
+/** The spec requires both channel flags: an unselected channel is sent as
+ * false. Undefined when no channel is selected (nothing to deliver). */
+export function completeDeliveryRequest(request: Partial<SaleInvoiceDeliveryRequest>): SaleInvoiceDeliveryRequest | undefined {
+  const sendEinvoice = request.send_einvoice === true;
+  const sendEmail = request.send_email === true;
+  if (!sendEinvoice && !sendEmail) return undefined;
+  return { ...request, send_einvoice: sendEinvoice, send_email: sendEmail };
+}
+
+/** The refusal when no channel is selected; names a flag that is not a boolean (only true selects a channel). */
+export function deliveryChannelRequired(request: Partial<Record<"send_einvoice" | "send_email", unknown>>): string {
+  const notBoolean = (["send_einvoice", "send_email"] as const)
+    .filter(field => request[field] !== undefined && typeof request[field] !== "boolean")
+    .map(field => ` ${field} is ${String(JSON.stringify(request[field])).slice(0, 40)}, not true or false.`);
+  return `Select at least one delivery channel: send_einvoice or send_email true. Nothing was sent.${notBoolean.join("")}`;
+}
+
 export class SaleInvoicesApi extends BaseResource<SaleInvoice> {
   constructor(client: HttpClient) {
     super(client, "/sale_invoices");

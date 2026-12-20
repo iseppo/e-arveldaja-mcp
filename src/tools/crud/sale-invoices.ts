@@ -18,6 +18,7 @@ import { applyListView, viewParam } from "../../list-views.js";
 import { validateSaleInvoiceItemDimensions } from "../../account-validation.js";
 import { cachedCompanyVatStatus, type ResolvedCompanyVatStatus, type ResolvedVatStatus } from "../../company-vat-status.js";
 import { HttpError } from "../../http-client.js";
+import { completeDeliveryRequest, deliveryChannelRequired } from "../../api/sale-invoices.api.js";
 import { parseVatRateDropdown, roundMoney } from "../../money.js";
 import type { SaleInvoice, SaleInvoiceItem } from "../../types/api.js";
 import type { ApiContext } from "./shared.js";
@@ -465,14 +466,16 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
     return { content: [{ type: "text", text: toMcpJson(result) }] };
   });
 
-  registerTool(server, "send_sale_invoice", "Send a sales invoice via e-invoice or email. DESTRUCTIVE — sends real documents to recipients.", {
+  registerTool(server, "send_sale_invoice", "Send a sales invoice via e-invoice or email (set at least one of send_einvoice / send_email true; the other is sent as false). DESTRUCTIVE — sends real documents to recipients.", {
     id: coerceId.describe("Invoice ID"),
     send_einvoice: z.boolean().optional().describe("Send as e-invoice (machine-readable XML)"),
     send_email: z.boolean().optional().describe("Send as email (PDF)"),
     email_addresses: z.string().optional().describe("Email addresses"),
     email_subject: z.string().optional().describe("Email subject"),
     email_body: z.string().optional().describe("Email body"),
-  }, { ...send, title: "Send Sale Invoice" }, async ({ id, ...request }) => {
+  }, { ...send, title: "Send Sale Invoice" }, async ({ id, ...input }) => {
+    const request = completeDeliveryRequest(input);
+    if (!request) return toolError({ error: deliveryChannelRequired(input), category: "delivery_channel_required" });
     let result;
     try { result = await withSaleInvoiceLock(id, () => api.saleInvoices.sendEinvoice(id, request)); }
     catch (error) { return uncertainLifecycle("send_sale_invoice", "sale_invoice", id, error); }

@@ -186,6 +186,13 @@ export class ReferenceDataApi {
     return this.client.get<BankAccount>(`/bank_accounts/${id}`);
   }
 
+  // A bank-account write evicts only the /bank_accounts cache. Each bank
+  // account reads back with an accounts_dimensions_id, so if RIK also creates,
+  // renames or removes that linked dimension on these writes, a cached
+  // /account_dimensions list stays stale for up to REFERENCE_TTL_SECONDS.
+  // The OpenAPI spec (2026-12-19) documents no such side effect and it is not
+  // live-verified, so the eviction is deliberately not widened; callers that
+  // need the current dimensions after a bank-account edit use clear_cache.
   async createBankAccount(data: Partial<BankAccount>): Promise<ApiResponse> {
     return this.write({ resource: "/bank_accounts", action: "create", body: data });
   }

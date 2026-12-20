@@ -480,7 +480,8 @@ describe("CAMT full-envelope untrusted-text wrapping", () => {
         existing_transactions: [{
           id: 9, status: "CONFIRMED", counterparty: "Vendor", description: "d", ref_number: "RF-EXIST",
           match_reasons: ["counterparty_name"],
-          suggested_patch_missing_fields: { bank_ref_number: "REF", ref_number: "RF1", bank_account_no: "EE47", bank_account_name: "Vendor", description: "desc" },
+          suggested_patch_missing_fields: { ref_number: "RF1", bank_account_name: "Vendor", description: "desc" },
+          metadata_not_kept: { bank_ref_number: "REF", bank_account_no: "EE47" },
         }],
         recommended_default_action: "link_confirmed_transaction_then_delete_new_project_transaction",
         recommendation_note: "n",
@@ -490,9 +491,10 @@ describe("CAMT full-envelope untrusted-text wrapping", () => {
     if (!("existing_transactions" in needsReview)) throw new Error("expected the possible-duplicate review row");
     const match = needsReview.existing_transactions[0]!;
     expect(match.ref_number).toMatch(OCR);
-    for (const value of Object.values(match.suggested_patch_missing_fields)) {
+    for (const value of [...Object.values(match.suggested_patch_missing_fields), ...Object.values(match.metadata_not_kept ?? {})]) {
       expect(value).toMatch(OCR);
     }
+    expect(Object.keys(match.metadata_not_kept ?? {})).toEqual(["bank_ref_number", "bank_account_no"]);
   });
 });
 

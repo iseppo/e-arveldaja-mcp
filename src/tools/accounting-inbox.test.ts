@@ -1468,10 +1468,12 @@ ${entryXml}
             {
               id: 77,
               status: "CONFIRMED",
+              // An item saved before the fix may still suggest the read-only bank_ref_number.
               suggested_patch_missing_fields: {
                 bank_ref_number: "CAMT-REF-1",
                 ref_number: "RF123",
               },
+              metadata_not_kept: { bank_ref_number: "CAMT-REF-1" },
             },
           ],
           review_guidance: {
@@ -1493,13 +1495,15 @@ ${entryXml}
           keep_transaction_id: 77,
           delete_transaction_id: 9001,
           patch_missing_fields: {
-            bank_ref_number: "CAMT-REF-1",
             ref_number: "RF123",
           },
         },
         approval_required: true,
       },
+      metadata_not_kept: { bank_ref_number: "CAMT-REF-1" },
     });
+    expect(payload.proposed_action.args.patch_missing_fields).not.toHaveProperty("bank_ref_number");
+    expect(payload.next_step_summary).toContain("bank_ref_number cannot be copied");
   });
 
   it("prepare_accounting_review_action refuses CAMT duplicate cleanup when multiple confirmed matches exist", async () => {
@@ -1592,8 +1596,8 @@ ${entryXml}
     });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
 
+    // bank_ref_number is read-only in the API: never sent, never reported as applied.
     expect(api.transactions.update).toHaveBeenCalledWith(77, {
-      bank_ref_number: "CAMT-REF-1",
       ref_number: "RF123",
     });
     expect(api.transactions.delete).toHaveBeenCalledWith(9001);
@@ -1602,11 +1606,8 @@ ${entryXml}
       keep_transaction_id: 77,
       delete_transaction_id: 9001,
       updated_keep_transaction: true,
-      applied_patch: {
-        bank_ref_number: "CAMT-REF-1",
-        ref_number: "RF123",
-      },
     });
+    expect(payload.applied_patch).toEqual({ ref_number: "RF123" });
   });
 
   // B5 exit: the ordinary delete tools keep a salary row, but a proven CAMT duplicate of a
@@ -2144,9 +2145,13 @@ ${entryXml}
     });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
 
-    expect(api.transactions.update).toHaveBeenCalledWith(77, { bank_ref_number: "CAMT-REF-1" });
+    // The read-only bank reference cannot be copied: nothing is PATCHed or claimed,
+    // and the reference the deleted row held is reported as not kept.
+    expect(api.transactions.update).not.toHaveBeenCalled();
     expect(api.transactions.delete).toHaveBeenCalledWith(9001);
-    expect(payload).toMatchObject({ cleaned: true, deleted: true });
+    expect(payload).toMatchObject({ cleaned: true, deleted: true, updated_keep_transaction: false, applied_patch: {} });
+    expect(desandboxAllStrings(payload.metadata_not_kept)).toEqual({ bank_ref_number: "CAMT-REF-1" });
+    expect(payload.metadata_not_kept_note).toContain("read-only");
   });
 
   it("save_auto_booking_rule upserts a local rule into the configured markdown file", async () => {
@@ -2633,8 +2638,8 @@ ${entryXml}
               id: 77,
               status: "CONFIRMED",
               suggested_patch_missing_fields: {
-                bank_ref_number: 12345,   // numeric — should be coerced to "12345"
-                ref_number: "RF99",       // normal string — should pass through
+                ref_number: 12345,        // numeric — should be coerced to "12345"
+                bank_account_name: "RF99", // normal string — should pass through
                 description: { nested: true }, // malformed structured value — should be dropped
               },
             },
@@ -2650,8 +2655,8 @@ ${entryXml}
     const payload = parseMcpResponse(result.content[0]!.text) as any;
 
     expect(desandboxAllStrings(payload.proposed_action.args.patch_missing_fields)).toEqual({
-      bank_ref_number: "12345",
-      ref_number: "RF99",
+      ref_number: "12345",
+      bank_account_name: "RF99",
     });
   });
 
@@ -2874,7 +2879,7 @@ ${entryXml}
               id: 77,
               status: "CONFIRMED",
               suggested_patch_missing_fields: {
-                bank_ref_number: "CAMT-REF-1",
+                ref_number: "CAMT-REF-1",
               },
             },
           ],
@@ -2897,7 +2902,7 @@ ${entryXml}
           keep_transaction_id: 77,
           delete_transaction_id: 9001,
           patch_missing_fields: {
-            bank_ref_number: "CAMT-REF-1",
+            ref_number: "CAMT-REF-1",
           },
         },
         approval_required: true,
@@ -2938,12 +2943,12 @@ ${entryXml}
     const result = await handler({
       keep_transaction_id: 77,
       delete_transaction_id: 9001,
-      patch_missing_fields: { bank_ref_number: "CAMT-REF-99" },
+      patch_missing_fields: { ref_number: "CAMT-REF-99" },
     });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
 
     // patch was applied before delete was attempted
-    expect(api.transactions.update).toHaveBeenCalledWith(77, { bank_ref_number: "CAMT-REF-99" });
+    expect(api.transactions.update).toHaveBeenCalledWith(77, { ref_number: "CAMT-REF-99" });
 
     // response carries partial state
     expect(payload).toMatchObject({

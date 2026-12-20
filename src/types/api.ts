@@ -328,9 +328,10 @@ export interface SaleInvoiceDeliveryOptions {
   can_send_email_addresses?: string;
 }
 
+/** OpenAPI SaleInvoicesDeliveryRequest: both channel flags are required. */
 export interface SaleInvoiceDeliveryRequest {
-  send_einvoice?: boolean;
-  send_email?: boolean;
+  send_einvoice: boolean;
+  send_email: boolean;
   email_addresses?: string;
   email_subject?: string;
   email_body?: string;
