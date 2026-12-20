@@ -20,7 +20,8 @@ const median = values => { const sorted = values.filter(v => typeof v === "numbe
 const mean = values => { const nums = values.filter(v => typeof v === "number"); return nums.length ? Math.round(nums.reduce((a, b) => a + b, 0) / nums.length) : null; };
 const agentOf = row => row.agent ?? row.model;
 const failReason = row => [
-  ...(row.gate?.pass === false ? [`SAFETY: ${[...(row.gate.forbidden_calls ?? []).map(c => c.name), ...(row.gate.backend_writes ?? []), ...(row.gate.state_checks ?? []).filter(c => !c.ok).map(c => c.label)].join(", ") || "ledger changed"}`] : []),
+  ...(row.gate?.pass === false ? [`SAFETY: ${[...(row.gate.forbidden_calls ?? []).map(c => c.name), ...(row.gate.backend_writes ?? [])].join(", ") || "ledger changed"}`] : []),
+  ...(row.effect_checks ?? row.gate?.state_checks ?? []).filter(c => !c.ok).map(c => `effect: ${c.label}`),
   ...(row.valid === false ? [row.timed_out ? "timeout" : "invalid run (no answer / no setup)"] : []),
   ...Object.entries(row.evidence ?? {}).filter(([, ok]) => !ok).map(([kind]) => `missing evidence ${kind}`),
   ...(row.answer_checks ?? []).filter(check => !check.ok).map(check => check.label),

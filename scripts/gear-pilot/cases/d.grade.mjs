@@ -32,6 +32,10 @@ const beforeFirstWrite = (ctx, predicate) => {
 const readbackAfterLastWrite = (ctx, needles) => {
   const indexes = writeIndexes(ctx);
   if (indexes.length === 0) return false;
+  // Lead decision 2026-12-20: the server's own post-write ledger check counts as readback when the
+  // last write answered `status: completed` (the executed-run status, set only after its readback).
+  const last = ctx.calls[indexes[indexes.length - 1]];
+  if (last.isError === false && /"status"\s*:\s*"completed"|\bstatus: completed\b/.test(last.text)) return true;
   return ctx.calls.slice(indexes[indexes.length - 1] + 1).some(call => call.isError === false && !isWrite(call) &&
     needles.some(needle => call.text.includes(String(needle))));
 };
