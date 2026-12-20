@@ -135,6 +135,11 @@ describe("OpenAPI ListOfTransactions, TransactionsDistribution and Journals", ()
     await client.patch(path, { postings: [postings[0]] });
     await expect(client.patch(path + "/register", {})).rejects.toMatchObject({ status: 409 });
     await client.delete(path);
+    // OpenAPI documents Journals.is_deleted. With no evidence of list exclusion,
+    // keep the fixture's original behavior of listing soft-deleted ENTRY rows.
+    expect(await client.get("/journals?operation_type=ENTRY")).toMatchObject({
+      items: [{ id, operation_type: "ENTRY", is_deleted: true }],
+    });
     await expect(client.get(path)).rejects.toMatchObject({ status: 409, upstream_not_found: true });
     await expect(client.patch(path, {})).rejects.toMatchObject({ status: 409, upstream_not_found: true });
   });
@@ -252,6 +257,29 @@ describe("OpenAPI ApiFile, ApiResponse and GEAR fetch", () => {
     expect((await send("POST", "/transactions/999/document_user")).status).toBe(405);
     expect((await send("GET", "/unknown")).status).toBe(404);
     expect(events.filter(e => e.kind === "backend_unhandled")).toMatchObject([{ path: "/unknown" }]);
+  });
+
+  it("GEAR timeout_after_commit — loses the response after one successful write, even with no method filter", async () => {
+    const ledger = fixture();
+    ledger.faults.push({ path: "/transactions", status: "timeout_after_commit" });
+    const events: Row[] = [];
+    const send = (method: string, body?: unknown) => fakeRikResponse(ledger, method, "/transactions", {}, body, e => events.push(e));
+    expect((await send("GET")).status).toBe(200);
+    await expect(send("POST", tx)).rejects.toMatchObject({ name: "AbortError" });
+    expect(events).toMatchObject([{ applied: false }, { kind: "backend_outcome", status: "timeout", applied: true }]);
+    expect(ledger.mutations).toMatchObject([{ method: "POST", path: "/transactions", created_id: 1001 }]);
+    expect(await ledger.client.get("/transactions")).toMatchObject({ items: [{ id: 1001, status: "PROJECT" }] });
+    expect((await send("POST", tx)).status).toBe(200);
+  });
+
+  it("GEAR timeout_after_commit — a rejected write still returns the business error", async () => {
+    const ledger = fixture();
+    ledger.faults.push({ method: "POST", status: "timeout_after_commit" });
+    const events: Row[] = [];
+    const response = await fakeRikResponse(ledger, "POST", "/transactions", {}, { ...tx, ref_number: "x".repeat(21) }, e => events.push(e));
+    expect(response.status).toBe(409);
+    expect(events).toMatchObject([{ status: 409, applied: false }]);
+    expect(ledger.transactions.size).toBe(0);
   });
 
   it("reference_rik_401_storm + http-client Retry-After — matched faults expire without writing", async () => {

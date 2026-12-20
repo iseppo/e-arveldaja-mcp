@@ -211,6 +211,24 @@ export class ScenarioRun {
     return source;
   }
 
+  /** Trusted bank enrichment for selected drafts. RIK ignores bank_account_no on
+   * POST/PATCH (reference_register_no_docnumber). Identify the create by the
+   * statement reference, never by amount or by the order of equal payments. */
+  seedBankIbans(...legs: Leg[]): void {
+    const { ledger } = this.world;
+    for (const leg of legs) {
+      const creates = ledger.mutations.filter(m => {
+        if (m.method !== "POST" || m.path !== "/transactions" || m.created_id === undefined) return false;
+        const body = m.body as { accounts_dimensions_id: number; bank_ref_number?: string };
+        return body.accounts_dimensions_id === leg.bank.dimensionId &&
+          (body.bank_ref_number === camtRef(leg) || body.bank_ref_number === `LHVT${leg.id}`);
+      });
+      const row = creates.length === 1 ? ledger.transactions.get(creates[0]!.created_id!) : undefined;
+      if (row?.status !== "PROJECT" || !leg.counterparty.iban) throw new Error(`Expected one draft and a bank IBAN for leg ${leg.id}`);
+      row.bank_account_no = leg.counterparty.iban;
+    }
+  }
+
   /** Imports an already rendered source again (I2: nothing new). */
   async reimport(source: ImportedSource, extraArgs: Record<string, unknown> = {}): Promise<void> {
     const before = this.world.ledger.liveTransactions().length;

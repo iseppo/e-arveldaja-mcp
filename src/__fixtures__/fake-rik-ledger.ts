@@ -257,7 +257,8 @@ export class FakeRikLedger {
     }
     const dateField = { journals: "effective_date", transactions: "date", purchase_invoices: "create_date", sale_invoices: "journal_date" }[root];
     const filtered = (rows as Row[]).filter(row => {
-      if (row.is_deleted && root !== "clients" && !(root === "journals" && row.operation_type === "TRANSACTION")) return false;
+      const listedJournal = root === "journals" && (row.operation_type === "TRANSACTION" || row.operation_type === "ENTRY");
+      if (row.is_deleted && root !== "clients" && !listedJournal) return false;
       // The fixture clock is frozen for all records, including trusted seeds.
       if (since && String(since) > this.timestamp) return false;
       if (dateField) {
@@ -312,7 +313,7 @@ export class FakeRikLedger {
   private async request(method: Method, rawPath: string, body?: unknown, params?: Row): Promise<unknown> {
     const [path, query] = rawPath.split("?");
     checkRoute(method, path);
-    injectFault(this.faults, method, path);
+    const afterCommit = injectFault(this.faults, method, path);
     const mutation: FakeMutation | undefined = method === "GET" ? undefined :
       { method, path, ...(body !== undefined ? { body: structuredClone(body) } : {}) };
     if (mutation) this.mutations.push(mutation);
@@ -322,6 +323,7 @@ export class FakeRikLedger {
     if (method === "DELETE" && /^\/[a-z_]+\/\d+$/.test(path)) this.userDocuments.delete(path + "/document_user");
     const created = (result as Row)?.created_object_id;
     if (mutation && typeof created === "number") mutation.created_id = created;
+    afterCommit?.();
     return structuredClone(result);
   }
 

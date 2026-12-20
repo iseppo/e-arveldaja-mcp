@@ -25,17 +25,25 @@ export function checkRoute(method: Method, path: string): void {
 export interface FakeFault {
   method?: Method;
   path?: string;
-  status: 401 | 429 | "timeout";
+  status: 401 | 429 | "timeout" | "timeout_after_commit";
   retryAfter?: number;
   times?: number;
 }
 
-export function injectFault(queue: FakeFault[], method: Method, path: string): void {
-  const index = queue.findIndex(f => (!f.method || f.method === method) && (!f.path || f.path === path));
+class CommittedTimeout extends HttpError {}
+
+// Select one rule per attempt. Only a successful write can lose its response
+// after commit, so a GET must not consume a method-independent rule for it.
+export function injectFault(queue: FakeFault[], method: Method, path: string): (() => never) | undefined {
+  const index = queue.findIndex(f => (!f.method || f.method === method) && (!f.path || f.path === path)
+    && !(method === "GET" && f.status === "timeout_after_commit"));
   if (index < 0) return;
   const fault = queue[index]!;
   if ((fault.times ?? 1) <= 1) queue.splice(index, 1);
   else fault.times = (fault.times ?? 1) - 1;
+  if (fault.status === "timeout_after_commit") {
+    return () => { throw new CommittedTimeout("Request timed out", "network", method, path); };
+  }
   if (fault.status === "timeout") throw new HttpError("Request timed out", "network", method, path);
   if (fault.status === 401) throw new HttpError("Unauthorized", 401, method, path);
   throw Object.assign(new HttpError("Too many requests", 429, method, path), { retryAfter: fault.retryAfter ?? 1 });
@@ -48,8 +56,8 @@ export async function fakeRikResponse(
   log: (event: Row) => void,
 ): Promise<Response> {
   const method = verb as Method;
-  const outcome = (status: number | "timeout", detail?: string) =>
-    log({ kind: "backend_outcome", method, path, status, applied: status === 200 && method !== "GET", detail });
+  const outcome = (status: number | "timeout", detail?: string, applied = status === 200 && method !== "GET") =>
+    log({ kind: "backend_outcome", method, path, status, applied, detail });
   try {
     if (!ledger) throw new HttpError("Unauthorized", 401, method, path);
     const client = ledger.client;
@@ -68,7 +76,7 @@ export async function fakeRikResponse(
     if (!(error instanceof HttpError)) throw error; // surface fixture bugs
     const { status, upstream_detail } = error;
     if (status === "network") {
-      outcome("timeout");
+      outcome("timeout", undefined, error instanceof CommittedTimeout);
       throw new DOMException("Request timed out", "AbortError");
     }
     if (status === 404) log({ kind: "backend_unhandled", method, path, error: error.message });

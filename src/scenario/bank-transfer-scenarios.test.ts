@@ -284,6 +284,7 @@ describe("equal movements told apart only by payer or mirror", () => {
       [second, [draft(payer("Maksja Kaks OÜ"))], duplicateOf(second)],
     );
     await run.importStatement(bank, [first, second], period([first, second]), format);
+    run.seedBankIbans(first, second);
     await run.finish();
     expect(run.violations).toEqual([]);
   });
@@ -310,6 +311,7 @@ describe("equal movements told apart only by payer or mirror", () => {
     }
     await run.importStatement(LHV_A, [out], period([out]));
     await run.importStatement(LHV_B, [rival, inc], period([rival, inc]));
+    if (other === "third_party") run.seedBankIbans(rival);
     await run.finish();
     expect(run.violations).toEqual([]);
   });
