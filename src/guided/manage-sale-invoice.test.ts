@@ -1,11 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { executeNextStep, registerManageSaleInvoiceTool, type ManageSaleInvoiceExecutePayload } from "./manage-sale-invoice.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import type { ApiContext } from "../tools/crud-tools.js";
+import { resetSaleInvoiceEditStateForTests } from "../sales/invoice-edit-state.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+beforeEach(() => resetSaleInvoiceEditStateForTests());
 
 type Handler = (args: Record<string, unknown>) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
 
@@ -234,5 +237,21 @@ describe("manage_sale_invoice prepare next_step", () => {
     expect(omitted.isError).toBe(true);
     expect(omitted.content[0]!.text).toContain("plan_drift");
     expect(create).not.toHaveBeenCalled();
+  });
+});
+
+describe("manage_sale_invoice confirm after a failed edit (GEAR N01)", () => {
+  it("an update execute the API rejects refuses the confirm reviewed before it; nothing is registered", async () => {
+    const confirm = vi.fn().mockResolvedValue({});
+    const update = vi.fn().mockRejectedValue(Object.assign(new Error("API error 409"), { status: 409 }));
+    const handler = setup(makeApi({ confirm, update, get: vi.fn(async (id: number) => ({ id, status: "PROJECT", items: [] })) }));
+    const payload = { notes: "new text" };
+    const pu = parse(await handler({ mode: "prepare", action: "update", id: 5, payload }));
+    const pc = parse(await handler({ mode: "prepare", action: "confirm", id: 5 }));
+    await handler({ mode: "execute", action: "update", id: 5, plan_handle: pu.plan_handle, payload }).catch(() => undefined);
+    const result = await handler({ mode: "execute", action: "confirm", id: 5, plan_handle: pc.plan_handle });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("sale_invoice_edit_not_applied");
+    expect(confirm).not.toHaveBeenCalled();
   });
 });

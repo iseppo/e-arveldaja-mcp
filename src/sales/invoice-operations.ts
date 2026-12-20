@@ -1,5 +1,13 @@
 import { withSaleInvoiceLock } from "./invoice-lock.js";
-import { createHash } from "node:crypto";
+import {
+  noteSaleInvoiceRead,
+  saleInvoiceConfirmRefusal,
+  saleInvoiceDraftFingerprint,
+  saleInvoiceEditClock,
+  saleInvoiceHasUnappliedEdit,
+  settleSaleInvoiceEdit,
+  type SaleInvoiceEditOutcome,
+} from "./invoice-edit-state.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -40,7 +48,7 @@ const MUTATION_ACTIONS = new Set<SaleInvoiceMutationAction>(["create", "update",
 
 /** Bind all invoice contents without storing line items in the bounded plan. */
 function invoiceSnapshotDigest(invoice: SaleInvoice): string {
-  return createHash("sha256").update(canonicalPlanJson(invoice)).digest("hex");
+  return saleInvoiceDraftFingerprint(invoice);
 }
 
 /**
@@ -267,10 +275,11 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     switch (input.mode) {
       case "read": return this.read(input);
       case "prepare": return this.prepare(input);
-      case "execute":
-        return input.id !== undefined && input.action !== "create" && input.action !== "recurring"
-          ? withSaleInvoiceLock(input.id, () => this.execute(input))
-          : this.execute(input);
+      case "execute": {
+        const id = input.id;
+        if (id === undefined || input.action === "create" || input.action === "recurring") return this.execute(input);
+        return withSaleInvoiceLock(id, () => input.action === "update" ? this.trackedUpdate(id, input) : this.execute(input));
+      }
       default:
         return fail("invalid_mode", `Unknown mode "${String((input as { mode?: unknown }).mode)}".`);
     }
@@ -299,8 +308,14 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         });
         return ok({ mode: "read", action: "list", data: result });
       }
-      case "get":
-        return ok({ mode: "read", action: "get", data: await this.api.saleInvoices.get(input.id!) });
+      case "get": {
+        // After an edit that did not apply, read live: this read releases the confirm hold.
+        if (saleInvoiceHasUnappliedEdit(input.id!)) this.api.saleInvoices.invalidateItemCache(input.id!);
+        const readStartedAt = saleInvoiceEditClock();
+        const invoice = await this.api.saleInvoices.get(input.id!);
+        noteSaleInvoiceRead(input.id!, readStartedAt, invoice);
+        return ok({ mode: "read", action: "get", data: invoice });
+      }
       case "document":
         try {
           return ok({ mode: "read", action: "document", data: await this.api.saleInvoices.getSystemPdf(input.id!) });
@@ -450,9 +465,14 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       lines = { proposed: renderExternalEntity("sale_invoice", { items, net_price: net }) };
     }
     let invoiceSnapshot: SaleInvoice | undefined;
+    // The edit order point this review stands at: a confirm plan is refused
+    // when an edit of the invoice settles after it (src/sales/invoice-edit-state.ts).
+    const editClock = saleInvoiceEditClock();
     if (input.action !== "create") {
       try { invoiceSnapshot = await this.freshInvoiceSnapshot(input.id!); }
       catch { return fail("invoice_snapshot_unavailable", "The sale invoice could not be read for review. Nothing was written."); }
+      // The preview shows this fresh read to the owner.
+      noteSaleInvoiceRead(input.id!, editClock, invoiceSnapshot);
     }
     if (input.action === "update" && invoiceSnapshot) {
       const refused = this.validateDraft(input, invoiceSnapshot);
@@ -475,7 +495,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       totals: {},
       exclusions: [],
       reviews: [],
-      privatePayload: { action: input.action, ...(input.id !== undefined ? { invoice_id: input.id } : {}) },
+      privatePayload: { action: input.action, ...(input.id !== undefined ? { invoice_id: input.id } : {}), edit_clock: editClock },
     };
     // Create-preview: resolve the inline customer READ-ONLY (creation disabled)
     // so the operator reviews the customer identity — EXISTING (id) vs NEW
@@ -648,6 +668,10 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       case "update": return this.executeUpdate(input, confirmSnapshot!);
       case "delete": return this.executeSimple("delete", input.id!, () => this.api.saleInvoices.delete(input.id!));
       case "confirm": {
+        const editClock = (storedPlan.privatePayload as PlanRecord).edit_clock;
+        const refusal = saleInvoiceConfirmRefusal(input.id!, typeof editClock === "number" ? editClock : 0,
+          "Prepare the confirmation again (manage_sale_invoice prepare action='confirm' reads the invoice fresh)");
+        if (refusal) return fail(refusal.code, refusal.message);
         const outcome = await this.executeSimple("confirm", input.id!, () => this.api.saleInvoices.confirm(input.id!));
         if (!outcome.ok || outcome.value.mode !== "execute") return outcome;
         // Best-effort reread: only for the reference-change warning.
@@ -997,6 +1021,21 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       ...(refChange.change ? { bankRefNumberChanged: refChange.change } : {}),
       ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
     });
+  }
+
+  /** An update execute, recorded as applied or not for later confirms (src/sales/invoice-edit-state.ts). */
+  private async trackedUpdate(id: number, input: SaleInvoiceExecuteInput): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
+    let outcome: SaleInvoiceEditOutcome = "unknown";
+    try {
+      const result = await this.execute(input);
+      outcome = result.ok ? "applied" : result.error.code === "mutation_indeterminate" ? "unknown" : "failed";
+      return result;
+    } catch (error) {
+      outcome = classifyMutationFailure(error) === "indeterminate" ? "unknown" : "failed";
+      throw error;
+    } finally {
+      settleSaleInvoiceEdit(id, outcome);
+    }
   }
 
   /** Both the approval card and the final check must bypass cached drafts. */

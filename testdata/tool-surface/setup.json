@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 197053,
-    "descriptionsBytes": 30696,
-    "inputSchemasBytes": 134022,
+    "toolsListBytes": 197343,
+    "descriptionsBytes": 30804,
+    "inputSchemasBytes": 134204,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -2156,7 +2156,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice. Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed). Warns when confirming changed the payment reference (re-download the PDF before sending).",
+      "description": "Confirm a sales invoice. Locks the invoice for editing. Reversible via invalidate_sale_invoice. Do not run update_sale_invoice and confirm_sale_invoice in parallel: confirm only after the update returned ok (a failed update would otherwise leave the old content confirmed). Refused after an update that failed or has an unknown outcome until get_sale_invoice shows the draft again. Warns when confirming changed the payment reference (re-download the PDF before sending).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -2164,6 +2164,10 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "expected_draft_fingerprint": {
+            "description": "draft_fingerprint from the update_sale_invoice answer the owner reviewed; a different draft is refused (draft_changed)",
+            "type": "string"
+          },
           "id": {
             "description": "Object ID",
             "exclusiveMinimum": 0,
