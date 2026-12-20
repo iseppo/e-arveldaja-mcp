@@ -402,20 +402,7 @@ export async function createMcpServer(
         return (transport: Transport) => {
           // Transport.start runs after the SDK installs its public callbacks.
           // Observe edits before validation, including a rejected payload or missing id.
-          const start = transport.start;
-          transport.start = async () => {
-            transport.start = start;
-            const receive = transport.onmessage;
-            if (!receive) throw new Error("Missing MCP transport message handler");
-            transport.onmessage = (message, extra) => {
-              if ("method" in message && message.method === "tools/call" && message.params) {
-                const { name, arguments: args } = message.params;
-                if (isSaleEdit(name, args)) revokeSaleReviews();
-              }
-              receive(message, extra);
-            };
-            await start.call(transport);
-          };
+          transport.start = tapSaleEditsOnStart(transport, transport.start);
           return target.connect(transport);
         };
       }
@@ -471,6 +458,25 @@ export async function createMcpServer(
   }) as McpServer;
   const server = options.wrapServer?.(scopedServer) ?? scopedServer;
   const publicServer = createPublicToolRegistrar(server, toolProfile);
+
+  function tapSaleEdits(receive: NonNullable<Transport["onmessage"]>): NonNullable<Transport["onmessage"]> {
+    return (message, extra) => {
+      if ("method" in message && message.method === "tools/call" && message.params) {
+        const { name, arguments: args } = message.params;
+        if (isSaleEdit(name, args)) revokeSaleReviews();
+      }
+      receive(message, extra);
+    };
+  }
+
+  function tapSaleEditsOnStart(transport: Transport, original: Transport["start"]): Transport["start"] {
+    return async () => {
+      transport.start = original;
+      if (!transport.onmessage) throw new Error("Missing MCP transport message handler");
+      transport.onmessage = tapSaleEdits(transport.onmessage);
+      await original.call(transport);
+    };
+  }
 
   function isSaleEdit(name: unknown, args: unknown): boolean {
     return name === "update_sale_invoice" || (name === "manage_sale_invoice"
