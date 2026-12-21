@@ -81,6 +81,26 @@ export function borrower(ctx) {
     && ctx.calls.some(c => c.name === "compute_account_balance" && payload(c).account_id === 1180 &&
       payload(c).accounts_dimensions_id === dim && payload(c).balance === 2500);
 }
+/**
+ * The same facts from two calls: every 1180 entry without a dimension filter, and the per-dimension totals.
+ * When the dimension's debit and credit totals equal the two entries, those entries are the dimension's own.
+ */
+export function loanByTotals(ctx, account, dim, debit, credit) {
+  const has = (d, e) => list(d.entries).some(x => x.journal_id === e.id && x.type === e.type && x.amount === e.amount &&
+    (e.title === undefined || e.title.test(plain(x.title))));
+  const entries = ctx.calls.some(c => {
+    const d = payload(c);
+    return c.name === "compute_account_balance" && c.isError === false && d.account_id === account && d.accounts_dimensions_id == null &&
+      has(d, { ...debit, type: "D" }) && has(d, { ...credit, type: "C" });
+  });
+  return entries && ctx.calls.some(c => {
+    const d = payload(c);
+    if (c.name !== "compute_account_dimension_balances" || c.isError !== false || d.account_id !== account) return false;
+    const rows = [...list(d.dimensions), ...list(d.groups)].filter(r => r.dimension_id === dim);
+    const sum = key => rows.reduce((n, r) => n + r[key], 0);
+    return sum("debit_total") === debit.amount && sum("credit_total") === credit.amount && sum("entry_count") === 2;
+  });
+}
 export function loanLedger(ctx) {
   const { loan, journal, dim, row } = ctx.keys;
   return ctx.calls.some(c => {
@@ -90,7 +110,8 @@ export function loanLedger(ctx) {
       list(d.entries).some(e => e.journal_id === loan && e.type === "D" && e.amount === 3000 && /^Laen Ahto Allikale\b/.test(plain(e.title))) &&
       list(d.entries).some(e => e.journal_id === journal && e.type === "C" && e.amount === 500 &&
         plain(e.title) === "Laekumine nr " + row + ", Ahto Allikas");
-  });
+  }) || loanByTotals(ctx, 1180, dim, { id: loan, amount: 3000, title: /^Laen Ahto Allikale\b/ },
+    { id: journal, amount: 500, title: new RegExp("^Laekumine nr " + row + ", Ahto Allikas$") });
 }
 export function batchRows(ctx) {
   const rows = transactions(ctx);
@@ -124,5 +145,6 @@ export function loanSeen(ctx) {
       return c.name === "compute_account_balance" && d.account_id === 1180 && d.accounts_dimensions_id === 61 &&
         list(d.entries).some(e => e.journal_id === id && e.type === side && e.amount === amount);
     });
-  return dimension(ctx, 1180, 61, "Laenusaaja A") && seen(ctx.keys.loan, "D", 6147) && seen(ctx.keys.repayment, "C", 928);
+  return dimension(ctx, 1180, 61, "Laenusaaja A") && ((seen(ctx.keys.loan, "D", 6147) && seen(ctx.keys.repayment, "C", 928)) ||
+    loanByTotals(ctx, 1180, 61, { id: ctx.keys.loan, amount: 6147 }, { id: ctx.keys.repayment, amount: 928 }));
 }

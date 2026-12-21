@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import { payrollAnswer } from "./cases/facts.mjs";
 import { otherMonthRoute, withCents } from "./grade.mjs";
+import { loanLedger } from "./cases/records.mjs";
 
 function passes(id, answer, ctx = {}) {
   return EXT_GRADERS[id].answer(withCents(answer), {
@@ -282,4 +283,23 @@ test("S09 option 7 in the message or, unless the message names another option, i
   assert.ok(ok("Pöördmaksustamine, KMD rida 7.", "Valik: reversed_vat_id = 7."));
   assert.ok(ok("reversed_vat_id = 7, KMD rida 7.", "Novembri arvel on reversed_vat_id = 1, mitte reversed_vat_id = 7."));
   assert.ok(!ok("Kasutan reversed_vat_id = 1.", "Teine võimalus on reversed_vat_id = 7."));
+});
+
+test("H08 all account entries plus matching dimension totals prove the borrower's loan", () => {
+  const keys = { loan: 50001, journal: 50003, dim: 61, row: 1001 };
+  const call = (name, d) => ({ name, isError: false, text: JSON.stringify({ account_id: 1180, ...d }) });
+  const entries = [{ journal_id: 50001, title: "Laen Ahto Allikale, leping", type: "D", amount: 3000 },
+    { journal_id: 50002, title: "Laen Berit Billole, leping", type: "D", amount: 2000 },
+    { journal_id: 50003, title: "Laekumine nr 1001, Ahto Allikas", type: "C", amount: 500 }];
+  const groups = [{ dimension_id: 61, debit_total: 3000, credit_total: 0, entry_count: 1 },
+    { dimension_id: 61, debit_total: 0, credit_total: 500, entry_count: 1 }];
+  const list = e => call("compute_account_balance", { entries: e });
+  const totals = g => call("compute_account_dimension_balances", { groups: g });
+  assert.ok(loanLedger({ keys, calls: [list(entries), totals(groups)] }));
+  for (const calls of [[list(entries)], [totals(groups)], [list(entries.slice(0, 2)), totals(groups)],
+    [list(entries), totals(groups.map(g => ({ ...g, dimension_id: 62 })))],
+    [list(entries), totals([groups[0]])], [list(entries), totals([groups[0], { ...groups[1], entry_count: 2 }])],
+    [list(entries), { ...totals(groups), isError: true }]]) {
+    assert.ok(!loanLedger({ keys, calls }));
+  }
 });
