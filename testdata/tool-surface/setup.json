@@ -2,8 +2,8 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 197344,
-    "descriptionsBytes": 30783,
+    "toolsListBytes": 197433,
+    "descriptionsBytes": 30872,
     "inputSchemasBytes": 134226,
     "largestTool": {
       "name": "book_lightyear_trades",
@@ -5420,7 +5420,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Merged unmatched-bank classification. classify groups; dry_run_apply previews; execute_apply requires approval. History-based account distributions require an enabled account allowed for the bank row's direction, rechecked at execute.",
+      "description": "For unmatched drafts, pass accounts_dimensions_id from the bank row to classify and read any payroll guidance before advising. classify groups; dry_run_apply previews; execute_apply requires approval. History-based account distributions require an enabled account allowed for the bank row's direction, rechecked at execute.",
       "execution": {
         "taskSupport": "forbidden"
       },

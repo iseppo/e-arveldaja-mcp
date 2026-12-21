@@ -2,8 +2,8 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 116658,
-    "descriptionsBytes": 16623,
+    "toolsListBytes": 116747,
+    "descriptionsBytes": 16712,
     "inputSchemasBytes": 79385,
     "largestTool": {
       "name": "import_wise_transactions",
@@ -3400,7 +3400,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Merged unmatched-bank classification. classify groups; dry_run_apply previews; execute_apply requires approval. History-based account distributions require an enabled account allowed for the bank row's direction, rechecked at execute.",
+      "description": "For unmatched drafts, pass accounts_dimensions_id from the bank row to classify and read any payroll guidance before advising. classify groups; dry_run_apply previews; execute_apply requires approval. History-based account distributions require an enabled account allowed for the bank row's direction, rechecked at execute.",
       "execution": {
         "taskSupport": "forbidden"
       },
