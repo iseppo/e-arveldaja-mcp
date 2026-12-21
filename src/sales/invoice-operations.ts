@@ -25,6 +25,7 @@ import {
   type SaleCreateIntent, type SaleCreateRecoverySession,
 } from "./create-recovery.js";
 import type { SaleInvoice, SaleInvoiceDeliveryRequest } from "../types/api.js";
+import { describeSaleInvoicePayloadProblems, saleInvoicePayloadProblems, type SaleInvoicePayloadProblems } from "./invoice-payload-fields.js";
 import {
   SALE_INVOICE_PLAN_DOMAIN,
   type SaleInvoiceExecuteInput,
@@ -56,6 +57,13 @@ function invoiceSnapshotDigest(invoice: SaleInvoice): string {
 function titleLimitFailure(items: readonly { custom_title?: unknown }[]): OperationOutcome<never> | undefined {
   const errors = saleInvoiceItemTitleErrors(items);
   return errors.length > 0 ? fail("sale_item_title_too_long", `Item title too long; nothing was sent. ${errors.join(" ")}`) : undefined;
+}
+
+/** The façade renders this code as needs_input with the per-field lists. */
+export const SALE_INVOICE_PAYLOAD_INVALID = "sale_invoice_payload_invalid";
+
+function payloadInvalid(problems: SaleInvoicePayloadProblems): OperationOutcome<never> {
+  return fail(SALE_INVOICE_PAYLOAD_INVALID, describeSaleInvoicePayloadProblems(problems));
 }
 
 function parseRecurringParams(payload: Record<string, unknown> | undefined): RecurringCloneParams | undefined {
@@ -204,6 +212,10 @@ function saleMutationFingerprint(
   }
   const rest = { ...p };
   delete rest.view;
+  if (action === "update") {
+    delete rest.release_indeterminate;
+    delete rest.releaseIndeterminate;
+  }
   return stripUndefinedDeep({ ...base, ...rest }) as PlanRecord;
 }
 
@@ -336,6 +348,10 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       const intent = markerOnly ? marker.intent : saleCreateIntent(saleMutationFingerprint("create", undefined, input.payload));
       const held = await this.checkCreateRecovery(recovery, intent, input.releaseIndeterminate, input.adoptInvoiceId, undefined, input.unrelatedInvoiceIds);
       if (held) return held;
+      // Only a request that can issue a fresh plan reaches the field check, so
+      // a legacy pending create still reconciles with its original payload.
+      const problems = saleInvoicePayloadProblems("create", input.payload ?? {});
+      if (problems) return payloadInvalid(problems);
       return this.prepareReviewed(input);
     });
   }
@@ -434,6 +450,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (input.action === "update") {
       const errors = validateUpdateFields(desandboxAllStrings(input.payload ?? {}), "sale_invoice", { managedSale: true });
       if (errors.length) return fail("invalid_sale_invoice_update", errors.join(" "));
+      const problems = saleInvoicePayloadProblems("update", input.payload ?? {});
+      if (problems) return payloadInvalid(problems);
     }
     let lines = {};
     if (input.action === "create" && input.payload?.clients_id == null && !parseClientInput(input.payload ?? {})) {
@@ -980,6 +998,10 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
 
   private async executeUpdate(input: SaleInvoiceExecuteInput, current: SaleInvoice): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
     const parsed = desandboxAllStrings(input.payload ?? {}) as Record<string, unknown>;
+    // Non-invoice keys the fingerprint drops are never sent.
+    delete parsed.view;
+    delete parsed.release_indeterminate;
+    delete parsed.releaseIndeterminate;
     const errors = validateUpdateFields(parsed, "sale_invoice", { managedSale: true });
     if (errors.length) return fail("invalid_sale_invoice_update", errors.join(" "));
     const refused = this.validateDraft(input, current);

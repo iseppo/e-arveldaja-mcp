@@ -3,7 +3,7 @@ import { registerManageSaleInvoiceTool } from './manage-sale-invoice.ts';
 import { SaleInvoicesApi } from '../api/sale-invoices.api.ts';
 import { HttpError } from '../http-client.ts';
 import { MutationIndeterminateError } from '../mutation-outcome.js';
-import { captureSaleCreateScope, saleCreateIntent, saleCreateRecoveryFor } from '../sales/create-recovery.js';
+import { captureSaleCreateScope, saleCreateIntent, saleCreateRecoveryFor, saleLedgerScope } from '../sales/create-recovery.js';
 import { createTestRuntimeSafetyContext } from '../__fixtures__/runtime-safety.ts';
 import { parseMcpResponse } from '../mcp-json.ts';
 import { registerRunAccountingReportTool } from './run-accounting-report.ts';
@@ -209,20 +209,59 @@ describe('public sales recovery controls', () => {
   expect(f.parse(await f.handler({...args,payload:{...f.payload,term_days:30}})).plan_handle).toBeTruthy();
  });
 
- it('adopts the sole new candidate when the server assigned the date', async () => {
+ it('a create without create_date is refused at prepare, so no undated POST can need recovery', async () => {
+  // GEAR S01: e-arveldaja requires create_date; the façade no longer issues a
+  // plan for an undated create, so the server never assigns the date.
   const f=await salesFixture('network',undefined,true);
   const payload:Record<string,unknown>={...f.payload};
   delete payload.create_date;
-  f.post.mockImplementationOnce(async (_path:string,body:Record<string,unknown>)=>{
-    f.committed.push({...body,id:511,create_date:"2026-10-19"});
-    throw new HttpError("response lost","network","POST","/sale_invoices");
+  const p=f.parse(await f.handler({mode:'prepare',action:'create',payload}));
+  expect(p.status).toBe('needs_input');
+  expect(p.missing_fields).toEqual(['create_date']);
+  expect(p.plan_handle).toBeUndefined();
+  expect(f.post).not.toHaveBeenCalled();
+ });
+
+ // A guided create prepared before GEAR S01 may have left a pending marker for
+ // an undated payload. The field check runs only where a fresh plan could be
+ // issued, so the original payload still reaches the hold, adoption and release.
+ async function legacyUndatedMarker(f:Awaited<ReturnType<typeof salesFixture>>) {
+  const {client:_client,create_date:_date,...rest}=f.payload;
+  const payload:Record<string,unknown>={...rest,clients_id:77};
+  const intent=saleCreateIntent({action:'create',...payload} as never);
+  let marker='';
+  await saleCreateRecoveryFor(f.runtime).withLock(await saleLedgerScope(f.runtime,f.api),async s=>{
+   marker=s.markIndeterminate(s.reserve(intent),{clientsId:77,intent}).publicContext.marker;
   });
+  return {payload,marker};
+ }
+
+ it('a legacy undated pending create still holds and is adopted with its original payload', async () => {
+  const f=await salesFixture('network',undefined,true);
+  const {payload,marker}=await legacyUndatedMarker(f);
+  f.committed.push({...payload,id:511,status:'PROJECT',create_date:'2026-10-19'});
   const args={mode:'prepare',action:'create',payload};
-  const p=f.parse(await f.handler(args));
-  const failed=f.parse(await f.handler({...args,mode:'execute',plan_handle:p.plan_handle}));
-  const adopted=f.parse(await f.handler({...args,release_indeterminate:failed.recovery.marker,adopt_invoice_id:511}));
+  const held=f.parse(await f.handler(args));
+  expect(held.category).toBe('sale_invoice_create_indeterminate');
+  expect(held.recovery.marker).toBe(marker);
+  expect(held.recovery.related_objects).toContainEqual({type:'sale_invoice',id:511});
+  const adopted=f.parse(await f.handler({...args,release_indeterminate:marker,adopt_invoice_id:511}));
   expect(adopted.status).toBe('recovery_adopted');
-  expect(f.post).toHaveBeenCalledOnce();
+  expect(adopted.invoice_id).toBe(511);
+  expect(f.post).not.toHaveBeenCalled();
+ });
+
+ it('a legacy undated pending create is released with its original payload; a fresh plan then needs the dates', async () => {
+  const f=await salesFixture('network',undefined,true);
+  const {payload,marker}=await legacyUndatedMarker(f);
+  const args={mode:'prepare',action:'create',payload};
+  const released=f.parse(await f.handler({...args,release_indeterminate:marker}));
+  expect(released.status).toBe('recovery_released');
+  const fresh=f.parse(await f.handler(args));
+  expect(fresh.status).toBe('needs_input');
+  expect(fresh.missing_fields).toEqual(['create_date']);
+  expect(fresh.plan_handle).toBeUndefined();
+  expect(f.post).not.toHaveBeenCalled();
  });
 
  it('adopts the matching candidate only after all other candidates are reviewed', async () => {
