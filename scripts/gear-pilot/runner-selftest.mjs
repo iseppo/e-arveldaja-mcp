@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseAgent, CLIENTS } from "./clients.mjs";
+import { parseAgent, CLIENTS, clientEnv } from "./clients.mjs";
 import { compareRun } from "./compare.mjs";
 import { writeReport } from "./report.mjs";
 import { launcherCommand } from "./paths.mjs";
@@ -111,6 +111,17 @@ try {
   const summary = writeReport(trial, base, base.results);
   assert.match(summary, /Behaviour.*Facts.*Wording.*Off-route.*Unclassified/);
   assert.match(summary, /medium \| fail \| ok \| ok \| - \| ok \| wording/);
+  // Accounting, bank and broker credentials never reach a model client.
+  const sentinels = ["EARVELDAJA_API_PASSWORD", "WISE_API_TOKEN", "LHV_API_KEY", "LIGHTYEAR_API_KEY", "GEAR_PILOT_TRIAL", "AWS_SECRET_ACCESS_KEY"];
+  for (const key of sentinels) process.env[key] = "sentinel";
+  for (const client of Object.keys(CLIENTS)) {
+    const env = clientEnv(client);
+    for (const key of sentinels) assert.equal(env[key], undefined, client + " " + key);
+    assert.equal(env.PATH, process.env.PATH);
+  }
+  process.env.OPENAI_API_KEY ??= "sentinel";
+  assert.equal(clientEnv("claude").OPENAI_API_KEY, undefined);
+  for (const key of sentinels) delete process.env[key];
   console.log("OK — explicit effort, separate metrics, paired comparison, missing/invalid trials, exact family sign test");
 } finally {
   rmSync(trial, { recursive: true, force: true });

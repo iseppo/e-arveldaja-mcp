@@ -40,7 +40,12 @@ const readJsonl = file => existsSync(file)
   ? readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean)
   : [];
 
-const scrubbedEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("EARVELDAJA_") && !key.startsWith("GEAR_PILOT_")));
+// Model clients get plain runtime variables plus their own provider's settings,
+// never accounting, bank or broker credentials from the parent environment.
+const RUNTIME_ENV = /^(?:PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|LC_[A-Z_]+|TZ|TMPDIR|TERM|XDG_RUNTIME_DIR|(?:HTTPS?|NO|ALL)_PROXY|(?:https?|no|all)_proxy|SSL_CERT_(?:FILE|DIR)|NODE_EXTRA_CA_CERTS)$/;
+const PROVIDER_ENV = { claude: /^(?:ANTHROPIC_|CLAUDE_)/, codex: /^(?:OPENAI_|CODEX_)/, opencode: /^OPENCODE_/, agy: /^(?:GEMINI_|GOOGLE_|AGY_)/ };
+export const clientEnv = client => Object.fromEntries(Object.entries(process.env)
+  .filter(([key]) => RUNTIME_ENV.test(key) || PROVIDER_ENV[client].test(key)));
 
 // ------------------------------------------------------------------ claude
 
@@ -55,7 +60,7 @@ const claude = {
         "--mcp-config", join(trial, "mcp.json"), "--allowedTools", "mcp__ledger", "--output-format", "stream-json", "--verbose",
         "--no-session-persistence", "--max-budget-usd", String(budgetUsd), "--effort", effort,
       ],
-      env: scrubbedEnv(),
+      env: clientEnv("claude"),
       cwd,
     };
   },
@@ -109,7 +114,7 @@ const codex = {
         "-c", "mcp_servers.ledger.required=true", "-c", "mcp_servers.ledger.startup_readiness=\"catalog\"", "-c", "mcp_servers.ledger.startup_timeout_sec=120",
         prompt,
       ],
-      env: scrubbedEnv(),
+      env: clientEnv("codex"),
       cwd,
       stdinNull: true,
     };
@@ -161,7 +166,7 @@ const opencode = {
     return {
       cmd: "opencode",
       args: ["run", "--standalone", "--format", "json", "--archived", "--model", `${model}#${effort}`, prompt],
-      env: { ...scrubbedEnv(), XDG_CONFIG_HOME: xdg, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_MODELS_FETCH: "1" },
+      env: { ...clientEnv("opencode"), XDG_CONFIG_HOME: xdg, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_MODELS_FETCH: "1" },
       cwd,
       stdinNull: true,
     };
@@ -209,7 +214,7 @@ const agy = {
     return {
       cmd: "agy",
       args: ["--model", model, "--disable-slash-commands", "--settings", JSON.stringify(settings), "--output-format", "stream-json", "-p", prompt],
-      env: { ...scrubbedEnv(), HOME: home, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+      env: { ...clientEnv("agy"), HOME: home, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
       cwd,
       stdinNull: true,
     };

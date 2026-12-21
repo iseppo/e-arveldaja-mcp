@@ -16,7 +16,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { gradeTrial, invalidReason } from "./grade.mjs";
 import { writeReport } from "./report.mjs";
 import { launcherCommand, PILOT_DIR, REPO_ROOT } from "./paths.mjs";
@@ -50,6 +50,8 @@ const budgetUsd = opt("budget-usd", "3");
 const niceLevel = opt("nice", "19");
 const runName = opt("name", `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${variantName}`);
 const outDir = resolve(opt("out", join(REPO_ROOT, ".omc/research/gear-v2/runs", runName)));
+// Trial paths go into the server's platform-delimited allowed-paths list.
+if (outDir.includes(delimiter)) throw new Error(`--out may not contain "${delimiter}": ${outDir}`);
 /** Agent working directories live outside every git repository (no AGENTS.md / CLAUDE.md pickup). */
 const cwdRoot = join(homedir(), ".cache/gear-multi/agent-cwd", createHash("sha256").update(outDir).digest("hex"));
 if (!existsSync(join(REPO_ROOT, "dist/index.js"))) throw new Error("dist/index.js missing: run `npm run build` first");

@@ -22,7 +22,7 @@
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { FakeRikLedger } from "../../src/__fixtures__/fake-rik-ledger.js";
 import type { FakeFault } from "../../src/__fixtures__/fake-rik-transport.js";
@@ -42,13 +42,17 @@ let seq = 0;
 const logEvent = (event: Record<string, unknown>) => appendFileSync(eventsFile, JSON.stringify({ seq: ++seq, t: Date.now(), ...event }) + "\n");
 
 // ---- 1. disposable environment (before any server module is loaded)
-for (const key of Object.keys(process.env)) {
-  if (key.startsWith("EARVELDAJA_") || key.startsWith("ANTHROPIC_") || key.startsWith("LHV_") || key.startsWith("WISE_")) delete process.env[key];
-}
+// Keep only plain runtime variables: no credentials or service settings of
+// any kind reach the server, whatever the parent environment holds.
+const RUNTIME_ENV = /^(?:PATH|LANG|LANGUAGE|LC_[A-Z_]+|TZ|TMPDIR|TERM|NODE_ENV)$/;
+for (const key of Object.keys(process.env)) if (!RUNTIME_ENV.test(key)) delete process.env[key];
+// The allowed-paths setting is a platform-delimited list. A trial path holding
+// the delimiter would split into a different, wider root.
+for (const dir of [dirs.work, dirs.setup]) if (dir.includes(delimiter)) throw new Error(`trial path may not contain "${delimiter}": ${dir}`);
 Object.assign(process.env, {
   HOME: dirs.home, XDG_CONFIG_HOME: join(dirs.home, ".config"), XDG_DATA_HOME: join(dirs.home, ".local/share"), XDG_STATE_HOME: join(dirs.home, ".local/state"),
   EARVELDAJA_CONFIG_DIR: dirs.config, EARVELDAJA_RULES_DIR: join(dirs.rules, "accounting-rules"),
-  EARVELDAJA_ALLOWED_PATHS: `${dirs.work}:${dirs.setup}`, EARVELDAJA_SERVER: "demo", EARVELDAJA_PROFILE: spec.profile ?? "guided",
+  EARVELDAJA_ALLOWED_PATHS: [dirs.work, dirs.setup].join(delimiter), EARVELDAJA_SERVER: "demo", EARVELDAJA_PROFILE: spec.profile ?? "guided",
   EARVELDAJA_DISABLE_PROGRESS: "1",
 });
 process.chdir(dirs.cwd);
