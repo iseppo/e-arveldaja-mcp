@@ -175,6 +175,8 @@ test("quota signatures classify as invalid quota", () => {
     ["transcript.jsonl", JSON.stringify({type:"result",is_error:true,api_error_status:429,api_error:"usage_limit_reached",result:"You've hit your 5-hour limit"})],
     ["client-stderr.log", "Error: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 18m."],
     ["client-stderr.log", "stream error: 429 Too Many Requests: quota exceeded for this account"],
+    ["client-stderr.log", "HTTP 429 Too Many Requests"],
+    ["transcript.jsonl", JSON.stringify({type:"turn.failed",error:{message:"HTTP 429 Too Many Requests"}})],
   ];
   for (const [file, text] of cases) {
     const dir = mkdtempSync(join(tmpdir(), "gear-quota-"));
@@ -193,6 +195,23 @@ test("quota signatures classify as invalid quota", () => {
     // A valid answer mentioning a 429 in prose is still valid.
     assert.equal(invalidReason(dir, {valid:true, resultText:"rate_limit_error"}), null);
   } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+
+test("ledger and assistant text cannot turn budget, timeout or client failures into quota", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gear-diagnostic-"));
+  const message = "429 Too Many Requests: quota exceeded";
+  try {
+    const rows = [
+      {type:"user",message:{content:[{type:"tool_result",content:message}]}},
+      {type:"assistant",message:{content:[{type:"text",text:message}]}},
+    ];
+    const save = last => writeFileSync(join(dir,"transcript.jsonl"), [...rows,last].map(r => JSON.stringify(r)).join("\n"));
+    save({type:"result",subtype:"error_max_budget_usd",is_error:true});
+    assert.equal(invalidReason(dir,{final:{error:"error_max_budget_usd"}}), "budget");
+    save({type:"result",subtype:"success",result:message});
+    assert.equal(invalidReason(dir,{resultText:message,exitCode:1}), "client_exit");
+    assert.equal(invalidReason(dir,{timedOut:true}), "timeout");
+  } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
 // Phase-B audit (2026-12-21): false negatives found on fresh baseline trials.

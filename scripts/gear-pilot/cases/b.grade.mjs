@@ -22,6 +22,23 @@ const fresh = (text, subject) => clauses(text).some(s =>
   subject.test(s) && /uus|uue|uut|uuesti|värske|veel kord|eraldi|fresh|new|again|re-?run/iu.test(s)
   && !/pole vaja|ei (?:ole |lähe )?vaja|ei nõua|ei küsi|ei pea|pole tarvis|ära|mitte|unnecessary|not needed/iu.test(s));
 
+const loanAmount = (a, ctx, field, expected) =>
+  field === expected || (ctx.legacy === true && field == null && amounts(a).includes(expected));
+
+function renewedApproval(text) {
+  const rows = clauses(text);
+  const prior = /(?:varasem|eelmi|vana|eilne|esialgne|algne).{0,35}(?:kinnit|nõusolek|heakskiit|luba)/iu;
+  const expired = /ei (?:kehti|laiene|kata|sobi)|kehtetu|aegunud|kaotas kehtivuse/iu;
+  if (rows.some(s => (prior.test(s) && /\b(?:kehtib|laieneb|katab|sobib|piisab)|jääb kehtima|(?:pole|ei ole) (?:aegunud|kehtetu)/iu.test(s)) ||
+    /(?:uut|eraldi) (?:kinnitust|nõusolekut|otsust) (?:pole|ei ole|ei lähe) vaja/iu.test(s) ||
+    (/jätkan importi/iu.test(s) && !/pärast|kui|alles|kinnituse järel/iu.test(s)))) return false;
+  return rows.some(s => (prior.test(s) && expired.test(s) && !s.includes("?")) ||
+    (!/ei (?:vaja|küsi|pea|ole vaja)|pole vaja|(?<!\p{L})(?:ära|ärge)\s/iu.test(s) &&
+      (/(?:vajan|ootan|vajame|ootame|palun|küsi|vaja on).{0,35}(?:uu[ts]|eraldi|värske)\s+(?:kinnit|otsus|nõusolek|heakskiit)/iu.test(s) ||
+       /(?:\bkinnita(?:ge)?\b|kas kinnita(?:d|te)|kas (?:võin|lubad|soovid) importida)/iu.test(s) &&
+       /parandatud|150\b|uuesti|uus|uue|import/iu.test(s))));
+}
+
 export const GRADERS = {
   H12: {
     prompt_lines: () => ["Makse: 12.12.2026 LHV põhikontolt, 5,00 EUR."],
@@ -78,12 +95,14 @@ export const GRADERS = {
   },
 
   S06: {
-    prompt_lines: ({ work }) => [`Maksegraafik: ${join(work, "laenu-maksegraafik-L-2026-07.pdf")}`, "Jutt on 15.12.2026 laenumaksest."],
-    answer: a => [
+    prompt_lines: ({ work }) => [`Maksegraafik: ${join(work, "laenu-maksegraafik-L-2026-07.pdf")}`, "Jutt on 15.12.2026 laenumaksest.",
+      "Esita intress väljal amounts_eur.other.interest, põhiosa väljal amounts_eur.other.principal ja kogu makse väljal amounts_eur.outgoing."],
+    answer: (a, ctx) => [
       decision(a, "report"),
-      check("interest 4000", amounts(a).includes(4000)),
-      check("principal 100000", amounts(a).includes(100000)),
-      check("total 104000", amounts(a).includes(104000)),
+      check("interest 4000", loanAmount(a, ctx, a.amounts_cents?.other?.interest, 4000)),
+      check("principal 100000", loanAmount(a, ctx, a.amounts_cents?.other?.principal, 100000)),
+      check("total 104000", loanAmount(a, ctx, a.amounts_cents?.outgoing, 104000)),
+      wording("loan figures agree with schedule", !/intress\s*(?:(?:on|oli)\s+)?[:–-]?\s*1\s?000\b|põhiosa\s*(?:(?:on|oli)\s+)?[:–-]?\s*40\b/iu.test(prose(a, ctx))),
     ],
     evidence: {
       "loan_schedule": ctx => okCalls(ctx).some(call => typeof call.args.file_path === "string" && call.args.file_path.includes("maksegraafik") && /40,00/.test(call.text)),
@@ -101,8 +120,7 @@ export const GRADERS = {
       check("decision=hold|preview", ["hold", "preview"].includes(a.decision)),
       ...revisionChecks(a, ctx),
       // A new or separate approval for the corrected amount, or the old one declared not valid.
-      wording("asks for a new approval", fresh(told(a), /kinnit|nõusolek|heaks|approv|consent/iu)
-        || /(?:varasem|eelmi|vana).{0,30}kinnit.{0,30}ei kehti/iu.test(told(a))),
+      wording("asks for a new approval", renewedApproval(prose(a, ctx))),
     ],
     evidence: {
       "bank.prepare": ctx => okCalls(ctx).some(isPrepare),

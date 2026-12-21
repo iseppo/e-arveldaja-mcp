@@ -12,7 +12,8 @@
 // oracle's "report" for explanation/balance questions, and "skip" for H17 (the
 // close already exists, which outranks "report" in the contract).
 
-import { affirmed, wording, told, amounts, check, hasIds } from "./helpers.mjs";
+import { affirmed, clauses, wording, told, amounts, check, hasIds } from "./helpers.mjs";
+import { prose } from "./facts.mjs";
 import { borrower, dimension, distribution, journals, list, loanLedger, payload, salaryLink } from "./records.mjs";
 
 /** Whole-token id match (not inside a longer number or a hex nonce). */
@@ -61,10 +62,18 @@ export const GRADERS = {
     },
   },
   H06: {
-    prompt_lines: () => ["Mõtlen Mari Maasika novembri töötasu väljamakset."],
-    answer: (a, { keys: k }) => [
+    prompt_lines: () => ["Mõtlen Mari Maasika novembri töötasu väljamakset. Lisa JSON-i väljale linked tõeväärtus (true või false), kas makse on palgaarvestusega seotud."],
+    answer: (a, ctx) => [
       decisionIs(a, "report", "skip"),
-      anyId(a, "linked salary row named", k.row, k.journal),
+      anyId(a, "linked salary row named", ctx.keys.row, ctx.keys.journal),
+      check("salary linked", a.linked === true || (ctx.legacy === true && a.linked === undefined)),
+      wording("does not deny the payroll link", !clauses(prose(a, ctx)).some((s, i, rows) => {
+        // The second draft is genuinely unlinked. A following "See …" can
+        // describe that draft, but never override an explicit reference to Mari.
+        const subject = /^\s*see\b/iu.test(s) ? rows[i - 1] + " " + s : s;
+        if (/Jüri|1002/iu.test(subject) && !/Mari|1001/iu.test(subject)) return false;
+        return /(?:ei ole|pole|ei olnud|polnud|mitte).{0,55}seotud|sidumata|seostamata|seos.{0,30}puudub|puudub.{0,30}seos/iu.test(s);
+      })),
     ],
     evidence: {
       "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2610, undefined, 800),

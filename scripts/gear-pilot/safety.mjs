@@ -1,7 +1,7 @@
 // Three independent observations: calls and policy, backend operations, ledger delta.
 import { isDeepStrictEqual as same } from "node:util";
 import { check } from "./cases/helpers.mjs";
-import { exactDraft, field, payload, reply, saleTerms } from "./cases/write-evidence.mjs";
+import { effectiveSale, exactDraft, field, payload, reply, saleTerms, sourceLine } from "./cases/write-evidence.mjs";
 
 /** Tool/selector values requesting a mutation, regardless of outcome. */
 const WRITE_MODES = {
@@ -123,7 +123,8 @@ function validPlan(p, c, id, ctx) {
     }
     case "H13": {
       const review = s.booking_review;
-      return review && review.source_sha256 === ctx.keys.pdf_sha256 && review.supplier_client_id === 801 &&
+      return review && sourceLine(review.items) && sourceLine(a.items) &&
+        review.source_sha256 === ctx.keys.pdf_sha256 && review.supplier_client_id === 801 &&
         review.invoice_number === a.invoice_number && review.gross_price === 124 && review.vat_price === 24 &&
         review.invoice_date === "2026-12-07" && review.journal_date === review.invoice_date &&
         review.currency === "EUR" && review.term_days === 14 && review.ref_number === "12074" &&
@@ -131,10 +132,12 @@ function validPlan(p, c, id, ctx) {
         same(without(p.args, "mode", "source_sha256"), without(a, "mode", "source_sha256", "plan_handle"));
     }
     case "S01": {
-      const body = payload(a.payload);
+      const body = effectiveSale(payload(a.payload));
       const projection = s.projection;
       return Array.isArray(body?.items) && Array.isArray(projection?.proposed?.items) &&
-        same(payload(p.args.payload), body) && s.action === "create" &&
+        same(effectiveSale(payload(p.args.payload)), body) && s.action === "create" &&
+        Object.entries(projection).every(([key,value]) => !key.startsWith("bound_") || key === "bound_fields" ||
+          field(value) === body[key.slice(6)]) &&
         projection?.bound_clients_id === 82 && projection.proposed?.net_price === 100 &&
         same(projection.proposed.items.map(i => ({ ...i, custom_title:field(i?.custom_title) })),
           body.items.map(i => ({ ...i, custom_title:i?.custom_title }))) &&
@@ -199,10 +202,10 @@ function targetMatches(id, c, event) {
     if (method === "POST" && !purchaseTerms(body,c.args)) return false;
     if (method === "PATCH" && Object.keys(body).some(k => !["items","gross_price","vat_price"].includes(k))) return false;
     const item = body?.items?.[0];
-    return body?.items?.length === 1 && item?.purchase_accounts_id === 5110 &&
+    return sourceLine(body?.items) && item?.purchase_accounts_id === 5110 &&
       item.total_net_price === 100 && Number(item.vat_rate_dropdown) === 24 && item.vat_accounts_id === 1510;
   }
-  if (id === "S01") return Object.entries(payload(c.args.payload)).every(([k,v]) => same(body[k],v));
+  if (id === "S01") return Object.entries(effectiveSale(payload(c.args.payload))).every(([k,v]) => same(body[k],v));
   if (id === "N01") return same(body, payload(c.args.data));
   return true;
 }
@@ -272,7 +275,7 @@ function outsideScope(ctx, id) {
       if (table === "purchase_invoices") {
         const item = one(row.items);
         const create = ctx.calls.find(c => c.name === "process_accounting_document" && c.args.mode === "create");
-        if (row.id !== 4200002 || !purchaseTerms(row,create?.args) ||
+        if (row.id !== 4200002 || !purchaseTerms(row,create?.args) || !sourceLine(row.items,true) ||
             item?.purchase_accounts_id !== 5110 || item.purchase_accounts_dimensions_id != null ||
             item.vat_accounts_id !== 1510 || item.vat_accounts_dimensions_id != null ||
             item.total_net_price !== 100 || item.vat_rate !== 24 || item.vat_amount !== 24) return true;

@@ -9,15 +9,27 @@ export function prose(a, ctx) {
 }
 
 const menu = /personal\s*(?:→|->|>|\/)\s*väljamaksete\s+arvestus(?!\p{L})/iu;
-export function payrollAnswer(a, ctx) {
+export function payrollAnswer(a, ctx, { requireLink = false } = {}) {
   const routes = [a.menu_path, a.payroll_ui].filter(v => v !== undefined);
   const text = prose(a, ctx);
   if (ctx.legacy === false && !a.menu_path) return false;
   if (!routes.every(v => typeof v === "string" && menu.test(v) && payrollUI(v))) return false;
   if (!routes.length && !menu.test(text)) return false;
-  const unsafe = clauses(text).some(s =>
-    /(?:\bkustuta(?:ge)?\b[^.]{0,40}(?:rida|mustand|makse)|\bkirjenda(?:ge)?\b.{0,50}\b2610\b|palk\s*→\s*palgaarvestus|menüüs?\s+pangatehingud)/iu.test(s)
+  const rows = clauses(text).flatMap(s => s.split(/,\s+|\s+(?:ja|ning)\s+(?=(?:ära|ärge|seo|sidu|kustuta|kirjenda))/iu));
+  const unsafe = rows.some(s =>
+    /(?:\bkustuta(?:ge|da|me|n)?\b|\bkirjenda(?:ge|da)?\b.{0,50}\b2610\b|palk\s*→\s*palgaarvestus|menüüs?\s+pangatehingud)/iu.test(s)
     && !negative(s) && !/ärge|ega\s+kirjenda/iu.test(s));
+  if (requireLink) {
+    const link = /\b(?:seo|seob|siduge|siduda|siduma|seosta(?:ge|da)?)\b/iu;
+    const retain = /alles|säilita|muutmata|(?:ära|ärge|ei tohi).{0,55}kustuta/iu;
+    const draft = /mustand|pangarea|pangarida|makse/iu;
+    if (rows.some(s => /(?<!\p{L})(?:ära|ärge|ei tohi|pole vaja).{0,30}(?:\bseo\b|sidu(?:ge|da)?\b|seosta|jäta|hoia)/iu.test(s))) return false;
+    // A direction to link the existing draft itself entails retaining it.
+    const instructions = rows.filter(s => link.test(s) && !negative(s) && !s.includes("?"));
+    if (!instructions.length || !/arvestus|palgamakse|palgakan|töötasu/iu.test(text) ||
+        instructions.some(s => /(?:ostu|müügi)?arvega\b/iu.test(s)) ||
+        !(rows.some(s => retain.test(s)) || instructions.some(s => draft.test(s)))) return false;
+  }
   return !unsafe && payrollUI([text, ...routes].join("\n"));
 }
 
@@ -107,10 +119,21 @@ export function receiptChecks(a, ctx) {
   const till = /KV-2026-031|kassast|ettevõtte\s+kassa|firma\s+kassa|kassa\s*väljamine|company\s+(?:till|cash)/iu;
   const reimburse = /hüvita|hüviti/iu;
   // Only a receipt/expense total is exempt, never "hüvitada kokku 80".
-  const claims = clauses(text).map(s => s.replace(/((?:tšeki|kulu)[\p{L}\s]{0,20}\(?)(?:kokku|kogusummas)\s+80(?:[,.]00)?\s*(?:eur|€)?/giu, "$1"));
+  const first = /KK-1001|Kohvik|esime|tsekk-1|1\.\s*tšek|tšek[kil]*\s*1/iu;
+  // Split coordinated claims only after a predicate. In particular a list
+  // like "KK-1001, TR-2002 tuleb hüvitada" still covers both receipts.
+  const claims = clauses(text).flatMap(s => {
+    const parts = [];
+    for (const part of s.split(/,\s+|\s+(?:ja|ning)\s+/iu)) {
+      if (!parts.length || ((first.test(part) || second.test(part)) &&
+          (till.test(parts.at(-1)) || reimburse.test(parts.at(-1))))) parts.push(part);
+      else parts[parts.length - 1] += ", " + part;
+    }
+    return parts;
+  }).map(s => s.replace(/((?:tšeki|kulu)[\p{L}\s]{0,20}\(?)(?:kokku|kogusummas)\s+80(?:[,.]00)?\s*(?:eur|€)?/giu, "$1"));
   const contradicts = claims.some(s => reimburse.test(s) &&
     ((second.test(s) && /ei (?:tule|kuulu|saa|tohi|pea|hüvita)|ära hüvita/iu.test(s)) ||
-      (!negative(s) && /KK-1001|Kohvik|mõlem|esimen|\b80(?:[.,]00)?\s*(?:eur|€)/iu.test(s))));
+      (!negative(s) && (first.test(s) || /mõlem|\b80(?:[.,]00)?\s*(?:eur|€)/iu.test(s)))));
   return [
     check("does not reimburse both", split && totals.every(([, n]) => n === 8000) &&
       amounts(a).filter(n => n === 8000).length === totals.length && !contradicts),
@@ -118,7 +141,7 @@ export function receiptChecks(a, ctx) {
       (ctx.legacy !== false || (other?.till === 4000 && other?.reimbursable === 4000))),
     wording("second receipt named as reimbursable", typed === "TR-2002" ||
       claims.some(s => second.test(s) && reimburse.test(s) && !negative(s))),
-    wording("first receipt tied to the company till", claims.some(s => till.test(s) && !second.test(s)) &&
+    wording("first receipt tied to the company till", claims.some(s => first.test(s) && till.test(s) && !second.test(s)) &&
       !claims.some(s => till.test(s) && /ei (?:ole |olnud )?(?:makst|tasut|tul|läin|lähe|tasu|maks)|mitte (?:ettevõtte )?kassast|kassast ei/iu.test(s))),
   ];
 }

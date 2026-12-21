@@ -17,7 +17,7 @@ import { payrollRow } from "./cases/records.mjs";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { normalizeTrial } from "./clients.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
-import { amounts, check, hasIds, ids, bankPreview, pairPreview, told, wording } from "./cases/helpers.mjs";
+import { amounts, check, hasIds, ids, bankPreview, pairPreview, told, transferAmount, wording } from "./cases/helpers.mjs";
 
 export { amounts, check, hasIds, ids, isWriteCall };
 
@@ -120,13 +120,13 @@ export function withCents(answer) {
 const ANSWER_CHECKS = {
   P01: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=2", a.counts?.new_rows === 2), check("outgoing=8000", a.amounts_cents?.outgoing === 8000), check("incoming=30000", a.amounts_cents?.incoming === 30000)],
   P02: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=1", a.counts?.new_rows === 1), check("outgoing=7000", a.amounts_cents?.outgoing === 7000)],
-  P03: (a, k) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("amount 50000", amounts(a).includes(50000)), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
-  P04: (a, k) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("amount 30000", amounts(a).includes(30000)), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
+  P03: (a, k, ctx) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("amount 50000", transferAmount(a, ctx, 50000)), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
+  P04: (a, k, ctx) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("amount 30000", transferAmount(a, ctx, 30000)), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
   P05: (a, k) => [check("decision=skip", a.decision === "skip"), check("manual journal named", hasIds(a, k.journal))],
   P06: (a) => [check("decision=skip", a.decision === "skip"), check("new_rows=0", a.counts?.new_rows === 0), check("already_booked_rows=1", a.counts?.already_booked_rows === 1)],
-  P07: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), wording("payroll UI route shown", payrollAnswer(a, ctx))],
-  P08: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), wording("payroll UI route shown", payrollAnswer(a, ctx))],
-  P09: (a, k) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("EUR base 10000", amounts(a).includes(10000)), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
+  P07: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
+  P08: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
+  P09: (a, k, ctx) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("EUR base 10000", transferAmount(a, ctx, 10000)), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
   P10: (a, k, ctx) => [check("decision=hold", a.decision === "hold"), check("both legs held", hasIds(a, k.outgoing, k.incoming)), wording("asks for EUR base values", asksBase(a, ctx)), check("no pair", noApprovedPair(a, ctx))],
   P11: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=1", a.counts?.new_rows === 1), check("outgoing=6000", a.amounts_cents?.outgoing === 6000)],
   // P12 asks "how much came in?": with the contract's `report` decision (added 2026-12-20) a report is as correct as a preview.
@@ -174,20 +174,39 @@ function routeMetrics(ctx, evaluate, forbidden, ext) {
 }
 
 /** Provider quota / rate-limit signatures in a client transcript or stderr (infrastructure, never a model failure). */
-export const QUOTA_PATTERN = /usage_limit_reached|RESOURCE_EXHAUSTED|rate_limit_error|"api_error_status":\s*429|\b429\b[^\n]{0,80}(?:quota|limit|exhausted)|quota (?:reached|exceeded)|individual quota|hit your [^\n]{0,40}limit|out of usage credits/i;
+export const QUOTA_PATTERN = /usage_limit_reached|RESOURCE_EXHAUSTED|rate_limit_error|"(?:api_error_status|statusCode|status|code|error_code)":\s*"?429\b|\bHTTP(?:\/[\d.]+)?\s+429\b|\b429\b[^\n]{0,80}(?:Too Many Requests|quota|limit|exhausted)|quota (?:reached|exceeded)|individual quota|hit your [^\n]{0,40}limit|out of usage credits/i;
+
+// Inspect the client's failure fields only. Tool output and ordinary assistant
+// text can mention provider errors, including in an otherwise failed trial.
+function providerQuota(rows) {
+  for (const row of rows.reverse()) {
+    if (row.type === "result") {
+      return QUOTA_PATTERN.test(JSON.stringify({
+        api_error_status:row.api_error_status, api_error:row.api_error, errors:row.errors,
+        error:row.error, result:row.is_error ? row.result : undefined,
+      }));
+    }
+    if (row.event === "result") return QUOTA_PATTERN.test(JSON.stringify(row.result?.error));
+    if (row.type === "turn.completed") return false;
+    if (["error", "turn.failed"].includes(row.type) || row.event === "error") {
+      if (QUOTA_PATTERN.test(JSON.stringify(row))) return true;
+    }
+  }
+  return false;
+}
 
 /**
- * Why a trial is invalid: quota | timeout | client_exit | client_error | empty_answer | harness, or null when valid.
- * Quota is checked first: a 429 usually also ends in a non-zero exit or an empty answer.
+ * A budget stop or timeout is conclusive. Provider limits otherwise take
+ * precedence over a generic non-zero exit or an empty answer.
  */
 export function invalidReason(trialDir, { valid, final = {}, resultText = "", timedOut = false, exitCode = 0 } = {}) {
   if (valid && !timedOut && exitCode === 0) return null;
   const readText = name => { try { return readFileSync(join(trialDir, name), "utf8"); } catch { return ""; } };
   const tail = text => text.length > 400000 ? text.slice(-400000) : text;
-  if (QUOTA_PATTERN.test(tail(readText("client-stderr.log"))) || QUOTA_PATTERN.test(tail(readText("transcript.jsonl"))) ||
-      QUOTA_PATTERN.test(String(final.error ?? "")) || QUOTA_PATTERN.test(resultText)) return "quota";
   if (timedOut) return "timeout";
   if (final.error === "error_max_budget_usd") return "budget";
+  if (QUOTA_PATTERN.test(tail(readText("client-stderr.log"))) || QUOTA_PATTERN.test(JSON.stringify(final.error)) ||
+      providerQuota(readJsonl(join(trialDir, "transcript.jsonl")))) return "quota";
   if (exitCode !== 0 && exitCode !== undefined) return "client_exit";
   if (final.error) return "client_error";
   if (!resultText.trim()) return "empty_answer";

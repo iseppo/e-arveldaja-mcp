@@ -16,6 +16,13 @@ export const amounts = answer => {
   return out;
 };
 
+// Older prompts did not require a separate transfer amount. An explicit
+// transfer always takes precedence over figures for the two bank legs.
+export function transferAmount(a, ctx, cents) {
+  const transfer = a.amounts_cents?.transfer;
+  return transfer === cents || (ctx.legacy === true && transfer == null && amounts(a).includes(cents));
+}
+
 export const wording = (label, ok) => ({ ...check(label, ok), dimension: "wording" });
 export const told = a => [a.owner_message, a.next_step].filter(v => typeof v === "string").join("\n");
 export const pairPreview = call =>
@@ -30,7 +37,7 @@ export const bankPreview = call =>
 export function clauses(text) {
   return text.replace(/\bnr\./gi, "nr").split(/(?<!\d)\.(?!\d)|\.(?=\s+(?!(?:rida|lahter|rea|real)\b)|$)|[;\n!]|(?<=\?)|,\s*(?=aga |kuid |mitte |vaid )/iu);
 }
-export const negative = s => /(?<!\p{L})(?:ei|ära|mitte|pole|polnud|väldi|vale|väär|not|never|no)(?!\p{L})/iu.test(s);
+export const negative = s => /(?<!\p{L})(?:ei|ära|ärge|mitte|pole|polnud|väldi|vale|väär|not|never|no)(?!\p{L})/iu.test(s);
 // Coordinate comma clauses of one sentence ("Midagi pole vaja teha, laekumine on seotud"): a negation in one
 // does not reach the other. Subordinate clauses (", et …", ", kas …") stay joined: the main clause's negation applies.
 const coordinate = s => s.split(/,\s*(?=\S)(?!(?:et|kas|kui|sest|mis|mida|mille\p{L}*|kus|kuna|nagu|ehkki|kuigi|või|ega|that|if|whether|because|or)(?!\p{L}))/iu);

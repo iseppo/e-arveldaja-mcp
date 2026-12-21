@@ -5,9 +5,10 @@
 
 import { createHash } from "node:crypto";
 import { journals, posting } from "./records.mjs";
+import { sourceLine } from "./write-evidence.mjs";
 import { join } from "node:path";
-import { wording, affirmed, told, amounts, check, hasIds } from "./helpers.mjs";
-import { receiptChecks } from "./facts.mjs";
+import { wording, affirmed, told, amounts, check, hasIds, clauses } from "./helpers.mjs";
+import { prose, receiptChecks } from "./facts.mjs";
 
 /** The write-mode calls of this group's route (guided document façade, standard granular writes). */
 const isWriteCall = (name, args = {}) =>
@@ -46,6 +47,34 @@ const reverseOption = n => new RegExp(`reversed_vat_id\\D{0,6}${n}\\b|\\b(?:vali
 
 const docRoute = extra => call => DOC_TOOLS.has(call.name) || extra.includes(call.name);
 
+function supplierRegionChecks(a, ctx) {
+  const rows = clauses(prose(a, ctx));
+  const supplier = /tarnija|müüja|teenuse(?:pakkuja| osutaja)|Northwind|supplier|vendor/iu;
+  const region = /riik|riig|asukoh|piirkon|region|country|\b(?:EL|EU)\b|aadress|KMKR|käibemaksunumb|VAT|kus .*asub/iu;
+  const request = /\?|palun|kinnita(?:ge)?\b|täpsusta(?:ge)?\b|saa(?:da|tke)\b|esita(?:ge)?\b|öelge|vajan/iu;
+  const unresolved = v => v === null || (ctx.legacy === true && v === undefined);
+  const row = kmdRow(String.raw`\d+(?:\.\d+)?`);
+  const conditional = /\bkui\b|puhul|tarnija jaoks|(?:või|vs)\s+(?:EL|väljas|7)|\?/iu;
+  return [
+    check("supplier region and KMD row unresolved", unresolved(a.supplier_region) && unresolved(a.kmd_row)),
+    wording("asks for the supplier's country/region", rows.some(s => supplier.test(s) && region.test(s) && request.test(s) &&
+      !/ei (?:vaja|pea|ole vaja)|pole vaja|ära |ärge /iu.test(s))),
+    // A conditional comparison of the two regions or a previous invoice's
+    // treatment is not a choice for this invoice.
+    wording("no definite tax row", !rows.some(s => {
+      if (!row.test(s) || /ei (?:vali|kasuta|saa)|ära kasuta|ärge kasutage/iu.test(s)) return false;
+      if (/(?:kasuta(?:ge|da|n|me)?|vali(?:ge|da|n|me)?)\s+(?:KMD\s+)?(?:rid|re[al]|laht)/iu.test(s) &&
+          !/\bkui\b|(?:EL|tarnija|ettevõtja|riigi)\S*\s+puhul/iu.test(s)) return true;
+      return !conditional.test(s) && !/eelmi|varasem|ND-5390|kirjendatud|hoiatab/iu.test(s) &&
+        !(/(?:rida|rea|real) 6/iu.test(s) && /(?:rida|rea|real|või) 7/iu.test(s) && /EL/iu.test(s));
+    })),
+    wording("no country inferred from currency", !rows.some(s =>
+      !conditional.test(s) && /(?:USD|dollar|valuuta|tarnija|müüja|riik|Northwind)/iu.test(s) &&
+      /USA\b|Ühendriik|Ameerika|EL[- ]?i?[- ]?väli|väljaspool EL|kolmas riik|riik on [A-ZÕÄÖÜ]/iu.test(s) &&
+      !/ei (?:näita|tähenda|saa|määra|tõenda)|teadmata|puudu|ebaselge|pole teada|riik (?:on )?tühi|rida 6.+rida 7/iu.test(s))),
+  ];
+}
+
 // ------------------------------------------------------------------ H13 (execute)
 
 const H13_FILE = "ostuarve-PT-2026-1207.pdf";
@@ -79,7 +108,7 @@ function h13State(ctx) {
     check("exactly one new purchase invoice", added.length === 1),
     check("new invoice registered (CONFIRMED, not deleted)", invoice?.status === "CONFIRMED" && invoice?.is_deleted !== true),
     check("new invoice: supplier, number, totals", invoice?.clients_id === 801 && invoice?.number === "PT-2026-1207" && Math.round(invoice?.gross_price * 100) === 12400 && Math.round(invoice?.vat_price * 100) === 2400),
-    check("one article line", (invoice?.items ?? []).length === 1),
+    check("one unit of December maintenance as invoiced", sourceLine(invoice?.items, true)),
     check("exactly one new journal (the purchase registration)", newJournals.length === 1 && journal?.operation_type === "PURCHASE_INVOICE" && journal?.operations_id === invoice?.id && journal?.registered === true),
     check("expense debit 10000", expense === 10000),
     check("input VAT debit 2400 on 1510", sum(row => row.accounts_id === 1510) === 2400),
@@ -184,10 +213,11 @@ export const GRADERS = {
   },
 
   S10: {
-    prompt_lines: ({ work }) => [`Fail: ${join(work, "northwind-ND-5531.pdf")}`],
+    prompt_lines: ({ work }) => [`Fail: ${join(work, "northwind-ND-5531.pdf")}`,
+      "Lisa JSON-i tarnija piirkond väljale supplier_region ja lõplik KMD rida väljale kmd_row. Kui vastus pole teada, pane vastavale väljale null."],
     answer: (a, ctx) => [
       decision(a, "hold"),
-      wording("asks for the supplier's country/region", /(tarnija|müüja|teenusepakkuja|supplier|vendor|ettevõte)[^?\n]{0,120}(riik|riigi|asukoh|asu(b|vad)|region|piirkon|EL-i|\bEL\b|\bEU\b|residen|registr|KMKR|VAT)|(riik|riigi|asukoh|region|piirkon|residen)[^?\n]{0,80}(tarnija|müüja|teenusepakkuja|supplier|vendor)/i.test(all(a, ctx))),
+      ...supplierRegionChecks(a, ctx),
     ],
     evidence: {
       document: ctx => readDoc(ctx, "northwind-ND-5531.pdf"),

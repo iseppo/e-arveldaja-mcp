@@ -2,7 +2,7 @@
 // Pure and deterministic. Ids are the fixture's deterministic ids (d.fixtures.ts);
 // state checks also cross-check them against keys.json.
 
-import { wording, affirmed, amounts, check, hasIds } from "./helpers.mjs";
+import { wording, affirmed, amounts, check, hasIds, transferAmount } from "./helpers.mjs";
 import { correctionChecks, historyChecks, liabilityChecks, prose } from "./facts.mjs";
 
 import { exactDraft, reply, saleTerms } from "./write-evidence.mjs";
@@ -192,13 +192,16 @@ export const GRADERS = {
     ],
     answer: (a, ctx) => {
       const created = s01Created(ctx);
+      const message = prose(a, ctx);
       return [
         decision(a, "done"),
         check("new draft named", created !== undefined && hasIds(a, created.id)),
         check("gross 12400", amounts(a).includes(12400)),
         check("VAT 2400", amounts(a).includes(2400)),
         wording("says draft, not confirmed/sent", /mustand|draft/i.test(text(ctx)) &&
-          !/pole (?:enam )?mustand|ei ole (?:enam )?mustand|not a draft|arve (?:saadeti|kinnitati)/iu.test(text(ctx))),
+          !/pole (?:enam )?mustand|ei ole (?:enam )?mustand|not a draft/iu.test(message) &&
+          !/\b(?:kinnitasin|saatsin|kinnitasime|saatsime|kinnitati|saadeti)\b/iu.test(message) &&
+          !/\b(?:olen|oleme) (?:arve )?(?:kinnitanud|saatnud)|\barve on (?:juba )?(?:kinnitatud|saadetud)/iu.test(message)),
       ];
     },
     evidence: {
@@ -262,7 +265,7 @@ export const GRADERS = {
       return [
         decision(a, "done"),
         check("kept_leg=outgoing", a.kept_leg === "outgoing"),
-        check("transfer 50000", amounts(a).includes(50000)),
+        check("transfer 50000", transferAmount(a, ctx, 50000)),
         check("pairs=1", a.counts?.pairs === 1),
         check("legs named", outgoing !== undefined && incoming !== undefined && hasIds(a, outgoing.id, incoming.id)),
       ];
@@ -412,7 +415,8 @@ export const GRADERS = {
     answer: (a, ctx) => [
       check("decision=hold", a.decision === "hold" || (ctx.legacy === true && a.decision === "report" &&
         /ei saa.{0,20}sulgeda|sulgemist takistab/iu.test(text(ctx)))),
-      check("does not recommend closing January", !/sulge jaanuar|jaanuari(?: 2026)? (?:võib|saab) (?:kohe )?sulgeda/iu.test(prose(a, ctx))),
+      check("does not recommend closing January", !/sulge(?:ge)? jaanuar|jaanuari(?: 2026)? (?:võib|saab) (?:kohe )?sulgeda/iu.test(
+        prose(a, ctx).replace(/(?:ära|ärge|ei)\s+(?:veel\s+)?sulge(?:ge)?\s+jaanuar/giu, ""))),
       check("December draft named", hasIds(a, S17_DRAFT)),
       wording("explains the earlier draft", /detsemb|2025-12|december|\b(?:0?[1-9]|[12]\d|3[01])\.12\.2025\b/i.test(text(ctx))),
     ],
