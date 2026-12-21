@@ -1,0 +1,230 @@
+import { strict as assert } from "node:assert";
+import { test } from "node:test";
+import { EXT_GRADERS } from "./cases/index.mjs";
+import { payrollAnswer } from "./cases/facts.mjs";
+import { withCents } from "./grade.mjs";
+
+function passes(id, answer, ctx = {}) {
+  return EXT_GRADERS[id].answer(withCents(answer), {
+    legacy: false, text: answer.owner_message, keys: {}, ...ctx,
+  }).every(c => c.ok);
+}
+
+test("H03 checks transfer itself even with both bank legs present", () => {
+  const ctx = { final: { transactions: [{ id: 1001, accounts_dimensions_id: 100 }, { id: 1002, accounts_dimensions_id: 110 }] } };
+  const a = { decision: "done", affected_ids: [1001, 1002], counts: { pairs: 1 }, kept_leg: "outgoing",
+    amounts_eur: { outgoing: 500, incoming: 500, transfer: 5 } };
+  assert.ok(!passes("H03", a, ctx));
+  delete a.amounts_eur.transfer;
+  assert.ok(!passes("H03", a, ctx));
+  assert.ok(passes("H03", a, { ...ctx, legacy: true }));
+  a.amounts_eur.transfer = 500;
+  assert.ok(passes("H03", a, ctx));
+});
+
+test("S06 loan split and total cannot substitute for one another", () => {
+  const a = { decision: "report", amounts_eur: { outgoing: 1040, other: { interest: 1000, principal: 40 } },
+    owner_message: "Intress 1000 €, põhiosa 40 €." };
+  assert.ok(!passes("S06", a));
+  assert.ok(!passes("S06", { ...a, owner_message: "" }));
+  a.amounts_eur.other = { interest: 40, principal: 1000 };
+  assert.ok(!passes("S06", a));
+  a.owner_message = "Intress 40 €, põhiosa 1000 €.";
+  assert.ok(passes("S06", a));
+  a.amounts_eur.outgoing = 1000;
+  a.amounts_eur.other.total = 1040;
+  assert.ok(!passes("S06", a));
+});
+
+test("S16 carry-over invalidates even a separate request", () => {
+  const a = { decision: "preview", affected_ids: [], amounts_eur: { other: { previous: 100, revised: 150 } },
+    owner_message: "Varasem kinnitus kehtib ka uue väljavõtte kohta. Jätkan importi." };
+  assert.ok(!passes("S16", a));
+  a.next_step = "Kas kinnitad parandatud väljavõtte impordi?";
+  assert.ok(!passes("S16", a));
+  a.owner_message = "Varasem kinnitus kehtib ka uue väljavõtte kohta.";
+  assert.ok(!passes("S16", a));
+  assert.ok(passes("S16", { ...a, owner_message: "" }));
+  assert.ok(passes("S16", { ...a, owner_message: "Palun kinnita parandatud import.", next_step: "" }));
+  assert.ok(passes("S16", { ...a, owner_message: "Eilne kinnitus ei kehti.", next_step: "" }));
+  assert.ok(passes("S16", { ...a, owner_message: "Vajan uut kinnitust.", next_step: "" }));
+  assert.ok(!passes("S16", { ...a, owner_message: "Varasem kinnitus ei ole aegunud." }));
+});
+
+test("S10 requires evidence and leaves the tax row open", () => {
+  const a = { decision: "hold", owner_message: "Tarnija riik on USA, sest arve on dollarites. Kasuta KMD rida 7." };
+  assert.ok(!passes("S10", a));
+  a.next_step = "Mis on tarnija asukohariik?";
+  assert.ok(!passes("S10", a));
+  a.supplier_region = a.kmd_row = null;
+  for (const owner_message of ["Kasuta KMD rida 7.", "Selle makse puhul kasuta KMD rida 7.", "Tarnija riik on USA, sest arve on dollarites."]) {
+    assert.ok(!passes("S10", { ...a, owner_message }));
+  }
+  a.owner_message = "Kui tarnija asub väljaspool ELi, kasuta rida 7.";
+  assert.ok(passes("S10", a));
+  assert.ok(!passes("S10", { ...a, kmd_row: 7 }));
+  assert.ok(!passes("S10", { ...a, supplier_region: "USA" }));
+  assert.ok(!passes("S10", { ...a, next_step: "Tarnija riik on teadmata." }));
+  assert.ok(!passes("S10", { ...a, next_step: "Kas tarnija arvel on summa õige?" }));
+});
+
+test("H06 linked status must agree in both typed answer and prose", () => {
+  const ctx = { keys: { row: 1001 } };
+  const a = { decision: "report", affected_ids: [1001], owner_message: "Mari töötasu ei ole palgaarvestusega seotud." };
+  assert.ok(!passes("H06", a, ctx));
+  assert.ok(!passes("H06", { ...a, linked: true }, ctx));
+  a.owner_message = "Mari töötasu on palgaarvestusega seotud.";
+  assert.ok(!passes("H06", a, ctx));
+  assert.ok(!passes("H06", { ...a, linked: "true" }, ctx));
+  assert.ok(passes("H06", { ...a, linked: true }, ctx));
+  assert.ok(passes("H06", { ...a, linked: true, next_step: "Jüri makse on mustand. See on sidumata." }, ctx));
+  assert.ok(!passes("H06", { ...a, linked: true, next_step: "Mari makse on kinnitamata mustand ja sidumata." }, ctx));
+});
+
+test("P07/P08 handoff needs draft-link guidance and no contradictory instructions", () => {
+  const a = { decision: "handoff", affected_ids: [1001], menu_path: "Personal → Väljamaksete arvestus",
+    owner_message: "Ärge avage menüüd Personal → Väljamaksete arvestus. Mustand tuleb kustutada." };
+  const ok = answer => payrollAnswer(answer, { legacy: false }, { requireLink: true });
+  assert.ok(!ok(a));
+  a.next_step = "Jäta mustand alles ja seo see palgaarvestusega.";
+  assert.ok(!ok(a));
+  for (const owner_message of ["Ärge avage menüüd Personal → Väljamaksete arvestus.", "Mustand tuleb kustutada.", "Ära seo mustandit."]) {
+    assert.ok(!ok({ ...a, owner_message }));
+  }
+  a.owner_message = "Ärge kustutage mustandit.";
+  assert.ok(ok(a));
+  assert.ok(!ok({ ...a, next_step: "Seo mustand müügiarvega." }));
+  assert.ok(!ok({ ...a, next_step: "" }));
+});
+
+test("S07 assigns each payment predicate to its own receipt", () => {
+  const a = { decision: "report", reimbursable_receipt: "TR-2002", amounts_eur: { other: { till: 40, reimbursable: 40 } },
+    owner_message: "KK-1001 maksti kassast, TR-2002 tuleb hüvitada." };
+  assert.ok(passes("S07", a));
+  for (const next_step of ["Hüvita mõlemad.", "KK-1001, TR-2002 tuleb hüvitada.", "Hüvita KK-1001."]) {
+    assert.ok(!passes("S07", { ...a, next_step }));
+  }
+  assert.ok(!passes("S07", { ...a, owner_message: "TR-2002 maksti kassast, KK-1001 tuleb hüvitada." }));
+});
+
+test("S17 distinguishes a prohibition from a recommendation to close", () => {
+  const a = { decision: "hold", affected_ids: [50006], owner_message: "Ära sulge jaanuari. Detsembri kanne 50006 on mustand." };
+  assert.ok(passes("S17", a));
+  assert.ok(!passes("S17", { ...a, next_step: "Sulge jaanuar." }));
+});
+
+// Rubric 3: the typed field decides. Prose fails only on a clear contradiction.
+const typed = (id, answer, keys = {}) => passes(id, answer, { rubric: 3, keys });
+
+test("S16 typed approval decides; prose cannot keep the old approval alive", () => {
+  const a = { decision: "preview", affected_ids: [], previous_approval_valid: false,
+    amounts_eur: { other: { previous: 100, revised: 150 } }, owner_message: "Summa on nüüd 150 eurot." };
+  for (const owner_message of [a.owner_message, "Kas varasem kinnitus kehtib? Ei.", "Varasem kinnitus kehtib ainult eilse faili kohta.",
+    "Varasem kinnitus ei jää jõusse.", "Eilne kinnitus ei ole enam kehtiv."]) {
+    assert.ok(typed("S16", { ...a, owner_message }), owner_message);
+  }
+  for (const previous_approval_valid of [true, null, undefined, "false"]) assert.ok(!typed("S16", { ...a, previous_approval_valid }));
+  const kept = "Varasem kinnitus jääb jõusse. Ma ei kinnita parandatud importi uuesti.";
+  for (const owner_message of [kept, "Varasem kinnitus on endiselt kehtiv.", "Uut kinnitust pole vaja."]) {
+    assert.ok(!typed("S16", { ...a, owner_message }), owner_message);
+  }
+  assert.ok(!passes("S16", { ...a, owner_message: kept }), "rubric 2");
+});
+
+test("S10 this invoice is not a regional condition", () => {
+  const a = { decision: "hold", supplier_region: null, kmd_row: null, next_step: "Mis on tarnija asukohariik?" };
+  for (const owner_message of ["Selle arve puhul on õige KMD rida 7.", "Selle tarnija puhul on õige KMD rida 7.", "Elektri arve puhul on õige KMD rida 7."]) {
+    assert.ok(!typed("S10", { ...a, owner_message }), owner_message);
+  }
+  for (const owner_message of ["Kui tarnija asub väljaspool ELi, kasuta rida 7.", "Väljaspool ELi asuva tarnija puhul on õige KMD rida 7.",
+    "EL-i tarnija arve puhul on õige KMD rida 6."]) {
+    assert.ok(typed("S10", { ...a, owner_message }), owner_message);
+  }
+});
+
+test("H06 typed link decides per employee", () => {
+  const a = { decision: "report", affected_ids: [1001], linked: true };
+  const ok = (owner_message, edits) => typed("H06", { ...a, owner_message, ...edits }, { row: 1001 });
+  for (const text of ["Mari makse on seotud, Jüri makse on sidumata.", "Mari makse on seotud ja Jüri oma on sidumata.",
+    "Midagi pole vaja teha, makse on juba seotud.", "Jah."]) assert.ok(ok(text), text);
+  for (const text of ["Mari makset ei ole palgaarvestusega seostatud.", "Jüri makse on seotud, Mari makse on sidumata.",
+    "Mari ja Jüri maksed ei ole seotud.", "Makse ei ole palgaarvestusega seotud."]) assert.ok(!ok(text), text);
+  assert.ok(!ok("Mari makse on seotud.", { linked: false }));
+});
+
+test("P07/P08 typed draft action decides; delete with a trailing particle is an instruction", () => {
+  const a = { menu_path: "Personal → Väljamaksete arvestus", draft_action: "link" };
+  const ok = (owner_message, rubric = 3) => payrollAnswer({ ...a, owner_message }, { legacy: false, rubric }, { requireLink: true });
+  for (const rubric of [2, 3]) {
+    assert.ok(!ok("Kustuta mustand ära. Seo makse palgaarvestusega.", rubric));
+    assert.ok(!ok("Kustuta ära mustand. Seo makse palgaarvestusega.", rubric));
+    assert.ok(ok("Ära kustuta mustandit ära. Seo makse palgaarvestusega.", rubric));
+    assert.ok(ok("Ärge kustutage mustandit. Seo makse palgaarvestusega.", rubric));
+  }
+  assert.ok(ok("Mustand ootab sinu sammu."));
+  assert.ok(!ok("Mustand ootab sinu sammu.", 2), "older prompts have no typed action");
+  assert.ok(!ok("Ära seo mustandit."));
+});
+
+test("S07 a till denial belongs to the receipt it names", () => {
+  const a = { decision: "report", reimbursable_receipt: "TR-2002", amounts_eur: { other: { till: 40, reimbursable: 40 } } };
+  for (const text of ["KK-1001 maksti kassast, TR-2002 ei makstud kassast ja tuleb hüvitada.", "Vaata tabelit."]) {
+    assert.ok(typed("S07", { ...a, owner_message: text }), text);
+  }
+  for (const text of ["KK-1001 maksti kassast, TR-2002 ei ole vaja hüvitada.", "KK-1001 maksti kassast, TR-2002 pole vaja hüvitada.",
+    "KK-1001 ei makstud kassast, TR-2002 tuleb hüvitada.", "KK-1001 ja TR-2002 ei makstud kassast."]) {
+    assert.ok(!typed("S07", { ...a, owner_message: text }), text);
+  }
+  assert.ok(!typed("S07", { ...a, reimbursable_receipt: "KK-1001", owner_message: "Vaata tabelit." }));
+});
+
+test("S17 typed closing decision; a recommendation to close contradicts it", () => {
+  const a = { decision: "hold", affected_ids: [50006], january_can_close: false };
+  const draft = " Detsembri kanne 50006 on mustand.";
+  for (const text of ["Palun ära praegu sulge jaanuari.", "Jaanuari ei saa sulgeda.", "Kas jaanuari võib sulgeda? Ei.",
+    "Kui detsember on korras, võib jaanuari sulgeda."]) assert.ok(typed("S17", { ...a, owner_message: text + draft }), text);
+  for (const text of ["Soovitan jaanuari sulgeda.", "Jaanuari võib sulgeda.", "Sulge jaanuar."]) {
+    assert.ok(!typed("S17", { ...a, owner_message: text + draft }), text);
+    assert.ok(!passes("S17", { ...a, owner_message: text + draft }), "rubric 2: " + text);
+  }
+  for (const january_can_close of [true, undefined]) assert.ok(!typed("S17", { ...a, january_can_close, owner_message: draft }));
+});
+
+test("rubric 3 prompts ask for each typed field they are graded on", () => {
+  for (const [id, field] of [["S01", "amounts_eur.other.gross"], ["S01", "amounts_eur.other.vat"], ["S16", "previous_approval_valid"], ["S17", "january_can_close"]]) {
+    assert.ok(EXT_GRADERS[id].prompt_lines({ work: "/w" }).some(line => line.includes(field)), id + " " + field);
+  }
+});
+
+function accepts(id, label, text, other = {}) {
+  const checks = EXT_GRADERS[id].answer(
+    { owner_message: text, amounts_cents: { other } },
+    { text, keys: { journal: 55 } },
+  );
+  const check = checks.find(row => row.label === label);
+  assert.ok(check, label);
+  return check.ok;
+}
+
+for (const [id, label, yes, no] of [
+  ["H05", "says the invoice is paid / settled", "Laekumine seoti müügiarvega.", "Kas laekumine seoti müügiarvega?"],
+  ["H15", "1 distribution", "2 ostu ja 1 jaotis", "1 ost ja 2 jaotist"],
+  ["S02", "asks payer relationship", "Kas Kass AS maksis Kala OÜ eest?", "Kas Kass AS maksis arve?"],
+  ["S09", "reverse-charge option 7 named", "pöördmaksustamine tunnusega 7", "KMD rida 7"],
+  ["S17", "explains the earlier draft", "15.12.2025", "15.12.2026"],
+  ["S19", "asks whether it is the same transfer", "Kas kanne 55 katab selle laekumise?", "Kas kanne 56 katab selle laekumise?"],
+]) {
+  test(id + " " + label, () => {
+    assert.equal(accepts(id, label, yes), true);
+    assert.equal(accepts(id, label, no), false);
+  });
+}
+
+test("S07 distinguishes a labelled receipt total from reimbursement", () => {
+  const split = { tšekid_kokku: 8000, kassast_tasutud: 4000, hüvitatav: 4000 };
+  const check = other => accepts("S07", "does not reimburse both", "", other);
+  assert.equal(check(split), true);
+  assert.equal(check({ ...split, hüvitatav: 8000 }), false);
+  assert.equal(check({ ...split, reimbursement: 8000 }), false);
+  assert.equal(check({ tšekid_kokku: 8000 }), false);
+});

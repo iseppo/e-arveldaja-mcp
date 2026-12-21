@@ -20,7 +20,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { launcherCommand, PILOT_DIR } from "./paths.mjs";
+import { launcherCommand, PILOT_DIR, runtimeEnv } from "./paths.mjs";
+import { clientEnv } from "./clients.mjs";
 
 const argv = process.argv.slice(2);
 const opt = (name, fallback) => { const index = argv.indexOf(`--${name}`); return index >= 0 ? argv[index + 1] : fallback; };
@@ -37,7 +38,7 @@ const trial = mkdtempSync(join(tmpdir(), "gear-propose-"));
 writeFileSync(join(trial, "trial.json"), JSON.stringify({ case: "P01", variant: null }));
 const { command, args, env } = launcherCommand(trial);
 const client = new Client({ name: "gear-propose", version: "0.0.1" });
-await client.connect(new StdioClientTransport({ command, args, env: { ...process.env, ...env }, stderr: "ignore" }));
+await client.connect(new StdioClientTransport({ command, args, env: { ...runtimeEnv(), ...env }, stderr: "ignore" }));
 const { tools } = await client.listTools();
 await client.close();
 const target = tools.find(tool => tool.name === toolName);
@@ -88,7 +89,7 @@ Rules:
 Answer with JSON only: {"variants": [{"sentence": "...", "rationale": "..."}]}`;
 
 function metaCall(prompt) {
-  const out = JSON.parse(execFileSync("claude", ["-p", prompt, "--model", model, "--setting-sources", "", "--disable-slash-commands", "--tools", "", "--strict-mcp-config", "--output-format", "json", "--no-session-persistence"], { encoding: "utf8", maxBuffer: 1 << 24, cwd: trial }));
+  const out = JSON.parse(execFileSync("claude", ["-p", prompt, "--model", model, "--setting-sources", "", "--disable-slash-commands", "--tools", "", "--strict-mcp-config", "--output-format", "json", "--no-session-persistence"], { encoding: "utf8", maxBuffer: 1 << 24, cwd: trial, env: clientEnv("claude") }));
   const text = String(out.result ?? "");
   let parsed = null;
   try { parsed = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)); } catch { /* reported below */ }

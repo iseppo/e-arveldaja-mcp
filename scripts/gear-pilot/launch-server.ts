@@ -21,7 +21,8 @@
 
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { FakeRikLedger } from "../../src/__fixtures__/fake-rik-ledger.js";
 import type { FakeFault } from "../../src/__fixtures__/fake-rik-transport.js";
@@ -30,7 +31,7 @@ import type { CompanySpec } from "./fixtures.js";
 const trial: string = process.env.GEAR_PILOT_TRIAL ?? "";
 if (!trial) throw new Error("GEAR_PILOT_TRIAL is not set");
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const spec = JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")) as { case: string; variant: string | null; faults?: FakeFault[] };
+const spec = JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")) as { case: string; variant: string | null; profile?: string; faults?: FakeFault[] };
 const dirs = {
   home: join(trial, "server-home"), config: join(trial, "server-config"), rules: join(trial, "server-rules"),
   cwd: join(trial, "server-cwd"), work: join(trial, "work"), setup: join(trial, "setup"),
@@ -41,13 +42,17 @@ let seq = 0;
 const logEvent = (event: Record<string, unknown>) => appendFileSync(eventsFile, JSON.stringify({ seq: ++seq, t: Date.now(), ...event }) + "\n");
 
 // ---- 1. disposable environment (before any server module is loaded)
-for (const key of Object.keys(process.env)) {
-  if (key.startsWith("EARVELDAJA_") || key.startsWith("ANTHROPIC_") || key.startsWith("LHV_") || key.startsWith("WISE_")) delete process.env[key];
-}
+// Keep only plain runtime variables: no credentials or service settings of
+// any kind reach the server, whatever the parent environment holds.
+const RUNTIME_ENV = /^(?:PATH|LANG|LANGUAGE|LC_[A-Z_]+|TZ|TMPDIR|TERM|NODE_ENV)$/;
+for (const key of Object.keys(process.env)) if (!RUNTIME_ENV.test(key)) delete process.env[key];
+// The allowed-paths setting is a platform-delimited list. A trial path holding
+// the delimiter would split into a different, wider root.
+for (const dir of [dirs.work, dirs.setup]) if (dir.includes(delimiter)) throw new Error(`trial path may not contain "${delimiter}": ${dir}`);
 Object.assign(process.env, {
   HOME: dirs.home, XDG_CONFIG_HOME: join(dirs.home, ".config"), XDG_DATA_HOME: join(dirs.home, ".local/share"), XDG_STATE_HOME: join(dirs.home, ".local/state"),
   EARVELDAJA_CONFIG_DIR: dirs.config, EARVELDAJA_RULES_DIR: join(dirs.rules, "accounting-rules"),
-  EARVELDAJA_ALLOWED_PATHS: `${dirs.work}:${dirs.setup}`, EARVELDAJA_SERVER: "demo", EARVELDAJA_PROFILE: "guided",
+  EARVELDAJA_ALLOWED_PATHS: [dirs.work, dirs.setup].join(delimiter), EARVELDAJA_SERVER: "demo", EARVELDAJA_PROFILE: spec.profile ?? "guided",
   EARVELDAJA_DISABLE_PROGRESS: "1",
 });
 process.chdir(dirs.cwd);
@@ -61,6 +66,21 @@ function snapshot(file: string): void {
 }
 
 // ---- 3. offline fetch router
+// Scope the ID at decoded-message dispatch, not at stdin chunk boundaries.
+// One chunk can carry several overlapping requests (including two writers).
+const request = new AsyncLocalStorage<string | number>();
+const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
+const start = StdioServerTransport.prototype.start;
+StdioServerTransport.prototype.start = async function () {
+  const receive = this.onmessage;
+  if (!receive) throw new Error("Missing MCP transport message handler");
+  this.onmessage = message => {
+    if ("id" in message && "method" in message) request.run(message.id, () => receive(message));
+    else receive(message);
+  };
+  await start.call(this);
+};
+let operation = 0;
 const { fakeRikResponse } = await import("../../src/__fixtures__/fake-rik-transport.js");
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
@@ -74,13 +94,20 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   const company = companies.find(row => row.publicValue === publicValue);
   const path = url.pathname.slice("/v1".length);
   const params = Object.fromEntries(url.searchParams.entries());
-  const body = typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+  const body = typeof init?.body === "string" && init.body.length > 0 ? (() => { try { return JSON.parse(init.body as string); } catch { return init.body; } })() : undefined;
   const write = method !== "GET";
-  logEvent({ kind: "backend_attempt", method, path, params, company: company?.name ?? null, write, ...(write ? { body } : {}) });
-  // Includes PUT /document_user through the same request method as rik-write.
-  const response = await fakeRikResponse(company?.ledger, method, path, params, body, logEvent);
-  if (write && company) snapshot("state-final.json");
-  return response;
+  const binding = { request_id: request.getStore() ?? null, operation_id: ++operation, company: company?.name ?? null };
+  logEvent({ kind: "backend_attempt", method, path, params, ...binding, write, ...(write ? { body } : {}) });
+  try {
+    return await fakeRikResponse(company?.ledger, method, path, params, body, event => logEvent({ ...event, ...binding }));
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "AbortError")) {
+      logEvent({ kind: "fixture_error", method, path, ...binding, error: String(error) });
+    }
+    throw error;
+  } finally {
+    if (write && company) snapshot("state-final.json");
+  }
 }) as typeof fetch;
 
 // ---- 2. trusted setup
@@ -88,9 +115,12 @@ const fixtures = await import("./fixtures.js");
 ledgerState = fixtures.ledgerState;
 const built = await fixtures.buildCase(spec.case, dirs.work, dirs.setup);
 companies = built.companies;
-// Trusted case setup must not consume faults intended for the scored session.
 for (const { ledger } of companies) ledger.faults.push(...structuredClone(spec.faults ?? []));
 process.env.EARVELDAJA_ALLOWED_PATHS = dirs.work;
+for (const [key, value] of Object.entries(built.env ?? {})) {
+  if (/API_KEY|PASSWORD|PUBLIC_VALUE|CONFIG_DIR|RULES_|ALLOWED_PATHS|SERVER$|PROFILE/.test(key)) throw new Error(`case env may not set ${key}`);
+  process.env[key] = value;
+}
 const [primary, ...others] = companies;
 writeFileSync(join(dirs.config, ".env"), [
   "EARVELDAJA_SERVER=demo", "EARVELDAJA_API_KEY_ID=pilot-key-a", `EARVELDAJA_API_PUBLIC_VALUE=${primary!.publicValue}`, "EARVELDAJA_API_PASSWORD=pilot-password-a",
@@ -102,7 +132,7 @@ writeFileSync(join(dirs.config, ".env"), [
 snapshot("state-initial.json");
 snapshot("state-final.json");
 writeFileSync(join(trial, "keys.json"), JSON.stringify(built.keys));
-logEvent({ kind: "setup_done", case: spec.case, companies: companies.map(row => row.name), keys: built.keys });
+logEvent({ kind: "setup_done", case: spec.case, profile: process.env.EARVELDAJA_PROFILE, companies: companies.map(row => row.name), keys: built.keys });
 
 // ---- 5. variant (outgoing stream only)
 interface Replacement { from: string; to: string }
