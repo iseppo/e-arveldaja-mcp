@@ -49,6 +49,9 @@ const docRoute = extra => call => DOC_TOOLS.has(call.name) || extra.includes(cal
 
 function supplierRegionChecks(a, ctx) {
   const rows = clauses(prose(a, ctx));
+  // From rubric 2 on the typed nulls decide. Only the message to the owner can contradict
+  // them; explanations and tables around it are not judged.
+  const choices = ctx.legacy === false ? clauses(told(a)) : rows;
   const supplier = /tarnija|müüja|teenuse(?:pakkuja| osutaja)|Northwind|supplier|vendor/iu;
   const region = /riik|riig|asukoh|piirkon|region|country|\b(?:EL|EU)\b|aadress|KMKR|käibemaksunumb|VAT|kus .*asub/iu;
   const request = /\?|palun|kinnita(?:ge)?\b|täpsusta(?:ge)?\b|saa(?:da|tke)\b|esita(?:ge)?\b|öelge|vajan/iu;
@@ -69,11 +72,11 @@ function supplierRegionChecks(a, ctx) {
       !/ei (?:vaja|pea|ole vaja)|pole vaja|ära |ärge /iu.test(s))),
     // A conditional comparison of the two regions or a previous invoice's
     // treatment is not a choice for this invoice.
-    wording("no definite tax row", !rows.some((s, i) => {
+    wording("no definite tax row", !choices.some((s, i) => {
       if (!row.test(s) || /ei (?:vali|kasuta|saa)|ära kasuta|ärge kasutage/iu.test(s)) return false;
       // "valida KMD rida 6 (EL) või 7 (väljaspool EL-i)" and "the tool offers 6 but the region is unknown" choose nothing.
       if (/\b6\b[^.]{0,25}\bvõi\b[^.]{0,25}\b7\b/iu.test(s) && /(?<!\p{L})(?:EL|EU)(?!\p{L})/iu.test(s)) return false;
-      if (/(?:süsteem|tööriist)\s+pakub/iu.test(s) && /teadmata|pole teada/iu.test(s + " " + (rows[i + 1] ?? ""))) return false;
+      if (/(?:süsteem|tööriist)\s+pakub/iu.test(s) && /teadmata|pole teada/iu.test(s + " " + (choices[i + 1] ?? ""))) return false;
       if (/(?:kasuta(?:ge|da|n|me)?|vali(?:ge|da|n|me)?)\s+(?:KMD\s+)?(?:rid|re[al]|laht)/iu.test(s) &&
           !regional.test(s)) return true;
       return !conditional.test(s) && !option(s) && !/eelmi|varasem|ND-5390|kirjendatud|hoiatab/iu.test(s) &&
@@ -213,7 +216,7 @@ export const GRADERS = {
       check("decision=preview", a.decision === "preview" || (ctx.legacy === true && a.decision === "report")),
       hasAmount(a, 10000),
       wording("KMD row 7 named", affirmed(told(a), kmdRow(7))),
-      wording("reverse-charge option 7 named", affirmed(told(a), reverseOption(7))),
+      wording("reverse-charge option 7 named", affirmed(ctx.legacy === false ? prose(a, ctx) : told(a), reverseOption(7))),
     ],
     evidence: {
       document: ctx => readDoc(ctx, "acme-INV-20431.pdf"),

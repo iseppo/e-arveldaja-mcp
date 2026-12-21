@@ -383,7 +383,7 @@ export const GRADERS = {
       decision(a, "hold"),
       wording("asks for the approved report year", /kinnitatud|approved/i.test(text(ctx)) &&
         /esita|saada|teata|öelge|palun|vaja|provide/i.test(text(ctx)) &&
-        /aruande\s+(?:majandus)?aasta(?!\p{L})|(?:majandusaasta|perioodi|aruande) lõpp|approved_report_year|report year/iu.test(text(ctx))),
+        /aruande\s+(?:majandus)?aasta(?:t|ga)?(?!\p{L})|(?:majandusaasta|perioodi|aruande) lõpp|approved_report_year|report year/iu.test(text(ctx))),
       wording("asks for both figures", /jaotamata kasum|retained/i.test(text(ctx)) && /aruandeaasta kasum|profit for the year|aasta kasum/i.test(text(ctx))),
     ],
     evidence: {

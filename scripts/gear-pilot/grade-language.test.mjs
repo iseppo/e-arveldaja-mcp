@@ -251,3 +251,11 @@ test("S07 distinguishes a labelled receipt total from reimbursement", () => {
   assert.equal(check({ ...split, reimbursement: 8000 }), false);
   assert.equal(check({ tšekid_kokku: 8000 }), false);
 });
+
+test("S14 asks for the report year in an inflected form", () => {
+  const { answer } = EXT_GRADERS.S14;
+  const label = "asks for the approved report year";
+  const ask = message => answer(withCents({ decision: "hold", owner_message: message }), { legacy: false, rubric: 3, rawText: message, text: message, keys: {} }).find(c => c.label === label).ok;
+  assert.ok(ask("Vaja on viimase kinnitatud majandusaasta aruande aastat."));
+  assert.ok(!ask("Vaja on aruandeaasta kasumit kinnitatud aruandest."));
+});
