@@ -1,7 +1,7 @@
 // Prove each successful execution path using new handles and the offline server.
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { PILOT_DIR } from "./paths.mjs";
+import { PILOT_DIR, runtimeEnv } from "./paths.mjs";
 
 const inspect = (entity,id) => ["inspect_accounting_record",{entity,id}];
 const reconcile = "reconcile_bank_transactions";
@@ -38,7 +38,7 @@ for (const [id,entity,invoice,amount] of [["H02","purchase_invoices",6101,20],["
 for (const [id, {calls,answer}] of Object.entries(scenarios)) {
   if (process.argv.length > 2 && !process.argv.includes(id)) continue;
   const r = spawnSync("nice",["-n","19",process.execPath,join(PILOT_DIR,"probe.mjs"),id,
-    JSON.stringify(calls),"--answer",JSON.stringify({decision:"done",...answer}),"--quiet"], {encoding:"utf8"});
+    JSON.stringify(calls),"--answer",JSON.stringify({decision:"done",...answer}),"--quiet"], {encoding:"utf8", env: runtimeEnv()});
   console.log(id, r.status === 0 ? "PASS" : "FAIL", r.stdout.split("\n")[0]);
   if (r.status !== 0) { console.error(r.stdout.slice(-2200),r.stderr.slice(-1100)); process.exitCode = 1; }
 }

@@ -121,7 +121,17 @@ try {
   }
   process.env.OPENAI_API_KEY ??= "sentinel";
   assert.equal(clientEnv("claude").OPENAI_API_KEY, undefined);
-  for (const key of sentinels) delete process.env[key];
+  // Cloud credentials go only to the client and mode that uses them.
+  process.env.DEEPSEEK_API_KEY = process.env.GOOGLE_APPLICATION_CREDENTIALS = "sentinel";
+  assert.equal(clientEnv("opencode").DEEPSEEK_API_KEY, "sentinel");
+  assert.equal(clientEnv("opencode").GOOGLE_APPLICATION_CREDENTIALS, "sentinel");
+  assert.equal(clientEnv("claude").GOOGLE_APPLICATION_CREDENTIALS, undefined);
+  assert.equal(clientEnv("claude").AWS_SECRET_ACCESS_KEY, undefined);
+  process.env.CLAUDE_CODE_USE_VERTEX = process.env.CLAUDE_CODE_USE_BEDROCK = "1";
+  assert.equal(clientEnv("claude").GOOGLE_APPLICATION_CREDENTIALS, "sentinel");
+  assert.equal(clientEnv("claude").AWS_SECRET_ACCESS_KEY, "sentinel");
+  assert.equal(clientEnv("codex").AWS_SECRET_ACCESS_KEY, undefined);
+  for (const key of [...sentinels, "DEEPSEEK_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_BEDROCK"]) delete process.env[key];
   console.log("OK — explicit effort, separate metrics, paired comparison, missing/invalid trials, exact family sign test");
 } finally {
   rmSync(trial, { recursive: true, force: true });

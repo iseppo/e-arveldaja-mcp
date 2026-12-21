@@ -6,7 +6,7 @@ import { appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { launcherCommand } from "./paths.mjs";
+import { launcherCommand, runtimeEnv } from "./paths.mjs";
 
 const pageTool = "gear_ledger_page";
 export const neonGuide = "Kasuta ainult ledger MCP-d. Failide ja käskude asemel kutsu esmalt gear_ledger_page({key:'catalogue'}), juhiste jaoks key='instructions', enne iga uue tööriista kasutamist key='schema:<tööriista nimi>'. Loe iga vastuse kõik lehed sama key ja page numbriga.";
@@ -73,7 +73,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const trial = process.env.GEAR_PILOT_TRIAL;
   const channel = ledgerChannel(row => appendFileSync(join(trial, "delivery.jsonl"), JSON.stringify(row) + "\n"));
   const launcher = launcherCommand(trial);
-  const child = spawn(launcher.command, launcher.args, { stdio: ["pipe", "pipe", "inherit"], cwd: launcher.cwd });
+  const child = spawn(launcher.command, launcher.args, { stdio: ["pipe", "pipe", "inherit"], cwd: launcher.cwd, env: { ...runtimeEnv(), ...launcher.env } });
   const send = msg => process.stdout.write(JSON.stringify(msg) + "\n");
   const input = createInterface({ input: process.stdin });
   input.on("line", line => {

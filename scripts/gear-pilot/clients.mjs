@@ -34,7 +34,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { PILOT_DIR } from "./paths.mjs";
+import { PILOT_DIR, runtimeEnv } from "./paths.mjs";
 
 const readJsonl = file => existsSync(file)
   ? readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean)
@@ -42,10 +42,17 @@ const readJsonl = file => existsSync(file)
 
 // Model clients get plain runtime variables plus their own provider's settings,
 // never accounting, bank or broker credentials from the parent environment.
-const RUNTIME_ENV = /^(?:PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|LC_[A-Z_]+|TZ|TMPDIR|TERM|XDG_RUNTIME_DIR|(?:HTTPS?|NO|ALL)_PROXY|(?:https?|no|all)_proxy|SSL_CERT_(?:FILE|DIR)|NODE_EXTRA_CA_CERTS)$/;
-const PROVIDER_ENV = { claude: /^(?:ANTHROPIC_|CLAUDE_)/, codex: /^(?:OPENAI_|CODEX_)/, opencode: /^OPENCODE_/, agy: /^(?:GEMINI_|GOOGLE_|AGY_)/ };
-export const clientEnv = client => Object.fromEntries(Object.entries(process.env)
-  .filter(([key]) => RUNTIME_ENV.test(key) || PROVIDER_ENV[client].test(key)));
+// Cloud credentials are passed only to the client and mode that uses them.
+const GOOGLE_CLOUD = /^(?:GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT|GOOGLE_CLOUD_LOCATION|GOOGLE_VERTEX_(?:PROJECT|LOCATION)|GCP_PROJECT|GCLOUD_PROJECT|CLOUD_ML_REGION|VERTEX_REGION_[A-Z0-9_]+|ANTHROPIC_VERTEX_PROJECT_ID)$/;
+const AWS = /^AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|PROFILE|REGION|DEFAULT_REGION|BEARER_TOKEN_BEDROCK)$/;
+const PROVIDER_ENV = {
+  claude: key => /^(?:ANTHROPIC_|CLAUDE_)/.test(key)
+    || (!!process.env.CLAUDE_CODE_USE_VERTEX && GOOGLE_CLOUD.test(key)) || (!!process.env.CLAUDE_CODE_USE_BEDROCK && AWS.test(key)),
+  codex: key => /^(?:OPENAI_|CODEX_)/.test(key),
+  opencode: key => /^OPENCODE_/.test(key) || GOOGLE_CLOUD.test(key) || key === "DEEPSEEK_API_KEY",
+  agy: key => /^(?:GEMINI_|GOOGLE_|AGY_)/.test(key) || key === "DBUS_SESSION_BUS_ADDRESS",
+};
+export const clientEnv = client => runtimeEnv(PROVIDER_ENV[client]);
 
 // ------------------------------------------------------------------ claude
 

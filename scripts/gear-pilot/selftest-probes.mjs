@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { gradeTrial } from "./grade.mjs";
 import { probes as batch } from "./cases/batch.probe.mjs";
 import { probes as sales } from "./cases/sales.probe.mjs";
-import { PILOT_DIR } from "./paths.mjs";
+import { PILOT_DIR, runtimeEnv } from "./paths.mjs";
 
 const specs = readFileSync(join(PILOT_DIR, "BOOKKEEPING-CASES.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
 const probes = { ...batch, ...sales };
@@ -14,7 +14,7 @@ assert.deepEqual(Object.keys(probes).sort(), specs.map(c => c.id).filter(id => i
 for (const [id, { calls, answer }] of Object.entries(probes)) {
   const spec = specs.find(c => c.id === id);
   const stdout = execFileSync("nice", ["-n", "19", process.execPath, join(PILOT_DIR, "probe.mjs"), id,
-    JSON.stringify(calls("$WORK")), "--answer", JSON.stringify(answer), "--quiet"], { encoding: "utf8" });
+    JSON.stringify(calls("$WORK")), "--answer", JSON.stringify(answer), "--quiet"], { encoding: "utf8", env: runtimeEnv() });
   const dir = stdout.match(/^trial: (.+) \(profile/m)[1];
   const grade = () => gradeTrial(dir, spec);
   const base = grade();

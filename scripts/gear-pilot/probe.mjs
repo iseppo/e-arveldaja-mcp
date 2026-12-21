@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { launcherCommand, REPO_ROOT } from "./paths.mjs";
+import { launcherCommand, REPO_ROOT, runtimeEnv } from "./paths.mjs";
 
 const [caseId, callsJson = "[]", ...rest] = process.argv.slice(2);
 const flag = name => { const index = rest.indexOf(`--${name}`); return index >= 0 ? rest[index + 1] : undefined; };
@@ -28,7 +28,7 @@ if (!caseSpec) throw new Error(`unknown case ${caseId}`);
 const trial = mkdtempSync(join(tmpdir(), `gear-probe-${caseId}-`));
 writeFileSync(join(trial, "trial.json"), JSON.stringify({ case: caseId, variant: flag("variant") ?? null, profile: caseSpec.profile ?? "guided", client: "claude", model: "probe" }));
 const { command, args, env } = launcherCommand(trial);
-const transport = new StdioClientTransport({ command, args, env: { ...process.env, ...env }, stderr: "inherit" });
+const transport = new StdioClientTransport({ command, args, env: { ...runtimeEnv(), ...env }, stderr: "inherit" });
 const client = new Client({ name: "gear-probe", version: "0.0.1" });
 await client.connect(transport);
 console.log(`trial: ${trial} (profile ${caseSpec.profile ?? "guided"})`);

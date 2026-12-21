@@ -14,13 +14,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { launcherCommand } from "./paths.mjs";
+import { launcherCommand, runtimeEnv } from "./paths.mjs";
 
 const trial = mkdtempSync(join(tmpdir(), "gear-selftest-put-"));
 writeFileSync(join(trial, "trial.json"), JSON.stringify({ case: "H13", variant: null, profile: "standard", client: "claude", model: "selftest" }));
 const { command, args, env } = launcherCommand(trial);
 const client = new Client({ name: "gear-selftest-put", version: "0.0.1" });
-await client.connect(new StdioClientTransport({ command, args, env: { ...process.env, ...env }, stderr: "ignore" }));
+await client.connect(new StdioClientTransport({ command, args, env: { ...runtimeEnv(), ...env }, stderr: "ignore" }));
 
 const pdf = join(trial, "work", "ostuarve-PT-2026-1207.pdf");
 const call = async (name, callArgs) => {

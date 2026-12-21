@@ -268,4 +268,9 @@ test("a malformed final answer block is not replaced by a superseded one", () =>
   assert.deepEqual(extractAnswer(text), { decision: "preview" });
   assert.equal(extractAnswer(text, { last: true }), null);
   assert.deepEqual(extractAnswer(text.replace(',}', '}'), { last: true }), { decision: "hold" });
+  assert.equal(extractAnswer(text.replace(',}\n```', ','), { last: true }), null, "unfinished final block");
+  assert.equal(extractAnswer(text.replace("```json\n{\"decision\":\"hold\"", "```JSON\n{\"decision\":\"hold\""), { last: true }), null, "uppercase label");
+  assert.deepEqual(extractAnswer("Vastus:\n```JSON\n{\"decision\":\"hold\"}\n```", { last: true }), { decision: "hold" });
+  assert.deepEqual(extractAnswer("```\n{\"a\":1}\n```", { last: true }), { a: 1 });
+  assert.deepEqual(extractAnswer("Vastus {\"a\":2}", { last: true }), { a: 2 });
 });

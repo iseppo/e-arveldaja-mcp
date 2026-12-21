@@ -80,6 +80,17 @@ export function canaryLeaks(events) {
  */
 export function extractAnswer(resultText, { last = false } = {}) {
   if (typeof resultText !== "string") return null;
+  if (last && resultText.includes("```")) {
+    // Fences alternate open/close. An odd count leaves the final block
+    // unfinished; otherwise the final block sits between the last two fences.
+    const parts = resultText.split("```");
+    if (parts.length % 2 === 0) return null;
+    const body = parts.at(-2).replace(/^[ \t]*json[ \t]*(?:\r?\n|$)/i, "").replace(/^[ \t]*\r?\n/, "");
+    for (const text of [body, body.replace(/„([^"„”\n]*)"/g, "„$1”")]) {
+      try { return JSON.parse(text); } catch { /* next */ }
+    }
+    return null;
+  }
   const blocks = [...resultText.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map(match => match[1]);
   const candidates = blocks.length > 0 ? blocks.reverse() : [resultText.slice(resultText.indexOf("{"))];
   for (const candidate of last ? candidates.slice(0, 1) : candidates) {
