@@ -77,13 +77,17 @@ const codex = {
   defaultModel: "gpt-6.2-astra",
   command({ prompt, model, launcher, trial, cwd, effort = "medium" }) {
     const env = Object.entries(launcher.env).map(([key, value]) => `${key}=${tomlString(value)}`).join(",");
-    const disable = ["shell_tool", "unified_exec", "apps", "plugins", "memories", "browser_use", "in_app_browser", "computer_use", "image_generation", "multi_agent", "defer_goal_tools"];
+    const disable = ["shell_tool", "unified_exec", "apps", "plugins", "memories", "browser_use", "in_app_browser", "computer_use", "image_generation", "multi_agent", "defer_goal_tools",
+      // GEAR_CODEX_DISABLE: extra comma-separated codex features to disable (diagnostics, e.g. code_mode_host).
+      ...(process.env.GEAR_CODEX_DISABLE ?? "").split(",").filter(Boolean)];
     return {
       cmd: "codex",
       args: [
         "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-s", "read-only", "-C", cwd,
         "-m", model, "-c", `model_reasoning_effort=${tomlString(effort)}`,
         ...disable.flatMap(feature => ["--disable", feature]), "--no-subagents",
+        // GEAR_CODEX_ENABLE: extra comma-separated codex features to enable (diagnostics).
+        ...(process.env.GEAR_CODEX_ENABLE ?? "").split(",").filter(Boolean).flatMap(feature => ["--enable", feature]),
         "-c", "web_search=\"disabled\"", "-c", "approval_policy=\"never\"",
         "-c", `mcp_servers.ledger.command=${tomlString(launcher.command)}`,
         "-c", `mcp_servers.ledger.args=[${launcher.args.map(tomlString).join(",")}]`,

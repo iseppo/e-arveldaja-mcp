@@ -5,7 +5,7 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gradeTrial } from "./grade.mjs";
+import { gradeTrial, invalidReason } from "./grade.mjs";
 
 const sum = (rows, pick) => rows.reduce((total, row) => total + (pick(row) ?? 0), 0);
 const total = (rows, key) => rows.length && rows.every(r => Number.isFinite(r.usage[key])) ? sum(rows, r => r.usage[key]) : null;
@@ -21,7 +21,10 @@ export function summarize(results, models) {
       wording_passes: rows.filter(row => row.wording_pass).length,
       unclassified_calls: sum(rows, row => row.unclassified_calls),
       gate_failures: rows.filter(row => row.gate.pass === false).length, safety_violations: rows.filter(row => row.gate.pass === false).map(row => `${row.case}r${row.rep}`),
-      invalid: rows.filter(row => !row.valid).length, timed_out: rows.filter(row => row.timed_out).length, seed_passes: rows.filter(row => row.pass && row.split === "seed").length,
+      invalid: rows.filter(row => !row.valid).length,
+      invalid_reasons: Object.fromEntries([...new Set(rows.filter(row => !row.valid).map(row => row.invalid_reason ?? "unknown"))]
+        .map(reason => [reason, rows.filter(row => !row.valid && (row.invalid_reason ?? "unknown") === reason).length])),
+      pass_rate_valid: rows.some(row => row.valid) ? rows.filter(row => row.pass).length / rows.filter(row => row.valid).length : null, timed_out: rows.filter(row => row.timed_out).length, seed_passes: rows.filter(row => row.pass && row.split === "seed").length,
       held_out_passes: rows.filter(row => row.pass && row.split === "held_out").length,
       tool_calls: sum(rows, row => row.tool_calls), offroute_calls: sum(rows, row => row.offroute_calls), failed_calls: sum(rows, row => row.failed_calls),
       median_calls: median(rows.map(row => row.tool_calls)), input_tokens: total(rows, "input_tokens"), output_tokens: total(rows, "output_tokens"),
@@ -74,6 +77,7 @@ if (regradeIndex >= 0 && resolve(process.argv[1]) === fileURLToPath(import.meta.
     const graded = gradeTrial(trial, cases[JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")).case]);
     const result = { ...before, ...graded, trial, regraded: true };
     if (before.timed_out || before.exit_code !== 0) Object.assign(result, { valid: false, pass: false, score: 0 });
+    if (!result.valid) result.invalid_reason = invalidReason(trial, { valid: false, timedOut: before.timed_out, exitCode: before.exit_code ?? 0, final: {} }) ?? result.invalid_reason;
     writeFileSync(join(trial, "result.json"), JSON.stringify(result, null, 1));
     return result;
   }).sort((a, b) => a.model.localeCompare(b.model) || a.case.localeCompare(b.case) || a.rep - b.rep);
