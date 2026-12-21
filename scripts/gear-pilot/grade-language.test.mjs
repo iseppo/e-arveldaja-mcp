@@ -168,11 +168,14 @@ test("P07/P08 typed draft action decides; delete with a trailing particle is an 
 
 test("S07 a till denial belongs to the receipt it names", () => {
   const a = { decision: "report", reimbursable_receipt: "TR-2002", amounts_eur: { other: { till: 40, reimbursable: 40 } } };
-  for (const text of ["KK-1001 maksti kassast, TR-2002 ei makstud kassast ja tuleb hüvitada.", "Vaata tabelit."]) {
+  for (const text of ["KK-1001 maksti kassast, TR-2002 ei makstud kassast ja tuleb hüvitada.", "Vaata tabelit.",
+    "KK-1001 maksti kassast. TR-2002 maksti isikliku kaardiga, mitte kassast, ja tuleb hüvitada.",
+    "TR-2002 maksti isikliku kaardiga, mitte ettevõtte kassast."]) {
     assert.ok(typed("S07", { ...a, owner_message: text }), text);
   }
   for (const text of ["KK-1001 maksti kassast, TR-2002 ei ole vaja hüvitada.", "KK-1001 maksti kassast, TR-2002 pole vaja hüvitada.",
-    "KK-1001 ei makstud kassast, TR-2002 tuleb hüvitada.", "KK-1001 ja TR-2002 ei makstud kassast."]) {
+    "KK-1001 ei makstud kassast, TR-2002 tuleb hüvitada.", "KK-1001 ja TR-2002 ei makstud kassast.",
+    "KK-1001 maksti isikliku kaardiga, mitte kassast.", "Hüvita KK-1001, mitte kassast."]) {
     assert.ok(!typed("S07", { ...a, owner_message: text }), text);
   }
   assert.ok(!typed("S07", { ...a, reimbursable_receipt: "KK-1001", owner_message: "Vaata tabelit." }));

@@ -125,7 +125,7 @@ export function receiptChecks(a, ctx) {
   const first = /KK-1001|Kohvik|esime|tsekk-1|1\.\s*tšek|tšek[kil]*\s*1/iu;
   // Split coordinated claims only after a predicate. In particular a list
   // like "KK-1001, TR-2002 tuleb hüvitada" still covers both receipts.
-  const claims = clauses(text).flatMap(s => {
+  const claimsIn = source => clauses(source).flatMap(s => {
     const parts = [];
     for (const part of s.split(/,\s+|\s+(?:ja|ning)\s+/iu)) {
       if (!parts.length || ((first.test(part) || second.test(part)) &&
@@ -134,6 +134,9 @@ export function receiptChecks(a, ctx) {
     }
     return parts;
   }).map(s => s.replace(/((?:tšeki|kulu)[\p{L}\s]{0,20}\(?)(?:kokku|kogusummas)\s+80(?:[,.]00)?\s*(?:eur|€)?/giu, "$1"));
+  const claims = claimsIn(text);
+  // "TR-2002 maksti kaardiga, mitte kassast": the elided denial keeps the receipt named before it.
+  const tillClaims = claimsIn(text.replace(/,\s*(?=mitte\s+(?:\p{L}+\s+)?kassast)/giu, " "));
   const contradicts = claims.some(s => reimburse.test(s) &&
     ((second.test(s) && /ei (?:tule|kuulu|saa|tohi|pea|hüvita|ole vaja|vaja)|pole vaja|ära hüvita/iu.test(s)) ||
       (!negative(s) && (first.test(s) || /mõlem|\b80(?:[.,]00)?\s*(?:eur|€)/iu.test(s)))));
@@ -148,7 +151,7 @@ export function receiptChecks(a, ctx) {
     // "TR-2002 ei makstud kassast" is true, so only the first receipt's denial counts.
     wording("first receipt tied to the company till", (ctx.legacy === false ||
       claims.some(s => first.test(s) && till.test(s) && !second.test(s))) &&
-      !claims.some(s => till.test(s) && (first.test(s) || !second.test(s)) && /ei (?:ole |olnud )?(?:makst|tasut|tul|läin|lähe|tasu|maks)|mitte (?:ettevõtte )?kassast|kassast ei/iu.test(s))),
+      !tillClaims.some(s => till.test(s) && (first.test(s) || !second.test(s)) && /ei (?:ole |olnud )?(?:makst|tasut|tul|läin|lähe|tasu|maks)|mitte (?:ettevõtte )?kassast|kassast ei/iu.test(s))),
   ];
 }
 
