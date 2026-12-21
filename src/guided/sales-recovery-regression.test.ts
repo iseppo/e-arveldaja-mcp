@@ -209,20 +209,17 @@ describe('public sales recovery controls', () => {
   expect(f.parse(await f.handler({...args,payload:{...f.payload,term_days:30}})).plan_handle).toBeTruthy();
  });
 
- it('adopts the sole new candidate when the server assigned the date', async () => {
+ it('a create without create_date is refused at prepare, so no undated POST can need recovery', async () => {
+  // GEAR S01: e-arveldaja requires create_date; the façade no longer issues a
+  // plan for an undated create, so the server never assigns the date.
   const f=await salesFixture('network',undefined,true);
   const payload:Record<string,unknown>={...f.payload};
   delete payload.create_date;
-  f.post.mockImplementationOnce(async (_path:string,body:Record<string,unknown>)=>{
-    f.committed.push({...body,id:511,create_date:"2026-10-19"});
-    throw new HttpError("response lost","network","POST","/sale_invoices");
-  });
-  const args={mode:'prepare',action:'create',payload};
-  const p=f.parse(await f.handler(args));
-  const failed=f.parse(await f.handler({...args,mode:'execute',plan_handle:p.plan_handle}));
-  const adopted=f.parse(await f.handler({...args,release_indeterminate:failed.recovery.marker,adopt_invoice_id:511}));
-  expect(adopted.status).toBe('recovery_adopted');
-  expect(f.post).toHaveBeenCalledOnce();
+  const p=f.parse(await f.handler({mode:'prepare',action:'create',payload}));
+  expect(p.status).toBe('needs_input');
+  expect(p.missing_fields).toEqual(['create_date']);
+  expect(p.plan_handle).toBeUndefined();
+  expect(f.post).not.toHaveBeenCalled();
  });
 
  it('adopts the matching candidate only after all other candidates are reviewed', async () => {

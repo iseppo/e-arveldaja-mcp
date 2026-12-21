@@ -11,6 +11,7 @@ import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtim
 import { createSaleInvoiceOperations } from "../sales/invoice-operations.js";
 import { revokeSaleReviews } from "../sales/invoice-review.js";
 import { failureResponsePayload } from "../operation-outcome.js";
+import { describeSaleInvoicePayloadProblems, saleInvoicePayloadProblems, SALE_INVOICE_REQUIRED_CREATE_FIELDS } from "../sales/invoice-payload-fields.js";
 import { type SaleInvoiceBankRefChange, type SaleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
 import type {
   SaleInvoiceMutationAction,
@@ -116,7 +117,7 @@ export function registerManageSaleInvoiceTool(
       unrelated_invoice_ids: z.array(z.number().int().positive()).min(1).optional().describe("With release_indeterminate only. After owner verification, list every other candidate ID known to be unrelated. No invoice or plan is created."),
       adopt_invoice_id: z.number().int().positive().optional().describe("With release_indeterminate, acknowledge the matching invoice after owner verification. No invoice or plan is created."),
       release_indeterminate: z.string().optional().describe("prepare create only: unless adopting, explicitly release an uncertain-create marker after the owner checks no invoice exists and the earlier POST can no longer complete. No plan is issued. Omit payload to reconcile a recurring clone or a late match after release."),
-      payload: jsonObjectInput.optional().describe("create/update fields (items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."),
+      payload: jsonObjectInput.optional().describe("create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."),
       view: z.enum(["brief", "full"]).optional().describe("read=list: brief (default) or full."),
       page: z.number().int().positive().optional().describe("read=list: page number."),
       date_from: z.string().optional().describe("read=list: revenue date on/after (YYYY-MM-DD)."),
@@ -171,6 +172,26 @@ export function registerManageSaleInvoiceTool(
       const payload = args.payload !== undefined ? parseJsonObject(args.payload, "payload") : undefined;
 
       if (mode === "prepare") {
+        // Refuse guessed keys and missing required dates before any plan is
+        // issued (GEAR S01): they used to be bound into a ready_for_approval
+        // plan that e-arveldaja then rejected with 409 at execute.
+        const problems = (action === "create" || action === "update") && payload !== undefined
+          ? saleInvoicePayloadProblems(action, payload) : undefined;
+        if (problems) {
+          return textResult({
+            status: "needs_input",
+            mode: "prepare",
+            action,
+            category: "sale_invoice_payload_invalid",
+            error: describeSaleInvoicePayloadProblems(problems),
+            ...(problems.missing_fields.length ? { missing_fields: problems.missing_fields } : {}),
+            ...(problems.unknown_fields.length ? { unknown_fields: problems.unknown_fields } : {}),
+            ...(problems.invalid_fields.length ? { invalid_fields: problems.invalid_fields } : {}),
+            ...(action === "create" ? { required_fields: SALE_INVOICE_REQUIRED_CREATE_FIELDS } : {}),
+            next_step: `Correct the payload and call manage_sale_invoice mode='prepare' action='${action}' again. No plan was issued.`,
+            mutation_occurred: false,
+          }, true);
+        }
         const outcome = await operations.run({ mode: "prepare", action, ...(args.id !== undefined ? { id: args.id } : {}), ...(payload !== undefined ? { payload } : {}), ...(args.release_indeterminate !== undefined ? { releaseIndeterminate: args.release_indeterminate, adoptInvoiceId: args.adopt_invoice_id, unrelatedInvoiceIds: args.unrelated_invoice_ids } : {}) });
         if (!outcome.ok) return textResult(failureResponsePayload(outcome.error), true);
         if (outcome.value.mode === "recovery" && outcome.value.status === "adopted") return textResult({ status: "recovery_adopted", invoice_id: outcome.value.adoptedId, mutation_occurred: false, next_step: "Use this invoice. Do not retry the create." });

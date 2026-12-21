@@ -46,6 +46,8 @@ function setup(api: ApiContext): Handler {
   return server.registerTool.mock.calls.find(([n]: [string]) => n === "manage_sale_invoice")![2] as Handler;
 }
 const parse = (r: { content: Array<{ text: string }> }) => parseMcpResponse(r.content[0]!.text) as any;
+/** The dates and term e-arveldaja requires on a sale-invoice create. */
+const DATES = { create_date: "2026-11-30", journal_date: "2026-11-30", term_days: 14 };
 
 describe("manage_sale_invoice façade", () => {
   it("read mode renders sandboxed client names and surfaces no delegated tool name", async () => {
@@ -141,7 +143,7 @@ describe("manage_sale_invoice façade", () => {
       const create = vi.fn().mockResolvedValue({ created_object_id: 500 });
       const clientCreate = vi.fn().mockResolvedValue({ created_object_id: 77 });
       const handler = setup(makeApi({ create }, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate, get: vi.fn().mockResolvedValue({ id: 77, name: "New Buyer OÜ" }) }));
-      const payload = { client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
+      const payload = { ...DATES, client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
       const prepared = parse(await handler({ mode: "prepare", action: "create", payload }));
       expect(prepared.status).toBe("ready_for_approval");
       expect(clientCreate).not.toHaveBeenCalled();
@@ -160,7 +162,7 @@ describe("manage_sale_invoice façade", () => {
     const create = vi.fn();
     const clientCreate = vi.fn();
     const handler = setup(makeApi({ create }, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate }));
-    const result = await handler({ mode: "prepare", action: "create", payload: { client: { name: "Fresh Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
+    const result = await handler({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Fresh Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     const prepared = parse(result);
     expect(prepared.projection.client_resolution).toBe("would_create");
     expect(clientCreate).not.toHaveBeenCalled();
@@ -173,7 +175,7 @@ describe("manage_sale_invoice façade", () => {
     const create = vi.fn();
     const clientCreate = vi.fn();
     const handler = setup(makeApi({ create }, { listAll: vi.fn().mockResolvedValue([{ id: 50, name: "Twin OÜ", code: "10000000", is_deleted: false }]), create: clientCreate }));
-    const payload = { client: { name: "Twin OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
+    const payload = { ...DATES, client: { name: "Twin OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
     const prepared = parse(await handler({ mode: "prepare", action: "create", payload }));
     const executed = await handler({ mode: "execute", action: "create", plan_handle: prepared.plan_handle, payload });
     expect(executed.isError).toBe(true);
@@ -276,5 +278,85 @@ describe("manage_sale_invoice update refused before the write", () => {
     const confirmed = await handler({ mode: "execute", action: "confirm", id: 5, plan_handle: fresh.plan_handle });
     expect(confirmed.isError).toBeUndefined();
     expect(confirm).toHaveBeenCalledExactlyOnceWith(5, { beforeSend: expect.any(Function) });
+  });
+});
+
+describe("manage_sale_invoice prepare payload fields (GEAR S01)", () => {
+  const items = [{ products_id: 501, custom_title: "Konsultatsioonitund", amount: 1, unit_net_price: 100, vat_rate: 24 }];
+
+  it("refuses guessed date keys as unknown fields, names the real keys and issues no plan", async () => {
+    const create = vi.fn();
+    const handler = setup(makeApi({ create }));
+    const result = await handler({ mode: "prepare", action: "create", payload: { clients_id: 82, invoice_date: "2026-12-20", date: "2026-12-20", due_date: "2027-01-03", items } });
+    const body = parse(result);
+    expect(result.isError).toBe(true);
+    expect(body.status).toBe("needs_input");
+    expect(body.status).not.toBe("ready_for_approval");
+    expect(body.plan_handle).toBeUndefined();
+    expect(body.mutation_occurred).toBe(false);
+    expect(body.unknown_fields).toEqual([
+      { field: "invoice_date", use: "create_date" },
+      { field: "date", use: "create_date" },
+      { field: "due_date", use: "term_days (14 days from the invoice date)" },
+    ]);
+    expect(body.missing_fields).toEqual(["create_date", "journal_date", "term_days"]);
+    expect(body.error).toContain("invoice_date (use create_date)");
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("flags an unknown field even when the required dates are present", async () => {
+    const handler = setup(makeApi());
+    const body = parse(await handler({ mode: "prepare", action: "create", payload: { clients_id: 82, ...DATES, invoice_number: "X-1", items } }));
+    expect(body.status).toBe("needs_input");
+    expect(body.unknown_fields).toEqual([{ field: "invoice_number" }]);
+    expect(body.missing_fields).toBeUndefined();
+  });
+
+  it("a create missing a required date is not ready and names the missing field", async () => {
+    const handler = setup(makeApi());
+    const body = parse(await handler({ mode: "prepare", action: "create", payload: { clients_id: 82, create_date: "2026-12-20", term_days: 14, items } }));
+    expect(body.status).toBe("needs_input");
+    expect(body.missing_fields).toEqual(["journal_date"]);
+    expect(body.required_fields.journal_date).toContain("turnover date");
+    expect(body.error).toContain("journal_date");
+    expect(body.plan_handle).toBeUndefined();
+  });
+
+  it("accepts live API fields the SaleInvoice type lacks (openapi 2026-12-19)", async () => {
+    const handler = setup(makeApi());
+    const body = parse(await handler({ mode: "prepare", action: "create", payload: { clients_id: 82, ...DATES, triangulation_seller_invoice_vat_no: "DE123456789", items } }));
+    expect(body.status).toBe("ready_for_approval");
+    expect(body.unknown_fields).toBeUndefined();
+  });
+
+  it("a malformed date or term is reported as invalid, not missing", async () => {
+    const handler = setup(makeApi());
+    const body = parse(await handler({ mode: "prepare", action: "create", payload: { clients_id: 82, create_date: "20.12.2026", journal_date: "2026-12-20", term_days: "two weeks", items } }));
+    expect(body.status).toBe("needs_input");
+    expect(body.invalid_fields.map((f: { field: string }) => f.field)).toEqual(["create_date", "term_days"]);
+    expect(body.missing_fields).toBeUndefined();
+  });
+
+  it("an update with a guessed key is refused; a known field still prepares", async () => {
+    const handler = setup(makeApi());
+    const refused = parse(await handler({ mode: "prepare", action: "update", id: 5, payload: { due_date: "2027-01-03" } }));
+    expect(refused.status).toBe("needs_input");
+    expect(refused.unknown_fields).toEqual([{ field: "due_date", use: "term_days" }]);
+    expect(refused.missing_fields).toBeUndefined();
+    const ready = parse(await handler({ mode: "prepare", action: "update", id: 5, payload: { term_days: 30 } }));
+    expect(ready.status).toBe("ready_for_approval");
+  });
+
+  it("the correct payload is still ready_for_approval and executes unchanged", async () => {
+    const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });
+    const handler = setup(makeApi({ create }));
+    const payload = { clients_id: 82, create_date: "2026-12-20", journal_date: "2026-12-20", term_days: 14, cl_currencies_id: "EUR", items };
+    const prepared = parse(await handler({ mode: "prepare", action: "create", payload }));
+    expect(prepared.status).toBe("ready_for_approval");
+    expect(typeof prepared.plan_handle).toBe("string");
+    const executed = parse(await handler({ mode: "execute", action: "create", plan_handle: prepared.plan_handle, payload }));
+    expect(executed.mutation_occurred).toBe(true);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0]![0]).toMatchObject({ create_date: "2026-12-20", journal_date: "2026-12-20", term_days: 14 });
   });
 });
