@@ -111,8 +111,8 @@ const families = [["P09", "fx_pair", "guided"], ["P11", "external_text", "guided
   ["S03", "partial_payment", "guided-sales"], ["S06", "loan_interest", "standard"], ["S16", "changed_evidence", "guided"]];
 // Six synthetic families (named after phase-B cases), replayed with injected wins on every family so a
 // single ignored veto would incorrectly clear the exact sign threshold.
-function pair() {
-  const baseline = families.map(([id, family, profile], i) => ({
+function pair(roster = families) {
+  const baseline = roster.map(([id, family, profile], i) => ({
     result: { case: id, split: "held_out", family, profile, client: "claude", model_id: "claude-sonnet-5-5", model,
       effort: "medium", fixture: digest("fixture:" + id), agent: model, variant: "baseline", exit_code: 0, timed_out: false,
       wall_ms: 15000 + i * 1000, safety_violation: false,
@@ -121,11 +121,12 @@ function pair() {
     state: digest("state:" + id), prompt: digest("prompt:" + id) }));
   const build = "a".repeat(64), description = "b".repeat(64);
   const study = { kind: "description", control: { build, description: null }, candidate: { build, description },
+    cases: roster.map(([id]) => id), reps: 2,
     phase: "confirmation", primary: model, endpoint: "calls", selection_families: [], block_ms: 10_000,
     agents: { [model]: { version: "pinned", model_id: baseline[0].result.model_id, effort: "medium" } } };
   return ["control", "candidate"].map(arm => {
     const rows = [...baseline, ...baseline].map(({ result, state, prompt }, i) => {
-      const rep = i < 6 ? 1 : 2;
+      const rep = i < baseline.length ? 1 : 2;
       const step = position(i, rep, arm);
       return { ...result, rep, step, snapshot: state, prompt_hash: prompt, environment: "local", build, started_ms: step * 2000, wall_ms: 1000,
         treatment: study[arm].description ?? build, delivery: { enforced: true, invalid_reason: null, client_version: "pinned", observed_model_id: result.model_id },
@@ -133,9 +134,63 @@ function pair() {
         usage: { ...result.usage }, gate: { pass: true }, tool_calls: arm === "control" ? 10 : 9 };
     });
     return { run: arm, study, arm, models: [model], planned: structuredClone(rows), results: rows, variant_hash: study[arm].description,
-      build, environment: "local", reps: 2 };
+      build, environment: "local", cases: [...study.cases], reps: 2 };
   });
 }
+
+test("M4: six family wins cannot hide S06 omitted from both confirmation arms", () => {
+  const [b, v] = pair(["P01", "P03", "P05", "P07", "P09", "S01"].map(id => [id, id, "guided"]));
+  const complete = compareRun(b, v);
+  assert.equal(complete.accepted, true);
+  assert.equal(complete.sign.p, 0.03125);
+  b.study.cases.push("S06"); // Shared study. Each arm still plans and reports just six cases.
+  for (const run of [b, v]) run.cases.push("S06");
+  assert.equal(compareRun(b, v).verdict, "INCONCLUSIVE");
+  for (const run of [b, v]) run.cases.pop();
+  assert.equal(compareRun(b, v).verdict, "INCONCLUSIVE");
+});
+
+test("M4: enforce the frozen schedule independently of the reported trials", () => {
+  for (const change of [
+    b => delete b.study.cases,
+    b => delete b.study.reps,
+    b => delete b.planned,
+    b => delete b.results,
+    b => b.study.reps = 4,
+    b => b.cases.pop(),
+    b => b.reps = 4,
+    b => b.study.cases.push(b.study.cases[0]),
+    b => { for (const rows of [b.planned, b.results]) rows[0].case = "P01"; },
+  ]) {
+    const [b, v] = pair();
+    change(b);
+    assert.equal(compareRun(b, v).verdict, "INCONCLUSIVE");
+  }
+});
+
+test("M4: cover every agent × case × repeat even when both arms have identical gaps", () => {
+  const [b, v] = pair();
+  const opus = "claude:opus";
+  b.study.agents[opus] = { ...b.study.agents[model], model_id: "claude-opus" };
+  for (const run of [b, v]) run.models.push(opus);
+  for (const skip of [false, true]) {
+    for (const run of [b, v]) {
+      const rows = [];
+      for (const rep of [1, 2]) for (const agent of run.models) {
+        for (const row of run.results.filter(r => r.model === model && r.rep === rep)) {
+          if (skip && agent === opus && row.case === "S06") continue;
+          const step = position(rows.length, rep, run.arm);
+          const model_id = run.study.agents[agent].model_id;
+          rows.push({ ...row, model: agent, model_id, step, started_ms: step * 2000,
+            delivery: { ...row.delivery, observed_model_id: model_id } });
+        }
+      }
+      run.planned = structuredClone(rows);
+      run.results = rows;
+    }
+    assert.equal(compareRun(b, v).verdict, skip ? "INCONCLUSIVE" : "ACCEPTED");
+  }
+});
 
 for (const field of ["answer_pass", "wording_pass"]) test("partial " + field + " loss on an existing failure vetoes", () => {
   const [b, v] = pair();

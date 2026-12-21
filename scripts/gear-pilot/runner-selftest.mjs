@@ -53,7 +53,7 @@ try {
     const build = "a".repeat(64), description = "b".repeat(64);
     const study = { kind: "description", control: { build, description: null }, candidate: { build, description },
       phase: "confirmation", primary: model, endpoint, agents: { [model]: { version: "v1", model_id: "sonnet-build", effort: "medium" } },
-      selection_families: [], block_ms: 10_000 };
+      cases: Array.from({ length: 6 }, (_, i) => "X" + i), reps: 2, selection_families: [], block_ms: 10_000 };
     const planned = Array.from({ length: 12 }, (_, i) => ({
       model, effort: "medium", client: "claude", profile: "guided", fixture: "fixture-v2",
       case: "X" + (i % 6), family: "F" + (i % families), rep: i < 6 ? 1 : 2, step: position(i, i < 6 ? 1 : 2, side),

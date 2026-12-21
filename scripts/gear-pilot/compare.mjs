@@ -69,6 +69,9 @@ function signTest(pairs, endpoint) {
 }
 
 export function compareRun(base, variant, primary = base.study?.primary ?? base.models?.[0], endpoint = base.study?.endpoint ?? "pass") {
+  // A partial manifest may have no result array yet. Count that as zero
+  // attempts so the usual completeness checks report an inconclusive study.
+  [base, variant] = [base, variant].map(run => Array.isArray(run.results) ? run : { ...run, results: [] });
   const problems = [];
   const before = validate(base, "control", problems);
   const after = validate(variant, "candidate", problems);

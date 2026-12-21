@@ -23,7 +23,7 @@ import { launcherCommand, PILOT_DIR, REPO_ROOT } from "./paths.mjs";
 import { CLIENTS, parseAgent } from "./clients.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import { digest, neonGuide } from "./neon-channel.mjs";
-import { checkResume, exactAgents, identityMatches, missingUsage, planProblem, position } from "./study.mjs";
+import { checkResume, identityMatches, missingUsage, position, scheduleProblem } from "./study.mjs";
 
 const argv = process.argv.slice(2);
 const opt = (name, fallback) => { const index = argv.indexOf(`--${name}`); return index >= 0 ? argv[index + 1] : fallback; };
@@ -225,11 +225,11 @@ const meta = { run: runName, variant: variantName, variant_file: variantFile, st
   variant_hash: variantHash, environment, build, study, arm,
   models: agents.map(a => a.label), reps, cases: cases.map(row => row.id), contract: CONTRACT, planned };
 if (study) {
-  const issue = planProblem(study);
+  const issue = scheduleProblem(meta, arm);
   if (issue) throw new Error(issue);
   if (!["control", "candidate"].includes(arm) || study[arm].build !== build || study[arm].description !== variantHash ||
-      reps % 2 || !exactAgents(study, meta.models) || !meta.models.includes(study.primary) || agents.some(a => !study.agents?.[a.label]?.version ||
-        !study.agents[a.label].model_id || a.effort !== study.agents[a.label].effort)) throw new Error("study identity or repeats mismatch");
+      agents.some(a => !study.agents?.[a.label]?.version ||
+        !study.agents[a.label].model_id || a.effort !== study.agents[a.label].effort)) throw new Error("study identity mismatch");
   if (study.phase === "confirmation" && agents.some(a => a.client !== "claude")) throw new Error("confirmation requires observed CLI version and model ID");
   if (study.phase === "confirmation" && cases.some(c => study.selection_families.includes(c.family))) throw new Error("exposed family");
   if (!argv.includes("--plan-only") && !planned.some(p => p.step === step)) throw new Error("select this arm's --step from --plan-only");

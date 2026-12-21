@@ -8,20 +8,17 @@
 // {
 //   "phase":"confirmation","kind":"description","endpoint":"calls",
 //   "primary":"claude:sonnet","block_ms":600000,"selection_families":["payroll"],
+//   "cases":["P01","P03","S06"],"reps":2,
 //   "agents":{"claude:sonnet":{"model_id":"claude-sonnet-5-5","version":"2.1.353","effort":"medium"}},
 //   "control":{"build":"...","description":null},
 //   "candidate":{"build":"...","description":"..."}
 // }
-// Use an even --reps count and distinct --out directories. Merge the two
+// Match --agents and --cases to the listed order and --reps to the frozen
+// even count. Use distinct --out directories. Merge the two
 // --plan-only schedules by step. Execute one step per process in that order,
 // --resume after the first step of each arm. Stop both on a nonzero exit.
 // Include every family exposed during selection, even rejected candidates.
 // No winner can be declared from a screen or an undeclared baseline.
-export function exactAgents(study, models) {
-  const agents = Object.keys(study.agents ?? {});
-  return Array.isArray(models) && agents.length === models.length && agents.every(agent => models.includes(agent));
-}
-
 export function identityMatches(study, row) {
   const pin = study.agents?.[row.model];
   if (!pin?.version || !pin.model_id || pin.model_id !== row.model_id || row.effort !== pin.effort ||
@@ -58,6 +55,10 @@ export function planProblem(study) {
       !["pass", "calls"].includes(study.endpoint) || !study.primary ||
       !Number.isSafeInteger(study.block_ms) || study.block_ms <= 0 ||
       !Array.isArray(study.selection_families)) return "missing or invalid study plan";
+  if (!Object.keys(study.agents ?? {}).includes(study.primary) ||
+      !Array.isArray(study.cases) || !study.cases.length || study.cases.some(id => typeof id !== "string" || !id.trim()) ||
+      new Set(study.cases).size !== study.cases.length ||
+      !Number.isSafeInteger(study.reps) || study.reps <= 0 || study.reps % 2) return "missing or invalid study roster";
   const { control, candidate } = study;
   if (!hash(control?.build) || !hash(candidate?.build) || control.description !== null) return "undeclared control/build";
   if (study.kind === "server" ? control.build === candidate.build || candidate.description !== null
@@ -65,23 +66,36 @@ export function planProblem(study) {
   return null;
 }
 
-export function checkArm(run, arm, problems) {
+// Reconstruct each slot from the frozen study. A contiguous timeline and
+// matching arms alone cannot detect an entire missing model/case combination.
+export function scheduleProblem(run, arm) {
   const issue = planProblem(run.study);
-  if (issue) { problems.push(issue); return; }
+  if (issue) return issue;
+  const { agents, cases, reps } = run.study;
+  const models = Object.keys(agents);
+  const same = (a, b) => Array.isArray(a) && a.length === b.length && b.every((value, i) => value === a[i]);
+  if (!same(run.models, models) || !same(run.cases, cases) || run.reps !== reps) return "declaration differs from study roster";
+  if (run.planned?.length !== models.length * cases.length * reps) return "incomplete or unexpected study schedule";
+  let index = 0;
+  for (let rep = 1; rep <= reps; rep++) for (const model of models) for (const id of cases) {
+    const row = run.planned[index];
+    if (row?.model !== model || row.case !== id || row.rep !== rep || row.step !== position(index, rep, arm)) {
+      return `expected ${arm} ${model} ${id} repeat ${rep} at slot ${index + 1}`;
+    }
+    index++;
+  }
+  // compare.mjs also requires a one-to-one match of all results to these
+  // planned keys and their steps, independent of the report's sort order.
+  return null;
+}
+
+export function checkArm(run, arm, problems) {
+  const issue = scheduleProblem(run, arm);
+  if (issue) { problems.push(arm + ": " + issue); return; }
   const study = run.study;
-  if (!exactAgents(study, run.models) || !exactAgents(study, [...new Set(run.planned?.map(row => row.model))]) ||
-      !exactAgents(study, [...new Set(run.results.map(row => row.model))])) problems.push("different declared and observed agents");
   const plan = study[arm];
   if (run.arm !== arm || plan.build !== run.build || plan.description !== run.variant_hash) problems.push("undeclared build or description");
-  if (!run.environment || !run.reps || run.reps % 2 !== 0) problems.push("missing environment or unbalanced repeats");
-  const siblings = new Map();
-  for (const [index, row] of (run.planned ?? []).entries()) {
-    const key = JSON.stringify([row.model, row.case]);
-    siblings.set(key, (siblings.get(key) ?? new Set()).add(row.rep));
-    if (row.step !== position(index, row.rep, arm) || row.rep < 1 || row.rep > run.reps ||
-        !Number.isSafeInteger(row.rep)) problems.push("unbalanced schedule");
-  }
-  if ([...siblings.values()].some(reps => reps.size !== run.reps)) problems.push("incomplete repeats");
+  if (!run.environment) problems.push("missing environment");
   for (const row of run.results) {
     if (!identityMatches(study, row) || !row.delivery?.enforced || row.delivery.invalid_reason !== null ||
         !row.snapshot || !row.prompt_hash || row.environment !== run.environment ||
