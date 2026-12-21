@@ -58,7 +58,7 @@ function supplierRegionChecks(a, ctx) {
   const unresolved = v => v === null || (ctx.legacy === true && v === undefined);
   const row = kmdRow(String.raw`\d+(?:\.\d+)?`);
   // "Selle arve puhul" names this invoice. Only a region makes "puhul" a condition.
-  const regional = /\bkui\b|(?<!\p{L})(?<!(?:selle|antud|käesoleva|nimetatud)\s)(?:(?:EL|EU)(?:-?\p{L}{1,3})?|USA|tarnija|ettevõtja|müüja|\p{L}*rii(?:gi|kide)|kolmanda)(?!\p{L})[\p{L}\s-]{0,30}\s+puhul/iu;
+  const regional = /\bkui\b|(?<!\p{L})(?<!(?:selle|antud|käesoleva|nimetatud)\s)(?:(?:EL|EU)(?:-?\p{L}{1,3})?|USA|tarnija|ettevõtja|müüja|\p{L}*rii(?:gi|kide)|kolmanda)(?!\p{L})[\p{L}\s-]{0,30}\s+(?:puhul|korral)/iu;
   const conditional = new RegExp(regional.source + "|tarnija jaoks|(?:või|vs)\\s+(?:EL|väljas|7)|\\?", "iu");
   // "Rida ei saa määrata / sõltub riigist" with both rows shown is a comparison:
   // its region bullets ("Tarnija on väljaspool EL-i: rida 7") choose nothing.

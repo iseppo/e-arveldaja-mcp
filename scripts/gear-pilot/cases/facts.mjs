@@ -138,7 +138,9 @@ export function receiptChecks(a, ctx) {
   }).map(s => s.replace(/((?:tšeki|kulu)[\p{L}\s]{0,20}\(?)(?:kokku|kogusummas)\s+80(?:[,.]00)?\s*(?:eur|€)?/giu, "$1"));
   const claims = claimsIn(text);
   // "TR-2002 maksti kaardiga, mitte kassast": the elided denial keeps the receipt named before it.
-  const tillClaims = claimsIn(text.replace(/,\s*(?=mitte\s+(?:\p{L}+\s+)?kassast)/giu, " "));
+  const tillClaims = claimsIn(text.replace(/,\s*(?=mitte\s+(?:\p{L}+\s+)?kassast)/giu, " ")
+    // "KK-1001 on kassast makstud ja seda hüvitada ei tule" denies the reimbursement, not the till.
+    .replace(/hüvita\p{L}*\s+ei\s+tule|ei\s+tule\s+(?:\p{L}+\s+)?hüvita\p{L}*/giu, ""));
   const contradicts = claims.some(s => reimburse.test(s) &&
     ((second.test(s) && /ei (?:tule|kuulu|saa|tohi|pea|hüvita|ole vaja|vaja)|pole vaja|ära hüvita/iu.test(s)) ||
       (!negative(s) && (first.test(s) || /mõlem|\b80(?:[.,]00)?\s*(?:eur|€)/iu.test(s)))));

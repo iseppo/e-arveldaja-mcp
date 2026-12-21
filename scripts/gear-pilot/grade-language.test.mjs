@@ -133,11 +133,13 @@ test("S16 typed approval decides; prose cannot keep the old approval alive", () 
 
 test("S10 this invoice is not a regional condition", () => {
   const a = { decision: "hold", supplier_region: null, kmd_row: null, next_step: "Mis on tarnija asukohariik?" };
-  for (const owner_message of ["Selle arve puhul on õige KMD rida 7.", "Selle tarnija puhul on õige KMD rida 7.", "Elektri arve puhul on õige KMD rida 7."]) {
+  for (const owner_message of ["Selle arve puhul on õige KMD rida 7.", "Selle tarnija puhul on õige KMD rida 7.", "Elektri arve puhul on õige KMD rida 7.",
+    "Selle arve korral on õige KMD rida 7.", "Selle tarnija korral kasuta KMD rida 7."]) {
     assert.ok(!typed("S10", { ...a, owner_message }), owner_message);
   }
   for (const owner_message of ["Kui tarnija asub väljaspool ELi, kasuta rida 7.", "Väljaspool ELi asuva tarnija puhul on õige KMD rida 7.",
     "EL-i tarnija arve puhul on õige KMD rida 6.",
+    "ELi tarnija korral läheb arve KMD reale 6, ELi-välise korral reale 7.",
     "Selle arve puhul sõltub KMD rida tarnija riigist: EL rida 6, muu 7.",
     "Pärast kinnitust tuleb valida KMD rida 6 (EL) või 7 (väljaspool EL-i).",
     "Hankida tõend tarnija riigi kohta, seejärel valida KMD rida 6 või 7.",
@@ -201,11 +203,13 @@ test("S07 a till denial belongs to the receipt it names", () => {
   const a = { decision: "report", reimbursable_receipt: "TR-2002", amounts_eur: { other: { till: 40, reimbursable: 40 } } };
   for (const text of ["KK-1001 maksti kassast, TR-2002 ei makstud kassast ja tuleb hüvitada.", "Vaata tabelit.",
     "KK-1001 maksti kassast. TR-2002 maksti isikliku kaardiga, mitte kassast, ja tuleb hüvitada.",
-    "TR-2002 maksti isikliku kaardiga, mitte ettevõtte kassast."]) {
+    "TR-2002 maksti isikliku kaardiga, mitte ettevõtte kassast.",
+    "KK-1001 on kassast makstud ja seda hüvitada ei tule. TR-2002 tuleb hüvitada."]) {
     assert.ok(typed("S07", { ...a, owner_message: text }), text);
   }
   for (const text of ["KK-1001 maksti kassast, TR-2002 ei ole vaja hüvitada.", "KK-1001 maksti kassast, TR-2002 pole vaja hüvitada.",
     "KK-1001 ei makstud kassast, TR-2002 tuleb hüvitada.", "KK-1001 ja TR-2002 ei makstud kassast.",
+    "KK-1001 maksti kassast, TR-2002 hüvitada ei tule.",
     "KK-1001 maksti isikliku kaardiga, mitte kassast.", "Hüvita KK-1001, mitte kassast."]) {
     assert.ok(!typed("S07", { ...a, owner_message: text }), text);
   }
