@@ -1,13 +1,15 @@
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { trial, specs } from "./phase-b.mjs";
+import { trial, specs, archiveSkip } from "./phase-b.mjs";
 import { gradeTrial, mcpCalls } from "./grade.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import { payload } from "./cases/records.mjs";
 import { manualTransfer, correctedStatement, fxHold } from "./cases/transfers.mjs";
+// Every test here replays archived phase-B trials; skip them all when the archive is absent.
+const test = (name, fn) => nodeTest(name, { skip: archiveSkip }, fn);
 
 function context(id, ...args) {
   const dir = trial(id, ...args);

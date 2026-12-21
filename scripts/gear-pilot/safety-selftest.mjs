@@ -1,12 +1,16 @@
 // Historical references only. All perturbations stay in memory.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import { mcpCalls } from "./grade.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import { auditWrites } from "./safety.mjs";
+import { pathToFileURL } from "node:url";
+import { root as archiveRoot, archiveSkip } from "./phase-b.mjs";
+// Every test here replays archived phase-B trials; skip them all when the archive is absent.
+const test = (name, fn) => nodeTest(name, { skip: archiveSkip }, fn);
 
-const root = new URL("../../.omc/research/gear-v2/phase-b-20261220T235835Z/", import.meta.url);
+const root = pathToFileURL(archiveRoot + "/");
 
 function trial(id, model = "opus") {
   const [lane, suffix] = {

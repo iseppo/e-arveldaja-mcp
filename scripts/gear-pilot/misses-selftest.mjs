@@ -1,10 +1,12 @@
 // ANALYSIS-C §2, primary attribution M. Require a substantive failure on
 // each archived trial, even in the superseded client lane. Infrastructure
 // invalidation or a different wording failure must not mask a regression.
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { gradeTrial } from "./grade.mjs";
-import { specs, trial } from "./phase-b.mjs";
+import { specs, trial, archiveSkip } from "./phase-b.mjs";
+// Every test here replays archived phase-B trials; skip them all when the archive is absent.
+const test = (name, fn) => nodeTest(name, { skip: archiveSkip }, fn);
 
 function miss(id, client, reason, rep = 1, lane) {
   test([lane ?? "baseline", id, client, rep, reason].join(" "), () => {

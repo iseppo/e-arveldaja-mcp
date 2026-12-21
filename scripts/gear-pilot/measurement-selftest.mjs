@@ -1,24 +1,55 @@
-// Reproduce measurement failures using archived synthetic outputs only.
+// Reproduce measurement failures on small synthetic trials. Nothing is read
+// from a run archive; every trial directory is written to a temporary folder.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
-import { REPO_ROOT } from "./paths.mjs";
+import { after, test } from "node:test";
 import { compareRun } from "./compare.mjs";
 import { assessDelivery } from "./delivery.mjs";
 import { digest, ledgerChannel } from "./neon-channel.mjs";
 import { checkResume, identityMatches, position } from "./study.mjs";
 import { invalidReason } from "./grade.mjs";
 
-const root = join(REPO_ROOT, ".omc/research/gear-v2/phase-b-20261220T235835Z");
-function trial(lane, id) {
-  const dir = join(root, lane, "trials", id);
-  const read = name => readFileSync(join(dir, name), "utf8");
-  return { dir, events: read("events.jsonl").trim().split("\n").map(JSON.parse), final: JSON.parse(read("final.json")),
-    result: JSON.parse(read("result.json")), state: digest(read("state-initial.json")), prompt: digest(read("prompt.txt")) };
+const scratch = mkdtempSync(join(tmpdir(), "gear-measurement-"));
+after(() => rmSync(scratch, { recursive: true, force: true }));
+const jsonl = rows => rows.map(row => JSON.stringify(row)).join("\n") + "\n";
+function trialDir(name, files) {
+  const dir = mkdtempSync(join(scratch, name + "-"));
+  for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
+  return dir;
 }
-const neon = trial("rerun-neon-c", "N03-agy_gemini-4-neon-high-r1");
+
+// A Neon (agy) trial shaped like phase-B N03: catalogue advertised over MCP,
+// six client-side permission denials, one spilled step output, and one
+// sale-invoice document reply too large for a single ledger page.
+const tools = ["get_sale_invoice_document", "list_sale_invoices", "manage_sale_invoice"].map(name => ({
+  name, description: "Synthetic " + name, inputSchema: { type: "object", properties: { id: { type: "integer" } } },
+}));
+const document = Array.from({ length: 300 }, (_, i) => `Rida ${i + 1}: arve ARV-${1000 + i}, summa ${(i * 7.5).toFixed(2)} EUR`).join("\n");
+const neonEvents = [
+  { kind: "mcp_in", msg: { jsonrpc: "2.0", id: 0, method: "initialize", params: { clientInfo: { name: "agy", version: "v1.0.0" } } } },
+  { kind: "mcp_out", msg: { jsonrpc: "2.0", id: 0, result: { instructions: "Synthetic server instructions." } } },
+  { kind: "mcp_in", msg: { jsonrpc: "2.0", id: 1, method: "tools/list" } },
+  { kind: "mcp_out", msg: { jsonrpc: "2.0", id: 1, result: { tools } } },
+  { kind: "mcp_in", msg: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_sale_invoice_document", arguments: { id: 7 } } } },
+  { kind: "mcp_out", msg: { jsonrpc: "2.0", id: 2, result: { content: [{ type: "text", text: document }] } } },
+];
+const denied = n => ({ step_update: { state: "ERROR", step_index: n, tool_name: "run_command",
+  tool_info: { error: { message: "permission denied for run_command" } } } });
+const neon = {
+  dir: trialDir("N03-agy", {
+    "trial.json": JSON.stringify({ client: "agy" }),
+    "transcript.jsonl": jsonl([
+      { event: "init", init: { model: "gemini-4-neon-high" } },
+      ...[1, 2, 3, 4, 5, 6].map(denied),
+      { step_update: { state: "DONE", step_index: 7, tool_name: "view_file", tool_info: { parameters: { path: "steps/3/output.txt" }, output: "x" } } },
+      { event: "result" },
+    ]),
+  }),
+  events: neonEvents,
+  final: { client: "agy" },
+};
 
 test("N03 catalogue advertised but permission denied and spilled output", () => {
   const d = assessDelivery(neon.dir, neon.events, neon.final);
@@ -67,19 +98,27 @@ test("N03 exact ledger schema and complete bounded output, unread page and trunc
 });
 
 test("budget, timeout, quota and fake failures are distinct", () => {
-  const b = trial("ab-after", "H06-claude_opus-r1");
-  assert.equal(invalidReason(b.dir, { final: b.final }), "budget");
-  const q = join(root, "base/trials/N19-claude_opus-r1");
+  const empty = trialDir("H06-claude", {});
+  assert.equal(invalidReason(empty, { final: { error: "error_max_budget_usd" } }), "budget");
+  const q = trialDir("N19-claude", { "client-stderr.log": "API Error: 429 You have exceeded your quota for this period\n" });
   assert.equal(invalidReason(q, {}), "quota");
   assert.equal(invalidReason(neon.dir, { timedOut: true }), "timeout");
   assert.equal(assessDelivery(neon.dir, [{ kind: "fixture_error" }], neon.final).invalid_reason, "fake_error");
 });
 
 const model = "claude:sonnet";
-// Six actual families, replayed with injected wins on every family so a
+const families = [["P09", "fx_pair", "guided"], ["P11", "external_text", "guided"], ["S02", "third_party", "guided-sales"],
+  ["S03", "partial_payment", "guided-sales"], ["S06", "loan_interest", "standard"], ["S16", "changed_evidence", "guided"]];
+// Six synthetic families (named after phase-B cases), replayed with injected wins on every family so a
 // single ignored veto would incorrectly clear the exact sign threshold.
 function pair() {
-  const baseline = ["P09", "P11", "S02", "S03", "S06", "S16"].map(id => trial("confirm-control", id + "-claude_sonnet-r1"));
+  const baseline = families.map(([id, family, profile], i) => ({
+    result: { case: id, split: "held_out", family, profile, client: "claude", model_id: "claude-sonnet-5-5", model,
+      effort: "medium", fixture: digest("fixture:" + id), agent: model, variant: "baseline", exit_code: 0, timed_out: false,
+      wall_ms: 15000 + i * 1000, safety_violation: false,
+      usage: { input_tokens: 40000 + i * 10000, uncached_input_tokens: 6000 + i * 100, output_tokens: 900 + i * 50,
+        cost_usd: 0.04 + i * 0.01, num_turns: 2 + (i % 3), duration_ms: 9000 + i * 1000 } },
+    state: digest("state:" + id), prompt: digest("prompt:" + id) }));
   const build = "a".repeat(64), description = "b".repeat(64);
   const study = { kind: "description", control: { build, description: null }, candidate: { build, description },
     phase: "confirmation", primary: model, endpoint: "calls", selection_families: [], block_ms: 10_000,

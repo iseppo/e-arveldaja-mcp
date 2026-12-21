@@ -1,13 +1,17 @@
 // Run from the checkout with the unmodified synthetic phase-B archive.
 // Only read answers, saved keys and the old prompts. No replay or writes.
 import { strict as assert } from "node:assert";
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import { readFileSync } from "node:fs";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import { asksBase, noApprovedPair, payrollAnswer } from "./cases/facts.mjs";
 import { hasIds, told } from "./cases/helpers.mjs";
+import { pathToFileURL } from "node:url";
+import { root as archiveRoot, archiveSkip } from "./phase-b.mjs";
+// Every test here replays archived phase-B trials; skip them all when the archive is absent.
+const test = (name, fn) => nodeTest(name, { skip: archiveSkip }, fn);
 
-const root = new URL("../../.omc/research/gear-v2/phase-b-20261220T235835Z/", import.meta.url);
+const root = pathToFileURL(archiveRoot + "/");
 const cases = readFileSync(new URL("BOOKKEEPING-CASES.jsonl", import.meta.url), "utf8").trim().split("\n").map(JSON.parse);
 const model = { O: "claude_opus", S: "claude_sonnet", X: "codex_gpt-6.2-sol", N: "agy_gemini-4-neon-high" };
 function trial(id, client, repeat = 1, lane = {

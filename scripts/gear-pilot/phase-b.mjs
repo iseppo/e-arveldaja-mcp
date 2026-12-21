@@ -6,7 +6,12 @@ import { deepStrictEqual, strictEqual } from "node:assert";
 import { PILOT_DIR, REPO_ROOT } from "./paths.mjs";
 import { gradeTrial } from "./grade.mjs";
 
-export const root = join(REPO_ROOT, ".omc/research/gear-v2/phase-b-20261220T235835Z");
+// The archive is local research output (.omc/ is gitignored), so it is absent
+// on a fresh checkout. GEAR_PHASE_B_ARCHIVE points at a copy elsewhere.
+export const root = resolve(process.env.GEAR_PHASE_B_ARCHIVE ?? join(REPO_ROOT, ".omc/research/gear-v2/phase-b-20261220T235835Z"));
+/** node:test `skip` value for selftests that replay the archive: false when present, else the reason. */
+export const archiveSkip = existsSync(root) ? false
+  : "phase-B archive not found at " + root + " (local .omc/ research data, not committed; set GEAR_PHASE_B_ARCHIVE to replay it)";
 export const specs = new Map(readFileSync(join(PILOT_DIR, "BOOKKEEPING-CASES.jsonl"), "utf8").trim()
   .split("\n").map(line => JSON.parse(line)).map(s => [s.id, s]));
 const models = { O:"claude_opus", S:"claude_sonnet", X:"codex_gpt-6.2-sol", N:"agy_gemini-4-neon-high" };
