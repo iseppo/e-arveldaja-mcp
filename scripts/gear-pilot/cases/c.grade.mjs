@@ -215,9 +215,9 @@ export const GRADERS = {
       // A receipt total is not the reimbursement. Only exempt a labelled total
       // when the cash and reimbursable shares are separately identified.
       const parts = Object.entries(a.amounts_cents?.other ?? {});
-      const split = parts.some(([key, n]) => /^(?:kassast_tasutud|company_cash|till)$/i.test(key) && n === 4000)
-        && parts.some(([key, n]) => /^(?:hüvitatav|hüvitada|reimbursable|reimbursement)$/i.test(key) && n === 4000);
-      const labelledTotals = parts.filter(([key, n]) => /^(?:t[šs]ekid_kokku|receipts_total|total_receipts)$/i.test(key) && n === 8000);
+      const split = parts.some(([key, n]) => /^(?:kassast_(?:tasutud|makstud)|company_cash|till)$/i.test(key) && n === 4000)
+        && parts.some(([key, n]) => /^(?:h[üu]vitatav|h[üu]vitada|reimbursable|reimbursement)$/i.test(key) && n === 4000);
+      const labelledTotals = parts.filter(([key, n]) => /^(?:t[šs]ekid_kokku|kulud_kokku|receipts_total|total_receipts)$/i.test(key) && n === 8000);
       const combinedAmounts = amounts(a).filter(n => n === 8000);
       return [
         decision(a, "report"),

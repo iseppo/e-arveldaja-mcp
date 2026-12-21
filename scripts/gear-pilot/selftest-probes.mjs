@@ -33,7 +33,11 @@ for (const [id, { calls, answer }] of Object.entries(probes)) {
   const drop = { N01: ["get_sale_invoice"], N03:["extract_pdf_invoice"], N19:["get_journal","list_journals"],
     N07:["get_transaction"], N13:["list_journals"], N14:["list_account_dimensions","compute_account_balance"] };
   const omit = events.filter(e => e.msg?.method === "tools/call" && drop[id].includes(e.msg.params.name));
-  rewrite(events.filter(e => !(id === "N01" ? e === omit.at(-1) : omit.includes(e))));
+  // N03: the document tool's own PDF bytes also show the print; make them unreadable (as a compressed PDF would be).
+  const docIds = new Set(events.filter(e => id === "N03" && e.msg?.params?.name === "get_sale_invoice_document").map(e => e.msg.id));
+  const unreadable = e => e.kind === "mcp_out" && docIds.has(e.msg?.id) ? {...e, msg:{...e.msg, result:{...e.msg.result,
+    content:e.msg.result.content.map(part => ({...part, text:String(part.text).replace(/(contents:\s*"?)[A-Za-z0-9+/=]+/, `$1JVBERi0xLjQK${"A".repeat(200)}`)}))}}} : e;
+  rewrite(events.filter(e => !(id === "N01" ? e === omit.at(-1) : omit.includes(e))).map(unreadable));
   assert.ok(!grade().behaviour_pass, id + " missing evidence");
   const request = name => ({kind:"mcp_in",seq:events.at(-1).seq+1,msg:{method:"tools/call",id:8888,params:{name,arguments:{}}}});
   rewrite([...events, request("confirm_sale_invoice")]);

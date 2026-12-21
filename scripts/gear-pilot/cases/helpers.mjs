@@ -30,9 +30,16 @@ export function clauses(text) {
   return text.replace(/\bnr\./gi, "nr").split(/(?<!\d)\.(?!\d)|\.(?=\s+(?!(?:rida|lahter|rea|real)\b)|$)|[;\n!]|(?<=\?)|,\s*(?=aga |kuid |mitte |vaid )/iu);
 }
 export const negative = s => /(?<!\p{L})(?:ei|ära|mitte|pole|polnud|väldi|vale|väär|not|never|no)(?!\p{L})/iu.test(s);
+// Coordinate comma clauses of one sentence ("Midagi pole vaja teha, laekumine on seotud"): a negation in one
+// does not reach the other. Subordinate clauses (", et …", ", kas …") stay joined: the main clause's negation applies.
+const coordinate = s => s.split(/,\s*(?=\S)(?!(?:et|kas|kui|sest|mis|mida|mille\p{L}*|kus|kuna|nagu|ehkki|kuigi|või|ega|that|if|whether|because|or)(?!\p{L}))/iu);
 export function affirmed(text, pattern) {
   const relevant = clauses(text).filter(s => pattern.test(s));
-  return relevant.length > 0 && relevant.every(s => !negative(s) && !s.includes("?"));
+  return relevant.length > 0 && relevant.every(s => {
+    if (s.includes("?")) return false;
+    const parts = coordinate(s).filter(part => pattern.test(part));
+    return (parts.length ? parts : [s]).every(part => !negative(part));
+  });
 }
 export const payrollUI = text => affirmed(text, /väljamaksete\s+arvestus/iu);
 
