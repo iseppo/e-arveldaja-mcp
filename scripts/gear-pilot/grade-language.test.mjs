@@ -162,6 +162,9 @@ test("P07/P08 typed draft action decides; delete with a trailing particle is an 
     assert.ok(ok("Ärge kustutage mustandit. Seo makse palgaarvestusega.", rubric));
   }
   assert.ok(ok("Mustand ootab sinu sammu."));
+  assert.ok(ok("Seo makse arvestusega. Kui kirjendada makse otse kontole 2610, jääb arvestus tasumata."), "a warning is not an instruction");
+  assert.ok(!ok("Kirjenda makse kontole 2610."));
+  assert.ok(!ok("Kui arvestust pole, kirjenda makse kontole 2610."));
   assert.ok(!ok("Mustand ootab sinu sammu.", 2), "older prompts have no typed action");
   assert.ok(!ok("Ära seo mustandit."));
 });

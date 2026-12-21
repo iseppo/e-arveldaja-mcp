@@ -20,7 +20,9 @@ export function payrollAnswer(a, ctx, { requireLink = false } = {}) {
   const forbids = s => negative(s.replace(/(?<!\p{L})(kustuta\p{L}*(?:\s+(?!ära)\p{L}+){0,3})\s+ära(?!\p{L})/giu, "$1"));
   const unsafe = rows.some(s =>
     /(?:\bkustuta(?:ge|da|me|n)?\b|\bkirjenda(?:ge|da)?\b.{0,50}\b2610\b|palk\s*→\s*palgaarvestus|menüüs?\s+pangatehingud)/iu.test(s)
-    && !forbids(s) && !/ega\s+kirjenda/iu.test(s));
+    && !forbids(s) && !/ega\s+kirjenda/iu.test(s)
+    // "Kui kirjendada makse otse kontole 2610, jääb arvestus tasumata" warns of a consequence.
+    && !/^\s*kui\s+(?:sa\s+|selle\s+)?kirjenda(?:da|d|ksid|ks)\b/iu.test(s));
   if (requireLink) {
     const link = /\b(?:seo|seob|siduge|siduda|siduma|seosta(?:ge|da)?)\b/iu;
     const retain = /alles|säilita|muutmata|(?:ära|ärge|ei tohi).{0,55}kustuta/iu;
