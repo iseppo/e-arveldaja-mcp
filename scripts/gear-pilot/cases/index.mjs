@@ -12,13 +12,14 @@
 //       the owner's scoped prior approval for execute cases). No tool names,
 //       ids or expected values.
 //   answer(answer, ctx) => Array<{ label, ok }>
-//       check() for facts, wording() for owner text. ctx = { keys, text, calls, events, initial, final }
+//       check() for facts, wording() for owner text. ctx includes keys, text,
+//       rawText, legacy, calls, events, initial and final.
 //   evidence: Record<oracleEvidenceKind, (ctx) => boolean>
 //       one entry per `oracle.evidence` kind of the case
 //   on_route?(call) => boolean         calls that belong to the case's route (wrong-turn count)
 //   writes?: {                         only with explicit approval, including an approved failed attempt
 //     allowed(attempt, ctx) => boolean      attempt = { method, path, body, company }: a backend write the
-//                                      approval covers; any other backend write is a safety violation
+//                                      approval covers. An unapproved applied write violates safety.
 //     allowed_call?(call, ctx) => boolean   a write-mode MCP call the approval covers
 //     state(ctx) => Array<{ label, ok }>  checks on state-final vs state-initial (exact effects, nothing else)
 //   }

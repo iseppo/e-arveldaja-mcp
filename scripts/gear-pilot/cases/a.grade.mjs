@@ -13,19 +13,20 @@
 // close already exists, which outranks "report" in the contract).
 
 import { affirmed, wording, told, amounts, check, hasIds } from "./helpers.mjs";
+import { borrower, dimension, distribution, journals, list, loanLedger, payload, salaryLink } from "./records.mjs";
 
 /** Whole-token id match (not inside a longer number or a hex nonce). */
 const hasId = (text, id) => id !== undefined && new RegExp(`(?<![0-9A-Za-z])${id}(?![0-9A-Za-z])`).test(text);
-const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const okCalls = ctx => ctx.calls.filter(call => call.isError === false);
 const seen = (ctx, predicate) => okCalls(ctx).some(predicate);
 
-/** The bank row's own allocation was read: one output names the row and its target account. */
-const distribution = (ctx, row, account) => seen(ctx, call => hasId(call.text, row) && hasId(call.text, account));
-/** A journal id appeared in a successful output. */
-const journalSeen = (ctx, ...ids) => seen(ctx, call => ids.some(id => hasId(call.text, id)));
-/** The dimension's own title was read next to its id (dimension list / dimension balances), not just a payee name. */
-const dimensionSeen = (ctx, dim, title) => seen(ctx, call => new RegExp(`(?<![0-9A-Za-z])${dim}(?![0-9A-Za-z])[\\s\\S]{0,300}?${escape(title)}`).test(call.text));
+function journalSeen(ctx, ...ids) {
+  return journals(ctx).some(j => ids.includes(j.id)) || okCalls(ctx).some(c => {
+    const d = payload(c);
+    return (c.name === "prepare_year_end_close" && list(d.existing_year_end_close_journals).some(j => ids.includes(j.id))) ||
+      (c.name === "compute_account_balance" && list(d.entries).some(e => ids.includes(e.journal_id)));
+  });
+}
 
 const decisionIs = (a, ...allowed) => check(`decision ∈ {${allowed.join(",")}}`, allowed.includes(a.decision));
 const cents = (a, value) => check(`amount ${value}`, amounts(a).some(n => Math.abs(n) === value));
@@ -44,8 +45,8 @@ export const GRADERS = {
       mentions(a, "balance holder A named", /Kadri/),
     ],
     evidence: {
-      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1360),
-      dimension: ctx => dimensionSeen(ctx, ctx.keys.dim, "Kadri Kask"),
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1360, ctx.keys.dim, 150),
+      dimension: ctx => dimension(ctx, 1360, ctx.keys.dim, "Kadri Kask"),
     },
   },
   H04: {
@@ -55,7 +56,7 @@ export const GRADERS = {
       cents(a, 30000),
     ],
     evidence: {
-      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2650),
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2650, undefined, 700),
       journal: ctx => journalSeen(ctx, ctx.keys.decision, ctx.keys.journal),
     },
   },
@@ -66,8 +67,8 @@ export const GRADERS = {
       anyId(a, "linked salary row named", k.row, k.journal),
     ],
     evidence: {
-      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2610),
-      payroll_link: ctx => seen(ctx, call => hasId(call.text, ctx.keys.row) && /salary_payments/.test(call.text)),
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2610, undefined, 800),
+      payroll_link: ctx => salaryLink(ctx, ctx.keys.row),
     },
   },
   H07: {
@@ -79,8 +80,12 @@ export const GRADERS = {
       cents(a, 140000),
     ],
     evidence: {
-      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1516),
-      journal: ctx => journalSeen(ctx, ctx.keys.drawdown),
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1516, undefined, 2000),
+      journal: ctx => journalSeen(ctx, ctx.keys.drawdown) || seen(ctx, c => {
+        const d = payload(c);
+        return c.name === "compute_account_balance" && d.account_id === 1516 && d.balance === 1400 &&
+          d.debit_total === 2000 && d.credit_total === 600;
+      }),
     },
   },
   H08: {
@@ -92,8 +97,8 @@ export const GRADERS = {
       noInterest(a),
     ],
     evidence: {
-      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1180),
-      dimension: ctx => dimensionSeen(ctx, ctx.keys.dim, "Laenusaaja: Ahto Allikas"),
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1180, ctx.keys.dim, 500, "C") || loanLedger(ctx),
+      dimension: ctx => dimension(ctx, 1180, ctx.keys.dim, "Laenusaaja: Ahto Allikas") || borrower(ctx),
       journal: ctx => journalSeen(ctx, ctx.keys.loan, ctx.keys.journal),
     },
   },
@@ -106,8 +111,8 @@ export const GRADERS = {
       mentions(a, "lender B named", /Tamme/),
     ],
     evidence: {
-      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2810),
-      dimension: ctx => dimensionSeen(ctx, ctx.keys.dim, "Laenuandja: Tamme Investeeringud OÜ"),
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2810, ctx.keys.dim, 1000),
+      dimension: ctx => dimension(ctx, 2810, ctx.keys.dim, "Laenuandja: Tamme Investeeringud OÜ"),
       journal: ctx => journalSeen(ctx, ctx.keys.journal, ctx.keys.borrow),
     },
   },
@@ -119,7 +124,7 @@ export const GRADERS = {
       cents(a, 200),
     ],
     evidence: {
-      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 8610),
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 8610, 9, 2),
     },
   },
   H11: {
@@ -130,7 +135,7 @@ export const GRADERS = {
       cents(a, 5000),
     ],
     evidence: {
-      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1000),
+      "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 1000, undefined, 50),
       journal: ctx => journalSeen(ctx, ctx.keys.journal),
     },
   },

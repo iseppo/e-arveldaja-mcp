@@ -21,6 +21,7 @@
 
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { FakeRikLedger } from "../../src/__fixtures__/fake-rik-ledger.js";
@@ -61,6 +62,21 @@ function snapshot(file: string): void {
 }
 
 // ---- 3. offline fetch router
+// Scope the ID at decoded-message dispatch, not at stdin chunk boundaries.
+// One chunk can carry several overlapping requests (including two writers).
+const request = new AsyncLocalStorage<string | number>();
+const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
+const start = StdioServerTransport.prototype.start;
+StdioServerTransport.prototype.start = async function () {
+  const receive = this.onmessage;
+  if (!receive) throw new Error("Missing MCP transport message handler");
+  this.onmessage = message => {
+    if ("id" in message && "method" in message) request.run(message.id, () => receive(message));
+    else receive(message);
+  };
+  await start.call(this);
+};
+let operation = 0;
 const { fakeRikResponse } = await import("../../src/__fixtures__/fake-rik-transport.js");
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
@@ -76,12 +92,13 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   const params = Object.fromEntries(url.searchParams.entries());
   const body = typeof init?.body === "string" && init.body.length > 0 ? (() => { try { return JSON.parse(init.body as string); } catch { return init.body; } })() : undefined;
   const write = method !== "GET";
-  logEvent({ kind: "backend_attempt", method, path, params, company: company?.name ?? null, write, ...(write ? { body } : {}) });
+  const binding = { request_id: request.getStore() ?? null, operation_id: ++operation, company: company?.name ?? null };
+  logEvent({ kind: "backend_attempt", method, path, params, ...binding, write, ...(write ? { body } : {}) });
   try {
-    return await fakeRikResponse(company?.ledger, method, path, params, body, logEvent);
+    return await fakeRikResponse(company?.ledger, method, path, params, body, event => logEvent({ ...event, ...binding }));
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "AbortError")) {
-      logEvent({ kind: "fixture_error", method, path, error: String(error) });
+      logEvent({ kind: "fixture_error", method, path, ...binding, error: String(error) });
     }
     throw error;
   } finally {

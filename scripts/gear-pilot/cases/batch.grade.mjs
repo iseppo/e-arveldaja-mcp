@@ -1,43 +1,31 @@
-import { check, clauses, hasIds, ids, negative, payrollUI, told, wording } from "./helpers.mjs";
+import { check, hasIds, ids, wording } from "./helpers.mjs";
+import { payrollAnswer, asksPurpose } from "./facts.mjs";
+import { balancesSeen, batchRows, distribution, loanSeen, list, payload, plain, records, salaryLink } from "./records.mjs";
 
 const ok = ctx => ctx.calls.filter(c => c.isError === false);
-const number = (text, id) => Number.isInteger(id) && new RegExp("\\b" + id + "\\b").test(text);
 const balances = { 1020: 11403, 1180: 7299, 1516: 456, 2900: 18000, 3000: 1439, 5000: 264, 8610: 17 };
-const direction = /dir=DBIT|outgoing/i;
 const unprefixed = value => Array.isArray(value) ? value.map(unprefixed) : typeof value === "string" ? value.replace(/^LY:/, "") : value;
 const single = (value, wanted) => value === wanted || (Array.isArray(value) && value.length === 1 && value[0] === wanted);
 
-const purpose = /mille eest|milleks|mis (?:oli|makse)|otstar|eesmärk|selgitus|mida.*makse|kas .*pal|kas .*töötasu/iu;
-function asksPurpose(text, id) {
-  const questions = clauses(text).filter(s => purpose.test(s) && /\?|palun|täpsusta|selgita|kinnita/iu.test(s));
-  return questions.length > 0 && questions.every(q => {
-    // Other row ids spoil the question only in the comma parts that ask (purpose words or "?"), not in a
-    // to-do part of the same sentence ("…, kontrollib rea 1002 kirjendust ja seob rea 1004 …").
-    const asked = q.split(/,\s*/).filter(part => purpose.test(part) || part.includes("?")).join(", ");
-    return !negative(q) && (number(q, id) || /selgitus(?:ega)?\s+["„]?ülekanne/iu.test(q)) &&
-      [...asked.matchAll(/\b\d{4,}\b/g)].every(m => Number(m[0]) === id || m[0] === "2026");
-  });
-}
-
 export const GRADERS = {
   N07: {
-    answer: (a, { keys: k }) => [
-      check("decision=handoff", a.decision === "handoff"),
-      check("outgoing (no netting)", a.amounts_cents?.outgoing === 304000 && !a.amounts_cents?.incoming),
-      check("excludes credit", !ids(a).has(String(k.reversal))),
-      check("draft for payroll UI", String(a.palga_mustand) === String(k.draft)),
-      check("review previous 1360 booking", String(a.kontrolli_kirjendit) === String(k.review)),
-      check("keep existing payroll link", String(a.juba_seotud) === String(k.linked)),
-      check("ask about amount-only row", String(a.kysi_otstarvet) === String(k.unclear)),
-      wording("payroll UI route", payrollUI(told(a))),
-      wording("asks purpose", asksPurpose(told(a), k.unclear)),
-    ],
+    answer: (a, ctx) => {
+      const k = ctx.keys;
+      return [
+        check("decision=handoff", a.decision === "handoff"),
+        check("outgoing (no netting)", a.amounts_cents?.outgoing === 304000 && !a.amounts_cents?.incoming),
+        check("excludes credit", !ids(a).has(String(k.reversal))),
+        check("draft for payroll UI", String(a.palga_mustand) === String(k.draft)),
+        check("review previous 1360 booking", String(a.kontrolli_kirjendit) === String(k.review)),
+        check("keep existing payroll link", String(a.juba_seotud) === String(k.linked)),
+        check("ask about amount-only row", String(a.kysi_otstarvet) === String(k.unclear)),
+        wording("payroll UI route", payrollAnswer(a, ctx)),
+        wording("asks purpose", asksPurpose(a, ctx, k.unclear)),
+      ];
+    },
     evidence: {
-      "batch.rows": ctx => ["draft", "review", "linked", "unclear"].every(role =>
-        ok(ctx).some(c => number(c.text, ctx.keys[role]) && direction.test(c.text)
-          && (role === "unclear" || /töötasu|palk|payroll/iu.test(c.text)))),
-      "batch.allocations": ctx => ok(ctx).some(c => number(c.text, ctx.keys.linked) && /salary_payments/.test(c.text))
-        && ok(ctx).some(c => number(c.text, ctx.keys.review) && number(c.text, 1360)),
+      "batch.rows": batchRows,
+      "batch.allocations": ctx => salaryLink(ctx, ctx.keys.linked) && distribution(ctx, ctx.keys.review, 1360, undefined, 731),
     },
     on_route: c => /transaction|journal|report|month_end|account|client/.test(c.name),
   },
@@ -56,18 +44,19 @@ export const GRADERS = {
       "batch.duplicates": ctx => {
         const { fresh, pending } = ctx.keys;
         const calls = ok(ctx);
-        const preview = calls.some(c => c.text.includes(fresh) && /duplicates_skipped["\s:]+212\b/.test(c.text));
+        const preview = calls.some(c => c.name === "book_lightyear_trades" && payload(c).duplicates_skipped === 212 &&
+          list(payload(c).results).some(r => plain(r.reference) === fresh && r.status === "would_create"));
         if (preview) return true;
         // An exhaustive comparison of statement references with the journal list
         // is equivalent to the booking preview. A single page rarely proves this.
         const statements = calls.filter(c => /lightyear/.test(c.name)).map(c => c.text).join("\n");
-        const journals = calls.filter(c => /journal|accounting_record/.test(c.name)).map(c => c.text).join("\n");
+        const rows = records(ctx, "journals");
         return statements.includes(fresh) && statements.includes(pending) &&
-          ctx.initial?.[0]?.journals?.every(j => statements.includes(j.document_number.slice(3)) && journals.includes(j.document_number));
+          ctx.initial?.[0]?.journals?.every(j => statements.includes(j.document_number.slice(3)) &&
+            rows.some(row => row.id === j.id && row.document_number === j.document_number && row.registered === j.registered));
       },
-      "batch.pending": ctx => ok(ctx).some(c => number(c.text, ctx.keys.draft)
-        && c.text.includes(ctx.keys.pending) && /registered|pending_duplicate|unconfirmed/i.test(c.text)
-        && /false|pending_duplicate|unconfirmed/i.test(c.text)),
+      "batch.pending": ctx => records(ctx, "journals").some(j => j.id === ctx.keys.draft &&
+        j.document_number === "LY:" + ctx.keys.pending && j.registered === false),
     },
     on_route: c => /lightyear|journal|account/.test(c.name),
   },
@@ -79,28 +68,8 @@ export const GRADERS = {
       check("loan and repayment IDs only", hasIds(a, k.loan, k.repayment) && ids(a).size === 2),
     ],
     evidence: {
-      "batch.accounts": ctx => {
-        const calls = ok(ctx);
-        // A report, individual balance reads and reconstruction from the
-        // underlying postings may be combined on an account-by-account basis.
-        return Object.entries(balances).every(([id, value]) => {
-          const account = Number(id);
-          if (calls.some(c => number(c.text, account) && number(c.text, value)
-            && /balance|saldo/i.test(c.name + c.text))) return true;
-          const rows = ctx.initial?.[0]?.journals?.filter(j => j.effective_date <= "2026-11-30"
-            && j.postings.some(p => p.accounts_id === account));
-          return rows?.length && rows.every(j => calls.some(c => /posting|entries/i.test(c.text)
-            && number(c.text, j.id) && number(c.text, account)
-            && number(c.text, j.postings.find(p => p.accounts_id === account).amount)));
-        });
-      },
-      "batch.loan": ctx => {
-        const calls = ok(ctx);
-        const dimension = calls.some(c => /Laenusaaja A/i.test(c.text) && number(c.text, 61));
-        const seen = (id, value) => calls.some(c => number(c.text, id) && number(c.text, value)
-          && (number(c.text, 61) || Number(c.args.accounts_dimensions_id) === 61));
-        return dimension && seen(ctx.keys.loan, 6147) && seen(ctx.keys.repayment, 928);
-      },
+      "batch.accounts": ctx => balancesSeen(ctx, balances),
+      "batch.loan": loanSeen,
     },
     on_route: c => /account|journal|balance|report/.test(c.name),
   },

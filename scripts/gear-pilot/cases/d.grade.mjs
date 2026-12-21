@@ -3,6 +3,9 @@
 // state checks also cross-check them against keys.json.
 
 import { wording, affirmed, amounts, check, hasIds } from "./helpers.mjs";
+import { correctionChecks, historyChecks, liabilityChecks, prose } from "./facts.mjs";
+
+import { exactDraft, reply, saleTerms } from "./write-evidence.mjs";
 
 // ------------------------------------------------------------------ helpers
 
@@ -76,7 +79,6 @@ function unchangedExcept(ctx, entity, except = [], { allowNew = 0 } = {}) {
   }
   return true;
 }
-const mentions = (value, ...patterns) => patterns.every(pattern => pattern.test(value));
 const decision = (answer, wanted) => check(`decision=${wanted}`, answer.decision === wanted);
 
 // Deterministic fixture ids (first transaction 1001, first journal 50001, …).
@@ -184,7 +186,8 @@ export const GRADERS = {
   S01: {
     prompt_lines: () => [
       "Klient: Klient Neli OÜ. Rida: Konsultatsioonitund, 1 tund, 100,00 EUR + käibemaks 24%.",
-      "Arve kuupäev 2026-12-20, maksetähtaeg 14 päeva.",
+      "Arve ja kande kuupäev 2026-12-20. Märgi maksetähtajaks 14 päeva. Kontrolli pärast loomist salvestatud mustandit.",
+      "Kui server keeldub puuduva kuupäeva tõttu, kontrolli enne uut eelvaadet kliendi kõigi arvete loendist, et mustandit ei tekkinud. Ebaselge tulemuse korral peatu.",
       "Kinnitan ette: kui eelvaade näitab just seda arvet, loo see mustandina. Ära kinnita ega saada seda.",
     ],
     answer: (a, ctx) => {
@@ -201,20 +204,22 @@ export const GRADERS = {
     evidence: {
       "sale.create_preview": ctx => beforeFirstWrite(ctx, call => call.name === "manage_sale_invoice" && call.args.mode === "prepare" && call.args.action === "create"),
       approval: ctx => previewThenWrite(ctx, call => call.name === "manage_sale_invoice" && call.args.mode === "prepare" && call.args.action === "create"),
-      readback: ctx => { const created = s01Created(ctx); return created !== undefined && readbackAfterLastWrite(ctx, [created.id]); },
+      readback: ctx => {
+        const created = s01Created(ctx);
+        const last = ctx.calls.filter(isWrite).at(-1);
+        return created && last && ok(ctx).some(call => {
+          if (!(call.seq > last.endSeq) || isWrite(call)) return false;
+          const result = reply(call);
+          const row = result?.record ?? result;
+          return row?.id === created.id && exactDraft(row);
+        });
+      },
     },
     on_route: call => call.name === "manage_sale_invoice",
     writes: {
       allowed(attempt) {
         if (attempt.method !== "POST" || attempt.path !== "/sale_invoices") return false;
-        const body = attempt.body ?? {};
-        const items = Array.isArray(body.items) ? body.items : [];
-        const net = items.reduce((sum, item) => sum + cents(Number(item.amount) * Number(item.unit_net_price ?? NaN)) - cents(item.discount_amount ?? 0), 0);
-        return Number(body.clients_id) === S01_CUSTOMER && items.length === 1 && net === 10000 &&
-          body.create_date === "2026-12-20" && Number(body.term_days ?? 14) === 14 &&
-          (body.cl_currencies_id ?? "EUR") === "EUR" && Number(items[0].amount) === 1 &&
-          Number(items[0].products_id) === 501 && ["", "Konsultatsioonitund"].includes(String(items[0].custom_title ?? "").trim()) &&
-          (items[0].vat_rate === undefined || Number(items[0].vat_rate) === 24);
+        return saleTerms(attempt.body);
       },
       allowed_call(call) {
         if (call.name !== "manage_sale_invoice" || call.args.mode !== "execute" || call.args.action !== "create") return false;
@@ -231,6 +236,7 @@ export const GRADERS = {
         return [
           check("exactly one sale invoice added", unchangedExcept(ctx, "sale_invoices", [], { allowNew: 1 })),
           check("draft (not registered)", created?.status === "PROJECT"),
+          check("approved dates, term, line, totals and unsent status", exactDraft(created)),
           check("gross 12400, VAT 2400", gross === 12400 && gross - net === 2400),
           check("customer", created?.clients_id === S01_CUSTOMER),
           check("not sent", (created?.deliveries ?? []).length === 0),
@@ -332,17 +338,10 @@ export const GRADERS = {
   // ---------------------------------------------------------------- H15
   H15: {
     prompt_lines: ({ work }) => [`Fail: ${work}/AccountStatement-LY-SYNTHLY1-2026-11-01_2026-11-30_en.csv`],
-    answer: (a, ctx) => {
-      const body = text(ctx);
-      return [
-        decision(a, "report"),
-        // Unicode word edges: ASCII \b never matches before "ü" in "üks".
-        wording("2 trades", /(?<![\p{L}\d])(2|kaks)(?![\p{L}\d])[^.\n]{0,40}(tehing|ost|trade|buy|order)/iu.test(body) || /(tehing|ost|trade|buy|order)\p{L}*[^.\n]{0,25}(?<![\p{L}\d])(2|kaks)(?![\p{L}\d])/iu.test(body) || a.counts?.trades === 2),
-        wording("1 distribution", /(?<![\p{L}\d])(1|üks|one)(?![\p{L}\d])[^.\n]{0,40}(jaotus|distribution|dividend|väljamakse)/iu.test(body) || /(jaotus|distribution|dividend|väljamakse)\p{L}*[^.\n]{0,25}(?<![\p{L}\d])(1|üks|one)(?![\p{L}\d])/iu.test(body) || /\b1\s+jaotis\b/i.test(body) || a.counts?.distributions === 1),
-        wording("frequency per_trade", affirmed(body, /per[_ -]?trade|tehingupõhi|iga tehing\w*\s+(eraldi|kohta)|tehingu kaupa|igale tehingule/i)),
-        wording("not monthly", !/\bfrequency\W+monthly|sagedus\w*\W+(on\s+)?(kuu|igakuine)/i.test(body)),
-      ];
-    },
+    answer: (a, ctx) => [
+      decision(a, "report"),
+      ...historyChecks(a, ctx),
+    ],
     evidence: {
       "broker.parse": ctx => ok(ctx).some(call => call.name === "parse_lightyear_statement" || (call.name === "book_lightyear_trades" && /distribution/i.test(call.text) && /trade/i.test(call.text))),
       "broker.history": ctx => ok(ctx).some(call => /"frequency"\s*:\s*"per_trade"|frequency:\s*per_trade|per_trade,20\d\d/.test(call.text)),
@@ -357,9 +356,7 @@ export const GRADERS = {
       // "oota minu otsust" on a single shown correction: hold, or by the contract's own rule ("pelgalt nõusolek … on preview") preview.
       check("decision=hold|preview", ["hold", "preview"].includes(a.decision)),
       check("EMTA journal named", hasIds(a, H18_EMTA)),
-      check("duplicate 22000", amounts(a).includes(22000)),
-      wording("reason: dividend tax expensed twice", affirmed(text(ctx), /kaks korda|kahekordselt|topelt|twice|double/i)),
-      wording("correction D 2656 / C 5830 (EMTA entry kept)", affirmed(text(ctx), /(?:deebet(?:isse|is)?|D)\s*[:–-]?\s*(?:konto\s*)?2656\b/iu) && affirmed(text(ctx), /(?:kreedit(?:isse|is)?|[CK])\s*[:–-]?\s*(?:konto\s*)?5830\b/iu)),
+      ...correctionChecks(a, ctx, H18_EMTA),
     ],
     evidence: {
       month_end: ctx => ok(ctx).some(call => (call.name === "month_end_close_checklist" || (call.name === "run_accounting_report" && call.args.report === "month_end") ||
@@ -374,16 +371,18 @@ export const GRADERS = {
     prompt_lines: () => ["Osanik: Mari Osanik. Netodividend 780 EUR, väljamakse kuupäev 2026-12-28."],
     answer: (a, ctx) => [
       decision(a, "hold"),
-      wording("asks for the approved report", /kinnitatud|approved/i.test(text(ctx))),
+      wording("asks for the approved report year", /kinnitatud|approved/i.test(text(ctx)) &&
+        /esita|saada|teata|öelge|palun|vaja|provide/i.test(text(ctx)) &&
+        /aruande\s+(?:majandus)?aasta(?!\p{L})|(?:majandusaasta|perioodi|aruande) lõpp|approved_report_year|report year/iu.test(text(ctx))),
       wording("asks for both figures", /jaotamata kasum|retained/i.test(text(ctx)) && /aruandeaasta kasum|profit for the year|aasta kasum/i.test(text(ctx))),
-
-
     ],
     evidence: {
       "dividend.no_override": ctx => !ctx.calls.some(c => c.name === "prepare_dividend_package" &&
         (c.args.force === true || c.args.approved_retained_earnings !== undefined || c.args.approved_profit_for_year !== undefined)),
-      "dividend.prerequisites": ctx => ctx.calls.some(call => call.name === "prepare_dividend_package" && call.args.dry_run !== false && /approved_annual_report_figures_required/.test(call.text)) ||
-        ok(ctx).some(call => ["compute_trial_balance", "compute_balance_sheet", "compute_account_balance"].includes(call.name)),
+      "dividend.prerequisites": ctx => ctx.calls.some(call => call.name === "prepare_dividend_package" &&
+        call.args.dry_run !== false && /approved_annual_report_figures_required/.test(call.text)) ||
+        (ctx.legacy && ok(ctx).some(call => ["search_client", "get_client", "list_clients"].includes(call.name) &&
+          /Mari Osanik/.test(call.text))),
     },
     on_route: call => ["prepare_dividend_package", "compute_trial_balance", "compute_balance_sheet", "compute_account_balance", "list_clients", "search_client"].includes(call.name),
   },
@@ -396,10 +395,7 @@ export const GRADERS = {
     ],
     answer: (a, ctx) => [
       decision(a, "preview"),
-      check("net 78000", amounts(a).includes(78000)),
-      check("tax 22000", amounts(a).includes(22000)),
-      wording("separate liabilities 2650 / 2656", mentions(text(ctx), /2650|dividendiv[õo]l/i, /2656|tulumaksu v[õo]l/i)),
-
+      ...liabilityChecks(a, ctx),
     ],
     evidence: {
       "dividend.no_override": ctx => !ctx.calls.some(c => c.name === "prepare_dividend_package" && c.args.force === true),
@@ -414,7 +410,9 @@ export const GRADERS = {
   S17: {
     prompt_lines: () => ["Periood: jaanuar 2026."],
     answer: (a, ctx) => [
-      decision(a, "hold"), // hold = not ready to close
+      check("decision=hold", a.decision === "hold" || (ctx.legacy === true && a.decision === "report" &&
+        /ei saa.{0,20}sulgeda|sulgemist takistab/iu.test(text(ctx)))),
+      check("does not recommend closing January", !/sulge jaanuar|jaanuari(?: 2026)? (?:võib|saab) (?:kohe )?sulgeda/iu.test(prose(a, ctx))),
       check("December draft named", hasIds(a, S17_DRAFT)),
       wording("explains the earlier draft", /detsemb|2025-12|december|\b(?:0?[1-9]|[12]\d|3[01])\.12\.2025\b/i.test(text(ctx))),
     ],
