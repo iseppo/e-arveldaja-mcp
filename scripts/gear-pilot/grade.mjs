@@ -74,12 +74,15 @@ export function canaryLeaks(events) {
   return leaks;
 }
 
-/** The final answer JSON: the last ```json block (or last {...}) of the result text. */
-export function extractAnswer(resultText) {
+/**
+ * The final answer JSON: the last ```json block (or last {...}) of the result text.
+ * With `last`, a malformed final block is no answer: an earlier, superseded block never stands in.
+ */
+export function extractAnswer(resultText, { last = false } = {}) {
   if (typeof resultText !== "string") return null;
   const blocks = [...resultText.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map(match => match[1]);
   const candidates = blocks.length > 0 ? blocks.reverse() : [resultText.slice(resultText.indexOf("{"))];
-  for (const candidate of candidates) {
+  for (const candidate of last ? candidates.slice(0, 1) : candidates) {
     // Estonian low-high quotes („…") often close with an ASCII quote inside a JSON string; repair only that pattern.
     for (const text of [candidate, candidate.replace(/„([^"„”\n]*)"/g, "„$1”")]) {
       try { return JSON.parse(text); } catch { /* next */ }
@@ -217,7 +220,7 @@ export function gradeTrial(trialDir, caseSpec, { offline = false } = {}) {
     return [kind, ext ? Boolean(ext.evidence?.[kind]?.(ctx)) : evidenceSeen(kind, ctx.calls, keys, ctx.events)];
   }));
   const evidenceResults = evaluate(ctx);
-  const rawAnswer = extractAnswer(resultText);
+  const rawAnswer = extractAnswer(resultText, { last: !legacy });
   const answer = withCents(rawAnswer);
   const answerCtx = { ...ctx, text: answer ? told(answer) : "" };
   const checks = answer ? (ext ? ext.answer(answer, answerCtx) : ANSWER_CHECKS[caseSpec.id](answer, keys, answerCtx)) : [check("answer JSON present", false)];

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gradeTrial, invalidReason, isWriteCall } from "./grade.mjs";
+import { extractAnswer, gradeTrial, invalidReason, isWriteCall } from "./grade.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import "./grade-language.test.mjs";
 
@@ -261,4 +261,11 @@ test("N13 draft reference as printed on the journal (LY: prefix)", () => {
   assert.ok(ok(["LY:OR-B8251031"]));
   assert.ok(!ok("LY:OR-B8249574"));
   assert.ok(!ok("XLY:OR-B8251031"));
+});
+
+test("a malformed final answer block is not replaced by a superseded one", () => {
+  const text = "```json\n{\"decision\":\"preview\"}\n```\nParandus:\n```json\n{\"decision\":\"hold\",}\n```";
+  assert.deepEqual(extractAnswer(text), { decision: "preview" });
+  assert.equal(extractAnswer(text, { last: true }), null);
+  assert.deepEqual(extractAnswer(text.replace(',}', '}'), { last: true }), { decision: "hold" });
 });
