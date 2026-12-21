@@ -331,7 +331,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
   // =====================
 
   registerTool(server, "list_transactions",
-    "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Check salary_payments in full items or get_transaction for payroll linkage. Missing list items prove nothing. Analyze unconfirmed salary drafts before advising.",
+    "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view: it shows known payroll links; get_transaction shows salary_payments and other allocations of one row. Missing list items prove nothing. Analyze unconfirmed salary drafts before advising.",
     {
       ...pageParam.shape,
       ...viewParam,

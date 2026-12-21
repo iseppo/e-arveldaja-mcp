@@ -123,7 +123,7 @@ export function registerPurchaseInvoiceTools(server: McpServer, api: ApiContext,
   // =====================
 
   registerTool(server, "list_purchase_invoices",
-    "List purchase invoices. Paginated, with server-side filters (date range, status, payment status, supplier) applied by the API. Brief view by default; use view='full' or get_purchase_invoice for detail.",
+    "List purchase invoices. Paginated, with server-side filters (date range, status, payment status, supplier) applied by the API. Keep the default brief view to find rows, then get_purchase_invoice for the few that matter; view='full' returns every field of every row and long lists get cut off.",
     { ...pageParam.shape, ...viewParam, ...invoiceListFilterParams({ dateLabel: "invoice date", clientLabel: "supplier" }) },
     { ...readOnly, title: "List Purchase Invoices" }, async ({ view, date_from, date_to, ...listParams }) => {
     // Public params are canonical date_from/date_to; the API expects start_date/end_date.

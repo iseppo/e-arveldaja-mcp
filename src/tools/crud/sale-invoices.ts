@@ -238,7 +238,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
   // =====================
 
   registerTool(server, "list_sale_invoices",
-    "List sales invoices. Paginated, with server-side filters (date range, status, payment status, customer) applied by the API. Brief view by default; use view='full' or get_sale_invoice for detail.",
+    "List sales invoices. Paginated, with server-side filters (date range, status, payment status, customer) applied by the API. Keep the default brief view to find rows, then get_sale_invoice for the few that matter; view='full' returns every field of every row and long lists get cut off.",
     { ...pageParam.shape, ...viewParam, ...invoiceListFilterParams({ dateLabel: "revenue date", clientLabel: "customer" }) },
     { ...readOnly, title: "List Sale Invoices" }, async ({ view, date_from, date_to, ...listParams }) => {
     // Public params are canonical date_from/date_to; the API expects start_date/end_date.

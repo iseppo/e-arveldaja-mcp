@@ -2,8 +2,8 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 117195,
-    "descriptionsBytes": 16623,
+    "toolsListBytes": 117455,
+    "descriptionsBytes": 16883,
     "inputSchemasBytes": 79922,
     "largestTool": {
       "name": "import_wise_transactions",
@@ -610,7 +610,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "List journal headers by page. Use get_journal for postings. Trace advances through later drawdowns and remaining balances, depreciation to the acquisition, and salary to bank allocations.",
+      "description": "List journal headers by page. Keep the default brief view to find entries, then get_journal for the postings of the few that matter; view='full' on a long list gets cut off. Trace advances through later drawdowns and remaining balances, depreciation to the acquisition, and salary to bank allocations.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1021,7 +1021,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Check salary_payments in full items or get_transaction for payroll linkage. Missing list items prove nothing. Analyze unconfirmed salary drafts before advising.",
+      "description": "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view: it shows known payroll links; get_transaction shows salary_payments and other allocations of one row. Missing list items prove nothing. Analyze unconfirmed salary drafts before advising.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1464,7 +1464,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "List purchase invoices. Paginated, with server-side filters (date range, status, payment status, supplier) applied by the API. Brief view by default; use view='full' or get_purchase_invoice for detail.",
+      "description": "List purchase invoices. Paginated, with server-side filters (date range, status, payment status, supplier) applied by the API. Keep the default brief view to find rows, then get_purchase_invoice for the few that matter; view='full' returns every field of every row and long lists get cut off.",
       "execution": {
         "taskSupport": "forbidden"
       },
