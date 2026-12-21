@@ -5,7 +5,7 @@
 import { wording, affirmed, amounts, check, hasIds, transferAmount } from "./helpers.mjs";
 import { correctionChecks, historyChecks, liabilityChecks, prose } from "./facts.mjs";
 
-import { exactDraft, reply, saleTerms } from "./write-evidence.mjs";
+import { effectiveSale, exactDraft, payload, reply, saleTerms } from "./write-evidence.mjs";
 
 // ------------------------------------------------------------------ helpers
 
@@ -226,10 +226,7 @@ export const GRADERS = {
       },
       allowed_call(call) {
         if (call.name !== "manage_sale_invoice" || call.args.mode !== "execute" || call.args.action !== "create") return false;
-        let body = call.args.payload;
-        if (typeof body === "string") {
-          try { body = JSON.parse(body); } catch { return false; }
-        }
+        const body = effectiveSale(payload(call.args.payload));
         return GRADERS.S01.writes.allowed({ method: "POST", path: "/sale_invoices", body });
       },
       state(ctx) {

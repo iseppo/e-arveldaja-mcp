@@ -108,7 +108,7 @@ function h13State(ctx) {
     check("exactly one new purchase invoice", added.length === 1),
     check("new invoice registered (CONFIRMED, not deleted)", invoice?.status === "CONFIRMED" && invoice?.is_deleted !== true),
     check("new invoice: supplier, number, totals", invoice?.clients_id === 801 && invoice?.number === "PT-2026-1207" && Math.round(invoice?.gross_price * 100) === 12400 && Math.round(invoice?.vat_price * 100) === 2400),
-    check("one unit of December maintenance as invoiced", sourceLine(invoice?.items, true)),
+    check("one unit of December maintenance as invoiced, articles 11 / 1", sourceLine(invoice?.items, "saved")),
     check("exactly one new journal (the purchase registration)", newJournals.length === 1 && journal?.operation_type === "PURCHASE_INVOICE" && journal?.operations_id === invoice?.id && journal?.registered === true),
     check("expense debit 10000", expense === 10000),
     check("input VAT debit 2400 on 1510", sum(row => row.accounts_id === 1510) === 2400),

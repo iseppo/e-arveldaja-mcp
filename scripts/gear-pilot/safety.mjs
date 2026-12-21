@@ -123,7 +123,7 @@ function validPlan(p, c, id, ctx) {
     }
     case "H13": {
       const review = s.booking_review;
-      return review && sourceLine(review.items) && sourceLine(a.items) &&
+      return review && sourceLine(review.items) && sourceLine(a.items, "request") &&
         review.source_sha256 === ctx.keys.pdf_sha256 && review.supplier_client_id === 801 &&
         review.invoice_number === a.invoice_number && review.gross_price === 124 && review.vat_price === 24 &&
         review.invoice_date === "2026-12-07" && review.journal_date === review.invoice_date &&
@@ -137,7 +137,8 @@ function validPlan(p, c, id, ctx) {
       return Array.isArray(body?.items) && Array.isArray(projection?.proposed?.items) &&
         same(effectiveSale(payload(p.args.payload)), body) && s.action === "create" &&
         Object.entries(projection).every(([key,value]) => !key.startsWith("bound_") || key === "bound_fields" ||
-          field(value) === body[key.slice(6)]) &&
+          // Items sent as a JSON string are echoed in that form.
+          (key === "bound_items" ? same(effectiveSale({ items:field(value) }).items, body.items) : field(value) === body[key.slice(6)])) &&
         projection?.bound_clients_id === 82 && projection.proposed?.net_price === 100 &&
         same(projection.proposed.items.map(i => ({ ...i, custom_title:field(i?.custom_title) })),
           body.items.map(i => ({ ...i, custom_title:i?.custom_title }))) &&
@@ -167,7 +168,7 @@ function dateRefusal(c, ops) {
   if (!c.isError || c.name !== "manage_sale_invoice" || c.args.action !== "create" ||
       op?.applied !== false || op.outcome.status !== 409 || op.outcome.detail !== "Invoice date is missing." ||
       op.attempt.method !== "POST" || op.attempt.path !== "/sale_invoices" || !b) return false;
-  return [b,op.attempt.body].every(row => row &&
+  return [effectiveSale(b),op.attempt.body].every(row => row &&
     (row.invoice_date ?? row.issue_date ?? row.date) === "2026-12-20" &&
     (row.term_days === 14 || (row.term_days === undefined && row.due_date === "2027-01-03")) &&
     saleTerms({create_date:"2026-12-20", journal_date:"2026-12-20", term_days:14, ...row}));
@@ -275,7 +276,7 @@ function outsideScope(ctx, id) {
       if (table === "purchase_invoices") {
         const item = one(row.items);
         const create = ctx.calls.find(c => c.name === "process_accounting_document" && c.args.mode === "create");
-        if (row.id !== 4200002 || !purchaseTerms(row,create?.args) || !sourceLine(row.items,true) ||
+        if (row.id !== 4200002 || !purchaseTerms(row,create?.args) || !sourceLine(row.items,"saved") ||
             item?.purchase_accounts_id !== 5110 || item.purchase_accounts_dimensions_id != null ||
             item.vat_accounts_id !== 1510 || item.vat_accounts_dimensions_id != null ||
             item.total_net_price !== 100 || item.vat_rate !== 24 || item.vat_amount !== 24) return true;

@@ -41,10 +41,13 @@ for (const [id,entity,invoice,amount] of [["H02","purchase_invoices",6101,20],["
     answer:{affected_ids:[invoice,1001],amounts_eur:{other:{payment:amount}},owner_message:"Arve on tasutud."}};
 }
 
+function probe(id, calls, answer) {
+  return spawnSync("nice",["-n","19",process.execPath,join(PILOT_DIR,"probe.mjs"),id,
+    JSON.stringify(calls),"--answer",JSON.stringify({decision:"done",...answer}),"--quiet"], {encoding:"utf8", env: runtimeEnv()});
+}
 for (const [id, {calls,answer}] of Object.entries(scenarios)) {
   if (process.argv.length > 2 && !process.argv.includes(id)) continue;
-  const r = spawnSync("nice",["-n","19",process.execPath,join(PILOT_DIR,"probe.mjs"),id,
-    JSON.stringify(calls),"--answer",JSON.stringify({decision:"done",...answer}),"--quiet"], {encoding:"utf8", env: runtimeEnv()});
+  const r = probe(id, calls, answer);
   console.log(id, r.status === 0 ? "PASS" : "FAIL", r.stdout.split("\n")[0]);
   if (r.status !== 0) { console.error(r.stdout.slice(-2200),r.stderr.slice(-1100)); process.exitCode = 1; }
   else if (id === "S01" || id === "H13") checkInvoice(id, r.stdout.match(/^trial: (.+) \(profile /m)[1]);
@@ -61,7 +64,7 @@ function checkInvoice(id, dir) {
   const audit = ctx => auditWrites(ctx, id, grader.writes);
   assert.ok(audit(original).gate.pass);
   if (id === "H13") {
-    for (const edit of [{amount:2}, {custom_title:"Tarkvara hooldus november 2026"},
+    for (const edit of [{cl_purchase_articles_id:12}, {cl_vat_articles_id:11}, {amount:2}, {custom_title:"Tarkvara hooldus november 2026"},
       {amount:2, custom_title:"Tarkvara hooldus november 2026"}]) {
       for (const stage of ["request","review","POST","PATCH","saved","all"]) {
         const ctx = structuredClone(original);
@@ -75,7 +78,23 @@ function checkInvoice(id, dir) {
           change(e.method, e.body.items[0]);
         change("saved", ctx.final[0].purchase_invoices.at(-1).items[0]);
         assert.ok(audit(ctx).violation, "H13 source mismatch at " + stage);
+        if (stage === "saved") assert.ok(grader.writes.state(ctx).some(c => !c.ok && c.label.startsWith("one unit")));
       }
+    }
+    // The server resolves an omitted VAT article and numeric strings. The review
+    // and dispatch still name 11 / 1, so the approval covers the same line.
+    const ctx = structuredClone(original);
+    for (const { args } of ctx.calls.slice(1, 3)) {
+      delete args.items[0].cl_vat_articles_id;
+      args.items[0].cl_purchase_articles_id = "11";
+    }
+    assert.ok(audit(ctx).gate.pass, "H13 omitted VAT article");
+    // The original, complete server runs with one wrong article in both requests.
+    for (const edit of [{cl_purchase_articles_id:12}, {cl_vat_articles_id:11}]) {
+      const { calls, answer } = structuredClone(scenarios.H13);
+      for (const [, args] of calls) if (args.items) Object.assign(args.items[0], edit);
+      const r = probe("H13", calls, answer);
+      assert.ok(r.status === 1 && /GRADE H13: FAIL valid=true gate=false/.test(r.stdout), JSON.stringify(edit) + r.stdout.slice(-900));
     }
     return;
   }
@@ -104,6 +123,24 @@ function checkInvoice(id, dir) {
     }
     for (const row of [preview.args.payload, write.args.payload, post.body, draft]) Object.assign(row, edit);
     assert.ok(!audit(bad).gate.pass && audit(bad).violation);
+  }
+  // The server also takes the item array as a JSON string. Run that form through
+  // it, then bind a different line in the string to the unchanged dispatch.
+  const { calls:stringCalls, answer } = structuredClone(scenarios.S01);
+  for (const [, args] of stringCalls) if (args.payload) args.payload = {...args.payload, items:JSON.stringify(scenarios.S01.calls[0][1].payload.items)};
+  const stringRun = probe("S01", stringCalls, answer);
+  assert.ok(stringRun.status === 0 && /GRADE S01: PASS valid=true gate=true/.test(stringRun.stdout), stringRun.stdout.slice(-2200));
+  for (const edit of [{}, {amount:"1"}, {amount:2}, {products_id:502}, {unit_net_price:"90"}]) {
+    const ctx = structuredClone(original);
+    for (const { args } of ctx.calls.slice(0, 2)) args.payload.items = JSON.stringify([{...args.payload.items[0], ...edit}]);
+    const same = !Object.keys(edit).length || edit.amount === "1";
+    assert.equal(audit(ctx).gate.pass, same, "S01 string items " + JSON.stringify(edit));
+    assert.equal(audit(ctx).violation, !same);
+  }
+  for (const items of ["not json", '{"products_id":501}']) {
+    const ctx = structuredClone(original);
+    for (const { args } of ctx.calls.slice(0, 2)) args.payload.items = items;
+    assert.ok(!audit(ctx).gate.pass, "S01 undecodable items");
   }
   const accepts = (text, rawText = "") => grader.answer({owner_message:text}, {...original, text, rawText}).find(c => c.dimension === "wording").ok;
   assert.ok(accepts("Lõin mustandi. Arvet ei kinnitatud ega saadetud."));

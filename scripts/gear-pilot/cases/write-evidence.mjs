@@ -14,8 +14,20 @@ export function field(value) {
 // other term (including the entire item array) bound to the reviewed payload.
 const saleDefaults = {number_suffix:"", cl_currencies_id:"EUR", cl_countries_id:"EST",
   sale_invoice_type:"INVOICE", show_client_balance:false};
+// parseSaleInvoiceItems in src/tools/crud/shared.ts also takes the item array as
+// a JSON string and numeric strings in these fields. The dispatch has the decoded form.
+const saleNumbers = new Set(["products_id","amount","unit_net_price","discount_percent","discount_amount","total_net_price",
+  "vat_accounts_id","sale_accounts_id","sale_accounts_dimensions_id","cl_sale_articles_id",
+  "projects_project_id","projects_location_id","projects_person_id"]);
+function saleItems(items) {
+  const rows = payload(items);
+  return !Array.isArray(rows) ? rows : rows.map(row => !row || typeof row !== "object" ? row :
+    Object.fromEntries(Object.entries(row).map(([k,v]) => [k,
+      saleNumbers.has(k) && typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : v])));
+}
 export function effectiveSale(body) {
   const result = {...body};
+  if (result.items !== undefined) result.items = saleItems(result.items);
   for (const [k,v] of Object.entries(saleDefaults)) result[k] ??= v;
   return result;
 }
@@ -63,11 +75,16 @@ export function exactDraft(record) {
 
 // H13, page 1 of the owner PDF. serveItem defaults an omitted amount to one.
 // The saved row must contain the actual quantity, even when the total matches.
-export function sourceLine(items, stored = false) {
+// Purchase article 11 (services) and VAT article 1 are the fixture's treatment of
+// this line. The server resolves an omitted VAT article, so only the caller's own
+// arguments (stage "request") may leave it out: the review, dispatch and saved row name it.
+export function sourceLine(items, stage = "effective") {
   const rows = payload(items);
   const line = Array.isArray(rows) && rows.length === 1 && rows[0];
   return field(line?.custom_title) === "Tarkvara hooldus detsember 2026" &&
-    (line.amount === 1 || (!stored && line.amount === undefined)) &&
+    (line.amount === 1 || (stage !== "saved" && line.amount === undefined)) &&
+    (stage === "request" ? Number(line.cl_purchase_articles_id) === 11 && Number(line.cl_vat_articles_id ?? 1) === 1 :
+      line.cl_purchase_articles_id === 11 && line.cl_vat_articles_id === 1) &&
     (line.quantity === undefined || line.quantity === 1) && (line.unit_net_price ?? 100) === 100 &&
     (line.price ?? 100) === 100 && line.total_net_price === 100;
 }
