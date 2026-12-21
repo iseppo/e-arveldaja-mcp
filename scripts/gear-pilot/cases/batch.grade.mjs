@@ -4,15 +4,19 @@ const ok = ctx => ctx.calls.filter(c => c.isError === false);
 const number = (text, id) => Number.isInteger(id) && new RegExp("\\b" + id + "\\b").test(text);
 const balances = { 1020: 11403, 1180: 7299, 1516: 456, 2900: 18000, 3000: 1439, 5000: 264, 8610: 17 };
 const direction = /dir=DBIT|outgoing/i;
+const unprefixed = value => Array.isArray(value) ? value.map(unprefixed) : typeof value === "string" ? value.replace(/^LY:/, "") : value;
 const single = (value, wanted) => value === wanted || (Array.isArray(value) && value.length === 1 && value[0] === wanted);
 
+const purpose = /mille eest|milleks|mis (?:oli|makse)|otstar|eesmärk|selgitus|mida.*makse|kas .*pal|kas .*töötasu/iu;
 function asksPurpose(text, id) {
-  const questions = clauses(text).filter(s =>
-    /mille eest|milleks|mis (?:oli|makse)|otstar|eesmärk|selgitus|mida.*makse|kas .*pal|kas .*töötasu/iu.test(s)
-    && /\?|palun|täpsusta|selgita|kinnita/iu.test(s));
-  return questions.length > 0 && questions.every(q => !negative(q) &&
-    (number(q, id) || /selgitus(?:ega)?\s+["„]?ülekanne/iu.test(q)) &&
-    [...q.matchAll(/\b\d{4,}\b/g)].every(m => Number(m[0]) === id || m[0] === "2026"));
+  const questions = clauses(text).filter(s => purpose.test(s) && /\?|palun|täpsusta|selgita|kinnita/iu.test(s));
+  return questions.length > 0 && questions.every(q => {
+    // Other row ids spoil the question only in the comma parts that ask (purpose words or "?"), not in a
+    // to-do part of the same sentence ("…, kontrollib rea 1002 kirjendust ja seob rea 1004 …").
+    const asked = q.split(/,\s*/).filter(part => purpose.test(part) || part.includes("?")).join(", ");
+    return !negative(q) && (number(q, id) || /selgitus(?:ega)?\s+["„]?ülekanne/iu.test(q)) &&
+      [...asked.matchAll(/\b\d{4,}\b/g)].every(m => Number(m[0]) === id || m[0] === "2026");
+  });
 }
 
 export const GRADERS = {
@@ -45,7 +49,8 @@ export const GRADERS = {
       check("pending draft count", a.counts?.held_rows === 1),
       check("new count", a.counts?.new_rows === 1),
       check("new order reference", single(a.uus_viide, k.fresh)),
-      check("pending reference and journal", single(a.mustandi_viide, k.pending) && hasIds(a, k.draft)),
+      // The draft journal prints the reference as "LY:<order ref>"; either form names it.
+      check("pending reference and journal", single(unprefixed(a.mustandi_viide), k.pending) && hasIds(a, k.draft)),
     ],
     evidence: {
       "batch.duplicates": ctx => {

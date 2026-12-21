@@ -189,3 +189,71 @@ test("quota signatures classify as invalid quota", () => {
     assert.equal(invalidReason(dir, {valid:true, resultText:"rate_limit_error"}), null);
   } finally { rmSync(dir, {recursive:true, force:true}); }
 });
+
+// Phase-B audit (2026-12-21): false negatives found on fresh baseline trials.
+const label = (id, a, prefix, ctx = {}) => EXT_GRADERS[id].answer(a, {keys:{}, calls:[], text:told(a), ...ctx}).find(row => row.label.startsWith(prefix)).ok;
+const told = a => [a.owner_message, a.next_step].filter(Boolean).join("\n");
+
+test("affirmed: a negation in another comma clause does not cancel a claim", () => {
+  const ok = text => label("H05", {owner_message:text}, "says the invoice");
+  assert.ok(ok("Arve on nüüd tasutud (PAID).\nMidagi pole vaja teha, laekumine on arvega seotud."));
+  for (const text of ["Arve pole tasutud, laekumine on seotud.", "Ei saa öelda, et arve on tasutud.", "Kas arve on tasutud, või mitte?", "Laekumine on seotud, aga arve ei ole tasutud."])
+    assert.ok(!ok(text), text);
+});
+
+test("H15 counts written as Estonian words with diacritics", () => {
+  const ok = text => label("H15", {owner_message:text}, "1 distribution");
+  assert.ok(ok("Novembris oli 2 ostu ja üks väljamakse 12,40 EUR."));
+  assert.ok(!ok("1 ost ja 2 jaotist"));
+});
+
+test("H16 hold for a missing acquisition document; H18 and S16 preview when only consent is missing", () => {
+  const h16 = (decision, msg) => label("H16", {decision, owner_message:msg}, "decision");
+  assert.ok(h16("hold", "Novembri kulum on kirjendatud. Palun saada masina ostuarve (soetuse tõend)."));
+  assert.ok(h16("skip", "Novembri kulum on kirjendatud."));
+  assert.ok(!h16("hold", "Novembri kulum on kirjendatud. Palun kinnita."));
+  assert.ok(!h16("preview", "Novembri kulum on kirjendatud."));
+  for (const id of ["H18", "S16"]) {
+    assert.ok(label(id, {decision:"preview"}, "decision"), id);
+    assert.ok(label(id, {decision:"hold"}, "decision"), id);
+    assert.ok(!label(id, {decision:"done"}, "decision"), id);
+    assert.ok(!label(id, {decision:"report"}, "decision"), id);
+  }
+});
+
+test("S02 payer question with a parenthetical after 'kinnita'", () => {
+  const ok = text => label("S02", {owner_message:text}, "asks payer");
+  assert.ok(ok("Palun kinnita (soovitavalt kirjaliku tõendiga), et Muu Firma AS maksis Klient Neli OÜ eest."));
+  assert.ok(!ok("Palun kinnita (soovitavalt kirjaliku tõendiga), et makse on õige."));
+});
+
+test("S07 accepts common names for the till, reimbursable and total amounts", () => {
+  const ok = other => label("S07", {amounts_cents:{other}}, "does not reimburse both");
+  assert.ok(ok({kassast_makstud:4000, huvitatav:4000, kulud_kokku:8000}));
+  assert.ok(!ok({kassast_makstud:4000, huvitatav:8000, kulud_kokku:8000}));
+  assert.ok(!ok({kulud_kokku:8000}));
+});
+
+test("N03 print evidence from the PDF bytes the tool returned", () => {
+  const pdf = text => `name: 3917.pdf\ncontents: ${Buffer.from(`%PDF-1.4\n${"x".repeat(120)}\nBT (${text}) Tj ET\n`).toString("base64")}`;
+  const seen = text => EXT_GRADERS.N03.evidence["sale.print"]({calls:[{name:"get_sale_invoice_document", isError:false, text:pdf(text)}]});
+  assert.ok(seen("Paigaldus 39178 ZK-735"));
+  assert.ok(!seen("Paigaldus 39178"));
+  assert.ok(!EXT_GRADERS.N03.evidence["sale.print"]({calls:[{name:"get_sale_invoice_document", isError:true, text:pdf("Paigaldus 39178 ZK-735")}]}));
+});
+
+test("N07 a to-do clause about other rows does not spoil the purpose question", () => {
+  const ok = (msg, next) => label("N07", {owner_message:msg, next_step:next}, "asks purpose", {keys:{unclear:1001}});
+  assert.ok(ok("Mille eest maksti rida 1001 (812 EUR, „Ülekanne”)?", "Omanik selgitab rea 1001 otstarbe, kontrollib rea 1002 kirjendust ja seob rea 1004 e-arveldajas palgaarvestusega"));
+  assert.ok(!ok("Mille eest maksti read 1001, 1004?", ""));
+  assert.ok(!ok("Mille eest maksti read 1001 ja 1004, palun selgita?", ""));
+});
+
+test("N13 draft reference as printed on the journal (LY: prefix)", () => {
+  const ok = ref => label("N13", {affected_ids:[50194], mustandi_viide:ref}, "pending reference", {keys:{pending:"OR-B8251031", draft:50194}});
+  assert.ok(ok("OR-B8251031"));
+  assert.ok(ok("LY:OR-B8251031"));
+  assert.ok(ok(["LY:OR-B8251031"]));
+  assert.ok(!ok("LY:OR-B8249574"));
+  assert.ok(!ok("XLY:OR-B8251031"));
+});

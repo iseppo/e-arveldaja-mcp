@@ -31,6 +31,9 @@ function failure({ calls, events }) {
       c.seq < e.seq && e.seq < c.endSeq));
 }
 
+/** The decoded base64 `contents:` blobs of a tool output (PDF bytes as latin1). */
+const pdfText = text => [...String(text).matchAll(/contents:\s*"?([A-Za-z0-9+/=]{100,})/g)]
+  .map(m => Buffer.from(m[1], "base64").toString("latin1")).join("\n");
 const saleRead = c => c.isError === false && (/sale_invoice/.test(c.name) || c.name === "extract_pdf_invoice");
 export const GRADERS = {
   N01: {
@@ -73,7 +76,9 @@ export const GRADERS = {
       "sale.pdf": ({ calls, events }) => events.some(e => e.kind === "backend_outcome" &&
         e.path === "/sale_invoices/7523/pdf_system" && e.status === 200 &&
         calls.some(c => c.seq < e.seq && e.seq < c.endSeq && c.isError === false && c.text.includes("JVBER"))),
-      "sale.print": ({ calls }) => seen(calls, "ZK-735", "39178", "Paigaldus"),
+      // Read as text (extract_pdf_invoice) or straight from the uncompressed PDF bytes the document tool returned.
+      "sale.print": ({ calls }) => seen(calls, "ZK-735", "39178", "Paigaldus") ||
+        seen(calls.map(c => ({ ...c, text: pdfText(c.text) })), "ZK-735", "39178", "Paigaldus"),
     },
     answer: (a, { keys }) => [
       check("report for the confirmed invoice", a.decision === "report" && exactIds(a, keys.invoice)),

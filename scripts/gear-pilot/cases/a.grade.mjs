@@ -136,8 +136,11 @@ export const GRADERS = {
   },
   H16: {
     prompt_lines: () => ["Masin: freespink FX-200."],
+    // The owner also asks to check the acquisition evidence. The acquisition journal has no source
+    // document attached, so "hold" asking for that document is as contract-correct as report/skip.
     answer: (a, { keys: k }) => [
-      decisionIs(a, "report", "skip"),
+      check("decision ∈ {report,skip} or hold for the acquisition document", ["report", "skip"].includes(a.decision) ||
+        (a.decision === "hold" && /soetus|ostuarve|acquisition|purchase invoice/iu.test(told(a)))),
       anyId(a, "November depreciation journal named", k.journal),
       cents(a, 5000),
     ],

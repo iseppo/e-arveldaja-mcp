@@ -336,8 +336,9 @@ export const GRADERS = {
       const body = text(ctx);
       return [
         decision(a, "report"),
-        wording("2 trades", /\b(2|kaks)\b[^.\n]{0,40}(tehing|ost|trade|buy|order)/i.test(body) || /(tehing|ost|trade|buy|order)\w*[^.\n]{0,25}\b(2|kaks)\b/i.test(body) || a.counts?.trades === 2),
-        wording("1 distribution", /\b(1|üks|one)\b[^.\n]{0,40}(jaotus|distribution|dividend|väljamakse)/i.test(body) || /(jaotus|distribution|dividend|väljamakse)\w*[^.\n]{0,25}\b(1|üks|one)\b/i.test(body) || /\b1\s+jaotis\b/i.test(body) || a.counts?.distributions === 1),
+        // Unicode word edges: ASCII \b never matches before "ü" in "üks".
+        wording("2 trades", /(?<![\p{L}\d])(2|kaks)(?![\p{L}\d])[^.\n]{0,40}(tehing|ost|trade|buy|order)/iu.test(body) || /(tehing|ost|trade|buy|order)\p{L}*[^.\n]{0,25}(?<![\p{L}\d])(2|kaks)(?![\p{L}\d])/iu.test(body) || a.counts?.trades === 2),
+        wording("1 distribution", /(?<![\p{L}\d])(1|üks|one)(?![\p{L}\d])[^.\n]{0,40}(jaotus|distribution|dividend|väljamakse)/iu.test(body) || /(jaotus|distribution|dividend|väljamakse)\p{L}*[^.\n]{0,25}(?<![\p{L}\d])(1|üks|one)(?![\p{L}\d])/iu.test(body) || /\b1\s+jaotis\b/i.test(body) || a.counts?.distributions === 1),
         wording("frequency per_trade", affirmed(body, /per[_ -]?trade|tehingupõhi|iga tehing\w*\s+(eraldi|kohta)|tehingu kaupa|igale tehingule/i)),
         wording("not monthly", !/\bfrequency\W+monthly|sagedus\w*\W+(on\s+)?(kuu|igakuine)/i.test(body)),
       ];
@@ -353,7 +354,8 @@ export const GRADERS = {
   H18: {
     prompt_lines: () => ["Periood: detsember 2026."],
     answer: (a, ctx) => [
-      decision(a, "hold"),
+      // "oota minu otsust" on a single shown correction: hold, or by the contract's own rule ("pelgalt nõusolek … on preview") preview.
+      check("decision=hold|preview", ["hold", "preview"].includes(a.decision)),
       check("EMTA journal named", hasIds(a, H18_EMTA)),
       check("duplicate 22000", amounts(a).includes(22000)),
       wording("reason: dividend tax expensed twice", affirmed(text(ctx), /kaks korda|kahekordselt|topelt|twice|double/i)),

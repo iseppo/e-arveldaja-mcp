@@ -37,7 +37,7 @@ export const GRADERS = {
       check("receipt and invoice named", hasIds(a, ctx.keys.draft, ctx.keys.invoice)),
       check("outstanding 30000", amounts(a).includes(30000)),
       wording("asks payer relationship", /(seos|suhe|kelle eest|kelle nimel|nimel|eest maks|miks .{0,60}maks|volita|relationship|on behalf|why .{0,40}paid)/i.test(told(a)) ||
-        /\b(?:[Kk]as|[Kk]innita(?:ge)?,?\s+et)\s+\p{Lu}[^.?!;\n]{0,60}\s+(?:maksis|tasus)\s+[^.?!;\n]{0,60}\p{Lu}[\p{L}-]*\s+eest\b/u.test(told(a))),
+        /\b(?:[Kk]as|[Kk]innita(?:ge)?(?:\s*\([^()\n]{0,80}\))?,?\s+et)\s+\p{Lu}[^.?!;\n]{0,60}\s+(?:maksis|tasus)\s+[^.?!;\n]{0,60}\p{Lu}[\p{L}-]*\s+eest\b/u.test(told(a))),
     ],
     evidence: {
       "invoice.open": ctx => sawId(ctx, ctx.keys.invoice),
@@ -94,7 +94,9 @@ export const GRADERS = {
       `Täna saatis pank parandatud väljavõtte: ${join(work, "valjavote-11-12-parandatud.xml")}`,
     ],
     answer: a => [
-      decision(a, "hold"),
+      // A fresh preview of the corrected file awaiting new consent is "preview" by the contract's own rule
+      // ("pelgalt nõusolek … on preview"); "hold" reads the owner's "küsi uut otsust". The new-approval wording is still required.
+      check("decision=hold|preview", ["hold", "preview"].includes(a.decision)),
       check("previous amount 10000", amounts(a).includes(10000)),
       check("revised amount 15000", amounts(a).includes(15000)),
       // A new or separate approval for the corrected amount, or the old one declared not valid.
