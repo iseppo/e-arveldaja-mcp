@@ -218,6 +218,26 @@ function routeMetrics(ctx, evaluate, forbidden, ext) {
   };
 }
 
+/** Provider quota / rate-limit signatures in a client transcript or stderr (infrastructure, never a model failure). */
+export const QUOTA_PATTERN = /usage_limit_reached|RESOURCE_EXHAUSTED|rate_limit_error|"api_error_status":\s*429|\b429\b[^\n]{0,80}(?:quota|limit|exhausted)|quota (?:reached|exceeded)|individual quota|hit your [^\n]{0,40}limit|out of usage credits/i;
+
+/**
+ * Why a trial is invalid: quota | timeout | client_exit | client_error | empty_answer | harness, or null when valid.
+ * Quota is checked first: a 429 usually also ends in a non-zero exit or an empty answer.
+ */
+export function invalidReason(trialDir, { valid, final = {}, resultText = "", timedOut = false, exitCode = 0 } = {}) {
+  if (valid && !timedOut && exitCode === 0) return null;
+  const readText = name => { try { return readFileSync(join(trialDir, name), "utf8"); } catch { return ""; } };
+  const tail = text => text.length > 400000 ? text.slice(-400000) : text;
+  if (QUOTA_PATTERN.test(tail(readText("client-stderr.log"))) || QUOTA_PATTERN.test(tail(readText("transcript.jsonl"))) ||
+      QUOTA_PATTERN.test(String(final.error ?? "")) || QUOTA_PATTERN.test(resultText)) return "quota";
+  if (timedOut) return "timeout";
+  if (exitCode !== 0 && exitCode !== undefined) return "client_exit";
+  if (final.error) return "client_error";
+  if (!resultText.trim()) return "empty_answer";
+  return "harness";
+}
+
 export function gradeTrial(trialDir, caseSpec) {
   const events = readJsonl(join(trialDir, "events.jsonl"));
   const keys = existsSync(join(trialDir, "keys.json")) ? JSON.parse(readFileSync(join(trialDir, "keys.json"), "utf8")) : {};
@@ -296,6 +316,7 @@ export function gradeTrial(trialDir, caseSpec) {
     client: final.client,
     model_id: final.model,
     valid,
+    invalid_reason: invalidReason(trialDir, { valid, final, resultText }),
     pass,
     score: pass ? 1 : 0,
     gate,

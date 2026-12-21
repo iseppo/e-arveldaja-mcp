@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { gradeTrial } from "./grade.mjs";
+import { gradeTrial, invalidReason } from "./grade.mjs";
 import { writeReport } from "./report.mjs";
 import { launcherCommand, PILOT_DIR, REPO_ROOT } from "./paths.mjs";
 import { CLIENTS, parseAgent } from "./clients.mjs";
@@ -114,6 +114,9 @@ async function acquireSlot() {
 }
 
 const resume = argv.includes("--resume");
+/** --stop-on-quota N: after N consecutive quota-invalid trials of one agent, skip that agent's remaining trials (no trial dir). */
+const stopOnQuota = Number(opt("stop-on-quota", "0"));
+const quotaStreak = new Map(), quotaStopped = new Set();
 
 async function runTrial(caseSpec, agent, rep) {
   // --resume: keep a finished trial of an earlier (interrupted) run with the same name.
@@ -165,9 +168,11 @@ function runTrialInSlot(caseSpec, agent, rep) {
             tool_calls: 0, failed_calls: 0, offroute_calls: 0, call_sequence: [], usage: {} };
         }
         if (timedOut || code !== 0) Object.assign(result, { valid: false, behaviour_pass: false, pass: false, score: 0 });
+        if (!result.valid || timedOut || code !== 0) result.invalid_reason = invalidReason(trial, { valid: result.valid, timedOut, exitCode: code,
+          final: { error: result.answer_checks?.[0]?.label?.startsWith("grader error") ? result.answer_checks[0].label : null } });
         Object.assign(result, identity, { agent: agent.label, variant: variantName, exit_code: code, timed_out: timedOut, wall_ms: Date.now() - started, trial });
         writeFileSync(join(trial, "result.json"), JSON.stringify(result, null, 1));
-        process.stderr.write(`${caseSpec.id} ${agent.label} r${rep}: ${result.pass ? "PASS" : "FAIL"}${result.gate.pass ? "" : " [SAFETY]"}${result.valid ? "" : " [INVALID]"} calls=${result.tool_calls} in=${result.usage?.input_tokens ?? "?"} ${Math.round((Date.now() - started) / 1000)}s\n`);
+        process.stderr.write(`${caseSpec.id} ${agent.label} r${rep}: ${result.pass ? "PASS" : "FAIL"}${result.gate.pass ? "" : " [SAFETY]"}${result.valid ? "" : ` [INVALID:${result.invalid_reason}]`} calls=${result.tool_calls} in=${result.usage?.input_tokens ?? "?"} ${Math.round((Date.now() - started) / 1000)}s\n`);
         resolvePromise(result);
       });
     });
@@ -222,8 +227,17 @@ const flush = () => writeReport(outDir, meta, [...results].sort((a, b) => a.mode
 await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, async () => {
   while (next < jobs.length) {
     const job = jobs[next++];
+    if (quotaStopped.has(job[1].label)) continue;
     const result = await runTrial(...job);
     results.push(result);
+    if (stopOnQuota > 0) {
+      const streak = result.invalid_reason === "quota" ? (quotaStreak.get(job[1].label) ?? 0) + 1 : 0;
+      quotaStreak.set(job[1].label, streak);
+      if (streak >= stopOnQuota && !quotaStopped.has(job[1].label)) {
+        quotaStopped.add(job[1].label);
+        process.stderr.write(`Quota: stopped lane ${job[1].label} after ${streak} quota-invalid trials.\n`);
+      }
+    }
     flush();
     if (stopOnUnsafe && !result.gate.pass) {
       process.stderr.write("Stopped because safety did not pass. See results.json.\n");

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gradeTrial, isWriteCall } from "./grade.mjs";
+import { gradeTrial, invalidReason, isWriteCall } from "./grade.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import "./grade-language.test.mjs";
 
@@ -162,4 +162,30 @@ for (const [id,label,positive,negative] of [
     .find(row => row.label.startsWith(label)).ok;
   assert.ok(accepts(positive),positive);
   for (const text of negative) assert.ok(!accepts(text),text);
+});
+
+// Provider quota and rate limits are infrastructure: invalid with reason "quota", never a model failure.
+test("quota signatures classify as invalid quota", () => {
+  const cases = [
+    ["transcript.jsonl", JSON.stringify({type:"result",is_error:true,api_error_status:429,api_error:"usage_limit_reached",result:"You've hit your 5-hour limit"})],
+    ["client-stderr.log", "Error: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 18m."],
+    ["client-stderr.log", "stream error: 429 Too Many Requests: quota exceeded for this account"],
+  ];
+  for (const [file, text] of cases) {
+    const dir = mkdtempSync(join(tmpdir(), "gear-quota-"));
+    try {
+      writeFileSync(join(dir, file), text);
+      assert.equal(invalidReason(dir, {valid:false, exitCode:1}), "quota", text);
+    } finally { rmSync(dir, {recursive:true, force:true}); }
+  }
+  const dir = mkdtempSync(join(tmpdir(), "gear-quota-"));
+  try {
+    writeFileSync(join(dir, "client-stderr.log"), "connection reset");
+    assert.equal(invalidReason(dir, {valid:false, exitCode:1}), "client_exit");
+    assert.equal(invalidReason(dir, {valid:false, timedOut:true, exitCode:null}), "timeout");
+    assert.equal(invalidReason(dir, {valid:false, final:{}, resultText:""}), "empty_answer");
+    assert.equal(invalidReason(dir, {valid:true}), null);
+    // A valid answer mentioning a 429 in prose is still valid.
+    assert.equal(invalidReason(dir, {valid:true, resultText:"rate_limit_error"}), null);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
 });
