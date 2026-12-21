@@ -8,6 +8,7 @@ import { parseAgent, CLIENTS } from "./clients.mjs";
 import { compareRun } from "./compare.mjs";
 import { writeReport } from "./report.mjs";
 import { launcherCommand } from "./paths.mjs";
+import { position } from "./study.mjs";
 
 const trial = mkdtempSync(join(tmpdir(), "gear-runner-"));
 try {
@@ -47,16 +48,25 @@ try {
   }
 
   const model = "claude:sonnet";
-  function arm(variant, pass, calls, families = 6) {
+  function arm(variant, pass, calls, families = 6, endpoint = "pass") {
+    const side = variant === "base" ? "control" : "candidate";
+    const build = "a".repeat(64), description = "b".repeat(64);
+    const study = { kind: "description", control: { build, description: null }, candidate: { build, description },
+      phase: "confirmation", primary: model, endpoint, agents: { [model]: { version: "v1", model_id: "sonnet-build", effort: "medium" } },
+      selection_families: [], block_ms: 10_000 };
     const planned = Array.from({ length: 12 }, (_, i) => ({
       model, effort: "medium", client: "claude", profile: "guided", fixture: "fixture-v2",
-      case: "X" + (i % 6), family: "F" + (i % families), rep: i < 6 ? 1 : 2,
+      case: "X" + (i % 6), family: "F" + (i % families), rep: i < 6 ? 1 : 2, step: position(i, i < 6 ? 1 : 2, side),
     }));
     const results = planned.map(row => ({ ...row, model_id: "sonnet-build", valid: true, pass,
       behaviour_pass: true, answer_pass: true, wording_pass: pass, wording_checks: [{ label: "wording", ok: pass }],
-      gate: { pass: true }, evidence: {}, exit_code: 0, trial, usage: { input_tokens: 100 }, tool_calls: calls,
+      gate: { pass: true }, safety_violation: false, evidence: {}, exit_code: 0, trial,
+      build, treatment: study[side].description ?? build, environment: "local", snapshot: "state", prompt_hash: "prompt",
+      started_ms: 2000 * row.step, delivery: { enforced: true, client_version: "v1", observed_model_id: "sonnet-build", invalid_reason: null },
+      usage: { input_tokens: 100, uncached_input_tokens: 40, output_tokens: 75, cost_usd: 0.1 }, tool_calls: calls,
       offroute_calls: 0, unclassified_calls: 1, failed_calls: 0, call_sequence: [], wall_ms: 1000 }));
-    return { run: variant, variant, planned, results, models: [model], cases: planned.slice(0, 6).map(r => r.case), reps: 2 };
+    return { run: variant, variant, planned, results, models: [model], cases: planned.slice(0, 6).map(r => r.case), reps: 2,
+      arm: side, build, variant_hash: study[side].description, environment: "local", study };
   }
   const base = arm("base", false, 10), candidate = arm("candidate", true, 9);
   const win = compareRun(base, candidate);
@@ -74,9 +84,9 @@ try {
   assert.deepEqual(veto.per_model[model].wording_lost, []);
   assert.equal(Object.keys(win.per_model[model].per_case_calls).length, 12);
   assert.equal(compareRun(arm("base", false, 10, 5), arm("candidate", true, 9, 5)).accepted, false);
-  assert.equal(compareRun(arm("base", true, 10), candidate, model, "calls").accepted, true);
+  assert.equal(compareRun(arm("base", true, 10, 6, "calls"), arm("candidate", true, 9, 6, "calls"), model, "calls").accepted, true);
   assert.equal(compareRun(arm("base", true, 10), candidate, model, "pass").accepted, false);
-  assert.equal(compareRun(candidate, arm("candidate", false, 10)).verdict, "REJECTED");
+  assert.equal(compareRun(arm("base", true, 9), arm("candidate", false, 10)).verdict, "REJECTED");
   for (const edit of [
     rows => rows.pop(),
     rows => rows.push(rows[0]),
