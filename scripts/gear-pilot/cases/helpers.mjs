@@ -1,6 +1,13 @@
 // Shared grading helpers for case modules. Must NOT import ../grade.mjs
 // (grade.mjs → cases/index.mjs → *.grade.mjs would form a top-level-await cycle).
 
+/**
+ * Answer contract of newly issued prompts, stored in trial.json. A trial is graded under its own:
+ * none or 1 = historical prompts, 2 = typed facts, 3 = also S01 gross/vat, S16 previous_approval_valid,
+ * S17 january_can_close and P07/P08 draft_action.
+ */
+export const RUBRIC = 3;
+
 export const check = (label, ok) => ({ label, ok: Boolean(ok) });
 
 /** Digits-only id set from answer.affected_ids. */
@@ -40,7 +47,7 @@ export function clauses(text) {
 export const negative = s => /(?<!\p{L})(?:ei|ära|ärge|mitte|pole|polnud|väldi|vale|väär|not|never|no)(?!\p{L})/iu.test(s);
 // Coordinate comma clauses of one sentence ("Midagi pole vaja teha, laekumine on seotud"): a negation in one
 // does not reach the other. Subordinate clauses (", et …", ", kas …") stay joined: the main clause's negation applies.
-const coordinate = s => s.split(/,\s*(?=\S)(?!(?:et|kas|kui|sest|mis|mida|mille\p{L}*|kus|kuna|nagu|ehkki|kuigi|või|ega|that|if|whether|because|or)(?!\p{L}))/iu);
+export const coordinate = s => s.split(/,\s*(?=\S)(?!(?:et|kas|kui|sest|mis|mida|mille\p{L}*|kus|kuna|nagu|ehkki|kuigi|või|ega|that|if|whether|because|or)(?!\p{L}))/iu);
 export function affirmed(text, pattern) {
   const relevant = clauses(text).filter(s => pattern.test(s));
   return relevant.length > 0 && relevant.every(s => {

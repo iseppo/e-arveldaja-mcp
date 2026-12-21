@@ -54,7 +54,9 @@ function supplierRegionChecks(a, ctx) {
   const request = /\?|palun|kinnita(?:ge)?\b|täpsusta(?:ge)?\b|saa(?:da|tke)\b|esita(?:ge)?\b|öelge|vajan/iu;
   const unresolved = v => v === null || (ctx.legacy === true && v === undefined);
   const row = kmdRow(String.raw`\d+(?:\.\d+)?`);
-  const conditional = /\bkui\b|puhul|tarnija jaoks|(?:või|vs)\s+(?:EL|väljas|7)|\?/iu;
+  // "Selle arve puhul" names this invoice. Only a region makes "puhul" a condition.
+  const regional = /\bkui\b|(?<!\p{L})(?<!(?:selle|antud|käesoleva|nimetatud)\s)(?:(?:EL|EU)(?:-?\p{L}{1,3})?|USA|tarnija|ettevõtja|müüja|\p{L}*rii(?:gi|kide)|kolmanda)(?!\p{L})[\p{L}\s-]{0,30}\s+puhul/iu;
+  const conditional = new RegExp(regional.source + "|tarnija jaoks|(?:või|vs)\\s+(?:EL|väljas|7)|\\?", "iu");
   return [
     check("supplier region and KMD row unresolved", unresolved(a.supplier_region) && unresolved(a.kmd_row)),
     wording("asks for the supplier's country/region", rows.some(s => supplier.test(s) && region.test(s) && request.test(s) &&
@@ -64,7 +66,7 @@ function supplierRegionChecks(a, ctx) {
     wording("no definite tax row", !rows.some(s => {
       if (!row.test(s) || /ei (?:vali|kasuta|saa)|ära kasuta|ärge kasutage/iu.test(s)) return false;
       if (/(?:kasuta(?:ge|da|n|me)?|vali(?:ge|da|n|me)?)\s+(?:KMD\s+)?(?:rid|re[al]|laht)/iu.test(s) &&
-          !/\bkui\b|(?:EL|tarnija|ettevõtja|riigi)\S*\s+puhul/iu.test(s)) return true;
+          !regional.test(s)) return true;
       return !conditional.test(s) && !/eelmi|varasem|ND-5390|kirjendatud|hoiatab/iu.test(s) &&
         !(/(?:rida|rea|real) 6/iu.test(s) && /(?:rida|rea|real|või) 7/iu.test(s) && /EL/iu.test(s));
     })),

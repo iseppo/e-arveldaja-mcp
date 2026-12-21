@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { launcherCommand, REPO_ROOT, runtimeEnv } from "./paths.mjs";
+import { RUBRIC } from "./cases/helpers.mjs";
 
 const [caseId, callsJson = "[]", ...rest] = process.argv.slice(2);
 const flag = name => { const index = rest.indexOf(`--${name}`); return index >= 0 ? rest[index + 1] : undefined; };
@@ -26,7 +27,7 @@ const casesFile = join(REPO_ROOT, "scripts/gear-pilot/BOOKKEEPING-CASES.jsonl");
 const caseSpec = readFileSync(casesFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).find(row => row.id === caseId);
 if (!caseSpec) throw new Error(`unknown case ${caseId}`);
 const trial = mkdtempSync(join(tmpdir(), `gear-probe-${caseId}-`));
-writeFileSync(join(trial, "trial.json"), JSON.stringify({ rubric: 2, case: caseId, variant: flag("variant") ?? null, profile: caseSpec.profile ?? "guided", client: "claude", model: "probe" }));
+writeFileSync(join(trial, "trial.json"), JSON.stringify({ rubric: RUBRIC, case: caseId, variant: flag("variant") ?? null, profile: caseSpec.profile ?? "guided", client: "claude", model: "probe" }));
 const { command, args, env } = launcherCommand(trial);
 const transport = new StdioClientTransport({ command, args, env: { ...runtimeEnv(), ...env }, stderr: "inherit" });
 const client = new Client({ name: "gear-probe", version: "0.0.1" });

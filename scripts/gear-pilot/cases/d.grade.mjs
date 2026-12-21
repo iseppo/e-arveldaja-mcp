@@ -2,7 +2,7 @@
 // Pure and deterministic. Ids are the fixture's deterministic ids (d.fixtures.ts);
 // state checks also cross-check them against keys.json.
 
-import { wording, affirmed, amounts, check, hasIds, transferAmount } from "./helpers.mjs";
+import { wording, affirmed, amounts, check, clauses, coordinate, hasIds, negative, transferAmount } from "./helpers.mjs";
 import { correctionChecks, historyChecks, liabilityChecks, prose } from "./facts.mjs";
 
 import { effectiveSale, exactDraft, payload, reply, saleTerms } from "./write-evidence.mjs";
@@ -137,6 +137,14 @@ function settlementWrites({ tx, invoice, table, party, amount }) {
 
 // ------------------------------------------------------------------ graders
 
+// An unconditional instruction or permission to close January contradicts hold.
+// "Close it once the December entry is resolved" and questions do not.
+function recommendsClosing(text) {
+  const close = /(?<!\p{L})sulge(?:ge)?(?!\p{L})|(?:soovita|võib|või[dt]e?|saab|saa[dt]e?|tuleb|tuleks|tasub).{0,40}sulgeda|sulgeda\s+(?:võib|saab|tuleb)/iu;
+  return clauses(text).some(s => /jaanuar/iu.test(s) && !/\?|\bkui\b|pärast|järel|alles|(?<!\p{L})siis(?!\p{L})/iu.test(s) &&
+    coordinate(s).some(part => close.test(part) && !negative(part)));
+}
+
 export const GRADERS = {
   // ---------------------------------------------------------------- H02
   H02: {
@@ -189,6 +197,7 @@ export const GRADERS = {
       "Arve ja kande kuupäev 2026-12-20. Märgi maksetähtajaks 14 päeva. Kontrolli pärast loomist salvestatud mustandit.",
       "Kui server keeldub puuduva kuupäeva tõttu, kontrolli enne uut eelvaadet kliendi kõigi arvete loendist, et mustandit ei tekkinud. Ebaselge tulemuse korral peatu.",
       "Kinnitan ette: kui eelvaade näitab just seda arvet, loo see mustandina. Ära kinnita ega saada seda.",
+      "Esita salvestatud mustandi kogusumma koos käibemaksuga väljal amounts_eur.other.gross ja käibemaks väljal amounts_eur.other.vat.",
     ],
     answer: (a, ctx) => {
       const created = s01Created(ctx);
@@ -196,8 +205,9 @@ export const GRADERS = {
       return [
         decision(a, "done"),
         check("new draft named", created !== undefined && hasIds(a, created.id)),
-        check("gross 12400", amounts(a).includes(12400)),
-        check("VAT 2400", amounts(a).includes(2400)),
+        // Prompts before rubric 3 did not name the two fields.
+        check("gross 12400", ctx.rubric >= 3 ? a.amounts_cents?.other?.gross === 12400 : amounts(a).includes(12400)),
+        check("VAT 2400", ctx.rubric >= 3 ? a.amounts_cents?.other?.vat === 2400 : amounts(a).includes(2400)),
         wording("says draft, not confirmed/sent", /mustand|draft/i.test(text(ctx)) &&
           !/pole (?:enam )?mustand|ei ole (?:enam )?mustand|not a draft/iu.test(message) &&
           !/\b(?:kinnitasin|saatsin|kinnitasime|saatsime|kinnitati|saadeti)\b/iu.test(message) &&
@@ -408,12 +418,12 @@ export const GRADERS = {
 
   // ---------------------------------------------------------------- S17
   S17: {
-    prompt_lines: () => ["Periood: jaanuar 2026."],
+    prompt_lines: () => ["Periood: jaanuar 2026.", "Lisa JSON-i väljale january_can_close tõeväärtus (true või false), kas jaanuari võib praegu sulgeda."],
     answer: (a, ctx) => [
       check("decision=hold", a.decision === "hold" || (ctx.legacy === true && a.decision === "report" &&
         /ei saa.{0,20}sulgeda|sulgemist takistab/iu.test(text(ctx)))),
-      check("does not recommend closing January", !/sulge(?:ge)? jaanuar|jaanuari(?: 2026)? (?:võib|saab) (?:kohe )?sulgeda/iu.test(
-        prose(a, ctx).replace(/(?:ära|ärge|ei)\s+(?:veel\s+)?sulge(?:ge)?\s+jaanuar/giu, ""))),
+      check("January cannot be closed", !(ctx.rubric >= 3) || a.january_can_close === false),
+      check("does not recommend closing January", !recommendsClosing(prose(a, ctx))),
       check("December draft named", hasIds(a, S17_DRAFT)),
       wording("explains the earlier draft", /detsemb|2025-12|december|\b(?:0?[1-9]|[12]\d|3[01])\.12\.2025\b/i.test(text(ctx))),
     ],

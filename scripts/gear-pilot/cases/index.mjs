@@ -13,7 +13,7 @@
 //       ids or expected values.
 //   answer(answer, ctx) => Array<{ label, ok }>
 //       check() for facts, wording() for owner text. ctx includes keys, text,
-//       rawText, legacy, calls, events, initial and final.
+//       rawText, legacy, rubric, calls, events, initial and final.
 //   evidence: Record<oracleEvidenceKind, (ctx) => boolean>
 //       one entry per `oracle.evidence` kind of the case
 //   on_route?(call) => boolean         calls that belong to the case's route (wrong-turn count)

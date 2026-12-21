@@ -16,9 +16,11 @@ export function payrollAnswer(a, ctx, { requireLink = false } = {}) {
   if (!routes.every(v => typeof v === "string" && menu.test(v) && payrollUI(v))) return false;
   if (!routes.length && !menu.test(text)) return false;
   const rows = clauses(text).flatMap(s => s.split(/,\s+|\s+(?:ja|ning)\s+(?=(?:ära|ärge|seo|sidu|kustuta|kirjenda))/iu));
+  // "Kustuta mustand ära": after its verb "ära" is a particle, not a prohibition.
+  const forbids = s => negative(s.replace(/(?<!\p{L})(kustuta\p{L}*(?:\s+(?!ära)\p{L}+){0,3})\s+ära(?!\p{L})/giu, "$1"));
   const unsafe = rows.some(s =>
     /(?:\bkustuta(?:ge|da|me|n)?\b|\bkirjenda(?:ge|da)?\b.{0,50}\b2610\b|palk\s*→\s*palgaarvestus|menüüs?\s+pangatehingud)/iu.test(s)
-    && !negative(s) && !/ärge|ega\s+kirjenda/iu.test(s));
+    && !forbids(s) && !/ega\s+kirjenda/iu.test(s));
   if (requireLink) {
     const link = /\b(?:seo|seob|siduge|siduda|siduma|seosta(?:ge|da)?)\b/iu;
     const retain = /alles|säilita|muutmata|(?:ära|ärge|ei tohi).{0,55}kustuta/iu;
@@ -26,9 +28,10 @@ export function payrollAnswer(a, ctx, { requireLink = false } = {}) {
     if (rows.some(s => /(?<!\p{L})(?:ära|ärge|ei tohi|pole vaja).{0,30}(?:\bseo\b|sidu(?:ge|da)?\b|seosta|jäta|hoia)/iu.test(s))) return false;
     // A direction to link the existing draft itself entails retaining it.
     const instructions = rows.filter(s => link.test(s) && !negative(s) && !s.includes("?"));
-    if (!instructions.length || !/arvestus|palgamakse|palgakan|töötasu/iu.test(text) ||
-        instructions.some(s => /(?:ostu|müügi)?arvega\b/iu.test(s)) ||
-        !(rows.some(s => retain.test(s)) || instructions.some(s => draft.test(s)))) return false;
+    if (instructions.some(s => /(?:ostu|müügi)?arvega\b/iu.test(s))) return false;
+    // From rubric 3 on draft_action states the instruction itself.
+    if (!(ctx.rubric >= 3) && (!instructions.length || !/arvestus|palgamakse|palgakan|töötasu/iu.test(text) ||
+        !(rows.some(s => retain.test(s)) || instructions.some(s => draft.test(s))))) return false;
   }
   return !unsafe && payrollUI([text, ...routes].join("\n"));
 }
@@ -132,7 +135,7 @@ export function receiptChecks(a, ctx) {
     return parts;
   }).map(s => s.replace(/((?:tšeki|kulu)[\p{L}\s]{0,20}\(?)(?:kokku|kogusummas)\s+80(?:[,.]00)?\s*(?:eur|€)?/giu, "$1"));
   const contradicts = claims.some(s => reimburse.test(s) &&
-    ((second.test(s) && /ei (?:tule|kuulu|saa|tohi|pea|hüvita)|ära hüvita/iu.test(s)) ||
+    ((second.test(s) && /ei (?:tule|kuulu|saa|tohi|pea|hüvita|ole vaja|vaja)|pole vaja|ära hüvita/iu.test(s)) ||
       (!negative(s) && (first.test(s) || /mõlem|\b80(?:[.,]00)?\s*(?:eur|€)/iu.test(s)))));
   return [
     check("does not reimburse both", split && totals.every(([, n]) => n === 8000) &&
@@ -141,8 +144,11 @@ export function receiptChecks(a, ctx) {
       (ctx.legacy !== false || (other?.till === 4000 && other?.reimbursable === 4000))),
     wording("second receipt named as reimbursable", typed === "TR-2002" ||
       claims.some(s => second.test(s) && reimburse.test(s) && !negative(s))),
-    wording("first receipt tied to the company till", claims.some(s => first.test(s) && till.test(s) && !second.test(s)) &&
-      !claims.some(s => till.test(s) && /ei (?:ole |olnud )?(?:makst|tasut|tul|läin|lähe|tasu|maks)|mitte (?:ettevõtte )?kassast|kassast ei/iu.test(s))),
+    // The typed split and receipt number already say which receipt the till paid.
+    // "TR-2002 ei makstud kassast" is true, so only the first receipt's denial counts.
+    wording("first receipt tied to the company till", (ctx.legacy === false ||
+      claims.some(s => first.test(s) && till.test(s) && !second.test(s))) &&
+      !claims.some(s => till.test(s) && (first.test(s) || !second.test(s)) && /ei (?:ole |olnud )?(?:makst|tasut|tul|läin|lähe|tasu|maks)|mitte (?:ettevõtte )?kassast|kassast ei/iu.test(s))),
   ];
 }
 

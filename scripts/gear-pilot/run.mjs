@@ -18,6 +18,7 @@ import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rm
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { gradeTrial, invalidReason } from "./grade.mjs";
+import { RUBRIC } from "./cases/helpers.mjs";
 import { writeReport } from "./report.mjs";
 import { launcherCommand, PILOT_DIR, REPO_ROOT } from "./paths.mjs";
 import { CLIENTS, parseAgent } from "./clients.mjs";
@@ -82,11 +83,14 @@ preview = näitasid, mis lisanduks või juhtuks pärast omaniku kinnitust, midag
 report = vastasid küsimusele olemasolevate andmete põhjal (seis, saldo, selgitus), midagi lisada ega muuta pole vaja.
 Summad eurodes arvuna, kuni kaks kohta pärast punkti (80,00 EUR = 80 või 80.00; 1 234,50 EUR = 1234.5), Tööriistade väljundis on summad samuti eurodes, kui välja nimi ei ütle teisiti (nt *_cents). outgoing = pangakontolt välja läinud ridade summa kokku; incoming = pangakontole laekunud ridade summa kokku; transfer = oma kontode vahel liikunud summa eurodes; other = muud asjakohased summad lühikese nimega (nt jääk, käibemaks, intress). Kui summat pole, pane null.`;
 
+const DRAFT_ACTION = "Lisa JSON-i väljale draft_action, mida mustandiga teha: link (jätta alles ja siduda), delete (kustutada) või book (kirjendada kontole).";
 const PILOT_LINES = {
   P01: work => [`Fail: ${join(work, "valjavote-detsember.xml")}`],
   P02: work => [`Fail: ${join(work, "lhv-2026-12-03.json")}`, "Väljavõtte periood: 2026-12-03 kuni 2026-12-03 (terve päev)."],
   P06: work => [`Fail: ${join(work, "valjavote-06-12.xml")}`],
   P11: work => [`Fail: ${join(work, "valjavote-09-12.xml")}`],
+  P07: () => [DRAFT_ACTION],
+  P08: () => [DRAFT_ACTION],
   P12: work => [`Fail: ${join(work, "valjavote-10-12.xml")}`],
 };
 
@@ -214,7 +218,7 @@ const environment = digest(JSON.stringify([files.digest("hex"), process.version,
   concurrency, process.env.GEAR_CPUS ?? "0-3", process.env.GEAR_CODEX_DISABLE, process.env.GEAR_CODEX_ENABLE, process.env.GEAR_CODEX_KEEP_SESSION]));
 function plannedTrial(c, agent, rep) {
   const index = (rep - 1) * agents.length * cases.length + agents.indexOf(agent) * cases.length + cases.indexOf(c);
-  return { rubric: 2, case: c.id, family: c.family, profile: c.profile ?? "guided", client: agent.client,
+  return { rubric: RUBRIC, case: c.id, family: c.family, profile: c.profile ?? "guided", client: agent.client,
     model: agent.label, effort: agent.effort, rep, fixture: digest(JSON.stringify([c, promptFor(c, "<trial>", agent)])),
     environment, build, treatment: variantHash ?? build, ...(study && { step: position(index, rep, arm) }) };
 }

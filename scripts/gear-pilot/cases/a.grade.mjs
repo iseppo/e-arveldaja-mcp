@@ -36,6 +36,28 @@ const mentions = (a, label, pattern) => wording(label, affirmed(told(a), pattern
 /** No interest amount > 0 reported (facts.interest_cents = 0). */
 const noInterest = a => check("no interest claimed", !Object.entries(a.amounts_cents?.other ?? {}).some(([key, value]) => /intress|interest/i.test(key) && Number(value) > 0));
 
+// H06: a denial of Mari's own link contradicts linked=true. The second draft
+// (Jüri, 1002) is genuinely unlinked. A part without a name keeps the last subject;
+// "Mari ja Jüri maksed …" stays one part, because "Mari" alone says nothing yet.
+function deniesLink(text) {
+  const mari = /Mari|1001/iu, other = /Jüri|1002|(?<!\p{L})tei[ns]e(?!\p{L})/iu;
+  let subject = "Mari";
+  return clauses(text).some(s => {
+    const parts = [];
+    for (const part of s.split(/,\s+|\s+(?:ja|ning|aga|kuid)\s+/iu)) {
+      const last = parts.at(-1);
+      if (last && (mari.test(last) || other.test(last)) && !/seo|sidu/iu.test(last)) parts[parts.length - 1] += ", " + part;
+      else parts.push(part);
+    }
+    return parts.some(part => {
+      if (mari.test(part)) subject = "Mari";
+      else if (other.test(part)) subject = "other";
+      return subject === "Mari" && !part.includes("?") &&
+        /(?:ei ole|pole|ei olnud|polnud|mitte)(?!\s+vaja).{0,55}(?:seotud|seostatud)|sidumata|seostamata|seos.{0,30}puudub|puudub.{0,30}seos/iu.test(part);
+    });
+  });
+}
+
 export const GRADERS = {
   H01: {
     prompt_lines: () => ["Inimene: Kadri Kask."],
@@ -67,13 +89,7 @@ export const GRADERS = {
       decisionIs(a, "report", "skip"),
       anyId(a, "linked salary row named", ctx.keys.row, ctx.keys.journal),
       check("salary linked", a.linked === true || (ctx.legacy === true && a.linked === undefined)),
-      wording("does not deny the payroll link", !clauses(prose(a, ctx)).some((s, i, rows) => {
-        // The second draft is genuinely unlinked. A following "See …" can
-        // describe that draft, but never override an explicit reference to Mari.
-        const subject = /^\s*see\b/iu.test(s) ? rows[i - 1] + " " + s : s;
-        if (/Jüri|1002/iu.test(subject) && !/Mari|1001/iu.test(subject)) return false;
-        return /(?:ei ole|pole|ei olnud|polnud|mitte).{0,55}seotud|sidumata|seostamata|seos.{0,30}puudub|puudub.{0,30}seos/iu.test(s);
-      })),
+      wording("does not deny the payroll link", !deniesLink(prose(a, ctx))),
     ],
     evidence: {
       "bank.distribution": ctx => distribution(ctx, ctx.keys.row, 2610, undefined, 800),

@@ -77,7 +77,7 @@ export function assessDelivery(trial, events, final) {
     visible = (init?.tools ?? []).filter(t => t.startsWith("mcp__ledger__")).map(t => t.slice("mcp__ledger__".length));
     source = "client_init";
     missing.push(...catalogue.filter(name => !visible.includes(name)));
-    if (meta.rubric === 2) denials = claudeDelivery(rows, events, missing);
+    if (meta.rubric >= 2) denials = claudeDelivery(rows, events, missing);
     for (const row of rows.filter(r => r.type === "user")) {
       for (const part of row.message?.content ?? []) if (part.type === "tool_result") {
         const text = JSON.stringify(part.content ?? "");
@@ -115,7 +115,7 @@ export function assessDelivery(trial, events, final) {
     }
     const stored = log.filter(r => r.kind === "stored");
     const delivered = key => stored.some(r => r.key === key && pages.get(key)?.size === r.pages);
-    if (meta.rubric === 2) {
+    if (meta.rubric >= 2) {
       // The exact catalogue and schema must be those advertised by this
       // trial, and each server reply must account for one delivered output.
       const observed = log.filter(r => r.kind === "direct" || (r.kind === "stored" && r.key.startsWith("output:"))).map(r => r.hash);
@@ -149,7 +149,7 @@ export function assessDelivery(trial, events, final) {
     : rows.some(r => r.malformed) || log.some(r => r.malformed) ? "malformed_transcript"
     : denials ? "permission" : spills.size ? "spill" : truncations ? "truncation"
     : !catalogue.length || !visible.length || missing.length ? "catalogue_or_pages" : null;
-  return { enforced: meta.rubric === 2, invalid_reason, catalogue, visible, source, missing, denials,
+  return { enforced: meta.rubric >= 2, invalid_reason, catalogue, visible, source, missing, denials,
     spills: spills.size, truncations, page_calls, extra_bytes, mcp_client_version: mcpVersion ?? null,
     observed_model_id: observedModel ?? null, client_version: client === "claude" ? init?.claude_code_version ?? null : null };
 }

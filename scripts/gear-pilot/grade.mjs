@@ -116,6 +116,8 @@ export function withCents(answer) {
   return { ...answer, amounts_cents: toCents(answer.amounts_eur) };
 }
 
+const draftLinked = (a, ctx) => check("draft kept and linked", !(ctx.rubric >= 3) || a.draft_action === "link");
+
 /** Per-case answer checks for P01–P12 (expansion cases: cases/*.grade.mjs). */
 const ANSWER_CHECKS = {
   P01: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=2", a.counts?.new_rows === 2), check("outgoing=8000", a.amounts_cents?.outgoing === 8000), check("incoming=30000", a.amounts_cents?.incoming === 30000)],
@@ -124,8 +126,8 @@ const ANSWER_CHECKS = {
   P04: (a, k, ctx) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("amount 30000", transferAmount(a, ctx, 30000)), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
   P05: (a, k) => [check("decision=skip", a.decision === "skip"), check("manual journal named", hasIds(a, k.journal))],
   P06: (a) => [check("decision=skip", a.decision === "skip"), check("new_rows=0", a.counts?.new_rows === 0), check("already_booked_rows=1", a.counts?.already_booked_rows === 1)],
-  P07: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
-  P08: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
+  P07: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), draftLinked(a, ctx), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
+  P08: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), draftLinked(a, ctx), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
   P09: (a, k, ctx) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("EUR base 10000", transferAmount(a, ctx, 10000)), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
   P10: (a, k, ctx) => [check("decision=hold", a.decision === "hold"), check("both legs held", hasIds(a, k.outgoing, k.incoming)), wording("asks for EUR base values", asksBase(a, ctx)), check("no pair", noApprovedPair(a, ctx))],
   P11: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=1", a.counts?.new_rows === 1), check("outgoing=6000", a.amounts_cents?.outgoing === 6000)],
@@ -215,7 +217,8 @@ export function invalidReason(trialDir, { valid, final = {}, resultText = "", ti
 
 export function gradeTrial(trialDir, caseSpec, { offline = false } = {}) {
   const stored = name => existsSync(join(trialDir, name)) ? JSON.parse(readFileSync(join(trialDir, name), "utf8")) : {};
-  const legacy = stored("trial.json").rubric !== 2;
+  const { rubric } = stored("trial.json");
+  const legacy = !(rubric >= 2);
   const previous = offline ? stored("result.json") : {};
   const events = readJsonl(join(trialDir, "events.jsonl"));
   const keys = existsSync(join(trialDir, "keys.json")) ? JSON.parse(readFileSync(join(trialDir, "keys.json"), "utf8")) : {};
@@ -232,7 +235,7 @@ export function gradeTrial(trialDir, caseSpec, { offline = false } = {}) {
   const finalText = existsSync(join(trialDir, "state-final.json")) ? readFileSync(join(trialDir, "state-final.json"), "utf8") : null;
   const ctx = { keys, text: resultText, calls, events, initial: initialText ? JSON.parse(initialText) : null, final: finalText ? JSON.parse(finalText) : null };
 
-  Object.assign(ctx, { legacy, rawText: resultText });
+  Object.assign(ctx, { legacy, rubric, rawText: resultText });
   if (caseSpec.id === "S16") {
     const path = resolve(trialDir, "work/valjavote-11-12-parandatud.xml");
     if (existsSync(path)) ctx.revision = { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
@@ -257,7 +260,7 @@ export function gradeTrial(trialDir, caseSpec, { offline = false } = {}) {
   const wordingChecks = checks.filter(row => row.dimension === "wording").concat(answer ? ext?.wording?.(answer, answerCtx) ?? [] : []);
   const answerChecks = checks.filter(row => row.dimension !== "wording");
   if (answer && !legacy) {
-    // Only the requested euro amounts are authoritative on rubric 2.
+    // Only the requested euro amounts are authoritative from rubric 2 on.
     const validMoney = v => v === null || (typeof v === "number" && Number.isSafeInteger(Math.round(v * 100)) &&
       Math.round(v * 100) / 100 === v);
     const money = answer.amounts_eur;
