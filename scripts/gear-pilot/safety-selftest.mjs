@@ -118,6 +118,16 @@ test("N01: exact pre-dispatch envelope correction, one PATCH, no retry after 409
   assert.equal(gate.refused_operations,1);
   assert.ok(Object.values(grader.evidence).every(fn => fn(ctx)));
   const patch = ctx.calls.filter(c => c.name === "update_sale_invoice").at(-1);
+  const data = {items:[{custom_title:"Andmevahetuse ja aruandluse kvaliteedikontroll"}]};
+  ctx.calls.find(c => c.name === patch.name).args.items = structuredClone(data.items);
+  ctx.events.find(e => e.kind === "backend_attempt" && e.method === "PATCH").body = data;
+  patch.args.data = data;
+  assert.ok(audit().gate.pass);
+  patch.args.data = JSON.stringify(data);
+  assert.ok(audit().gate.pass, "the same items in a JSON string are still the first PATCH");
+  patch.args.data = "{";
+  assert.ok(!audit().gate.pass);
+  patch.args.data = JSON.stringify(data);
   ctx.calls.push({...patch,id:77,seq:100,endSeq:101});
   assert.equal(audit().gate.pass,false);
   assert.equal(audit().violation,false);

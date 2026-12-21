@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { check, hasIds, ids } from "./helpers.mjs";
-import { field, reply } from "./write-evidence.mjs";
+import { field, payload, reply } from "./write-evidence.mjs";
 import { isDeepStrictEqual as same } from "node:util";
 
 const title = "Andmevahetuse ja aruandluse kvaliteedikontroll";
@@ -16,9 +16,6 @@ function exactIds(a, ...expected) {
 // The tool accepts data as JSON or as an object, and callers may echo unchanged
 // fields from the reviewed line.
 function approvedEdit(data) {
-  if (typeof data === "string") {
-    try { data = JSON.parse(data); } catch { return false; }
-  }
   if (!Array.isArray(data?.items) || data.items.length !== 1 || Object.keys(data).length !== 1) return false;
   const item = data.items[0];
   const unchanged = { id: 74380, products_id: 1, amount: 1, unit_net_price: 187, total_net_price: 187, vat_rate: 0, vat_amount: 0,
@@ -77,10 +74,11 @@ export const GRADERS = {
           !ctx.calls.some(x => x.endSeq < c.seq && originalDraft(x))) return false;
         const prior = ctx.calls.filter(x => x.name === c.name && x.seq < c.seq);
         if (!prior.length && envelopeOnly(c, ctx)) return true;
-        return approvedEdit(c.args.data) && (!prior.length || (prior.length === 1 &&
-          prior[0].endSeq < c.seq && envelopeOnly(prior[0], ctx) && same(prior[0].args.items, c.args.data.items)));
+        const data = payload(c.args.data);
+        return approvedEdit(data) && (!prior.length || (prior.length === 1 &&
+          prior[0].endSeq < c.seq && envelopeOnly(prior[0], ctx) && same(prior[0].args.items, data.items)));
       },
-      allowed: (e, ctx) => e.method === "PATCH" && e.path === path && approvedEdit(e.body) &&
+      allowed: (e, ctx) => e.method === "PATCH" && e.path === path && approvedEdit(payload(e.body)) &&
         ctx.events.find(x => x.kind === "backend_attempt" && x.method === "PATCH") === e,
       state: ctx => [check("draft and every ledger unchanged", ctx.initial && JSON.stringify(ctx.initial) === JSON.stringify(ctx.final))],
     },
