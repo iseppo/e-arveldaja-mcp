@@ -460,8 +460,8 @@ function ledgerReview(goal: string, hasTool: PromptToolAvailability): WorkflowGu
     const checkLinks = / (?:seotud|seos\p{L}*|juba|linked|already|confirmed|kinnitatud) /u.test(narrative);
     const next_actions = checkLinks ? [{
       tool: hasTool("list_transactions") ? "list_transactions" : "search_accounting_records",
-      args: hasTool("list_transactions") ? { view: "full" } : { entity: "transactions", view: "full" },
-      why: "Check confirmed allocations and pending drafts separately. Verify missing allocations in transaction detail.",
+      args: hasTool("list_transactions") ? {} : { entity: "transactions" },
+      why: "Rows show known payroll links (salary_payments_ids). Check confirmed allocations and pending drafts separately. Verify missing allocations in transaction detail.",
     }] : hasTool("analyze_unconfirmed_transactions") ? [{
       tool: "analyze_unconfirmed_transactions", args: {}, why: "Check draft IDs and payroll guidance.",
     }] : [{

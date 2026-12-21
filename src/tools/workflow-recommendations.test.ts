@@ -446,7 +446,7 @@ describe("recommend_workflow", () => {
   it.each(["standard", "guided"] as const)("checks existing payroll links beyond drafts on %s", async profile => {
     const result = await callOnProfile(profile, { goal: "Kas töötasu on palgaarvestuses juba seotud?" });
     expect(result.next_actions[0]?.tool).toBe(profile === "standard" ? "list_transactions" : "search_accounting_records");
-    expect(result.next_actions[0]?.args).toEqual(profile === "standard" ? { view: "full" } : { entity: "transactions", view: "full" });
+    expect(result.next_actions[0]?.args).toEqual(profile === "standard" ? {} : { entity: "transactions" });
   });
 
   it("preserves Wise review and import when salary is mentioned", async () => {
