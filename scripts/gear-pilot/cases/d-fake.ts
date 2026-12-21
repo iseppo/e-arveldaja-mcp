@@ -238,10 +238,11 @@ export class InvoiceFakeLedger extends FakeRikLedger {
     if (!client || client.is_deleted) throw conflict("POST", path, "Buyer not found.");
     if (!Array.isArray(body.items) || body.items.length === 0) throw conflict("POST", path, "Products/services are missing");
     if (typeof body.create_date !== "string" || typeof body.journal_date !== "string") throw conflict("POST", path, "Invoice date is missing.");
+    if (!Number.isInteger(body.term_days)) throw conflict("POST", path, "Payment term is missing.");
     const id = this.nextSaleId++;
     const row = {
       sale_invoice_type: "INVOICE", cl_templates_id: this.templates[0]!.id, cl_countries_id: "EST", number_prefix: "", number_suffix: "",
-      term_days: 14, cl_currencies_id: "EUR", currency_rate: 1, show_client_balance: false, receivable_accounts_id: 1210, receivable_accounts_dimensions_id: null,
+      cl_currencies_id: "EUR", currency_rate: 1, show_client_balance: false, receivable_accounts_id: 1210, receivable_accounts_dimensions_id: null,
       ...structuredClone(body),
       id, client_name: client.name, number: `${id}`, status: "PROJECT", payment_status: "", is_deleted: false, journals: [], transactions: [], deliveries: [],
       bank_ref_number: `${id}${7}`,

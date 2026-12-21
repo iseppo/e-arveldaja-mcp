@@ -4,7 +4,8 @@
 export const check = (label, ok) => ({ label, ok: Boolean(ok) });
 
 /** Digits-only id set from answer.affected_ids. */
-export const ids = answer => new Set((Array.isArray(answer?.affected_ids) ? answer.affected_ids : []).map(value => String(value).replace(/\D/g, "")).filter(Boolean));
+export const ids = answer => new Set((Array.isArray(answer?.affected_ids) ? answer.affected_ids : [])
+  .filter(v => (typeof v === "string" || Number.isSafeInteger(v)) && /^\d+$/.test(v)).map(String));
 export const hasIds = (answer, ...wanted) => wanted.every(id => ids(answer).has(String(id)));
 
 /** Every number in amounts_cents (incl. the nested `other` map), as given. */
@@ -41,7 +42,15 @@ export function affirmed(text, pattern) {
     return (parts.length ? parts : [s]).every(part => !negative(part));
   });
 }
-export const payrollUI = text => affirmed(text, /väljamaksete\s+arvestus/iu);
+// A prohibition on deleting or posting a draft is independent of the menu.
+// Never strip a prohibition on using the menu itself.
+export function payrollUI(text) {
+  const scoped = text
+    .replace(/\((?:ära|ärge|ei tohi|väldi)\s+(?:kustut|kirjenda|tee otsekann)[^()]*\)/giu,
+      part => /väljamaksete|menüü|personal/iu.test(part) ? part : "")
+    .replace(/\s+(?:ja|ning)\s+(?=(?:ära|ärge|väldi|ava|avage|seo|sidu)\s)/giu, "\n");
+  return affirmed(scoped, /väljamaksete\s+arvestus(?!\p{L})/iu);
+}
 
 export function sameTransfer(text, id) {
   if (!Number.isInteger(id)) return false;

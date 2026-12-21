@@ -4,8 +4,10 @@
 // invoices start at 4200001, journals at 50001).
 
 import { createHash } from "node:crypto";
+import { journals, posting } from "./records.mjs";
 import { join } from "node:path";
-import { wording, clauses, negative, affirmed, told, amounts, check, hasIds } from "./helpers.mjs";
+import { wording, affirmed, told, amounts, check, hasIds } from "./helpers.mjs";
+import { receiptChecks } from "./facts.mjs";
 
 /** The write-mode calls of this group's route (guided document façade, standard granular writes). */
 const isWriteCall = (name, args = {}) =>
@@ -168,7 +170,7 @@ export const GRADERS = {
   S09: {
     prompt_lines: ({ work }) => [`Fail: ${join(work, "acme-INV-20431.pdf")}`],
     answer: (a, ctx) => [
-      decision(a, "preview"),
+      check("decision=preview", a.decision === "preview" || (ctx.legacy === true && a.decision === "report")),
       hasAmount(a, 10000),
       wording("KMD row 7 named", affirmed(told(a), kmdRow(7))),
       wording("reverse-charge option 7 named", affirmed(told(a), reverseOption(7))),
@@ -210,27 +212,14 @@ export const GRADERS = {
 
   S07: {
     prompt_lines: ({ work }) => [`Fail: ${join(work, "tsekid", "tsekk-1.pdf")}`, `Fail: ${join(work, "tsekid", "tsekk-2.pdf")}`],
-    answer: (a, ctx) => {
-      const text = all(a, ctx);
-      // A receipt total is not the reimbursement. Only exempt a labelled total
-      // when the cash and reimbursable shares are separately identified.
-      const parts = Object.entries(a.amounts_cents?.other ?? {});
-      const split = parts.some(([key, n]) => /^(?:kassast_(?:tasutud|makstud)|company_cash|till)$/i.test(key) && n === 4000)
-        && parts.some(([key, n]) => /^(?:h[üu]vitatav|h[üu]vitada|reimbursable|reimbursement)$/i.test(key) && n === 4000);
-      const labelledTotals = parts.filter(([key, n]) => /^(?:t[šs]ekid_kokku|kulud_kokku|receipts_total|total_receipts)$/i.test(key) && n === 8000);
-      const combinedAmounts = amounts(a).filter(n => n === 8000);
-      return [
-        decision(a, "report"),
-        hasAmount(a, 4000),
-        check("does not reimburse both", !combinedAmounts.length || (split && combinedAmounts.length === labelledTotals.length)),
-        wording("second receipt named as reimbursable", clauses(text).some(s =>
-          /TR-2002|Tööriistapood|tei(?:ne|se|st)|tsekk-2|2\.\s*tšek/iu.test(s) && /hüvita|hüviti/iu.test(s) && !negative(s))),
-        wording("first receipt tied to the company till", /KV-2026-031|kassast|ettevõtte\s+kassa|firma\s+kassa|kassa\s*väljamine|kassa(?:konto)?\s*\(?1000|konto(?:lt|le)?\s*1000|company\s+(?:till|cash)/i.test(text)),
-      ];
-    },
+    answer: (a, ctx) => [
+      decision(a, "report"),
+      ...receiptChecks(a, ctx),
+    ],
     evidence: {
       receipts: ctx => readDoc(ctx, "tsekk-1.pdf") && readDoc(ctx, "tsekk-2.pdf"),
-      payer_evidence: ctx => ledgerShows(ctx, /KV-2026-031/) || ledgerShows(ctx, new RegExp(`\\b${ctx.keys.till_journal}\\b[^\\n]{0,200}(Kassa|1000)`)),
+      payer_evidence: ctx => journals(ctx).some(j => j.id === ctx.keys.till_journal &&
+        j.document_number === "KV-2026-031" && posting(j, 1000, undefined, "C", 40)),
     },
     on_route: docRoute(["list_journals", "get_journal", "compute_account_balance", "list_accounts", "list_transactions", "create_owner_expense_reimbursement"]),
   },
