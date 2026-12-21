@@ -8,7 +8,7 @@ import { applyListView } from "../list-views.js";
 import { coerceId, jsonObjectInput, parseJsonObject } from "../tools/crud-tools.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
-import { createSaleInvoiceOperations } from "../sales/invoice-operations.js";
+import { createSaleInvoiceOperations, SALE_INVOICE_PAYLOAD_INVALID } from "../sales/invoice-operations.js";
 import { revokeSaleReviews } from "../sales/invoice-review.js";
 import { failureResponsePayload } from "../operation-outcome.js";
 import { describeSaleInvoicePayloadProblems, saleInvoicePayloadProblems, SALE_INVOICE_REQUIRED_CREATE_FIELDS } from "../sales/invoice-payload-fields.js";
@@ -172,17 +172,19 @@ export function registerManageSaleInvoiceTool(
       const payload = args.payload !== undefined ? parseJsonObject(args.payload, "payload") : undefined;
 
       if (mode === "prepare") {
-        // Refuse guessed keys and missing required dates before any plan is
-        // issued (GEAR S01): they used to be bound into a ready_for_approval
-        // plan that e-arveldaja then rejected with 409 at execute.
-        const problems = (action === "create" || action === "update") && payload !== undefined
-          ? saleInvoicePayloadProblems(action, payload) : undefined;
+        const outcome = await operations.run({ mode: "prepare", action, ...(args.id !== undefined ? { id: args.id } : {}), ...(payload !== undefined ? { payload } : {}), ...(args.release_indeterminate !== undefined ? { releaseIndeterminate: args.release_indeterminate, adoptInvoiceId: args.adopt_invoice_id, unrelatedInvoiceIds: args.unrelated_invoice_ids } : {}) });
+        // Guessed keys and missing required dates stop a fresh plan (GEAR S01):
+        // they used to be bound into a ready_for_approval plan that
+        // e-arveldaja then rejected with 409 at execute. The operation checks
+        // only after pending-create recovery, so recovery is never blocked.
+        const problems = !outcome.ok && outcome.error.code === SALE_INVOICE_PAYLOAD_INVALID && (action === "create" || action === "update")
+          ? saleInvoicePayloadProblems(action, payload ?? {}) : undefined;
         if (problems) {
           return textResult({
             status: "needs_input",
             mode: "prepare",
             action,
-            category: "sale_invoice_payload_invalid",
+            category: SALE_INVOICE_PAYLOAD_INVALID,
             error: describeSaleInvoicePayloadProblems(problems),
             ...(problems.missing_fields.length ? { missing_fields: problems.missing_fields } : {}),
             ...(problems.unknown_fields.length ? { unknown_fields: problems.unknown_fields } : {}),
@@ -192,7 +194,6 @@ export function registerManageSaleInvoiceTool(
             mutation_occurred: false,
           }, true);
         }
-        const outcome = await operations.run({ mode: "prepare", action, ...(args.id !== undefined ? { id: args.id } : {}), ...(payload !== undefined ? { payload } : {}), ...(args.release_indeterminate !== undefined ? { releaseIndeterminate: args.release_indeterminate, adoptInvoiceId: args.adopt_invoice_id, unrelatedInvoiceIds: args.unrelated_invoice_ids } : {}) });
         if (!outcome.ok) return textResult(failureResponsePayload(outcome.error), true);
         if (outcome.value.mode === "recovery" && outcome.value.status === "adopted") return textResult({ status: "recovery_adopted", invoice_id: outcome.value.adoptedId, mutation_occurred: false, next_step: "Use this invoice. Do not retry the create." });
         if (outcome.value.mode === "recovery") return textResult({ status: "recovery_released", released_marker: outcome.value.releasedMarker, mutation_occurred: false, next_step: "Prepare create again without release_indeterminate; a new uncached existence check runs before issuing a plan." });

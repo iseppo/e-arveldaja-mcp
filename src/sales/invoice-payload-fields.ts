@@ -8,7 +8,9 @@ import type { SaleInvoice } from "../types/api.js";
 // `invoice_date` or `due_date` used to be bound into the plan verbatim and the
 // prepare reported ready_for_approval; e-arveldaja then refused the create with
 // 409 at execute because create_date/journal_date were absent. This check runs
-// at prepare, before any plan is issued.
+// at prepare, only on a request that can issue a fresh plan: a pending-create
+// recovery (release/adoption, or a repeat of the original payload that hits the
+// hold) runs first, so a legacy undated create can still be reconciled.
 
 /** Every SaleInvoice field. The Record type makes the compiler flag a field
  * added to SaleInvoice but missing here. Server-managed fields stay "known":
@@ -31,7 +33,8 @@ const SALE_INVOICE_FIELDS: Record<keyof SaleInvoice, true> = {
   credit_invoices: true, journals: true, settlements: true, transactions: true,
 };
 
-/** Non-invoice keys the guided façade already tolerated (dropped from the plan fingerprint). */
+/** Non-invoice keys the guided façade already tolerated (dropped from the plan
+ * fingerprint and from the create/update write). */
 const TOLERATED_KEYS = new Set(["view", "release_indeterminate", "releaseIndeterminate"]);
 
 /** Live API fields (openapi 2026-12-19) that the SaleInvoice type does not
@@ -41,9 +44,11 @@ const API_ONLY_FIELDS = new Set([
   "vat20_exception_price", "base_vat20_exception_price",
 ]);
 
-/** Fields e-arveldaja requires on create that the server does not default
- * (the other required SaleInvoices fields get defaults in applyCreateDefaults;
- * clients_id/client is checked by the operation). */
+/** Required create fields this check enforces. applyCreateDefaults fills
+ * sale_invoice_type, cl_currencies_id, cl_countries_id, number_suffix and
+ * show_client_balance; the operation checks clients_id/client. The API also
+ * requires cl_templates_id, which guided create neither defaults nor checks:
+ * the caller supplies it (live behaviour without one is unverified). */
 export const SALE_INVOICE_REQUIRED_CREATE_FIELDS = {
   create_date: "invoice date, YYYY-MM-DD",
   journal_date: "turnover date, YYYY-MM-DD (usually the same as create_date)",
@@ -78,9 +83,10 @@ function isBlank(value: unknown): boolean {
   return value === undefined || value === null || (typeof value === "string" && value.trim() === "");
 }
 
+/** A JSON integer 0-9999. A numeric string is refused, not coerced, so the
+ * validated value is the one sent (the API field is an integer). */
 function isTermDays(value: unknown): boolean {
-  const n = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
-  return typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 9999;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 9999;
 }
 
 /** Days from `from` to `to` when both are strict dates and to >= from. */
@@ -96,7 +102,8 @@ function daysBetween(from: unknown, to: unknown): number | undefined {
 /**
  * Problems in a create/update payload that must stop the prepare before a plan
  * is issued: unknown top-level keys (never bound silently), and for create the
- * required dates and term. Returns undefined when the payload is acceptable.
+ * required dates and term. On update an omitted field is fine but an explicit
+ * null or blank one is invalid. Returns undefined when the payload is acceptable.
  */
 export function saleInvoicePayloadProblems(
   action: "create" | "update",
@@ -123,12 +130,14 @@ export function saleInvoicePayloadProblems(
     const value = p[field];
     if (isBlank(value)) {
       if (action === "create") missing_fields.push(field);
+      else if (value !== undefined) invalid_fields.push({ field, expected: SALE_INVOICE_REQUIRED_CREATE_FIELDS[field] });
     } else if (typeof value !== "string" || !parseStrictDate(value)) {
       invalid_fields.push({ field, expected: SALE_INVOICE_REQUIRED_CREATE_FIELDS[field] });
     }
   }
   if (isBlank(p.term_days)) {
     if (action === "create") missing_fields.push("term_days");
+    else if (p.term_days !== undefined) invalid_fields.push({ field: "term_days", expected: SALE_INVOICE_REQUIRED_CREATE_FIELDS.term_days });
   } else if (!isTermDays(p.term_days)) {
     invalid_fields.push({ field: "term_days", expected: SALE_INVOICE_REQUIRED_CREATE_FIELDS.term_days });
   }

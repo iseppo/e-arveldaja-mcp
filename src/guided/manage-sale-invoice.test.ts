@@ -347,16 +347,66 @@ describe("manage_sale_invoice prepare payload fields (GEAR S01)", () => {
     expect(ready.status).toBe("ready_for_approval");
   });
 
+  it("a create prepare without any payload names the missing fields and issues no plan", async () => {
+    const create = vi.fn();
+    const handler = setup(makeApi({ create }));
+    const result = await handler({ mode: "prepare", action: "create" });
+    const body = parse(result);
+    expect(result.isError).toBe(true);
+    expect(body.status).toBe("needs_input");
+    expect(body.missing_fields).toEqual(["create_date", "journal_date", "term_days"]);
+    expect(body.plan_handle).toBeUndefined();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each([["a numeric string", "14"], ["a negative integer", -1], ["over 9999", 10000], ["a fraction", 1.5]])(
+    "term_days as %s is refused on create, so what was validated is what gets sent", async (_label, term_days) => {
+      const create = vi.fn();
+      const handler = setup(makeApi({ create }));
+      const body = parse(await handler({ mode: "prepare", action: "create", payload: { clients_id: 82, ...DATES, term_days, items } }));
+      expect(body.status).toBe("needs_input");
+      expect(body.invalid_fields).toEqual([{ field: "term_days", expected: expect.stringContaining("integer 0-9999") }]);
+      expect(body.plan_handle).toBeUndefined();
+      expect(create).not.toHaveBeenCalled();
+    });
+
+  it.each([["null", null], ["blank", " "], ["a numeric string", "30"]])(
+    "an update with term_days %s is refused; omitting it is fine", async (_label, term_days) => {
+      const update = vi.fn();
+      const handler = setup(makeApi({ update }));
+      const body = parse(await handler({ mode: "prepare", action: "update", id: 5, payload: { notes: "x", term_days } }));
+      expect(body.status).toBe("needs_input");
+      expect(body.invalid_fields).toEqual([{ field: "term_days", expected: expect.stringContaining("integer 0-9999") }]);
+      expect(body.plan_handle).toBeUndefined();
+      expect(parse(await handler({ mode: "prepare", action: "update", id: 5, payload: { notes: "x" } })).status).toBe("ready_for_approval");
+      expect(update).not.toHaveBeenCalled();
+    });
+
+  it("update drops the tolerated non-invoice keys from the approval and the write", async () => {
+    const update = vi.fn().mockResolvedValue({});
+    const handler = setup(makeApi({ update }));
+    const payload = { notes: "new text", release_indeterminate: "m-1", releaseIndeterminate: "m-2" };
+    const prepared = parse(await handler({ mode: "prepare", action: "update", id: 5, payload }));
+    expect(prepared.status).toBe("ready_for_approval");
+    expect(prepared.projection.bound_fields).toBe("notes");
+    // `view` supplied only at execute is not bound, so it must not be sent either.
+    const executed = parse(await handler({ mode: "execute", action: "update", id: 5, plan_handle: prepared.plan_handle, payload: { ...payload, view: "full" } }));
+    expect(executed.mutation_occurred).toBe(true);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledExactlyOnceWith(5, { notes: "new text" });
+  });
+
   it("the correct payload is still ready_for_approval and executes unchanged", async () => {
     const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });
     const handler = setup(makeApi({ create }));
-    const payload = { clients_id: 82, create_date: "2026-12-20", journal_date: "2026-12-20", term_days: 14, cl_currencies_id: "EUR", items };
+    // Guided create neither defaults nor checks cl_templates_id; the caller supplies it.
+    const payload = { clients_id: 82, cl_templates_id: 1, create_date: "2026-12-20", journal_date: "2026-12-20", term_days: 14, cl_currencies_id: "EUR", items };
     const prepared = parse(await handler({ mode: "prepare", action: "create", payload }));
     expect(prepared.status).toBe("ready_for_approval");
     expect(typeof prepared.plan_handle).toBe("string");
     const executed = parse(await handler({ mode: "execute", action: "create", plan_handle: prepared.plan_handle, payload }));
     expect(executed.mutation_occurred).toBe(true);
     expect(create).toHaveBeenCalledTimes(1);
-    expect(create.mock.calls[0]![0]).toMatchObject({ create_date: "2026-12-20", journal_date: "2026-12-20", term_days: 14 });
+    expect(create.mock.calls[0]![0]).toMatchObject({ cl_templates_id: 1, create_date: "2026-12-20", journal_date: "2026-12-20", term_days: 14 });
   });
 });
