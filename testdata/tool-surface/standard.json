@@ -2,8 +2,8 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 194349,
-    "descriptionsBytes": 30320,
+    "toolsListBytes": 194399,
+    "descriptionsBytes": 30370,
     "inputSchemasBytes": 132437,
     "largestTool": {
       "name": "book_lightyear_trades",
@@ -6678,7 +6678,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Scan an allowed folder for accounting files (pass workspace_path). For existing ledger questions use record lookups. scan recommends steps, dry_run also previews.",
+      "description": "To find accounting files, set workspace_path to the supplied allowed folder. Skip the scan for a known ledger entry. For existing ledger questions use record lookups. scan recommends steps, dry_run also previews.",
       "execution": {
         "taskSupport": "forbidden"
       },

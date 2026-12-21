@@ -3517,7 +3517,7 @@ export function registerAccountingInboxTools(
   // aliases of these two modes and have been removed.)
   registerTool(server,
     "accounting_inbox",
-    "Scan an allowed folder for accounting files (pass workspace_path). For existing ledger questions use record lookups. scan recommends steps, dry_run also previews.",
+    "To find accounting files, set workspace_path to the supplied allowed folder. Skip the scan for a known ledger entry. For existing ledger questions use record lookups. scan recommends steps, dry_run also previews.",
     {
       mode: z.enum(["scan", "dry_run"]).optional().describe("Workflow phase. scan plans; dry_run runs safe dry-run steps."),
       ...accountingInboxInputShape,
