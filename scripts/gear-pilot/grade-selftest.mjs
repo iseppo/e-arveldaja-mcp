@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { extractAnswer, gradeTrial, invalidReason, isWriteCall } from "./grade.mjs";
+import { applyExit, extractAnswer, gradeTrial, invalidReason, isWriteCall } from "./grade.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import "./grade-language.test.mjs";
 
@@ -286,10 +286,49 @@ test("a malformed final answer block is not replaced by a superseded one", () =>
   const text = "```json\n{\"decision\":\"preview\"}\n```\nParandus:\n```json\n{\"decision\":\"hold\",}\n```";
   assert.deepEqual(extractAnswer(text), { decision: "preview" });
   assert.equal(extractAnswer(text, { last: true }), null);
-  assert.deepEqual(extractAnswer(text.replace(',}', '}'), { last: true }), { decision: "hold" });
+  assert.equal(extractAnswer(text.replace(',}', '}'), { last: true }), null, "two answer blocks");
+  assert.deepEqual(extractAnswer(text.replace(',}', '}')), { decision: "hold" }, "historical parser");
   assert.equal(extractAnswer(text.replace(',}\n```', ','), { last: true }), null, "unfinished final block");
   assert.equal(extractAnswer(text.replace("```json\n{\"decision\":\"hold\"", "```JSON\n{\"decision\":\"hold\""), { last: true }), null, "uppercase label");
   assert.deepEqual(extractAnswer("Vastus:\n```JSON\n{\"decision\":\"hold\"}\n```", { last: true }), { decision: "hold" });
   assert.deepEqual(extractAnswer("```\n{\"a\":1}\n```", { last: true }), { a: 1 });
   assert.deepEqual(extractAnswer("Vastus {\"a\":2}", { last: true }), { a: 2 });
+});
+
+test("a new answer ends with its only json block; the historical parser is unchanged", () => {
+  const block = "```json\n{\"decision\":\"done\"}\n```";
+  for (const text of [block, block + "\n  \n", "Mustand on loodud.\n" + block, "```text\nPersonal → Väljamaksete arvestus\n```\n" + block]) {
+    assert.deepEqual(extractAnswer(text, { last: true }), { decision: "done" }, text);
+  }
+  for (const text of [block + "\nParandus: {\"decision\":\"hold\"}", block + "\nParandus: otsus on hold.",
+    block + "\n" + block, "{\"decision\":\"hold\"}\n" + block, "```\n{\"decision\":\"hold\",}\n```\n" + block]) {
+    assert.equal(extractAnswer(text, { last: true }), null, text);
+    assert.deepEqual(extractAnswer(text), { decision: "done" }, "historical: " + text);
+  }
+});
+
+test("the client's exit code and stderr do not replace a budget stop", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gear-exit-"));
+  try {
+    const spec = specs.get("P01");
+    const save = (name, value) => writeFileSync(join(dir, name), typeof value === "string" ? value : JSON.stringify(value));
+    const outcome = (row, stderr, exit) => {
+      save("trial.json", { rubric: 3, case: "P01", client: "claude" });
+      save("transcript.jsonl", row);
+      save("client-stderr.log", stderr);
+      const result = applyExit(dir, gradeTrial(dir, spec), exit);
+      assert.ok(!result.valid && !result.pass);
+      return result.invalid_reason;
+    };
+    const budget = { type: "result", subtype: "error_max_budget_usd", is_error: true };
+    const failed = { timedOut: false, exitCode: 1 };
+    assert.equal(outcome(budget, "HTTP 429 Too Many Requests", failed), "budget");
+    assert.equal(outcome(budget, "", failed), "budget");
+    assert.equal(outcome({ type: "result", subtype: "error_during_execution", is_error: true }, "HTTP 429 Too Many Requests", failed), "quota");
+    assert.equal(outcome({ type: "assistant" }, "HTTP 429 Too Many Requests", failed), "quota");
+    assert.equal(outcome(budget, "HTTP 429 Too Many Requests", { timedOut: true, exitCode: null }), "timeout");
+    const good = { valid: true, pass: true, invalid_reason: null };
+    assert.deepEqual(applyExit(dir, { ...good }, { timedOut: false, exitCode: 0 }), good);
+    assert.equal(applyExit(dir, { ...good }, failed).valid, false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

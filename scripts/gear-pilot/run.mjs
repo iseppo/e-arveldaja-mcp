@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { gradeTrial, invalidReason } from "./grade.mjs";
+import { applyExit, gradeTrial } from "./grade.mjs";
 import { RUBRIC } from "./cases/helpers.mjs";
 import { writeReport } from "./report.mjs";
 import { launcherCommand, PILOT_DIR, REPO_ROOT } from "./paths.mjs";
@@ -179,12 +179,7 @@ function runTrialInSlot(caseSpec, agent, rep) {
             answer_checks: [{ label: `grader error: ${error.message}`, ok: false }],
             tool_calls: 0, failed_calls: 0, offroute_calls: 0, call_sequence: [], usage: {} };
         }
-        if (timedOut || code !== 0) Object.assign(result, { valid: false, behaviour_pass: false, pass: false, score: 0 });
-        if (timedOut || code !== 0 || (!result.valid && !result.invalid_reason)) {
-          const reason = invalidReason(trial, { valid: result.valid, timedOut, exitCode: code,
-            final: { error: result.answer_checks?.[0]?.label?.startsWith("grader error") ? result.answer_checks[0].label : null } });
-          if (!result.invalid_reason || ["timeout", "quota"].includes(reason)) result.invalid_reason = reason;
-        }
+        applyExit(trial, result, { timedOut, exitCode: code });
         const state = join(trial, "state-initial.json");
         Object.assign(result, identity, { agent: agent.label, variant: variantName, exit_code: code, timed_out: timedOut,
           snapshot: existsSync(state) ? digest(readFileSync(state)) : null, prompt_hash: digest(prompt.replaceAll(trial, "<trial>")),

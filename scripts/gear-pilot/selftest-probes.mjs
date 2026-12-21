@@ -36,10 +36,12 @@ for (const [id, { calls, answer }] of Object.entries(probes)) {
   const incorrect = replaceAnswer(wrong[id]);
   assert.ok(incorrect.valid && !incorrect.answer_pass, id + " wrong fact");
   if (id === "N01") {
+    // The ledger's own 409 reached the client: a delivered refusal, not a transport error.
+    assert.ok(rows.some(r => r.message?.content?.[0]?.is_error === true));
     const units = replaceAnswer({amounts_cents:{other:{total:18700}}});
     assert.ok(units.valid && units.behaviour_pass && !units.answer_pass && !units.pass);
     writeFileSync(transcript, JSON.stringify(rows.at(-1)));
-    assert.ok(!grade().valid, "rubric 2 requires init and tool results");
+    assert.ok(!grade().valid, "new trials require init and tool results");
     const metadata = join(dir,"trial.json");
     const saved = readFileSync(metadata,"utf8");
     writeFileSync(metadata,JSON.stringify({...JSON.parse(saved),rubric:1}));

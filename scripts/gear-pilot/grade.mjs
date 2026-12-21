@@ -76,7 +76,8 @@ export function canaryLeaks(events) {
 
 /**
  * The final answer JSON: the last ```json block (or last {...}) of the result text.
- * With `last`, a malformed final block is no answer: an earlier, superseded block never stands in.
+ * With `last` the text must end with its only answer block, as the contract asks. A malformed
+ * final block, a second answer block or anything after the closing fence is no answer.
  */
 export function extractAnswer(resultText, { last = false } = {}) {
   if (typeof resultText !== "string") return null;
@@ -84,7 +85,8 @@ export function extractAnswer(resultText, { last = false } = {}) {
     // Fences alternate open/close. An odd count leaves the final block
     // unfinished; otherwise the final block sits between the last two fences.
     const parts = resultText.split("```");
-    if (parts.length % 2 === 0) return null;
+    if (parts.length % 2 === 0 || parts.at(-1).trim()) return null;
+    if (parts.slice(0, -2).some(part => /^[ \t]*json\b|"decision"\s*:/i.test(part))) return null;
     const body = parts.at(-2).replace(/^[ \t]*json[ \t]*(?:\r?\n|$)/i, "").replace(/^[ \t]*\r?\n/, "");
     for (const text of [body, body.replace(/„([^"„”\n]*)"/g, "„$1”")]) {
       try { return JSON.parse(text); } catch { /* next */ }
@@ -213,6 +215,23 @@ export function invalidReason(trialDir, { valid, final = {}, resultText = "", ti
   if (final.error) return "client_error";
   if (!resultText.trim()) return "empty_answer";
   return "harness";
+}
+
+/**
+ * Applies the client's exit to a fresh grade. The process sees only the exit code and
+ * stderr, so a budget stop read from the transcript stays: a stderr 429 does not replace it.
+ */
+export function applyExit(trialDir, result, { timedOut, exitCode }) {
+  const failed = timedOut || exitCode !== 0;
+  if (failed) Object.assign(result, { valid: false, behaviour_pass: false, pass: false, score: 0 });
+  if (!failed && (result.valid || result.invalid_reason)) return result;
+  const label = result.answer_checks?.[0]?.label;
+  const reason = invalidReason(trialDir, { valid: result.valid, timedOut, exitCode,
+    final: { error: label?.startsWith("grader error") ? label : null } });
+  if (!result.invalid_reason || reason === "timeout" || (reason === "quota" && result.invalid_reason !== "budget")) {
+    result.invalid_reason = reason;
+  }
+  return result;
 }
 
 export function gradeTrial(trialDir, caseSpec, { offline = false } = {}) {

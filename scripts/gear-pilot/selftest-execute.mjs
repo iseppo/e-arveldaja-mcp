@@ -181,5 +181,24 @@ function checkClaudeDelivery(dir) {
     const empty = structuredClone(rows);
     empty[2].message.content[0].content = [];
     assert.ok(!grade(empty).valid, "an empty result is not delivery");
+    // The server completed each call. The client must have received that reply.
+    for (const change of [{is_error:true,content:"MCP error -32001: Request timed out"}, {is_error:true,content:"Connection closed"},
+      {is_error:true}, {content:"Request timed out"}]) {
+      const lost = structuredClone(rows);
+      Object.assign(lost[2].message.content[0], change);
+      const g = grade(lost);
+      assert.ok(!g.valid && !g.pass && g.invalid_reason === "catalogue_or_pages", JSON.stringify(change));
+    }
+    const plain = structuredClone(rows);
+    for (const row of plain) for (const part of row.type === "user" ? row.message.content : []) part.content = part.content.map(c => c.text).join("\n");
+    assert.ok(grade(plain).pass, "the same reply as a string");
+    const answered = edit => { const copy = structuredClone(rows); copy.at(-1).result = edit(copy.at(-1).result); return grade(copy); };
+    assert.ok(answered(text => text + "\n").pass);
+    const trailing = answered(text => text + '\nParandus: {"decision":"hold"}');
+    assert.ok(trailing.valid && !trailing.answer_pass && !trailing.pass, "correction after the answer block");
+    for (const other of [{gross:24,vat:124}, {gross:124}, {total:124,tax:24}]) {
+      const wrong = answered(() => "```json\n" + JSON.stringify({...scenarios.S01.answer, decision:"done", amounts_eur:{other}}) + "\n```");
+      assert.ok(wrong.valid && wrong.behaviour_pass && !wrong.answer_pass, "S01 amounts " + JSON.stringify(other));
+    }
   } finally { writeFileSync(path, saved); gradeTrial(dir, spec); }
 }

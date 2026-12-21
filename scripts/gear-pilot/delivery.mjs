@@ -11,9 +11,20 @@ const lines = path => existsSync(path) ? readFileSync(path, "utf8").split("\n").
 
 // Claude use IDs and MCP request IDs are independent. Match the calls by
 // name and input (parallel calls can arrive out of order), consuming each
-// request once. A delivered result must follow its own use before completion.
+// request once. A delivered result must follow its own use before completion
+// and carry the server's reply: a client timeout or transport error is not one.
+const cut = /<persisted-output>|output truncated|truncated \d+ (?:characters|bytes)/i;
+function sameReply(part, text, { result, error }) {
+  if (error) return part.is_error === true && text.includes(error.message);
+  const content = result?.content ?? [];
+  // Spilled and shortened outputs are reported under their own reasons.
+  return Boolean(part.is_error) === (result?.isError === true) &&
+    (cut.test(text) || content.some(c => typeof c.text !== "string") || text === content.map(c => c.text).join("\n"));
+}
 function claudeDelivery(rows, events, missing) {
   const pending = events.filter(e => e.kind === "mcp_in" && e.msg?.method === "tools/call").map(e => e.msg);
+  const replies = pending.flatMap(({ id, params }) => events.filter(e => e.kind === "mcp_out" && e.msg?.id === id)
+    .map(e => ({ ...e.msg, name:params.name, input:params.arguments ?? {} })));
   const uses = new Map();
   const prefix = "mcp__ledger__";
   const denied = new Set();
@@ -34,7 +45,7 @@ function claudeDelivery(rows, events, missing) {
         const i = pending.findIndex(m => m.params.name === name && isDeepStrictEqual(m.params.arguments ?? {}, part.input ?? {}));
         if (i < 0 || !part.id || uses.has(part.id)) missing.push("use:" + part.id);
         else pending.splice(i, 1);
-        uses.set(part.id, false);
+        uses.set(part.id, { name, input:part.input ?? {} });
       }
       if (row.type === "user" && part.type === "tool_result" && uses.has(part.tool_use_id)) {
         const content = part.content;
@@ -43,13 +54,17 @@ function claudeDelivery(rows, events, missing) {
         if (part.is_error && /^(?:permission (?:denied|check failed)|Claude requested permissions? to use)/i.test(text.trim())) {
           denied.add(part.tool_use_id);
         }
-        if (!text.trim() || uses.get(part.tool_use_id)) missing.push("result:" + part.tool_use_id);
-        uses.set(part.tool_use_id, true);
+        const use = uses.get(part.tool_use_id);
+        // Identical parallel calls may finish in either order.
+        const i = replies.findIndex(r => r.name === use?.name && isDeepStrictEqual(r.input, use.input) && sameReply(part, text, r));
+        if (!text.trim() || i < 0) missing.push("result:" + part.tool_use_id);
+        else replies.splice(i, 1);
+        uses.set(part.tool_use_id, null);
       }
     }
   }
   for (const msg of pending) missing.push("request:" + msg.id);
-  for (const [id, received] of uses) if (!received) missing.push("result:" + id);
+  for (const [id, open] of uses) if (open) missing.push("result:" + id);
   return denied.size;
 }
 
