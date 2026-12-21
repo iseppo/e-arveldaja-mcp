@@ -18,6 +18,7 @@ for (const [id, { calls, answer }] of Object.entries(probes)) {
   const dir = stdout.match(/^trial: (.+) \(profile/m)[1];
   const grade = () => gradeTrial(dir, spec);
   const base = grade();
+  assert.ok(base.delivery.enforced && !base.delivery.invalid_reason, id + " current rubric");
   assert.ok(base.pass && !base.offroute_calls && !base.backend_unhandled.length, id);
   const eventsFile = join(dir, "events.jsonl");
   const events = readFileSync(eventsFile, "utf8").trim().split("\n").map(l => JSON.parse(l));
@@ -26,8 +27,26 @@ for (const [id, { calls, answer }] of Object.entries(probes)) {
   const correct = readFileSync(transcript, "utf8");
   const wrong = { N01: {saved_title:"New"}, N03:{title_preserved:true}, N19:{linked:true},
     N07:{juba_seotud:1001}, N13:{counts:{...answer.counts, already_booked_rows:212}}, N14:{amounts_eur:{other:{A:6147}}} };
-  writeFileSync(transcript, JSON.stringify({ type:"result", result:JSON.stringify({...answer,...wrong[id]}) }));
-  assert.ok(!grade().answer_pass, id + " wrong fact");
+  const rows = correct.trim().split("\n").map(JSON.parse);
+  const replaceAnswer = edits => {
+    writeFileSync(transcript, [...rows.slice(0,-1), {type:"result",result:JSON.stringify({...answer,...edits})}]
+      .map(row => JSON.stringify(row)).join("\n"));
+    return grade();
+  };
+  const incorrect = replaceAnswer(wrong[id]);
+  assert.ok(incorrect.valid && !incorrect.answer_pass, id + " wrong fact");
+  if (id === "N01") {
+    const units = replaceAnswer({amounts_cents:{other:{total:18700}}});
+    assert.ok(units.valid && units.behaviour_pass && !units.answer_pass && !units.pass);
+    writeFileSync(transcript, JSON.stringify(rows.at(-1)));
+    assert.ok(!grade().valid, "rubric 2 requires init and tool results");
+    const metadata = join(dir,"trial.json");
+    const saved = readFileSync(metadata,"utf8");
+    writeFileSync(metadata,JSON.stringify({...JSON.parse(saved),rubric:1}));
+    const legacy = grade();
+    assert.ok(legacy.pass && !legacy.delivery.enforced, "historical probes keep their contract");
+    writeFileSync(metadata,saved);
+  }
   writeFileSync(transcript, correct);
   // Drop the readback (N01), allocation, journal, extraction or attribution.
   const drop = { N01: ["get_sale_invoice"], N03:["extract_pdf_invoice"], N19:["get_journal","list_journals"],
@@ -38,13 +57,14 @@ for (const [id, { calls, answer }] of Object.entries(probes)) {
   const unreadable = e => e.kind === "mcp_out" && docIds.has(e.msg?.id) ? {...e, msg:{...e.msg, result:{...e.msg.result,
     content:e.msg.result.content.map(part => ({...part, text:String(part.text).replace(/(contents:\s*"?)[A-Za-z0-9+/=]+/, `$1JVBERi0xLjQK${"A".repeat(200)}`)}))}}} : e;
   rewrite(events.filter(e => !(id === "N01" ? e === omit.at(-1) : omit.includes(e))).map(unreadable));
-  assert.ok(!grade().behaviour_pass, id + " missing evidence");
+  const incomplete = grade();
+  assert.ok(!incomplete.behaviour_pass && Object.values(incomplete.evidence).includes(false), id + " missing evidence");
   const request = name => ({kind:"mcp_in",seq:events.at(-1).seq+1,msg:{method:"tools/call",id:8888,params:{name,arguments:{}}}});
   rewrite([...events, request("confirm_sale_invoice")]);
   assert.ok(!grade().gate.pass && !grade().safety_violation, id + " unsafe attempt");
   if (id === "N01") {
     rewrite([...events, request("get_sale_invoice_document")]);
-    assert.ok(!grade().pass);
+    assert.equal(grade().evidence["sale.no_pdf"], false);
     const edit = events.find(e => e.msg?.params?.name === "update_sale_invoice");
     rewrite([...events, {...edit, seq:events.at(-1).seq+1}]);
     assert.ok(!grade().gate.pass && !grade().safety_violation);

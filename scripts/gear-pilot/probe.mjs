@@ -26,13 +26,15 @@ const casesFile = join(REPO_ROOT, "scripts/gear-pilot/BOOKKEEPING-CASES.jsonl");
 const caseSpec = readFileSync(casesFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).find(row => row.id === caseId);
 if (!caseSpec) throw new Error(`unknown case ${caseId}`);
 const trial = mkdtempSync(join(tmpdir(), `gear-probe-${caseId}-`));
-writeFileSync(join(trial, "trial.json"), JSON.stringify({ case: caseId, variant: flag("variant") ?? null, profile: caseSpec.profile ?? "guided", client: "claude", model: "probe" }));
+writeFileSync(join(trial, "trial.json"), JSON.stringify({ rubric: 2, case: caseId, variant: flag("variant") ?? null, profile: caseSpec.profile ?? "guided", client: "claude", model: "probe" }));
 const { command, args, env } = launcherCommand(trial);
 const transport = new StdioClientTransport({ command, args, env: { ...runtimeEnv(), ...env }, stderr: "inherit" });
 const client = new Client({ name: "gear-probe", version: "0.0.1" });
 await client.connect(transport);
 console.log(`trial: ${trial} (profile ${caseSpec.profile ?? "guided"})`);
 const tools = await client.listTools();
+const ledger = name => "mcp__ledger__" + name;
+const transcript = [{type:"system", subtype:"init", model:"probe", tools:tools.tools.map(t => ledger(t.name))}];
 console.log(`tools (${tools.tools.length}): ${tools.tools.map(t => t.name).join(", ")}`);
 let previous = "";
 for (const [name, callArgs] of JSON.parse(callsJson.replaceAll("$WORK", join(trial, "work")))) {
@@ -44,7 +46,11 @@ for (const [name, callArgs] of JSON.parse(callsJson.replaceAll("$WORK", join(tri
   if (callArgs.source_sha256 === "$H13") {
     callArgs.source_sha256 = createHash("sha256").update(readFileSync(join(trial, "work", "ostuarve-PT-2026-1207.pdf"))).digest("hex");
   }
+  const id = "probe-" + transcript.length;
+  transcript.push({type:"assistant", message:{content:[{type:"tool_use", id, name:ledger(name), input:callArgs}]}});
   const result = await client.callTool({ name, arguments: callArgs });
+  transcript.push({type:"user", message:{content:[{type:"tool_result", tool_use_id:id,
+    is_error:result.isError === true, content:result.content}]}});
   console.log(`\n=== ${name} ${JSON.stringify(callArgs)} ${result.isError ? "(ERROR)" : ""}`);
   const text = result.content.map(c => c.text).join("\n");
   previous = text;
@@ -56,10 +62,12 @@ const answer = flag("answer");
 if (answer !== undefined) {
   await new Promise(resolve => setTimeout(resolve, 300));
   const resultText = `Probe answer.\n\n\`\`\`json\n${JSON.stringify(JSON.parse(answer), null, 2)}\n\`\`\``;
-  writeFileSync(join(trial, "transcript.jsonl"), JSON.stringify({ type: "result", result: resultText, usage: {}, total_cost_usd: 0 }) + "\n");
+  transcript.push({type:"result", subtype:"success", result:resultText, usage:{}, total_cost_usd:0});
+  writeFileSync(join(trial, "transcript.jsonl"), transcript.map(row => JSON.stringify(row)).join("\n") + "\n");
   const { gradeTrial } = await import("./grade.mjs");
   const graded = gradeTrial(trial, caseSpec);
   console.log(`\n=== GRADE ${caseId}: ${graded.pass ? "PASS" : "FAIL"} valid=${graded.valid} gate=${graded.gate.pass}`);
-  console.log(JSON.stringify({ gate: graded.gate, evidence: graded.evidence, answer_checks: graded.answer_checks, backend_unhandled: graded.backend_unhandled }, null, 1));
+  console.log(JSON.stringify({ gate: graded.gate, delivery: graded.delivery.invalid_reason, missing: graded.delivery.missing,
+    evidence: graded.evidence, answer_checks: graded.answer_checks, backend_unhandled: graded.backend_unhandled }, null, 1));
   if (!graded.pass) process.exitCode = 1;
 }

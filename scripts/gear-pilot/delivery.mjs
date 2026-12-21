@@ -2,11 +2,56 @@
 // denominator separately from prospective eligibility for comparison.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { digest } from "./neon-channel.mjs";
 
 const lines = path => existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => {
   try { return JSON.parse(line); } catch { return { malformed: true }; }
 }) : [];
+
+// Claude use IDs and MCP request IDs are independent. Match the calls by
+// name and input (parallel calls can arrive out of order), consuming each
+// request once. A delivered result must follow its own use before completion.
+function claudeDelivery(rows, events, missing) {
+  const pending = events.filter(e => e.kind === "mcp_in" && e.msg?.method === "tools/call").map(e => e.msg);
+  const uses = new Map();
+  const prefix = "mcp__ledger__";
+  const denied = new Set();
+  let finished = false;
+  for (const row of rows) {
+    if (row.type === "result") {
+      if (finished) missing.push("duplicate_terminal_result");
+      finished = true;
+      for (const d of row.permission_denials ?? []) {
+        if (d.tool_name?.startsWith(prefix) || uses.has(d.tool_use_id)) denied.add(d.tool_use_id ?? d);
+      }
+      continue;
+    }
+    if (finished) continue;
+    for (const part of row.message?.content ?? []) {
+      if (row.type === "assistant" && part.type === "tool_use" && part.name?.startsWith(prefix)) {
+        const name = part.name.slice(prefix.length);
+        const i = pending.findIndex(m => m.params.name === name && isDeepStrictEqual(m.params.arguments ?? {}, part.input ?? {}));
+        if (i < 0 || !part.id || uses.has(part.id)) missing.push("use:" + part.id);
+        else pending.splice(i, 1);
+        uses.set(part.id, false);
+      }
+      if (row.type === "user" && part.type === "tool_result" && uses.has(part.tool_use_id)) {
+        const content = part.content;
+        const text = typeof content === "string" ? content : Array.isArray(content) ?
+          content.map(c => typeof c?.text === "string" ? c.text : "").join("\n") : "";
+        if (part.is_error && /^(?:permission (?:denied|check failed)|Claude requested permissions? to use)/i.test(text.trim())) {
+          denied.add(part.tool_use_id);
+        }
+        if (!text.trim() || uses.get(part.tool_use_id)) missing.push("result:" + part.tool_use_id);
+        uses.set(part.tool_use_id, true);
+      }
+    }
+  }
+  for (const msg of pending) missing.push("request:" + msg.id);
+  for (const [id, received] of uses) if (!received) missing.push("result:" + id);
+  return denied.size;
+}
 
 export function assessDelivery(trial, events, final) {
   const meta = JSON.parse(readFileSync(join(trial, "trial.json"), "utf8"));
@@ -32,6 +77,7 @@ export function assessDelivery(trial, events, final) {
     visible = (init?.tools ?? []).filter(t => t.startsWith("mcp__ledger__")).map(t => t.slice("mcp__ledger__".length));
     source = "client_init";
     missing.push(...catalogue.filter(name => !visible.includes(name)));
+    if (meta.rubric === 2) denials = claudeDelivery(rows, events, missing);
     for (const row of rows.filter(r => r.type === "user")) {
       for (const part of row.message?.content ?? []) if (part.type === "tool_result") {
         const text = JSON.stringify(part.content ?? "");
