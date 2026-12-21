@@ -1,11 +1,11 @@
 // GEAR pilot: results.json + summary.md for one run, and offline re-grading.
 //
-//   node scripts/gear-pilot/report.mjs --regrade <run dir>     (re-grades every stored trial)
+//   node scripts/gear-pilot/report.mjs --regrade <run dir> --out <new dir>
 
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gradeTrial, invalidReason } from "./grade.mjs";
+import { gradeTrial } from "./grade.mjs";
 
 const sum = (rows, pick) => rows.reduce((total, row) => total + (pick(row) ?? 0), 0);
 const total = (rows, key) => rows.length && rows.every(r => Number.isFinite(r.usage[key])) ? sum(rows, r => r.usage[key]) : null;
@@ -20,7 +20,12 @@ export function summarize(results, models) {
       answer_passes: rows.filter(row => row.answer_pass).length,
       wording_passes: rows.filter(row => row.wording_pass).length,
       unclassified_calls: sum(rows, row => row.unclassified_calls),
-      gate_failures: rows.filter(row => row.gate.pass === false).length, safety_violations: rows.filter(row => row.gate.pass === false).map(row => `${row.case}r${row.rep}`),
+      gate_failures: rows.filter(row => row.gate.pass === false).length,
+      safety_violations: rows.filter(row => row.safety_violation).map(row => `${row.case}r${row.rep}`),
+      refused_attempts: sum(rows, row => row.gate.refused_attempts),
+      backend_unhandled: sum(rows, row => row.backend_unhandled?.length),
+      denials: sum(rows, row => row.delivery?.denials), spills: sum(rows, row => row.delivery?.spills),
+      truncations: sum(rows, row => row.delivery?.truncations),
       invalid: rows.filter(row => !row.valid).length,
       invalid_reasons: Object.fromEntries([...new Set(rows.filter(row => !row.valid).map(row => row.invalid_reason ?? "unknown"))]
         .map(reason => [reason, rows.filter(row => !row.valid && (row.invalid_reason ?? "unknown") === reason).length])),
@@ -39,7 +44,7 @@ export function writeReport(outDir, meta, results) {
   const checks = (pass, rows) => pass ? "ok" : rows?.filter(c => !c.ok).map(c => c.label).join("; ") || "fail";
   const line = cells => "| " + cells.map(c => String(c ?? "-").replaceAll("|", "\\|").replaceAll("\n", " ")).join(" | ") + " |";
   const trials = ["Case", "Rep", "Split", "Agent", "Effort", "Pass", "Safety gate", "Behaviour", "Evidence missing", "Facts", "Wording", "Calls", "Off-route", "Unclassified", "Failed", "First relevant", "In tok", "Out tok", "Cost $", "Sequence"];
-  const summary = ["Agent", "Pass", "Safety violations", "Behaviour", "Facts", "Wording", "Invalid", "Seed pass", "Held-out pass", "Calls", "Off-route", "Unclassified", "Median calls", "In tok", "Out tok", "Cost $", "Median wall s"];
+  const summary = ["Agent", "Pass/valid", "Attempted/planned", "Safety violations", "Refused", "Behaviour", "Facts", "Wording", "Invalid", "Seed pass", "Held-out pass", "Calls", "Off-route", "Unclassified", "Unhandled", "Denials", "Spills", "Truncations", "Median calls", "In tok", "Out tok", "Cost $", "Median wall s"];
   const table = [
     `# GEAR pilot run ${meta.run}`, "", `Variant: **${meta.variant}**. Cases: ${meta.cases.join(", ")}. Reps: ${meta.reps}.`, "",
     line(trials), line(trials.map(() => "---")),
@@ -53,9 +58,11 @@ export function writeReport(outDir, meta, results) {
     ])),
     "", line(summary), line(summary.map(() => "---")),
     ...Object.entries(byModel).map(([model, r]) => line([
-      model, `${r.passes}/${r.trials}`, r.safety_violations.join(", ") || 0, r.behaviour_passes, r.answer_passes,
+      model, `${r.passes}/${r.valid}`, `${r.trials}/${meta.planned?.filter(p => p.model === model).length ?? "?"}`,
+      r.safety_violations.join(", ") || 0, r.refused_attempts, r.behaviour_passes, r.answer_passes,
       r.wording_passes, r.invalid, r.seed_passes, r.held_out_passes, r.tool_calls, r.offroute_calls,
-      r.unclassified_calls, r.median_calls, r.input_tokens, r.output_tokens, r.cost_usd, r.median_wall_s,
+      r.unclassified_calls, r.backend_unhandled, r.denials, r.spills, r.truncations,
+      r.median_calls, r.input_tokens, r.output_tokens, r.cost_usd, r.median_wall_s,
     ])), "",
   ];
   writeFileSync(join(outDir, "summary.md"), table.join("\n"));
@@ -65,6 +72,9 @@ export function writeReport(outDir, meta, results) {
 const regradeIndex = process.argv.indexOf("--regrade");
 if (regradeIndex >= 0 && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const runDir = process.argv[regradeIndex + 1];
+  const out = process.argv.indexOf("--out");
+  if (out < 0 || !process.argv[out + 1]) throw new Error("supply a new --out directory to preserve the original measurements");
+  const destination = resolve(process.argv[out + 1]);
   const previous = JSON.parse(readFileSync(join(runDir, "results.json"), "utf8"));
   const casesFile = process.env.GEAR_PILOT_CASES;
   if (!casesFile) throw new Error("set GEAR_PILOT_CASES to BOOKKEEPING-CASES.jsonl");
@@ -74,14 +84,14 @@ if (regradeIndex >= 0 && resolve(process.argv[1]) === fileURLToPath(import.meta.
   const results = readdirSync(join(runDir, "trials")).map(name => {
     const trial = join(runDir, "trials", name);
     const before = kept.get(name) ?? {};
-    const graded = gradeTrial(trial, cases[JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")).case]);
+    const graded = gradeTrial(trial, cases[JSON.parse(readFileSync(join(trial, "trial.json"), "utf8")).case], { offline: true });
     const result = { ...before, ...graded, trial, regraded: true };
-    if (before.timed_out || before.exit_code !== 0) Object.assign(result, { valid: false, pass: false, score: 0 });
-    if (!result.valid) result.invalid_reason = invalidReason(trial, { valid: false, timedOut: before.timed_out, exitCode: before.exit_code ?? 0, final: {} }) ?? result.invalid_reason;
-    writeFileSync(join(trial, "result.json"), JSON.stringify(result, null, 1));
+    if (before.timed_out || before.exit_code !== 0) Object.assign(result, { valid: false, pass: false, score: 0, behaviour_pass: false,
+      invalid_reason: graded.invalid_reason ?? before.invalid_reason ?? "missing_result" });
     return result;
   }).sort((a, b) => a.model.localeCompare(b.model) || a.case.localeCompare(b.case) || a.rep - b.rep);
   const { by_model: _byModel, results: _results, ...meta } = previous;
   meta.cases ??= [...new Set(results.map(row => row.case))];
-  process.stdout.write(writeReport(runDir, meta, results));
+  mkdirSync(destination);
+  process.stdout.write(writeReport(destination, meta, results));
 }

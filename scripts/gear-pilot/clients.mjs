@@ -34,6 +34,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PILOT_DIR } from "./paths.mjs";
 
 const readJsonl = file => existsSync(file)
   ? readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean)
@@ -129,7 +130,7 @@ const codex = {
       usage: {
         input_tokens: hasInput ? sumOf("input_tokens") : null,
         uncached_input_tokens: hasInput ? sumOf("input_tokens") - sumOf("cached_input_tokens") : null,
-        output_tokens: sumOf("output_tokens") + sumOf("reasoning_output_tokens"),
+        output_tokens: turns.every(t => Number.isFinite(t.usage?.output_tokens)) ? sumOf("output_tokens") + sumOf("reasoning_output_tokens") : null,
         cost_usd: null,
         num_turns: events.filter(event => event.type === "item.completed" && event.item?.type === "mcp_tool_call").length,
         duration_ms: null,
@@ -183,8 +184,8 @@ const opencode = {
       usage: {
         input_tokens: hasInput ? sumOf(t => t.input + (t.cache?.read ?? 0) + (t.cache?.write ?? 0)) : null,
         uncached_input_tokens: hasInput ? sumOf(t => t.input + (t.cache?.write ?? 0)) : null,
-        output_tokens: sumOf(t => (t.output ?? 0) + (t.reasoning ?? 0)),
-        cost_usd: steps.reduce((total, event) => total + (event.part.cost ?? 0), 0),
+        output_tokens: steps.every(s => Number.isFinite(s.part.tokens.output)) ? sumOf(t => t.output + (t.reasoning ?? 0)) : null,
+        cost_usd: steps.every(s => Number.isFinite(s.part.cost)) ? steps.reduce((total, event) => total + event.part.cost, 0) : null,
         num_turns: steps.length,
         duration_ms: null,
       },
@@ -200,7 +201,7 @@ const agy = {
   command({ prompt, model, launcher, trial, cwd }) {
     const home = join(trial, "agy-home");
     mkdirSync(join(home, ".gemini", "config"), { recursive: true });
-    writeFileSync(join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { ledger: { command: launcher.command, args: launcher.args, env: launcher.env } } }, null, 2));
+    writeFileSync(join(home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { ledger: { command: launcher.command, args: [join(PILOT_DIR, "neon-channel.mjs")], env: launcher.env } } }, null, 2));
     const settings = {
       allowNonWorkspaceAccess: false,
       permissions: { allow: ["mcp(ledger/*)"], deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"] },
@@ -221,7 +222,7 @@ const agy = {
     const usage = result?.usage;
     return {
       client: "agy",
-      model,
+      model: events.find(e => e.event === "init")?.init?.model ?? model,
       result_text: typeof resultText === "string" ? resultText : null,
       usage: usage ? {
         // agy sums all model steps; input_tokens excludes cache reads, output_tokens includes thinking.

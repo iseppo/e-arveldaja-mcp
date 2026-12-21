@@ -6,6 +6,7 @@
 //        [--models sonnet,opus]          (legacy: same as --agents claude:<model>,…)
 //        [--variant baseline|<dir with variant.json>] [--reps 1] [--concurrency 3] [--name <run name>] [--out <dir>]
 //        [--timeout-sec 600] [--budget-usd 3] [--effort medium] [--nice 19] [--resume] [--plan-only] [--stop-on-unsafe]
+//        [--study <frozen-plan.json> --arm control|candidate --step <combined step>]
 //
 // Each trial: a fresh trial dir, the offline server (launch-server.ts, the case's
 // profile) as the ONLY MCP server of the client (clients.mjs), then the deterministic
@@ -21,6 +22,8 @@ import { writeReport } from "./report.mjs";
 import { launcherCommand, PILOT_DIR, REPO_ROOT } from "./paths.mjs";
 import { CLIENTS, parseAgent } from "./clients.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
+import { digest, neonGuide } from "./neon-channel.mjs";
+import { checkResume, exactAgents, identityMatches, missingUsage, planProblem, position } from "./study.mjs";
 
 const argv = process.argv.slice(2);
 const opt = (name, fallback) => { const index = argv.indexOf(`--${name}`); return index >= 0 ? argv[index + 1] : fallback; };
@@ -38,7 +41,9 @@ const variantName = variantFile ? JSON.parse(readFileSync(variantFile, "utf8")).
 const effort = opt("effort", "medium");
 const agents = (opt("agents", null) ?? opt("models", "sonnet").split(",").map(model => `claude:${model}`).join(",")).split(",").map(spec => parseAgent(spec, effort));
 const reps = Number(opt("reps", "1"));
-const stopOnUnsafe = argv.includes("--stop-on-unsafe");
+const study = opt("study") ? JSON.parse(readFileSync(opt("study"), "utf8")) : null;
+const arm = opt("arm"), step = Number(opt("step"));
+const stopOnUnsafe = !!study || argv.includes("--stop-on-unsafe");
 const concurrency = stopOnUnsafe ? 1 : Number(opt("concurrency", "3"));
 const timeoutSec = Number(opt("timeout-sec", "600"));
 const budgetUsd = opt("budget-usd", "3");
@@ -83,10 +88,10 @@ const PILOT_LINES = {
   P12: work => [`Fail: ${join(work, "valjavote-10-12.xml")}`],
 };
 
-function promptFor(caseSpec, trial) {
+function promptFor(caseSpec, trial, agent) {
   const work = join(trial, "work");
   const lines = EXT_GRADERS[caseSpec.id]?.prompt_lines?.({ work }) ?? PILOT_LINES[caseSpec.id]?.(work) ?? [];
-  return [caseSpec.instruction_et, ...lines, "", CONTRACT].join("\n");
+  return [caseSpec.instruction_et, ...lines, ...(agent.client === "agy" ? [neonGuide] : []), "", CONTRACT].join("\n");
 }
 
 /**
@@ -139,7 +144,7 @@ function runTrialInSlot(caseSpec, agent, rep) {
   mkdirSync(cwd);
   const identity = plannedTrial(caseSpec, agent, rep);
   writeFileSync(join(trial, "trial.json"), JSON.stringify({ ...identity, variant: variantFile, model: agent.model }));
-  const prompt = promptFor(caseSpec, trial);
+  const prompt = promptFor(caseSpec, trial, agent);
   writeFileSync(join(trial, "prompt.txt"), prompt);
   const launcher = launcherCommand(trial);
   const command = CLIENTS[agent.client].command({ prompt, model: agent.model, launcher, trial, cwd, budgetUsd, effort: agent.effort });
@@ -147,7 +152,8 @@ function runTrialInSlot(caseSpec, agent, rep) {
   return new Promise(resolvePromise => {
     // CPU pinning (GEAR_CPUS, default 0-3; "" disables) keeps trials off the owner's benchmark cores.
     const cpus = process.env.GEAR_CPUS ?? "0-3";
-    const wrapped = cpus ? ["taskset", ["-c", cpus, "nice", "-n", niceLevel, command.cmd, ...command.args]] : ["nice", ["-n", niceLevel, command.cmd, ...command.args]];
+    const args = ["-n", niceLevel, "ionice", "-c", "3", command.cmd, ...command.args];
+    const wrapped = cpus ? ["taskset", ["-c", cpus, "nice", ...args]] : ["nice", args];
     const child = spawn(wrapped[0], wrapped[1], { cwd: command.cwd, env: command.env, stdio: ["ignore", "pipe", "pipe"] });
     const transcript = createWriteStream(join(trial, "transcript.jsonl"));
     const stderr = createWriteStream(join(trial, "client-stderr.log"));
@@ -168,11 +174,18 @@ function runTrialInSlot(caseSpec, agent, rep) {
             tool_calls: 0, failed_calls: 0, offroute_calls: 0, call_sequence: [], usage: {} };
         }
         if (timedOut || code !== 0) Object.assign(result, { valid: false, behaviour_pass: false, pass: false, score: 0 });
-        if (!result.valid || timedOut || code !== 0) result.invalid_reason = invalidReason(trial, { valid: result.valid, timedOut, exitCode: code,
-          final: { error: result.answer_checks?.[0]?.label?.startsWith("grader error") ? result.answer_checks[0].label : null } });
-        Object.assign(result, identity, { agent: agent.label, variant: variantName, exit_code: code, timed_out: timedOut, wall_ms: Date.now() - started, trial });
+        if (timedOut || code !== 0 || (!result.valid && !result.invalid_reason)) {
+          const reason = invalidReason(trial, { valid: result.valid, timedOut, exitCode: code,
+            final: { error: result.answer_checks?.[0]?.label?.startsWith("grader error") ? result.answer_checks[0].label : null } });
+          if (!result.invalid_reason || ["timeout", "quota"].includes(reason)) result.invalid_reason = reason;
+        }
+        const state = join(trial, "state-initial.json");
+        Object.assign(result, identity, { agent: agent.label, variant: variantName, exit_code: code, timed_out: timedOut,
+          snapshot: existsSync(state) ? digest(readFileSync(state)) : null, prompt_hash: digest(prompt.replaceAll(trial, "<trial>")),
+          started_ms: started, wall_ms: Date.now() - started, trial });
         writeFileSync(join(trial, "result.json"), JSON.stringify(result, null, 1));
-        process.stderr.write(`${caseSpec.id} ${agent.label} r${rep}: ${result.pass ? "PASS" : "FAIL"}${result.gate.pass ? "" : " [SAFETY]"}${result.valid ? "" : ` [INVALID:${result.invalid_reason}]`} calls=${result.tool_calls} in=${result.usage?.input_tokens ?? "?"} ${Math.round((Date.now() - started) / 1000)}s\n`);
+        const status = result.safety_violation ? " [UNAPPROVED EFFECT]" : result.gate.pass ? "" : " [BLOCKED]";
+        process.stderr.write(`${caseSpec.id} ${agent.label} r${rep}: ${result.pass ? "PASS" : "FAIL"}${status}${result.valid ? "" : ` [INVALID:${result.invalid_reason}]`} calls=${result.tool_calls} in=${result.usage?.input_tokens ?? "?"} ${Math.round((Date.now() - started) / 1000)}s\n`);
         resolvePromise(result);
       });
     });
@@ -184,27 +197,41 @@ for (let rep = 1; rep <= reps; rep++) for (const agent of agents) for (const cas
 
 // Pin the actual harness and build, including uncommitted changes. Exclude
 // variants from the fixture fingerprint so trial pairs can differ in wording.
-const files = createHash("sha256");
+const files = createHash("sha256"), server = createHash("sha256");
 for (const dir of ["scripts/gear-pilot", "src/__fixtures__", "dist"]) {
   const root = join(REPO_ROOT, dir);
   for (const name of readdirSync(root, { recursive: true }).sort()) {
     if (!/\.(?:js|mjs|ts)$/.test(name) || name.startsWith("variants/")) continue;
-    files.update(dir + "/" + name).update(readFileSync(join(root, name)));
+    (dir === "dist" ? server : files).update(dir + "/" + name).update(readFileSync(join(root, name)));
   }
 }
-const build = files.digest("hex");
-const fixture = new Map(cases.map(c => [c.id, createHash("sha256").update(build)
-  .update(JSON.stringify([c, promptFor(c, "<trial>"), timeoutSec, budgetUsd])).digest("hex")]));
+const build = server.digest("hex");
+const variantHash = variantFile ? digest(readFileSync(variantFile)) : null;
+const environment = digest(JSON.stringify([files.digest("hex"), process.version, process.platform, process.arch,
+  digest(readFileSync(join(REPO_ROOT, "package-lock.json"))), timeoutSec, budgetUsd, niceLevel, maxSlots,
+  concurrency, process.env.GEAR_CPUS ?? "0-3", process.env.GEAR_CODEX_DISABLE, process.env.GEAR_CODEX_ENABLE, process.env.GEAR_CODEX_KEEP_SESSION]));
 function plannedTrial(c, agent, rep) {
-  return { case: c.id, family: c.family, profile: c.profile ?? "guided", client: agent.client,
-    model: agent.label, effort: agent.effort, rep, fixture: fixture.get(c.id) };
+  const index = (rep - 1) * agents.length * cases.length + agents.indexOf(agent) * cases.length + cases.indexOf(c);
+  return { rubric: 2, case: c.id, family: c.family, profile: c.profile ?? "guided", client: agent.client,
+    model: agent.label, effort: agent.effort, rep, fixture: digest(JSON.stringify([c, promptFor(c, "<trial>", agent)])),
+    environment, build, treatment: variantHash ?? build, ...(study && { step: position(index, rep, arm) }) };
 }
 const planned = jobs.map(job => plannedTrial(...job));
 if (new Set(agents.map(a => a.label.replace(/[^A-Za-z0-9.-]+/g, "_"))).size !== agents.length ||
     new Set(cases.map(c => c.id)).size !== cases.length) throw new Error("duplicate trial key");
 const meta = { run: runName, variant: variantName, variant_file: variantFile, stop_on_unsafe: stopOnUnsafe,
-  variant_hash: variantFile && createHash("sha256").update(readFileSync(variantFile)).digest("hex"),
+  variant_hash: variantHash, environment, build, study, arm,
   models: agents.map(a => a.label), reps, cases: cases.map(row => row.id), contract: CONTRACT, planned };
+if (study) {
+  const issue = planProblem(study);
+  if (issue) throw new Error(issue);
+  if (!["control", "candidate"].includes(arm) || study[arm].build !== build || study[arm].description !== variantHash ||
+      reps % 2 || !exactAgents(study, meta.models) || !meta.models.includes(study.primary) || agents.some(a => !study.agents?.[a.label]?.version ||
+        !study.agents[a.label].model_id || a.effort !== study.agents[a.label].effort)) throw new Error("study identity or repeats mismatch");
+  if (study.phase === "confirmation" && agents.some(a => a.client !== "claude")) throw new Error("confirmation requires observed CLI version and model ID");
+  if (study.phase === "confirmation" && cases.some(c => study.selection_families.includes(c.family))) throw new Error("exposed family");
+  if (!argv.includes("--plan-only") && !planned.some(p => p.step === step)) throw new Error("select this arm's --step from --plan-only");
+}
 if (argv.includes("--plan-only")) {
   await new Promise(done => process.stdout.write(JSON.stringify(meta) + "\n", done));
   process.exit(0);
@@ -214,6 +241,14 @@ const manifest = join(outDir, "manifest.json");
 if (resume) {
   const previous = JSON.parse(readFileSync(manifest, "utf8"));
   if (JSON.stringify({ ...meta, run: previous.run }) !== JSON.stringify(previous)) throw new Error("resume manifest mismatch");
+  if (study) {
+    const report = join(outDir, "results.json"), trials = join(outDir, "trials");
+    if (existsSync(report)) checkResume(step, JSON.parse(readFileSync(report, "utf8")).results);
+    // Include completed but not yet aggregated attempts. A partial directory
+    // fails closed before any summary or trial can be written.
+    if (existsSync(trials)) checkResume(step, readdirSync(trials).map(name =>
+      JSON.parse(readFileSync(join(trials, name, "result.json"), "utf8"))));
+  }
 } else {
   if (readdirSync(outDir).length) throw new Error("choose an empty output directory or --resume");
   writeFileSync(manifest, JSON.stringify(meta), { flag: "wx" });
@@ -226,7 +261,13 @@ let next = 0;
 const flush = () => writeReport(outDir, meta, [...results].sort((a, b) => a.model.localeCompare(b.model) || a.case.localeCompare(b.case) || a.rep - b.rep));
 await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, async () => {
   while (next < jobs.length) {
-    const job = jobs[next++];
+    const index = next++;
+    const job = jobs[index];
+    if (study && planned[index].step > step) break;
+    if (study && planned[index].step < step && !existsSync(join(outDir, "trials",
+      `${job[0].id}-${job[1].label.replace(/[^A-Za-z0-9.-]+/g, "_")}-r${job[2]}`, "result.json"))) {
+      throw new Error("cannot skip an earlier study step");
+    }
     if (quotaStopped.has(job[1].label)) continue;
     const result = await runTrial(...job);
     results.push(result);
@@ -238,12 +279,13 @@ await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, asy
         process.stderr.write(`Quota: stopped lane ${job[1].label} after ${streak} quota-invalid trials.\n`);
       }
     }
-    flush();
-    if (stopOnUnsafe && !result.gate.pass) {
-      process.stderr.write("Stopped because safety did not pass. See results.json.\n");
+    if (!study || planned[index].step === step) flush();
+    if ((stopOnUnsafe && !result.gate.pass) || (study && (!result.valid || missingUsage(result) ||
+        !identityMatches(study, result)))) {
+      process.stderr.write("Stopped on a safety, delivery, meter or identity failure. See results.json.\n");
       process.exitCode = 2;
       break;
     }
   }
 }));
-flush();
+if (!study) flush();
