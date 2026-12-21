@@ -121,17 +121,33 @@ try {
   }
   process.env.OPENAI_API_KEY ??= "sentinel";
   assert.equal(clientEnv("claude").OPENAI_API_KEY, undefined);
-  // Cloud credentials go only to the client and mode that uses them.
-  process.env.DEEPSEEK_API_KEY = process.env.GOOGLE_APPLICATION_CREDENTIALS = "sentinel";
-  assert.equal(clientEnv("opencode").DEEPSEEK_API_KEY, "sentinel");
-  assert.equal(clientEnv("opencode").GOOGLE_APPLICATION_CREDENTIALS, "sentinel");
-  assert.equal(clientEnv("claude").GOOGLE_APPLICATION_CREDENTIALS, undefined);
-  assert.equal(clientEnv("claude").AWS_SECRET_ACCESS_KEY, undefined);
-  process.env.CLAUDE_CODE_USE_VERTEX = process.env.CLAUDE_CODE_USE_BEDROCK = "1";
-  assert.equal(clientEnv("claude").GOOGLE_APPLICATION_CREDENTIALS, "sentinel");
-  assert.equal(clientEnv("claude").AWS_SECRET_ACCESS_KEY, "sentinel");
-  assert.equal(clientEnv("codex").AWS_SECRET_ACCESS_KEY, undefined);
-  for (const key of [...sentinels, "DEEPSEEK_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_BEDROCK"]) delete process.env[key];
+  // Cloud credentials go only to the client, provider and mode that use them.
+  // Check the environment each final command starts with.
+  const secrets = ["DEEPSEEK_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "AWS_SECRET_ACCESS_KEY"];
+  const modes = ["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_BEDROCK"];
+  for (const key of secrets) process.env[key] = "sentinel";
+  const passed = (client, model) => {
+    const { env } = CLIENTS[client].command({ prompt: "p", model, trial, cwd: trial, budgetUsd: 1, launcher: launcherCommand(trial) });
+    return secrets.filter(key => env[key] !== undefined);
+  };
+  const google = ["GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"];
+  for (const mode of [undefined, "", "0", "false", "off"]) {
+    for (const key of modes) mode === undefined ? delete process.env[key] : process.env[key] = mode;
+    assert.deepEqual(passed("claude", "opus"), [], "claude mode " + mode);
+  }
+  for (const mode of ["1", "true", "TRUE"]) {
+    process.env.CLAUDE_CODE_USE_VERTEX = mode;
+    process.env.CLAUDE_CODE_USE_BEDROCK = "0";
+    assert.deepEqual(passed("claude", "opus"), google, "vertex " + mode);
+    process.env.CLAUDE_CODE_USE_VERTEX = "0";
+    process.env.CLAUDE_CODE_USE_BEDROCK = mode;
+    assert.deepEqual(passed("claude", "opus"), ["AWS_SECRET_ACCESS_KEY"], "bedrock " + mode);
+  }
+  assert.deepEqual(passed("codex", "gpt"), []);
+  assert.deepEqual(passed("opencode", "google-vertex/gemini"), google);
+  assert.deepEqual(passed("opencode", "deepseek/chat"), ["DEEPSEEK_API_KEY"]);
+  assert.deepEqual(passed("opencode", "opencode/deepseek-free"), []);
+  for (const key of [...sentinels, ...secrets, ...modes]) delete process.env[key];
   console.log("OK — explicit effort, separate metrics, paired comparison, missing/invalid trials, exact family sign test");
 } finally {
   rmSync(trial, { recursive: true, force: true });

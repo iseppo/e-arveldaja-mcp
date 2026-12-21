@@ -45,14 +45,18 @@ const readJsonl = file => existsSync(file)
 // Cloud credentials are passed only to the client and mode that uses them.
 const GOOGLE_CLOUD = /^(?:GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT|GOOGLE_CLOUD_LOCATION|GOOGLE_VERTEX_(?:PROJECT|LOCATION)|GCP_PROJECT|GCLOUD_PROJECT|CLOUD_ML_REGION|VERTEX_REGION_[A-Z0-9_]+|ANTHROPIC_VERTEX_PROJECT_ID)$/;
 const AWS = /^AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN|PROFILE|REGION|DEFAULT_REGION|BEARER_TOKEN_BEDROCK)$/;
+// A mode is on only when enabled explicitly: "0" and "false" leave it off.
+const enabled = key => /^(?:1|true|yes|on)$/i.test(process.env[key] ?? "");
 const PROVIDER_ENV = {
   claude: key => /^(?:ANTHROPIC_|CLAUDE_)/.test(key)
-    || (!!process.env.CLAUDE_CODE_USE_VERTEX && GOOGLE_CLOUD.test(key)) || (!!process.env.CLAUDE_CODE_USE_BEDROCK && AWS.test(key)),
+    || (enabled("CLAUDE_CODE_USE_VERTEX") && GOOGLE_CLOUD.test(key)) || (enabled("CLAUDE_CODE_USE_BEDROCK") && AWS.test(key)),
   codex: key => /^(?:OPENAI_|CODEX_)/.test(key),
-  opencode: key => /^OPENCODE_/.test(key) || GOOGLE_CLOUD.test(key) || key === "DEEPSEEK_API_KEY",
+  opencode: (key, provider) => /^OPENCODE_/.test(key) || (provider === "google-vertex" && GOOGLE_CLOUD.test(key)) ||
+    (provider === "deepseek" && key === "DEEPSEEK_API_KEY"),
   agy: key => /^(?:GEMINI_|GOOGLE_|AGY_)/.test(key) || key === "DBUS_SESSION_BUS_ADDRESS",
 };
-export const clientEnv = client => runtimeEnv(PROVIDER_ENV[client]);
+/** `provider` is the selected model's provider (OpenCode's `provider/model`). */
+export const clientEnv = (client, provider) => runtimeEnv(key => PROVIDER_ENV[client](key, provider));
 
 // ------------------------------------------------------------------ claude
 
@@ -173,7 +177,7 @@ const opencode = {
     return {
       cmd: "opencode",
       args: ["run", "--standalone", "--format", "json", "--archived", "--model", `${model}#${effort}`, prompt],
-      env: { ...clientEnv("opencode"), XDG_CONFIG_HOME: xdg, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_MODELS_FETCH: "1" },
+      env: { ...clientEnv("opencode", provider), XDG_CONFIG_HOME: xdg, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_MODELS_FETCH: "1" },
       cwd,
       stdinNull: true,
     };
