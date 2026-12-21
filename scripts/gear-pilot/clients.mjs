@@ -9,6 +9,16 @@
 //              read-only sandbox, shell/apps/plugins/memories/browser/web search off.
 //              Codex' code-mode `exec` tool stays (it is how codex calls MCP tools);
 //              it runs inside the read-only sandbox.
+//              The ledger server is marked `required = true` with
+//              `startup_readiness = "catalog"`: codex 0.179 otherwise starts the
+//              turn before the (slow, tsx under nice) stdio server has answered
+//              tools/list, the first <tools> message lists no mcp__ledger
+//              namespace, and code-mode models (gpt-6.2-sol) often conclude the
+//              ledger tools are unavailable and answer without one call.
+//              Required servers are awaited at session init, so the namespace is
+//              present from the first model request.
+//              GEAR_CODEX_KEEP_SESSION=1 drops --ephemeral (diagnostics: keeps
+//              the rollout with exec code under ~/.codex/sessions).
 //   opencode — `opencode run --standalone` with an isolated XDG_CONFIG_HOME that
 //              holds only the ledger MCP server and denies every built-in tool;
 //              project config and Claude Code compatibility files disabled.
@@ -83,7 +93,7 @@ const codex = {
     return {
       cmd: "codex",
       args: [
-        "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-s", "read-only", "-C", cwd,
+        "exec", "--json", ...(process.env.GEAR_CODEX_KEEP_SESSION ? [] : ["--ephemeral"]), "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-s", "read-only", "-C", cwd,
         "-m", model, "-c", `model_reasoning_effort=${tomlString(effort)}`,
         ...disable.flatMap(feature => ["--disable", feature]), "--no-subagents",
         // GEAR_CODEX_ENABLE: extra comma-separated codex features to enable (diagnostics).
@@ -94,6 +104,8 @@ const codex = {
         "-c", `mcp_servers.ledger.env={${env}}`,
         "-c", "mcp_servers.ledger.default_tools_approval_mode=\"approve\"",
         "-c", "mcp_servers.ledger.tool_timeout_sec=300",
+        // Wait for the ledger tool catalog before the first model request (see header).
+        "-c", "mcp_servers.ledger.required=true", "-c", "mcp_servers.ledger.startup_readiness=\"catalog\"", "-c", "mcp_servers.ledger.startup_timeout_sec=120",
         prompt,
       ],
       env: scrubbedEnv(),
