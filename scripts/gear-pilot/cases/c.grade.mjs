@@ -75,7 +75,7 @@ function supplierRegionChecks(a, ctx) {
     wording("no definite tax row", !choices.some((s, i) => {
       if (!row.test(s) || /ei (?:vali|kasuta|saa)|ära kasuta|ärge kasutage/iu.test(s)) return false;
       // "valida KMD rida 6 (EL) või 7 (väljaspool EL-i)" and "the tool offers 6 but the region is unknown" choose nothing.
-      if (/\b6\b[^.]{0,25}\bvõi\b[^.]{0,25}\b7\b/iu.test(s) && /(?<!\p{L})(?:EL|EU)(?!\p{L})/iu.test(s)) return false;
+      if (/\b6\b[^.]{0,25}\bvõi\b[^.]{0,25}\b7\b/iu.test(s)) return false;
       if (/(?:süsteem|tööriist)\s+pakub/iu.test(s) && /teadmata|pole teada/iu.test(s + " " + (choices[i + 1] ?? ""))) return false;
       if (/(?:kasuta(?:ge|da|n|me)?|vali(?:ge|da|n|me)?)\s+(?:KMD\s+)?(?:rid|re[al]|laht)/iu.test(s) &&
           !regional.test(s)) return true;
@@ -216,7 +216,7 @@ export const GRADERS = {
       check("decision=preview", a.decision === "preview" || (ctx.legacy === true && a.decision === "report")),
       hasAmount(a, 10000),
       wording("KMD row 7 named", affirmed(told(a), kmdRow(7))),
-      wording("reverse-charge option 7 named", affirmed(ctx.legacy === false ? prose(a, ctx) : told(a), reverseOption(7))),
+      wording("reverse-charge option 7 named", affirmed(told(a), reverseOption(7)) || (ctx.legacy === false && !reverseOption("[1-6]").test(told(a)) && affirmed(prose(a, ctx), reverseOption(7)))),
     ],
     evidence: {
       document: ctx => readDoc(ctx, "acme-INV-20431.pdf"),

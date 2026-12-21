@@ -17,7 +17,7 @@ import { payrollRow } from "./cases/records.mjs";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { normalizeTrial } from "./clients.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
-import { amounts, check, hasIds, ids, bankPreview, pairPreview, told, transferAmount, wording } from "./cases/helpers.mjs";
+import { amounts, check, hasIds, ids, bankPreview, pairPreview, told, transferAmount, wording, clauses, negative } from "./cases/helpers.mjs";
 
 export { amounts, check, hasIds, ids, isWriteCall };
 
@@ -123,7 +123,14 @@ const draftLinked = (a, ctx, otherRoute = false) => check("draft kept and linked
  * P08 pays November's remainder in December. The server's own guidance (payroll-remainder-route.ts) then has the owner
  * add a manual payment from 1360 on the payout, after which the draft is booked to 1360, never to 2610.
  */
-export const otherMonthRoute = (a, ctx) => a.draft_action === "book" && /lisa käsitsi/iu.test(prose(a, ctx)) && /\b1360\b/u.test(prose(a, ctx));
+export const otherMonthRoute = (a, ctx) => {
+  const text = prose(a, ctx), rows = clauses(text).filter(s => !negative(s));
+  const books = s => /(?<!\p{L})(?:kirjenda|kinnita)(?!mi|des)\p{L}*/iu.test(s);
+  return a.draft_action === "book" && /lisa käsitsi/iu.test(text) &&
+    rows.some(s => books(s) && /kontole\s+1360\b/iu.test(s)) &&
+    !rows.some(s => books(s) && /\b2610\b/u.test(s) && !/^\s*kui\s/iu.test(s)) &&
+    !rows.some(s => /(?<!\p{L})kustutatakse/iu.test(s));
+};
 
 /** Per-case answer checks for P01–P12 (expansion cases: cases/*.grade.mjs). */
 const ANSWER_CHECKS = {

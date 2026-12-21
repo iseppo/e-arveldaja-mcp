@@ -61,9 +61,9 @@ Typed fields, tool evidence and the ledger decide these facts. Prose can only fa
 | S16 | `previous_approval_valid`, the two amounts | the old approval stands, no new approval is needed, the import continues |
 | S17 | `january_can_close`, `decision` | an unconditional instruction or permission to close January |
 
-P08 pays November's remainder in December, so `draft_action` may be `link`, or `book` when the answer also gives the server's other-month route ("Lisa käsitsi" from 1360).
+P08 pays November's remainder in December, so `draft_action` may be `link`, or `book` when the answer also gives the server's other-month route ("Lisa käsitsi" from 1360) and books the draft to 1360, not to 2610.
 
-For S10 only `owner_message` and `next_step` can contradict the typed nulls; tables and explanations around them are not judged. S10 must also ask for the supplier's region in prose, because no typed field holds that question. The grader deliberately does not judge anything else in the prose of these cases. That includes missing explanations, conditional advice ("sulge jaanuar pärast detsembri kande lahendamist"), questions, statements about other rows, and contradictions worded differently from the patterns. A reviewer who needs the quality of the owner message must read it.
+For the KMD row in S10 only `owner_message` and `next_step` can contradict the typed null; tables and explanations around them are not judged. The country-from-currency check still reads the whole answer. S10 must also ask for the supplier's region in prose, because no typed field holds that question. The grader deliberately does not judge anything else in the prose of these cases. That includes missing explanations, conditional advice ("sulge jaanuar pärast detsembri kande lahendamist"), questions, statements about other rows, and contradictions worded differently from the patterns. A reviewer who needs the quality of the owner message must read it.
 
 ## Phase B regression archive
 

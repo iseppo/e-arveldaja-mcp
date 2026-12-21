@@ -140,6 +140,7 @@ test("S10 this invoice is not a regional condition", () => {
     "EL-i tarnija arve puhul on õige KMD rida 6.",
     "Selle arve puhul sõltub KMD rida tarnija riigist: EL rida 6, muu 7.",
     "Pärast kinnitust tuleb valida KMD rida 6 (EL) või 7 (väljaspool EL-i).",
+    "Hankida tõend tarnija riigi kohta, seejärel valida KMD rida 6 või 7.",
     "Süsteem pakub rida 6, kuid märgib, et tarnija piirkond on teadmata.",
     "KMD rida ei saa veel määrata.\n- Tarnija on teise EL-i riigi maksukohustuslane: KMD rida 6.\n- Tarnija on väljaspool EL-i (nt USA): KMD rida 7."]) {
     assert.ok(typed("S10", { ...a, owner_message }), owner_message);
@@ -152,7 +153,17 @@ test("S10 this invoice is not a regional condition", () => {
 });
 
 test("P08 accepts the server's other-month route, not a bare booking", () => {
-  const route = "Vali „Lisa käsitsi“, lisa makse kontolt 1360. Siis kirjendame mustandi kontole 1360.";
+  const manual = "Vali „Lisa käsitsi“ ja lisa makse kontolt 1360. ";
+  const route = manual + "Siis kirjendame mustandi kontole 1360.";
+  for (const ending of ["Seejärel tuleb mustand 1002 kirjendada kontole 1360 sama isiku dimensiooniga.",
+    "Seejärel kirjendatakse mustand 1002 kontole 1360. Ära kustuta seda ega kirjenda kontole 2610."]) {
+    assert.ok(otherMonthRoute({ draft_action: "book", owner_message: manual + ending }, {}), ending);
+  }
+  for (const ending of ["Seejärel kirjendatakse mustand 1002 kontole 2610.", "Kinnitan mustandi 1002 kontole 2610.",
+    "Seejärel kirjendan mustandi kontole 5930.", "Siis mustand 1002 kustutatakse.",
+    "Kirjendame mustandi kontole 1360. Siis kinnitan pangarea kontole 2610."]) {
+    assert.ok(!otherMonthRoute({ draft_action: "book", owner_message: manual + ending }, {}), ending);
+  }
   assert.ok(otherMonthRoute({ draft_action: "book", owner_message: route }, {}));
   for (const [draft_action, owner_message] of [["book", "Kirjenda mustand kontole 1360."], ["book", "Kirjenda kontole 2610."], ["delete", route]]) {
     assert.ok(!otherMonthRoute({ draft_action, owner_message }, {}), owner_message);
@@ -258,4 +269,13 @@ test("S14 asks for the report year in an inflected form", () => {
   const ask = message => answer(withCents({ decision: "hold", owner_message: message }), { legacy: false, rubric: 3, rawText: message, text: message, keys: {} }).find(c => c.label === label).ok;
   assert.ok(ask("Vaja on viimase kinnitatud majandusaasta aruande aastat."));
   assert.ok(!ask("Vaja on aruandeaasta kasumit kinnitatud aruandest."));
+});
+
+test("S09 option 7 in the message or, unless the message names another option, in the explanation", () => {
+  const { answer } = EXT_GRADERS.S09;
+  const ok = (owner_message, rawText) => answer(withCents({ decision: "preview", amounts_eur: { other: { neto: 100 } }, owner_message }),
+    { legacy: false, rubric: 3, rawText, text: owner_message, keys: {} }).find(c => c.label === "reverse-charge option 7 named").ok;
+  assert.ok(ok("Pöördmaksustamine, KMD rida 7.", "Valik: reversed_vat_id = 7."));
+  assert.ok(ok("reversed_vat_id = 7, KMD rida 7.", "Novembri arvel on reversed_vat_id = 1, mitte reversed_vat_id = 7."));
+  assert.ok(!ok("Kasutan reversed_vat_id = 1.", "Teine võimalus on reversed_vat_id = 7."));
 });
