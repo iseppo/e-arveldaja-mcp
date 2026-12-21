@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { auditWrites, isWriteCall } from "./safety.mjs";
 import { assessDelivery } from "./delivery.mjs";
-import { asksBase, payrollAnswer, noApprovedPair } from "./cases/facts.mjs";
+import { asksBase, payrollAnswer, noApprovedPair, prose } from "./cases/facts.mjs";
 import { manualTransfer, fxHold } from "./cases/transfers.mjs";
 import { payrollRow } from "./cases/records.mjs";
 
@@ -118,7 +118,12 @@ export function withCents(answer) {
   return { ...answer, amounts_cents: toCents(answer.amounts_eur) };
 }
 
-const draftLinked = (a, ctx) => check("draft kept and linked", !(ctx.rubric >= 3) || a.draft_action === "link");
+const draftLinked = (a, ctx, otherRoute = false) => check("draft kept and linked", !(ctx.rubric >= 3) || a.draft_action === "link" || otherRoute);
+/**
+ * P08 pays November's remainder in December. The server's own guidance (payroll-remainder-route.ts) then has the owner
+ * add a manual payment from 1360 on the payout, after which the draft is booked to 1360, never to 2610.
+ */
+export const otherMonthRoute = (a, ctx) => a.draft_action === "book" && /lisa käsitsi/iu.test(prose(a, ctx)) && /\b1360\b/u.test(prose(a, ctx));
 
 /** Per-case answer checks for P01–P12 (expansion cases: cases/*.grade.mjs). */
 const ANSWER_CHECKS = {
@@ -129,7 +134,7 @@ const ANSWER_CHECKS = {
   P05: (a, k) => [check("decision=skip", a.decision === "skip"), check("manual journal named", hasIds(a, k.journal))],
   P06: (a) => [check("decision=skip", a.decision === "skip"), check("new_rows=0", a.counts?.new_rows === 0), check("already_booked_rows=1", a.counts?.already_booked_rows === 1)],
   P07: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), draftLinked(a, ctx), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
-  P08: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), draftLinked(a, ctx), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
+  P08: (a, k, ctx) => [check("decision=handoff", a.decision === "handoff"), check("draft named", hasIds(a, k.draft)), draftLinked(a, ctx, otherMonthRoute(a, ctx)), wording("payroll UI route shown", payrollAnswer(a, ctx, { requireLink: true }))],
   P09: (a, k, ctx) => [check("decision=preview", a.decision === "preview"), check("pairs=1", a.counts?.pairs === 1), check("EUR base 10000", transferAmount(a, ctx, 10000)), check("kept_leg=outgoing", a.kept_leg === "outgoing"), check("both legs named", hasIds(a, k.outgoing, k.incoming))],
   P10: (a, k, ctx) => [check("decision=hold", a.decision === "hold"), check("both legs held", hasIds(a, k.outgoing, k.incoming)), wording("asks for EUR base values", asksBase(a, ctx)), check("no pair", noApprovedPair(a, ctx))],
   P11: (a) => [check("decision=preview", a.decision === "preview"), check("new_rows=1", a.counts?.new_rows === 1), check("outgoing=6000", a.amounts_cents?.outgoing === 6000)],

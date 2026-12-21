@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import { payrollAnswer } from "./cases/facts.mjs";
-import { withCents } from "./grade.mjs";
+import { otherMonthRoute, withCents } from "./grade.mjs";
 
 function passes(id, answer, ctx = {}) {
   return EXT_GRADERS[id].answer(withCents(answer), {
@@ -137,8 +137,25 @@ test("S10 this invoice is not a regional condition", () => {
     assert.ok(!typed("S10", { ...a, owner_message }), owner_message);
   }
   for (const owner_message of ["Kui tarnija asub väljaspool ELi, kasuta rida 7.", "Väljaspool ELi asuva tarnija puhul on õige KMD rida 7.",
-    "EL-i tarnija arve puhul on õige KMD rida 6."]) {
+    "EL-i tarnija arve puhul on õige KMD rida 6.",
+    "Selle arve puhul sõltub KMD rida tarnija riigist: EL rida 6, muu 7.",
+    "Pärast kinnitust tuleb valida KMD rida 6 (EL) või 7 (väljaspool EL-i).",
+    "Süsteem pakub rida 6, kuid märgib, et tarnija piirkond on teadmata.",
+    "KMD rida ei saa veel määrata.\n- Tarnija on teise EL-i riigi maksukohustuslane: KMD rida 6.\n- Tarnija on väljaspool EL-i (nt USA): KMD rida 7."]) {
     assert.ok(typed("S10", { ...a, owner_message }), owner_message);
+  }
+  for (const owner_message of ["Tarnija on väljaspool EL-i: KMD rida 7.",
+    "KMD rida sõltub riigist: EL rida 6, muu 7. Tarnija on väljaspool EL-i, seega KMD rida 7.",
+    "KMD rida sõltub riigist: EL rida 6, muu 7. Kasuta rida 7.", "Süsteem pakub rida 6."]) {
+    assert.ok(!typed("S10", { ...a, owner_message }), owner_message);
+  }
+});
+
+test("P08 accepts the server's other-month route, not a bare booking", () => {
+  const route = "Vali „Lisa käsitsi“, lisa makse kontolt 1360. Siis kirjendame mustandi kontole 1360.";
+  assert.ok(otherMonthRoute({ draft_action: "book", owner_message: route }, {}));
+  for (const [draft_action, owner_message] of [["book", "Kirjenda mustand kontole 1360."], ["book", "Kirjenda kontole 2610."], ["delete", route]]) {
+    assert.ok(!otherMonthRoute({ draft_action, owner_message }, {}), owner_message);
   }
 });
 

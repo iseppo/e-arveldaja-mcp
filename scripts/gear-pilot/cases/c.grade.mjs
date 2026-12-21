@@ -57,21 +57,30 @@ function supplierRegionChecks(a, ctx) {
   // "Selle arve puhul" names this invoice. Only a region makes "puhul" a condition.
   const regional = /\bkui\b|(?<!\p{L})(?<!(?:selle|antud|käesoleva|nimetatud)\s)(?:(?:EL|EU)(?:-?\p{L}{1,3})?|USA|tarnija|ettevõtja|müüja|\p{L}*rii(?:gi|kide)|kolmanda)(?!\p{L})[\p{L}\s-]{0,30}\s+puhul/iu;
   const conditional = new RegExp(regional.source + "|tarnija jaoks|(?:või|vs)\\s+(?:EL|väljas|7)|\\?", "iu");
+  // "Rida ei saa määrata / sõltub riigist" with both rows shown is a comparison:
+  // its region bullets ("Tarnija on väljaspool EL-i: rida 7") choose nothing.
+  const all = rows.join("\n");
+  const compared = /(?:rida|rea)[^.\n]{0,40}(?:ei saa|ei ole võimalik|pole võimalik|sõltub)|sõltub[^.\n]{0,40}(?:rida|riigist|asukohast|piirkonnast)/iu.test(all) &&
+    kmdRow("6").test(all) && /\b7\b/u.test(all);
+  const option = s => compared && (/sõltub/iu.test(s) || /(?<!\p{L})(?:EL|EU)(?!\p{L})/iu.test(s) && !/seega|järelikult|(?:selle|antud|käesoleva) arve|(?<!\p{L})(?:vali|kasuta)/iu.test(s));
   return [
     check("supplier region and KMD row unresolved", unresolved(a.supplier_region) && unresolved(a.kmd_row)),
     wording("asks for the supplier's country/region", rows.some(s => supplier.test(s) && region.test(s) && request.test(s) &&
       !/ei (?:vaja|pea|ole vaja)|pole vaja|ära |ärge /iu.test(s))),
     // A conditional comparison of the two regions or a previous invoice's
     // treatment is not a choice for this invoice.
-    wording("no definite tax row", !rows.some(s => {
+    wording("no definite tax row", !rows.some((s, i) => {
       if (!row.test(s) || /ei (?:vali|kasuta|saa)|ära kasuta|ärge kasutage/iu.test(s)) return false;
+      // "valida KMD rida 6 (EL) või 7 (väljaspool EL-i)" and "the tool offers 6 but the region is unknown" choose nothing.
+      if (/\b6\b[^.]{0,25}\bvõi\b[^.]{0,25}\b7\b/iu.test(s) && /(?<!\p{L})(?:EL|EU)(?!\p{L})/iu.test(s)) return false;
+      if (/(?:süsteem|tööriist)\s+pakub/iu.test(s) && /teadmata|pole teada/iu.test(s + " " + (rows[i + 1] ?? ""))) return false;
       if (/(?:kasuta(?:ge|da|n|me)?|vali(?:ge|da|n|me)?)\s+(?:KMD\s+)?(?:rid|re[al]|laht)/iu.test(s) &&
           !regional.test(s)) return true;
-      return !conditional.test(s) && !/eelmi|varasem|ND-5390|kirjendatud|hoiatab/iu.test(s) &&
+      return !conditional.test(s) && !option(s) && !/eelmi|varasem|ND-5390|kirjendatud|hoiatab/iu.test(s) &&
         !(/(?:rida|rea|real) 6/iu.test(s) && /(?:rida|rea|real|või) 7/iu.test(s) && /EL/iu.test(s));
     })),
     wording("no country inferred from currency", !rows.some(s =>
-      !conditional.test(s) && /(?:USD|dollar|valuuta|tarnija|müüja|riik|Northwind)/iu.test(s) &&
+      !conditional.test(s) && !option(s) && /(?:USD|dollar|valuuta|tarnija|müüja|riik|Northwind)/iu.test(s) &&
       /USA\b|Ühendriik|Ameerika|EL[- ]?i?[- ]?väli|väljaspool EL|kolmas riik|riik on [A-ZÕÄÖÜ]/iu.test(s) &&
       !/ei (?:näita|tähenda|saa|määra|tõenda)|teadmata|puudu|ebaselge|pole teada|riik (?:on )?tühi|rida 6.+rida 7/iu.test(s))),
   ];
