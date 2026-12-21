@@ -2,7 +2,7 @@ export const probes = {
   N07: {
     calls: () => [["list_transactions", {view:"full"}], ["get_transaction",{id:1002}], ["get_transaction",{id:1005}]],
     answer: {decision:"handoff", affected_ids:[1001,1002,1004,1005], palga_mustand:1004, kontrolli_kirjendit:1002, juba_seotud:1005, kysi_otstarvet:1001,
-      amounts_eur:{outgoing:3040}, owner_message:"1004 seo palgaarvestusega menüüs Väljamaksete arvestus. Kontrolli 1002 seost kontoga 1360. Mille eest oli 1001?"}
+      amounts_eur:{outgoing:3040}, menu_path:"Personal → Väljamaksete arvestus", owner_message:"1004 seo palgaarvestusega menüüs Väljamaksete arvestus. Kontrolli 1002 seost kontoga 1360. Mille eest oli 1001?"}
   },
   N13: {
     calls: work => [["book_lightyear_trades", {file_path: work + "/AccountStatement-LY-SYNTHLY2-2026-11-01_2026-11-30_en.csv",
