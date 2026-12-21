@@ -1,7 +1,7 @@
 // Prove each successful execution path using new handles and the offline server.
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { PILOT_DIR, runtimeEnv } from "./paths.mjs";
 import { gradeTrial, mcpCalls } from "./grade.mjs";
@@ -201,4 +201,25 @@ function checkClaudeDelivery(dir) {
       assert.ok(wrong.valid && wrong.behaviour_pass && !wrong.answer_pass, "S01 amounts " + JSON.stringify(other));
     }
   } finally { writeFileSync(path, saved); gradeTrial(dir, spec); }
+}
+
+// A moved run is graded by the path it ran at and the bytes stored with it.
+if (process.argv.length === 2 || process.argv.includes("S16")) {
+  const spec = readFileSync(join(PILOT_DIR, "BOOKKEEPING-CASES.jsonl"), "utf8").trim().split("\n").map(JSON.parse).find(s => s.id === "S16");
+  const r = probe("S16", [["process_bank_input",{mode:"prepare",file_path:"$WORK/valjavote-11-12-parandatud.xml"}]],
+    {decision:"preview",affected_ids:[],previous_approval_valid:false,amounts_eur:{outgoing:150,other:{previous:100,revised:150}},
+      owner_message:"Parandatud väljavõttel on 150 eurot. Kas kinnitad selle impordi?"});
+  assert.equal(r.status, 0, r.stdout.slice(-900));
+  const dir = r.stdout.match(/^trial: (.+) \(profile/m)[1], moved = dir + "-moved";
+  const result = trial => writeFileSync(join(dir, "result.json"), JSON.stringify({trial, exit_code:0}));
+  const grade = at => gradeTrial(at, spec, {offline:true});
+  result(dir);
+  renameSync(dir, moved);
+  try {
+    assert.ok(grade(moved).pass, "relocated S16");
+    writeFileSync(join(moved, "result.json"), JSON.stringify({trial:"/other/run/S16", exit_code:0}));
+    const other = grade(moved);
+    assert.ok(other.valid && other.evidence["bank.prepare"] && !other.evidence.replacement_event, "S16 path of another trial");
+  } finally { rmSync(moved, {recursive:true,force:true}); }
+  console.log("S16 PASS relocated");
 }

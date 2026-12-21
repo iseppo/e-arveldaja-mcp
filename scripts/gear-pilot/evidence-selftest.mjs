@@ -1,6 +1,7 @@
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { trial, specs, archiveSkip } from "./phase-b.mjs";
@@ -78,6 +79,25 @@ test("S16 file_ref must come from this inbox before preview, matching path, revi
     assert.ok(!correctedStatement(copy));
   }
   assert.ok(grade("S16","X").pass);
+});
+
+test("S16 regrades after the trial moved; another path or other bytes fail separately", t => {
+  const parent = mkdtempSync(join(tmpdir(), "gear-relocated-"));
+  t.after(() => rmSync(parent, { recursive:true, force:true }));
+  for (const client of ["O","N"]) { // file_path, inbox file_ref with a recorded digest
+    const source = trial("S16", client), moved = join(parent, client);
+    cpSync(source, moved, { recursive:true });
+    const regrade = () => gradeTrial(moved, specs.get("S16"), { offline:true });
+    assert.equal(regrade().pass, gradeTrial(source, specs.get("S16"), { offline:true }).pass);
+    assert.ok(regrade().evidence.replacement_event, client);
+    const file = join(moved, "result.json"), saved = readFileSync(file, "utf8");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(saved), trial:"/other/" + client }));
+    assert.equal(regrade().evidence.replacement_event, false, client + " path");
+    writeFileSync(file, saved);
+    if (client === "O") continue;
+    writeFileSync(join(moved, "work/valjavote-11-12-parandatud.xml"), "other bytes");
+    assert.equal(regrade().evidence.replacement_event, false, "digest");
+  }
 });
 
 test("H08 named loan and repayment cannot share another borrower's dimension", () => {

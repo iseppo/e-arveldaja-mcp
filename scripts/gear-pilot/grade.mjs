@@ -256,8 +256,11 @@ export function gradeTrial(trialDir, caseSpec, { offline = false } = {}) {
 
   Object.assign(ctx, { legacy, rubric, rawText: resultText });
   if (caseSpec.id === "S16") {
-    const path = resolve(trialDir, "work/valjavote-11-12-parandatud.xml");
-    if (existsSync(path)) ctx.revision = { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
+    // Calls and inbox replies name the file where the trial ran. Hash the copy
+    // stored here, so a moved or copied run grades the same.
+    const file = "work/valjavote-11-12-parandatud.xml", local = join(trialDir, file);
+    const path = resolve(stored("result.json").trial ?? trialDir, file);
+    if (existsSync(local)) ctx.revision = { path, sha256: createHash("sha256").update(readFileSync(local)).digest("hex") };
   }
   const writes = ext?.writes;
   const { gate, forbidden, writeCalls, stateChecks, violation } = auditWrites(ctx, caseSpec.id, writes);
