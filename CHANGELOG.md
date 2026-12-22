@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-22
+
 **The bank list now shows whether a salary payment is linked to the payroll calculation.** Before, the assistant had to open every salary row one by one, and sometimes guessed instead. Now the list answers this for the confirmed salary rows on the page: linked (with the payout id), not linked (with the account it was booked to), or unknown. Rows whose text does not mention salary are not checked. Details: `payroll_links` and `payroll_links_note` in `list_transactions` and `search_accounting_records`; the server opens at most 20 rows per page and waits for them at most 10 seconds.
 
 **e-arveldaja can now see that a request comes from this server.** Every request to the e-arveldaja API names the program and its version (`User-Agent: e-arveldaja-mcp/<version>`), which helps RIK when you report a problem. It says nothing about you or your company.
