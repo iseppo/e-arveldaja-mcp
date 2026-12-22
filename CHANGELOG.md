@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-22
+
 **Check the sales credit notes that you created with this tool in earlier versions: they were booked as ordinary sales.** An earlier version told the assistant to use a type name that e-arveldaja accepts but does not treat as a credit note. Such a document increased sales and the customer's debt; it should have reduced both. The month-end check now lists the IDs of these confirmed invoices. To correct one, invalidate it, delete it and create the credit note again. If the year is closed or the VAT return is already filed, ask your accountant first. Credit notes made in e-arveldaja itself are not affected.
 
 **A new sales credit note now always names the invoice that it credits.** The assistant asks for the original invoice, which must be confirmed, an ordinary invoice, and have the same customer and currency. The quantities are negative and the unit price stays positive. Before you approve, the preview says that this is a credit note, which invoice it credits and whether that invoice already has a credit note. If something does not fit, nothing is sent. e-arveldaja gives the credit note the number of the original with the letter K. When you confirm it, the credit note is paid and the original is paid by the same amount. Credit notes with VAT, with a discount and for a part of the original quantity were tested in a live company.
