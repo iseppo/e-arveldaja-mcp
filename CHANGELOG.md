@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-22
+
 **Review the saved sales invoice before confirming it.** If the edit fails, the old text may still be on the invoice. The assistant must read the draft again and ask for approval. Finish all sales invoice edits first. An update attempt cancels earlier sales invoice reviews across all companies in this running server.
 
 - Direct confirmation now requires `expected_draft_fingerprint` from a fresh `get_sale_invoice` response. Use its `draft_fingerprint` after reviewing the PROJECT draft. This adds one call if you previously confirmed by ID alone.
