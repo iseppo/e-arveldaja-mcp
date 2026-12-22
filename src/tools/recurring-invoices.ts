@@ -386,6 +386,8 @@ async function runRecurringClone(
       const results: Array<Record<string, unknown> & { status: string }> = [];
       let numbering: NextInvoiceNumbers | undefined;
       let numbered = 0;
+      // A number that a failed copy left free: later copies stop, so invoice numbers get no gap.
+      let unusedNumber: string | undefined;
 
       for (const source of sourceInvoices) {
         if (!source.id) {
@@ -493,7 +495,13 @@ async function runRecurringClone(
           results.push({ ...sourceFacts, items_count: full.items.length, gross_price: full.gross_price, status: INVOICE_NUMBER_REQUIRED, error: numbering.error });
           continue;
         }
+        if (unusedNumber !== undefined) {
+          results.push({ ...sourceFacts, status: "error",
+            error: `Not attempted: number ${unusedNumber} was not used by the copy before it, so this copy would leave a gap. Preview again to continue.` });
+          continue;
+        }
         numbered++;
+        if (!isDryRun) unusedNumber = saleInvoiceNumber(number);
         if (isDryRun) {
           results.push({
             ...sourceFacts,
@@ -559,6 +567,8 @@ async function runRecurringClone(
           // An edit can target the new id as soon as the clone becomes visible.
           const review = auto_confirm ? captureSaleReview(options.runtime) : undefined;
           const posted = await postSaleWithRecovery(api, clonePayload, intent, liveSales, session);
+          // Created, or possibly created: the number counts as used.
+          unusedNumber = undefined;
           if (!posted.result) {
             if (posted.attempted) logAudit({ tool: "create_recurring_sale_invoices", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
               summary: "Recurring invoice create outcome unknown", details: { source_id: source.id, target_date, marker: posted.recovery?.marker } });

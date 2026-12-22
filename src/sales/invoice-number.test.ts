@@ -175,6 +175,19 @@ describe("the reviewed number is bound", () => {
     });
   });
 
+  it("recurring: a refused copy stops the later ones, so no number is skipped", async () => {
+    const f = await setupSaleTools();
+    await f.sale({ clients_id: 9 });
+    const { preview, execute } = recurring.standalone(f);
+    const { plan_handle } = await preview();
+    f.create.mockClear();
+    f.create.mockRejectedValueOnce(new HttpError("API request failed: POST /sale_invoices → 409", 409, "POST", "/sale_invoices"));
+    expect((await execute(plan_handle)).results).toMatchObject([{ status: "error" }, { status: "error", error: expect.stringMatching(/Not attempted: number 2026_33/) }]);
+    expect(f.create).toHaveBeenCalledTimes(1);
+    const again = await preview();
+    expect((await execute(again.plan_handle)).results).toMatchObject([{ status: "created", number: "2026_33" }, { status: "created", number: "2026_34" }]);
+  });
+
   it("recurring: a number taken during the batch stops that copy", async () => {
     const f = await setupSaleTools();
     await f.sale({ clients_id: 9 });
