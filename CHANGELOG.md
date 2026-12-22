@@ -16,6 +16,10 @@ Details: `bankTransactionDirection` reads the signed marker first, then a stored
 
 Details: `auto_confirm_exact_matches` accepts a stored `D` as proof of direction for a sale invoice only when the description holds no CAMT or Wise marker text; this also opens the reference-number and invoice-number rules to such rows.
 
+**A row from an old bank import whose marker does not match its stored direction now waits for review.** Before, the check after booking tried both directions and used the one that fitted. e-arveldaja now returns the stored direction, so guessing is no longer needed.
+
+Details: a CAMT marker without `dir=` is verified only against the type as read; the expectation source `camt_checksum_legacy` is gone, and such a row gives `unverified_source_marker` in the ledger check and `camt_marker_unverified` before booking.
+
 **You can now record when e-arveldaja refuses requests because there were too many.** This is off by default, and nothing changes unless you switch it on. When it is on, each refusal adds one line to a file on your own computer, and the server sends requests more slowly for a few minutes. The file holds no keys, company names or amounts, and it is not sent anywhere.
 
 Details: `EARVELDAJA_RATE_LIMIT_DIAGNOSTICS=true` appends one JSON line per HTTP 429 to `rate-limit-log.jsonl` (0600) in the global config directory: masked path, attempt, requests sent in the last 1/10/60/300 s, failures in the last 60 s, `Retry-After`, `cf-*`, `server` and rate-limit headers, and the kind of body. The interval between requests doubles from 100 ms up to 1000 ms per 429 and halves after every 60 s without one. Counts and slowdown are shared by all connections to the same API server. Retry rules are unchanged.

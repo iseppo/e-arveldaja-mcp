@@ -155,11 +155,10 @@ describe("checkReceiptLedger", () => {
     const purchase:LinkedReceiptInvoice={...SALE_INVOICE,table:"purchase_invoices",ledger_accounts_id:2310};
     const outgoing=makeRegistrationJournal({postings:[{accounts_id:BANK_ACCOUNT_ID,accounts_dimensions_id:BANK_DIMENSION_ID,type:"C",amount:1488},{accounts_id:2310,type:"D",amount:1488}]});
 
-    it("a legacy CRDT marker on a type-C row verifies as incoming and checks the direction",()=>{
+    it("a legacy CRDT marker on a type-C row does not verify: no direction is assumed, not even from the invoice",()=>{
       const tx=legacyRow("CRDT");
-      expect(expectedReceiptBankDirection(tx,[SALE_INVOICE])).toEqual({direction:"D",source:"camt_checksum_legacy"});
-      expect(checkReceiptLedger({tx,invoices:[SALE_INVOICE],journals:[makeRegistrationJournal()]})).toEqual({ok:true,journal_id:28013080});
-      expect(checkReceiptLedger({tx,invoices:[SALE_INVOICE],journals:[outgoing]})).toMatchObject({ok:false,code:"ledger_posting_mismatch",details:{expected_type:"D",expectation_source:"camt_checksum_legacy"}});
+      expect(expectedReceiptBankDirection(tx,[SALE_INVOICE])).toEqual({source:"unverified_source_marker"});
+      expect(checkReceiptLedger({tx,invoices:[SALE_INVOICE],journals:[makeRegistrationJournal()]})).toMatchObject({ok:true,unverified:expect.arrayContaining([expect.stringMatching(/^direction:/)])});
     });
     it("a legacy CRDT marker on a row that reads back type D is incoming (API change 2026-12-17)",()=>{
       const tx:Transaction={...legacyRow("CRDT"),type:"D"};

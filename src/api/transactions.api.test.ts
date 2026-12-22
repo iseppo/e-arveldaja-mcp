@@ -15,7 +15,7 @@ import { createAccountDistributionGuard, ProtectedEquityDistributionError } from
 import type { ApiContext } from "../tools/crud-tools.js";
 import { snapshotBankTransaction, type BankTransactionMaterialSnapshot } from "../banking/transaction-material-snapshot.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
-import { buildCamtDescriptionWithMetadata } from "../camt/duplicate-identity.js";
+import { buildCamtDescriptionWithMetadata, buildCamtEntrySignatureForParsedEntry } from "../camt/duplicate-identity.js";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -1303,6 +1303,21 @@ describe("TransactionsApi.confirm with a stored type that contradicts the signed
     await expect(new TransactionsApi(client).confirm(40, [{ related_table: "sale_invoices", related_id: 7, amount: 500 }]))
       .rejects.toMatchObject({ changed_fields: ["direction_type_conflict"] });
     expect(patchCalls).toEqual([]);
+  });
+
+  it("holds a legacy marker without dir= that verifies only with the other type", async () => {
+    const entry = { bank_reference: "REF1", date: "2026-03-01", amount: 500, currency: "EUR", direction: "CRDT" };
+    const description = `Payment\n[e-arveldaja-mcp:camt br=REF1 sig=${buildCamtEntrySignatureForParsedEntry(entry as never, "Payment", true)}]`;
+    const confirmAs = (type: string) => {
+      const { client, patchCalls } = makeClient({ getById: path => path === "/transactions/40" ? row(type, description) : undefined });
+      return { patchCalls, result: new TransactionsApi(client).confirm(40, accountDist, { autoFixClientsId: false }) };
+    };
+    const asC = confirmAs("C");
+    await expect(asC.result).rejects.toMatchObject({ category: "camt_marker_unverified", mutation_occurred: false });
+    expect(asC.patchCalls).toEqual([]);
+    const asD = confirmAs("D");
+    await asD.result;
+    expect(asD.patchCalls.map(c => c.path)).toEqual(["/transactions/40/register"]);
   });
 
   it.each([

@@ -1082,15 +1082,11 @@ export function findPartialLegacyEntries(
   return partial;
 }
 
-/** GET type is always C. Older directionless markers signed the original
- * type, so only a unique checksum match can establish their direction. */
+/** The direction a verified marker proves. One without `dir=` was signed over the stored type. */
 export function signedCamtDirection(row: Transaction): ParsedCamtEntry["direction"] | undefined {
   const metadata = extractCamtDescriptionMetadata(row.description);
-  if (metadata.source_direction) return isTrustedCamtDescriptionMetadata(row, metadata) ? metadata.source_direction : undefined;
-  if (!metadata.entry_sig || metadata.poisoned) return undefined;
-  const debit = isTrustedCamtDescriptionMetadata({ ...row, type: "C" }, metadata);
-  const credit = isTrustedCamtDescriptionMetadata({ ...row, type: "D" }, metadata);
-  return debit === credit ? undefined : debit ? "DBIT" : "CRDT";
+  if (!isTrustedCamtDescriptionMetadata(row, metadata)) return undefined;
+  return metadata.source_direction ?? (row.type === "D" ? "CRDT" : "DBIT");
 }
 
 /** Prove coverage of a previously unsplit total or every historical leg.
