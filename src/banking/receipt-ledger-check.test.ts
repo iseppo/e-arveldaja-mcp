@@ -161,6 +161,12 @@ describe("checkReceiptLedger", () => {
       expect(checkReceiptLedger({tx,invoices:[SALE_INVOICE],journals:[makeRegistrationJournal()]})).toEqual({ok:true,journal_id:28013080});
       expect(checkReceiptLedger({tx,invoices:[SALE_INVOICE],journals:[outgoing]})).toMatchObject({ok:false,code:"ledger_posting_mismatch",details:{expected_type:"D",expectation_source:"camt_checksum_legacy"}});
     });
+    it("a legacy CRDT marker on a row that reads back type D is incoming (API change 2026-12-17)",()=>{
+      const tx:Transaction={...legacyRow("CRDT"),type:"D"};
+      expect(expectedReceiptBankDirection(tx,[SALE_INVOICE])).toEqual({direction:"D",source:"camt_checksum"});
+      expect(checkReceiptLedger({tx,invoices:[SALE_INVOICE],journals:[makeRegistrationJournal()]})).toEqual({ok:true,journal_id:28013080});
+      expect(checkReceiptLedger({tx,invoices:[SALE_INVOICE],journals:[outgoing]})).toMatchObject({ok:false,code:"ledger_posting_mismatch"});
+    });
     it("a legacy DBIT marker verifies as outgoing",()=>{
       // Signed over "C", the type GET reads back: the ordinary checksum already verifies it.
       const tx=legacyRow("DBIT");

@@ -95,7 +95,7 @@ export function applyListView<T>(
       return item as unknown as Record<string, unknown>;
     }
     const brief = pickFields(item as Record<string, unknown>, fields);
-    // The read-back `type` is always "C" (write-only on the live API), so the
+    // A stored `type` "C" may be wrong on old rows, so the
     // brief view shows the direction a signed CAMT/Wise marker proves instead:
     // incoming, outgoing, or unknown.
     if (entity === "transaction") {

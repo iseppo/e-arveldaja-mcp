@@ -2,8 +2,8 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 195236,
-    "descriptionsBytes": 30670,
+    "toolsListBytes": 195280,
+    "descriptionsBytes": 30716,
     "inputSchemasBytes": 132974,
     "largestTool": {
       "name": "book_lightyear_trades",
@@ -1408,7 +1408,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Get a transaction by ID. The read-back type is always \"C\" and is not a direction; only a signed CAMT/Wise marker in the description (or, for a CONFIRMED row, its registration journal) proves it.",
+      "description": "Get a transaction by ID. Type D means money in. Type C usually means money out, but older rows may carry it wrongly; only a signed CAMT/Wise marker in the description (or, for a CONFIRMED row, its registration journal) proves the direction.",
       "execution": {
         "taskSupport": "forbidden"
       },

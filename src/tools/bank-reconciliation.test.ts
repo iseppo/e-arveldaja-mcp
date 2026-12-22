@@ -2455,8 +2455,9 @@ describe("reconcile_inter_account_transfers", () => {
     const lhvOut = (description: string) => ({ id: 131, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description });
     const sebIn = { id: 132, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV" };
 
-    it("routes an unsigned same-type pair to direction_unresolved review in either listing order", async () => {
-      for (const order of [[lhvOut("Transfer to SEB"), sebIn], [sebIn, lhvOut("Transfer to SEB")]]) {
+    it.each(["C", "D"])("routes an unsigned pair whose incoming leg reads back type %s to direction_unresolved review in either listing order", async inType => {
+      const mirror = { ...sebIn, type: inType };
+      for (const order of [[lhvOut("Transfer to SEB"), mirror], [mirror, lhvOut("Transfer to SEB")]]) {
         const { handler, api } = setupInterAccountTool({ transactions: order, bankAccounts });
         const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
         expect(payload.matched_pairs).toBe(0);
@@ -2761,16 +2762,10 @@ describe("reconcile_inter_account_transfers", () => {
     expect(payload.one_sided[0]!.match_reasons).toContain("counterparty_iban_is_own_account");
   });
 
-  it("never double-confirms a ref-less second same-key leg; routes it to review instead", async () => {
-    // Two one-sided legs of the SAME inter-account transfer (dim 100 <-> dim 200,
-    // same amount/date, NO leg-specific reference) both reach Phase 2. Confirming
-    // the first creates a journal touching both dimensions (recorded in-run).
-    // The second ref-less leg matches only that in-run journal — and a ref-less
-    // same-key collision is provably indistinguishable from a genuine SECOND
-    // transfer, so it is routed to the ambiguous_refless review bucket rather
-    // than auto-skipped (which could miss a real second transfer) or
-    // auto-confirmed (which would double-book). The anti-duplicate invariant —
-    // exactly one confirm — is preserved either way.
+  it("holds an unsigned ref-less own-transfer pair for direction review instead of booking either leg", async () => {
+    // Both legs of the SAME transfer (dim 100 <-> dim 200, no reference, no signed
+    // marker) name each other's account. The stored types alone do not prove which
+    // account the money left, so the pair is one review item and nothing is booked.
     const { handler, api } = setupInterAccountTool({
       companyName: "Test OÜ",
       transactions: [
@@ -2784,24 +2779,16 @@ describe("reconcile_inter_account_transfers", () => {
     const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
 
     expect(payload.matched_pairs).toBe(0);
-    expect(payload.matched_one_sided).toBe(1);
-    expect(payload.skipped_already_handled).toBe(0);
-    // The critical invariant: exactly one journal is created, never two.
-    expect(api.transactions.confirm.mock.calls.length).toBe(1);
-    // The second ref-less leg is surfaced for review, not silently skipped.
-    expect(payload.needs_review_ambiguous_refless).toBe(1);
-    expect(payload.ambiguous_refless[0]!.transaction_ids).toContain(602);
-    expect(payload.ambiguous_refless[0]!.reason).toMatch(/does not disambiguate/i);
+    expect(payload.matched_one_sided).toBe(0);
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+    expect(api.transactions.delete).not.toHaveBeenCalled();
+    expect(payload.ambiguous_pairs).toHaveLength(1);
+    expect(payload.ambiguous_pairs[0]!.code).toBe("direction_unresolved");
   });
 
-  it("never double-confirms two same-key legs carrying DIFFERENT bank refs; routes the mirror to review", async () => {
-    // The two legs of one internal transfer are booked by different banks, so
-    // each carries its own distinct bank_ref_number. Both reach Phase 2 as
-    // one-sided legs. Leg A books (recorded in-run under ref A); leg B's
-    // differing ref B must NOT be treated as a distinct transfer and booked
-    // into a duplicate — a differing-ref same-run collision is indistinguishable
-    // from a genuine second transfer, so it is surfaced for review. Exactly one
-    // journal is created.
+  it("holds an unsigned own-transfer pair whose legs carry different bank refs for direction review", async () => {
+    // Different banks book the two legs, so each carries its own bank_ref_number.
+    // The refs do not make them two transfers: the pair goes to review, unbooked.
     const { handler, api } = setupInterAccountTool({
       companyName: "Test OÜ",
       transactions: [
@@ -2814,12 +2801,11 @@ describe("reconcile_inter_account_transfers", () => {
     const result = await executeInterAccount(handler);
     const payload = parseToolPayload<ReconInterAccountPayload>(result.content[0]!.text);
 
-    expect(payload.matched_one_sided).toBe(1);
-    // The critical invariant: exactly one journal, never two.
-    expect(api.transactions.confirm.mock.calls.length).toBe(1);
-    // The differing-ref mirror leg is surfaced for review, not double-booked.
-    expect(payload.needs_review_ambiguous_refless).toBe(1);
-    expect(payload.ambiguous_refless[0]!.transaction_ids).toContain(702);
+    expect(payload.matched_one_sided).toBe(0);
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+    expect(api.transactions.delete).not.toHaveBeenCalled();
+    expect(payload.ambiguous_pairs).toHaveLength(1);
+    expect(payload.ambiguous_pairs[0]!.code).toBe("direction_unresolved");
   });
 
   it("does not suppress distinct one-sided transfers just because both counterparty IBANs are own accounts", async () => {
@@ -3748,10 +3734,10 @@ describe("reconcile_inter_account_transfers", () => {
       // NEITHER leg may confirm a second journal.
       expect(api.transactions.confirm.mock.calls.length).toBe(0);
       expect(payload.matched_one_sided).toBe(0);
-      // Unsigned, neither leg is marked already journalized (journal 999 covers either only by
-      // assuming its direction, Astra rr1 C1): both surface for review instead of being double-booked.
+      // Unsigned, the pair is held before Phase 2: one direction review item for both legs.
       expect(payload.skipped_already_handled).toBe(0);
-      expect(payload.needs_review_ambiguous_refless).toBe(2);
+      expect(payload.ambiguous_pairs).toHaveLength(1);
+      expect(payload.ambiguous_pairs[0]!.code).toBe("direction_unresolved");
     });
 
     it("detects already-journalized FX transfers using the transaction base amount", async () => {

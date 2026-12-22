@@ -229,8 +229,9 @@ export class FakeRikLedger {
   // ---------------------------------------------------------------- reads
 
   private readTransaction(row: StoredTransaction): Transaction {
-    const { stored_type: _stored, is_deleted: _deleted, ...rest } = row;
-    return { ...rest, type: "C" } as unknown as Transaction;
+    // The live API returns the stored type since 2026-12-17 (before: "C" for every row).
+    const { stored_type, is_deleted: _deleted, ...rest } = row;
+    return { ...rest, type: stored_type } as unknown as Transaction;
   }
 
   allocateJournalId(): number {
@@ -271,16 +272,17 @@ export class FakeRikLedger {
       if (!dateField) return true;
       if (params.status && row.status !== params.status) return false;
       if (params.clients_id != null && String(row.clients_id) !== String(params.clients_id)) return false;
-      // src/tools/crud/transactions.ts: live ignores the type filter too.
+      // Live filters by the stored type since 2026-12-17 (other values: not verified, ignored here).
+      if ((params.type === "D" || params.type === "C") && "stored_type" in row && row.stored_type !== params.type) return false;
       if (root === "transactions") return true;
       return !params.payment_status || (row.payment_status || "NOT_PAID") === params.payment_status;
     }).sort((a, b) => Number(a.id) - Number(b.id));
     const items = filtered.slice((requested - 1) * PAGE_SIZE, requested * PAGE_SIZE).map(row => {
       const item = { ...row };
       if (root === "transactions") {
+        item.type = item.stored_type;
         delete item.stored_type;
         delete item.items;
-        item.type = "C";
       }
       if (root === "journals" && this.omitJournalPostings) delete item.postings;
       if (root.endsWith("_invoices")) {

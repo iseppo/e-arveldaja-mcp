@@ -453,7 +453,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       };
     });
 
-  registerTool(server, "get_transaction", "Get a transaction by ID. The read-back type is always \"C\" and is not a direction; only a signed CAMT/Wise marker in the description (or, for a CONFIRMED row, its registration journal) proves it.", idParam.shape, { ...readOnly, title: "Get Transaction" }, async ({ id }) => {
+  registerTool(server, "get_transaction", "Get a transaction by ID. Type D means money in. Type C usually means money out, but older rows may carry it wrongly; only a signed CAMT/Wise marker in the description (or, for a CONFIRMED row, its registration journal) proves the direction.", idParam.shape, { ...readOnly, title: "Get Transaction" }, async ({ id }) => {
     const result = await api.transactions.get(id);
     return { content: [{ type: "text", text: toMcpJson(renderExternalEntity("transaction", result)) }] };
   });

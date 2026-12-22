@@ -463,24 +463,22 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
   wrong side; the regression fix restored the directional mapping.)
 - **Read-side classification** (is this row an expense? a receipt? an inter-account
   transfer?) uses only signed `source_direction` metadata (`CRDT`/`DBIT` or `IN`/`OUT`)
-  via `bankTransactionDirection`; a row without it is `"unknown"` (the read-back `type`
-  is always `C`, see below). Treat unknown as "could be either": duplicate scans check
+  via `bankTransactionDirection`; a row without it is `"unknown"` (a stored `C` is
+  not proof, see below). Treat unknown as "could be either": duplicate scans check
   both bank sides, an invoice match takes the side from the invoice kind
   (`bankPostingSideForInvoiceMatch`), and automatic booking that needs a direction
   (classification apply, expense suggestions) leaves the row for review.
-- **`type` is write-only through the API:** `GET /transactions` returns `type: "C"` for
-  every row, whatever was stored (verified live 2026-10: an incoming row created with
-  `"D"` books "Laekumine" D 1020, yet reads back `"C"`; all 2056 rows of a company read
-  `"C"`). So no confirm-time check can compare a signed marker against the stored type —
-  the 0.26.0 `stored_type_direction_mismatch` guard did exactly that, blocked every
-  signed incoming row, and was removed. Correctness rests on `createBankTransaction`
-  setting `type` right at creation. A legacy CAMT marker (no `dir=`) was signed over the
-  then-stored type, so a legacy incoming row no longer verifies against the read-back `C`;
-  the post-confirm ledger check (`expectedReceiptBankDirection`) re-verifies such a marker
-  with both types and takes the single match (`camt_checksum_legacy`), never an invoice
-  fallback. A signed outgoing row (DBIT/OUT) only ever matches
-  purchase invoices; the sale-invoice fallback for outgoing rows exists only for legacy
-  unsigned `C` rows.
+- **Read-back `type`:** since 17.12.2026 the API returns the stored type (`D` in, `C` out),
+  also for old rows (verified live 2026-12-22); before that every row read back `"C"`.
+  MCP 0.22.0 stored some incoming rows as `C`, so a stored `C` without a signed marker
+  proves nothing, while a stored `D` means money in (`getInvoiceMatchEligibility` never
+  offers it a purchase invoice). Never compare two rows' types to decide whether they
+  may pair. A legacy CAMT marker (no `dir=`) was signed over the then-stored type: when it
+  verifies as read, that type is the direction; when it does not, the post-confirm ledger
+  check (`expectedReceiptBankDirection`) tries both types and takes the single match
+  (`camt_checksum_legacy`), never an invoice fallback. A signed outgoing row (DBIT/OUT)
+  only ever matches purchase invoices; the sale-invoice fallback for outgoing rows exists
+  only for legacy unsigned `C` rows.
 - **Distribution + direction together** determine the journal at confirmation:
   - Confirming against another bank account → "Laekumine"/"Tasumine" per the account
     relationship (inter-account transfers use the source/target dimensions).

@@ -1899,7 +1899,10 @@ export async function runInterAccountMatching(
     if (txOut.clients_id == null) await resolveCompanyClientsId();
   }
 
-  // --- Phase 1b: reciprocal same-type pairs with strong mutual target evidence ---
+  // --- Phase 1b: reciprocal pairs with strong mutual target evidence ---
+  // The stored types are not compared: until 2026-12-17 the API read every row
+  // back as `C`, now an own transfer reads back as `C` + `D`. An unsigned pair
+  // of either shape must reach the direction check below, never a one-sided confirm.
   const phaseOneRemaining = pairable.filter(
     tx => tx.id && !consumedTxIds.has(tx.id) && !blockedOneSidedTxIds.has(tx.id),
   );
@@ -1920,7 +1923,6 @@ export async function runInterAccountMatching(
     for (const other of phaseOneRemaining) {
       if (!other.id || other.id === tx.id) continue;
       if (isCamtCounterpartyIbanOmitted(tx) || isCamtCounterpartyIbanOmitted(other)) continue;
-      if (other.type !== tx.type) continue;
       if (other.accounts_dimensions_id !== txInference.targetDimension) continue;
 
       const otherInference = inferOneSidedTransfer(other, lookups, oneSidedInferenceCache);
@@ -1995,13 +1997,13 @@ export async function runInterAccountMatching(
       continue;
     }
 
-    // Both legs carry the same stored type, so the type cannot say which account
-    // the money left. Confirming the wrong leg books the transfer reversed (the
+    // The stored type is no proof of which account the money left (older rows
+    // may carry a wrong one). Confirming the wrong leg books the transfer reversed (the
     // confirmed row's own account becomes the source). Only a signed importer
     // marker proving "outgoing" on exactly one leg settles it; anything else is
-    // a human decision, independent of listing order. (The live API reads every
-    // row back as `C`, so the `type === "C"` term never discriminates — the
-    // signed marker is the whole proof.)
+    // a human decision, independent of listing order. (The
+    // signed marker is the whole proof; `type === "C"` only refuses a leg whose
+    // stored type contradicts it.)
     const txProvenOutgoing = signedBankTransactionDirection(tx) === "outgoing" && tx.type === "C";
     const reciprocalProvenOutgoing = signedBankTransactionDirection(reciprocal) === "outgoing" && reciprocal.type === "C";
     if (txProvenOutgoing === reciprocalProvenOutgoing) {
@@ -2014,7 +2016,7 @@ export async function runInterAccountMatching(
         candidate_incoming_dimension_ids: [reciprocal.accounts_dimensions_id],
         confidence: bestCandidate.confidence,
         code: "direction_unresolved",
-        reason: `Transactions ${tx.id} and ${reciprocal.id} look like the two legs of one own-account transfer, but no single leg has a signed outgoing statement marker (the read-back type is always "C" and says nothing about direction), so which account the money left cannot be determined. After the owner confirms it from the bank statements, confirm that leg against the other bank account and delete the mirror row, each only with explicit approval.`,
+        reason: `Transactions ${tx.id} and ${reciprocal.id} look like the two legs of one own-account transfer, but no single leg has a signed outgoing statement marker (the stored row type alone does not prove it: older rows may carry a wrong one), so which account the money left cannot be determined. After the owner confirms it from the bank statements, confirm that leg against the other bank account and delete the mirror row, each only with explicit approval.`,
       });
       blockedOneSidedTxIds.add(tx.id);
       blockedOneSidedTxIds.add(reciprocal.id);

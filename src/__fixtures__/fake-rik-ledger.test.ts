@@ -41,22 +41,22 @@ describe("OpenAPI ListOfTransactions, TransactionsDistribution and Journals", ()
     await expect(client.get("/transactions?page=0")).rejects.toMatchObject({ status: 409 });
   });
 
-  it("reference_register_no_docnumber — ignores read-only bank refs on POST/PATCH, enforces 20 and live type quirk", async () => {
+  it("reference_register_no_docnumber — ignores read-only bank refs on POST/PATCH, enforces 20, returns and filters by the stored type", async () => {
     const { client } = fixture();
     const ignored = { bank_ref_number: "bank", bank_account_no: "EE00", status: "CONFIRMED" };
     await expect(client.post("/transactions", { ...tx, ref_number: "x".repeat(21) })).rejects.toMatchObject({ status: 409 });
     const creation = await client.post<ApiResponse>("/transactions", { ...tx, ...ignored, ref_number: "x".repeat(20) });
     expect(creation).toEqual({ code: 0, messages: ["OK"], created_object_id: 1001 });
     const path = "/transactions/1001";
-    const shape = { type: "C", bank_ref_number: null, bank_account_no: null, status: "PROJECT" };
+    const shape = { type: "D", bank_ref_number: null, bank_account_no: null, status: "PROJECT" };
     expect(await client.get(path)).toMatchObject(shape);
     await client.patch(path, { ...ignored, description: "New" });
     await expect(client.patch(path, { ref_number: "x".repeat(21) })).rejects.toMatchObject({ status: 409 });
     expect(await client.get(path)).toMatchObject({ ...shape, description: "New", ref_number: "x".repeat(20) });
     await client.post("/transactions", { ...tx, type: "C", date: "2026-03-06" });
-    for (const type of ["D", "C", "other"]) {
+    for (const [type, expected] of [["D", [shape]], ["C", [{ ...shape, type: "C" }]]] as const) {
       const list = await client.get<PaginatedResponse<Transaction>>("/transactions", { type });
-      expect(list.items).toMatchObject([shape, shape]);
+      expect(list.items).toMatchObject(expected);
       expect(list.items[0]).not.toHaveProperty("stored_type");
     }
     expect(await client.get("/transactions", { clients_id: 1, start_date: tx.date, end_date: tx.date })).toMatchObject({ items: [{ id: 1001 }] });
@@ -82,7 +82,7 @@ describe("OpenAPI ListOfTransactions, TransactionsDistribution and Journals", ()
     expect(ledger.journals.size).toBe(0);
     expect(await client.patch(register, [expense])).toEqual({ code: 0, messages: ["OK"] });
     const read = await client.get<Transaction>(path);
-    expect(read).toMatchObject({ status: "CONFIRMED", type: "C", items: [{ relation_table: "accounts", relation_id: 51209,
+    expect(read).toMatchObject({ status: "CONFIRMED", type: "D", items: [{ relation_table: "accounts", relation_id: 51209,
       accounts_id: 5120, accounts_dimensions_id: 9, journals_title: "Laekumine nr 1001, Client" }] });
     expect(read).not.toHaveProperty("journals_id");
     expect(read).not.toHaveProperty("journal_id");

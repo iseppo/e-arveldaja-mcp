@@ -2,8 +2,8 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 240335,
-    "descriptionsBytes": 36299,
+    "toolsListBytes": 240379,
+    "descriptionsBytes": 36345,
     "inputSchemasBytes": 167530,
     "largestTool": {
       "name": "process_bank_input",
@@ -1538,7 +1538,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Get a transaction by ID. The read-back type is always \"C\" and is not a direction; only a signed CAMT/Wise marker in the description (or, for a CONFIRMED row, its registration journal) proves it.",
+      "description": "Get a transaction by ID. Type D means money in. Type C usually means money out, but older rows may carry it wrongly; only a signed CAMT/Wise marker in the description (or, for a CONFIRMED row, its registration journal) proves the direction.",
       "execution": {
         "taskSupport": "forbidden"
       },

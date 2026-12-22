@@ -280,6 +280,16 @@ export function getInvoiceMatchEligibility(
     };
   }
 
+  // Without a signed marker a stored `D` still means money in (the API returns
+  // the stored type since 2026-12-17): it never settles a payable. A stored
+  // `C` stays open to both kinds, because old rows may carry it wrongly.
+  if (tx.type === "D") {
+    return {
+      allowSaleInvoices: true,
+      allowPurchaseInvoices: false,
+    };
+  }
+
   return {
     allowSaleInvoices: true,
     allowPurchaseInvoices: true,

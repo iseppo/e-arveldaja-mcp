@@ -1025,7 +1025,7 @@ describe("registerPrompts", () => {
     expect(text).toContain("Wise-side transfers");
     expect(text).toContain('Newly created bank transactions set API `type` from the true statement direction');
     expect(text).toContain('`type: "D"` for incoming');
-    expect(text).toContain("On read, `type` always comes back as \"C\" and says nothing about direction");
+    expect(text).toContain("On read, `type: \"D\"` means money in");
     expect(text).not.toContain("raw `type`");
     expect(text).toContain('incoming_action: "would_delete_duplicate"');
     expect(text).toContain("never confirm both legs of a transfer by hand");

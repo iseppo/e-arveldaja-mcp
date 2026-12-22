@@ -23,10 +23,9 @@ export function signedBankTransactionDirection(transaction: {
 
 /**
  * Direction of a bank transaction as far as it can be proven: the signed
- * importer marker, else "unknown". The stored `type` is NOT a fallback — the
- * live API reads every transaction back as "C" whatever was stored (verified
- * 2026-10), so a `type`-based guess would call every unsigned incoming row
- * outgoing. Callers must treat "unknown" as "could be either".
+ * importer marker, else "unknown". The stored `type` is NOT a fallback: the
+ * live API returns it correctly since 2026-12-17, but MCP 0.22.0 stored some
+ * incoming rows as "C", so a stored "C" is not proof. Callers must treat "unknown" as "could be either".
  */
 export function bankTransactionDirection(transaction: {
   description?: string | null;

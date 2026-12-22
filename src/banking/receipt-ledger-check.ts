@@ -129,9 +129,13 @@ function uniqueNumbers(values: readonly (number | null | undefined)[]): number[]
   return [...new Set(values.filter((v): v is number => typeof v === "number"))];
 }
 
-/** Direction evidence comes from the source or constrained invoice semantics, never GET type or postings. */
+/** Direction evidence comes from the source or constrained invoice semantics, never an unsigned GET type or postings. */
 export function expectedReceiptBankDirection(tx: Transaction, invoices: readonly LinkedReceiptInvoice[], independent?: {direction:"D"|"C"; source:string}): {direction?:"D"|"C"; source:string} {
   const material=snapshotBankTransaction(tx);
+  // A legacy marker (no dir=) that verifies as read was signed over this very type (CRDT → "D", DBIT → "C").
+  if (material.direction_proof.verified && material.trusted_direction==="unknown") {
+    return tx.type==="D"||tx.type==="C"?{direction:tx.type,source:"camt_checksum"}:{source:"unverified_source_marker"};
+  }
   if (material.direction_proof.verified) return {direction:material.trusted_direction==="incoming"?"D":"C",source:"camt_checksum"};
   if (material.direction_proof.source==="wise_importer_marker" && material.trusted_direction!=="unknown") return {direction:material.trusted_direction==="incoming"?"D":"C",source:"wise_importer_marker"};
   if (material.direction_proof.marker_present) {
@@ -147,7 +151,7 @@ export function expectedReceiptBankDirection(tx: Transaction, invoices: readonly
 
 /**
  * Live 2026-10-28 (finding 6b): a CAMT marker written before `dir=` was signed over the row's then-stored type (CRDT → "D",
- * DBIT → "C"), but GET always reads back "C", so every legacy incoming row failed verification. Re-verify the signature
+ * DBIT → "C"), but GET read every row back as "C" until 2026-12-17, so every legacy incoming row failed verification. Re-verify the signature
  * with both types; exactly one match gives the direction. A marker with `dir=`, a poisoned marker or one matching
  * neither type stays unverified (never a fallback to the invoice direction).
  */

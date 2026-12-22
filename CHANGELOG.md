@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.57.1] - 2026-12-22
+
+**A transfer between your own accounts waits for your review again when its direction is not proven.** e-arveldaja now returns the stored direction of every bank row (changed by RIK in December 2026). Because of that, version 0.57.0 and older could propose booking only one side of such a transfer and leave the other side open. Now both sides stay together as one review item. Transfers imported from a bank statement with a proven direction are matched as before.
+
+**Money stored as incoming is no longer matched automatically to a purchase invoice.** The same change removed a stop for payments imported by old versions, so a refund from a supplier could be matched automatically to an open purchase invoice from that supplier.
+
+**A correct receipt imported by an old version is no longer reported as booked the wrong way round.** The false warning asked you to reverse a correct booking.
+
+Details: `reconcile_inter_account_transfers` returns `direction_unresolved` for an unsigned pair whether its rows read back as `C`/`C` or `C`/`D`; an unsigned row of type `D` is matched to sales invoices only; `expectedReceiptBankDirection` takes the direction of a verified legacy CAMT marker from the stored type.
+
 ## [0.57.0] - 2026-12-22
 
 **The bank list now shows whether a salary payment is linked to the payroll calculation.** Before, the assistant had to open every salary row one by one, and sometimes guessed instead. Now the list answers this for the confirmed salary rows on the page: linked (with the payout id), not linked (with the account it was booked to), or unknown. Rows whose text does not mention salary are not checked. Details: `payroll_links` and `payroll_links_note` in `list_transactions` and `search_accounting_records`; the server opens at most 20 rows per page and waits for them at most 10 seconds.
