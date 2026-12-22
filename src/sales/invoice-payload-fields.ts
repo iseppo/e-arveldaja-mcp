@@ -37,6 +37,11 @@ const SALE_INVOICE_FIELDS: Record<keyof SaleInvoice, true> = {
  * fingerprint and from the create/update write). */
 const TOLERATED_KEYS = new Set(["view", "release_indeterminate", "releaseIndeterminate"]);
 
+/** The payload without those keys: what an update validates, binds and sends. */
+export function withoutToleratedKeys(payload: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(payload).filter(([key]) => !TOLERATED_KEYS.has(key)));
+}
+
 /** Live API fields (openapi 2026-12-19) that the SaleInvoice type does not
  * carry yet. Known, so a create or update with them is not refused. */
 const API_ONLY_FIELDS = new Set([
@@ -84,7 +89,9 @@ function isBlank(value: unknown): boolean {
 }
 
 /** A JSON integer 0-9999. A numeric string is refused, not coerced, so the
- * validated value is the one sent (the API field is an integer). */
+ * validated value is the one sent (the API field is an integer). The API
+ * publishes only the maximum; the zero minimum is ours: a due date before the
+ * invoice date is a typing error. */
 function isTermDays(value: unknown): boolean {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 9999;
 }

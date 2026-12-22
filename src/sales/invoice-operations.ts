@@ -25,7 +25,7 @@ import {
   type SaleCreateIntent, type SaleCreateRecoverySession,
 } from "./create-recovery.js";
 import type { SaleInvoice, SaleInvoiceDeliveryRequest } from "../types/api.js";
-import { describeSaleInvoicePayloadProblems, saleInvoicePayloadProblems, type SaleInvoicePayloadProblems } from "./invoice-payload-fields.js";
+import { describeSaleInvoicePayloadProblems, saleInvoicePayloadProblems, withoutToleratedKeys, type SaleInvoicePayloadProblems } from "./invoice-payload-fields.js";
 import {
   SALE_INVOICE_PLAN_DOMAIN,
   type SaleInvoiceExecuteInput,
@@ -210,12 +210,8 @@ function saleMutationFingerprint(
       ...(clientInput !== undefined ? { client: { ...clientInput } } : {}),
     }) as PlanRecord;
   }
-  const rest = { ...p };
+  const rest = action === "update" ? withoutToleratedKeys(p) : { ...p };
   delete rest.view;
-  if (action === "update") {
-    delete rest.release_indeterminate;
-    delete rest.releaseIndeterminate;
-  }
   return stripUndefinedDeep({ ...base, ...rest }) as PlanRecord;
 }
 
@@ -448,7 +444,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       return fail("delivery_channel_required", deliveryChannelRequired(input.payload ?? {}));
     }
     if (input.action === "update") {
-      const errors = validateUpdateFields(desandboxAllStrings(input.payload ?? {}), "sale_invoice", { managedSale: true });
+      const errors = validateUpdateFields(withoutToleratedKeys(desandboxAllStrings(input.payload ?? {})), "sale_invoice", { managedSale: true });
       if (errors.length) return fail("invalid_sale_invoice_update", errors.join(" "));
       const problems = saleInvoicePayloadProblems("update", input.payload ?? {});
       if (problems) return payloadInvalid(problems);
@@ -972,7 +968,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   }
 
   private validateDraft(input: SaleInvoicePrepareInput | SaleInvoiceExecuteInput, current: SaleInvoice): OperationOutcome<SaleInvoiceOperationResult> | undefined {
-    const parsed = desandboxAllStrings(input.payload ?? {});
+    const parsed = withoutToleratedKeys(desandboxAllStrings(input.payload ?? {}));
     const status = decodeInvoiceStatusCritical(current).status;
     if (status === "CONFIRMED") {
       return fail("confirmed_record_immutable", "Confirmed sale_invoice cannot be updated — invalidate, edit the draft, then re-confirm.");
@@ -997,11 +993,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   }
 
   private async executeUpdate(input: SaleInvoiceExecuteInput, current: SaleInvoice): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
-    const parsed = desandboxAllStrings(input.payload ?? {}) as Record<string, unknown>;
     // Non-invoice keys the fingerprint drops are never sent.
-    delete parsed.view;
-    delete parsed.release_indeterminate;
-    delete parsed.releaseIndeterminate;
+    const parsed = withoutToleratedKeys(desandboxAllStrings(input.payload ?? {}));
     const errors = validateUpdateFields(parsed, "sale_invoice", { managedSale: true });
     if (errors.length) return fail("invalid_sale_invoice_update", errors.join(" "));
     const refused = this.validateDraft(input, current);

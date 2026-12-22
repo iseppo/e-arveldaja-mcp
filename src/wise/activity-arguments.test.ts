@@ -60,7 +60,7 @@ describe("fileless Wise activity arguments", () => {
     const problems = activityArgumentProblems({ ...activityArgs(), statement_period: {}, cursor: "c1", fee_account_dimensions_id: 9 }, false);
     expect(problems?.unexpected_keys).toEqual(["cursor", "fee_account_dimensions_id", "statement_period"]);
     expect(problems?.next_step).toContain("Remove cursor: unsupported in the fileless Wise activity mode (wise_activity); mode='show_details' (paging an execute result) only.");
-    expect(problems?.next_step).toContain("Remove statement_period: unsupported in the fileless Wise activity mode (wise_activity); CAMT / LHV MCP statement mode only.");
+    expect(problems?.next_step).toContain("Remove statement_period: unsupported in the fileless Wise activity mode (wise_activity); LHV MCP statement mode only.");
     expect(problems?.next_step).toContain("Remove fee_account_dimensions_id: unsupported in the fileless Wise activity mode (wise_activity); Wise CSV (file) mode only.");
     expect(problems?.next_step.match(/Wise CSV/g)).toHaveLength(1);
   });

@@ -396,6 +396,21 @@ describe("manage_sale_invoice prepare payload fields (GEAR S01)", () => {
     expect(update).toHaveBeenCalledExactlyOnceWith(5, { notes: "new text" });
   });
 
+  it.each(["view", "release_indeterminate", "releaseIndeterminate"])("an update with only %s is refused at prepare, without a plan", async (key) => {
+    const update = vi.fn();
+    const handler = setup(makeApi({ update }));
+    const body = parse(await handler({ mode: "prepare", action: "update", id: 5, payload: { [key]: "x" } }));
+    expect(JSON.stringify(body)).toContain("provide at least one field to update");
+    expect(body.plan_handle).toBeUndefined();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("a non-invoice key does not block a notes update on an invoice of unknown status", async () => {
+    const handler = setup(makeApi({ get: vi.fn().mockResolvedValue({ id: 5 }) }));
+    const body = parse(await handler({ mode: "prepare", action: "update", id: 5, payload: { notes: "x", view: "full" } }));
+    expect(body.status).toBe("ready_for_approval");
+  });
+
   it("the correct payload is still ready_for_approval and executes unchanged", async () => {
     const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });
     const handler = setup(makeApi({ create }));

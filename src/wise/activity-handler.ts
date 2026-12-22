@@ -71,7 +71,8 @@ const OTHER_MODE_KEYS: Readonly<Record<string, string>> = {
   ...Object.fromEntries(["fee_account_dimensions_id", "fee_account_relation_id", "inter_account_dimension_id", "confirm_own_transfer_ids",
     "journalized_transfer_ids", "acknowledged_journal_holds", "counterpart_overrides", "skip_jar_transfers"].map(key => [key, "wise_csv"])),
   ...Object.fromEntries(["file_path", "file_ref", "date_from", "date_to"].map(key => [key, "file"])),
-  ...Object.fromEntries(["statement_period", "skip_inter_account_legs", "acknowledged_transfer_legs"].map(key => [key, "statement"])),
+  ...Object.fromEntries(["skip_inter_account_legs", "acknowledged_transfer_legs"].map(key => [key, "statement"])),
+  statement_period: "lhv_statement",
   ...Object.fromEntries(["operation_handle", "cursor", "page_size"].map(key => [key, "paging"])),
 };
 const OTHER_MODE_REASON: Readonly<Record<string, string>> = {
@@ -79,6 +80,7 @@ const OTHER_MODE_REASON: Readonly<Record<string, string>> = {
   wise_csv: "unsupported in the fileless Wise activity mode (wise_activity); Wise CSV (file) mode only.",
   file: "unsupported in the fileless Wise activity mode (wise_activity); for a statement or CSV file only (the activity's dates go inside wise_activity).",
   statement: "unsupported in the fileless Wise activity mode (wise_activity); CAMT / LHV MCP statement mode only.",
+  lhv_statement: "unsupported in the fileless Wise activity mode (wise_activity); LHV MCP statement mode only.",
   paging: "unsupported in the fileless Wise activity mode (wise_activity); mode='show_details' (paging an execute result) only.",
   unsupported: "unsupported in the fileless Wise activity mode (wise_activity).",
 };

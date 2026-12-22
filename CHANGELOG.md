@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+**You are no longer asked to approve a sales invoice edit that changes nothing.** Before, an update that carried only a technical key (such as `view`) got an approval card with no fields and was refused only after you approved it. Now it is refused at once. Such a key also no longer blocks a notes edit on an invoice whose status cannot be read. Details: `manage_sale_invoice` checks the same filtered payload that it binds and sends.
+
+**The refusal of a fileless Wise import describes `statement_period` correctly.** Before, it said the argument also works with CAMT files. It is for LHV MCP statements only.
+
+- The brief bank list no longer has code for `salary_payments_ids`. e-arveldaja never sends the links in lists, so 0.55.0's "Brief bank rows show available payroll links" never worked. Open the row with `get_transaction` instead.
+- Dependencies: `@modelcontextprotocol/sdk` 1.32.3; development tools updated (TypeScript 7.1.2, vite, tsx, @babel/parser).
+
 ## [0.56.0] - 2026-12-22
 
 **Review the saved sales invoice before confirming it.** If the edit fails, the old text may still be on the invoice. The assistant must read the draft again and ask for approval. Finish all sales invoice edits first. An update attempt cancels earlier sales invoice reviews across all companies in this running server.

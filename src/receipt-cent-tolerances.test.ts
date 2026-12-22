@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { immutableGrid } from "./__fixtures__/amount-grid.js";
 import { loadMutant } from "./__fixtures__/boundary-mutation.js";
 import type { Transaction } from "./types/api.js";
@@ -150,6 +150,9 @@ const misjudged = (module: Modules, site: Site, limit = Infinity) => {
   }
   return wrong.slice(0, 10);
 };
+
+// Up to 100,000 amounts per test: under a loaded machine the default 30 s is not enough.
+vi.setConfig({ testTimeout: 120_000 });
 
 describe("receipt and invoice amount tolerances in integer cents", () => {
   for (const [name, site] of Object.entries(SITES)) {

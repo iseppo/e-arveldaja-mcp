@@ -18,6 +18,10 @@
 // register.mjs serves every parse from the frozen-parse cache (cached-parser.ts): one real parse per file.
 //   → <data>/p2-batch/<name>.json (private data dir, gitignored)
 
+// Keep these three first and in this order: they point the audit log at a temp folder.
+import "./audit-log-enter.js";
+import "../../src/audit-log.js";
+import "./audit-log-leave.js";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
