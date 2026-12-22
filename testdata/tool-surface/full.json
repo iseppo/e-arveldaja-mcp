@@ -2,8 +2,8 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 240113,
-    "descriptionsBytes": 36077,
+    "toolsListBytes": 240185,
+    "descriptionsBytes": 36149,
     "inputSchemasBytes": 167530,
     "largestTool": {
       "name": "process_bank_input",
@@ -1440,7 +1440,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view: it shows known payroll links; get_transaction shows salary_payments and other allocations of one row. Missing list items prove nothing. Analyze unconfirmed salary drafts before advising.",
+      "description": "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view to find rows. The list does not carry payroll links or other allocations, in any view: open the row with get_transaction (salary_payments) before saying what it is linked to. Analyze unconfirmed salary drafts before advising.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -8043,7 +8043,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. Use full for allocations or inspect_accounting_record by id.",
+      "description": "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. For a payment's allocations use inspect_accounting_record by id; the list does not carry them.",
       "execution": {
         "taskSupport": "forbidden"
       },

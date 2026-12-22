@@ -2,8 +2,8 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 195148,
-    "descriptionsBytes": 30582,
+    "toolsListBytes": 195186,
+    "descriptionsBytes": 30620,
     "inputSchemasBytes": 132974,
     "largestTool": {
       "name": "book_lightyear_trades",
@@ -1310,7 +1310,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view: it shows known payroll links; get_transaction shows salary_payments and other allocations of one row. Missing list items prove nothing. Analyze unconfirmed salary drafts before advising.",
+      "description": "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view to find rows. The list does not carry payroll links or other allocations, in any view: open the row with get_transaction (salary_payments) before saying what it is linked to. Analyze unconfirmed salary drafts before advising.",
       "execution": {
         "taskSupport": "forbidden"
       },

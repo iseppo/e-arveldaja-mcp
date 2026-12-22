@@ -2,8 +2,8 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 45006,
-    "descriptionsBytes": 4780,
+    "toolsListBytes": 45040,
+    "descriptionsBytes": 4814,
     "inputSchemasBytes": 35356,
     "largestTool": {
       "name": "process_bank_input",
@@ -1146,7 +1146,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. Use full for allocations or inspect_accounting_record by id.",
+      "description": "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. For a payment's allocations use inspect_accounting_record by id; the list does not carry them.",
       "execution": {
         "taskSupport": "forbidden"
       },

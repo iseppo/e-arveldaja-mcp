@@ -57,7 +57,7 @@ export function registerSearchAccountingRecordsTool(
 
   registerTool(server,
     "search_accounting_records",
-    "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. Use full for allocations or inspect_accounting_record by id.",
+    "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. For a payment's allocations use inspect_accounting_record by id; the list does not carry them.",
     {
       entity: z.enum(RECORD_ENTITIES).describe("Which record set to search."),
       page: z.number().int().positive().optional().describe("Page number (default 1)."),

@@ -461,7 +461,7 @@ function ledgerReview(goal: string, hasTool: PromptToolAvailability): WorkflowGu
     const next_actions = checkLinks ? [{
       tool: hasTool("list_transactions") ? "list_transactions" : "search_accounting_records",
       args: hasTool("list_transactions") ? {} : { entity: "transactions" },
-      why: "Rows show known payroll links (salary_payments_ids). Check confirmed allocations and pending drafts separately. Verify missing allocations in transaction detail.",
+      why: "Find the salary rows; the list does not carry payroll links. Open each confirmed row in transaction detail (salary_payments). Check pending drafts separately.",
     }] : hasTool("analyze_unconfirmed_transactions") ? [{
       tool: "analyze_unconfirmed_transactions", args: {}, why: "Check draft IDs and payroll guidance.",
     }] : [{
