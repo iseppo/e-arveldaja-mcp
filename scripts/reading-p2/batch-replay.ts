@@ -87,6 +87,8 @@ function recordingApi(snapshot: Snapshot, writes: Write[], ownVat: string | null
         return invoice;
       }),
       uploadDocument: write("purchaseInvoices.uploadDocument", () => undefined),
+      // The document's own booking is taken out of the snapshot, so every other invoice carries another file.
+      getDocument: async (id: number) => ({ name: `${id}.pdf`, contents: Buffer.from(`replay document of invoice ${id}`).toString("base64") }),
       confirmWithTotals: write("purchaseInvoices.confirmWithTotals", () => undefined),
       invalidate: write("purchaseInvoices.invalidate", () => undefined),
       delete: write("purchaseInvoices.delete", () => undefined),
@@ -219,6 +221,10 @@ async function replayDocument(scope: Scope, id: string, path: string, modes: Mod
 
   for (const registry of registries) for (const mode of modes) {
     const folder = mkdtempSync(join(tmpdir(), "p2-batch-"));
+    // Own empty rules store per row: the batch records upload digests there, and neither the user's store nor the
+    // next row of the same file may see them.
+    const rulesDir = mkdtempSync(join(tmpdir(), "p2-rules-"));
+    process.env.EARVELDAJA_RULES_DIR = rulesDir;
     try {
       copyFileSync(path, join(folder, basename(path)));
       process.env.EARVELDAJA_ALLOWED_PATHS = folder;
@@ -257,6 +263,7 @@ async function replayDocument(scope: Scope, id: string, path: string, modes: Mod
       rows.push({ doc: id, scope, registry, mode, packet_digest_match: digestMatch, dry_status: null, run_status: null, signals: [], notes: [], supplier_resolution_code: null, writes: [], registry_lookups: 0, truth: truthView, error: error instanceof Error ? error.message.slice(0, 300) : String(error) });
     } finally {
       rmSync(folder, { recursive: true, force: true });
+      rmSync(rulesDir, { recursive: true, force: true });
     }
   }
   return rows;
