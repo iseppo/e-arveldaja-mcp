@@ -1021,13 +1021,18 @@ function isCardPurchase(transaction: Pick<Transaction, "bank_subtype" | "descrip
     /(card|kaart|pos|terminal|visa|mastercard)/i.test(transaction.description ?? "");
 }
 
-function extractDateByLabels(text: string, labels: RegExp[]): { value: string; raw: string } | undefined {
+function extractDateByLabels(text: string, labels: readonly string[]): { value: string; raw: string; label: string } | undefined {
   for (const label of labels) {
-    const match = text.match(label);
+    const match = text.match(labelledDateRe(label));
     const normalized = match?.[1] ? normalizeDate(match[1]) : undefined;
-    if (normalized) return { value: normalized, raw: match![1]! };
+    if (normalized) return { value: normalized, raw: match![1]!, label };
   }
   return undefined;
+}
+
+/** A date label (regex source) with the date it introduces; group 1 is the date. */
+function labelledDateRe(label: string, flags = "iu"): RegExp {
+  return new RegExp(`${label}[:\\s-]*(${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})`, flags);
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,7 +1562,7 @@ function layoutCenterX(item: LayoutTextItem): number {
   return item.x + item.width / 2;
 }
 
-function groupLayoutRows(textItems: readonly LayoutTextItem[]): LayoutRow[] {
+function groupLayoutRows(textItems: readonly LayoutTextItem[], tolerance = { heights: 0.7, min: 4 }): LayoutRow[] {
   const rows: LayoutRow[] = [];
   const rowsByPageBucket = new Map<number, Map<number, LayoutRow[]>>();
   const bucketByRow = new Map<LayoutRow, number>();
@@ -1575,11 +1580,11 @@ function groupLayoutRows(textItems: readonly LayoutTextItem[]): LayoutRow[] {
     const pageBuckets = rowsByPageBucket.get(pageNum) ?? new Map<number, LayoutRow[]>();
     const itemBucket = Math.round(item.y / 10);
     const maxPageHeight = Math.max(maxRowHeightByPage.get(pageNum) ?? 0, item.height);
-    const bucketRange = Math.max(1, Math.ceil(Math.max(4, maxPageHeight * 0.7) / 10) + 1);
+    const bucketRange = Math.max(1, Math.ceil(Math.max(tolerance.min, maxPageHeight * tolerance.heights) / 10) + 1);
     const candidateRows = Array.from({ length: bucketRange * 2 + 1 }, (_entry, index) => itemBucket - bucketRange + index)
       .flatMap(bucket => pageBuckets.get(bucket) ?? []);
     const row = candidateRows
-      .find(candidate => Math.abs(candidate.y - item.y) <= Math.max(4, Math.max(candidate.maxHeight, item.height) * 0.7));
+      .find(candidate => Math.abs(candidate.y - item.y) <= Math.max(tolerance.min, Math.max(candidate.maxHeight, item.height) * tolerance.heights));
 
     if (row) {
       row.items.push(item);
@@ -3494,6 +3499,11 @@ export function extractInvoiceNumber(text: string, fileName: string): string {
 export const INVOICE_NUMBER_LABEL_SOURCE =
   String.raw`(?<![A-Za-zÀ-ž])(?:sularaha|kassa|müügi|ostu)?arve(?:\/tehingu)?(?:-saateleht)?\s*(?:nr|number|no\.?)|invoice\s*(?:nr|number|no\.?)|dokumendi\s*nr|receipt\s*(?:nr|number|no\.?)`;
 
+// The number line under a bare "Arve" / "Invoice" heading.
+const NUMBER_BELOW_HEADING_RE = /^(?:nr|no|number)\.?[:#\t ]*([A-Z0-9][A-Z0-9/_-]{2,})$/gi;
+// The generic fallback: a bare "number" / "nr" / "no" label.
+const GENERIC_NUMBER_LABEL_RE = /\b(?:number|nr|no\.?)[:#\t -]*([A-Z0-9/_-]{3,})/gi;
+
 /**
  * The invoice number and whether the winning label tier offers another,
  * different number: a wrong number can skip a real invoice as a duplicate, so
@@ -3502,7 +3512,7 @@ export const INVOICE_NUMBER_LABEL_SOURCE =
  * document is chosen only when no other candidate exists, but still counts
  * for the conflict.
  */
-function extractInvoiceNumberCandidates(text: string, fileName: string): { invoiceNumber: string; ambiguous: boolean } {
+function extractInvoiceNumberCandidates(text: string, fileName: string): { invoiceNumber: string; ambiguous: boolean; evidence?: LabelledSelection } {
   // Column gaps are kept (as one tab) so a citation word stays in its own
   // label span ("Order reference: PO-555    Invoice: #67890").
   const lines = text
@@ -3529,7 +3539,7 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
     ],
   ];
 
-  type Candidate = { value: string; cited: boolean; truncated: boolean; otherPartyLabel?: boolean };
+  type Candidate = { value: string; cited: boolean; truncated: boolean; otherPartyLabel?: boolean; pattern?: RegExp };
   // Every tier and the generic fallback are collected up front, so a
   // cut-short capture anywhere ("Arve nr AB1" + "Arve nr AB1.234": both read
   // AB1) still marks the chosen number. The chosen number is unchanged.
@@ -3546,6 +3556,7 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
             value: candidate,
             cited: OTHER_DOCUMENT_CITATION_RE.test(labelSpan),
             truncated: continuesPastCapture(line.slice((match.index ?? 0) + match[0].length)),
+            pattern,
           });
         }
       }
@@ -3553,9 +3564,9 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
       // the number on the next line ("Nr. EE1966453").
       if (tierIndex === 0 && /^(?:arve|invoice)$/i.test(line)) {
         const candidate = acceptInvoiceNumberCandidate(
-          lines[lineIndex + 1]?.match(/^(?:nr|no|number)\.?[:#\t ]*([A-Z0-9][A-Z0-9/_-]{2,})$/i)?.[1],
+          [...(lines[lineIndex + 1] ?? "").matchAll(NUMBER_BELOW_HEADING_RE)][0]?.[1],
         );
-        if (candidate) candidates.push({ value: candidate, cited: false, truncated: false });
+        if (candidate) candidates.push({ value: candidate, cited: false, truncated: false, pattern: NUMBER_BELOW_HEADING_RE });
       }
     }
     return candidates;
@@ -3573,7 +3584,7 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
     // still counts as cut-short evidence (mixed columns keep their hold); a
     // line without a tax label reads only its first match, as before.
     // A service case number must not fill a missing invoice number via the generic "nr" fallback.
-    const matches = [...line.matchAll(/\b(?:number|nr|no\.?)[:#\t -]*([A-Z0-9/_-]{3,})/gi)]
+    const matches = [...line.matchAll(GENERIC_NUMBER_LABEL_RE)]
       .filter(match => ticketNumber || !/\b(?:pileti?|support[ \t]+ticket)[: \t]*$/iu.test(line.slice(0, match.index)));
     const taxLabelled = (entry: RegExpMatchArray) => TAX_ID_LABEL_TAIL_RE.test(line.slice(0, entry.index));
     const considered = matches.some(taxLabelled) ? matches : matches.slice(0, 1);
@@ -3589,6 +3600,7 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
           value: candidate,
           cited: false,
           truncated,
+          pattern: GENERIC_NUMBER_LABEL_RE,
           otherPartyLabel: OTHER_PARTY_NUMBER_LABEL_RE.test(labelSpan) || PO_NUMBER_LABEL_RE.test(labelSpan),
         });
       } else if (truncated) {
@@ -3602,6 +3614,15 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
   const anyTruncated = fallbackEvidenceTruncated ||
     [...tierCandidates.flat(), ...fallbackCandidates].some(candidate => candidate.truncated);
 
+  // The chosen number's place among the copies its own label pattern reads.
+  const evidenceOf = (chosen: Candidate): LabelledSelection | undefined => {
+    const { pattern } = chosen;
+    if (!pattern) return undefined;
+    const copies = [...tierCandidates.flat(), ...fallbackCandidates]
+      .filter(candidate => candidate.pattern === pattern && candidate.value === chosen.value);
+    return { pattern, token: /[A-Z0-9][A-Z0-9/_.-]{2,}/gi, accepts: raw => raw.trim() === chosen.value, copy: copies.indexOf(chosen), copies: copies.length, below: false };
+  };
+
   for (const candidates of tierCandidates) {
     if (candidates.length > 0) {
       const chosen = candidates.find(candidate => !candidate.cited) ?? candidates[0]!;
@@ -3609,12 +3630,15 @@ function extractInvoiceNumberCandidates(text: string, fileName: string): { invoi
         invoiceNumber: chosen.value,
         ambiguous: new Set(candidates.map(candidate => candidate.value.toUpperCase())).size > 1
           || anyTruncated,
+        evidence: evidenceOf(chosen),
       };
     }
   }
 
   const fallback = fallbackCandidates[0];
-  if (fallback) return { invoiceNumber: fallback.value, ambiguous: anyTruncated || fallback.otherPartyLabel === true };
+  if (fallback) {
+    return { invoiceNumber: fallback.value, ambiguous: anyTruncated || fallback.otherPartyLabel === true, evidence: evidenceOf(fallback) };
+  }
 
   const todayToken = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   return { invoiceNumber: `AUTO-${todayToken}-${normalizeFilenameToken(fileName) || "RECEIPT"}`, ambiguous: false };
@@ -3661,28 +3685,55 @@ export function hasNonInvoiceHeading(text: string): boolean {
     .some(line => NON_INVOICE_HEADING_RE.test(line.split(/\t|[ \u00a0]{2,}/)[0]!.trim()));
 }
 
-export function extractDates(rawText: string): { invoice_date?: string; due_date?: string; invoice_date_unlabelled?: true; invoice_date_ambiguous?: true } {
-  const text = bindPaymentDateColumns(rawText);
-  const dateValue = `(${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE})`;
-  // Ranked: explicit invoice-date labels first, then receipt/purchase/paid
-  // dates, then a generic "date"/"kuupäev" that is NOT the tail of a due /
-  // delivery / order / payment label, and only then an order date.
-  const invoiceDate = extractDateByLabels(text, [
-    new RegExp(`(?:invoice\\s*date|arve\\s*kuupäev|arve\\s*kpv|issue\\s*date|date\\s*of\\s*issue|date\\s*issued|väljastamise\\s*kuupäev|koostamise\\s*kuupäev)[:\\s-]*${dateValue}`, "iu"),
-    new RegExp(`(?:receipt\\s*date|purchase\\s*date|date\\s*paid|\\bostetud|\\bostu\\s*kuupäev|\\bostukuupäev|\\bpurchased(?:\\s*on)?)[:\\s-]*${dateValue}`, "iu"),
-    new RegExp(`(?<!(?:due|delivery|order|payment|shipping|service|supply|tarne|tellimuse|makse|maksmise|teenuse|üleandmise)[\\s-]*)(?:\\bkuupäev|\\bdate)(?![ \\t]*(?:due|paid)\\b)[:\\s-]*${dateValue}`, "iu"),
-    new RegExp(`(?:tellimuse\\s*kuupäev|order\\s*date)[:\\s-]*${dateValue}`, "iu"),
-  ]);
+// Ranked: explicit invoice-date labels first, then receipt/purchase/paid
+// dates, then a generic "date"/"kuupäev" that is NOT the tail of a due /
+// delivery / order / payment label, and only then an order date.
+const INVOICE_DATE_LABELS: readonly string[] = [
+  String.raw`(?:invoice\s*date|arve\s*kuupäev|arve\s*kpv|issue\s*date|date\s*of\s*issue|date\s*issued|väljastamise\s*kuupäev|koostamise\s*kuupäev)`,
+  String.raw`(?:receipt\s*date|purchase\s*date|date\s*paid|\bostetud|\bostu\s*kuupäev|\bostukuupäev|\bpurchased(?:\s*on)?)`,
+  String.raw`(?<!(?:due|delivery|order|payment|shipping|service|supply|tarne|tellimuse|makse|maksmise|teenuse|üleandmise)[\s-]*)(?:\bkuupäev|\bdate)(?![ \t]*(?:due|paid)\b)`,
+  String.raw`(?:tellimuse\s*kuupäev|order\s*date)`,
+];
+const DUE_DATE_LABELS: readonly string[] = [String.raw`(?:due\s*date|date\s*due|maksetähtaeg|tähtaeg)`];
 
-  const dueDate = extractDateByLabels(text, [
-    new RegExp(`(?:due\\s*date|date\\s*due|maksetähtaeg|tähtaeg)[:\\s-]*${dateValue}`, "iu"),
-  ]);
+interface ExtractedDates { invoice_date?: string; due_date?: string; invoice_date_unlabelled?: true; invoice_date_ambiguous?: true }
+
+export function extractDates(rawText: string): ExtractedDates {
+  return selectDates(rawText).dates;
+}
+
+/**
+ * #65 part 2: other dates printed at the same explicit label ("Arve kuupäev"
+ * twice with different dates). Reported in a note, never held. The generic
+ * "date" labels are left out: they name many other dates.
+ */
+function dateLabelDisagreementNote(text: string, name: string, picked: { value: string; label: string } | undefined): string[] {
+  if (!picked) return [];
+  const values = new Set([...text.matchAll(labelledDateRe(picked.label, "giu"))]
+    .map(match => normalizeDate(match[1] ?? "")).filter(value => value !== undefined));
+  return values.size > 1
+    ? [`${name}_labels_disagree: the document prints different dates at this label (${[...values].slice(0, 5).join(", ")}); ${picked.value} was read. Compare it with the document.`]
+    : [];
+}
+
+/** The dates, with the label (regex source) each was read at; a date without one is the positional fallback. */
+function selectDates(rawText: string): { dates: ExtractedDates; labels: { invoice_date?: string; due_date?: string }; notes: string[] } {
+  const text = bindPaymentDateColumns(rawText);
+  const invoiceDate = extractDateByLabels(text, INVOICE_DATE_LABELS);
+  const dueDate = extractDateByLabels(text, DUE_DATE_LABELS);
 
   if (invoiceDate || dueDate) {
     return {
-      invoice_date: invoiceDate?.value,
-      due_date: dueDate?.value,
-      ...(invoiceDate && slashInvoiceDateAmbiguous(text, invoiceDate.raw) ? { invoice_date_ambiguous: true as const } : {}),
+      dates: {
+        invoice_date: invoiceDate?.value,
+        due_date: dueDate?.value,
+        ...(invoiceDate && slashInvoiceDateAmbiguous(text, invoiceDate.raw) ? { invoice_date_ambiguous: true as const } : {}),
+      },
+      labels: { invoice_date: invoiceDate?.label, due_date: dueDate?.label },
+      notes: [
+        ...dateLabelDisagreementNote(text, "invoice_date", invoiceDate?.label === INVOICE_DATE_LABELS[0] ? invoiceDate : undefined),
+        ...dateLabelDisagreementNote(text, "due_date", dueDate),
+      ],
     };
   }
 
@@ -3706,12 +3757,16 @@ export function extractDates(rawText: string): { invoice_date?: string; due_date
   // No label bound these dates: an unlabelled value is not proof, so the
   // receipt is held (the dates themselves are kept).
   return {
-    invoice_date: lostInvoiceDate ? undefined : rawDates[0]?.value,
-    due_date: rawDates[1]?.value,
-    ...(!lostInvoiceDate && rawDates[0] !== undefined ? { invoice_date_unlabelled: true as const } : {}),
-    ...(!lostInvoiceDate && rawDates[0] !== undefined && slashInvoiceDateAmbiguous(text, rawDates[0].raw)
-      ? { invoice_date_ambiguous: true as const }
-      : {}),
+    dates: {
+      invoice_date: lostInvoiceDate ? undefined : rawDates[0]?.value,
+      due_date: rawDates[1]?.value,
+      ...(!lostInvoiceDate && rawDates[0] !== undefined ? { invoice_date_unlabelled: true as const } : {}),
+      ...(!lostInvoiceDate && rawDates[0] !== undefined && slashInvoiceDateAmbiguous(text, rawDates[0].raw)
+        ? { invoice_date_ambiguous: true as const }
+        : {}),
+    },
+    labels: {},
+    notes: [],
   };
 }
 
@@ -3895,12 +3950,16 @@ function weakestItem(items: readonly LayoutTextItem[]): LayoutTextItem | undefin
 const labelledInvoiceDate = new RegExp(`^(?:invoice\\s*date|arve\\s*kuupäev)[:\\s-]*${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE}$`, "iu");
 const labelledDeliveryDate = new RegExp(`^(?:delivery\\s*date|tarne\\s*kuupäev)[:\\s-]*${WEEKDAY_PREFIX_SOURCE}${DATE_VALUE_SOURCE}$`, "iu");
 
-function findTextItemForDateValue(value: string | undefined, textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
-  if (!value || !textItems || textItems.length === 0) return undefined;
+function findTextItemForDateValue(value: string, textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
+  return weakestItem(findTextItemsForDateValue(value, textItems));
+}
+
+function findTextItemsForDateValue(value: string, textItems?: readonly LayoutTextItem[]): LayoutTextItem[] {
+  if (!textItems || textItems.length === 0) return [];
   const singles = new Set(textItems.filter(item => textHasDateValue(item.text, value)));
   // A confident single (e.g. delivery date) must not mask a weak split invoice date.
   // Native-only documents have no weaker OCR words to look for.
-  if (singles.size && !textItems.some(item => item.confidence !== undefined)) return weakestItem([...singles]);
+  if (singles.size && !textItems.some(item => item.confidence !== undefined)) return [...singles];
   const runs: LayoutTextItem[] = [...singles];
   const monthNumber = Number(value.slice(5, 7));
   const months = Object.keys(MONTH_NAME_TO_NUMBER).filter(name => MONTH_NAME_TO_NUMBER[name] === monthNumber);
@@ -3941,7 +4000,7 @@ function findTextItemForDateValue(value: string | undefined, textItems?: readonl
     }
   }
   const explicitInvoice = [...singles].some(item => item.confidence !== undefined && labelledInvoiceDate.test(item.text.trim()));
-  return weakestItem(explicitInvoice ? runs.filter(item => !singles.has(item) || !labelledDeliveryDate.test(item.text.trim())) : runs);
+  return explicitInvoice ? runs.filter(item => !singles.has(item) || !labelledDeliveryDate.test(item.text.trim())) : runs;
 }
 
 function findTextItemForAmountValue(field: AmountField, value: number, lineIndex: number | undefined, lines: readonly string[], textItems?: readonly LayoutTextItem[]): LayoutTextItem | undefined {
@@ -3972,6 +4031,185 @@ function provenanceLocation(item: LayoutTextItem | undefined): Pick<FieldProvena
     pageNum: item.pageNum ?? 1,
     bbox: { x: item.x, y: item.y, width: item.width, height: item.height },
     ...(item.confidence !== undefined ? { confidence: item.confidence } : {}),
+  };
+}
+
+/**
+ * #65 part 2: the printed label and value a text selection read, so the same
+ * occurrence can be found in the layout. `pattern` (global, group 1 = the
+ * value, at the end of the match) is the winning label pattern; `copy` is the
+ * selected occurrence's index among the `copies` it reads with that value.
+ */
+interface LabelledSelection {
+  pattern: RegExp;
+  /** Every value-shaped token (global), to find other printed copies of the value. */
+  token: RegExp;
+  accepts: (raw: string) => boolean;
+  copy: number;
+  copies: number;
+  /** The text prints the value on a line below its label, not beside it. */
+  below: boolean;
+}
+
+function labelledDateSelection(text: string, label: string, value: string): LabelledSelection {
+  const pattern = labelledDateRe(label, "giu");
+  const accepts = (raw: string) => normalizeDate(raw) === value;
+  const matches = (source: string) => [...source.matchAll(pattern)].filter(match => accepts(match[1] ?? ""));
+  // A label and value bound per column (bindPaymentDateColumns) are not beside each other in the printed text.
+  const printed = matches(text);
+  const copies = printed.length > 0 ? printed : matches(bindPaymentDateColumns(text));
+  const isBelow = (match: RegExpMatchArray) => printed.length === 0 || match[0].includes("\n");
+  const below = copies[0] !== undefined && isBelow(copies[0]);
+  return { pattern, token: DATE_TOKEN_RE, accepts, copy: 0, copies: copies.filter(match => isBelow(match) === below).length, below };
+}
+
+interface LayoutRowSpans { row: LayoutRow; text: string; spans: Array<{ item: LayoutTextItem; start: number; end: number }> }
+
+// Items touching each other are one word; a gap wider than the text is high, or an overlap, is a column gap.
+function layoutRowSpans(row: LayoutRow): LayoutRowSpans {
+  let text = "";
+  const spans: LayoutRowSpans["spans"] = [];
+  for (const item of row.items) {
+    const previous = spans.at(-1)?.item;
+    if (previous) {
+      const gap = item.x - (previous.x + previous.width);
+      text += gap > item.height || gap < -0.3 * item.height ? "\t" : gap <= 0.1 * item.height ? "" : " ";
+    }
+    const start = text.length;
+    text += item.text.trim();
+    spans.push({ item, start, end: text.length });
+  }
+  return { row, text, spans };
+}
+
+function itemsAt({ text, spans }: LayoutRowSpans, start: number, end: number): LayoutTextItem[] {
+  return spans.filter(span => /\S/.test(text.slice(Math.max(start, span.start), Math.min(end, span.end)))).map(span => span.item);
+}
+
+/** The box around items whose `y` is their centre line (bindSelection). */
+function centredBox(items: readonly LayoutTextItem[]): { x: number; y: number; width: number; height: number } {
+  const x = Math.min(...items.map(item => item.x));
+  const y = Math.min(...items.map(item => item.y - item.height / 2));
+  return {
+    x, y,
+    width: Math.max(...items.map(item => item.x + item.width)) - x,
+    height: Math.max(...items.map(item => item.y + item.height / 2)) - y,
+  };
+}
+
+function boxCentreY(items: readonly LayoutTextItem[]): number {
+  const box = centredBox(items);
+  return box.y + box.height / 2;
+}
+
+function sameColumn(a: readonly LayoutTextItem[], b: readonly LayoutTextItem[]): boolean {
+  const [first, second] = [centredBox(a), centredBox(b)];
+  return Math.min(first.x + first.width, second.x + second.width) > Math.max(first.x, second.x);
+}
+
+interface BoundValue { label: LayoutTextItem[]; labelText: string; value: LayoutTextItem[] }
+
+/**
+ * The layout items of the selected label and value: the value beside its label
+ * on one row, or directly below it in the same column. Undefined unless the
+ * layout shows exactly as many copies as the text does, so a location is
+ * proved or left unknown, never guessed.
+ */
+function bindSelection(selection: LabelledSelection | undefined, dateLabel: string | undefined, textItems?: readonly LayoutTextItem[]): BoundValue | undefined {
+  if (!selection || !textItems?.length) return undefined;
+  // Oversized text (a logo) would pull the lines beside it into one row.
+  const heights = textItems.map(item => item.height).sort((a, b) => a - b);
+  const maxHeight = 2.5 * heights[Math.floor(heights.length / 2)]!;
+  // Rows are grouped by the centre line: on a tilted photo a long word's box is taller than its neighbours'.
+  const items = textItems.filter(item => item.height <= maxHeight).map(item => ({ ...item, y: item.y + item.height / 2 }));
+  // Tight rows first (dense lines), then the usual tolerance (a label centred beside a two-line value).
+  for (const tolerance of [{ heights: 0.4, min: 2 }, undefined]) {
+    const bound = boundCopies(selection, dateLabel, groupLayoutRows(items, tolerance).map(layoutRowSpans));
+    if (bound.length === selection.copies) return bound[selection.copy];
+  }
+  return undefined;
+}
+
+function boundCopies(selection: LabelledSelection, dateLabel: string | undefined, rows: readonly LayoutRowSpans[]): BoundValue[] {
+  const bound: BoundValue[] = [];
+  const labelRe = dateLabel === undefined ? undefined : new RegExp(`${dateLabel}[:\\s-]*(?=\\t|$)`, "giu");
+  const printed = rows.flatMap(spans => [...spans.text.matchAll(selection.token)]
+    .filter(match => selection.accepts(match[0]))
+    .map(match => itemsAt(spans, match.index, match.index + match[0].length)));
+  // Another copy right above or below the value could be the one on the label's line.
+  const clearlyNearest = (label: readonly LayoutTextItem[], value: readonly LayoutTextItem[]) => {
+    const distance = (items: readonly LayoutTextItem[]) => Math.abs(boxCentreY(items) - boxCentreY(label));
+    return printed.every(copy => copy[0] === value[0] || layoutItemPageNum(copy[0]!) !== layoutItemPageNum(value[0]!)
+      || !sameColumn(copy, value) || distance(copy) > 2 * distance(value));
+  };
+  const besideDate = new RegExp(`^\\s*${DATE_TOKEN_RE.source}`, "iu");
+  for (const [index, spans] of rows.entries()) {
+    for (const match of selection.below ? [] : spans.text.matchAll(selection.pattern)) {
+      const raw = match[1] ?? "";
+      if (!selection.accepts(raw)) continue;
+      const end = match.index + match[0].length;
+      const labelText = match[0].slice(0, match[0].length - raw.length);
+      const label = itemsAt(spans, match.index, end - raw.length);
+      const value = itemsAt(spans, end - raw.length, end);
+      if (clearlyNearest(label, value)) bound.push({ label, labelText, value });
+    }
+    if (!selection.below || !labelRe) continue;
+    for (const match of spans.text.matchAll(labelRe)) {
+      // A label with a date beside it owns that one, not the date below.
+      if (besideDate.test(spans.text.slice(match.index + match[0].length))) continue;
+      const label = itemsAt(spans, match.index, match.index + match[0].length);
+      const box = centredBox(label);
+      const isUnder = (items: readonly LayoutTextItem[]) => {
+        return boxCentreY(items) > box.y + 0.8 * box.height && centredBox(items).y - (box.y + box.height) <= 2 * box.height
+          && sameColumn(items, label);
+      };
+      // The nearest row holding anything under the label (the label's own row when a logo joined the two lines).
+      const below = rows.slice(index).find(candidate => candidate.row.pageNum === spans.row.pageNum
+        && candidate.row.items.some(item => isUnder([item])));
+      if (!below) continue;
+      for (const date of below.text.matchAll(DATE_TOKEN_RE)) {
+        const value = itemsAt(below, date.index, date.index + date[0].length);
+        if (selection.accepts(date[0]) && isUnder(value)) bound.push({ label, labelText: match[0], value });
+      }
+    }
+  }
+  return bound;
+}
+
+/**
+ * What a selected date was read from. Without a proved label (or with none:
+ * the positional fallback) its place is known only when the document prints
+ * the date once; the label then stays unnamed.
+ */
+function dateEvidence(text: string, value: string, label: string | undefined, textItems?: readonly LayoutTextItem[]): SelectionEvidence {
+  const bound = label !== undefined ? bindSelection(labelledDateSelection(text, label, value), label, textItems) : undefined;
+  if (bound) return boundLocation(bound);
+  const printed = findTextItemsForDateValue(value, textItems);
+  return {
+    ...(printed.length === 1 ? { ...provenanceLocation(printed[0]), text_origin: textOrigin(printed) } : {}),
+    ...(label === undefined ? { fallback: true as const } : {}),
+  };
+}
+
+function textOrigin(items: readonly LayoutTextItem[]): "native" | "ocr" {
+  return items.some(item => item.confidence !== undefined) ? "ocr" : "native";
+}
+
+type SelectionEvidence = Pick<FieldProvenance, "pageNum" | "bbox" | "confidence" | "label" | "text_origin" | "fallback">;
+
+/** Location evidence of a selected value: its page and box, its printed label and whether it is text layer or OCR. */
+function boundLocation(bound: BoundValue): SelectionEvidence {
+  const confidence = weakestItem(bound.value)?.confidence;
+  return {
+    ...(confidence !== undefined ? { confidence } : {}),
+    pageNum: bound.value[0]!.pageNum ?? 1,
+    bbox: centredBox(bound.value),
+    label: {
+      // Only words of the fixed label pattern, so no free document text.
+      text: bound.labelText.replace(/[\s:#.-]+$/, "").replace(/\s+/g, " "),
+      bbox: centredBox(bound.label),
+    },
+    text_origin: textOrigin(bound.value),
   };
 }
 
@@ -4048,7 +4286,8 @@ function buildFieldProvenance(
   fileName: string,
   identifiers: ReturnType<typeof extractPdfIdentifiers>,
   amounts: ExtractedAmountsWithMetadata,
-  fields: Pick<ExtractedReceiptFields, "supplier_name" | "invoice_number" | "invoice_date" | "currency">,
+  fields: Pick<ExtractedReceiptFields, "supplier_name" | "invoice_number" | "invoice_date" | "due_date" | "currency">,
+  selected: { invoice_number?: LabelledSelection; dates: { invoice_date?: string; due_date?: string } },
   textItems?: readonly LayoutTextItem[],
   layoutSupplierNameItem?: LayoutTextItem,
   layoutSupplierNameRationale?: string,
@@ -4108,12 +4347,44 @@ function buildFieldProvenance(
 
   if (fields.invoice_number !== undefined) {
     const source = invoiceNumberSource(text, fields.invoice_number);
-    pushString("invoice_number", fields.invoice_number, source.source, source.rationale);
+    const bound = bindSelection(selected.invoice_number, undefined, textItems);
+    // The confidence of an unproved place is still reported (invoice_number_low_ocr_confidence).
+    const confidence = bound ? undefined : findTextItemForStringValue(fields.invoice_number, textItems)?.confidence;
+    provenance.push({
+      field: "invoice_number",
+      value: fields.invoice_number,
+      source: source.source,
+      ...(bound ? boundLocation(bound) : {}),
+      ...(confidence !== undefined ? { confidence } : {}),
+      ...(selected.invoice_number?.pattern === GENERIC_NUMBER_LABEL_RE || source.source === "fallback" ? { fallback: true as const } : {}),
+      ...(source.rationale ? { rationale: source.rationale } : {}),
+    });
   }
 
   if (fields.invoice_date !== undefined) {
     const source = dateSource(text, fields.invoice_date);
-    pushString("invoice_date", fields.invoice_date, source.source, source.rationale, findTextItemForDateValue(fields.invoice_date, textItems));
+    // The place is the selected copy; the confidence stays the weakest copy's, so
+    // the field gate (low_field_ocr_confidence) cannot be released by it.
+    const confidence = findTextItemForDateValue(fields.invoice_date, textItems)?.confidence;
+    provenance.push({
+      field: "invoice_date",
+      value: fields.invoice_date,
+      source: source.source,
+      ...dateEvidence(text, fields.invoice_date, selected.dates.invoice_date, textItems),
+      ...(confidence !== undefined ? { confidence } : {}),
+      ...(source.rationale ? { rationale: source.rationale } : {}),
+    });
+  }
+
+  if (fields.due_date !== undefined) {
+    const label = selected.dates.due_date;
+    provenance.push({
+      field: "due_date",
+      value: fields.due_date,
+      source: label !== undefined ? "label" : "regex",
+      ...dateEvidence(text, fields.due_date, label, textItems),
+      rationale: label !== undefined ? "labeled" : "date_pattern",
+    });
   }
 
   if (fields.currency !== undefined) {
@@ -4130,7 +4401,7 @@ function buildFieldProvenance(
     });
   }
 
-  return provenance.slice(0, 15);
+  return provenance.slice(0, 16);
 }
 
 export function normalizeCounterpartyName(name?: string | null): string {
@@ -4725,7 +4996,8 @@ export function extractReceiptFieldsFromText(
     }
     : sourceOptions;
   const pdfIdentifiers = extractPdfIdentifiers(text, options);
-  const { invoice_date, due_date, invoice_date_unlabelled, invoice_date_ambiguous } = extractDates(text);
+  const { dates, labels: dateLabels, notes: dateNotes } = selectDates(text);
+  const { invoice_date, due_date, invoice_date_unlabelled, invoice_date_ambiguous } = dates;
   const extractedSupplier = extractSupplierNameWithNotes(
     text, fileName, options?.textItems, options?.ownCompanyName, pdfIdentifiers.supplier_reg_code,
   );
@@ -4803,7 +5075,7 @@ export function extractReceiptFieldsFromText(
     ? detectUnsupportedCurrencyCode(text, detectedCurrency, grossLine)
     : undefined;
   const currency = unsupportedCurrency || componentConflict ? undefined : detectedCurrency;
-  const { invoiceNumber, ambiguous: invoiceNumberConflict } = extractInvoiceNumberCandidates(text, fileName);
+  const { invoiceNumber, ambiguous: invoiceNumberConflict, evidence: invoiceNumberEvidence } = extractInvoiceNumberCandidates(text, fileName);
   const invoiceNumberAmbiguous = invoiceNumberConflict || invoiceNumberEqualsIdentifier(invoiceNumber, text, {
     vat: options?.ownCompanyVat,
     registryCode: options?.ownCompanyRegistryCode,
@@ -4818,8 +5090,10 @@ export function extractReceiptFieldsFromText(
       supplier_name: supplierName,
       invoice_number: invoiceNumber,
       invoice_date,
+      due_date,
       currency,
     },
+    { invoice_number: invoiceNumberEvidence, dates: dateLabels },
     options?.textItems,
     supplierResult.layoutSupplierNameItem,
     supplierResult.layoutSupplierNameRationale,
@@ -4880,6 +5154,7 @@ export function extractReceiptFieldsFromText(
       : []),
     ...(invoiceNumberOcrNote ? [invoiceNumberOcrNote] : []),
     ...unlocatedOcrAmountNotes,
+    ...dateNotes,
   ];
 
   return {

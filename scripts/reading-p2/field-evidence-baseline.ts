@@ -1,7 +1,7 @@
 // #65 parts 2-3 baseline: per frozen document with booked truth, what the heuristic extraction selects for the
 // invoice number, invoice date and due date, and what evidence it carries for that choice:
 //   - value: right / wrong / missing against the truth record (due date: the printed due date when recorded);
-//   - location: does provenance name a page + box at all (due date has no provenance today);
+//   - location: does provenance name a page + box at all, and the label it is bound to (label_text; absent before part 2);
 //   - label proxy: does the text row at that box carry a label of the field's kind (automatic proxy, not a manual
 //     label check: a row with both "Kuupäev" and "Maksetähtaeg" counts for both);
 //   - OCR (part 3): the OCR item covering most of the located box, its confidence, and the document's minimum OCR
@@ -112,6 +112,7 @@ for (const scope of SCOPES) {
         return {
           field, value, got: got ?? null,
           source: prov?.source ?? null, rationale: prov?.rationale ?? null,
+          label_text: prov?.label?.text ?? null, text_origin: prov?.text_origin ?? null, fallback: prov?.fallback ?? false,
           located: Boolean(prov?.pageNum !== undefined && prov?.bbox),
           label_on_row: row.length > 0 ? LABELS[field].test(rowText) : null,
           other_label_on_row: row.length > 0 ? (Object.keys(LABELS) as Field[]).filter((other) => other !== field && LABELS[other].test(rowText)) : null,

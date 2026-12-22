@@ -11,6 +11,7 @@ export interface FieldProvenance {
     | "supplier_reg_code"
     | "invoice_number"
     | "invoice_date"
+    | "due_date"
     | "total_net"
     | "total_vat"
     | "total_gross"
@@ -21,8 +22,20 @@ export interface FieldProvenance {
   source: "label" | "regex" | "coordinate" | "fallback" | "ocr" | "unknown";
   pageNum?: number;
   bbox?: { x: number; y: number; width: number; height: number };
+  /** The weakest OCR read; for invoice_date over every printed copy of the date, not only the one at `bbox`. */
   confidence?: number;
   rationale?: string;
+  /**
+   * #65 part 2, invoice_number / invoice_date / due_date only: the printed
+   * label the value was read at (fixed label words, no free text). Absent when
+   * the layout does not prove which copy was read; `pageNum` and `bbox` are then
+   * given only for a date the document prints once.
+   */
+  label?: { text: string; bbox: { x: number; y: number; width: number; height: number } };
+  /** Same fields: whether the located value is PDF text or OCR text. */
+  text_origin?: "native" | "ocr";
+  /** Same fields: not read at a label of its own kind (first/second date on the page, a bare "nr", the file name). */
+  fallback?: true;
   /**
    * supplier_name only (P2 E1): SOME text item holding the name is OCR text,
    * whichever item `pageNum` / `bbox` / `confidence` point at.
