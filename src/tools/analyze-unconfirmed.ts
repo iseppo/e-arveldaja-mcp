@@ -31,7 +31,8 @@ import { isSaleCreditNote } from "../banking/reconciliation/document-reference.j
 import { legacyTruncatedCamtMarkerHint } from "../camt/duplicate-identity.js";
 import { buildBankAccountLookups } from "./inter-account-utils.js";
 import { toUtcDay } from "../date-utils.js";
-import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import { bankTransactionDirection, storedTypeContradictsMarker } from "../bank-transaction-direction.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON } from "../banking/transaction-material-snapshot.js";
 import { decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
 import { BookingGuard } from "../booking-guard.js";
 import { payrollRemainderRoutes, type PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
@@ -78,7 +79,7 @@ interface Suggestion {
   candidate_invoices?: Array<{ related_table: string; related_id: number }>;
   /** Set on a review whose CAMT marker sig fails the checksum. */
   code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "source_iban_conflict" | "mirror_iban_conflict"
-    | "payroll_payment_link_in_e_arveldaja";
+    | "direction_type_conflict" | "payroll_payment_link_in_e_arveldaja";
   /**
    * With code payroll_payment_link_in_e_arveldaja: link the payment to the payroll calculation in e-arveldaja (no journal, no
    * booking to the liability). `basis` "payroll_text" (explicit salary evidence) is checked before invoice ranking and lists
@@ -220,6 +221,9 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           const sourceAmount = Math.abs(comparableTransactionAmount(source));
           const mirrorAmount = Math.abs(comparableTransactionAmount(mirror));
           if (sameAmountToTheCent(sourceAmount, mirrorAmount)) {
+            if (storedTypeContradictsMarker(other)) {
+              return `Own-account transfer with transaction ${other.id}, but for that row ${DIRECTION_TYPE_CONFLICT_REASON}. Reconcile holds both rows: correct transaction ${other.id} first.`;
+            }
             if (hasMirrorOwnOriginEvidence(mirror, source, inferenceLookups)) continue;
             return `Own-account transfer with transaction ${other.id}, but ${mirror.id} has no own-origin evidence (its counterparty IBAN is not ${source.id}'s account), so reconcile holds the pair for review; check the bank statements before confirming.`;
           }
@@ -443,6 +447,17 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             reason: `Journal #${dupJournalId} already exists with amount ${txDuplicateAmount} within ${UNCONFIRMED_DUPLICATE_WINDOW_DAYS} day(s) of ${tx.date} in ${bankTitle}${ambiguitySuffix}.${refSuffix}`,
             duplicate_journal_id: dupJournalId,
             duplicate_journal_ids: dupJournalIds,
+          });
+          continue;
+        }
+
+        // The confirm refuses such a row (it would book the wrong way round), so nothing is suggested for it.
+        if (storedTypeContradictsMarker(tx) && !hasUnverifiableCamtMarker(tx)) {
+          suggestions.push({
+            transaction_id: tx.id!, date: tx.date, amount: tx.amount, currency: tx.cl_currencies_id,
+            description: tx.description, bank_account_name: tx.bank_account_name,
+            suggested_action: "manual_review", code: DIRECTION_TYPE_CONFLICT,
+            reason: `Not to be confirmed: ${DIRECTION_TYPE_CONFLICT_REASON}. ${DIRECTION_TYPE_CONFLICT_NEXT_ACTION}`,
           });
           continue;
         }

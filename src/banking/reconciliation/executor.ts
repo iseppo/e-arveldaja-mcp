@@ -1553,7 +1553,10 @@ export async function runInterAccountMatching(
     if (evaluateTransferPair(out, inc, lookups, DUPLICATE_SCAN_WINDOW_DAYS).kind === "admitted") return true;
     const claim = inferOneSidedTransfer(other, lookups, oneSidedInferenceCache);
     if (claim.targetDimension !== row.accounts_dimensions_id && !claim.ambiguousTargetDimensions?.includes(row.accounts_dimensions_id)) return false;
+    const reciprocalIbans = [claim, inferOneSidedTransfer(row, lookups, oneSidedInferenceCache)]
+      .every(side => side.reasons.includes("counterparty_iban_is_own_account"));
     return possibleFeePair(out, inc, DUPLICATE_SCAN_WINDOW_DAYS) !== undefined ||
+      possibleFeePair(out, inc, maxGap, reciprocalIbans) !== undefined ||
       sameAmountToTheCent(comparableTransactionAmount(out), comparableTransactionAmount(inc)) &&
       Math.abs(toUtcDay(out.date) - toUtcDay(inc.date)) / DAY_MS <= DUPLICATE_SCAN_WINDOW_DAYS;
   };

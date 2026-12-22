@@ -5913,6 +5913,30 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
       }
     });
 
+    // Each leg names the other's IBAN, so inside max_date_gap the fee tolerance (max of 1 EUR and 2 %) does not apply.
+    it.each([
+      ["incoming stored C", out("C"), inc("C", { amount: 580 }), [5003, 5002]],
+      ["outgoing stored D", out("D"), inc("D", { amount: 580 }), [5002, 5003]],
+      ["incoming stored C, a day later", out("C"), inc("C", { amount: 580, date: "2026-09-27" }), [5003, 5002]],
+    ])("a fee above the tolerance holds both legs, before and after the re-import (%s)", async (_label, outgoing, incoming, ids) => {
+      const before = await run([outgoing, incoming]);
+      expect(writes(before.api)).toEqual([[], [], []]);
+      expect(before.payload.ambiguous_refless).toEqual([held(...ids)]);
+      // The advised delete and re-import stores both types correctly: the pair is then one review item, never two journals.
+      const after = await run([{ ...outgoing, type: "C" }, { ...incoming, type: "D" }]);
+      expect(writes(after.api)).toEqual([[], [], []]);
+      expect([after.payload.matched_pairs, after.payload.matched_one_sided]).toEqual([0, 0]);
+      expect(after.payload.ambiguous_pairs).toEqual([
+        expect.objectContaining({ outgoing_transaction_id: 5002, candidate_incoming_transaction_ids: [5003] })]);
+    });
+
+    it("the fee waiver needs both IBANs and max_date_gap", async () => {
+      const far = await run([out("C"), inc("C", { amount: 580, date: "2026-09-30" })]);
+      expect(far.payload.ambiguous_refless).toEqual([held(5003)]);
+      const nameOnly = { ...camtRow(5003, { dir: "CRDT", iban: "", name: "Näide OÜ", dim: 300, amount: 580 }), type: "C" };
+      expect((await run([out("C"), nameOnly])).payload.ambiguous_refless).toEqual([held(5003)]);
+    });
+
     it("both legs contradicting are held", async () => {
       const { api, payload } = await run([out("D"), inc("C")]);
       expect(writes(api)).toEqual([[], [], []]);

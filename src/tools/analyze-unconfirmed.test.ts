@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { registerAnalyzeUnconfirmedTools, type AnalyzeUnconfirmedPayload } from "./analyze-unconfirmed.js";
+import { DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON } from "../banking/transaction-material-snapshot.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { assertConstantBoundary, edgeProbes } from "../__fixtures__/boundary-mutation.js";
 import { buildCamtDescriptionWithMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
@@ -703,7 +704,7 @@ describe("analyze_unconfirmed_transactions", () => {
     it.each([100, 99, 98])("holds the source-only IBAN and its %i mirror even when analyzing just the mirror account", async amount => {
       const source = camtSigned({ ...base, id: 1, amount: 100, accounts_dimensions_id: 100, bank_account_no: "EE11",
         bank_account_name: "Test OÜ", description: "[e-arveldaja-mcp:camt dir=DBIT]" });
-      const mirror = { ...base, id: 2, amount, accounts_dimensions_id: 300, bank_account_no: "EE11",
+      const mirror = { ...base, type: "D", id: 2, amount, accounts_dimensions_id: 300, bank_account_no: "EE11",
         bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
       const handler = setupTool({ transactions: [mirror, source], bankAccounts: lhvWise });
       for (const args of [{}, { accounts_dimensions_id: 300 }]) {
@@ -717,7 +718,7 @@ describe("analyze_unconfirmed_transactions", () => {
     });
 
     it("downgrades both legs of a possible fee-deducted transfer to review without a distribution", async () => {
-      const wiseIn = { ...base, id: 2, amount: 99, accounts_dimensions_id: 300, bank_account_no: null, bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
+      const wiseIn = { ...base, type: "D", id: 2, amount: 99, accounts_dimensions_id: 300, bank_account_no: null, bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
       const handler = setupTool({ transactions: [lhvOut, wiseIn], bankAccounts: lhvWise, companyName: "Test OÜ" });
       const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
       expect(payload.suggestions).toHaveLength(2);
@@ -731,7 +732,7 @@ describe("analyze_unconfirmed_transactions", () => {
     it("downgrades a pair whose mirror leg lacks own-origin evidence", async () => {
       // Neither leg names the other's registered IBAN.
       const lhvOutUnregistered = camtSigned({ ...base, id: 1, amount: 100, accounts_dimensions_id: 100, bank_account_no: "BE77OTHER", bank_account_name: "Test OÜ", description: "x\n[e-arveldaja-mcp:camt dir=DBIT sig=abcdefabcdefabcd]" });
-      const wiseIn = { ...base, id: 2, amount: 100, accounts_dimensions_id: 300, bank_account_no: "BE99POOL", bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
+      const wiseIn = { ...base, type: "D", id: 2, amount: 100, accounts_dimensions_id: 300, bank_account_no: "BE99POOL", bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
       const handler = setupTool({ transactions: [lhvOutUnregistered, wiseIn], bankAccounts: lhvWise, companyName: "Test OÜ" });
       const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
       expect(payload.suggestions).toHaveLength(2);
@@ -743,7 +744,7 @@ describe("analyze_unconfirmed_transactions", () => {
     });
 
     it("does not downgrade a mirror from an unregistered IBAN under the company name when the source names its account", async () => {
-      const wiseIn = { ...base, id: 2, amount: 100, accounts_dimensions_id: 300, bank_account_no: "BE99POOL", bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
+      const wiseIn = { ...base, type: "D", id: 2, amount: 100, accounts_dimensions_id: 300, bank_account_no: "BE99POOL", bank_account_name: "Test OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
       const handler = setupTool({ transactions: [lhvOut, wiseIn], bankAccounts: lhvWise, companyName: "Test OÜ" });
       const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
       for (const s of payload.suggestions) expect(s.reason ?? "").not.toMatch(/own-origin/);
@@ -1240,6 +1241,31 @@ describe("analyze_unconfirmed_transactions: CAMT marker IBAN (F4)", () => {
     const payload = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
     expect(payload.suggestions[0]).toMatchObject({ transaction_id: 5002, suggested_action: "confirm_inter_account", match_confidence: 90 });
     expect(payload.suggestions[0]!.distribution).toMatchObject({ related_sub_id: 300 });
+  });
+
+  it("gives the conflict reason and next step, never a distribution, for a row whose marker contradicts its stored type", async () => {
+    const purchases = [{ id: 20, status: "CONFIRMED", payment_status: "NOT_PAID", number: "OST-20", clients_id: 30, client_name: "Tarnija OÜ", gross_price: 200 }];
+    const invoiceRow = camtSigned({ id: 5004, status: "PROJECT", is_deleted: false, type: "D", amount: 200, cl_currencies_id: "EUR", date: "2026-09-26",
+      accounts_dimensions_id: 100, clients_id: 30, bank_account_name: "Tarnija OÜ", bank_account_no: null, description: "OST-20 dir=DBIT" });
+    const handler = setupTool({ transactions: [{ ...camtRow(5002), type: "D" }, invoiceRow], bankAccounts: threeAccounts, companyName: "Näide OÜ", purchases });
+    const { suggestions } = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
+    expect(suggestions.map(s => s.transaction_id).sort()).toEqual([5002, 5004]);
+    for (const suggestion of suggestions) {
+      expect(suggestion).toMatchObject({ suggested_action: "manual_review", code: "direction_type_conflict" });
+      expect(suggestion.reason).toContain(DIRECTION_TYPE_CONFLICT_REASON);
+      expect(suggestion.reason).toContain(DIRECTION_TYPE_CONFLICT_NEXT_ACTION);
+      expect(suggestion.distribution).toBeUndefined();
+    }
+  });
+
+  it("holds the agreeing leg of a pair whose other leg contradicts its stored type, as reconcile does", async () => {
+    const other = camtSigned({ ...camtRow(5003), type: "C", accounts_dimensions_id: 300, bank_account_no: defaultBankAccounts[0]!.iban_code, description: "Näide OU dir=CRDT" });
+    const handler = setupTool({ transactions: [camtRow(5002), other], bankAccounts: threeAccounts, companyName: "Näide OÜ" });
+    const { suggestions } = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({})).content[0]!.text);
+    const leg = suggestions.find(s => s.transaction_id === 5002)!;
+    expect(leg).toMatchObject({ suggested_action: "manual_review" });
+    expect(leg.reason).toContain("transaction 5003");
+    expect(leg.distribution).toBeUndefined();
   });
 
   const tamper = (description: string) => description.replace(/sig=([a-f0-9])/, (_m, c: string) => `sig=${c === "0" ? "1" : "0"}`);
