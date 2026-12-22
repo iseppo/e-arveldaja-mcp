@@ -1974,7 +1974,7 @@ describe("camt import tool", () => {
     const entry = preflight.value.entries[0]!;
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(xml);
-    // As the API reads it back: identity fields null, type "C", confirmed to another client.
+    // Identity fields null as the API reads them back, confirmed to another client.
     const { api, handler } = setupCamtTool({ allowWrites: true,
       existingTransactions: [{
         id: 9001, status: "CONFIRMED", is_deleted: false, accounts_dimensions_id: 7, date: "2026-09-24", type: "C",

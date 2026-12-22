@@ -389,6 +389,12 @@ npx -y e-arveldaja-mcp@latest
 
 Then restart the MCP server in your client.
 
+### Upgrade from versions before 0.57.1
+
+On 17 December 2026, e-arveldaja changed what its API returns for bank rows: it now returns the stored direction (money in or money out). Versions before 0.57.1 were written for the old answer, which said "money out" for every row. With the current API they can propose booking only one side of an unproven transfer between your own accounts, match a supplier's refund that an old version imported to an open purchase invoice, or report a correct old receipt as booked the wrong way round. Upgrade if you use one of them.
+
+You do not need to convert any data. Some old unconfirmed bank rows can stop for review, because their import marker does not match the stored direction. Check such a row against the bank statement before you delete it and import the statement again.
+
 ### Running from a local git checkout
 
 Pull the latest changes, reinstall dependencies if needed, rebuild, then restart your AI assistant:

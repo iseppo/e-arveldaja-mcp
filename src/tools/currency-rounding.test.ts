@@ -12,8 +12,7 @@ type CurrencyRounding = typeof import("./currency-rounding.js");
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
-// Live-shaped bank rows: `type` always reads back "C"; direction comes only from
-// the signed importer marker.
+// Bank rows stored as "C": the direction comes only from the signed importer marker.
 const OUT_MARKER = "WISE:TEST-OUT supplier payment [source_direction=OUT]";
 const IN_MARKER = "WISE:TEST-IN supplier refund [source_direction=IN]";
 

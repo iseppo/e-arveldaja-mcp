@@ -355,8 +355,8 @@ export async function resolveInvoiceSettlementProvenance(
     if (tx.is_deleted === true || tx.status === "VOID") continue;
     if (tx.status !== "CONFIRMED") errors.push(provenanceError("linked_transaction_not_confirmed", requestedId));
     // Outgoing proof comes from the signed importer marker or, for a CONFIRMED
-    // row, its registration journal crediting the bank (`proveDirection`): the
-    // stored `type` reads back "C" on every row, so incoming, unproven and a
+    // row, its registration journal crediting the bank (`proveDirection`): a
+    // stored "C" may be wrong on old rows, so incoming, unproven and a
     // marker/journal conflict all fail closed.
     let provenOutgoing = false;
     try {

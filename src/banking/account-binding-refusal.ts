@@ -69,7 +69,7 @@ export function bankRowReference(tx: RecipeSource): string | undefined {
   const native = normalizeOptionalReference(tx.bank_ref_number ?? undefined);
   if (native) return native;
   if (typeof tx.date !== "string") return undefined;
-  // The live API reads every row back as type "C"; a snapshot carries no type.
+  // A row without a type can verify only as a stored "C" (a marker with `dir=` does not depend on it).
   const markerRow = {
     bank_ref_number: tx.bank_ref_number ?? null, date: tx.date, type: tx.type ?? "C", amount: tx.amount ?? 0,
     cl_currencies_id: tx.cl_currencies_id ?? "EUR", ref_number: tx.ref_number ?? null, bank_account_no: tx.bank_account_no ?? null,

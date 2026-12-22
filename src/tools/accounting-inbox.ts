@@ -1876,9 +1876,9 @@ function camtMetadataNotKept(kept: Transaction, duplicate: Transaction): Partial
  *  1. The coarse candidate key (`buildPossibleDuplicateCandidateKey`, scoped to
  *     `accounts_dimensions_id`): bank dimension + date + direction + currency +
  *     rounded amount. Direction is the SIGNED importer marker
- *     (`signedBankTransactionDirection`), never the stored `type` — the live API
- *     reads `type` back as "C" on every row, so it would pass an incoming refund
- *     as the duplicate of a same-amount outgoing payment. The CONFIRMED kept row
+ *     (`signedBankTransactionDirection`), never the stored `type` — an old
+ *     row may carry a wrong "C", which would pass an incoming refund as the
+ *     duplicate of a same-amount outgoing payment. The CONFIRMED kept row
  *     may instead prove it through its registration journal
  *     (`options.keptDirection`, from `loadProvenBankDirection`); the PROJECT
  *     candidate has no journal and stays marker-only. Each of
@@ -1929,8 +1929,8 @@ function compareCamtDuplicateIdentity(
     reasons.push("date missing or differs");
   }
 
-  // The read-back `type` is "C" on every live row whatever was stored, so it
-  // cannot tell an incoming refund from an outgoing payment. Only the signed
+  // A stored "C" may be wrong on old rows, so it cannot tell an incoming refund
+  // from an outgoing payment. This gate deletes a row: only the signed
   // importer marker (or, for the kept CONFIRMED row, its registration journal)
   // proves direction; an unproven row can never prove identity.
   const keptDirection = options ? options.keptDirection : signedBankTransactionDirection(kept);

@@ -18,7 +18,7 @@ describe("applyListView", () => {
     for (const row of brief.filter((_, index) => index !== 1)) expect(row).not.toHaveProperty("payroll_hint");
   });
 
-  it("brief transactions show the marker-proven direction instead of the read-back type (always C)", () => {
+  it("brief transactions show the marker-proven direction instead of the stored type", () => {
     const items = [
       { id: 1, type: "C", status: "CONFIRMED", amount: 10, description: "WISE:TRANSFER-1 Näidis [source_direction=IN]" },
       { id: 2, type: "C", status: "CONFIRMED", amount: 20, description: "WISE:CARD-2 Pood [source_direction=OUT]" },

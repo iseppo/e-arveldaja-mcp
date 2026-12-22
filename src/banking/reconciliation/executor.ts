@@ -86,7 +86,7 @@ import {
   camtInstructionIdOf,
   isLhvMcpStatementRow,
   wiseReferenceInstructionIdOf,
-  getSameTypeReciprocalEvidence,
+  getReciprocalTargetEvidence,
   hasTransferPairOriginEvidence,
   mirrorIbanConflict,
   sourceIbanConflicts,
@@ -1900,9 +1900,8 @@ export async function runInterAccountMatching(
   }
 
   // --- Phase 1b: reciprocal pairs with strong mutual target evidence ---
-  // The stored types are not compared: until 2026-12-17 the API read every row
-  // back as `C`, now an own transfer reads back as `C` + `D`. An unsigned pair
-  // of either shape must reach the direction check below, never a one-sided confirm.
+  // Pairs phase 1 did not take, whatever their stored types: an unsigned pair
+  // must reach the direction check below, never a one-sided confirm.
   const phaseOneRemaining = pairable.filter(
     tx => tx.id && !consumedTxIds.has(tx.id) && !blockedOneSidedTxIds.has(tx.id),
   );
@@ -1928,7 +1927,7 @@ export async function runInterAccountMatching(
       const otherInference = inferOneSidedTransfer(other, lookups, oneSidedInferenceCache);
       if (otherInference.confidence < 50 || otherInference.targetDimension !== tx.accounts_dimensions_id) continue;
 
-      const reciprocalEvidence = getSameTypeReciprocalEvidence(tx, other, txInference, otherInference, dimensionToIban);
+      const reciprocalEvidence = getReciprocalTargetEvidence(tx, other, txInference, otherInference, dimensionToIban);
       if (!reciprocalEvidence) continue;
 
       const compatibility = getTransferPairCompatibility(tx, other, maxGap);
@@ -1965,7 +1964,7 @@ export async function runInterAccountMatching(
         candidate_incoming_transaction_ids: topCandidates.map(candidate => candidate.counterpart.id!),
         candidate_incoming_dimension_ids: topCandidates.map(candidate => candidate.counterpart.accounts_dimensions_id),
         confidence: topConfidence,
-        reason: `Multiple reciprocal same-type own-account candidates matched transaction ${tx.id} with confidence ${topConfidence}.`,
+        reason: `Multiple reciprocal own-account candidates matched transaction ${tx.id} with confidence ${topConfidence}.`,
       });
       blockedOneSidedTxIds.add(tx.id);
       for (const candidate of topCandidates) blockedOneSidedTxIds.add(candidate.counterpart.id!);
@@ -2147,9 +2146,9 @@ export async function runInterAccountMatching(
         targetDimensionId: source.accounts_dimensions_id,
         distributionAmount,
         deleteTxId: sourceId,
-        auditSummary: `Confirmed reciprocal same-type inter-account incoming ${distributionAmount} EUR (${fromTitle} -> ${toTitle})`,
+        auditSummary: `Confirmed reciprocal inter-account incoming ${distributionAmount} EUR (${fromTitle} -> ${toTitle})`,
         auditDetails: { amount: counterpart.amount, date: counterpart.date, paired_outgoing_id: sourceId, kept_side: "incoming" },
-        deleteAuditSummary: `Deleted reciprocal same-type outgoing row ${sourceId} after confirming incoming ${counterpartId} (${fromTitle} -> ${toTitle})`,
+        deleteAuditSummary: `Deleted reciprocal outgoing row ${sourceId} after confirming incoming ${counterpartId} (${fromTitle} -> ${toTitle})`,
         deleteAuditDetails: { amount: source.amount, date: source.date, paired_incoming_id: counterpartId },
       });
       recordInterAccountJournal(
@@ -2185,9 +2184,9 @@ export async function runInterAccountMatching(
       targetDimensionId: counterpart.accounts_dimensions_id,
       distributionAmount,
       deleteTxId: counterpartId,
-      auditSummary: `Confirmed reciprocal same-type inter-account transfer ${distributionAmount} EUR (${fromTitle} -> ${toTitle})`,
+      auditSummary: `Confirmed reciprocal inter-account transfer ${distributionAmount} EUR (${fromTitle} -> ${toTitle})`,
       auditDetails: { amount: source.amount, date: source.date, paired_counterpart_id: counterpartId },
-      deleteAuditSummary: `Deleted reciprocal same-type duplicate row ${counterpartId} after confirming ${sourceId} (${fromTitle} -> ${toTitle})`,
+      deleteAuditSummary: `Deleted reciprocal duplicate row ${counterpartId} after confirming ${sourceId} (${fromTitle} -> ${toTitle})`,
       deleteAuditDetails: { amount: counterpart.amount, date: counterpart.date, paired_confirmed_id: sourceId },
     });
     recordInterAccountJournal(
@@ -2636,7 +2635,7 @@ export async function runInterAccountMatching(
     const pair = matchedPairs.find(row => (row.kept_side === "incoming" ? row.incoming_transaction_id : row.outgoing_transaction_id) === action.confirmedTxId);
     const single = matchedOneSided.find(row => row.transaction_id === action.confirmedTxId);
     const reasons = pair?.match_reasons ?? single?.match_reasons ?? [];
-    action.pairEvidence = {kind: pair ? reasons.some(reason => reason.startsWith("same_type_")) ? "same_type" : "reciprocal" : "one_sided",
+    action.pairEvidence = {kind: pair ? reasons.some(reason => reason.startsWith("same_type_")) ? "reciprocal_target" : "reciprocal" : "one_sided",
       reasons, maxDateGap: pairDateGaps.get(action.confirmedTxId) ?? maxGap, sourceSide: action.sourceMaterial.trusted_direction === "incoming" ? "D" : "C"};
   }
   return finish(companyClientsId);
@@ -2744,16 +2743,16 @@ export async function executeInterAccount(
       if (requiresCurrencyReview(source, mirror)) return false;
       const compatibility = getTransferPairCompatibility(source, mirror, action.pairEvidence.maxDateGap);
       if (!compatibility || compatibility.conflictingComparableAmounts || !sameAmountToTheCent(compatibility.txAComparableAmount, action.distributionAmount)) return false;
-      // A same-type mirror is deleted only on the importer's signed direction opposite to the kept leg
+      // A mirror paired in phase 1b is deleted only on the importer's signed direction opposite to the kept leg
       // (incoming beside a kept outgoing source), checked again at the final delete check (Astra rr1 C1).
-      if (action.pairEvidence.kind === "same_type" &&
+      if (action.pairEvidence.kind === "reciprocal_target" &&
         signedBankTransactionDirection(mirror) !== (action.pairEvidence.sourceSide === "D" ? "outgoing" : "incoming")) return false;
-      if (action.pairEvidence.kind === "same_type") {
+      if (action.pairEvidence.kind === "reciprocal_target") {
         const mirrorInference = inferOneSidedTransfer(mirror, lookups, new Map());
         return hasTransferPairOriginEvidence(source, mirror, lookups) &&
           sourceInference.targetDimension === mirror.accounts_dimensions_id &&
           mirrorInference.targetDimension === source.accounts_dimensions_id &&
-          !!getSameTypeReciprocalEvidence(source, mirror, sourceInference, mirrorInference, mapping.dimensionToIban);
+          !!getReciprocalTargetEvidence(source, mirror, sourceInference, mirrorInference, mapping.dimensionToIban);
       }
       // Re-run the Phase-1 admission predicate itself on the fresh rows. A
       // kept incoming leg (sourceSide "D") is the pair's incoming side.

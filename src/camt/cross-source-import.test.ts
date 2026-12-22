@@ -77,7 +77,7 @@ function setup(ownIban = LHV_FIXTURE_IBAN) {
     bankAccounts: [fixtureBankAccount({ accounts_dimensions_id: DIMENSION, iban_code: ownIban, account_no: ownIban })],
     transactionRows: [],
   });
-  // Read back as the API does: no direct bank fields, type always "C".
+  // Read back as the API did until 2026-12-17: no direct bank fields, type always "C".
   api.transactions.listAll.mockImplementation(async () =>
     ledger.map(row => ({ ...row, bank_ref_number: null, bank_account_no: null, type: "C" })));
   const land = (payload: Record<string, unknown>) => {

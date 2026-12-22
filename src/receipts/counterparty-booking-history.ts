@@ -6,8 +6,8 @@ import type { Journal, Transaction } from "../types/api.js";
 
 // PURE: how confirmed bank rows of one counterparty were booked before. A row's
 // treatment is the single contra line of its one registered TRANSACTION journal;
-// its side comes from that journal's bank leg (the API reads every stored type
-// back as "C"). Only the newest unbroken run of one treatment, at least
+// its side comes from that journal's bank leg (a stored "C" may be wrong on
+// old rows). Only the newest unbroken run of one treatment, at least
 // MIN_STREAK long, becomes a suggestion, and it is review-only by contract.
 // Counterparties without a stored IBAN or a legal form (e.g. a Wise fee row
 // "TransferWise") match by exact display name on the same own bank dimension

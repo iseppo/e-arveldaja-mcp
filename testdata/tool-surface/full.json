@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 240379,
-    "descriptionsBytes": 36345,
-    "inputSchemasBytes": 167530,
+    "toolsListBytes": 240393,
+    "descriptionsBytes": 36330,
+    "inputSchemasBytes": 167559,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -1440,7 +1440,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view to find rows. payroll_links gives the payroll link status of the page's confirmed rows whose text names salary; a row not named there was not checked. For those and for any other allocation open the row with get_transaction. Analyze unconfirmed salary drafts before advising.",
+      "description": "Paged bank rows. Brief direction uses the signed CAMT/Wise marker, else type D = incoming; type C without a marker is unknown. Keep the default brief view to find rows. payroll_links gives the payroll link status of the page's confirmed rows whose text names salary; a row not named there was not checked. For those and for any other allocation open the row with get_transaction. Analyze unconfirmed salary drafts before advising.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1510,7 +1510,7 @@
             "type": "string"
           },
           "type": {
-            "description": "Filter by statement direction: D = incoming, C = outgoing, read from the signed CAMT/Wise marker (client-side). Rows without a marker are left out and counted in direction_unknown_excluded.",
+            "description": "Filter by statement direction: D = incoming, C = outgoing, read from the signed CAMT/Wise marker, else a stored D (client-side). Rows stored as C without a marker are left out and counted in direction_unknown_excluded.",
             "enum": [
               "C",
               "D"
@@ -1538,7 +1538,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Get a transaction by ID. Type D means money in. Type C usually means money out, but older rows may carry it wrongly; only a signed CAMT/Wise marker in the description (or, for a CONFIRMED row, its registration journal) proves the direction.",
+      "description": "Get a transaction by ID. Type D means money in. Type C usually means money out, but older rows may carry it wrongly: check the signed CAMT/Wise marker in the description or, for a CONFIRMED row, its registration journal.",
       "execution": {
         "taskSupport": "forbidden"
       },

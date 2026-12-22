@@ -4492,8 +4492,7 @@ export function deriveAutoBookedVatPrice(
 
 export function categorizeTransactionGroup(input: TransactionGroupClassificationInput): TransactionGroupClassification {
   const result = categorizeTransactionGroupByPattern(input);
-  // Without a signed statement marker the direction is unknown (the API reads
-  // every type back as "C"), and apply books purchase invoices only for proven
+  // An unsigned stored "C" is no proof of direction, and apply books purchase invoices only for proven
   // outgoing rows — so keep the category as a hint but never offer apply.
   const sample = input.transactions[0];
   if (result.apply_mode !== "review_only" && sample && bankTransactionDirection(sample) === "unknown") {

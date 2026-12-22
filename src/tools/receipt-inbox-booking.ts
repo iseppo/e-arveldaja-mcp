@@ -912,8 +912,8 @@ export async function createAndMaybeMatchPurchaseInvoice(
         return heldCreated(["purchase_invoice_material"]);
       }
       // Confirming books a payment, so it needs a proven outgoing row. Without
-      // a signed statement marker the direction is unknown (the API reads every
-      // type back as "C") — a same-amount supplier refund must not be booked
+      // a signed statement marker a stored "C" is no proof (old rows may carry
+      // it wrongly) — a same-amount supplier refund must not be booked
       // as the payment.
       const matchDirection = snapshotBankTransaction(freshMatch).trusted_direction;
       if (isProjectTransaction(freshMatch) && matchDirection !== "outgoing") {

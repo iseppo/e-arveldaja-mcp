@@ -722,7 +722,7 @@ export function hasReciprocalOwnIbanEvidence(
   );
 }
 
-export function getSameTypeReciprocalEvidence(
+export function getReciprocalTargetEvidence(
   txA: Transaction,
   txB: Transaction,
   txAInference: OneSidedInference,

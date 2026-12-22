@@ -18,9 +18,8 @@ import type { ApiFile, Account, AccountDimension, BankAccount, Client, Journal, 
 // JournalsApi, ReferenceDataApi, …): every tool under test runs its real
 // client-side code (caching, pagination, write layer, confirm guards) against
 // it. Known live quirks it reproduces:
-// - GET /transactions and GET /transactions/{id} read `type` back as "C" for
-//   every row, whatever was POSTed; the POSTed type still decides the cash
-//   leg at registration (reference_rik_api_readback_quirks).
+// - GET /transactions and GET /transactions/{id} return the POSTed `type`
+//   (live since 2026-12-17), which decides the cash leg at registration.
 // - PATCH /transactions/{id}/register returns no created_object_id, the
 //   registration journal has document_number null and the transaction carries
 //   no journal id (reference_register_no_docnumber).
@@ -66,7 +65,7 @@ export interface FakeMutation {
 
 interface StoredTransaction extends Row {
   id: number;
-  /** The type POSTed — honoured at registration, never read back. */
+  /** The type POSTed: read back as `type` and honoured at registration. */
   stored_type: "C" | "D";
 }
 

@@ -105,7 +105,7 @@ describe("checkReceiptLedger", () => {
     ]});
     expect(checkReceiptLedger({tx,invoices:[{...SALE_INVOICE,amount:100}],journals:[journal]})).toEqual({ok:true,journal_id:28013080});
   });
-  it("derives normal unsigned sale direction independently of native GET type C",()=>{
+  it("derives normal unsigned sale direction independently of the stored type C",()=>{
     expect(checkReceiptLedger({tx:makeTransaction({type:"C"}),invoices:[SALE_INVOICE],journals:[makeRegistrationJournal()]})).toEqual({ok:true,journal_id:28013080});
   });
   it("derives positive ordinary purchase direction without a statement marker",()=>{
@@ -167,7 +167,7 @@ describe("checkReceiptLedger", () => {
       expect(checkReceiptLedger({tx,invoices:[SALE_INVOICE],journals:[outgoing]})).toMatchObject({ok:false,code:"ledger_posting_mismatch"});
     });
     it("a legacy DBIT marker verifies as outgoing",()=>{
-      // Signed over "C", the type GET reads back: the ordinary checksum already verifies it.
+      // Signed over "C", the stored type: the ordinary checksum verifies it.
       const tx=legacyRow("DBIT");
       expect(expectedReceiptBankDirection(tx,[purchase])).toEqual({direction:"C",source:"camt_checksum"});
       expect(checkReceiptLedger({tx,invoices:[purchase],journals:[outgoing]})).toEqual({ok:true,journal_id:28013080});

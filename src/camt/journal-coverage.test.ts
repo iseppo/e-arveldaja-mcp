@@ -412,7 +412,7 @@ describe("journal coverage through the projection (Codex round 2)", () => {
 
 describe("a matched duplicate's registration journal (Codex live round 3, finding 8)", () => {
   // Live shape: an incoming 15.00 statement entry already imported as a row
-  // read back with type "C" and its bank reference; an old release confirmed it
+  // stored with type "C" and its bank reference; an old release confirmed it
   // with a journal that CREDITS the statement account (booked as outgoing).
   const DIM = 7;
   const incoming: ParsedCamtEntry = {

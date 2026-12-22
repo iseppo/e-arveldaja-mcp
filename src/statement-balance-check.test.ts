@@ -179,8 +179,7 @@ describe("checkStatementClosingBalance", () => {
   });
 
   it("closes the gap with unconfirmed PROJECT rows in the dimension", async () => {
-    // A signed marker proves direction; the stored type alone does not (the
-    // live API reads every type back as "C").
+    // A signed marker proves direction; an unsigned stored "C" does not.
     const SIGNED_INCOMING = "Laekumine\n[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]";
     const api = createAccountingWorkflowApi({
       journals: { listAllWithPostings: vi.fn().mockResolvedValue([confirmedJournal("D", 100.00)]) },

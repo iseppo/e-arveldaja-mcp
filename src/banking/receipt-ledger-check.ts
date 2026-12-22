@@ -128,7 +128,7 @@ function uniqueNumbers(values: readonly (number | null | undefined)[]): number[]
   return [...new Set(values.filter((v): v is number => typeof v === "number"))];
 }
 
-/** Direction evidence comes from the source or constrained invoice semantics, never an unsigned GET type or postings. */
+/** Direction evidence comes from the source or constrained invoice semantics, never an unsigned stored type or the postings. */
 export function expectedReceiptBankDirection(tx: Transaction, invoices: readonly LinkedReceiptInvoice[], independent?: {direction:"D"|"C"; source:string}): {direction?:"D"|"C"; source:string} {
   const material=snapshotBankTransaction(tx);
   if (material.direction_proof.verified) return {direction:material.trusted_direction==="incoming"?"D":"C",source:"camt_checksum"};
@@ -193,7 +193,7 @@ export function checkReceiptLedger(input: {
     };
   }
 
-  // GET type is unreliable. Identify the bank account and compare its posted
+  // The type alone is no proof (it also decided the posting). Identify the bank account and compare its posted
   // side against independent source/invoice direction. Both bank sides fail.
   const expected = eurMagnitude(tx);
   const postings = livePostings(journal);

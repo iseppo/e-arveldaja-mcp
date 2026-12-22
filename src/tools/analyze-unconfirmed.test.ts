@@ -1022,7 +1022,7 @@ describe("analyze_unconfirmed_transactions MEDIUM-5 hardening", () => {
       ({ ...journal(95, "2026-03-22", postings), document_number: "BANKREF-1", operation_type: "TRANSACTION" });
 
     it("does not advise deleting an unsigned legacy row whose same-reference journal is inverted", async () => {
-      // Legacy incoming 100 read back as "C" with no marker; the journal books
+      // Legacy incoming 100 stored as "C" with no marker; the journal books
       // C own 100 / D target 100 — the opposite of an incoming row.
       const handler = setupTool({
         transactions: [{ ...baseTx, type: "C", bank_ref_number: "BANKREF-1", description: "Incoming payment" }],

@@ -397,7 +397,7 @@ export function findCrossSourceMatches(input: {
   for (const row of input.ledger) {
     if (row.accounts_dimensions_id !== input.dimension || row.is_deleted || !Number.isFinite(row.amount)) continue;
     if (row.id !== undefined && accounted.has(row.id)) continue;
-    // Only a signed marker proves a direction (the API reads every row back as "C").
+    // Only a signed marker proves a direction (a stored "C" may be wrong on old rows).
     const signed = signedBankTransactionDirection(row);
     for (const direction of signed === undefined ? ["CRDT", "DBIT"] : [signed === "incoming" ? "CRDT" : "DBIT"]) {
       const key = [row.date, centsKey(row.amount), direction, row.cl_currencies_id ?? "EUR"].join("\0");

@@ -507,7 +507,7 @@ describe("wise import tool", () => {
       buildM04Values({ id: "CARD_TRANSACTION-4401", date: "2026-01-10", sourceAmount: "12.5", targetName: "Acme Ltd" }),
       buildM04Values({ id: "CARD_TRANSACTION-4402", date: "2026-01-11", sourceAmount: "30", targetName: "Other Ltd" }),
     ]));
-    // Entered by hand: type reads back "C", no marker, no WISE: tag.
+    // Entered by hand: stored as "C", no marker, no WISE: tag.
     const manualRow = {
       id: 41, status: "CONFIRMED", is_deleted: false, accounts_dimensions_id: 5, type: "C", amount: 12.5,
       cl_currencies_id: "EUR", date: "2026-01-10", bank_account_name: "Acme Ltd", description: "Acme kaardimakse",
@@ -5912,7 +5912,7 @@ describe("createdTransactionMatchesApprovedPayload — over-cap ref precondition
     expect(createdTransactionMatchesApprovedPayload(tampered, 8860, payload)).toBe(false);
   });
 
-  // Live API: an incoming row created with type "D" reads back as "C".
+  // The type is not compared here; the confirm refuses one that contradicts the marker.
   it("matches an incoming (type D) payload whose created row reads back as C", () => {
     const incoming = { ...payload, type: "D" } as unknown as TransactionCreatePayload;
     expect(createdTransactionMatchesApprovedPayload(boundaryStored, 8860, incoming)).toBe(true);

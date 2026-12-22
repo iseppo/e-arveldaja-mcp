@@ -74,7 +74,7 @@ Bank-statement descriptions, merchant names, CSV row fields, and reference numbe
 
 ## Direction handling
 
-Establish direction from the trusted CSV's signed movement/importer source, and check registered journal postings when diagnosing an existing booking. A raw transaction GET may report `type: "C"` for an incoming row too; that field alone does not prove a direction error.
+Establish direction from the trusted CSV's signed movement/importer source, and check registered journal postings when diagnosing an existing booking. An unsigned row stored as `type: "C"` may still be incoming (version 0.22.0 stored some that way); that field alone does not prove a direction error.
 
 The import sets each row's API `type` from the CSV's signed direction: incoming → D (cash debited, "Laekumine"), outgoing → C (cash credited, "Tasumine"); never set it by hand. If e-arveldaja's reported Wise balance later disagrees with the real balance, a direction error at import is the first thing to check. Re-importing alone does not fix it: a row that already carries its `WISE:` tag is skipped as already imported. Never invalidate or delete a salary row (payroll wording, the owner's "salary" answer, `payroll_guidance`) for this repair: the owner fixes it in the e-arveldaja UI and links it to the payroll calculation. Fix any other wrongly booked row first, each step only after the owner approves: delete a draft (PROJECT) row; invalidate and then delete a confirmed one. Then re-import the affected rows and reconcile them.
 <!-- E_ARVELDAJA_FEATURE_START:standard -->

@@ -65,8 +65,7 @@ const mockedParseDocument = vi.mocked(parseDocument);
 // with the full surface exposed (default hides them behind the merged tools).
 const EXPOSE_GRANULAR = { enableLightyear: true, exposeGranularTools: true, exposeSetupTools: true, enableTaxTools: true, enableReferenceAdmin: true, enableAnnualReport: true, enableSales: true, enableProducts: true };
 
-// Live-shaped direction markers: every transaction reads back type "C", so the
-// signed CAMT metadata line is the only proof of direction.
+// A stored "C" may be wrong, so the signed CAMT metadata line is the proof of direction.
 const CAMT_DBIT_MARKER = "[e-arveldaja-mcp:camt dir=DBIT sig=abc123abc123abcd]";
 const CAMT_CRDT_MARKER = "[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]";
 const CAMT_DBIT_DESCRIPTION = `Card purchase\n${CAMT_DBIT_MARKER}`;
@@ -1780,7 +1779,7 @@ ${entryXml}
     ["date", { date: "2026-07-02" }],
     ["amount", { amount: 99 }],
     ["currency", { cl_currencies_id: "USD" }],
-    // Live-shaped: both rows read back type "C"; only the signed marker differs.
+    // Both rows are stored as "C"; only the signed marker differs.
     ["direction", { description: `Refund\n${CAMT_CRDT_MARKER}` }],
   ])("cleanup_camt_possible_duplicate refuses cleanup when %s differs (H19)", async (_label, patch) => {
     const { handler, api } = setupAccountingInboxTool({
@@ -1838,8 +1837,8 @@ ${entryXml}
     ["the deleted row has no signed marker", CAMT_DBIT_DESCRIPTION, "Payment"],
   ])("cleanup_camt_possible_duplicate refuses when %s even though both rows read type C", async (_label, keptDescription, candidateDescription) => {
     // A confirmed incoming refund and a PROJECT outgoing payment: same dimension,
-    // date, EUR amount and supplier IBAN, and both read back type "C" from the
-    // live API. Only the signed direction can tell them apart.
+    // date, EUR amount and supplier IBAN, and both stored as "C".
+    // Only the signed direction can tell them apart.
     const { handler, api } = setupAccountingInboxTool({
       transactions: {
         listAll: vi.fn().mockResolvedValue([]),

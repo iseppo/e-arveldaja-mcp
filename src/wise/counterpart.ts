@@ -220,9 +220,8 @@ export function resolveWiseRowCounterparts(input: WiseCounterpartInput): Map<Wis
     }
 
     // Direction: the signed marker or the confirmed ledger side. A CAMT
-    // marker whose signature does not verify proves nothing (legacy markers
-    // were signed over the stored type, which the API reads back as "C"), but
-    // the registration journal of a confirmed row still proves its side.
+    // marker whose signature does not verify proves nothing, but the
+    // registration journal of a confirmed row still proves its side.
     const bankAccountsId = lookups.dimensionToAccountsId.get(dim);
     const direction = hasUnverifiableCamtMarker(tx)
       ? journalBankDirection(tx, journals, bankAccountsId)

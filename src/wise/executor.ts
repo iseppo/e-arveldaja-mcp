@@ -491,8 +491,8 @@ const activityTagKey = (tx: Transaction) => {
 // A payment entered by hand has no WISE: tag and may differ from the EUR
 // debited. Candidates are rows on the Wise account within two days of the
 // booking date (a hand entry may carry the card's transaction date or the
-// next working day) that no Wise ID claims, in any direction: a stored
-// row's type does not read back reliably. Every row's exact amount counts,
+// next working day) that no Wise ID claims, in any direction: a hand
+// entry may be stored with the wrong type. Every row's exact amount counts,
 // as before. A foreign card payment also counts an untagged row in its fee
 // band, from the EUR debited less max(3 %, 0.50 EUR) (Wise's conversion fee
 // plus a weekend or fixed part; a principal-only entry, 18.50 of 18.64)

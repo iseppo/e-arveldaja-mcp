@@ -579,7 +579,7 @@ describe("createAndMaybeMatchPurchaseInvoice", () => {
     expect(api.transactions.confirm.mock.calls[0]![2]).toMatchObject({ reassignClientToInvoice: false, expectedTransaction: {id:502,trusted_direction:"outgoing"}, expectedLinkedInvoices:{"purchase_invoices:900":{id:900,status:"CONFIRMED",clients_id:7}} });
   });
 
-  // The API reads every type back as "C": an unsigned match could be a
+  // An unsigned stored "C" proves nothing: the match could be a
   // same-amount supplier refund, so it must not be confirmed as the payment.
   it("does not auto-confirm a match without a signed outgoing direction", async () => {
     mockedValidateFilePath.mockResolvedValue("/tmp/receipt.pdf");
@@ -1346,7 +1346,7 @@ describe("categorizeTransactionGroup", () => {
     expect(result.apply_mode).toBe("purchase_invoice");
   });
 
-  // The API reads every type back as "C": an unsigned row's direction is
+  // The direction of an unsigned row stored as "C" is
   // unknown, so its category stays a hint but apply is never offered.
   it("keeps the category of an unsigned (direction-unknown) group but makes it review-only", () => {
     const result = categorizeTransactionGroup({

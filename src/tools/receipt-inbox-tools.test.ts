@@ -175,8 +175,8 @@ const H14_TX = withSignedCamtMarker({
   description: "Subscription",
   cl_currencies_id: "EUR",
   clients_id: 7,
-// Signed outgoing: apply books only rows PROVEN outgoing (the API reads every
-// stored type back as "C", so the type alone proves nothing).
+// Signed outgoing: apply books only rows PROVEN outgoing (an unsigned
+// stored "C" proves nothing).
 }, "DBIT");
 
 const H14_CLASSIFICATION = {

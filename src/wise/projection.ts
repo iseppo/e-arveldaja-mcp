@@ -133,10 +133,8 @@ export function createdTransactionMatchesApprovedPayload(
   const effective = effectiveBankTransactionFields(payload);
   const expectedRefNumber = effective.ref_number;
   const expectedDescription = effective.description;
-  // `type` is not compared: the live API reads every transaction back as "C"
-  // whatever was stored, so an incoming ("D") row would always look changed.
-  // The direction is still pinned by the description, whose
-  // [source_direction=IN|OUT] marker must match exactly.
+  // `type` is not compared: the description's [source_direction=IN|OUT] marker
+  // pins the direction, and the confirm refuses a stored type that contradicts it.
   return transaction.accounts_dimensions_id === payload.accounts_dimensions_id &&
     (transaction.items == null || (Array.isArray(transaction.items) && transaction.items.length === 0)) &&
     sameBankField(transaction.bank_account_no, payload.bank_account_no) &&

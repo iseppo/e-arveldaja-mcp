@@ -2,8 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { journalBankDirection, loadProvenBankDirection, provenBankDirection } from "./bank-transaction-journal-direction.js";
 import type { Journal, Transaction } from "./types/api.js";
 
-// Live-shaped: the API reads every row back as type "C"; a legacy LHV-import
-// row has a plain description and no signed marker, but its CONFIRMED status
+// A legacy LHV-import row stored as "C" has a plain description and no signed marker, but its CONFIRMED status
 // comes with one registration journal (operation_type TRANSACTION).
 const BANK_ACCOUNT = 1020;
 const BANK_DIMENSION = 7;

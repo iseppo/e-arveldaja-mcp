@@ -95,9 +95,8 @@ export function applyListView<T>(
       return item as unknown as Record<string, unknown>;
     }
     const brief = pickFields(item as Record<string, unknown>, fields);
-    // A stored `type` "C" may be wrong on old rows, so the
-    // brief view shows the direction a signed CAMT/Wise marker proves instead:
-    // incoming, outgoing, or unknown.
+    // A stored `type` "C" may be wrong on old rows, so the brief view shows
+    // the proven direction instead: incoming, outgoing, or unknown.
     if (entity === "transaction") {
       const transaction = item as Partial<Transaction>;
       brief.direction = bankTransactionDirection(transaction);

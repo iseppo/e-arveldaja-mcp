@@ -230,8 +230,8 @@ const SAAS_TX_UNSIGNED = {
   cl_currencies_id: "EUR",
   description: "OpenAI subscription",
 };
-// Signed outgoing: apply books only rows PROVEN outgoing (the API reads every
-// stored type back as "C", so the type alone proves nothing), and only a
+// Signed outgoing: apply books only rows PROVEN outgoing (an unsigned
+// stored "C" proves nothing), and only a
 // checksum-verified marker proves a direction.
 const SAAS_TX = withSignedCamtMarker(SAAS_TX_UNSIGNED, "DBIT");
 
@@ -1074,8 +1074,7 @@ describe("classification operations — incoming rows are never booked as purcha
   });
 
   it("skips an unsigned (direction-unknown) row in an echoed purchase_invoice group with a note, creating nothing", async () => {
-    // Without a signed marker the stored type proves nothing (the live API
-    // reads every transaction back as "C"), so the row could be a refund.
+    // Without a signed marker a stored "C" proves nothing, so the row could be a refund.
     const unsigned = { ...SAAS_TX, description: "OpenAI subscription" };
     const { operations, api } = makeSaasOperations(unsigned);
     const group = saasGroup({ transactions: [unsigned] });

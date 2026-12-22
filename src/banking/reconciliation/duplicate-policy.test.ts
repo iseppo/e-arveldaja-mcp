@@ -317,7 +317,7 @@ describe("computeExactMatchProjection Tier A when the foreign gross equals its b
 
 
 describe("computeExactMatchProjection ref_number_exact rule (live-shaped)", () => {
-  // Live shape: every row reads back type "C"; direction comes only from the
+  // A stored "C" alone proves nothing; its direction comes only from the
   // signed marker; an unpaid confirmed invoice reads back payment_status "".
   // exact_amount (40) + ref_number (40) = 80 < the default 90.
   const DEFAULT = EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE;
@@ -487,7 +487,7 @@ describe("computeExactMatchProjection ref_number_exact rule (live-shaped)", () =
 
 describe("computeExactMatchProjection direction proof for score-qualified matches", () => {
   // exact_amount (40) + ref_number (40) + client_name_partial (10) = 90, the
-  // default. Live rows read back type "C"; without a verified marker the money
+  // default. A stored "C" proves nothing: without a verified marker the money
   // may have gone either way, so a substring name match must not settle the
   // invoice — only the invoice's own counterparty (equal client or equal name).
   const DEFAULT = EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE;

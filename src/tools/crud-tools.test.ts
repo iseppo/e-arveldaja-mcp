@@ -829,16 +829,16 @@ describe("server-side list filters", () => {
     expect(payload.total_items).toBe(1); // only the 100-amount row clears amount_min=50
   });
 
-  // Live API (2026-10): the `type` query returns the same rows for C, D or any
-  // value, and every row reads back "C" — direction comes from the signed marker.
+  // The filter runs client-side on the proven direction, not the stored type.
   it.each([
-    ["D", [11]],
+    ["D", [11, 14]],
     ["C", [13]],
-  ])("list_transactions type='%s' filters by signed direction client-side and never sends type", async (type, expected) => {
+  ])("list_transactions type='%s' filters by proven direction client-side and never sends type", async (type, expected) => {
     const rows = [
       { id: 11, date: "2026-02-01", amount: 100, base_amount: 100, status: "CONFIRMED", type: "C", accounts_dimensions_id: 5, bank_ref_number: "REF-1", description: "WISE:TRANSFER-1 Payment [source_direction=IN]" },
       { id: 12, date: "2026-02-02", amount: 30, base_amount: 30, status: "CONFIRMED", type: "C", accounts_dimensions_id: 5, bank_ref_number: "REF-2", description: "manual row, no marker" },
       { id: 13, date: "2026-02-03", amount: 40, base_amount: 40, status: "CONFIRMED", type: "C", accounts_dimensions_id: 5, bank_ref_number: "REF-3", description: "WISE:CARD_TRANSACTION-3 Card [source_direction=OUT]" },
+      { id: 14, date: "2026-02-04", amount: 50, base_amount: 50, status: "CONFIRMED", type: "D", accounts_dimensions_id: 5, bank_ref_number: "REF-4", description: "bank import, no marker" },
     ];
     const { api, handler } = getCrudToolHarness("list_transactions", {
       transactions: {
@@ -4506,8 +4506,7 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
   };
 
   it("scans both target posting sides for an unsigned row whose direction is unknown", async () => {
-    // The live API reads every transaction back as type "C" whatever was
-    // stored (verified 2026-10), so the unsigned row's side is unknown.
+    // An unsigned stored "C" proves nothing, so the row's side is unknown.
     const { api, handler } = interAccountHarness([targetCreditPosting]);
     const payload = parseMcpResponse(((await handler(args)) as { content: Array<{ text: string }> }).content[0]!.text) as any;
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);

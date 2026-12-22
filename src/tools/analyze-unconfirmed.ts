@@ -296,9 +296,9 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           });
           continue;
         }
-        // The bank-posting side comes from the signed statement direction:
-        // incoming debits the bank. Unsigned rows ("unknown" — the API reads
-        // every type back as "C") are checked against both sides.
+        // The bank-posting side comes from the proven direction:
+        // incoming debits the bank. Rows of unknown direction are checked
+        // against both sides.
         const direction = bankTransactionDirection(tx);
         const postingSides: Array<"D" | "C"> =
           direction === "incoming" ? ["D"] : direction === "outgoing" ? ["C"] : ["D", "C"];

@@ -332,14 +332,14 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
   // =====================
 
   registerTool(server, "list_transactions",
-    "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view to find rows. payroll_links gives the payroll link status of the page's confirmed rows whose text names salary; a row not named there was not checked. For those and for any other allocation open the row with get_transaction. Analyze unconfirmed salary drafts before advising.",
+    "Paged bank rows. Brief direction uses the signed CAMT/Wise marker, else type D = incoming; type C without a marker is unknown. Keep the default brief view to find rows. payroll_links gives the payroll link status of the page's confirmed rows whose text names salary; a row not named there was not checked. For those and for any other allocation open the row with get_transaction. Analyze unconfirmed salary drafts before advising.",
     {
       ...pageParam.shape,
       ...viewParam,
       date_from: isoDateString("Only transactions with date >= this (YYYY-MM-DD). Narrowed server-side.").optional(),
       date_to: isoDateString("Only transactions with date <= this (YYYY-MM-DD). Narrowed server-side.").optional(),
       status: z.enum(["PROJECT", "CONFIRMED", "VOID"]).optional().describe("Filter by status: PROJECT, CONFIRMED, or VOID. Narrowed server-side."),
-      type: z.enum(["C", "D"]).optional().describe("Filter by statement direction: D = incoming, C = outgoing, read from the signed CAMT/Wise marker (client-side). Rows without a marker are left out and counted in direction_unknown_excluded."),
+      type: z.enum(["C", "D"]).optional().describe("Filter by statement direction: D = incoming, C = outgoing, read from the signed CAMT/Wise marker, else a stored D (client-side). Rows stored as C without a marker are left out and counted in direction_unknown_excluded."),
       accounts_dimensions_id: z.number().int().positive().optional().describe("Filter by bank account dimension ID (client-side)"),
       amount_min: z.number().optional().describe("Only transactions whose EUR-equivalent amount (base_amount ?? amount) >= this"),
       amount_max: z.number().optional().describe("Only transactions whose EUR-equivalent amount (base_amount ?? amount) <= this"),
@@ -352,10 +352,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     async (params) => {
       // Split filters: the API natively supports date range / status / client
       // (narrowed server-side); amount, bank-ref, account-dimension and type
-      // are applied client-side over the narrowed set. `type` is never sent: the
-      // live API's `type` query returns the same rows for C, D or any value
-      // (verified 2026-10), and the read-back `type` is always "C", so the
-      // direction comes from the signed CAMT/Wise marker instead.
+      // are applied client-side over the narrowed set. `type` is never sent: a
+      // stored "C" may be wrong on old rows, so the signed CAMT/Wise marker
+      // decides first (`bankTransactionDirection`).
       const hasClientOnlyFilter = params.type !== undefined
         || params.accounts_dimensions_id !== undefined
         || params.amount_min !== undefined
@@ -444,7 +443,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             out_of_range: outOfRange,
             ...(wantedDirection ? { direction_unknown_excluded: directionUnknownExcluded } : {}),
             ...(directionUnknownExcluded > 0
-              ? { direction_unknown_note: `${directionUnknownExcluded} row(s) have no signed direction marker (e.g. e-arveldaja's own bank import) and were left out; omit type to see them.` }
+              ? { direction_unknown_note: `${directionUnknownExcluded} row(s) are stored as C without a signed direction marker (e.g. e-arveldaja's own bank import) and were left out; omit type to see them.` }
               : {}),
             items,
             ...payrollLinks,
@@ -453,7 +452,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       };
     });
 
-  registerTool(server, "get_transaction", "Get a transaction by ID. Type D means money in. Type C usually means money out, but older rows may carry it wrongly; only a signed CAMT/Wise marker in the description (or, for a CONFIRMED row, its registration journal) proves the direction.", idParam.shape, { ...readOnly, title: "Get Transaction" }, async ({ id }) => {
+  registerTool(server, "get_transaction", "Get a transaction by ID. Type D means money in. Type C usually means money out, but older rows may carry it wrongly: check the signed CAMT/Wise marker in the description or, for a CONFIRMED row, its registration journal.", idParam.shape, { ...readOnly, title: "Get Transaction" }, async ({ id }) => {
     const result = await api.transactions.get(id);
     return { content: [{ type: "text", text: toMcpJson(renderExternalEntity("transaction", result)) }] };
   });
@@ -819,8 +818,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             if (resolution.status === "matched") existingJournalIds.push(resolution.journal_id);
             if (resolution.status === "ambiguous_refless") incomplete = true;
             // The target bank receives the opposite side of this row's cash leg.
-            // Without a signed marker the side is unknown (the API reads every
-            // type back as "C"), so both sides are scanned.
+            // When the direction is unknown, both sides are scanned.
             const direction = camt_review_digest ? "unknown" : bankTransactionDirection(tx);
             const sides: Array<"D" | "C"> = direction === "incoming" ? ["C"] : direction === "outgoing" ? ["D"] : ["D", "C"];
             for (const side of sides) {

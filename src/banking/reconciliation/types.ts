@@ -375,7 +375,7 @@ export interface InterAccountErrorRow {
 
 /** Intended confirm/delete/client-update actions collected during matching. */
 export interface InterAccountConfirmAction {
-  pairEvidence?: {kind: "reciprocal" | "same_type" | "one_sided"; reasons: string[]; maxDateGap: number; sourceSide: "C" | "D"};
+  pairEvidence?: {kind: "reciprocal" | "reciprocal_target" | "one_sided"; reasons: string[]; maxDateGap: number; sourceSide: "C" | "D"};
   registrationJournalId?: number;
   linkageEvidence?: PairResult["linkage_evidence"];
   sourceMaterial?: BankTransactionMaterialSnapshot;

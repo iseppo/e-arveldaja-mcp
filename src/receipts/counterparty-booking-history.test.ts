@@ -36,7 +36,7 @@ function ledger(rows: RowSpec[]): { transactions: Transaction[]; journals: Journ
       is_deleted: false,
       accounts_id: 1020,
       accounts_dimensions_id: dim,
-      type: "C", // the live API reads every row back as "C": the side comes from the journal
+      type: "C", // a stored "C" may be wrong: the side comes from the journal
       amount: 100,
       cl_currencies_id: "EUR",
       date: row.date,
@@ -214,7 +214,7 @@ describe("counterparty booking history — chronological streak", () => {
     expect(outgoing.history_total).toBe(1);
   });
 
-  it("(5) takes the side from the journal's bank leg, not the stored type (always C)", () => {
+  it("(5) takes the side from the journal's bank leg, not the stored type", () => {
     const index = history([1, 2, 3].map((m) => ({ date: month(m), side: "C" as const })));
     expect(lookupCounterpartyHistory(index, { name: "Laenaja OÜ", direction: "outgoing" }).suggestion?.streak).toBe(3);
     expect(lookupCounterpartyHistory(index, { name: "Laenaja OÜ", direction: "incoming" }).history_total).toBe(0);
