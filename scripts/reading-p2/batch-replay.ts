@@ -225,6 +225,8 @@ async function replayDocument(scope: Scope, id: string, path: string, modes: Mod
     // next row of the same file may see them.
     const rulesDir = mkdtempSync(join(tmpdir(), "p2-rules-"));
     process.env.EARVELDAJA_RULES_DIR = rulesDir;
+    // Receipt locks live in the config folder, not in the rules store.
+    process.env.EARVELDAJA_CONFIG_DIR = rulesDir;
     try {
       copyFileSync(path, join(folder, basename(path)));
       process.env.EARVELDAJA_ALLOWED_PATHS = folder;
