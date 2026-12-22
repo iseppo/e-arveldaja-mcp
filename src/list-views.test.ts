@@ -13,6 +13,7 @@ describe("applyListView", () => {
     ];
     const brief = applyListView("transaction", rows, "brief");
     expect(JSON.stringify(brief)).not.toContain("private");
+    expect(brief[0]).not.toHaveProperty("salary_payments_ids");
     expect(brief[1]).toHaveProperty("payroll_hint", expect.stringContaining("Väljamaksete arvestus"));
     for (const row of brief.filter((_, index) => index !== 1)) expect(row).not.toHaveProperty("payroll_hint");
   });
