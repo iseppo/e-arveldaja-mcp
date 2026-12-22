@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { HttpClient, HttpError, isNotFoundHttpError } from "./http-client.js";
 import { AUTH_BRAKE, authBrakeFor, resetAuthBrakes } from "./api-health.js";
@@ -35,6 +36,15 @@ describe("HttpClient", () => {
     expect(request.mock.calls).toEqual([
       ["/transactions", { method: "GET", params: { page: 1 }, excludeFromAuthBrake: true }],
     ]);
+  });
+
+  it.each(["GET", "POST", "PATCH", "PUT", "DELETE"] as const)("%s names the program and its version, and nothing else, in User-Agent", async method => {
+    const fetchMock = vi.fn(async (_url: string, _init: { headers: Record<string, string> }) =>
+      new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    await new HttpClient(config).request("/clients", { method });
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    expect(fetchMock.mock.calls[0]![1].headers["User-Agent"]).toBe(`e-arveldaja-mcp/${version}`);
   });
 
   it("retries 429 and 5xx responses with exponential backoff", async () => {

@@ -2,7 +2,11 @@ import type { Config } from "./config.js";
 import { createAuthHeaders } from "./auth.js";
 import { wrapUntrustedOcr } from "./mcp-json.js";
 import { buildConnectionFingerprint } from "./connection-fingerprint.js";
+import { PACKAGE_VERSION } from "./package-version.js";
 import { AUTH_BRAKE, authBrakeFor, recordAuthenticatedSuccess, type AuthBrake } from "./api-health.js";
+
+/** Tells e-arveldaja which client and version sent a request; it names no user or company. */
+export const USER_AGENT = `e-arveldaja-mcp/${PACKAGE_VERSION}`;
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -553,6 +557,7 @@ export class HttpClient {
       const headers: Record<string, string> = {
         ...createAuthHeaders(this.config, signingPath),
         Accept: "application/json",
+        "User-Agent": USER_AGENT,
       };
 
       if (body !== undefined) {

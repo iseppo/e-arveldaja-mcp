@@ -7,7 +7,7 @@ const row = (id: number, over: Record<string, unknown> = {}) =>
   ({ id, status: "CONFIRMED", description: "Töötasu 11.2026", amount: 100, date: "2026-12-09", ...over }) as unknown as Transaction;
 const link = (relation_id: unknown, over: Record<string, unknown> = {}) => ({ accounts_id: 2610, relation_table: "salary_payments", relation_id, is_deleted: false, ...over });
 
-const reader = (get: (id: number) => Promise<Transaction>) => ({ get, invalidateItemCache: vi.fn() });
+const reader = (get: (id: number) => Promise<Transaction>, invalidateItemCache = vi.fn()) => () => ({ get, invalidateItemCache });
 const unclear = (id: number) => ({ transaction_id: id, status: "unknown", reason: "unclear" });
 
 describe("payrollLinkFields", () => {
@@ -73,9 +73,9 @@ describe("payrollLinkFields", () => {
   });
 
   it("reads past the detail cache", async () => {
-    const api = reader(async () => row(1, { items: [link(9)] }));
-    await payrollLinkFields([row(1)], api);
-    expect(api.invalidateItemCache.mock.calls).toEqual([[1]]);
+    const invalidate = vi.fn();
+    await payrollLinkFields([row(1)], reader(async () => row(1, { items: [link(9)] }), invalidate));
+    expect(invalidate.mock.calls).toEqual([[1]]);
   });
 
   it("a hanging read does not hold the list: finished rows keep their status", async () => {
@@ -86,6 +86,19 @@ describe("payrollLinkFields", () => {
       await vi.advanceTimersByTimeAsync(PAYROLL_LINK_DEADLINE_MS);
       expect((await pending).payroll_links!.map(entry => entry.status)).toEqual(["linked", "unknown", "linked", "linked", "linked", "unknown", "unknown"]);
       expect(get).toHaveBeenCalledTimes(5);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("a company switch while a read hangs is not swallowed by the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const error = new ConnectionSwitchInterruptedError("list_transactions", true, 0);
+      let switched = false;
+      const hanging = reader(() => new Promise<Transaction>(() => {}));
+      const outcome = expect(payrollLinkFields([row(1)], () => { if (switched) throw error; return hanging(); })).rejects.toBe(error);
+      switched = true;
+      await vi.advanceTimersByTimeAsync(PAYROLL_LINK_DEADLINE_MS);
+      await outcome;
     } finally { vi.useRealTimers(); }
   });
 });

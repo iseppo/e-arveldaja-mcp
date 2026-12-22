@@ -61,10 +61,11 @@ export interface TransactionDetailReader {
  * The list endpoint never carries allocations, so the salary rows of the page are opened one by one, past the detail
  * cache (the owner links payouts in the web interface). The check is an extra: a failed read or the deadline stops the
  * remaining reads and leaves those rows `unknown`, and the list itself still answers.
+ * `transactions` is the scoped getter: it is asked again for every read.
  * Returns the response fields to add, or nothing when the page has no such row.
  */
 export async function payrollLinkFields(
-  rows: readonly Transaction[], transactions: TransactionDetailReader,
+  rows: readonly Transaction[], transactions: () => TransactionDetailReader,
 ): Promise<{ payroll_links?: PayrollLink[]; payroll_links_note?: string }> {
   const ids = rows.filter(needsLinkCheck).map(row => row.id);
   if (ids.length === 0) return {};
@@ -74,8 +75,9 @@ export async function payrollLinkFields(
   let interrupted: ConnectionSwitchInterruptedError | undefined;
   const read = async (id: number) => {
     try {
-      transactions.invalidateItemCache(id);
-      links.set(id, linkOf(id, await transactions.get(id)));
+      const reader = transactions();
+      reader.invalidateItemCache(id);
+      links.set(id, linkOf(id, await reader.get(id)));
     } catch (error) {
       stopped = true;
       if (error instanceof ConnectionSwitchInterruptedError) interrupted = error;
@@ -90,6 +92,8 @@ export async function payrollLinkFields(
   }
   clearTimeout(timer);
   if (interrupted) throw interrupted;
+  // The scoped getter throws after a company switch, also one made while a read was still hanging at the deadline.
+  transactions();
   const missing = readable.filter(id => !links.has(id)).length;
   if (missing > 0) log("warning", `Payroll link check: ${missing} of ${readable.length} bank row(s) could not be read.`);
   return {

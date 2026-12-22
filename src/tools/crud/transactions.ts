@@ -387,7 +387,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           ...serverPageCounts(result),
           items,
           filtered_client_side: false,
-          ...await payrollLinkFields(result.items, api.transactions),
+          ...await payrollLinkFields(result.items, () => api.transactions),
         };
         return { content: [{ type: "text", text: toMcpJson(compact) }] };
       }
@@ -430,7 +430,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       const start = (requestedPage - 1) * perPage;
       const pageRows = filtered.slice(start, start + perPage);
       const items = renderExternalEntity("transaction", applyListView("transaction", pageRows, params.view));
-      const payrollLinks = await payrollLinkFields(pageRows, api.transactions);
+      const payrollLinks = await payrollLinkFields(pageRows, () => api.transactions);
       return {
         content: [{
           type: "text",

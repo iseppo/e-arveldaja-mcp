@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -73,11 +72,9 @@ import {
   isSetupModeError,
   getResourceUri,
 } from "./setup-mode.js";
+import { PACKAGE_VERSION as PKG_VERSION } from "../package-version.js";
 import { registerSystemTools } from "./register-system-tools.js";
 import { registerDomainTools } from "./register-domain-tools.js";
-
-const require = createRequire(import.meta.url);
-const { version: PKG_VERSION } = require("../../package.json") as { version: string };
 
 function buildApiContext(httpClient: HttpClient): ApiContext {
   return {

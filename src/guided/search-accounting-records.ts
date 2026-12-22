@@ -95,7 +95,7 @@ export function registerSearchAccountingRecordsTool(
         total_pages: outcome.value.total_pages,
         items,
         ...(outcome.value.entity === "transactions"
-          ? await payrollLinkFields(outcome.value.items as Transaction[], api.transactions) : {}),
+          ? await payrollLinkFields(outcome.value.items as Transaction[], () => api.transactions) : {}),
       });
     },
   );

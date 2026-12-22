@@ -409,6 +409,7 @@ HMAC-SHA-384 signing (`src/auth.ts`):
 - Message: `{keyId}:{utcTime}:{urlPath}`
 - Signature: `BASE64(HMAC-SHA-384(message, password))`
 - Headers: `X-AUTH-KEY: {publicValue}:{signature}`, `X-AUTH-QUERYTIME: {utcTime}`
+- Every e-arveldaja request also sends `User-Agent: e-arveldaja-mcp/<version>` (`USER_AGENT`, `src/http-client.ts`; not signed, no user or company data)
 - Signing uses the URL path only (no query params)
 
 ## API Endpoints (RIK e-Financials v1)
