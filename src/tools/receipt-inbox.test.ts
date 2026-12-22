@@ -2073,7 +2073,7 @@ describe("direction-aware grouping and batch bank selection (bank-review MAJOR-2
     expect(groups).toHaveLength(2);
   });
 
-  it("selects batch bank rows by signed direction, not the stored type", async () => {
+  it("selects batch bank rows by signed direction, then the stored type", async () => {
     const { selectBatchBankTransactions } = await import("../receipts/payment-matching.js");
     const rows = [
       tx({ id: 1 }),
@@ -2081,10 +2081,8 @@ describe("direction-aware grouping and batch bank selection (bank-review MAJOR-2
       tx({ id: 3, type: "D", description: "WISE:OUT-1 card [source_direction=OUT]" }),
       tx({ id: 4, type: "D" }),
     ];
-    // id 4 is unsigned: its stored "D" proves nothing (the live API reads every
-    // type back as "C"), so its direction is unknown and it stays a candidate.
-    // Only the signed-incoming id 2 is excluded.
-    expect(selectBatchBankTransactions(rows, 100, {}).map(row => row.id)).toEqual([1, 3, 4]);
+    // The marker decides ids 2 and 3; id 4 has none, and its stored "D" is money in.
+    expect(selectBatchBankTransactions(rows, 100, {}).map(row => row.id)).toEqual([1, 3]);
   });
 });
 

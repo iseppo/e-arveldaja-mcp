@@ -104,8 +104,8 @@ describe("bank transaction create boundary", () => {
   });
 
   it("ignores the caller's legacy D/C type and defaults to C when direction is otherwise unknown", async () => {
-    // The stored type is no longer a direction signal: the live API reads every
-    // transaction back as "C" whatever was stored (verified 2026-10).
+    // A stored "D" is proof on a row read back, never on a payload to be written:
+    // here it is only a caller's claim that slipped past the types.
     const create = vi.fn().mockResolvedValue({ created_object_id: 95 });
     const api = { transactions: { create } };
 

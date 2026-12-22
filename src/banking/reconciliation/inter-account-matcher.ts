@@ -179,7 +179,7 @@ export function journalEurNetCents(journal: Journal, dimensionId: number | null 
 export function journalMovesTransfer(journal: Journal | undefined, tx: Transaction, targetDim: number, amountEur: number): boolean {
   if (!journal) return false;
   const cents = Math.round(Math.abs(amountEur) * 100);
-  const direction = bankTransactionDirection(tx);
+  const direction = signedBankTransactionDirection(tx);
   const sides = direction === "incoming" ? [1] : direction === "outgoing" ? [-1] : [1, -1];
   const own = journalEurNetCents(journal, tx.accounts_dimensions_id);
   const target = journalEurNetCents(journal, targetDim);
@@ -506,9 +506,9 @@ export function possibleFeePair(a: Transaction, b: Transaction, maxGap: number, 
   const bAmount = comparableTransactionAmount(b);
   if (sameAmountToTheCent(aAmount, bAmount) ||
       Math.abs(toUtcDay(a.date) - toUtcDay(b.date)) / 86_400_000 > maxGap) return undefined;
-  const aDir = bankTransactionDirection(a);
-  const bDir = bankTransactionDirection(b);
-  const directionsProven = aDir !== "unknown" && bDir !== "unknown";
+  const aDir = signedBankTransactionDirection(a);
+  const bDir = signedBankTransactionDirection(b);
+  const directionsProven = aDir !== undefined && bDir !== undefined;
   if (directionsProven && aDir === bDir) return undefined;
   const [out, inc] = aDir === "incoming" || bDir === "outgoing" ? [b, a] : [a, b];
   const outCents = Math.abs(toCents(out === a ? aAmount : bAmount));

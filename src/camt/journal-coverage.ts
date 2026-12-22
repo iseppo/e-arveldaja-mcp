@@ -1,7 +1,7 @@
 import { CAMT_IDENTITY_WINDOW_DAYS, CAMT_LANE_B_WINDOW_DAYS, CAMT_POSTING_SCAN_WINDOW_DAYS, CAMT_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { scanDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import type { InterAccountQuery, InterAccountResolution } from "../booking-guard.js";
-import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import { bankTransactionDirection, signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import { normalizeIban } from "../resolution/bank-account-resolution.js";
 import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
@@ -504,8 +504,8 @@ export function findCamtNativeImportMatch(
   if (storedBankReferenceLookupKey(transaction) !== undefined) return undefined;
   if (transaction.cl_currencies_id !== "EUR" || transaction.date !== entry.date || cents(transaction.amount) !== cents(entry.amount)) return undefined;
   // A signed marker that contradicts the statement direction is not this row.
-  const direction = bankTransactionDirection(transaction);
-  if (direction !== "unknown" && direction !== (entry.direction === "CRDT" ? "incoming" : "outgoing")) return undefined;
+  const direction = signedBankTransactionDirection(transaction);
+  if (direction !== undefined && direction !== (entry.direction === "CRDT" ? "incoming" : "outgoing")) return undefined;
   const expectedNet = (entry.direction === "CRDT" ? 1 : -1) * cents(entry.amount);
   if (bankNetCents(journal, context) !== expectedNet) return undefined;
   if (context.matchedEntryKeys.has(transactionId) || context.identityClaims.has(journal.id!)) return undefined;

@@ -1,6 +1,6 @@
 import type { ApiResponse } from "./types/api.js";
 import type { CreateBankTransactionPayload, CreateBankTransactionRequest } from "./types/mutations.js";
-import { bankTransactionDirection, type BankTransactionDirection } from "./bank-transaction-direction.js";
+import { signedBankTransactionDirection, type BankTransactionDirection } from "./bank-transaction-direction.js";
 import { canonicalRefNumber } from "./ref-number.js";
 import { normalizeCamtDescriptionLineBreaks } from "./camt/marker-identity.js";
 import { mentionsCamtMarker, mentionsImporterMarker, trailingImporterMarker, withoutImporterMarkerOpenings } from "./ledger-markers/description-codec.js";
@@ -171,7 +171,7 @@ export interface BankTransactionCreateApi {
  * Direction comes from the explicit `direction` argument when the caller knows it
  * (CAMT/Wise importers pass their parsed statement direction), otherwise it is
  * derived from the payload's signed source metadata via
- * `bankTransactionDirection`. Unknown falls back to `"C"` — the historical
+ * `signedBankTransactionDirection` (never from a `type` the input carries at runtime). Unknown falls back to `"C"` — the historical
  * default for manually-created rows with no direction signal.
  */
 export function createBankTransaction(
@@ -182,7 +182,7 @@ export function createBankTransaction(
   // `input` cannot carry a caller-supplied `type` — CreateBankTransactionRequest
   // omits it, so raw `type` is un-passable at compile time. The API `type` is
   // derived here from the explicit direction / signed source_direction marker.
-  const resolved = direction ?? bankTransactionDirection(input);
+  const resolved = direction ?? signedBankTransactionDirection(input);
   const type = resolved === "incoming" ? "D" : "C";
   const payload = input;
 

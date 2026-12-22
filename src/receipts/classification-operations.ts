@@ -1098,8 +1098,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           api.transactions.invalidateListCache();
           const beforeUpdate = await api.transactions.get(id);
           const check = compareBankTransactionMaterial(approvedSnapshot, beforeUpdate);
-          if (!check.ok || !isProjectTransaction(beforeUpdate) || check.snapshot.trusted_direction !== direction) {
-            throw new TransactionMaterialDriftError(id, check.ok ? ["trusted_direction", "status"] : check.changedFields);
+          if (!check.ok || !isProjectTransaction(beforeUpdate)) {
+            throw new TransactionMaterialDriftError(id, check.ok ? ["status"] : check.changedFields);
           }
           step = "update";
           await api.transactions.update(id, { clients_id: distribution.clients_id });
@@ -1111,8 +1111,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         const comparison = compareBankTransactionMaterial(
           approvedSnapshot, fresh, clientWritten ? { client: { from: null, to: distribution.clients_id } } : {},
         );
-        if (!comparison.ok || !isProjectTransaction(fresh) || comparison.snapshot.trusted_direction !== direction) {
-          throw new TransactionMaterialDriftError(id, comparison.ok ? ["trusted_direction", "status"] : comparison.changedFields);
+        if (!comparison.ok || !isProjectTransaction(fresh)) {
+          throw new TransactionMaterialDriftError(id, comparison.ok ? ["status"] : comparison.changedFields);
         }
         step = "confirm";
         await api.transactions.confirm(id, [{

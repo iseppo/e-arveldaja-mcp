@@ -1,5 +1,6 @@
 import type { PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
+import { bankTransactionDirection, signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { hasCamtMarkerLine, wiseSnapshotMarker } from "../ledger-markers/description-codec.js";
 import { orderReferencesFromNotes } from "../order-reference-note.js";
@@ -25,7 +26,7 @@ export interface BankDirectionProof {
 }
 export interface BankTransactionMaterialSnapshot {
   readonly contract: "bank_transaction_material_v1";
-  readonly id: number | null; readonly date: string | null;
+  readonly id: number | null; readonly date: string | null; readonly type: string | null;
   readonly accounts_id: number | null; readonly accounts_dimensions_id: number | null;
   readonly bank_accounts_id: number | null; readonly clients_id: number | null;
   readonly amount: number | null; readonly base_amount: number | null; readonly currency_rate: number | null;
@@ -120,9 +121,12 @@ export function snapshotBankTransaction(tx: Transaction): BankTransactionMateria
     if (tx[field] != null && (typeof tx[field] !== "number" || !Number.isFinite(tx[field]) || tx[field] <= 0)) n.bad(field, tx[field], "nonpositive_or_invalid");
   }
   const wise = !camtPresent ? wiseSnapshotMarker(description) : undefined;
-  const direction = verified && marker.source_direction
-    ? marker.source_direction === "CRDT" ? "incoming" : "outgoing"
-    : wise ? wise.direction.toUpperCase() === "IN" ? "incoming" : "outgoing" : "unknown";
+  const type = n.text(tx.type, "type");
+  // A verified marker without `dir=` was signed over the stored type, so that type is its direction.
+  const camtDirection = marker.source_direction ?? (type === "D" ? "CRDT" : "DBIT");
+  const direction = camtPresent ? !verified ? "unknown" : camtDirection === "CRDT" ? "incoming" : "outgoing"
+    : wise ? wise.direction.toUpperCase() === "IN" ? "incoming" : "outgoing"
+      : signedBankTransactionDirection(cleanTx) === undefined ? bankTransactionDirection({ type }) : "unknown";
   const items: MaterialItem[] = [];
   if (tx.items != null && !Array.isArray(tx.items)) n.bad("items", tx.items, "wrong_type");
   for (const [index, row] of (Array.isArray(tx.items) ? tx.items : []).entries()) {
@@ -140,7 +144,7 @@ export function snapshotBankTransaction(tx: Transaction): BankTransactionMateria
   }
   items.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   return {
-    contract: "bank_transaction_material_v1", id: n.number(tx.id, "id", true), date: n.date(tx.date, "date"),
+    contract: "bank_transaction_material_v1", id: n.number(tx.id, "id", true), date: n.date(tx.date, "date"), type,
     accounts_id: n.number(tx.accounts_id, "accounts_id", true), accounts_dimensions_id: n.number(tx.accounts_dimensions_id, "accounts_dimensions_id", true),
     bank_accounts_id: n.number(tx.bank_accounts_id, "bank_accounts_id", true), clients_id: n.number(tx.clients_id, "clients_id", true),
     amount: n.number(tx.amount, "amount"), base_amount: n.number(tx.base_amount, "base_amount"), currency_rate: n.number(tx.currency_rate, "currency_rate"),

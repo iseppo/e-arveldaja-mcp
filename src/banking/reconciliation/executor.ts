@@ -1371,11 +1371,11 @@ export async function runInterAccountMatching(
   // have touched as an own transfer are reported for review below.
   const pairable = unconfirmed.filter(tx => !hasUnverifiableCamtMarker(tx));
 
-  // Rows without a signed marker ("unknown") stay on the outgoing side as
-  // before; same-type pairs among them confirm only when exactly one leg is
-  // signed outgoing, and a confirm books from the real stored type.
+  // Rows of unknown direction stay on the outgoing side. An incoming leg here
+  // needs a signed marker, because this phase deletes it: a leg proven only by
+  // its stored `D` goes to phase 1b, which holds the pair or that leg.
   const outgoing = pairable.filter(tx => bankTransactionDirection(tx) !== "incoming");
-  const incoming = pairable.filter(tx => bankTransactionDirection(tx) === "incoming");
+  const incoming = pairable.filter(tx => signedBankTransactionDirection(tx) === "incoming");
 
   const matchedPairs: PairResult[] = [];
   const ambiguousPairs: AmbiguousPairResult[] = [];
@@ -2197,6 +2197,28 @@ export async function runInterAccountMatching(
     if (source.clients_id == null) await resolveCompanyClientsId();
   }
 
+  // An unsigned `C` whose incoming leg is proven only by its stored `D`, without the mutual evidence
+  // phase 1b needs: booking either leg alone would trust that `C`, so both wait for review.
+  const isFreeUnsigned = (tx: Transaction) => tx.id && !consumedTxIds.has(tx.id) && !blockedOneSidedTxIds.has(tx.id) &&
+    signedBankTransactionDirection(tx) === undefined;
+  const typeOnlyIncoming = pairable.filter(tx => isFreeUnsigned(tx) && tx.type === "D");
+  for (const txOut of outgoing.filter(isFreeUnsigned)) {
+    let confidence = 0;
+    const mirrors = typeOnlyIncoming.filter(txIn => {
+      const pair = evaluateTransferPair(txOut, txIn, lookups, maxGap);
+      if (pair.kind === "admitted") confidence = Math.max(confidence, pair.confidence);
+      return pair.kind === "admitted";
+    });
+    if (mirrors.length === 0) continue;
+    ambiguousPairs.push({
+      outgoing_transaction_id: txOut.id!, amount: txOut.amount, date_out: txOut.date,
+      from_dimension_id: txOut.accounts_dimensions_id, candidate_incoming_transaction_ids: mirrors.map(tx => tx.id!),
+      candidate_incoming_dimension_ids: mirrors.map(tx => tx.accounts_dimensions_id), confidence, code: "direction_unresolved",
+      reason: `Transactions ${[txOut, ...mirrors].map(tx => tx.id).join(" and ")} look like the two sides of one own-account transfer, but nothing on the outgoing row proves that the money left that account (its stored type alone does not). Check both statements before booking either row.`,
+    });
+    for (const tx of [txOut, ...mirrors]) blockedOneSidedTxIds.add(tx.id!);
+  }
+
   // --- Phase 2: one-sided transfers (counterparty = company name or own IBAN) ---
   const remaining = pairable.filter(
     tx => tx.id && !consumedTxIds.has(tx.id) && !blockedOneSidedTxIds.has(tx.id),
@@ -2737,7 +2759,7 @@ export async function executeInterAccount(
       // kept incoming leg (sourceSide "D") is the pair's incoming side.
       const keptIncoming = action.pairEvidence.sourceSide === "D";
       const [txOut, txIn] = keptIncoming ? [mirror, source] : [source, mirror];
-      if (bankTransactionDirection(txIn) !== "incoming" || bankTransactionDirection(txOut) === "incoming") return false;
+      if (signedBankTransactionDirection(txIn) !== "incoming" || bankTransactionDirection(txOut) === "incoming") return false;
       if (hasUnverifiableCamtMarker(txOut) || hasUnverifiableCamtMarker(txIn)) return false;
       if (keptIncoming && verifiedCamtDirection(txIn) !== "incoming") return false;
       const evaluation = evaluateTransferPair(txOut, txIn, lookups, action.pairEvidence.maxDateGap);

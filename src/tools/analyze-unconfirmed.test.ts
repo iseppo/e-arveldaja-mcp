@@ -358,16 +358,17 @@ describe("analyze_unconfirmed_transactions", () => {
       expect(payload.summary.likely_duplicate ?? 0).toBe(0);
     });
 
-    it("checks both posting sides for an unsigned row whose direction is unknown", async () => {
-      // The live API reads every transaction back as type "C" whatever was
-      // stored (verified 2026-10), so an unsigned row's stored "D" proves
-      // nothing: a same-amount bank posting on EITHER side is a duplicate suspect.
+    it.each([
+      ["an unsigned C row (direction unknown): either side is a duplicate suspect", "C", "D", true],
+      ["an unsigned D row (money in): the same side", "D", "D", true],
+      ["an unsigned D row (money in): the opposite side is another payment", "D", "C", false],
+    ])("compares bank postings with %s", async (_label, type, postingType, duplicate) => {
       const handler = setupTool({
         transactions: [{
           id: 3,
           status: "PROJECT",
           is_deleted: false,
-          type: "D",
+          type,
           amount: 100,
           date: "2026-03-22",
           accounts_dimensions_id: 100,
@@ -384,7 +385,7 @@ describe("analyze_unconfirmed_transactions", () => {
           registered: true,
           postings: [{
             accounts_dimensions_id: 100,
-            type: "C",
+            type: postingType,
             amount: 100,
             base_amount: null,
             is_deleted: false,
@@ -396,8 +397,8 @@ describe("analyze_unconfirmed_transactions", () => {
       const payload = parseToolPayload<AnalyzeUnconfirmedPayload>(result.content[0]!.text);
 
       expect(payload.suggestions).toHaveLength(1);
-      expect(payload.suggestions[0]!.suggested_action).toBe("likely_duplicate");
-      expect(payload.suggestions[0]!.duplicate_journal_id).toBe(99);
+      expect(payload.suggestions[0]!.suggested_action === "likely_duplicate").toBe(duplicate);
+      expect(payload.suggestions[0]!.duplicate_journal_id).toBe(duplicate ? 99 : undefined);
     });
 
     it("detects duplicates using base amounts for foreign-currency transactions", async () => {

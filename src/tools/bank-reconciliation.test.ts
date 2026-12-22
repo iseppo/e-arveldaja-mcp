@@ -2469,6 +2469,45 @@ describe("reconcile_inter_account_transfers", () => {
       }
     });
 
+    it.each([
+      ["the incoming leg names no account", { bank_account_no: null, bank_account_name: "Test OÜ" }, {}],
+      ["the outgoing leg names no account", {}, { bank_account_no: null, bank_account_name: "Test OÜ" }],
+    ])("holds an unsigned C + D pair whose legs do not name each other, in either listing order: %s", async (_label, inFields, outFields) => {
+      const accounts = [...bankAccounts, { id: 9, account_name_est: "Third", account_no: "EE555", iban_code: "EE555", accounts_dimensions_id: 300 }];
+      const out = { ...lhvOut("Transfer to SEB"), ...outFields };
+      const mirror = { ...sebIn, type: "D", ...inFields };
+      for (const order of [[out, mirror], [mirror, out]]) {
+        const { handler, api } = setupInterAccountTool({ transactions: order, bankAccounts: accounts, companyName: "Test OÜ" });
+        const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+        expect(payload).toMatchObject({ matched_pairs: 0, matched_one_sided: 0 });
+        expect(payload.ambiguous_pairs).toEqual([expect.objectContaining({ outgoing_transaction_id: 131, candidate_incoming_transaction_ids: [132], code: "direction_unresolved" })]);
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+      }
+    });
+
+    it("books a signed outgoing leg alone and holds an unsigned D mirror, never deleting it", async () => {
+      const out = lhvOut("WISE:T131 Transfer to SEB [source_direction=OUT]");
+      const mirror = { ...sebIn, type: "D" };
+      for (const order of [[out, mirror], [mirror, out]]) {
+        const { handler, api } = setupInterAccountTool({ transactions: order, bankAccounts });
+        const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+        expect(payload).toMatchObject({ matched_pairs: 0, matched_one_sided: 1 });
+        expect(payload.ambiguous_refless).toEqual([expect.objectContaining({ transaction_ids: [132], code: "mirror_direction_unproven" })]);
+        expect(api.transactions.confirm.mock.calls.map((call: unknown[]) => call[0])).toEqual([131]);
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+      }
+    });
+
+    it("never confirms an unsigned D row as the outgoing side of a signed incoming one", async () => {
+      const signedIn = camtSigned({ ...sebIn, description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" });
+      const { handler, api } = setupInterAccountTool({ transactions: [{ ...lhvOut("Transfer"), type: "D" }, signedIn], bankAccounts });
+      const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+      expect(payload.ambiguous_pairs).toEqual([expect.objectContaining({ code: "direction_unresolved" })]);
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+    });
+
     it("confirms the signed outgoing leg even when the incoming mirror is listed first", async () => {
       const out = lhvOut("WISE:T131 Transfer to SEB [source_direction=OUT]");
       // A signed incoming mirror (C1: an unsigned one is left for review, not deleted).

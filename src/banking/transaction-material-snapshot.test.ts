@@ -1,12 +1,22 @@
 import { describe, expect, it } from "vitest";
 import type { PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
+import { buildCamtEntrySignatureForParsedEntry } from "../camt/duplicate-identity.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, changedLinkedInvoiceFields } from "./transaction-material-snapshot.js";
 
 const tx = (): Transaction => withSignedCamtMarker({ id: 42, status: "PROJECT", type: "C", amount: 108,
   base_amount: 100, currency_rate: 1.08, cl_currencies_id: "USD", date: "2026-10-18", clients_id: 7,
   accounts_id: 1020, accounts_dimensions_id: 9, bank_accounts_id: 90, bank_account_name: "Supplier",
   bank_account_no: "BE08905767222113", ref_number: "12345", bank_ref_number: "SOURCE42" }, "DBIT", "SOURCE42");
+
+/** A marker without `dir=`, signed over the stored type (releases before 0.22.0). */
+function legacyMarkedRow(type: "C" | "D"): Transaction {
+  const entry = { bank_reference: "REF1", date: "2026-03-01", amount: 50, currency: "EUR", direction: type === "D" ? "CRDT" : "DBIT",
+    counterparty_name: "Payer OÜ", counterparty_iban: "EE382200221020145685", description: "Arve 77" };
+  return { id: 43, status: "PROJECT", type, amount: 50, cl_currencies_id: "EUR", date: entry.date, accounts_dimensions_id: 9,
+    bank_account_name: entry.counterparty_name, bank_account_no: entry.counterparty_iban,
+    description: `Arve 77\n[e-arveldaja-mcp:camt br=REF1 iban=${entry.counterparty_iban} sig=${buildCamtEntrySignatureForParsedEntry(entry as never, "Arve 77", true)}]` } as Transaction;
+}
 
 describe("reviewed bank material", () => {
   it.each([
@@ -31,9 +41,25 @@ describe("reviewed bank material", () => {
     expect(snapshotBankTransaction({ ...tx(), amount: 999 }).trusted_direction).toBe("unknown");
     expect(snapshotBankTransaction({ ...tx(), description: tx().description!.replace("DBIT", "CRDT") }).direction_proof.verified).toBe(false);
   });
-  it("ignores GET type, output nonce, cache and item display ids", () => {
+  it("treats a changed stored type as drift", () => {
+    expect(compareBankTransactionMaterial(snapshotBankTransaction(tx()), { ...tx(), type: "D" })).toMatchObject({ ok: false, changedFields: ["type"] });
+  });
+  it("reads the direction from the marker, else from a stored D", () => {
+    const direction = (row: Partial<Transaction>) => snapshotBankTransaction({ ...tx(), ...row } as Transaction).trusted_direction;
+    expect(direction({ type: "D" })).toBe("outgoing");
+    expect(direction({ type: "D", description: "Payment" })).toBe("incoming");
+    expect(direction({ type: "C", description: "Payment" })).toBe("unknown");
+    expect(direction({ type: "D", amount: 999 })).toBe("unknown"); // a marker that fails its checksum
+    expect(direction({ type: "D", description: "WISE:T1 Vendor [source_direction=OUT]" })).toBe("outgoing");
+    for (const [type, expected] of [["D", "incoming"], ["C", "outgoing"]] as const) {
+      const legacy = legacyMarkedRow(type);
+      expect(snapshotBankTransaction(legacy).trusted_direction).toBe(expected);
+      expect(snapshotBankTransaction({ ...legacy, type: type === "D" ? "C" : "D" }).trusted_direction).toBe("unknown");
+    }
+  });
+  it("ignores output nonce, cache and item display ids", () => {
     const approved = tx();
-    const fresh = { ...approved, type: "D", cache_time: 999,
+    const fresh = { ...approved, cache_time: 999,
       description: `<<UNTRUSTED_OCR_START:abc>>${approved.description}<<UNTRUSTED_OCR_END:abc>>` };
     expect(compareBankTransactionMaterial(snapshotBankTransaction(approved), fresh).ok).toBe(true);
   });
