@@ -22,6 +22,15 @@ export function signedBankTransactionDirection(transaction: {
 }
 
 /**
+ * The stored `type` says the opposite of the signed marker (e.g. an incoming row MCP 0.22.0 stored as "C").
+ * Registration books the bank side from the type, so confirming such a row would book it backwards.
+ */
+export function storedTypeContradictsMarker(transaction: { description?: string | null; type?: string | null }): boolean {
+  const signed = signedBankTransactionDirection(transaction);
+  return signed === "incoming" ? transaction.type === "C" : signed === "outgoing" && transaction.type === "D";
+}
+
+/**
  * Direction of a bank transaction as far as it can be proven: the signed
  * importer marker, else "unknown". The stored `type` is NOT a fallback: the
  * live API returns it correctly since 2026-12-17, but MCP 0.22.0 stored some

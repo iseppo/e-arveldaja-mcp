@@ -125,6 +125,15 @@ describe("computeExactMatchProjection third-party-payer partition", () => {
     expect(projection.confirms[0]!.invoiceClientsId).toBe(INVOICE_CLIENT);
   });
 
+  it("holds a signed incoming row stored as C instead of planning its confirm", () => {
+    const signed = withSignedCamtMarker(tx({ clients_id: INVOICE_CLIENT, cl_currencies_id: "EUR" } as Partial<Transaction>), "CRDT");
+    const projection = computeExactMatchProjection([{ ...signed, type: "C" }], [sale()], NO_PURCHASES, THRESHOLD);
+
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: signed.id, reason: expect.stringMatching(/^direction_type_conflict: .*booked the wrong way round/) }]);
+    expect(computeExactMatchProjection([signed], [sale()], NO_PURCHASES, THRESHOLD).confirms).toHaveLength(1);
+  });
+
   it("leaves an ambiguous multi-candidate match untouched by the payer partition", () => {
     const projection = computeExactMatchProjection(
       [tx()],

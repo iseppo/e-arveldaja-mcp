@@ -10,13 +10,14 @@ import { HttpError, type HttpMethod } from "../http-client.js";
 import type { Transaction, TransactionDistribution, PurchaseInvoice, SaleInvoice, ApiResponse } from "../types/api.js";
 import type { CreateBankTransactionPayload, UpdateBankTransactionRequest } from "../types/mutations.js";
 import { classifyMutationFailure, isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
+import { storedTypeContradictsMarker } from "../bank-transaction-direction.js";
 import { BaseResource, cache } from "./base-resource.js";
 import { afterRegistration } from "../banking/confirmation-outcome.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import { resolvePayrollLiability, type PayrollLiabilityResolution } from "../banking/salary-payment.js";
 import {
-  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, TransactionMaterialDriftError,
+  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, TransactionMaterialDriftError,
   type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
@@ -293,6 +294,7 @@ interface LinkedInvoiceClient {
 /** Snapshot before touching clients_id. VOID is the explicit invalidate/repair
  * cycle and must stay VOID until registration, just as PROJECT must stay PROJECT. */
 export function clientWriteBaseline(id: number, tx: Transaction): BankTransactionMaterialSnapshot {
+  if (storedTypeContradictsMarker(tx)) throw new TransactionMaterialDriftError(id, [DIRECTION_TYPE_CONFLICT]);
   const baseline = snapshotBankTransaction(tx);
   if (baseline.invalid.some(issue => issue.reason === "unverified_camt_marker")) throw new CamtReviewRequired(id);
   if (baseline.id !== id || baseline.is_deleted || baseline.invalid.length ||
@@ -573,6 +575,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       );
     }
     if (tx) {
+      if (storedTypeContradictsMarker(tx)) throw new TransactionMaterialDriftError(id, [DIRECTION_TYPE_CONFLICT], null, explicitWrite);
       const snapshots = new Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>();
       const request = options?.requestedInvoiceClient;
       if (request && (!hasInvoiceDistribution || !compareBankTransactionMaterial(request.baseline, tx).ok)) {
@@ -764,6 +767,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       const comparison = compareBankTransactionMaterial(expected, fresh, written ? { client: written } : {});
       if (!comparison.ok) throw new TransactionMaterialDriftError(id, comparison.changedFields, null, written, fresh);
       if (fresh.status !== "PROJECT" || fresh.is_deleted) return drift(["status"]);
+      if (storedTypeContradictsMarker(fresh)) return drift([DIRECTION_TYPE_CONFLICT]);
       return fresh;
     };
     const links = new Map<`${InvoiceTable}:${number}`, { table: InvoiceTable; id: number }>();

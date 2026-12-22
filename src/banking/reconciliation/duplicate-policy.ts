@@ -1,6 +1,6 @@
 import type { Transaction, SaleInvoice, PurchaseInvoice } from "../../types/api.js";
-import { snapshotBankTransaction, snapshotLinkedInvoice } from "../transaction-material-snapshot.js";
-import { bankPostingSideForInvoiceMatch, bankTransactionDirection } from "../../bank-transaction-direction.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, snapshotBankTransaction, snapshotLinkedInvoice } from "../transaction-material-snapshot.js";
+import { bankPostingSideForInvoiceMatch, bankTransactionDirection, storedTypeContradictsMarker } from "../../bank-transaction-direction.js";
 import { buildInvoiceIndex, getIndexedCandidates, type InvoiceIndex } from "./invoice-index.js";
 import {
   matchScore,
@@ -412,6 +412,10 @@ export function computeExactMatchProjection(
           PAYROLL_OTHER_MONTH_ROUTE_EN + " " +
           "Never confirm it to the payroll liability. Only after the owner says it is not salary, confirm the right invoice individually.",
       });
+      continue;
+    }
+    if (storedTypeContradictsMarker(tx)) {
+      skipped.push({ transaction_id: tx.id, reason: `${DIRECTION_TYPE_CONFLICT}: ${DIRECTION_TYPE_CONFLICT_REASON}. ${DIRECTION_TYPE_CONFLICT_NEXT_ACTION}` });
       continue;
     }
     const eligibility = getInvoiceMatchEligibility(tx);

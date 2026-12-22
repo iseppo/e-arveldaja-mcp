@@ -213,6 +213,11 @@ export function changedLinkedInvoiceFields(expected: LinkedInvoiceMaterialSnapsh
 }
 
 /** A deterministic refusal BEFORE register; a prior own client write may remain. */
+/** `changed_fields` entry of a row whose stored type contradicts its signed marker (`storedTypeContradictsMarker`). */
+export const DIRECTION_TYPE_CONFLICT = "direction_type_conflict";
+export const DIRECTION_TYPE_CONFLICT_REASON = "the bank statement marker and the direction stored in e-arveldaja disagree (money in or money out), so it would be booked the wrong way round";
+export const DIRECTION_TYPE_CONFLICT_NEXT_ACTION = "Check the row against the bank statement. If the statement direction is right, delete this unconfirmed row with the owner's approval and import that statement again, which stores the right direction.";
+
 export class TransactionMaterialDriftError extends Error {
   readonly category = "transaction_material_drift";
   readonly register_attempted = false;
@@ -225,8 +230,11 @@ export class TransactionMaterialDriftError extends Error {
   readonly observed_status?: "PROJECT" | "CONFIRMED" | "VOID" | "UNKNOWN";
   readonly next_action?: string;
   constructor(readonly transaction_id: number, readonly changed_fields: readonly string[], readonly invoice_key: `${InvoiceTable}:${number}` | null = null, transition?: { from: number | null; to: number }, observed?: Transaction) {
-    super(`Transaction ${transaction_id} material changed before registration; obtain a fresh review.`);
+    super(changed_fields.includes(DIRECTION_TYPE_CONFLICT)
+      ? `Transaction ${transaction_id} was not confirmed: ${DIRECTION_TYPE_CONFLICT_REASON}.`
+      : `Transaction ${transaction_id} material changed before registration; obtain a fresh review.`);
     this.name = "TransactionMaterialDriftError";
+    if (changed_fields.includes(DIRECTION_TYPE_CONFLICT)) this.next_action = DIRECTION_TYPE_CONFLICT_NEXT_ACTION;
     if (changed_fields.includes("negative_distribution_row")) {
       this.next_action = "A negative distribution row next to a purchase or sale invoice is allowed only for the reviewed exchange-difference settlement of a foreign-currency purchase invoice, "
         + "which bank reconciliation books itself (reconcile_bank_transactions, mode dry_run_auto_confirm then execute_auto_confirm, rule foreign_amount_exact; "

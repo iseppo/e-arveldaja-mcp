@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**A bank row whose statement direction and stored direction disagree is no longer confirmed.** Version 0.22.0 stored some incoming payments as outgoing. Confirming such a row books the bank account on the wrong side. Now the row stays unconfirmed, and the message explains the reason and what to do: check the bank statement, delete the row and import the statement again.
+
+Details: `TransactionsApi.confirm` refuses when the signed marker (`CRDT`/`IN` or `DBIT`/`OUT`) contradicts the stored `C`/`D` (`changed_fields: ["direction_type_conflict"]`, nothing written); automatic invoice matching lists the row in `skipped` with the same code.
+
 **You can now record when e-arveldaja refuses requests because there were too many.** This is off by default, and nothing changes unless you switch it on. When it is on, each refusal adds one line to a file on your own computer, and the server sends requests more slowly for a few minutes. The file holds no keys, company names or amounts, and it is not sent anywhere.
 
 Details: `EARVELDAJA_RATE_LIMIT_DIAGNOSTICS=true` appends one JSON line per HTTP 429 to `rate-limit-log.jsonl` (0600) in the global config directory: masked path, attempt, requests sent in the last 1/10/60/300 s, failures in the last 60 s, `Retry-After`, `cf-*`, `server` and rate-limit headers, and the kind of body. The interval between requests doubles from 100 ms up to 1000 ms per 429 and halves after every 60 s without one. Counts and slowdown are shared by all connections to the same API server. Retry rules are unchanged.

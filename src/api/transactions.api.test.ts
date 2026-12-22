@@ -6,7 +6,7 @@ import {
 } from "./transactions.api.js";
 import { cache } from "./base-resource.js";
 import type { HttpClient } from "../http-client.js";
-import type { Account } from "../types/api.js";
+import type { Account, Transaction } from "../types/api.js";
 import { HttpError } from "../http-client.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -1260,26 +1260,60 @@ describe("TransactionsApi.confirm linked-invoice client guard", () => {
   });
 });
 
-// The live API reads every transaction back as type "C" whatever was stored
-// (an incoming row created with "D" books "Laekumine" yet GET says "C"), so the
-// read-back type cannot be checked against the signed statement marker.
-describe("TransactionsApi.confirm with a read-back type that contradicts the signed marker", () => {
+// The stored type decides which side the bank account is booked on, so a row whose
+// signed marker says the opposite would be booked backwards.
+describe("TransactionsApi.confirm with a stored type that contradicts the signed marker", () => {
   beforeEach(() => cache.invalidate());
 
   const accountDist = [{ related_table: "accounts", related_id: 1020, related_sub_id: 200, amount: 500 }];
 
-  it.each([
-    ["CAMT CRDT read back as C", "C", buildCamtDescriptionWithMetadata("Salary", {
-      amount: 500, date: "2026-03-01", currency: "EUR", direction: "CRDT", bank_reference: "CRDT1", description: "Salary",
-    })!],
-    ["Wise IN read back as C", "C", "WISE:T1 Customer [source_direction=IN]"],
-  ])("registers %s", async (_label, type, description) => {
-    const { client, patchCalls } = makeClient({
-      getById: (path) => (path === "/transactions/40" ? { id: 40, clients_id: 5, type, description,
-        amount: 500, date: "2026-03-01", cl_currencies_id: "EUR" } : undefined),
+  const camt = (direction: "CRDT" | "DBIT") => buildCamtDescriptionWithMetadata("Payment", {
+    amount: 500, date: "2026-03-01", currency: "EUR", direction, bank_reference: "REF1", description: "Payment",
+  })!;
+  const row = (type: string | undefined, description: string) => ({ id: 40, status: "PROJECT", clients_id: 5, type, description,
+    amount: 500, date: "2026-03-01", cl_currencies_id: "EUR" }) as Transaction;
+  const contradictions: Array<[string, string, string]> = [
+    ["CAMT CRDT stored as C", "C", camt("CRDT")],
+    ["CAMT DBIT stored as D", "D", camt("DBIT")],
+    ["Wise IN stored as C", "C", "WISE:T1 Customer [source_direction=IN]"],
+    ["Wise OUT stored as D", "D", "WISE:T1 Customer [source_direction=OUT]"],
+  ];
+
+  it.each(contradictions)("holds %s and writes nothing", async (_label, type, description) => {
+    const { client, patchCalls } = makeClient({ getById: path => path === "/transactions/40" ? row(type, description) : undefined });
+    await expect(new TransactionsApi(client).confirm(40, accountDist, { autoFixClientsId: false })).rejects.toMatchObject({
+      message: expect.stringContaining("booked the wrong way round"), changed_fields: ["direction_type_conflict"],
+      mutation_occurred: false, next_action: expect.stringContaining("import that statement again"),
     });
-    const api = new TransactionsApi(client);
-    await api.confirm(40, accountDist, { autoFixClientsId: false });
+    expect(patchCalls).toEqual([]);
+  });
+
+  it.each(contradictions)("holds %s in a reviewed confirm", async (_label, type, description) => {
+    const { client, patchCalls } = makeClient({ getById: path => path === "/transactions/40" ? row(type, description) : undefined });
+    await expect(new TransactionsApi(client).confirm(40, accountDist, {
+      expectedTransaction: snapshotBankTransaction(row(type, description)), expectedLinkedInvoices: {},
+    })).rejects.toMatchObject({ changed_fields: ["direction_type_conflict"] });
+    expect(patchCalls).toEqual([]);
+  });
+
+  it("holds an incoming row stored as C before it settles a matching sale invoice", async () => {
+    const { client, patchCalls } = makeClient({ getById: path => path === "/transactions/40" ? row("C", camt("CRDT"))
+      : path === "/sale_invoices/7" ? { id: 7, clients_id: 5, status: "CONFIRMED", payment_status: "NOT_PAID", gross_price: 500,
+        base_gross_price: 500, cl_currencies_id: "EUR" } : undefined });
+    await expect(new TransactionsApi(client).confirm(40, [{ related_table: "sale_invoices", related_id: 7, amount: 500 }]))
+      .rejects.toMatchObject({ changed_fields: ["direction_type_conflict"] });
+    expect(patchCalls).toEqual([]);
+  });
+
+  it.each([
+    ["CAMT CRDT stored as D", "D", camt("CRDT")],
+    ["CAMT DBIT stored as C", "C", camt("DBIT")],
+    ["Wise IN stored as D", "D", "WISE:T1 Customer [source_direction=IN]"],
+    ["an unsigned row", "C", "Payment"],
+    ["a row read without a type", undefined, "WISE:T1 Customer [source_direction=IN]"],
+  ])("registers %s", async (_label, type, description) => {
+    const { client, patchCalls } = makeClient({ getById: path => path === "/transactions/40" ? row(type, description) : undefined });
+    await new TransactionsApi(client).confirm(40, accountDist, { autoFixClientsId: false });
     expect(patchCalls.map(c => c.path)).toEqual(["/transactions/40/register"]);
   });
 });

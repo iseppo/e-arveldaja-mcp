@@ -491,7 +491,7 @@ describe("CAMT re-import against API-read-back rows whose marker sig fails (F3)"
     });
 
     it("does not auto-confirm a legacy truncated row by reference, and says why", () => {
-      const { entry, row } = legacyTruncatedRow(9024, "RECON-REF-5", { status: "PROJECT", clients_id: undefined });
+      const { entry, row } = legacyTruncatedRow(9024, "RECON-REF-5", { status: "PROJECT", clients_id: undefined, type: "D" });
       const projection = computeExactMatchProjection([row], [openSale(entry)], [], EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE);
       expect(projection.confirms).toEqual([]);
       expect(projection.skipped).toEqual([{

@@ -15,6 +15,8 @@ type MarkedRow = {
  * Give a test row a genuine, checksum-valid CAMT marker built from its own
  * fields (an existing marker line is replaced). Only a checksummed marker
  * proves a direction, so rows that must book or classify by direction need it.
+ * A row's `type` is set to match the direction, as the importer stores it and the
+ * API returns it; spread `type: "C"` afterwards for an incoming row of MCP 0.22.0.
  * Re-sign after changing any signed field (amount, date, name, reference…).
  */
 export function withSignedCamtMarker<T extends MarkedRow>(
@@ -34,7 +36,7 @@ export function withSignedCamtMarker<T extends MarkedRow>(
     bank_reference: bankReference,
     description: text,
   });
-  const signed = { ...row, description };
+  const signed = { ...row, description, ...("type" in row ? { type: direction === "CRDT" ? "D" : "C" } : {}) };
   const check = {
     type: "C",
     cl_currencies_id: "EUR",
