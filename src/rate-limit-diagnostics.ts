@@ -3,6 +3,7 @@
 // Cloudflare in front of the RIK API limits requests per IP address and does
 // not publish the limit. When on, every 429 appends one line to a local file
 // and slows this process down for a while. Nothing is sent anywhere.
+import { constants } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
 import { getGlobalConfigDir, rateLimitDiagnosticsEnabled } from "./config.js";
@@ -16,6 +17,12 @@ const SLOWDOWN_STEP_MS = 60_000;
 const BODY_SNIFF_MAX_CHARS = 4_096;
 const BODY_SNIFF_MAX_WAIT_MS = 2_000;
 const HEADER_VALUE_MAX_CHARS = 200;
+/** The log stops growing here; delete the file to start over. */
+const RATE_LIMIT_LOG_MAX_BYTES = 5 * 1024 * 1024;
+/** `RateLimit` itself carries the remaining count and reset time in the IETF form. */
+const RATE_LIMIT_HEADER = /^(?:x-)?rate-?limit(?:-(?:limit|remaining|reset|policy|retry-after))?$/;
+/** The partition key of a rate-limit value (quoted, `:base64:` or bare): it can identify the client. */
+const PARTITION_KEY = /;?\s*\bpk\s*=\s*(?:"(?:[^"\\]|\\.)*(?:"|$)|:[^:]*(?::|$)|[^;,]*)/gi;
 
 type BodyShape = "html" | "json" | "text";
 type BodyKind = BodyShape | `cloudflare_${BodyShape}` | "none";
@@ -57,8 +64,10 @@ async function sniffBody(response: Response): Promise<BodyKind> {
 async function appendPrivateLine(line: string): Promise<void> {
   const dir = getGlobalConfigDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const file = await open(join(dir, RATE_LIMIT_LOG_FILE_NAME), "a", 0o600);
+  const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
+  const file = await open(join(dir, RATE_LIMIT_LOG_FILE_NAME), flags, 0o600);
   try {
+    if ((await file.stat()).size >= RATE_LIMIT_LOG_MAX_BYTES) return;
     await file.chmod(0o600);
     await file.appendFile(line);
   } finally {
@@ -120,7 +129,7 @@ class RateLimitDiagnostics {
     // Windows end when the refused request was sent (and include it): that is
     // what the limiter saw, however long the answer took.
     const window = (seconds: number) => this.sent.filter(entry => entry.at <= request.at && request.at - entry.at < seconds * 1_000);
-    const header = (name: string) => response.headers.get(name)?.slice(0, HEADER_VALUE_MAX_CHARS) ?? null;
+    const header = (name: string) => response.headers.get(name)?.replace(PARTITION_KEY, "").slice(0, HEADER_VALUE_MAX_CHARS) ?? null;
     const entry = {
       time: new Date(request.at).toISOString(),
       method,
@@ -135,7 +144,7 @@ class RateLimitDiagnostics {
       cf_ray: header("cf-ray"),
       cf_mitigated: header("cf-mitigated"),
       server: header("server"),
-      ratelimit: Object.fromEntries([...response.headers.keys()].filter(name => name.includes("ratelimit")).map(name => [name, header(name)])),
+      ratelimit: Object.fromEntries([...response.headers.keys()].filter(name => RATE_LIMIT_HEADER.test(name)).map(name => [name, header(name)])),
     };
     const body_kind = await sniffBody(response);
     await appendPrivateLine(`${JSON.stringify({ ...entry, body_kind })}\n`);

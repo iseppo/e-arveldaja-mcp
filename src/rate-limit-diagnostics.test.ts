@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -176,6 +176,52 @@ describe("rate-limit diagnostics", () => {
       steps.push(await gap());
     }
     expect(steps).toEqual([[500, 500], [250, 250], [125, 125], normal]);
+  });
+
+  it("logs only the known rate-limit headers, without the partition key", async () => {
+    answer(() => refused("", {
+      RateLimit: '"default";r=0;t=30;pk="private;key,1"', "RateLimit-Policy": '"a";q=50;pk=:cHJpdmF0ZQ==:;w=10, "b";pk=private-ip;q=500',
+      "X-RateLimit-Limit": "50", "RateLimit-Remaining": "0", "X-RateLimit-Reset": "30", "X-Rate-Limit-Retry-After": "30",
+      "x-ratelimit-user": "private-user", "x-ratelimit-key": "private-key", "x-private-ratelimit-limit": "private",
+    }));
+    await run(new HttpClient(config).get("/clients"));
+    expect((await waitForLines(1))[0]!.ratelimit).toEqual({
+      ratelimit: '"default";r=0;t=30', "ratelimit-policy": '"a";q=50;w=10, "b";q=500',
+      "x-ratelimit-limit": "50", "ratelimit-remaining": "0", "x-ratelimit-reset": "30", "x-rate-limit-retry-after": "30",
+    });
+  });
+
+  /** Long enough for a (wrongly attempted) write to land. */
+  const settle = async () => {
+    vi.useRealTimers();
+    await new Promise(resolve => setTimeout(resolve, 100));
+  };
+
+  it.skipIf(process.platform === "win32")("does not write through a symlink", async () => {
+    mkdirSync(join(root, "config"));
+    const target = join(root, "target");
+    writeFileSync(target, "", { mode: 0o644 });
+    symlinkSync(target, logFile);
+    answer(refused);
+    await expect(run(new HttpClient(config).get("/clients"))).resolves.toEqual({});
+    await settle();
+    expect(statSync(target).size).toBe(0);
+  });
+
+  it("stops appending once the file has reached 5 MB", async () => {
+    const limit = 5 * 1024 * 1024;
+    mkdirSync(join(root, "config"));
+    writeFileSync(logFile, "");
+    truncateSync(logFile, limit - 1);
+    const client = new HttpClient(config);
+    answer(refused);
+    await run(client.get("/clients"));
+    await vi.waitFor(() => expect(statSync(logFile).size).toBeGreaterThan(limit));
+    const { size } = statSync(logFile);
+    answer(refused);
+    await run(client.get("/clients"));
+    await settle();
+    expect(statSync(logFile).size).toBe(size);
   });
 
   it("ignores a log write failure", async () => {

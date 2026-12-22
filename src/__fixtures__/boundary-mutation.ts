@@ -989,8 +989,8 @@ export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
 
 /** Every detected threshold that is not a registered constant boundary, by constant name. */
 export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
-  // size (54)
-  MAX_DOCUMENT_ENTRY_BYTES: "size", BODY_SNIFF_MAX_CHARS: "size",
+  // size (55)
+  MAX_DOCUMENT_ENTRY_BYTES: "size", BODY_SNIFF_MAX_CHARS: "size", RATE_LIMIT_LOG_MAX_BYTES: "size",
   ARIREGISTER_MAX_BYTES: "size", FAILURE_DETAIL_TEXT_MAX: "size", BINARY_RESPONSE_MAX_BYTES: "size", CACHE_MAX_ENTRIES: "size", CSV_MAX_SIZE_DEFAULT: "size",
   ECB_CACHE_MAX_ENTRIES: "size", ECB_MAX_BODY_BYTES: "size", EMTA_MAX_BODY_BYTES: "size", JOURNAL_TITLE_MAX_LENGTH: "size",
   LHV_PROVISIONAL_ROW_IDS_MAX: "size", LOST_VALUE_MAX_CROPS: "size", LOST_VALUE_MAX_PAGES: "size", LOST_VALUE_OCR_QUEUE_MAX: "size",
