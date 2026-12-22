@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { invoiceSeries } from "../../__fixtures__/invoice-series.js";
 import { parseSaleInvoiceItems } from "./shared.js";
 import { registerSaleInvoiceTools } from "./sale-invoices.js";
 
@@ -11,8 +12,8 @@ describe("live sales percentage-discount regression", () => {
     const create = vi.fn().mockResolvedValue({ created_object_id: 71 });
     const update = vi.fn().mockResolvedValue({ code: 200 });
     const api = {
-      saleInvoices: { create, update, get: vi.fn().mockResolvedValue({ id: 71, status: "PROJECT" }), invalidateListCache: vi.fn() },
-      readonly: { getAccounts: vi.fn().mockResolvedValue([]), getAccountDimensions: vi.fn().mockResolvedValue([]) },
+      saleInvoices: { create, update, listAll: vi.fn().mockResolvedValue([]), get: vi.fn().mockResolvedValue({ id: 71, status: "PROJECT" }), invalidateListCache: vi.fn() },
+      readonly: { getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]), getAccounts: vi.fn().mockResolvedValue([]), getAccountDimensions: vi.fn().mockResolvedValue([]) },
     };
     const server = { registerTool: vi.fn() };
     registerSaleInvoiceTools(server as never, api as never);

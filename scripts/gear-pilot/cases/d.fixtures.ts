@@ -195,6 +195,8 @@ export const BUILDERS: Record<string, CaseBuilder> = {
     const ledger = newDLedger([LHV_A], { vatNumber: "EE100000017", saleArticles: [{ id: 1, name_est: "Müük 24%", vat_rate: 24 }] });
     ledger.seedProduct({ id: 501, name: "Konsultatsioonitund", code: "KONS", sales_price: 100, net_price: 100, unit: "h", cl_sale_articles_id: 1, sale_accounts_id: 3000, price_currency: "EUR" });
     ledger.seedProduct({ id: 502, name: "Koolituspäev", code: "KOOL", sales_price: 800, net_price: 800, unit: "päev", cl_sale_articles_id: 1, sale_accounts_id: 3000, price_currency: "EUR" });
+    // The one default series: the server proposes the next number after 1003.
+    ledger.reference.series.push({ id: 1, is_active: true, is_default: true, number_prefix: "", number_start_value: 1001, term_days: 14 });
     ledger.seedSaleInvoice({ id: 7001, clients_id: CUSTOMER.id, number: "1003", date: "2026-11-30", net: 100, vat: 24 });
     ledger.saleInvoices.get(7001)!.items![0]!.products_id = 501;
     ledger.saleInvoices.get(7001)!.payment_status = "PAID";

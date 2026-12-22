@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { invoiceSeries } from "../__fixtures__/invoice-series.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -20,7 +21,7 @@ function setup() {
   const get = vi.fn().mockImplementation(async (id: number) => id === 321
     ? { ...first, ...create.mock.calls[0]![0], id, status: "PROJECT" } : first);
   const confirm = vi.fn().mockResolvedValue({});
-  const api = { saleInvoices: { listAll, get, create, confirm, invalidateListCache: vi.fn() } } as unknown as ApiContext;
+  const api = { readonly: { getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]) }, saleInvoices: { listAll, get, create, confirm, invalidateListCache: vi.fn() } } as unknown as ApiContext;
   const registerTool = vi.fn();
   const runtime = createTestRuntimeSafetyContext();
   registerRecurringInvoiceTools({ registerTool } as unknown as McpServer, api, runtime);

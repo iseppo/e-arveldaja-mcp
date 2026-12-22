@@ -56,9 +56,11 @@ export function saleTerms(body, stored = false) {
   const item = body?.items?.[0];
   return body?.clients_id === 82 && body.create_date === "2026-12-20" && body.journal_date === body.create_date &&
     body.term_days === 14 && (body.due_date === undefined || body.due_date === "2027-01-03") &&
+    // The next free number after the fixture's 1003. A create without a number is refused before the write.
+    (stored ? ["1004"] : ["", "1004"]).includes(field(body.number_suffix ?? "")) &&
     (body.receivable_accounts_id === undefined || body.receivable_accounts_id === 1210) &&
-    matchesOptions(body, ["clients_id","create_date","journal_date","term_days","items","deliveries","transactions","journals"],
-      stored ? {...saleOptions, id:9001, number:"9001", bank_ref_number:"90017"} : saleOptions) &&
+    matchesOptions(body, ["clients_id","create_date","journal_date","term_days","items","deliveries","transactions","journals","number_suffix"],
+      stored ? {...saleOptions, id:9001, number:"1004", bank_ref_number:"90017"} : saleOptions) &&
     [body.deliveries,body.transactions,body.journals].every(rows => rows == null || (Array.isArray(rows) && rows.length === 0)) &&
     Array.isArray(body.items) && body.items.length === 1 && item?.products_id === 501 &&
     ["", "Konsultatsioonitund"].includes(field(item.custom_title ?? "")) &&

@@ -7,7 +7,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Account, Journal, SaleInvoice, PurchaseInvoice, Transaction } from "../types/api.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
-import { booksCreditNoteAsSale } from "../sales/credit-note.js";
+import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { roundMoney, effectiveGross, eurGross, isSaleCreditNote } from "../money.js";
 import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
@@ -349,8 +349,8 @@ export interface MonthEndScan {
   partiallyPaidPayables: number;
   /** Unpaid confirmed sale credit notes: money owed TO the customer, left out of the receivables lists. */
   excludedCreditInvoices: number;
-  /** Confirmed through month-end with the stored type CREDIT_INVOICE: RIK booked them as ordinary sales. */
-  creditNotesBookedAsSales: number[];
+  /** Confirmed through month-end with a stored type RIK does not know (CREDIT_INVOICE): booked as ordinary sales. */
+  wrongTypeSales: number[];
 }
 
 export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
@@ -449,8 +449,8 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
     missingCreateDateCount,
     partiallyPaidReceivables,
     partiallyPaidPayables,
-    excludedCreditInvoices: openSalesAll.length - openSales.length,
-    creditNotesBookedAsSales: saleInvoices.filter(inv => !inv.is_deleted && inv.status === "CONFIRMED" && booksCreditNoteAsSale(inv)
+    excludedCreditInvoices: openSalesAll.filter(inv => isSaleCreditNote(inv) && !hasWrongSaleInvoiceType(inv)).length,
+    wrongTypeSales: saleInvoices.filter(inv => !inv.is_deleted && inv.status === "CONFIRMED" && hasWrongSaleInvoiceType(inv)
       && !(inv.journal_date > dateTo)).map(inv => inv.id!),
   };
 }
@@ -673,8 +673,8 @@ export function monthEndWarnings(scan: MonthEndScan, month: string, dateTo: stri
   if (scan.excludedCreditInvoices > 0) {
     warnings.push(`${scan.excludedCreditInvoices} unpaid credit invoice(s) excluded from the receivables lists — they are amounts owed to customers, not receivables.`);
   }
-  if (scan.creditNotesBookedAsSales.length > 0) {
-    warnings.push(`Credit note(s) booked the wrong way round, as an ordinary sale: sales invoice ID ${scan.creditNotesBookedAsSales.join(", ")}. Their stored type is CREDIT_INVOICE, which e-arveldaja does not treat as a credit note. Invalidate and delete each one and create it again as a credit note that names its original invoice (credit_sale_invoices_id).`);
+  if (scan.wrongTypeSales.length > 0) {
+    warnings.push(`Invoice(s) with a wrong type, booked as an ordinary sale: sales invoice ID ${scan.wrongTypeSales.join(", ")}. Their stored type is neither INVOICE nor CREDIT-INVOICE (for example CREDIT_INVOICE), so e-arveldaja booked them as sales. A credit note among them is booked the wrong way round: invalidate and delete it and create it again as a credit note that names its original invoice (credit_sale_invoices_id). If the year is closed or the VAT return is already filed, ask the accountant first.`);
   }
   const noEur = [
     ...scan.overdueReceivables, ...scan.overduePayables,

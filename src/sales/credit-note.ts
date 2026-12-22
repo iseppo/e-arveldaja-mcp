@@ -2,8 +2,9 @@ import { decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
 import { isSaleCreditNote, saleInvoiceTypeKey } from "../money.js";
 import { totalWithAbsoluteDiscount, type ApiContext } from "../tools/crud/shared.js";
 import type { SaleInvoice, SaleInvoiceItem } from "../types/api.js";
+import { hasInvoiceNumber, INVOICE_NUMBER_REQUIRED, invoiceNumberYearWarnings, nextInvoiceNumbers, type SaleInvoiceNumber } from "./invoice-number.js";
 
-// Rules for creating a sale credit note, live-verified 2026-12-22 (cent drafts):
+// Rules for creating a sale credit note, live-verified 2026-12-22 (cent drafts; also VAT, a discount and a part of the quantity):
 // RIK books only the type "CREDIT-INVOICE" with its original invoice and
 // negative lines as a credit note (C 1210 / D revenue). It stores the spelling
 // "CREDIT_INVOICE" verbatim and books it as an ordinary sale.
@@ -50,13 +51,22 @@ export function creditNoteLines(items: readonly SaleInvoiceItem[]): Refusal | { 
   return { ok: true, items: lines, net_price: net };
 }
 
+function numberFields(header: Readonly<Record<string, unknown>>): SaleInvoiceNumber {
+  return { ...(header.number_prefix != null ? { number_prefix: String(header.number_prefix) } : {}), number_suffix: String(header.number_suffix) };
+}
+
 /**
- * The type to send for a new sale invoice and, for a credit note, its checked lines and original.
- * Every create route calls this before its write.
+ * The type and number to send for a new sale invoice and, for a credit note, its checked lines and original.
+ * Every create route calls this before its write. `rows` is a fresh list of all sale invoices, read here when needed otherwise.
  */
 export async function resolveSaleInvoiceCreate(
-  api: ApiContext, header: Readonly<Record<string, unknown>>, items: SaleInvoiceItem[],
-): Promise<Refusal | { readonly ok: true; readonly sale_invoice_type: string; readonly items: SaleInvoiceItem[]; readonly credit?: SaleCreditNote }> {
+  api: ApiContext, header: Readonly<Record<string, unknown>>, items: SaleInvoiceItem[], rows?: readonly SaleInvoice[],
+): Promise<Refusal | {
+  readonly ok: true; readonly sale_invoice_type: string; readonly items: SaleInvoiceItem[]; readonly number: SaleInvoiceNumber;
+  /** The caller gave no number: `number` is the next free one. */
+  readonly proposed?: { readonly warnings: string[] };
+  readonly credit?: SaleCreditNote;
+}> {
   const given = header.sale_invoice_type;
   const originalGiven = header.credit_sale_invoices_id != null && header.credit_sale_invoices_id !== "";
   const omitted = given == null || (typeof given === "string" && given.trim() === "");
@@ -68,7 +78,17 @@ export async function resolveSaleInvoiceCreate(
     if (originalGiven) {
       return refuse("credit_note_type_conflict", `credit_sale_invoices_id is only for a credit note, but sale_invoice_type is INVOICE. For a credit note use sale_invoice_type ${SALE_CREDIT_NOTE_TYPE}; for an ordinary invoice leave out credit_sale_invoices_id.`);
     }
-    return { ok: true, sale_invoice_type: "INVOICE", items };
+    if (!hasInvoiceNumber(header)) {
+      if (!rows) {
+        api.saleInvoices.invalidateListCache();
+        rows = await api.saleInvoices.listAll();
+      }
+      const next = await nextInvoiceNumbers(api, rows, header.number_prefix);
+      if (!next.ok) return refuse(INVOICE_NUMBER_REQUIRED, next.error);
+      const number = { number_prefix: next.number_prefix, number_suffix: next.suffix(0) };
+      return { ok: true, sale_invoice_type: "INVOICE", items, number, proposed: { warnings: invoiceNumberYearWarnings(next.number_prefix, header.create_date) } };
+    }
+    return { ok: true, sale_invoice_type: "INVOICE", items, number: numberFields(header) };
   }
   if (!originalGiven) {
     return refuse("credit_note_original_required", "A credit note must name the invoice it credits: give credit_sale_invoices_id, the ID of the confirmed original sales invoice.");
@@ -103,8 +123,13 @@ export async function resolveSaleInvoiceCreate(
   if (problems.length > 0) {
     return refuse("credit_note_original_invalid", `Sales invoice ${originalId} cannot be credited: ${problems.join("; ")}. credit_sale_invoices_id must be a confirmed ordinary invoice of the same customer in the same currency.`);
   }
+  const numbered = hasInvoiceNumber(header) ? header : original as unknown as Readonly<Record<string, unknown>>;
+  if (!hasInvoiceNumber(numbered)) {
+    return refuse(INVOICE_NUMBER_REQUIRED, `Sales invoice ${originalId} has no number that the credit note could take. Give number_suffix.`);
+  }
   return {
-    ok: true, sale_invoice_type: SALE_CREDIT_NOTE_TYPE, items: lines.items,
+    // RIK stores the original's number + "K" whatever number is sent, but it refuses an empty one.
+    ok: true, sale_invoice_type: SALE_CREDIT_NOTE_TYPE, items: lines.items, number: numberFields(numbered),
     credit: {
       sale_invoice_type: SALE_CREDIT_NOTE_TYPE,
       credits_invoice_id: originalId,
@@ -137,17 +162,17 @@ export function creditNoteReadbackWarnings(credit: SaleCreditNote | undefined, s
     : [];
 }
 
-/** Why a draft must not be confirmed: RIK would book the stored spelling "CREDIT_INVOICE" as an ordinary sale. */
-export function creditNoteConfirmRefusal(invoice: Pick<SaleInvoice, "id" | "sale_invoice_type">): Refusal | undefined {
-  return booksCreditNoteAsSale(invoice)
+/** Why a draft must not be confirmed: RIK would book its stored type as an ordinary sale. */
+export function saleTypeConfirmRefusal(invoice: Pick<SaleInvoice, "id" | "sale_invoice_type">): Refusal | undefined {
+  return hasWrongSaleInvoiceType(invoice)
     ? { ok: false, category: "credit_note_books_as_sale",
-        error: `Draft ${invoice.id} has the type CREDIT_INVOICE, which e-arveldaja books as an ordinary sale, not as a credit note. Nothing was confirmed. Delete the draft and create the credit note again with credit_sale_invoices_id (the original invoice) and negative amounts.` }
+        error: `Draft ${invoice.id} has a type that is neither INVOICE nor ${SALE_CREDIT_NOTE_TYPE} (for example CREDIT_INVOICE). e-arveldaja books it as an ordinary sale, not as a credit note. Nothing was confirmed. Delete the draft and create it again: a credit note with credit_sale_invoices_id (the original invoice) and negative amounts, an ordinary invoice with type INVOICE.` }
     : undefined;
 }
 
-/** Stored with the underscore spelling: RIK books it as a sale. */
-export function booksCreditNoteAsSale(invoice: { sale_invoice_type?: string | null }): boolean {
-  return invoice.sale_invoice_type?.trim().toUpperCase() === "CREDIT_INVOICE";
+/** Any stored type but INVOICE and CREDIT-INVOICE: RIK stores it verbatim and books a sale. Earlier versions accepted any text. */
+export function hasWrongSaleInvoiceType(invoice: { sale_invoice_type?: string | null }): boolean {
+  return !["", "INVOICE", SALE_CREDIT_NOTE_TYPE].includes(invoice.sale_invoice_type?.trim().toUpperCase() ?? "");
 }
 
 /**
@@ -159,7 +184,8 @@ export function checkSaleCreditUpdate(
 ): Refusal | { readonly ok: true; readonly items?: SaleInvoiceItem[] } {
   const credit = current.sale_invoice_type === SALE_CREDIT_NOTE_TYPE;
   const fixed = ["sale_invoice_type", "credit_sale_invoices_id", ...(credit ? ["clients_id", "cl_currencies_id"] : [])];
-  const stored = current as unknown as Record<string, unknown>;
+  // A missing stored type is an ordinary invoice.
+  const stored: Record<string, unknown> = { ...current, sale_invoice_type: current.sale_invoice_type || "INVOICE" };
   const changed = fixed.filter(field => Object.hasOwn(data, field) && String(data[field] ?? "") !== String(stored[field] ?? ""));
   if (changed.length > 0) {
     return refuse("credit_note_fields_immutable", `${changed.join(", ")} cannot be changed on a ${credit ? "credit note" : "sales invoice"} draft. Delete the draft and create it again${credit ? "" : "; a credit note needs credit_sale_invoices_id and negative amounts"}.`);

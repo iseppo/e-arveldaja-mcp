@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { invoiceSeries } from '../__fixtures__/invoice-series.js';
 import { registerManageSaleInvoiceTool } from './manage-sale-invoice.ts';
 import { SaleInvoicesApi } from '../api/sale-invoices.api.ts';
 import { HttpError } from '../http-client.ts';
@@ -21,7 +22,7 @@ async function salesFixture(failureMode: string, responseId?: unknown, existing 
   const product={id:9,name:'Consulting service',code:'CONSULT',cl_sale_articles_id:7,sale_accounts_id:3100,sales_price:100,unit:'h',is_deleted:false};
   const post = vi.fn(async (_path:string, body: any) => {
    expect(_path).toBe('/sale_invoices');
-   expect(body).toMatchObject({sale_invoice_type:'INVOICE',cl_templates_id:1,cl_currencies_id:'EUR',cl_countries_id:'EST',receivable_accounts_id:1210,number_prefix:'ARV',number_suffix:'',create_date:'2026-10-18',journal_date:'2026-10-18',term_days:14,net_price:100,vat20_price:24,gross_price:124,base_net_price:100,base_vat20_price:24,base_gross_price:124});
+   expect(body).toMatchObject({sale_invoice_type:'INVOICE',cl_templates_id:1,cl_currencies_id:'EUR',cl_countries_id:'EST',receivable_accounts_id:1210,number_prefix:'ARV',number_suffix:'7',create_date:'2026-10-18',journal_date:'2026-10-18',term_days:14,net_price:100,vat20_price:24,gross_price:124,base_net_price:100,base_vat20_price:24,base_gross_price:124});
    expect(body.client).toBeUndefined();
    expect(body.items).toEqual([{products_id:product.id,cl_sale_articles_id:article.id,sale_accounts_id:article.accounts_id,vat_accounts_id:article.vat_accounts_id,vat_rate:article.vat_rate,custom_title:'Consulting service',amount:1,unit:'h',unit_net_price:100,total_net_price:100,base_total_net_price:100,vat_amount:24,discount_percent:0,discount_amount:0}]);
    expect(body.items[0].amount*body.items[0].unit_net_price).toBe(body.net_price);
@@ -43,7 +44,7 @@ async function salesFixture(failureMode: string, responseId?: unknown, existing 
   const deactivate = vi.fn(async (id:number)=>{clients.find(c=>c.id===id).is_deleted=true;return {};});
   const api:any = {
    saleInvoices:new SaleInvoicesApi(http),
-   readonly:{getAccounts:async()=>accounts, getAccountDimensions:async()=>[],getSaleArticles:async()=>[article], getVatInfo:async()=>({vat_number:'EE123456789',tax_refnumber:'12345678'}),getInvoiceInfo:async()=>({invoice_company_name:'Seller OÜ'})},
+   readonly:{getInvoiceSeries:async()=>[invoiceSeries()],getAccounts:async()=>accounts, getAccountDimensions:async()=>[],getSaleArticles:async()=>[article], getVatInfo:async()=>({vat_number:'EE123456789',tax_refnumber:'12345678'}),getInvoiceInfo:async()=>({invoice_company_name:'Seller OÜ'})},
    products:{get:async(id:number)=>id===product.id?product:undefined},
    clients:{invalidateListCache:vi.fn(),listAll:async()=>clients.map(c=>({...c})),create:async(body:any)=>{const id=77+clients.length;clients.push({id,...body,is_deleted:false});return {created_object_id:id};},get:async(id:number)=>clients.find(c=>c.id===id),deactivate},
   };
@@ -52,7 +53,7 @@ async function salesFixture(failureMode: string, responseId?: unknown, existing 
   registerManageSaleInvoiceTool(server,api,runtime);
   const handler=server.registerTool.mock.calls.find((c:any)=>c[0]==='manage_sale_invoice')[2];
   const parse=(r:any)=>parseMcpResponse(r.content[0].text) as any;
-  const payload={client:{name:'New Buyer OÜ',reg_code:'17133416',country:'EST'},sale_invoice_type:'INVOICE',cl_templates_id:1,cl_countries_id:'EST',cl_currencies_id:'EUR',receivable_accounts_id:1210,number_prefix:'ARV',number_suffix:'',term_days:14,show_client_balance:false,create_date:'2026-10-18',journal_date:'2026-10-18',net_price:100,vat20_price:24,gross_price:124,base_net_price:100,base_vat20_price:24,base_gross_price:124,items:[{products_id:9,cl_sale_articles_id:7,sale_accounts_id:3100,vat_accounts_id:2510,vat_rate:24,custom_title:'Consulting service',amount:1,unit:'h',unit_net_price:100,total_net_price:100,base_total_net_price:100,vat_amount:24,discount_percent:0,discount_amount:0}]};
+  const payload={client:{name:'New Buyer OÜ',reg_code:'17133416',country:'EST'},sale_invoice_type:'INVOICE',cl_templates_id:1,cl_countries_id:'EST',cl_currencies_id:'EUR',receivable_accounts_id:1210,number_prefix:'ARV',number_suffix:'7',term_days:14,show_client_balance:false,create_date:'2026-10-18',journal_date:'2026-10-18',net_price:100,vat20_price:24,gross_price:124,base_net_price:100,base_vat20_price:24,base_gross_price:124,items:[{products_id:9,cl_sale_articles_id:7,sale_accounts_id:3100,vat_accounts_id:2510,vat_rate:24,custom_title:'Consulting service',amount:1,unit:'h',unit_net_price:100,total_net_price:100,base_total_net_price:100,vat_amount:24,discount_percent:0,discount_amount:0}]};
   return {handler,parse,payload,post,http,committed,clients,deactivate,runtime,api};
 }
 

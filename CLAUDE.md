@@ -428,14 +428,24 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
 - **System-generated sale invoice PDF**: `GET /sale_invoices/{id}/pdf_system` (tool `get_sale_invoice_document`)
 - **System-generated sale invoice e-invoice XML**: `GET /sale_invoices/{id}/xml` (tool `get_sale_invoice_xml`) — the structured machine-readable e-arve, distinct from the human-readable PDF
 
+### Sale invoice numbers (live 2026-12-22)
+- RIK does not number sale invoices: `number_suffix` empty, null or missing gives 409 ("Please fill required field number_suffix").
+  The number is `number_prefix` + `number_suffix`; without a prefix it has none, whatever the default series is. An exact
+  duplicate gives 409; `031` is not a duplicate of `31`.
+- `nextInvoiceNumbers` (`src/sales/invoice-number.ts`) is the one place that proposes a number, for both create routes and recurring
+  copies: given prefix or the one active default series, highest numeric suffix + 1 from a fresh list, no gap filling. It is computed under
+  the sale-create lock, bound into the plan (`plan_drift`, never a silent renumber) and stored in the recovery marker.
+
 ### Sale credit notes (live 2026-12-22)
 - Only `sale_invoice_type: "CREDIT-INVOICE"` + `credit_sale_invoices_id` (a CONFIRMED original) with lines `amount` < 0,
-  `unit_net_price` >= 0 and a negative `total_net_price` is a credit note. Confirming books C 1210 / D revenue, sets the number
-  to `<original number>K` (the sent `number_suffix` is not kept) and `PAID` on both, and fills `credit_invoices` on the original.
+  `unit_net_price` >= 0 and a negative `total_net_price` is a credit note. The draft already gets the number
+  `<original number>K`, whatever number is sent (but an empty one is refused, so we send the original's). Confirming books
+  C 1210 / D revenue / D VAT and sets the note `PAID`, the original `PAID` or, for a part, `PARTIALLY_PAID`. The original's
+  `credit_invoices` lists drafts too. A discounted line has a negative `discount_amount`.
+- RIK refuses (409) an item that is not on the original, a quantity or line value above it, and notes that together (drafts included) exceed it.
 - `"CREDIT_INVOICE"` is stored verbatim and booked as an ordinary sale (D 1210 / C revenue); with an original it gives 500.
-- Both create routes go through `resolveSaleInvoiceCreate` (`src/sales/credit-note.ts`): type spelling, original and line signs
-  are checked before the write; a stored `CREDIT_INVOICE` draft is not confirmed.
-- Not verified live: credit notes with VAT, with discounts, or for a part of the original quantity.
+- Both create routes go through `resolveSaleInvoiceCreate` (`src/sales/credit-note.ts`): type spelling, original, line signs and number
+  are settled before the write; a draft stored with another type than `INVOICE`/`CREDIT-INVOICE` is not confirmed.
 
 ### Transaction registration
 - Body is a **top-level JSON array** of `TransactionsDistribution` objects (not wrapped in `{items: [...]}`)

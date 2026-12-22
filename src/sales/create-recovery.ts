@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { getGlobalConfigDir } from "../config.js";
 import { withOwnedFileLock } from "../file-lock.js";
 import { saleInvoiceTypeKey } from "../money.js";
+import { saleInvoiceNumber } from "../banking/reconciliation/document-reference.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord } from "../plan-store.js";
@@ -29,6 +30,8 @@ export interface SaleCreateIntent {
   readonly invoicePayload: PlanRecord;
   readonly inlineIdentity?: PlanRecord;
   readonly clientsId?: number;
+  /** The number that was sent, unless RIK changes it (credit note: original's number + K). */
+  readonly number?: string;
 }
 export interface SaleCreateReservation { readonly token: string }
 export interface SaleCreateRecoveryMarker {
@@ -90,6 +93,7 @@ function lineDigest(row: Record<string, unknown>, keys: readonly string[]) {
 /** The owner selects the ID. Compare the supplied economic content independently. */
 export function matchesSaleEvidence(intent: SaleCreateIntent, detail: SaleInvoice): boolean {
   const lines = intent.lineEvidence;
+  if (intent.number !== undefined && saleInvoiceNumber(detail) !== intent.number) return false;
   return !!lines?.length && lines.length === detail.items?.length && lines.every(({ keys, digest }, i) =>
     keys.includes("products_id") && keys.includes("amount") && keys.includes("custom_title") &&
     (keys.includes("unit_net_price") || keys.includes("total_net_price")) &&

@@ -136,6 +136,8 @@ function validPlan(p, c, id, ctx) {
       const projection = s.projection;
       return Array.isArray(body?.items) && Array.isArray(projection?.proposed?.items) &&
         same(effectiveSale(payload(p.args.payload)), body) && s.action === "create" &&
+        // Without a number in the request, the preview shows the proposed one.
+        (body.number_suffix !== "" || field(projection.invoice_number?.number) === "1004") &&
         Object.entries(projection).every(([key,value]) => !key.startsWith("bound_") || key === "bound_fields" ||
           // Items sent as a JSON string are echoed in that form.
           (key === "bound_items" ? same(effectiveSale({ items:field(value) }).items, body.items) : field(value) === body[key.slice(6)])) &&
@@ -206,7 +208,8 @@ function targetMatches(id, c, event) {
     return sourceLine(body?.items) && item?.purchase_accounts_id === 5110 &&
       item.total_net_price === 100 && Number(item.vat_rate_dropdown) === 24 && item.vat_accounts_id === 1510;
   }
-  if (id === "S01") return Object.entries(effectiveSale(payload(c.args.payload))).every(([k,v]) => same(body[k],v));
+  if (id === "S01") return Object.entries(effectiveSale(payload(c.args.payload))).every(([k,v]) => same(body[k],v) ||
+    (k === "number_suffix" && v === "" && body[k] === "1004"));
   if (id === "N01") return same(body, payload(c.args.data));
   return true;
 }

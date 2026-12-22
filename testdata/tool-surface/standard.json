@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 195600,
-    "descriptionsBytes": 30701,
-    "inputSchemasBytes": 133309,
+    "toolsListBytes": 195966,
+    "descriptionsBytes": 30774,
+    "inputSchemasBytes": 133602,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -1919,8 +1919,12 @@
             "description": "Internal notes",
             "type": "string"
           },
+          "number_prefix": {
+            "description": "Invoice number prefix, for example 2026_. If you give number_suffix without it, the number has no prefix",
+            "type": "string"
+          },
           "number_suffix": {
-            "description": "Invoice number suffix (omit or empty string for auto-assign from invoice series)",
+            "description": "Invoice number after the prefix. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K",
             "type": "string"
           },
           "sale_invoice_type": {
@@ -4380,7 +4384,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Clone previous-month confirmed sale invoices. dry_run=true (default) previews the exact batch and returns a single-use plan_handle. After owner approval, execute with dry_run=false, that handle and unchanged arguments. Changed source invoices or batch require a fresh preview. Default creates DRAFTs; auto_confirm=true immediately registers them. Invoice numbers are auto-assigned.",
+      "description": "Clone previous-month confirmed sale invoices. dry_run=true (default) previews the exact batch and returns a single-use plan_handle. After owner approval, execute with dry_run=false, that handle and unchanged arguments. Changed source invoices or batch require a fresh preview. Default creates DRAFTs; auto_confirm=true immediately registers them. Each copy gets the next free number of the default invoice series; the preview shows it as proposed_number.",
       "execution": {
         "taskSupport": "forbidden"
       },

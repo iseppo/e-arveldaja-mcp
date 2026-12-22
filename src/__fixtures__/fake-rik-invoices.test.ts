@@ -145,8 +145,9 @@ describe("OpenAPI SaleInvoices, SaleInvoicesDeliveryRequest and ApiFile", () => 
   it("books only CREDIT-INVOICE with its original as a credit note and CREDIT_INVOICE as an ordinary sale", async () => {
     const { api, client, journals } = fixture();
     const products_id = (await client.post<ApiResponse>("/products", { name: "Synthetic service", code: "S1", cl_sale_articles_id: 1 })).created_object_id!;
+    let next = 31;
     const sale = (sale_invoice_type: string, amount: number, more: object = {}) => api.saleInvoices.create({ ...header, sale_invoice_type,
-      cl_templates_id: 1, cl_countries_id: "EST", number_suffix: "", show_client_balance: false,
+      cl_templates_id: 1, cl_countries_id: "EST", number_suffix: String(next++), show_client_balance: false,
       items: [{ products_id, amount, unit_net_price: 10, custom_title: "Service" }], ...more }).then(result => result.created_object_id!);
     const postings = async (id: number) => journals.get((await api.saleInvoices.get(id)).journals![0]!)!.postings;
 
@@ -165,21 +166,41 @@ describe("OpenAPI SaleInvoices, SaleInvoicesDeliveryRequest and ApiFile", () => 
     await expect(sale("CREDIT_INVOICE", 1, credits)).rejects.toMatchObject({ cause: { status: 500 } });
 
     const note = await sale("CREDIT-INVOICE", -1, { ...credits, number_suffix: "38" });
-    expect(await api.saleInvoices.get(note)).toMatchObject({ sale_invoice_type: "CREDIT-INVOICE", gross_price: -10, number: "38" });
+    expect(await api.saleInvoices.get(note)).toMatchObject({ sale_invoice_type: "CREDIT-INVOICE", gross_price: -10, number: "33K" });
+    expect(await api.saleInvoices.get(original)).toMatchObject({ number: "33", credit_invoices: [note], payment_status: "" });
+    await expect(sale("CREDIT-INVOICE", -1, credits)).rejects.toMatchObject({ status: 409, upstream_detail: expect.stringContaining("The total of credit invoices") });
     await api.saleInvoices.confirm(note);
-    const { number } = await api.saleInvoices.get(original);
-    expect(await api.saleInvoices.get(note)).toMatchObject({ number: `${number}K`, payment_status: "PAID" });
+    expect(await api.saleInvoices.get(note)).toMatchObject({ number: "33K", payment_status: "PAID" });
     expect(await api.saleInvoices.get(original)).toMatchObject({ credit_invoices: [note], payment_status: "PAID" });
     expect(await postings(note)).toMatchObject([{ type: "D", accounts_id: 3100, amount: 10 }, { type: "C", accounts_id: 1210, amount: 10 }]);
     await api.saleInvoices.invalidate(note);
-    expect(await api.saleInvoices.get(original)).toMatchObject({ credit_invoices: [] });
+    await api.saleInvoices.delete(note);
+    expect(await api.saleInvoices.get(original)).toMatchObject({ credit_invoices: [], payment_status: "" });
+    const part = await sale("INVOICE", 3);
+    await api.saleInvoices.confirm(part);
+    await expect(sale("CREDIT-INVOICE", -5, { credit_sale_invoices_id: part })).rejects.toMatchObject(conflict);
+    await api.saleInvoices.confirm(await sale("CREDIT-INVOICE", -1, { credit_sale_invoices_id: part }));
+    expect(await api.saleInvoices.get(part)).toMatchObject({ payment_status: "PARTIALLY_PAID" });
+  });
+
+  // Live 2026-12-22: RIK does not number invoices, and refuses an exact duplicate ("031" is not "31").
+  it("refuses a sale invoice without a number or with a used one", async () => {
+    const { api, client } = fixture();
+    const products_id = (await client.post<ApiResponse>("/products", { name: "Synthetic service", code: "S1", cl_sale_articles_id: 1 })).created_object_id!;
+    const sale = (number_suffix: string | undefined) => api.saleInvoices.create({ ...header, sale_invoice_type: "INVOICE", cl_templates_id: 1, cl_countries_id: "EST",
+      number_prefix: "2026_", number_suffix, show_client_balance: false, items: [{ products_id, amount: 1, unit_net_price: 10, custom_title: "Service" }] });
+    for (const empty of ["", undefined]) await expect(sale(empty)).rejects.toMatchObject({ status: 409, upstream_detail: expect.stringContaining("number_suffix") });
+    const id = (await sale("31")).created_object_id!;
+    expect(await api.saleInvoices.get(id)).toMatchObject({ number: "2026_31", number_prefix: "2026_", number_suffix: "31" });
+    await expect(sale("31")).rejects.toMatchObject(conflict);
+    await expect(sale("031")).resolves.toBeDefined();
   });
 
   it("derives sales lines and number, limits system files to registered invoices, records offline deliveries", async () => {
     const { api, client, journals } = fixture();
     const product = await client.post<ApiResponse>("/products", { name: "Synthetic service", code: "S1", cl_sale_articles_id: 1 });
     const sale = { ...header, sale_invoice_type: "INVOICE", cl_templates_id: 1, cl_countries_id: "EST",
-      number_prefix: "SALE-", number_suffix: "", show_client_balance: false, items: [{
+      number_prefix: "SALE-", number_suffix: "1", show_client_balance: false, items: [{
         products_id: product.created_object_id!, amount: 2, unit_net_price: 12, custom_title: "Service", discount_amount: 4 }] };
     const { saleInvoices } = api;
     const id = (await saleInvoices.create(sale)).created_object_id!;

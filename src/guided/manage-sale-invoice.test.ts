@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { invoiceSeries } from "../__fixtures__/invoice-series.js";
 import { executeNextStep, registerManageSaleInvoiceTool, type ManageSaleInvoiceExecutePayload } from "./manage-sale-invoice.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
@@ -28,6 +29,7 @@ function makeApi(over: Record<string, unknown> = {}, clientsApi: Record<string, 
       getAccountDimensions: vi.fn().mockResolvedValue([]),
       getVatInfo: vi.fn().mockResolvedValue({}),
       getInvoiceInfo: vi.fn().mockResolvedValue({}),
+      getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]),
     },
     clients: {
       invalidateListCache: vi.fn(),

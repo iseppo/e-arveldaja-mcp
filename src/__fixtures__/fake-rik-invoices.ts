@@ -55,6 +55,7 @@ export class FakeInvoices {
       const id = this.nextId;
       const draft = this.draft(id, purchase, body, method, path);
       records.set(id, draft);
+      if (!purchase) this.refreshCredited(draft);
       this.nextId++;
       return success(id);
     }
@@ -73,15 +74,13 @@ export class FakeInvoices {
         if (journal) journal.is_deleted = true;
       }
       Object.assign(invoice, { status: "PROJECT", journals: [], payment_status: "" });
-      const original = this.sales.get(Number(invoice.credit_sale_invoices_id));
-      if (original) {
-        Object.assign(original, { payment_status: "", credit_invoices: (original.credit_invoices as number[]).filter(creditId => creditId !== id) });
-      }
+      if (!purchase) this.refreshCredited(invoice);
     } else if (action) {
       return this.saleAction(invoice, action, method, path, body);
     } else if (invoice.status === "PROJECT") {
       if (method === "DELETE") records.delete(id);
       else records.set(id, this.draft(id, purchase, body, method, path, invoice));
+      if (!purchase) this.refreshCredited(invoice);
     } else {
       const allowed = purchase ? ["notes"] : ["notes", "invoice_info", "payment_description", "additional_info_content"];
       const { items, ...fields } = body;
@@ -109,7 +108,8 @@ export class FakeInvoices {
     const required = purchase ? ["client_name", "number"] :
       ["sale_invoice_type", "cl_templates_id", "cl_countries_id", "number_suffix", "show_client_balance"];
     for (const field of [...required, "create_date", "journal_date", "term_days", "cl_currencies_id"]) {
-      if (row[field] == null || (row[field] === "" && field !== "number_suffix")) throw conflict(method, path, field + " is missing.");
+      if (row[field] == null || row[field] === "") throw conflict(method, path, field === "number_suffix"
+        ? "Please fill required field ’#(tls_object_sale_invoices)# - #(tls_object_number_suffix)#’." : field + " is missing.");
     }
     if (!Number.isInteger(row.term_days) || Number(row.term_days) > 9999 ||
         typeof row.cl_currencies_id !== "string" || row.cl_currencies_id.length !== 3 ||
@@ -139,16 +139,12 @@ export class FakeInvoices {
       row.gross_price ??= 0;
       row.base_vat_price = rate === 1 || !prior ? Number(row.vat_price) : money(money(Number(row.gross_price) / rate) - money(net / rate));
     } else {
-      const series = this.ledger.reference.series.find(series => series.is_active && series.is_default);
-      row.number_prefix ??= series?.number_prefix ?? "";
-      if (!row.number_suffix) {
-        let suffix = series?.number_start_value ?? 1;
-        const used = new Set([...this.sales.values()].map(sale => sale.number));
-        if (!Number.isSafeInteger(suffix + used.size)) throw conflict(method, path, "Invalid invoice series.");
-        while (used.has(String(row.number_prefix) + suffix)) suffix++;
-        row.number_suffix = String(suffix);
-      }
+      row.number_prefix ??= "";
       row.number = String(row.number_prefix) + row.number_suffix;
+      // A credit note gets its number from the original below.
+      if (row.sale_invoice_type !== "CREDIT-INVOICE" && [...this.sales.values()].some(sale => sale.id !== id && sale.number === row.number)) {
+        throw conflict(method, path, "Invoice number is already used.");
+      }
       this.checkCreditNote(row, items, method, path);
       if (data.client_name == null && prior?.clients_id !== row.clients_id) row.client_name = client.name;
       row.gross_price = money(net + sum(items, "vat_amount"));
@@ -176,7 +172,15 @@ export class FakeInvoices {
     const lines = original?.status === "CONFIRMED" ? original.items as Row[] : [];
     const foreign = items.find(item => !lines.some(line => line.products_id === item.products_id && line.custom_title === item.custom_title));
     if (foreign) throw conflict(method, path, `The item (${foreign.custom_title}) added to credit invoice is not on the initial invoice.`);
+    row.number = `${String(original!.number)}K`;
     if (items.some(item => Number(item.amount) >= 0 || Number(item.total_net_price) > 0)) throw conflict(method, path, "Invalid credit invoice item.");
+    // Neither a line nor all notes together, drafts included, may exceed the original.
+    const others = this.creditNotesOf(original!).filter(note => note.id !== row.id);
+    if (items.some(item => lines.every(line => line.products_id !== item.products_id || line.custom_title !== item.custom_title ||
+          Number(line.amount) < -Number(item.amount) || Number(line.total_net_price) < -Number(item.total_net_price))) ||
+        money(sum(others, "net_price") + sum(items, "total_net_price")) < -Number(original!.net_price)) {
+      throw conflict(method, path, "The total of credit invoices cannot be more than the initial invoice sum.");
+    }
   }
 
   private line(input: Row, id: number, purchase: boolean, rate: number, method: Method, path: string): Row {
@@ -276,12 +280,24 @@ export class FakeInvoices {
     const prefix = invoice.paid_in_cash ? "cash" : purchase ? "liability" : "receivable";
     Object.assign(invoice, { journals: [id], status: "CONFIRMED", payment_status: invoice.paid_in_cash ? "PAID" : "",
       [prefix + "_accounts_id"]: counter.accountId, [prefix + "_accounts_dimensions_id"]: counter.dimensionId });
-    // A credit note takes the original's number plus "K" and settles both invoices.
-    const original = invoice.sale_invoice_type === "CREDIT-INVOICE" && this.sales.get(Number(invoice.credit_sale_invoices_id));
-    if (original) {
-      Object.assign(invoice, { number: `${String(original.number)}K`, payment_status: "PAID" });
-      Object.assign(original, { payment_status: "PAID", credit_invoices: [...original.credit_invoices as number[], invoice.id] });
+    if (!purchase && invoice.sale_invoice_type === "CREDIT-INVOICE") {
+      invoice.payment_status = "PAID";
+      this.refreshCredited(invoice);
     }
+  }
+
+  /** The credited original lists every note, drafts too, and is paid by the registered ones. */
+  private refreshCredited(note: Row): void {
+    const original = this.sales.get(Number(note.credit_sale_invoices_id));
+    if (!original) return;
+    const notes = this.creditNotesOf(original);
+    const credited = -sum(notes.filter(row => row.status === "CONFIRMED"), "gross_price");
+    Object.assign(original, { credit_invoices: notes.map(row => row.id),
+      payment_status: credited === 0 ? "" : credited < Number(original.gross_price) ? "PARTIALLY_PAID" : "PAID" });
+  }
+
+  private creditNotesOf(original: Row): Row[] {
+    return [...this.sales.values()].filter(row => row.credit_sale_invoices_id === original.id);
   }
 
   private saleAction(invoice: Row, action: string, method: Method, path: string, body: Row) {

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { invoiceSeries } from "../__fixtures__/invoice-series.js";
 import { z } from "zod";
 import { computeRecurringClone, registerRecurringInvoiceTools, type RecurringInvoicePayload } from "./recurring-invoices.js";
 import { canonicalBusinessText } from "../mcp-json.js";
@@ -56,6 +57,7 @@ function setupRecurringTool(options: {
   const server = { registerTool: vi.fn() } as any;
   const fullInvoice = buildSaleInvoice();
   const api = {
+    readonly: { getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]) },
     saleInvoices: {
       invalidateListCache: vi.fn(),
       listAll: vi.fn().mockResolvedValue(options.listAllInvoices ?? [fullInvoice]),
@@ -231,7 +233,7 @@ describe("recurring invoices tool", () => {
     })).content[0]!.text);
 
     expect(api.saleInvoices.create).not.toHaveBeenCalled();
-    expect(api.saleInvoices.invalidateListCache).toHaveBeenCalledTimes(3);
+    expect(api.saleInvoices.invalidateListCache).toHaveBeenCalledTimes(4);
     expect(payload.results).toEqual([expect.objectContaining({ status: "skipped_existing", existing_id: 98 })]);
   });
 
@@ -510,6 +512,7 @@ describe("recurring invoices tool", () => {
     const a = buildSaleInvoice();
     const b = buildSaleInvoice({ id: 2, number: "SI-2" });
     const coreApi = {
+      readonly: { getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]) },
       saleInvoices: {
         invalidateListCache: vi.fn(),
         listAll: vi.fn().mockResolvedValue([a, b]),
@@ -592,6 +595,7 @@ describe("recurring invoices tool", () => {
     const toolPayload = parseMcpResponse(toolResult.content[0]!.text) as Record<string, unknown>;
 
     const coreApi = {
+      readonly: { getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]) },
       saleInvoices: {
         invalidateListCache: vi.fn(),
         listAll: vi.fn().mockResolvedValue([buildSaleInvoice()]),

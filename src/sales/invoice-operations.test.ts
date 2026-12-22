@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { invoiceSeries } from "../__fixtures__/invoice-series.js";
 import { createSaleInvoiceOperations } from "./invoice-operations.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -35,6 +36,7 @@ function makeApi(
       getAccountDimensions: vi.fn().mockResolvedValue([]),
       getVatInfo: vi.fn().mockResolvedValue({}),
       getInvoiceInfo: vi.fn().mockResolvedValue({}),
+      getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]),
       ...readonlyApi,
     },
     clients: {

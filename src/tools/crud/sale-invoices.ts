@@ -1,11 +1,13 @@
-import { saleLedgerScope, saleCreateRecoveryFor, saleCreateIntent, postSaleWithRecovery } from "../../sales/create-recovery.js";
+import { saleLedgerScope, saleCreateRecoveryFor, saleCreateIntent, postSaleWithRecovery, type SaleCreateRecoverySession } from "../../sales/create-recovery.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import type { CreateSaleInvoiceRequest } from "../../types/mutations.js";
 import type { PlanRecord } from "../../plan-store.js";
 import { withSaleInvoiceLock } from "../../sales/invoice-lock.js";
 import { WriteRefusedBeforeSendError } from "../../mutation-outcome.js";
 import { beginSaleEdit, captureSaleReview, isSaleDraft } from "../../sales/invoice-review.js";
-import { checkSaleCreditUpdate, creditNoteConfirmRefusal, creditNoteReadbackWarnings, earlierCreditNoteWarnings, resolveSaleInvoiceCreate } from "../../sales/credit-note.js";
+import { checkSaleCreditUpdate, saleTypeConfirmRefusal, creditNoteReadbackWarnings, earlierCreditNoteWarnings, resolveSaleInvoiceCreate } from "../../sales/credit-note.js";
+import { invoiceNumberReadbackWarnings } from "../../sales/invoice-number.js";
+import { saleInvoiceNumber } from "../../banking/reconciliation/document-reference.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../../mcp-compat.js";
@@ -84,6 +86,9 @@ export interface SaleInvoiceWritePayload {
   id?: number;
   message: string;
   warnings?: string[];
+  /** create: the invoice number, and whether it was proposed here. */
+  number?: string;
+  number_proposed?: boolean;
   /** create / update only. */
   vat_check?: SaleInvoiceVatCheck;
   /** update / confirm: present only when the reference changed. */
@@ -267,7 +272,8 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
   registerTool(server, "create_sale_invoice", "Create a sales invoice", {
     clients_id: coerceId.describe("Buyer client ID"),
     cl_templates_id: coerceId.describe("Invoice template ID"),
-    number_suffix: z.string().optional().describe("Invoice number suffix (omit or empty string for auto-assign from invoice series)"),
+    number_prefix: z.string().optional().describe("Invoice number prefix, for example 2026_. If you give number_suffix without it, the number has no prefix"),
+    number_suffix: z.string().optional().describe("Invoice number after the prefix. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K"),
     create_date: isoDateString("Invoice date (YYYY-MM-DD)"),
     journal_date: isoDateString("Turnover date (YYYY-MM-DD)"),
     term_days: z.number().describe("Payment term in days"),
@@ -306,23 +312,28 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
     if (dimErrors.length > 0) {
       return toolError({ error: "Account validation failed", details: dimErrors });
     }
-    const kind = await resolveSaleInvoiceCreate(api, params, items);
-    if (!kind.ok) return toolError({ category: kind.category, error: kind.error, mutation_occurred: false });
-    const payload: CreateSaleInvoiceRequest = {
-      ...params,
-      number_suffix: params.number_suffix ?? "",
-      cl_currencies_id: params.cl_currencies_id ?? "EUR",
-      cl_countries_id: params.cl_countries_id ?? "EST",
-      sale_invoice_type: kind.sale_invoice_type,
-      show_client_balance: params.show_client_balance ?? false,
-      notes: tagNotes(params.notes),
-      items: kind.items,
-    };
-    const intent = { ...saleCreateIntent(payload as unknown as PlanRecord), standalone: true };
-    const posted = runtime ? await saleCreateRecoveryFor(runtime).withLock(await saleLedgerScope(runtime, api), async session => {
+    // Under the recovery lock, so that two creates never take the same proposed number.
+    const create = async (session?: SaleCreateRecoverySession) => {
       api.saleInvoices.invalidateListCache();
-      return postSaleWithRecovery(api, payload, intent, await api.saleInvoices.listAll(), session);
-    }) : { result: await api.saleInvoices.create(payload) };
+      const rows = await api.saleInvoices.listAll();
+      const kind = await resolveSaleInvoiceCreate(api, params, items, rows);
+      if (!kind.ok) return { refused: kind };
+      const payload: CreateSaleInvoiceRequest = {
+        ...params,
+        ...kind.number,
+        cl_currencies_id: params.cl_currencies_id ?? "EUR",
+        cl_countries_id: params.cl_countries_id ?? "EST",
+        sale_invoice_type: kind.sale_invoice_type,
+        show_client_balance: params.show_client_balance ?? false,
+        notes: tagNotes(params.notes),
+        items: kind.items,
+      };
+      const intent = { ...saleCreateIntent(payload as unknown as PlanRecord), ...(kind.credit ? {} : { number: saleInvoiceNumber(kind.number) }), standalone: true };
+      return { kind, posted: await postSaleWithRecovery(api, payload, intent, rows, session) };
+    };
+    const outcome = runtime ? await saleCreateRecoveryFor(runtime).withLock(await saleLedgerScope(runtime, api), create) : await create();
+    if (outcome.refused) return toolError({ category: outcome.refused.category, error: outcome.refused.error, mutation_occurred: false });
+    const { kind, posted } = outcome;
     if (!posted.result) {
       if (posted.attempted) logAudit({ tool: "create_sale_invoice", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
         summary: "Sale invoice create outcome unknown", details: { clients_id: params.clients_id, marker: posted.recovery?.marker } });
@@ -339,14 +350,19 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
     const readback = await readBackSaleInvoice(api, result.created_object_id);
     const vat = await saleInvoiceVatCheck(api, readback, items as unknown as Record<string, unknown>[]);
     const vat_check = vat.vat_check;
-    const warnings = [...creditNoteReadbackWarnings(kind.credit, readback.invoice), ...earlierCreditNoteWarnings(kind.credit), ...vat.warnings];
+    const number = readback.invoice?.number ?? (kind.credit ? undefined : saleInvoiceNumber(kind.number));
+    const warnings = [
+      ...invoiceNumberReadbackWarnings(kind, readback.invoice), ...(kind.proposed?.warnings ?? []),
+      ...creditNoteReadbackWarnings(kind.credit, readback.invoice), ...earlierCreditNoteWarnings(kind.credit), ...vat.warnings,
+    ];
     return toolResponse({
       action: "created",
       entity: "sale_invoice",
       id: result.created_object_id,
-      message: `Created sale invoice for client ${params.clients_id} on ${params.create_date}.`,
+      message: `Created sale invoice ${number ? `${number} ` : ""}for client ${params.clients_id} on ${params.create_date}.` +
+        (kind.proposed ? " The number is the next free one of the series; check it before confirming." : ""),
       ...(warnings.length > 0 ? { warnings } : {}),
-      extra: { vat_check },
+      extra: { vat_check, ...(number ? { number } : {}), ...(kind.proposed ? { number_proposed: true } : {}) },
       raw: result,
     });
   });
@@ -475,7 +491,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
           mutation_occurred: false,
         });
       }
-      const booksAsSale = creditNoteConfirmRefusal(before.invoice);
+      const booksAsSale = saleTypeConfirmRefusal(before.invoice);
       if (booksAsSale) return toolError({ category: booksAsSale.category, error: booksAsSale.error, mutation_occurred: false });
       if (!review || !expected_draft_fingerprint || review.fingerprint(before.invoice) !== expected_draft_fingerprint) {
         return toolError({

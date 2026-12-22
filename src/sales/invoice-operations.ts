@@ -4,7 +4,7 @@ import { beginSaleEdit, captureSaleReview, isSaleDraft } from "./invoice-review.
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { ApiContext } from "../tools/crud/shared.js";
-import { computeRecurringClone, recurringPlanArgs, recurringPreviewSourceBinding, validateRecurringParams, type RecurringCloneParams } from "../tools/recurring-invoices.js";
+import { computeRecurringClone, recurringNumberRefusal, recurringPlanArgs, recurringPreviewSourceBinding, validateRecurringParams, type RecurringCloneParams } from "../tools/recurring-invoices.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { desandboxAllStrings, renderExternalEntity } from "../external-text-renderer.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -25,8 +25,10 @@ import {
   type SaleCreateIntent, type SaleCreateRecoverySession,
 } from "./create-recovery.js";
 import type { SaleInvoice, SaleInvoiceDeliveryRequest, SaleInvoiceItem } from "../types/api.js";
+import { INVOICE_NUMBER_REQUIRED, invoiceNumberReadbackWarnings, type SaleInvoiceNumber } from "./invoice-number.js";
+import { saleInvoiceNumber } from "../banking/reconciliation/document-reference.js";
 import {
-  checkSaleCreditUpdate, creditNoteConfirmRefusal, creditNoteReadbackWarnings, earlierCreditNoteWarnings, resolveSaleInvoiceCreate,
+  checkSaleCreditUpdate, saleTypeConfirmRefusal, creditNoteReadbackWarnings, earlierCreditNoteWarnings, resolveSaleInvoiceCreate,
   SALE_CREDIT_NOTE_TYPE, type SaleCreditNote,
 } from "./credit-note.js";
 import { describeSaleInvoicePayloadProblems, saleInvoicePayloadProblems, withoutToleratedKeys, type SaleInvoicePayloadProblems } from "./invoice-payload-fields.js";
@@ -165,6 +167,7 @@ function clientInputConflict(payload: Record<string, unknown> | undefined): Oper
  * always-defaulted scalar fields are normalized here; `notes` (tagNotes
  * transform) and `items` (parseSaleInvoiceItems) stay bound verbatim. */
 function applyCreateDefaults(rest: Record<string, unknown>): void {
+  // Not a number that is sent: resolveSaleInvoiceCreate replaces an empty one by the next free number or the credited original's.
   rest.number_suffix = (rest.number_suffix as string | undefined) ?? "";
   rest.cl_currencies_id = (rest.cl_currencies_id as string | undefined) ?? "EUR";
   rest.cl_countries_id = (rest.cl_countries_id as string | undefined) ?? "EST";
@@ -278,7 +281,7 @@ function creditNoteCard(credit: SaleCreditNote): Record<string, unknown> {
   return {
     ...credit,
     credits_invoice_number: wrapUntrustedOcr(credit.credits_invoice_number ?? undefined) ?? null,
-    note: `This is a CREDIT NOTE. It credits sales invoice ${credit.credits_invoice_id} and lowers sales by the net total ${credit.net_price.toFixed(2)} ${credit.currency}.`,
+    note: `This is a CREDIT NOTE. It credits sales invoice ${credit.credits_invoice_id} and lowers sales by the net total ${credit.net_price.toFixed(2)} ${credit.currency}. e-arveldaja numbers it as the original's number + K.`,
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
@@ -526,11 +529,20 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     }
     const { client_resolution, clients_id } = clientPreview.projection;
     let credit: SaleCreditNote | undefined;
+    let number: SaleInvoiceNumber | undefined;
+    let numberCard = {};
     if (input.action === "create") {
       const payload = desandboxAllStrings(input.payload ?? {});
       const kind = await resolveSaleInvoiceCreate(this.api, { ...payload, clients_id: payload.clients_id ?? clients_id }, items!);
       if (!kind.ok) return fail(kind.category, kind.error);
-      ({ credit, items } = kind);
+      ({ credit, items, number } = kind);
+      if (kind.proposed) {
+        numberCard = { invoice_number: {
+          number: saleInvoiceNumber(kind.number), proposed: true,
+          note: "Proposed: the next free number of the invoice series. To use another one, prepare again with number_suffix and number_prefix.",
+          ...(kind.proposed.warnings.length > 0 ? { warnings: kind.proposed.warnings } : {}),
+        } };
+      }
     }
     const proposedNet = items?.every(item => typeof item.unit_net_price === "number")
       ? items.reduce((sum, item) => sum + Math.round(100 * totalWithAbsoluteDiscount(item.amount, item.unit_net_price!, item.discount_amount ?? 0)), 0) / 100
@@ -540,7 +552,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (input.action === "confirm" && (!isSaleDraft(input.id!, invoiceSnapshot) || !fingerprint)) {
       return fail("invoice_snapshot_unavailable", "Prepare confirmation on a PROJECT draft after all sale invoice updates finish. Nothing was written.");
     }
-    const booksAsSale = input.action === "confirm" ? creditNoteConfirmRefusal(invoiceSnapshot!) : undefined;
+    const booksAsSale = input.action === "confirm" ? saleTypeConfirmRefusal(invoiceSnapshot!) : undefined;
     if (booksAsSale) return fail(booksAsSale.category, booksAsSale.error);
     const planHandle = this.runtimeSafetyContext.planStore.issue(SALE_INVOICE_PLAN_DOMAIN, {
       ...planInput,
@@ -548,13 +560,14 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       privatePayload: { ...planInput.privatePayload as PlanRecord,
         ...(fingerprint ? { draft_fingerprint: fingerprint } : {}),
         ...(client_resolution ? { reviewed_client: clients_id ?? client_resolution } : {}),
-        ...(credit ? { reviewed_credit_note: credit } : {}) },
+        ...(credit ? { reviewed_credit_note: credit } : {}),
+        ...(number ? { reviewed_number: { ...number } } : {}) },
     });
     // Return every line for review, but do not duplicate the full invoice in
     // liveSnapshot and reviewProjection: ordinary larger invoices exceed the
     // plan store's node limit. normalizedArgs binds the canonical digest above.
     return ok({ mode: "prepare", action: input.action, ...(input.id !== undefined ? { id: input.id } : {}), planHandle, projection: {
-      ...projection, ...clientPreview.projection, ...lines, ...(credit ? { credit_note: creditNoteCard(credit) } : {}),
+      ...projection, ...clientPreview.projection, ...lines, ...numberCard, ...(credit ? { credit_note: creditNoteCard(credit) } : {}),
       ...(invoiceSnapshot !== undefined ? { invoice: renderExternalEntity("sale_invoice", invoiceSnapshot) } : {}),
     } });
   }
@@ -605,6 +618,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     // PREVIEW: run the shared clone core with dryRun=true. This is the projection
     // the operator reviews before approving.
     const preview = await computeRecurringClone(this.api, params, { runtime: this.runtimeSafetyContext, dryRun: true });
+    const refusal = recurringNumberRefusal(preview);
+    if (refusal) return ok({ mode: "refused_preview", action: "recurring", category: INVOICE_NUMBER_REQUIRED, preview: refusal });
     const sources = recurringPreviewSourceBinding(preview);
     const normalizedArgs = recurringPlanArgs(params, sources);
     const planSnapshot: PlanRecord = { ...normalizedArgs, destructive: false };
@@ -676,7 +691,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (input.action === "recurring") {
       // Recompute the reviewed preview (read-only dry run) so the bound
       // would-create set is compared against what execute would do NOW.
-      const livePreview = await computeRecurringClone(this.api, recurringParams!, { runtime: this.runtimeSafetyContext, dryRun: true, fresh: true });
+      const livePreview = await computeRecurringClone(this.api, recurringParams!, { runtime: this.runtimeSafetyContext, dryRun: true });
       const liveSources = recurringPreviewSourceBinding(livePreview);
       boundArgs = recurringPlanArgs(recurringParams!, liveSources);
       recurringSourceIds = new Set(liveSources.flatMap(row => (typeof row.source_id === "number" ? [row.source_id] : [])));
@@ -840,6 +855,11 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (canonicalPlanJson(kind.credit ?? null) !== canonicalPlanJson(reviewed.reviewed_credit_note ?? null)) {
       return fail("plan_drift", "The credited invoice changed after the review. Prepare the credit note again. Nothing was written.");
     }
+    if (canonicalPlanJson(kind.number) !== canonicalPlanJson(reviewed.reviewed_number ?? null)) {
+      return fail("plan_drift", "The next free invoice number changed after the review. Prepare the invoice again to see the new number. Nothing was written.");
+    }
+    // A lost response is then only settled by an invoice with this number.
+    if (!kind.credit) intent = { ...intent, number: saleInvoiceNumber(kind.number) };
     // Reserve capacity before even creating inline master data. The namespace
     // was captured before entering this connection's FIFO.
     this.api.saleInvoices.invalidateListCache();
@@ -894,6 +914,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     // the drift fingerprint agree on every effective field.
     applyCreateDefaults(params);
     params.sale_invoice_type = kind.sale_invoice_type;
+    delete params.number_prefix;
+    Object.assign(params, kind.number);
     if (kind.credit) params.credit_sale_invoices_id = kind.credit.credits_invoice_id;
     else delete params.credit_sale_invoices_id;
     let result: unknown;
@@ -997,7 +1019,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     });
     const readback = await readBackSaleInvoice(this.api, decodeApiResponseCritical(result).created_object_id);
     const vat = await saleInvoiceVatCheck(this.api, readback, items as unknown as Record<string, unknown>[]);
-    const warnings = [...creditNoteReadbackWarnings(kind.credit, readback.invoice), ...vat.warnings];
+    const warnings = [...invoiceNumberReadbackWarnings(kind, readback.invoice), ...creditNoteReadbackWarnings(kind.credit, readback.invoice), ...vat.warnings];
     return ok({ mode: "execute", action: "create", result, vatCheck: vat.vat_check, ...(warnings.length > 0 ? { warnings } : {}) });
   }
 

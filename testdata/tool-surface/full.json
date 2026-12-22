@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 240865,
-    "descriptionsBytes": 36330,
-    "inputSchemasBytes": 168031,
+    "toolsListBytes": 241421,
+    "descriptionsBytes": 36403,
+    "inputSchemasBytes": 168514,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -2049,8 +2049,12 @@
             "description": "Internal notes",
             "type": "string"
           },
+          "number_prefix": {
+            "description": "Invoice number prefix, for example 2026_. If you give number_suffix without it, the number has no prefix",
+            "type": "string"
+          },
           "number_suffix": {
-            "description": "Invoice number suffix (omit or empty string for auto-assign from invoice series)",
+            "description": "Invoice number after the prefix. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K",
             "type": "string"
           },
           "sale_invoice_type": {
@@ -4602,7 +4606,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Clone previous-month confirmed sale invoices. dry_run=true (default) previews the exact batch and returns a single-use plan_handle. After owner approval, execute with dry_run=false, that handle and unchanged arguments. Changed source invoices or batch require a fresh preview. Default creates DRAFTs; auto_confirm=true immediately registers them. Invoice numbers are auto-assigned.",
+      "description": "Clone previous-month confirmed sale invoices. dry_run=true (default) previews the exact batch and returns a single-use plan_handle. After owner approval, execute with dry_run=false, that handle and unchanged arguments. Changed source invoices or batch require a fresh preview. Default creates DRAFTs; auto_confirm=true immediately registers them. Each copy gets the next free number of the default invoice series; the preview shows it as proposed_number.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -8234,7 +8238,7 @@
                 "type": "string"
               }
             ],
-            "description": "create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT. For a credit note give credit_sale_invoices_id (the confirmed original, same client and currency) and items with a negative amount and a non-negative unit_net_price), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
+            "description": "create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Omit number_suffix to get the next free number of the default invoice series (or of number_prefix) proposed in the preview; a given number_suffix is used as is, with number_prefix if given. Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT. For a credit note give credit_sale_invoices_id (the confirmed original, same client and currency) and items with a negative amount and a non-negative unit_net_price), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
           },
           "payment_status": {
             "description": "read=list: PAID|PARTIALLY_PAID|NOT_PAID (unpaid rows read back with payment_status \"\" or null).",

@@ -155,7 +155,9 @@ export class ReferenceDataApi {
   }
 
   // Invoice series
-  async getInvoiceSeries(): Promise<InvoiceSeries[]> {
+  /** `fresh`: bypass the reference-data cache (the default series decides a proposed invoice number). */
+  async getInvoiceSeries(options: { fresh?: boolean } = {}): Promise<InvoiceSeries[]> {
+    if (options.fresh) invalidateReadonlyCache(this.client, "/invoice_series");
     return readonlyCachedGetAll<InvoiceSeries>(this.client, "/invoice_series");
   }
 

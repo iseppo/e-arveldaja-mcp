@@ -1,6 +1,7 @@
 import { createTestRuntimeSafetyContext } from "../../__fixtures__/runtime-safety.js";
 import { createSaleInvoiceOperations } from "../../sales/invoice-operations.js";
 import { describe, expect, it, vi } from "vitest";
+import { invoiceSeries } from "../../__fixtures__/invoice-series.js";
 import { registerSaleInvoiceTools, type SaleInvoiceReviewPayload, type SaleInvoiceWritePayload } from "./sale-invoices.js";
 import { parseToolPayload } from "../../__fixtures__/mcp-response.js";
 import { HttpError } from "../../http-client.js";
@@ -38,6 +39,7 @@ function harness(reads: Array<SaleInvoice | Error>, vatNumber: string | null = V
     readonly: {
       getAccounts: vi.fn().mockResolvedValue([]),
       getAccountDimensions: vi.fn().mockResolvedValue([]),
+      getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]),
       getVatInfo: vi.fn().mockResolvedValue(vatNumber ? { vat_number: vatNumber } : {}),
     },
     saleInvoices: {

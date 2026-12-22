@@ -239,12 +239,13 @@ export class InvoiceFakeLedger extends FakeRikLedger {
     if (!Array.isArray(body.items) || body.items.length === 0) throw conflict("POST", path, "Products/services are missing");
     if (typeof body.create_date !== "string" || typeof body.journal_date !== "string") throw conflict("POST", path, "Invoice date is missing.");
     if (!Number.isInteger(body.term_days)) throw conflict("POST", path, "Payment term is missing.");
+    if (!body.number_suffix) throw conflict("POST", path, "Please fill required field number_suffix.");
     const id = this.nextSaleId++;
     const row = {
-      sale_invoice_type: "INVOICE", cl_templates_id: this.templates[0]!.id, cl_countries_id: "EST", number_prefix: "", number_suffix: "",
+      sale_invoice_type: "INVOICE", cl_templates_id: this.templates[0]!.id, cl_countries_id: "EST", number_prefix: "",
       cl_currencies_id: "EUR", currency_rate: 1, show_client_balance: false, receivable_accounts_id: 1210, receivable_accounts_dimensions_id: null,
       ...structuredClone(body),
-      id, client_name: client.name, number: `${id}`, status: "PROJECT", payment_status: "", is_deleted: false, journals: [], transactions: [], deliveries: [],
+      id, client_name: client.name, number: `${String(body.number_prefix ?? "")}${String(body.number_suffix)}`, status: "PROJECT", payment_status: "", is_deleted: false, journals: [], transactions: [], deliveries: [],
       bank_ref_number: `${id}${7}`,
     } as unknown as SaleInvoice & { id: number };
     this.computeSaleTotals(row);

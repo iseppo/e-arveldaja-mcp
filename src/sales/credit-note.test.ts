@@ -1,73 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FakeRikLedger } from "../__fixtures__/fake-rik-ledger.js";
-import { parseToolPayload } from "../__fixtures__/mcp-response.js";
-import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
-import { registerManageSaleInvoiceTool } from "../guided/manage-sale-invoice.js";
+import { SALE_HEADER, setupSaleTools as setup, type Row } from "../__fixtures__/sale-tools.js";
 import { HttpError } from "../http-client.js";
-import { registerSaleInvoiceTools } from "../tools/crud/sale-invoices.js";
 import type { ApiResponse } from "../types/api.js";
+import { checkSaleCreditUpdate } from "./credit-note.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 afterEach(() => vi.unstubAllGlobals());
-
-type Row = Record<string, unknown>;
-/** The fields that these tests read from a tool answer. */
-interface Answer {
-  error?: string; category?: string; warnings?: string[]; status?: string; plan_handle?: string; draft_fingerprint?: string;
-  recovery?: { marker: string; related_objects: Row[] }; projection?: { credit_note?: Row };
-}
-type Handler = (args: Row) => Promise<{ content: Array<{ text: string }> }>;
-
-const HEADER = {
-  clients_id: 8, cl_templates_id: 1, cl_countries_id: "EST", cl_currencies_id: "EUR", number_suffix: "",
-  create_date: "2026-03-01", journal_date: "2026-03-01", term_days: 14, show_client_balance: false,
-};
-
-async function setup() {
-  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
-  const ledger = new FakeRikLedger({
-    clients: [{ id: 8, name: "Synthetic Buyer" }, { id: 9, name: "Other Buyer" }],
-    bankAccounts: [{ dimensionId: 7, accountsId: 1020, iban: "EE00TEST", name: "Bank" }],
-    accounts: [{ id: 3100, name: "Sales", type: "Tulud" }, { id: 1510, name: "VAT", type: "Varad" }],
-  });
-  const { api, client } = ledger;
-  const products_id = (await client.post<ApiResponse>("/products", { name: "Service", code: "S1", cl_sale_articles_id: 1 })).created_object_id!;
-  const line = (amount: number, extra: Row = {}) => ({ products_id, custom_title: "Service", amount, unit_net_price: 10, ...extra });
-  const sale = async (extra: Row = {}, confirm = true) => {
-    const id = (await api.saleInvoices.create({ ...HEADER, sale_invoice_type: "INVOICE", items: [line(1)], ...extra } as never)).created_object_id!;
-    if (confirm) await api.saleInvoices.confirm(id);
-    return id;
-  };
-  const original = await sale();
-  const server = { registerTool: vi.fn() };
-  const runtime = createTestRuntimeSafetyContext();
-  registerSaleInvoiceTools(server as never, api, runtime);
-  registerManageSaleInvoiceTool(server as never, api, runtime);
-  const call = async (name: string, args: Row): Promise<Answer> => {
-    const handler = server.registerTool.mock.calls.find(([registered]) => registered === name)![2] as Handler;
-    return parseToolPayload<Answer>((await handler(args)).content[0]!.text);
-  };
-  const create = vi.spyOn(api.saleInvoices, "create");
-  const guided = async (payload: Row) => {
-    const args = { action: "create", payload: { ...HEADER, ...payload } };
-    const prepared = await call("manage_sale_invoice", { ...args, mode: "prepare" });
-    return prepared.plan_handle ? { prepared, execute: () => call("manage_sale_invoice", { ...args, mode: "execute", plan_handle: prepared.plan_handle }) } : { prepared };
-  };
-  /** Runs the whole create through one route; a refusal is returned as is. */
-  const run = {
-    direct: (payload: Row) => call("create_sale_invoice", { ...HEADER, ...payload }),
-    guided: async (payload: Row) => { const { prepared, execute } = await guided(payload); return execute ? execute() : prepared; },
-  };
-  const update = {
-    direct: (id: number, data: Row) => call("update_sale_invoice", { id, data }),
-    guided: async (id: number, payload: Row) => {
-      const args = { action: "update", id, payload };
-      const prepared = await call("manage_sale_invoice", { ...args, mode: "prepare" });
-      return prepared.plan_handle ? call("manage_sale_invoice", { ...args, mode: "execute", plan_handle: prepared.plan_handle }) : prepared;
-    },
-  };
-  return { ledger, api, line, sale, original, call, create, guided, run, update };
-}
 
 describe.each(["direct", "guided"] as const)("sale credit note, %s route", route => {
   it.each([["CREDIT-INVOICE"], ["CREDIT_INVOICE"], [" credit_invoice "], [undefined]])("sends type %j as CREDIT-INVOICE with its original and books it the other way round", async sale_invoice_type => {
@@ -76,8 +14,10 @@ describe.each(["direct", "guided"] as const)("sale credit note, %s route", route
     expect(result.error).toBeUndefined();
     expect(result.warnings ?? []).toEqual([]);
     expect(f.create.mock.calls.map(([body]) => body)).toMatchObject([{ sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: f.original,
+      number_prefix: "2026_", number_suffix: "31",
       items: [{ amount: -1, unit_net_price: 10, total_net_price: -10 }] }]);
     const id = (await f.create.mock.results[0]!.value as ApiResponse).created_object_id!;
+    expect(await f.api.saleInvoices.get(id)).toMatchObject({ number: "2026_31K" });
     await f.api.saleInvoices.confirm(id);
     const journal = f.ledger.journals.get((await f.api.saleInvoices.get(id)).journals![0]!);
     expect(journal!.postings).toMatchObject([{ type: "D", accounts_id: 3100, amount: 10 }, { type: "C", accounts_id: 1210, amount: 10 }]);
@@ -92,7 +32,9 @@ describe.each(["direct", "guided"] as const)("sale credit note, %s route", route
 
   it("derives a negative total from a percentage discount and rounds it like the ordinary invoice", async () => {
     const f = await setup();
-    await f.run[route]({ credit_sale_invoices_id: f.original, items: [f.line(-3, { unit_net_price: 3.35, discount_percent: 10 })] });
+    const original = await f.sale({ items: [f.line(3, { unit_net_price: 3.35 })] });
+    f.create.mockClear();
+    await f.run[route]({ credit_sale_invoices_id: original, items: [f.line(-3, { unit_net_price: 3.35, discount_percent: 10 })] });
     // 3 x 3.35 = 10.05, less 10 % = 9.045: the ordinary invoice line gives the same amount with a plus sign.
     await f.run[route]({ items: [f.line(3, { unit_net_price: 3.35, discount_percent: 10 })] });
     const [credit, sale] = f.create.mock.calls.map(([body]) => body.items![0]!);
@@ -141,9 +83,9 @@ describe.each(["direct", "guided"] as const)("sale credit note, %s route", route
     expect(await f.api.saleInvoices.get(note)).toMatchObject({ term_days: 7, net_price: -20 });
   });
 
-  it("does not confirm a CREDIT_INVOICE draft that would be booked as a sale", async () => {
+  it.each(["CREDIT_INVOICE", "kreeditarve"])("does not confirm a %s draft that would be booked as a sale", async sale_invoice_type => {
     const f = await setup();
-    const id = await f.sale({ sale_invoice_type: "CREDIT_INVOICE" }, false);
+    const id = await f.sale({ sale_invoice_type }, false);
     const confirm = vi.spyOn(f.api.saleInvoices, "confirm");
     const { draft_fingerprint } = await f.call("get_sale_invoice", { id });
     const result = route === "direct"
@@ -170,7 +112,7 @@ describe.each(["direct", "guided"] as const)("sale credit note, %s route", route
     expect(prepared.recovery!.related_objects).toContainEqual({ type: "sale_invoice", id: saved.id });
     expect(f.create).toHaveBeenCalledTimes(1);
     const adopted = await f.call("manage_sale_invoice", { mode: "prepare", action: "create", release_indeterminate: prepared.recovery!.marker,
-      adopt_invoice_id: saved.id, ...(route === "guided" ? { payload: { ...HEADER, ...args } } : {}) });
+      adopt_invoice_id: saved.id, ...(route === "guided" ? { payload: { ...SALE_HEADER, ...args } } : {}) });
     expect(adopted).toMatchObject({ status: expect.stringContaining("adopted") });
   });
 
@@ -188,11 +130,19 @@ describe("guided credit note approval", () => {
     const f = await setup();
     const { prepared, execute } = await f.guided({ credit_sale_invoices_id: String(f.original), items: [f.line(-1)] });
     const card = prepared.projection?.credit_note;
-    expect(card).toMatchObject({ sale_invoice_type: "CREDIT-INVOICE", credits_invoice_id: f.original, original_gross_price: 10, currency: "EUR", net_price: -10,
+    expect(card).toMatchObject({ sale_invoice_type: "CREDIT-INVOICE", credits_invoice_id: f.original, original_gross_price: 30, currency: "EUR", net_price: -10,
       note: expect.stringContaining("CREDIT NOTE") });
     await f.sale({ sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: f.original, items: [f.line(-1)] });
     f.create.mockClear();
     expect(await execute!()).toMatchObject({ category: "plan_drift" });
     expect(f.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("checkSaleCreditUpdate", () => {
+  it("takes a missing stored type as INVOICE", () => {
+    const stored = { id: 1, items: [] } as never;
+    expect(checkSaleCreditUpdate(stored, { sale_invoice_type: "INVOICE" }, undefined).ok).toBe(true);
+    expect(checkSaleCreditUpdate(stored, { sale_invoice_type: "CREDIT-INVOICE" }, undefined).ok).toBe(false);
   });
 });

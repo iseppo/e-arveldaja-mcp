@@ -65,6 +65,13 @@ export interface SaleInvoicePrepareResult {
   readonly planHandle: string;
   readonly projection: SaleInvoicePrepareProjection;
 }
+/** A recurring preview that cannot be executed: no plan was issued. */
+export interface SaleInvoiceRefusedPreviewResult {
+  readonly mode: "refused_preview";
+  readonly action: "recurring";
+  readonly category: string;
+  readonly preview: Record<string, unknown>;
+}
 /** Confirm, send, delete and invalidate show the invoice bound to the reviewed plan. */
 export type SaleInvoicePrepareProjection = Record<string, unknown> & { readonly invoice?: SaleInvoice };
 export interface SaleInvoiceExecuteResult {
@@ -78,7 +85,7 @@ export interface SaleInvoiceExecuteResult {
   readonly bankRefNumberChanged?: SaleInvoiceBankRefChange;
   readonly warnings?: readonly string[];
 }
-export type SaleInvoiceOperationResult = SaleInvoiceReadResult | SaleInvoicePrepareResult | SaleInvoiceExecuteResult
+export type SaleInvoiceOperationResult = SaleInvoiceReadResult | SaleInvoicePrepareResult | SaleInvoiceRefusedPreviewResult | SaleInvoiceExecuteResult
   | Readonly<{ mode: "recovery"; action: "create"; status: "released" | "adopted"; adoptedId?: number; releasedMarker: string }>;
 
 export interface SaleInvoiceOperations {

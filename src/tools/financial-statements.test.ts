@@ -1526,25 +1526,26 @@ describe("month_end credit invoices, foreign currency, missing create_date, trun
   });
 
   // Live 2026-12-22: RIK stores CREDIT_INVOICE verbatim and books it D receivable / C revenue.
-  it("lists confirmed CREDIT_INVOICE invoices as booked the wrong way round", () => {
+  it("lists confirmed invoices of a wrong type as booked as a sale, and not as unpaid credit invoices", () => {
     const wrong = { sale_invoice_type: "CREDIT_INVOICE", create_date: "2025-01-05", journal_date: "2025-01-05", status: "CONFIRMED" };
     const scan = gatherMonthEndScan({
       dateFrom: "2025-01-01", dateTo: "2025-01-31", today: "2025-05-01", journals: [], transactions: [], purchaseInvoices: [],
       saleInvoices: ([
         { ...wrong, id: 11 }, { ...wrong, id: 12, payment_status: "PAID", create_date: "2024-06-01", journal_date: "2024-06-01" },
         { ...wrong, id: 13, status: "PROJECT" }, { ...wrong, id: 14, is_deleted: true }, { ...wrong, id: 15, journal_date: "2025-02-01" },
-        { ...wrong, id: 16, sale_invoice_type: "CREDIT-INVOICE", gross_price: -100 }, { ...wrong, id: 17, sale_invoice_type: "INVOICE" },
+        { ...wrong, id: 16, sale_invoice_type: "CREDIT-INVOICE", gross_price: -100 }, { ...wrong, id: 17, sale_invoice_type: "INVOICE" }, { ...wrong, id: 18, sale_invoice_type: "kreeditarve" },
       ] as Array<Parameters<typeof makeSaleInvoice>[0]>).map(makeSaleInvoice),
     });
-    const warnings = monthEndWarnings(scan, "2025-01", "2025-01-31", "2025-05-01").filter(w => /booked the wrong way round/.test(w));
-    expect(warnings).toEqual([expect.stringMatching(/ordinary sale: sales invoice ID 11, 12\..*Invalidate and delete/)]);
+    expect(scan).toMatchObject({ wrongTypeSales: [11, 12, 18], excludedCreditInvoices: 1 });
+    const warnings = monthEndWarnings(scan, "2025-01", "2025-01-31", "2025-05-01").filter(w => /wrong type/.test(w));
+    expect(warnings).toEqual([expect.stringMatching(/ordinary sale: sales invoice ID 11, 12, 18\..*invalidate and delete.*ask the accountant/)]);
   });
 
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it.each([["CREDIT_INVOICE", 200], ["CREDIT-INVOICE", -200], ["CREDIT-INVOICE", 200]])("excludes an unpaid %s of %i from overdue receivables and warns", async (sale_invoice_type, gross_price) => {
+  it.each([["CREDIT-INVOICE", -200], ["CREDIT-INVOICE", 200]])("excludes an unpaid %s of %i from overdue receivables and warns", async (sale_invoice_type, gross_price) => {
     const handler = setupTool("month_end_close_checklist", {
       saleInvoices: [
         makeSaleInvoice({ id: 1, number: "A-1", create_date: "2024-03-01", journal_date: "2024-03-01", term_days: 5, gross_price: 500 }),
