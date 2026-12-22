@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createBankReconciliationOperations } from "./operations.js";
+import { computeExactMatchProjection } from "./duplicate-policy.js";
+import type { PurchaseInvoice, SaleInvoice } from "../../types/api.js";
 import { ReconciliationOperationFailedError } from "./executor.js";
 import { renderExactMatchCompact, renderExactMatchPayload, renderSuggestPayload } from "./presenter.js";
 import { MutationIndeterminateError } from "../../mutation-outcome.js";
@@ -125,61 +127,78 @@ it("rechecks a paid sales invoice named by the payment before executing its earl
   expect(confirm).not.toHaveBeenCalled();
 });
 
-// --- invoice detail reads (live smoke 2026-12-19: RIK 429 on per-invoice GETs) -----
 describe("exact-confirm invoice detail reads", () => {
-  // 40 paid purchase invoices of history (list rows have no notes), one open purchase invoice.
-  const paidHistory = Array.from({ length: 40 }, (_, index) => ({
-    id: 7000 + index, number: `P-${index}`, clients_id: 77, gross_price: 10 + index, payment_status: "PAID", status: "CONFIRMED", cl_currencies_id: "EUR",
-  }));
-  const openPurchase = { id: 8000, number: "P-OPEN", clients_id: 77, gross_price: 999, payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR" };
   const base = { minConfidence: undefined, blockOnDuplicate: undefined };
-  const txs = (row: Record<string, unknown>) => ({
-    invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([row]), get: vi.fn().mockResolvedValue(row),
-    update: vi.fn().mockResolvedValue({}), confirm: vi.fn().mockResolvedValue({}), delete: vi.fn().mockResolvedValue({}),
-  });
+  const payable = { id: 8001, number: "P-PAY", clients_id: 42, gross_price: 100, base_gross_price: 100, bank_ref_number: "REF9", payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR" };
+  const paid = { ...payable, id: 7003, number: "P-99", clients_id: 77, gross_price: 10, base_gross_price: 10, payment_status: "PAID", bank_ref_number: null };
+  const competitor = { ...paid, notes: "Ostukorvi/tellimuse nr: CART-778899" };
+  const credit = { ...matchingSale(), notes: null, payment_status: "PAID", sale_invoice_type: "CREDIT-INVOICE" };
+  function payment(purchases: readonly unknown[], description = "Tellimus CART-778899") {
+    const { api, operations } = setup();
+    const row = withSignedCamtMarker({ ...matchingTx(), ref_number: "REF9", description }, "DBIT");
+    api.transactions.listAll.mockResolvedValue([row]);
+    api.transactions.get.mockResolvedValue(row);
+    api.saleInvoices.listAll.mockResolvedValue([credit]);
+    api.purchaseInvoices.listAll.mockResolvedValue(purchases);
+    return { api, operations, row };
+  }
 
-  it("a dry run that confirms nothing reads only the invoices the list does not show as paid", async () => {
-    const unmatched = { ...matchingTx(), ref_number: "NO-SUCH-REF", amount: 33.33, base_amount: 33.33 };
-    const { api, operations } = setup({
-      transactions: txs(unmatched),
-      saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([{ ...matchingSale(), payment_status: "PAID" }]) },
-      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([...paidHistory, openPurchase]) },
-    });
+  it("reads only the target at preview and execute with 400 paid purchases and a visible order number", async () => {
+    const history = Array.from({ length: 400 }, (_, i) => ({ ...paid, id: 7000 + i, number: `P-${i}`, notes: `Order #${100000 + i}` }));
+    const { api, operations } = payment([...history, payable]);
     const preview = await operations.prepareExactConfirm(base);
-    expect(preview.ok && preview.value.projection.confirms).toEqual([]);
-    // Before: 41 purchase + 1 sale detail GETs; now only the open purchase invoice.
-    expect(api.purchaseInvoices.get.mock.calls.map((call: unknown[]) => call[0])).toEqual([8000]);
+    if (!preview.ok) throw new Error("prepare failed");
+    expect(preview.value.projection.confirms.map(item => item.invoiceId)).toEqual([8001]);
+    expect(api.purchaseInvoices.get.mock.calls).toEqual([[8001]]);
+    await operations.executeExactConfirm({ ...base, planHandle: preview.value.planHandle });
+    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
+    expect(api.purchaseInvoices.get.mock.calls).toEqual([[8001], [8001], [8001]]); // preview, execute, pre-write recheck
     expect(api.saleInvoices.get).not.toHaveBeenCalled();
   });
 
-  it("a dry run that would confirm reads every invoice in full, so a paid invoice's order reference still holds the row", async () => {
-    const { api, operations } = setup({
-      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue(paidHistory) },
-    });
-    const preview = await operations.prepareExactConfirm(base);
-    expect(preview.ok && preview.value.projection.confirms.map(item => item.invoiceId)).toEqual([501]);
-    expect(api.purchaseInvoices.get).toHaveBeenCalledTimes(40);
-    expect(api.saleInvoices.get).toHaveBeenCalledTimes(1);
+  it.each([
+    ["on the list", [competitor], []],
+    ["in detail after missing notes", [paid, payable], [[7003], [8001]]],
+    ["in detail after undefined notes", [{ ...paid, notes: undefined }], [[7003]]],
+  ] as const)("holds when the paid purchase names the cart %s", async (_, rows, gets) => {
+    const { operations, api } = payment(rows);
+    api.purchaseInvoices.get.mockImplementation(async (id: number) => id === paid.id ? competitor : payable);
+    const dry = await operations.prepareExactConfirm(base);
+    expect(dry.ok && dry.value.projection).toMatchObject({ confirms: [], skipped: [{ transaction_id: 1, reason: expect.stringContaining("7003") }] });
+    expect(api.purchaseInvoices.get.mock.calls).toEqual(gets);
+    expect(api.saleInvoices.get).not.toHaveBeenCalled();
+  });
 
-    // A paid invoice whose detail notes carry the cart number the payment text names holds the outgoing row
-    // that would otherwise confirm the open purchase invoice by reference and amount.
-    const payable = { id: 8001, number: "P-PAY", clients_id: 42, gross_price: 100, base_gross_price: 100, bank_ref_number: "REF9", payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR" };
-    const outgoing = (description: string) => withSignedCamtMarker({ ...matchingTx(), ref_number: "REF9", description }, "DBIT");
-    const purchases = vi.fn(async (id: number) => ({ ...[...paidHistory, payable].find(inv => inv.id === id)!, ...(id === 7003 ? { notes: "Ostukorvi/tellimuse nr: CART-778899" } : {}) }));
-    const plain = setup({
-      transactions: txs(outgoing("Payment")),
-      saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },
-      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([...paidHistory, payable]), get: purchases },
-    });
-    const plainPreview = await plain.operations.prepareExactConfirm(base);
-    expect(plainPreview.ok && plainPreview.value.projection.confirms.map(item => item.invoiceId)).toEqual([8001]);
-    const held = setup({
-      transactions: txs(outgoing("Tellimus CART-778899")),
-      saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },
-      purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([...paidHistory, payable]), get: purchases },
-    });
-    const heldPreview = await held.operations.prepareExactConfirm(base);
-    expect(heldPreview.ok && heldPreview.value.projection.confirms).toEqual([]);
+  it("stops if missing notes cannot be read, even without a match", async () => {
+    const { operations, api } = payment([paid]);
+    api.purchaseInvoices.get.mockRejectedValue(new Error("unavailable"));
+    await expect(operations.prepareExactConfirm(base)).rejects.toThrow("unavailable");
+  });
+
+  it("accepts null notes but rejects approval when the fresh list names the cart", async () => {
+    const { operations, api } = payment([{ ...paid, notes: null }, payable]);
+    const dry = await operations.prepareExactConfirm(base);
+    if (!dry.ok || dry.value.projection.confirms[0]?.invoiceId !== 8001) throw new Error("expected an approvable match");
+    api.purchaseInvoices.listAll.mockResolvedValue([competitor, payable]);
+    await expect(operations.executeExactConfirm({ ...base, planHandle: dry.value.planHandle })).rejects.toMatchObject({ failure: { category: "plan_drift" } });
+    expect(api.purchaseInvoices.get.mock.calls).toEqual([[8001], [8001]]);
+    expect(api.transactions.update).not.toHaveBeenCalled();
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["PAID", "CONFIRMED", "Payment"], ["PAID", "CONFIRMED", "Arve nr P-99"], ["PAID", "CONFIRMED", "Tellimus CART-778899"],
+    ["NOT_PAID", "PROJECT", "Payment"], ["PARTIALLY_PAID", "CONFIRMED", "Payment"], ["UNKNOWN", "CONFIRMED", "Payment"],
+  ])("agrees with full details for %s %s %s", async (payment_status, status, description) => {
+    const listed = { ...competitor, payment_status, status, cl_currencies_id: "USD", currency_rate: 1.2, gross_price: 120, base_gross_price: 100 };
+    const arrays = { items: [{ custom_title: "Item", products_id: 1, amount: 1 }], transactions: [12], settlements: [34], journals: [56] };
+    const all = [{ ...listed, ...arrays }, payable] as PurchaseInvoice[];
+    const { operations, api, row } = payment([listed, payable], description);
+    api.purchaseInvoices.get.mockImplementation(async (id: number) => all.find(inv => inv.id === id));
+    const full = computeExactMatchProjection([row], [], all.filter(inv => inv.payment_status !== "PAID" && inv.status === "CONFIRMED"), 90, all, [{ ...credit, ...arrays } as SaleInvoice]);
+    const dry = await operations.prepareExactConfirm(base);
+    expect(dry.ok && dry.value.projection).toEqual(full);
+    expect(api.purchaseInvoices.get.mock.calls).toEqual(payment_status === "PAID" ? [[8001]] : [[7003], [8001]]);
   });
 });
 

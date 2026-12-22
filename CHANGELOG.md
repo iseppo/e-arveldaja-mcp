@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+**Matching bank payments no longer takes hundreds of extra requests when you have years of paid invoices.** The assistant checks fresh invoice lists at preview and again before confirming. It still checks order numbers in the notes of paid purchases.
+
 ## [0.58.0] - 2026-12-22
 
 **Check the sales credit notes that you created with this tool in earlier versions: they were booked as ordinary sales.** An earlier version told the assistant to use a type name that e-arveldaja accepts but does not treat as a credit note. Such a document increased sales and the customer's debt; it should have reduced both. The month-end check now lists the IDs of these confirmed invoices. To correct one, invalidate it, delete it and create the credit note again. If the year is closed or the VAT return is already filed, ask your accountant first. Credit notes made in e-arveldaja itself are not affected.
