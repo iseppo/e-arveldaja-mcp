@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.58.1] - 2026-12-22
+
 **Matching bank payments no longer takes hundreds of extra requests when you have years of paid invoices.** The assistant checks fresh invoice lists at preview and again before confirming. It still checks order numbers in the notes of paid purchases.
 
 ## [0.58.0] - 2026-12-22
