@@ -2,11 +2,13 @@
 
 ## [Unreleased]
 
+**The bank list now shows whether a salary payment is linked to the payroll calculation.** Before, the assistant had to open every salary row one by one, and sometimes guessed instead. Now the list answers this for the confirmed salary rows on the page: linked (with the payout id), not linked (with the account it was booked to), or unknown. Rows whose text does not mention salary are not checked. Details: `payroll_links` and `payroll_links_note` in `list_transactions` and `search_accounting_records`; the server opens at most 20 rows per page and waits for them at most 10 seconds.
+
 **You are no longer asked to approve a sales invoice edit that changes nothing.** Before, an update that carried only a technical key (such as `view`) got an approval card with no fields and was refused only after you approved it. Now it is refused at once. Such a key also no longer blocks a notes edit on an invoice whose status cannot be read. Details: `manage_sale_invoice` checks the same filtered payload that it binds and sends.
 
 **The refusal of a fileless Wise import describes `statement_period` correctly.** Before, it said the argument also works with CAMT files. It is for LHV MCP statements only.
 
-- The brief bank list no longer has code for `salary_payments_ids`. e-arveldaja never sends the links in lists, so 0.55.0's "Brief bank rows show available payroll links" never worked. Open the row with `get_transaction` instead.
+- The brief bank list no longer has code for `salary_payments_ids`. e-arveldaja never sends the links in lists, so 0.55.0's "Brief bank rows show available payroll links" never worked. `payroll_links` replaces it.
 - Dependencies: `@modelcontextprotocol/sdk` 1.32.3; development tools updated (TypeScript 7.1.2, vite, tsx, @babel/parser).
 
 ## [0.56.0] - 2026-12-22

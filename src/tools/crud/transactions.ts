@@ -53,6 +53,7 @@ import {
   wiseDirectionMarker,
 } from "../../ledger-markers/description-codec.js";
 import { salaryPaymentEvidence } from "../../banking/salary-payment.js";
+import { payrollLinkFields } from "../../banking/payroll-link-status.js";
 import {
   annotateDistinctSourceReferences,
   findDuplicateBankPostings,
@@ -331,7 +332,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
   // =====================
 
   registerTool(server, "list_transactions",
-    "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view to find rows. The list does not carry payroll links or other allocations, in any view: open the row with get_transaction (salary_payments) before saying what it is linked to. Analyze unconfirmed salary drafts before advising.",
+    "Paged bank rows. Brief direction uses signed CAMT/Wise markers (unknown otherwise). Read-back type C proves no direction. Keep the default brief view to find rows. payroll_links gives the payroll link status of the page's confirmed rows whose text names salary; a row not named there was not checked. For those and for any other allocation open the row with get_transaction. Analyze unconfirmed salary drafts before advising.",
     {
       ...pageParam.shape,
       ...viewParam,
@@ -386,6 +387,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           ...serverPageCounts(result),
           items,
           filtered_client_side: false,
+          ...await payrollLinkFields(result.items, api.transactions),
         };
         return { content: [{ type: "text", text: toMcpJson(compact) }] };
       }
@@ -426,7 +428,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
       const outOfRange = requestedPage > totalPages;
       const start = (requestedPage - 1) * perPage;
-      const items = renderExternalEntity("transaction", applyListView("transaction", filtered.slice(start, start + perPage), params.view));
+      const pageRows = filtered.slice(start, start + perPage);
+      const items = renderExternalEntity("transaction", applyListView("transaction", pageRows, params.view));
+      const payrollLinks = await payrollLinkFields(pageRows, api.transactions);
       return {
         content: [{
           type: "text",
@@ -443,6 +447,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
               ? { direction_unknown_note: `${directionUnknownExcluded} row(s) have no signed direction marker (e.g. e-arveldaja's own bank import) and were left out; omit type to see them.` }
               : {}),
             items,
+            ...payrollLinks,
           }),
         }],
       };

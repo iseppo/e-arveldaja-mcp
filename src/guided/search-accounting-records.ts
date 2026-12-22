@@ -8,6 +8,8 @@ import { applyListView, type BriefEntity, type ListView } from "../list-views.js
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { ToolExposureConfig } from "../config.js";
 import { createRecordOperations } from "../records/operations.js";
+import { payrollLinkFields } from "../banking/payroll-link-status.js";
+import type { Transaction } from "../types/api.js";
 import { RECORD_ENTITIES, type RecordEntity } from "../records/types.js";
 
 // GUIDED FAÇADE. `search_accounting_records` is the bounded record-search entry
@@ -57,7 +59,7 @@ export function registerSearchAccountingRecordsTool(
 
   registerTool(server,
     "search_accounting_records",
-    "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. For a payment's allocations use inspect_accounting_record by id; the list does not carry them.",
+    "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. payroll_links gives the payroll link status of confirmed rows whose text names salary; a row not named there was not checked. For those and other allocations use inspect_accounting_record by id.",
     {
       entity: z.enum(RECORD_ENTITIES).describe("Which record set to search."),
       page: z.number().int().positive().optional().describe("Page number (default 1)."),
@@ -92,6 +94,8 @@ export function registerSearchAccountingRecordsTool(
         page: outcome.value.page,
         total_pages: outcome.value.total_pages,
         items,
+        ...(outcome.value.entity === "transactions"
+          ? await payrollLinkFields(outcome.value.items as Transaction[], api.transactions) : {}),
       });
     },
   );

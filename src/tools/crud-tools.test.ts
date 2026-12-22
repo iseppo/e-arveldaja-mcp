@@ -788,6 +788,24 @@ describe("server-side list filters", () => {
     expect(payload).toHaveProperty("per_page");
   });
 
+  it.each([
+    ["server-side page", { status: "CONFIRMED" }], ["client-side page", { status: "CONFIRMED", amount_min: 1 }],
+    ["client-side page, full view", { amount_min: 1, view: "full" }],
+  ])("list_transactions reports the payroll link status beside the rows (%s)", async (_name, args) => {
+    const salary = { id: 1, date: "2026-12-09", amount: 720.72, status: "CONFIRMED", description: "Palgaarvestus 11517" };
+    const rows = [salary, { id: 2, date: "2026-12-10", amount: 5, status: "CONFIRMED", description: "Arve 12" }];
+    const get = vi.fn().mockResolvedValue({ ...salary, items: [{ accounts_id: 2610, relation_table: "salary_payments", relation_id: 418462, is_deleted: false }] });
+    const { handler } = getCrudToolHarness("list_transactions", { transactions: {
+      list: vi.fn().mockResolvedValue({ ...emptyPage, items: rows }),
+      listAll: vi.fn().mockResolvedValue(rows), listAllCached: vi.fn().mockResolvedValue(rows), get, invalidateItemCache: vi.fn(),
+    } });
+    const res = await handler(args) as { content: Array<{ text: string }> };
+    const payload = parseMcpResponse(res.content[0]!.text) as { payroll_links: unknown; items: Array<{ id: number }> };
+    expect(get.mock.calls).toEqual([[1]]);
+    expect(payload.payroll_links).toEqual([{ transaction_id: 1, status: "linked", salary_payments_ids: [418462] }]);
+    expect(payload.items.map(row => row.id)).toEqual([1, 2]);
+  });
+
   it("list_transactions narrows server-side then filters client-side when both kinds of filter are set", async () => {
     const rows = [
       { id: 1, date: "2026-02-01", amount: 100, base_amount: 100, status: "CONFIRMED", type: "C", bank_ref_number: "REF1" },

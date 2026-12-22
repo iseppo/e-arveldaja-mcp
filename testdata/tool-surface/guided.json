@@ -2,8 +2,8 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 40992,
-    "descriptionsBytes": 4215,
+    "toolsListBytes": 41092,
+    "descriptionsBytes": 4315,
     "inputSchemasBytes": 32145,
     "largestTool": {
       "name": "process_bank_input",
@@ -1146,7 +1146,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. For a payment's allocations use inspect_accounting_record by id; the list does not carry them.",
+      "description": "Read ledger records. query is for clients only. For payments search transactions by date including PROJECT drafts, even when checking invoice balances. Verify payer and allocation. For salary drafts classify by bank dimension. Brief by default. payroll_links gives the payroll link status of confirmed rows whose text names salary; a row not named there was not checked. For those and other allocations use inspect_accounting_record by id.",
       "execution": {
         "taskSupport": "forbidden"
       },

@@ -461,7 +461,7 @@ function ledgerReview(goal: string, hasTool: PromptToolAvailability): WorkflowGu
     const next_actions = checkLinks ? [{
       tool: hasTool("list_transactions") ? "list_transactions" : "search_accounting_records",
       args: hasTool("list_transactions") ? {} : { entity: "transactions" },
-      why: "Find the salary rows; the list does not carry payroll links. Open each confirmed row in transaction detail (salary_payments). Check pending drafts separately.",
+      why: "Read payroll_links: linked, not_linked or unknown per confirmed salary row. Open unknown and not_linked rows, and any payroll row not named there, in transaction detail (salary_payments). Check pending drafts separately.",
     }] : hasTool("analyze_unconfirmed_transactions") ? [{
       tool: "analyze_unconfirmed_transactions", args: {}, why: "Check draft IDs and payroll guidance.",
     }] : [{
@@ -473,7 +473,7 @@ function ledgerReview(goal: string, hasTool: PromptToolAvailability): WorkflowGu
     }];
     return {
       id: "payroll-review", prompt: "classify-unmatched", title: "Check salary payments",
-      summary: "Verify existing links in transaction items (salary_payments). Missing list items prove nothing. Show owner_sentence_et when present. Verify amount or history hints with the owner. Keep salary drafts for linking in Personal → Väljamaksete arvestus. Never post or delete them.",
+      summary: "Verify existing links in payroll_links of the bank list or in transaction items (salary_payments). A row not named in payroll_links was not checked. Show owner_sentence_et when present. Verify amount or history hints with the owner. Keep salary drafts for linking in Personal → Väljamaksete arvestus. Never post or delete them.",
       when_to_use: ["salary payments and remainders"], required_inputs: [],
       primary_tools: next_actions.map(action => action.tool), next_actions,
       risk_policy: { default_mode: "read_only", interrupt_when: ["unclear payee or payment purpose"] }, keywords: [],

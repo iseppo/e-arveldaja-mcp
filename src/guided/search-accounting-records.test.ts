@@ -45,6 +45,17 @@ describe("search_accounting_records façade", () => {
     expect(text.slice(0, idx)).toContain("UNTRUSTED_OCR_START");
   });
 
+  it("transactions carry the payroll link status; other entities never do", async () => {
+    const row = { id: 5, status: "CONFIRMED", description: "Töötasu 11.2026" };
+    const list = vi.fn().mockResolvedValue({ current_page: 1, total_pages: 1, items: [row] });
+    const get = vi.fn().mockResolvedValue({ ...row, items: [{ accounts_id: 1360, relation_table: "accounts" }] });
+    const handler = setupSearch(makeApi({ transactions: { list, get, invalidateItemCache: vi.fn() }, journals: { list, get } }));
+    expect(parse(await handler({ entity: "transactions" })).payroll_links)
+      .toEqual([{ transaction_id: 5, status: "not_linked", allocated_accounts: [1360] }]);
+    expect(parse(await handler({ entity: "journals" }))).not.toHaveProperty("payroll_links");
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects a filter outside the entity allowlist", async () => {
     const handler = setupSearch(makeApi());
     const result = await handler({ entity: "journals", payment_status: "PAID" });

@@ -3,7 +3,7 @@ import { bankTransactionDirection } from "./bank-transaction-direction.js";
 import { salaryPaymentEvidence } from "./banking/salary-payment.js";
 import type { Transaction } from "./types/api.js";
 
-/** A salary hint on brief draft bank rows. The live list never carries `items`, so a linked payout shows only in get_transaction. */
+/** A salary hint on brief draft bank rows. The live list never carries `items`; the link status of confirmed rows is `payroll_links` (banking/payroll-link-status.ts). */
 function payrollHint(row: Partial<Transaction>, direction: unknown): { payroll_hint?: string } {
   if (row.is_deleted) return {};
   if (row.status === "PROJECT" && direction !== "incoming" && salaryPaymentEvidence(row).explicitSalary) {
