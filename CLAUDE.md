@@ -428,6 +428,15 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
 - **System-generated sale invoice PDF**: `GET /sale_invoices/{id}/pdf_system` (tool `get_sale_invoice_document`)
 - **System-generated sale invoice e-invoice XML**: `GET /sale_invoices/{id}/xml` (tool `get_sale_invoice_xml`) — the structured machine-readable e-arve, distinct from the human-readable PDF
 
+### Sale credit notes (live 2026-12-22)
+- Only `sale_invoice_type: "CREDIT-INVOICE"` + `credit_sale_invoices_id` (a CONFIRMED original) with lines `amount` < 0,
+  `unit_net_price` >= 0 and a negative `total_net_price` is a credit note. Confirming books C 1210 / D revenue, sets the number
+  to `<original number>K` (the sent `number_suffix` is not kept) and `PAID` on both, and fills `credit_invoices` on the original.
+- `"CREDIT_INVOICE"` is stored verbatim and booked as an ordinary sale (D 1210 / C revenue); with an original it gives 500.
+- Both create routes go through `resolveSaleInvoiceCreate` (`src/sales/credit-note.ts`): type spelling, original and line signs
+  are checked before the write; a stored `CREDIT_INVOICE` draft is not confirmed.
+- Not verified live: credit notes with VAT, with discounts, or for a part of the original quantity.
+
 ### Transaction registration
 - Body is a **top-level JSON array** of `TransactionsDistribution` objects (not wrapped in `{items: [...]}`)
 - Each distribution: `{related_table, amount, related_id?, related_sub_id?}`
@@ -482,7 +491,7 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
 - **Invoices:** a proven incoming row only matches sale invoices, a signed outgoing row only
   purchase invoices; an unsigned `C` stays open to both. An unsigned `D` without any marker
   text proves the direction for a sale invoice only (`hasProvenDirectionFor`). A sale credit note
-  (`isSaleCreditNote` in `src/money.ts`, the one definition; RIK returns `CREDIT-INVOICE` with a negative gross, the tools write `CREDIT_INVOICE`) competes as a
+  (`isSaleCreditNote` in `src/money.ts`, the one definition; RIK's own credit notes are `CREDIT-INVOICE` with a negative gross) competes as a
   candidate but is never confirmed automatically (`sale_credit_note`).
 - **Own transfers** need the signed marker: a leg proven only by `D` is never deleted, and an
   unsigned `C` + `D` pair is held as `direction_unresolved`.

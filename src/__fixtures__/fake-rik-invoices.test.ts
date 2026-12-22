@@ -141,17 +141,38 @@ describe("OpenAPI SaleInvoices, SaleInvoicesDeliveryRequest and ApiFile", () => 
     await expect(api.saleInvoices.update(id, { notes: "No items" })).rejects.toMatchObject(conflict);
   });
 
-  it("returns a sale credit note with the live spelling CREDIT-INVOICE and books it the other way round", async () => {
+  // Live 2026-12-22 (cent drafts).
+  it("books only CREDIT-INVOICE with its original as a credit note and CREDIT_INVOICE as an ordinary sale", async () => {
     const { api, client, journals } = fixture();
-    const product = await client.post<ApiResponse>("/products", { name: "Synthetic service", code: "S1", cl_sale_articles_id: 1 });
-    for (const unit_net_price of [10, -10]) {
-      const id = (await api.saleInvoices.create({ ...header, sale_invoice_type: "CREDIT_INVOICE", cl_templates_id: 1, cl_countries_id: "EST",
-        number_suffix: "", show_client_balance: false, items: [{ products_id: product.created_object_id!, amount: 1, unit_net_price, custom_title: "Service" }] })).created_object_id!;
-      expect(await api.saleInvoices.get(id)).toMatchObject({ sale_invoice_type: "CREDIT-INVOICE", gross_price: unit_net_price });
-      await api.saleInvoices.confirm(id);
-      expect(journals.get((await api.saleInvoices.get(id)).journals![0]!)).toMatchObject({
-        postings: [{ type: "D", accounts_id: 3100, amount: 10 }, { type: "C", accounts_id: 1210, amount: 10 }] });
-    }
+    const products_id = (await client.post<ApiResponse>("/products", { name: "Synthetic service", code: "S1", cl_sale_articles_id: 1 })).created_object_id!;
+    const sale = (sale_invoice_type: string, amount: number, more: object = {}) => api.saleInvoices.create({ ...header, sale_invoice_type,
+      cl_templates_id: 1, cl_countries_id: "EST", number_suffix: "", show_client_balance: false,
+      items: [{ products_id, amount, unit_net_price: 10, custom_title: "Service" }], ...more }).then(result => result.created_object_id!);
+    const postings = async (id: number) => journals.get((await api.saleInvoices.get(id)).journals![0]!)!.postings;
+
+    const wrong = await sale("CREDIT_INVOICE", 1);
+    await api.saleInvoices.confirm(wrong);
+    expect(await api.saleInvoices.get(wrong)).toMatchObject({ sale_invoice_type: "CREDIT_INVOICE", gross_price: 10 });
+    expect(await postings(wrong)).toMatchObject([{ type: "C", accounts_id: 3100 }, { type: "D", accounts_id: 1210 }]);
+    await expect(sale("CREDIT_INVOICE", -1)).rejects.toMatchObject({ status: 409, upstream_detail: "net sum is smaller than minimum permitted value (0)" });
+
+    const original = await sale("INVOICE", 1);
+    const credits = { credit_sale_invoices_id: original };
+    await expect(sale("CREDIT-INVOICE", -1, credits)).rejects.toMatchObject(conflict);
+    await api.saleInvoices.confirm(original);
+    await expect(sale("CREDIT-INVOICE", -1)).rejects.toMatchObject({ status: 409, upstream_detail: expect.stringContaining("is not on the initial invoice.") });
+    await expect(sale("CREDIT-INVOICE", 1, credits)).rejects.toMatchObject(conflict);
+    await expect(sale("CREDIT_INVOICE", 1, credits)).rejects.toMatchObject({ cause: { status: 500 } });
+
+    const note = await sale("CREDIT-INVOICE", -1, { ...credits, number_suffix: "38" });
+    expect(await api.saleInvoices.get(note)).toMatchObject({ sale_invoice_type: "CREDIT-INVOICE", gross_price: -10, number: "38" });
+    await api.saleInvoices.confirm(note);
+    const { number } = await api.saleInvoices.get(original);
+    expect(await api.saleInvoices.get(note)).toMatchObject({ number: `${number}K`, payment_status: "PAID" });
+    expect(await api.saleInvoices.get(original)).toMatchObject({ credit_invoices: [note], payment_status: "PAID" });
+    expect(await postings(note)).toMatchObject([{ type: "D", accounts_id: 3100, amount: 10 }, { type: "C", accounts_id: 1210, amount: 10 }]);
+    await api.saleInvoices.invalidate(note);
+    expect(await api.saleInvoices.get(original)).toMatchObject({ credit_invoices: [] });
   });
 
   it("derives sales lines and number, limits system files to registered invoices, records offline deliveries", async () => {

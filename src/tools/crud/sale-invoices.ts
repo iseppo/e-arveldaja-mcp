@@ -5,6 +5,7 @@ import type { PlanRecord } from "../../plan-store.js";
 import { withSaleInvoiceLock } from "../../sales/invoice-lock.js";
 import { WriteRefusedBeforeSendError } from "../../mutation-outcome.js";
 import { beginSaleEdit, captureSaleReview, isSaleDraft } from "../../sales/invoice-review.js";
+import { checkSaleCreditUpdate, creditNoteConfirmRefusal, creditNoteReadbackWarnings, earlierCreditNoteWarnings, resolveSaleInvoiceCreate } from "../../sales/credit-note.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../../mcp-compat.js";
@@ -114,7 +115,8 @@ function invoiceVatTotal(invoice: SaleInvoice): number | null {
   const net = finiteNumber(invoice.net_price);
   const difference = gross !== null && net !== null ? gross - net : null;
   if (sum === null && difference === null) return null;
-  return roundMoney(Math.max(sum ?? 0, difference ?? 0));
+  // The larger one by size: a credit note's VAT is negative.
+  return roundMoney(Math.abs(difference ?? 0) > Math.abs(sum ?? 0) ? difference! : sum ?? 0);
 }
 
 const VAT_CAUSES_AND_OPTIONS =
@@ -188,19 +190,19 @@ export async function saleInvoiceVatCheck(
     if (!noVat || !line) return;
     const rate = finiteNumber(line.vat_rate);
     const amount = finiteNumber(line.vat_amount);
-    if ((rate ?? 0) > 0 || (amount ?? 0) > VAT_EPSILON) lines.push({ item: index + 1, vat_rate: rate, vat_amount: amount });
+    if ((rate ?? 0) > 0 || Math.abs(amount ?? 0) > VAT_EPSILON) lines.push({ item: index + 1, vat_rate: rate, vat_amount: amount });
   });
   const findings: SaleInvoiceVatCheck["findings"] = [];
   const warnings: string[] = [];
   const allZero = zeroRequested.length > 0 && zeroRequested.every(Boolean);
-  if (lines.length > 0 || (allZero && (invoiceVat ?? 0) > VAT_EPSILON)) {
+  if (lines.length > 0 || (allZero && Math.abs(invoiceVat ?? 0) > VAT_EPSILON)) {
     findings.push("vat_replaced");
     const what = lines.length > 0
       ? `item${lines.length > 1 ? "s" : ""} ${lines.map(line => line.item).join(", ")} ${lines.length === 1 ? "was" : "were"} sent without VAT but read${lines.length === 1 ? "s" : ""} back with VAT (invoice VAT${vatText || ": not readable"})`
       : `every item was sent without VAT, but the invoice reads back with VAT${vatText}`;
     warnings.push(`e-arveldaja replaced the requested VAT: ${what}. The save answer ("Invoice saved.") does not mean the VAT was applied. ${VAT_CAUSES_AND_OPTIONS}`);
   }
-  if ((company_vat_status === "limited" || company_vat_status === "none") && (invoiceVat ?? 0) > VAT_EPSILON) {
+  if ((company_vat_status === "limited" || company_vat_status === "none") && Math.abs(invoiceVat ?? 0) > VAT_EPSILON) {
     findings.push("vat_on_non_vat_payer");
     const basis = staleSince
       ? ` This status comes from a stored EMTA lookup of ${staleSince.slice(0, 10)} that may be outdated; refresh it with limited_vat mode "status".`
@@ -271,7 +273,8 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
     term_days: z.number().describe("Payment term in days"),
     cl_currencies_id: z.string().optional().describe("Currency (default EUR)"),
     cl_countries_id: z.string().optional().describe("Country (default EST)"),
-    sale_invoice_type: z.string().optional().describe("Type: INVOICE or CREDIT_INVOICE (e-arveldaja returns a credit note as CREDIT-INVOICE)"),
+    sale_invoice_type: z.string().optional().describe("INVOICE (default) or CREDIT-INVOICE (credit note; needs credit_sale_invoices_id and lines with a negative amount and a non-negative unit_net_price)"),
+    credit_sale_invoices_id: coerceId.optional().describe("Credit note only: ID of the confirmed original invoice, same client and currency"),
     show_client_balance: z.boolean().optional().describe("Show client balance on invoice"),
       items: jsonObjectArrayInput.describe(
         "Invoice items [{products_id, custom_title, amount, unit_net_price, sale_accounts_id?, sale_accounts_dimensions_id?, vat_accounts_id?, vat_rate?, cl_sale_articles_id?, discount_percent?, projects_project_id?, projects_location_id?, projects_person_id?}]. " +
@@ -303,15 +306,17 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
     if (dimErrors.length > 0) {
       return toolError({ error: "Account validation failed", details: dimErrors });
     }
+    const kind = await resolveSaleInvoiceCreate(api, params, items);
+    if (!kind.ok) return toolError({ category: kind.category, error: kind.error, mutation_occurred: false });
     const payload: CreateSaleInvoiceRequest = {
       ...params,
       number_suffix: params.number_suffix ?? "",
       cl_currencies_id: params.cl_currencies_id ?? "EUR",
       cl_countries_id: params.cl_countries_id ?? "EST",
-      sale_invoice_type: params.sale_invoice_type ?? "INVOICE",
+      sale_invoice_type: kind.sale_invoice_type,
       show_client_balance: params.show_client_balance ?? false,
       notes: tagNotes(params.notes),
-      items,
+      items: kind.items,
     };
     const intent = { ...saleCreateIntent(payload as unknown as PlanRecord), standalone: true };
     const posted = runtime ? await saleCreateRecoveryFor(runtime).withLock(await saleLedgerScope(runtime, api), async session => {
@@ -331,11 +336,10 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
       summary: `Created sale invoice for client ${params.clients_id} on ${params.create_date}`,
       details: { clients_id: params.clients_id, date: params.create_date, items: items.map(i => ({ title: i.custom_title, amount: i.amount })) },
     });
-    const { vat_check, warnings } = await saleInvoiceVatCheck(
-      api,
-      await readBackSaleInvoice(api, result.created_object_id),
-      items as unknown as Record<string, unknown>[],
-    );
+    const readback = await readBackSaleInvoice(api, result.created_object_id);
+    const vat = await saleInvoiceVatCheck(api, readback, items as unknown as Record<string, unknown>[]);
+    const vat_check = vat.vat_check;
+    const warnings = [...creditNoteReadbackWarnings(kind.credit, readback.invoice), ...earlierCreditNoteWarnings(kind.credit), ...vat.warnings];
     return toolResponse({
       action: "created",
       entity: "sale_invoice",
@@ -406,6 +410,9 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
       }
       parsed.items = items;
     }
+    const creditCheck = checkSaleCreditUpdate(current, parsed, parsed.items as SaleInvoiceItem[] | undefined);
+    if (!creditCheck.ok) return toolError({ category: creditCheck.category, error: creditCheck.error, mutation_occurred: false });
+    if (creditCheck.items) parsed.items = creditCheck.items;
     const requestedItems = parsed.items as Record<string, unknown>[] | undefined;
     // The API requires the complete item list for header-only draft updates.
     // Only PROJECT evidence permits sending ledger-bearing rows; confirmed or
@@ -468,6 +475,8 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
           mutation_occurred: false,
         });
       }
+      const booksAsSale = creditNoteConfirmRefusal(before.invoice);
+      if (booksAsSale) return toolError({ category: booksAsSale.category, error: booksAsSale.error, mutation_occurred: false });
       if (!review || !expected_draft_fingerprint || review.fingerprint(before.invoice) !== expected_draft_fingerprint) {
         return toolError({
           category: "draft_changed",

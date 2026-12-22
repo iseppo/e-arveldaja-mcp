@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 45140,
+    "toolsListBytes": 45306,
     "descriptionsBytes": 4914,
-    "inputSchemasBytes": 35356,
+    "inputSchemasBytes": 35522,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -1331,7 +1331,7 @@
                 "type": "string"
               }
             ],
-            "description": "create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
+            "description": "create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT. For a credit note give credit_sale_invoices_id (the confirmed original, same client and currency) and items with a negative amount and a non-negative unit_net_price), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
           },
           "payment_status": {
             "description": "read=list: PAID|PARTIALLY_PAID|NOT_PAID (unpaid rows read back with payment_status \"\" or null).",

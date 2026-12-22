@@ -1,5 +1,5 @@
 import type { Posting } from "../types/api.js";
-import { isSaleCreditNote } from "../money.js";
+import { HttpError } from "../http-client.js";
 import type { FakeRikLedger } from "./fake-rik-ledger.js";
 import { type Method, type Row, conflict, success, requireRow, checkDimension } from "./fake-rik-common.js";
 
@@ -73,6 +73,10 @@ export class FakeInvoices {
         if (journal) journal.is_deleted = true;
       }
       Object.assign(invoice, { status: "PROJECT", journals: [], payment_status: "" });
+      const original = this.sales.get(Number(invoice.credit_sale_invoices_id));
+      if (original) {
+        Object.assign(original, { payment_status: "", credit_invoices: (original.credit_invoices as number[]).filter(creditId => creditId !== id) });
+      }
     } else if (action) {
       return this.saleAction(invoice, action, method, path, body);
     } else if (invoice.status === "PROJECT") {
@@ -145,8 +149,7 @@ export class FakeInvoices {
         row.number_suffix = String(suffix);
       }
       row.number = String(row.number_prefix) + row.number_suffix;
-      // Live 2026-12-22: a credit note reads back with a hyphen.
-      if (isSaleCreditNote(row)) row.sale_invoice_type = "CREDIT-INVOICE";
+      this.checkCreditNote(row, items, method, path);
       if (data.client_name == null && prior?.clients_id !== row.clients_id) row.client_name = client.name;
       row.gross_price = money(net + sum(items, "vat_amount"));
       for (const pct of [5, 9, 13, 20]) {
@@ -160,6 +163,20 @@ export class FakeInvoices {
     if (!purchase) this.nextSaleLine += items.length;
     return { ...row, items, currency_rate: rate, net_price: net, base_net_price: purchase && !prior ? 0 : money(net / rate),
       base_gross_price: money(Number(row.gross_price) / rate) };
+  }
+
+  // Live 2026-12-22: only CREDIT-INVOICE is a credit note; every other type is stored verbatim and booked as a sale.
+  private checkCreditNote(row: Row, items: Row[], method: Method, path: string): void {
+    const original = this.sales.get(Number(row.credit_sale_invoices_id));
+    if (row.sale_invoice_type !== "CREDIT-INVOICE") {
+      if (row.credit_sale_invoices_id != null) throw new HttpError("API request failed", 500, method, path);
+      if (sum(items, "total_net_price") < 0) throw conflict(method, path, "net sum is smaller than minimum permitted value (0)");
+      return;
+    }
+    const lines = original?.status === "CONFIRMED" ? original.items as Row[] : [];
+    const foreign = items.find(item => !lines.some(line => line.products_id === item.products_id && line.custom_title === item.custom_title));
+    if (foreign) throw conflict(method, path, `The item (${foreign.custom_title}) added to credit invoice is not on the initial invoice.`);
+    if (items.some(item => Number(item.amount) >= 0 || Number(item.total_net_price) > 0)) throw conflict(method, path, "Invalid credit invoice item.");
   }
 
   private line(input: Row, id: number, purchase: boolean, rate: number, method: Method, path: string): Row {
@@ -230,7 +247,7 @@ export class FakeInvoices {
     }
     const id = this.ledger.allocateJournalId();
     const postings: Posting[] = [];
-    const direction = purchase ? 1 : isSaleCreditNote(invoice) && gross > 0 ? 1 : -1;
+    const direction = purchase ? 1 : -1;
     const post = (accountId: number, dimension: unknown, value: number) => {
       if (!value) return;
       postings.push({ id: id * 1000 + postings.length, journals_id: id, is_deleted: false, accounts_id: accountId,
@@ -259,6 +276,12 @@ export class FakeInvoices {
     const prefix = invoice.paid_in_cash ? "cash" : purchase ? "liability" : "receivable";
     Object.assign(invoice, { journals: [id], status: "CONFIRMED", payment_status: invoice.paid_in_cash ? "PAID" : "",
       [prefix + "_accounts_id"]: counter.accountId, [prefix + "_accounts_dimensions_id"]: counter.dimensionId });
+    // A credit note takes the original's number plus "K" and settles both invoices.
+    const original = invoice.sale_invoice_type === "CREDIT-INVOICE" && this.sales.get(Number(invoice.credit_sale_invoices_id));
+    if (original) {
+      Object.assign(invoice, { number: `${String(original.number)}K`, payment_status: "PAID" });
+      Object.assign(original, { payment_status: "PAID", credit_invoices: [...original.credit_invoices as number[], invoice.id] });
+    }
   }
 
   private saleAction(invoice: Row, action: string, method: Method, path: string, body: Row) {

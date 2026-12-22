@@ -148,7 +148,7 @@ export function eurGross(inv: { base_gross_price?: number | null; gross_price?: 
   return effectiveGross(inv);
 }
 
-/** Comparable sale_invoice_type: RIK returns "CREDIT-INVOICE" (live 2026-12-22), the tools send "CREDIT_INVOICE". */
+/** Comparable sale_invoice_type: RIK's credit note is "CREDIT-INVOICE" (live 2026-12-22); earlier versions of the tools sent "CREDIT_INVOICE", which RIK stores verbatim. */
 export function saleInvoiceTypeKey(type: string | null | undefined): string {
   return (type ?? "").trim().toUpperCase().replace("-", "_");
 }

@@ -176,15 +176,16 @@ describe("EV3 VAT and reading EUR 0.005 tolerances", () => {
   const findings = async (module: SaleInvoices, readback: Record<string, unknown>, requested?: Array<Record<string, unknown>>) =>
     ({ findings: (await module.saleInvoiceVatCheck(apiOf(requested ? "EE100000007" : null), { invoice: { id: 9, cl_currencies_id: "EUR", ...readback } as never }, requested)).vat_check.findings });
   const FLAGGED = (finding: string): ReadonlyArray<readonly [number, -1 | 1, "inside" | "outside", unknown]> =>
-    [[0, 1, "inside", { findings: [] }], [1, 1, "outside", { findings: [finding] }]];
-  it("sale_invoice_*: VAT of EUR 0.00 passes, EUR 0.01 is flagged (line, total, non-VAT payer)", async () => {
+    [-1, 1].flatMap(side => [
+      [0, side as -1 | 1, "inside", { findings: [] }] as const, [side, side as -1 | 1, "outside", { findings: [finding] }] as const]);
+  it("sale_invoice_*: VAT of EUR 0.00 passes, EUR 0.01 or -0.01 (credit note) is flagged (line, total, non-VAT payer)", async () => {
     const line = await assertConstantBoundary("sale_invoice_line_vat_replaced", edgeProbes<SaleInvoices>("line VAT cents", FLAGGED("vat_replaced"),
       (module, cents) => findings(module, { net_price: 100, gross_price: 100, items: [{ vat_rate: 0, vat_amount: cents / 100 }] }, [{ vat_rate: 0 }])));
     const total = await assertConstantBoundary("sale_invoice_total_vat_replaced", edgeProbes<SaleInvoices>("invoice VAT cents", FLAGGED("vat_replaced"),
       (module, cents) => findings(module, { net_price: 100, gross_price: (10000 + cents) / 100, items: [{ vat_rate: 0, vat_amount: 0 }] }, [{ vat_rate: 0 }])));
     const status = await assertConstantBoundary("sale_invoice_vat_on_non_vat_payer", edgeProbes<SaleInvoices>("invoice VAT cents", FLAGGED("vat_on_non_vat_payer"),
       (module, cents) => findings(module, { net_price: 100, gross_price: (10000 + cents) / 100, items: [] }, undefined)));
-    for (const reach of [line, total, status]) expect(pairs(reach)).toEqual(["positive single"]);
+    for (const reach of [line, total, status]) expect(pairs(reach)).toEqual(["negative single", "positive single"]);
   });
 
   it("reading_money_near: an answered gross within EUR 0.005 of the document's 124,00 is accepted, a cent off is held", async () => {

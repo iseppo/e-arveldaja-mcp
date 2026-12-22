@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 198432,
+    "toolsListBytes": 198684,
     "descriptionsBytes": 31253,
-    "inputSchemasBytes": 134846,
+    "inputSchemasBytes": 135098,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -2016,6 +2016,12 @@
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
+          "credit_sale_invoices_id": {
+            "description": "Credit note only: ID of the confirmed original invoice, same client and currency",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "items": {
             "anyOf": [
               {
@@ -2048,7 +2054,7 @@
             "type": "string"
           },
           "sale_invoice_type": {
-            "description": "Type: INVOICE or CREDIT_INVOICE (e-arveldaja returns a credit note as CREDIT-INVOICE)",
+            "description": "INVOICE (default) or CREDIT-INVOICE (credit note; needs credit_sale_invoices_id and lines with a negative amount and a non-negative unit_net_price)",
             "type": "string"
           },
           "show_client_balance": {

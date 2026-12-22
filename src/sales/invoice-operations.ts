@@ -24,7 +24,11 @@ import {
   saleHeadersMayMatch, saleLedgerScope, matchesSaleEvidence, saleCreateRecoveryFor, saleCreateIntent, heldSaleCreate,
   type SaleCreateIntent, type SaleCreateRecoverySession,
 } from "./create-recovery.js";
-import type { SaleInvoice, SaleInvoiceDeliveryRequest } from "../types/api.js";
+import type { SaleInvoice, SaleInvoiceDeliveryRequest, SaleInvoiceItem } from "../types/api.js";
+import {
+  checkSaleCreditUpdate, creditNoteConfirmRefusal, creditNoteReadbackWarnings, earlierCreditNoteWarnings, resolveSaleInvoiceCreate,
+  SALE_CREDIT_NOTE_TYPE, type SaleCreditNote,
+} from "./credit-note.js";
 import { describeSaleInvoicePayloadProblems, saleInvoicePayloadProblems, withoutToleratedKeys, type SaleInvoicePayloadProblems } from "./invoice-payload-fields.js";
 import {
   SALE_INVOICE_PLAN_DOMAIN,
@@ -164,7 +168,9 @@ function applyCreateDefaults(rest: Record<string, unknown>): void {
   rest.number_suffix = (rest.number_suffix as string | undefined) ?? "";
   rest.cl_currencies_id = (rest.cl_currencies_id as string | undefined) ?? "EUR";
   rest.cl_countries_id = (rest.cl_countries_id as string | undefined) ?? "EST";
-  rest.sale_invoice_type = (rest.sale_invoice_type as string | undefined) ?? "INVOICE";
+  // An explicit type stays as given, so a pending create of an earlier version keeps its identity;
+  // resolveSaleInvoiceCreate decides the spelling that is sent.
+  rest.sale_invoice_type = (rest.sale_invoice_type as string | undefined) ?? (rest.credit_sale_invoices_id == null ? "INVOICE" : SALE_CREDIT_NOTE_TYPE);
   rest.show_client_balance = (rest.show_client_balance as boolean | undefined) ?? false;
 }
 
@@ -263,6 +269,17 @@ function reviewedInvoiceArgs(
     ...(input.action === "create" || input.action === "update" || input.action === "send"
       ? { payload: saleMutationFingerprint(input.action, input.id, input.payload) } : {}),
     ...(invoice ? { invoice_snapshot_sha256: invoiceSnapshotDigest(invoice) } : {}),
+  };
+}
+
+/** What the owner approves: that this is a credit note, and which invoice it credits. */
+function creditNoteCard(credit: SaleCreditNote): Record<string, unknown> {
+  const warnings = earlierCreditNoteWarnings(credit);
+  return {
+    ...credit,
+    credits_invoice_number: wrapUntrustedOcr(credit.credits_invoice_number ?? undefined) ?? null,
+    note: `This is a CREDIT NOTE. It credits sales invoice ${credit.credits_invoice_id} and lowers sales by the net total ${credit.net_price.toFixed(2)} ${credit.currency}.`,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
@@ -446,12 +463,11 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       const problems = saleInvoicePayloadProblems("update", input.payload ?? {});
       if (problems) return payloadInvalid(problems);
     }
-    let lines = {};
+    let items: SaleInvoiceItem[] | undefined;
     if (input.action === "create" && input.payload?.clients_id == null && !parseClientInput(input.payload ?? {})) {
       return fail("client_required", "Provide clients_id or a named client.");
     }
     if (input.action === "create" || (input.action === "update" && input.payload?.items !== undefined)) {
-      let items;
       try { items = desandboxAllStrings(parseSaleInvoiceItems(input.payload?.items)); }
       catch (error) {
         return fail("invalid_sale_invoice_items", error instanceof Error ? error.message : String(error));
@@ -462,10 +478,6 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       const [accounts, dimensions] = await Promise.all([this.api.readonly.getAccounts(), this.api.readonly.getAccountDimensions()]);
       const errors = validateSaleInvoiceItemDimensions(items, accounts, dimensions);
       if (errors.length) return fail("account_validation_failed", errors.join("; "));
-      const net = items.every(item => typeof item.unit_net_price === "number")
-        ? items.reduce((sum, item) => sum + Math.round(100 * totalWithAbsoluteDiscount(item.amount, item.unit_net_price!, item.discount_amount ?? 0)), 0) / 100
-        : null;
-      lines = { proposed: renderExternalEntity("sale_invoice", { items, net_price: net }) };
     }
     const review = input.action === "confirm" ? captureSaleReview(this.runtimeSafetyContext) : undefined;
     let invoiceSnapshot: SaleInvoice | undefined;
@@ -476,6 +488,9 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (input.action === "update" && invoiceSnapshot) {
       const refused = this.validateDraft(input, invoiceSnapshot);
       if (refused) return refused;
+      const checked = checkSaleCreditUpdate(invoiceSnapshot, desandboxAllStrings(input.payload ?? {}), items);
+      if (!checked.ok) return fail(checked.category, checked.error);
+      items = checked.items;
     }
     const normalizedArgs = reviewedInvoiceArgs(input, invoiceSnapshot);
     const projection: SaleInvoicePrepareProjection = {
@@ -510,22 +525,36 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       return fail(clientPreview.code, clientPreview.message);
     }
     const { client_resolution, clients_id } = clientPreview.projection;
+    let credit: SaleCreditNote | undefined;
+    if (input.action === "create") {
+      const payload = desandboxAllStrings(input.payload ?? {});
+      const kind = await resolveSaleInvoiceCreate(this.api, { ...payload, clients_id: payload.clients_id ?? clients_id }, items!);
+      if (!kind.ok) return fail(kind.category, kind.error);
+      ({ credit, items } = kind);
+    }
+    const proposedNet = items?.every(item => typeof item.unit_net_price === "number")
+      ? items.reduce((sum, item) => sum + Math.round(100 * totalWithAbsoluteDiscount(item.amount, item.unit_net_price!, item.discount_amount ?? 0)), 0) / 100
+      : null;
+    const lines = items ? { proposed: renderExternalEntity("sale_invoice", { items, net_price: proposedNet }) } : {};
     const fingerprint = review?.fingerprint(invoiceSnapshot!);
     if (input.action === "confirm" && (!isSaleDraft(input.id!, invoiceSnapshot) || !fingerprint)) {
       return fail("invoice_snapshot_unavailable", "Prepare confirmation on a PROJECT draft after all sale invoice updates finish. Nothing was written.");
     }
+    const booksAsSale = input.action === "confirm" ? creditNoteConfirmRefusal(invoiceSnapshot!) : undefined;
+    if (booksAsSale) return fail(booksAsSale.category, booksAsSale.error);
     const planHandle = this.runtimeSafetyContext.planStore.issue(SALE_INVOICE_PLAN_DOMAIN, {
       ...planInput,
       // Bind only the decision and stable ID. The display name has a random nonce.
       privatePayload: { ...planInput.privatePayload as PlanRecord,
         ...(fingerprint ? { draft_fingerprint: fingerprint } : {}),
-        ...(client_resolution ? { reviewed_client: clients_id ?? client_resolution } : {}) },
+        ...(client_resolution ? { reviewed_client: clients_id ?? client_resolution } : {}),
+        ...(credit ? { reviewed_credit_note: credit } : {}) },
     });
     // Return every line for review, but do not duplicate the full invoice in
     // liveSnapshot and reviewProjection: ordinary larger invoices exceed the
     // plan store's node limit. normalizedArgs binds the canonical digest above.
     return ok({ mode: "prepare", action: input.action, ...(input.id !== undefined ? { id: input.id } : {}), planHandle, projection: {
-      ...projection, ...clientPreview.projection, ...lines,
+      ...projection, ...clientPreview.projection, ...lines, ...(credit ? { credit_note: creditNoteCard(credit) } : {}),
       ...(invoiceSnapshot !== undefined ? { invoice: renderExternalEntity("sale_invoice", invoiceSnapshot) } : {}),
     } });
   }
@@ -669,7 +698,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     }
 
     switch (input.action) {
-      case "create": return this.executeCreate(input, (storedPlan.privatePayload as PlanRecord).reviewed_client);
+      case "create": return this.executeCreate(input, storedPlan.privatePayload as PlanRecord);
       case "update": return this.executeUpdate(input, confirmSnapshot!);
       case "delete": return this.executeSimple("delete", input.id!, () => this.api.saleInvoices.delete(input.id!));
       case "confirm": {
@@ -767,7 +796,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     return { status: "needs_input", code: "client_unresolved", message: "Could not resolve or create the customer from the provided client fields — supply a clients_id or a verified identity." };
   }
 
-  private async executeCreate(input: SaleInvoiceExecuteInput, reviewedClient: unknown): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
+  private async executeCreate(input: SaleInvoiceExecuteInput, reviewed: PlanRecord): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
     const scope = await saleLedgerScope(this.runtimeSafetyContext, this.api);
     return saleCreateRecoveryFor(this.runtimeSafetyContext).withLock(scope, async recovery => {
       const intent = saleCreateIntent(saleMutationFingerprint("create", undefined, input.payload));
@@ -775,11 +804,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         const held = await this.checkCreateRecovery(recovery, intent);
         if (held) return held;
       }
-      return this.executeCreateGuarded(input, recovery, intent, reviewedClient);
+      return this.executeCreateGuarded(input, recovery, intent, reviewed);
     });
   }
 
-  private async executeCreateGuarded(input: SaleInvoiceExecuteInput, recovery: SaleCreateRecoverySession, intent: SaleCreateIntent, reviewedClient: unknown): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
+  private async executeCreateGuarded(input: SaleInvoiceExecuteInput, recovery: SaleCreateRecoverySession, intent: SaleCreateIntent, reviewed: PlanRecord): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
+    const reviewedClient = reviewed.reviewed_client;
     const raw = input.payload ?? {};
     const params = desandboxAllStrings(raw) as Record<string, unknown>;
     // Inline resolve-or-create customer: create requires EITHER clients_id OR a
@@ -804,6 +834,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     ]);
     const dimErrors = validateSaleInvoiceItemDimensions(items, accounts, accountDimensions);
     if (dimErrors.length > 0) return fail("account_validation_failed", `Account validation failed: ${dimErrors.join("; ")}`);
+    // Reads the original again: it may have changed since the review.
+    const kind = await resolveSaleInvoiceCreate(this.api, { ...params, clients_id: params.clients_id ?? reviewedClient }, items);
+    if (!kind.ok) return fail(kind.category, kind.error);
+    if (canonicalPlanJson(kind.credit ?? null) !== canonicalPlanJson(reviewed.reviewed_credit_note ?? null)) {
+      return fail("plan_drift", "The credited invoice changed after the review. Prepare the credit note again. Nothing was written.");
+    }
     // Reserve capacity before even creating inline master data. The namespace
     // was captured before entering this connection's FIFO.
     this.api.saleInvoices.invalidateListCache();
@@ -857,6 +893,9 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     // Apply the SAME defaults saleMutationFingerprint bound, so the API write and
     // the drift fingerprint agree on every effective field.
     applyCreateDefaults(params);
+    params.sale_invoice_type = kind.sale_invoice_type;
+    if (kind.credit) params.credit_sale_invoices_id = kind.credit.credits_invoice_id;
+    else delete params.credit_sale_invoices_id;
     let result: unknown;
     try { recovery.bindResolvedClient(reservation, Number(params.clients_id)); }
     catch {
@@ -885,7 +924,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       result = await this.api.saleInvoices.create({
         ...params,
         notes: tagNotes(params.notes as string | undefined),
-        items,
+        items: kind.items,
       } as never);
       const createdId = decodeApiResponseCritical(result).created_object_id;
       if (!Number.isSafeInteger(createdId) || createdId! <= 0) throw new Error("Sale invoice POST returned no positive safe-integer invoice ID.");
@@ -956,12 +995,10 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       summary: `Created sale invoice for client ${String(params.clients_id)}`,
       details: { clients_id: params.clients_id },
     });
-    const { vat_check, warnings } = await saleInvoiceVatCheck(
-      this.api,
-      await readBackSaleInvoice(this.api, decodeApiResponseCritical(result).created_object_id),
-      items as unknown as Record<string, unknown>[],
-    );
-    return ok({ mode: "execute", action: "create", result, vatCheck: vat_check, ...(warnings.length > 0 ? { warnings } : {}) });
+    const readback = await readBackSaleInvoice(this.api, decodeApiResponseCritical(result).created_object_id);
+    const vat = await saleInvoiceVatCheck(this.api, readback, items as unknown as Record<string, unknown>[]);
+    const warnings = [...creditNoteReadbackWarnings(kind.credit, readback.invoice), ...vat.warnings];
+    return ok({ mode: "execute", action: "create", result, vatCheck: vat.vat_check, ...(warnings.length > 0 ? { warnings } : {}) });
   }
 
   private validateDraft(input: SaleInvoicePrepareInput | SaleInvoiceExecuteInput, current: SaleInvoice): OperationOutcome<SaleInvoiceOperationResult> | undefined {
@@ -1006,7 +1043,9 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         const [accounts, dimensions] = await Promise.all([this.api.readonly.getAccounts(), this.api.readonly.getAccountDimensions()]);
         const errors = validateSaleInvoiceItemDimensions(items, accounts, dimensions);
         if (errors.length) return fail("account_validation_failed", `Account validation failed: ${errors.join("; ")}`);
-        parsed.items = items;
+        const checked = checkSaleCreditUpdate(current, parsed, items);
+        if (!checked.ok) return fail(checked.category, checked.error);
+        parsed.items = checked.items;
         requestedItems = items as unknown as Record<string, unknown>[];
       } else if (current.items !== undefined) {
         try { parsed.items = prepareSaleInvoiceItemsForHeaderUpdate(desandboxAllStrings(current.items)); }

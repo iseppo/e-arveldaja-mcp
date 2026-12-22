@@ -166,7 +166,7 @@ export function saleCreateMayBeSameEvent(a: SaleCreateIntent, b: SaleCreateInten
 
 /**
  * Whether two sale headers may be the same invoice; a missing value never rules it out. RIK returns another spelling
- * of the credit-note type than the tools send and a negative gross, so neither difference proves another invoice.
+ * of the credit-note type than earlier versions sent and a negative gross, so neither difference proves another invoice.
  */
 export function saleHeadersMayMatch(a: object, b: object): boolean {
   const comparable = (header: object, field: string): unknown => {
