@@ -3,7 +3,7 @@ import { bankTransactionDirection } from "./bank-transaction-direction.js";
 import { salaryPaymentEvidence } from "./banking/salary-payment.js";
 import type { Transaction } from "./types/api.js";
 
-/** Brief bank rows can show positive evidence only. A list can omit allocations. */
+/** Brief bank rows can show positive evidence only. The live list has never carried items (507 rows, 2026-12-22), so salary_payments_ids needs a row that does. */
 export interface BriefTransactionHints {
   salary_payments_ids?: number[];
   payroll_hint?: string;
