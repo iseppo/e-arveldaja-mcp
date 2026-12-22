@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**You can now record when e-arveldaja refuses requests because there were too many.** This is off by default, and nothing changes unless you switch it on. When it is on, each refusal adds one line to a file on your own computer, and the server sends requests more slowly for a few minutes. The file holds no keys, company names or amounts, and it is not sent anywhere.
+
+Details: `EARVELDAJA_RATE_LIMIT_DIAGNOSTICS=true` appends one JSON line per HTTP 429 to `rate-limit-log.jsonl` (0600) in the global config directory: masked path, attempt, requests sent in the last 1/10/60/300 s, failures in the last 60 s, `Retry-After`, `cf-*`, `server` and rate-limit headers, and the kind of body. The interval between requests doubles from 100 ms up to 1000 ms per 429 and halves after every 60 s without one. Counts and slowdown are shared by all connections to the same API server. Retry rules are unchanged.
+
 ## [0.57.1] - 2026-12-22
 
 **A transfer between your own accounts waits for your review again when its direction is not proven.** e-arveldaja now returns the stored direction of every bank row (changed by RIK in December 2026). Because of that, version 0.57.0 and older could propose booking only one side of such a transfer and leave the other side open. Now both sides stay together as one review item. Transfers imported from a bank statement with a proven direction are matched as before.

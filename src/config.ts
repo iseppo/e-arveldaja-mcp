@@ -273,6 +273,11 @@ export function documentReadingEnabled(env: NodeJS.ProcessEnv = process.env): bo
   return envFlagEnabled(env.EARVELDAJA_DOCUMENT_READING);
 }
 
+/** Local 429 log and slowdown (src/rate-limit-diagnostics.ts). Off by default. */
+export function rateLimitDiagnosticsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return envFlagEnabled(env.EARVELDAJA_RATE_LIMIT_DIAGNOSTICS);
+}
+
 /** Resolve the tool-exposure policy from environment variables. */
 export function getToolExposureConfig(env: NodeJS.ProcessEnv = process.env): ToolExposureConfig {
   return {

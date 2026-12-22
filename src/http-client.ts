@@ -4,6 +4,7 @@ import { wrapUntrustedOcr } from "./mcp-json.js";
 import { buildConnectionFingerprint } from "./connection-fingerprint.js";
 import { PACKAGE_VERSION } from "./package-version.js";
 import { AUTH_BRAKE, authBrakeFor, recordAuthenticatedSuccess, type AuthBrake } from "./api-health.js";
+import { rateLimitDiagnosticsFor } from "./rate-limit-diagnostics.js";
 
 /** Tells e-arveldaja which client and version sent a request; it names no user or company. */
 export const USER_AGENT = `e-arveldaja-mcp/${PACKAGE_VERSION}`;
@@ -209,6 +210,8 @@ export class HttpClient {
   private readonly minIntervalMs = 100; // Max ~10 req/sec
   /** Shared by every connection to the same API server. */
   private readonly authBrake: AuthBrake;
+  /** Opt-in 429 log and slowdown, shared like the brake; undefined (no effect) unless switched on. */
+  private readonly rateLimitDiagnostics: ReturnType<typeof rateLimitDiagnosticsFor>;
 
   constructor(
     private config: Config,
@@ -226,6 +229,7 @@ export class HttpClient {
     this.connectionFingerprint = buildConnectionFingerprint(config);
     this.apiBaseUrl = config.baseUrl.trim().replace(/\/+$/, "");
     this.authBrake = authBrakeFor(this.apiBaseUrl);
+    this.rateLimitDiagnostics = rateLimitDiagnosticsFor(this.apiBaseUrl, this.minIntervalMs);
   }
 
   private assertRequestAllowed(method: HttpMethod): void {
@@ -234,7 +238,7 @@ export class HttpClient {
 
   private async waitForRateLimitTurn(): Promise<void> {
     const enforce = async () => {
-      const delayMs = Math.max(0, this.nextAllowedAt - Date.now());
+      const delayMs = Math.max(0, this.nextAllowedAt - Date.now(), this.rateLimitDiagnostics?.slowdownWaitMs() ?? 0);
       if (delayMs > 0) {
         await new Promise(resolve => setTimeout(resolve, delayMs));
       }
@@ -569,6 +573,7 @@ export class HttpClient {
 
       try {
         let response: Response;
+        const sent = this.rateLimitDiagnostics?.recordSend(method, signingPath, attempt + 1);
         try {
           response = await fetch(url.toString(), {
             method,
@@ -582,6 +587,7 @@ export class HttpClient {
             redirect: "manual",
           });
         } catch (error) {
+          sent?.noAnswer();
           if (
             HttpClient.isRetryableError(error) &&
             HttpClient.isIdempotentMethod(method) &&
@@ -594,6 +600,8 @@ export class HttpClient {
           }
           throw HttpClient.formatNetworkError(method, path, error);
         }
+
+        sent?.answered(response);
 
         // With redirect:"manual", a 3xx is surfaced (not followed) as an opaque
         // redirect or a bare 3xx status. Refuse it explicitly rather than let it

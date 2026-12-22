@@ -989,8 +989,8 @@ export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
 
 /** Every detected threshold that is not a registered constant boundary, by constant name. */
 export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
-  // size (53)
-  MAX_DOCUMENT_ENTRY_BYTES: "size",
+  // size (54)
+  MAX_DOCUMENT_ENTRY_BYTES: "size", BODY_SNIFF_MAX_CHARS: "size",
   ARIREGISTER_MAX_BYTES: "size", FAILURE_DETAIL_TEXT_MAX: "size", BINARY_RESPONSE_MAX_BYTES: "size", CACHE_MAX_ENTRIES: "size", CSV_MAX_SIZE_DEFAULT: "size",
   ECB_CACHE_MAX_ENTRIES: "size", ECB_MAX_BODY_BYTES: "size", EMTA_MAX_BODY_BYTES: "size", JOURNAL_TITLE_MAX_LENGTH: "size",
   LHV_PROVISIONAL_ROW_IDS_MAX: "size", LOST_VALUE_MAX_CROPS: "size", LOST_VALUE_MAX_PAGES: "size", LOST_VALUE_OCR_QUEUE_MAX: "size",
@@ -1012,9 +1012,10 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
   PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display", ZERO_WRITE_HELD_LIST_CHARS: "display",
-  // time (7)
+  // time (9)
   AUDIT_LABEL_FAILURE_RETRY_MS: "time", AUDIT_LOCK_SLOW_WAIT_MS: "time", BUNDLE_LOCK_MAX_WAIT_MS: "time", COMPANY_IDENTITY_RETRY_MS: "time",
   FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time",
+  SENT_HISTORY_MS: "time", SLOWDOWN_STEP_MS: "time",
   // unit (6); CENT_SNAP_NOISE is float representation error of a cent value (1e-13 relative), no money bound;
   // FLOAT_NOISE_MIN_DIGITS is DBL_DIG + 1 (a double keeps every decimal of up to 15 significant digits), pinned both
   // ways by src/ev4-exact-observations.test.ts (a 15-digit spelling is literal, a 16-digit one is noise)
