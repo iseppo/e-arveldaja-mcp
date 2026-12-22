@@ -151,21 +151,23 @@ describe("field evidence of the selected label and value (#65 part 2)", () => {
     expect(generic.fields.extraction_notes).toBeUndefined();
   });
 
-  it("on a tilted photo two equal dates in one column are not told apart by a label between them", () => {
+  it("on a tilted photo names no copy when an equal date above or below is about as close to the label", () => {
     const word = (text: string, x: number, y: number, height: number): LayoutTextItem => ({ text, x, y, width: text.length * CHAR, height, pageNum: 1, confidence: 0.95 });
+    // The first date belongs to "Kuupäev" but the tilt puts it nearest to "Maksetähtaeg".
     const items = [
-      word("Arve nr KX-5521", 40, 60, 9), word("Kuupäev:", 400, 185, 16), word("12.05.2026", 506, 197, 10),
-      word("Maksetähtaeg:", 400, 202, 17), word("12.05.2026", 506, 212, 10),
+      word("Arve nr KX-5521", 40, 60, 9), word("Kuupäev:", 400, 182, 16), word("12.05.2026", 506, 197, 10),
+      word("Maksetähtaeg:", 400, 199, 16), word("12.05.2026", 506, 210, 10),
     ];
-    const { fields, due } = read({ items, text: "Arve nr KX-5521\nKuupäev:\nMaksetähtaeg:   12.05.2026\n12.05.2026" });
+    const { fields, due } = read({ items, text: "Arve nr KX-5521\nKuupäev:\nMaksetähtaeg:   12.05.2026" });
     expect(fields.due_date).toBe("2026-05-12");
-    expect(due?.bbox?.y).not.toBe(197);
+    expect(due).toEqual({ field: "due_date", value: "2026-05-12", source: "label", rationale: "labeled" });
   });
 
   it("a tall logo beside the header does not join its lines", () => {
     const doc = layout([[["Arve nr", 300], ["KX-5521", 420]], [["Kuupäev", 300], ["12.05.2026", 420]], [["Tähtaeg", 300], ["26.05.2026", 420]], ...TOTALS]);
-    doc.items.push({ text: "NÄIDIS", x: 40, y: 98, width: 180, height: 50, pageNum: 1 });
+    doc.items.push({ text: "NÄIDIS", x: 40, y: 92, width: 180, height: 50, pageNum: 1 });
     const { date, due } = read(doc);
     expect([date?.bbox, due?.bbox]).toEqual([boxOf(doc.items, "12.05.2026"), boxOf(doc.items, "26.05.2026")]);
+    expect([date?.label?.text, due?.label?.text]).toEqual(["Kuupäev", "Tähtaeg"]);
   });
 });
