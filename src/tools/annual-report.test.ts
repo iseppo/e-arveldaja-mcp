@@ -2580,12 +2580,12 @@ describe("annual report / year-end close real-chart MINORs", () => {
     });
   });
 
-  it("nets related-party credit notes, never sums foreign net_price as EUR and skips deleted invoices", async () => {
+  it.each([["CREDIT_INVOICE", 10000], ["CREDIT-INVOICE", -10000], ["CREDIT-INVOICE", 10000]])("nets a related-party %s of %i, never sums foreign net_price as EUR and skips deleted invoices", async (sale_invoice_type, creditNet) => {
     const clients = [{ id: 2, name: "Seotud OÜ", is_related_party: true, is_deleted: false }];
     const sale = { clients_id: 2, journal_date: "2025-03-01", status: "CONFIRMED", cl_currencies_id: "EUR" };
     const saleInvoices = [
       { ...sale, id: 11, base_net_price: 10000, net_price: 10000 },
-      { ...sale, id: 12, sale_invoice_type: "CREDIT_INVOICE", base_net_price: 10000, net_price: 10000 },
+      { ...sale, id: 12, sale_invoice_type, base_net_price: creditNet, net_price: creditNet },
       { ...sale, id: 13, net_price: 400 },
       { ...sale, id: 14, net_price: 900, is_deleted: true },
     ];

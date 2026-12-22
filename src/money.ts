@@ -148,16 +148,29 @@ export function eurGross(inv: { base_gross_price?: number | null; gross_price?: 
   return effectiveGross(inv);
 }
 
+/** Comparable sale_invoice_type: RIK returns "CREDIT-INVOICE" (live 2026-12-22), the tools send "CREDIT_INVOICE". */
+export function saleInvoiceTypeKey(type: string | null | undefined): string {
+  return (type ?? "").trim().toUpperCase().replace("-", "_");
+}
+
 /**
- * Credit invoices (SaleInvoice.sale_invoice_type === "CREDIT_INVOICE") are
- * sometimes stored with a positive gross_price, which would inflate AR instead
- * of reducing it. Normalize to a negative contribution (same -Math.abs()
- * convention as estonian-tax.ts's saleInvoiceTurnoverAmount). PurchaseInvoice
- * has no equivalent type field — purchase-side credit notes already carry a
- * negative gross_price — so this is a no-op for payables.
+ * A sale credit note: money owed TO the customer. `credit_sale_invoices_id` is
+ * the credit note's reference to the original invoice. A missing or unknown
+ * type is not a credit note, so it never changes a sign.
  */
-export function signedByInvoiceType(amount: number, inv: { sale_invoice_type?: string }): number {
-  return inv.sale_invoice_type === "CREDIT_INVOICE" ? -Math.abs(amount) : amount;
+export function isSaleCreditNote(inv: { sale_invoice_type?: string | null; credit_sale_invoices_id?: number | null }): boolean {
+  return Boolean(inv.credit_sale_invoices_id) || saleInvoiceTypeKey(inv.sale_invoice_type) === "CREDIT_INVOICE";
+}
+
+/**
+ * RIK stores its own sale credit notes with a negative gross; one stored with a
+ * positive gross would inflate AR and turnover instead of reducing them. Both
+ * become a negative contribution, and a negative amount is never negated again.
+ * PurchaseInvoice has no equivalent type field — purchase-side credit notes
+ * already carry a negative gross_price — so this is a no-op for payables.
+ */
+export function signedByInvoiceType(amount: number, inv: Parameters<typeof isSaleCreditNote>[0]): number {
+  return isSaleCreditNote(inv) ? -Math.abs(amount) : amount;
 }
 
 /**

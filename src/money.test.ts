@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { roundMoney, roundMoneyExact, parseVatRateDropdown, effectiveGross } from "./money.js";
+import { roundMoney, roundMoneyExact, parseVatRateDropdown, effectiveGross, isSaleCreditNote, signedByInvoiceType } from "./money.js";
 
 describe("roundMoney", () => {
   it("rounds to 2 decimal places", () => {
@@ -156,5 +156,19 @@ describe("roundMoneyExact (decimal operands, one rounding)", () => {
     expect(() => roundMoneyExact([Number.POSITIVE_INFINITY])).toThrow();
     expect(() => roundMoneyExact(["1,20"])).toThrow();
     expect(() => roundMoneyExact([1], [0])).toThrow();
+  });
+});
+
+describe("sale credit notes", () => {
+  it.each([
+    [{ sale_invoice_type: "CREDIT-INVOICE" }, true], [{ sale_invoice_type: "CREDIT_INVOICE" }, true], [{ sale_invoice_type: " credit-invoice " }, true],
+    [{ sale_invoice_type: "INVOICE", credit_sale_invoices_id: 7 }, true],
+    [{ sale_invoice_type: "INVOICE", credit_sale_invoices_id: null }, false], [{ sale_invoice_type: "" }, false], [{}, false],
+    // An unknown type never flips a sign.
+    [{ sale_invoice_type: "PREPAYMENT" }, false],
+  ])("recognises both spellings and the credited invoice (%j)", (invoice, credit) => {
+    expect(isSaleCreditNote(invoice)).toBe(credit);
+    // A stored negative stays negative: never negated twice.
+    expect([signedByInvoiceType(200, invoice), signedByInvoiceType(-200, invoice)]).toEqual([credit ? -200 : 200, -200]);
   });
 });

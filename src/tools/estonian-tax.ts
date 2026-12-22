@@ -11,7 +11,7 @@ import { isCompanyVatRegistered, PurchaseVatHistoricalReviewError } from "../com
 import { recordOwnerReceipt, reserveOwnerReceipt, releaseRejectedOwnerReceipt } from "../receipts/owner-booking.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { computeAllBalances, sumCategory, type AccountBalance } from "./financial-statements.js";
-import { roundMoney, roundMoneyExact } from "../money.js";
+import { isSaleCreditNote, roundMoney, roundMoneyExact, signedByInvoiceType } from "../money.js";
 import { eurosWithinTolerance, toCents } from "../money-cents.js";
 import { create, readOnly } from "../annotations.js";
 import {
@@ -142,8 +142,7 @@ function saleInvoiceTurnoverAmount(invoice: SaleInvoice): number | undefined {
     process.stderr.write(`WARNING: Sale invoice ${invoice.id ?? "unknown"} has no net/gross amount — treating as 0 for VAT threshold check\n`);
     return 0;
   }
-  const amount = roundMoney(raw);
-  return invoice.sale_invoice_type === "CREDIT_INVOICE" ? -Math.abs(amount) : amount;
+  return signedByInvoiceType(roundMoney(raw), invoice);
 }
 
 function thresholdStatus(input: {
@@ -1801,7 +1800,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // An excluded foreign invoice can move the total either way; only an
       // "exceeded" without excluded credit notes stays certain.
       const status = unvaluedSales.length > 0 && computedStatus !== "already_registered" &&
-        !(computedStatus === "exceeded" && unvaluedSales.every(invoice => invoice.sale_invoice_type !== "CREDIT_INVOICE"))
+        !(computedStatus === "exceeded" && !unvaluedSales.some(isSaleCreditNote))
         ? "needs_manual_review"
         : computedStatus;
 

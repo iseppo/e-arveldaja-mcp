@@ -271,7 +271,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
     term_days: z.number().describe("Payment term in days"),
     cl_currencies_id: z.string().optional().describe("Currency (default EUR)"),
     cl_countries_id: z.string().optional().describe("Country (default EST)"),
-    sale_invoice_type: z.string().optional().describe("Type: INVOICE or CREDIT_INVOICE"),
+    sale_invoice_type: z.string().optional().describe("Type: INVOICE or CREDIT_INVOICE (e-arveldaja returns a credit note as CREDIT-INVOICE)"),
     show_client_balance: z.boolean().optional().describe("Show client balance on invoice"),
       items: jsonObjectArrayInput.describe(
         "Invoice items [{products_id, custom_title, amount, unit_net_price, sale_accounts_id?, sale_accounts_dimensions_id?, vat_accounts_id?, vat_rate?, cl_sale_articles_id?, discount_percent?, projects_project_id?, projects_location_id?, projects_person_id?}]. " +

@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 195294,
+    "toolsListBytes": 195348,
     "descriptionsBytes": 30701,
-    "inputSchemasBytes": 133003,
+    "inputSchemasBytes": 133057,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -1918,7 +1918,7 @@
             "type": "string"
           },
           "sale_invoice_type": {
-            "description": "Type: INVOICE or CREDIT_INVOICE",
+            "description": "Type: INVOICE or CREDIT_INVOICE (e-arveldaja returns a credit note as CREDIT-INVOICE)",
             "type": "string"
           },
           "show_client_balance": {

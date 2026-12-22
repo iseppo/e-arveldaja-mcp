@@ -402,7 +402,7 @@ describe("run_accounting_report façade", () => {
     const handler = setup(makeApi({
       saleInvoices: { listAll: vi.fn().mockResolvedValue([
         { ...base, id: 1, number: "A-1", sale_invoice_type: "INVOICE", gross_price: 500, cl_currencies_id: "EUR" },
-        { ...base, id: 2, number: "K-1", sale_invoice_type: "CREDIT_INVOICE", gross_price: 200, cl_currencies_id: "EUR" },
+        { ...base, id: 2, number: "K-1", sale_invoice_type: "CREDIT-INVOICE", gross_price: -200, cl_currencies_id: "EUR" },
         { ...base, id: 3, number: "U-1", sale_invoice_type: "INVOICE", gross_price: 900, cl_currencies_id: "USD" },
       ]) },
     }));

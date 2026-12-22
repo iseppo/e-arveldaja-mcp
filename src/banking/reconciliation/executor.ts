@@ -60,7 +60,7 @@ import {
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { countedNamedNumbers, describeInvoiceState, invoiceLabel, isSaleCreditNote, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
+import { countedNamedNumbers, describeInvoiceState, invoiceLabel, isSaleCreditNoteOrUnknownType, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, foreignSettlementOf, EXACT_FOREIGN_AMOUNT, type MatchCandidate } from "./match-score.js";
 import { fxAccountProblem, fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement, PURCHASE_PREPAYMENT_DAYS } from "./fx-settlement.js";
@@ -587,7 +587,7 @@ export async function runSuggestMatches(
           if (ecbNote !== undefined) fxHold = `${fxHold} ${ecbNote}`;
         }
       }
-      const creditNote = bestMatch.type === "sale_invoice" && openSales.some(inv => inv.id === bestMatch.id && isSaleCreditNote(inv));
+      const creditNote = bestMatch.type === "sale_invoice" && openSales.some(inv => inv.id === bestMatch.id && isSaleCreditNoteOrUnknownType(inv));
       const distribution = creditNote || crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
         ? undefined
         : buildSuggestedDistribution(

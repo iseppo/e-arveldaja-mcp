@@ -7,6 +7,7 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getGlobalConfigDir } from "../config.js";
 import { withOwnedFileLock } from "../file-lock.js";
+import { saleInvoiceTypeKey } from "../money.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord } from "../plan-store.js";
@@ -160,11 +161,23 @@ export function saleCreateMayBeSameEvent(a: SaleCreateIntent, b: SaleCreateInten
     const ac = a.inlineIdentity.reg_code, bc = b.inlineIdentity.reg_code;
     if (ac && bc && ac !== bc) return false;
   }
-  for (const field of ["create_date", "sale_invoice_type", "cl_currencies_id", "gross_price"] as const) {
-    const av = a.invoicePayload[field], bv = b.invoicePayload[field];
-    if (av !== undefined && av !== null && bv !== undefined && bv !== null && av !== bv) return false;
-  }
-  return true;
+  return saleHeadersMayMatch(a.invoicePayload, b.invoicePayload);
+}
+
+/**
+ * Whether two sale headers may be the same invoice; a missing value never rules it out. RIK returns another spelling
+ * of the credit-note type than the tools send and a negative gross, so neither difference proves another invoice.
+ */
+export function saleHeadersMayMatch(a: object, b: object): boolean {
+  const comparable = (header: object, field: string): unknown => {
+    const value = (header as Record<string, unknown>)[field];
+    if (field === "sale_invoice_type" && typeof value === "string") return saleInvoiceTypeKey(value);
+    return field === "gross_price" && typeof value === "number" ? Math.abs(value) : value;
+  };
+  return ["create_date", "sale_invoice_type", "cl_currencies_id", "gross_price"].every(field => {
+    const av = comparable(a, field), bv = comparable(b, field);
+    return av == null || bv == null || av === bv;
+  });
 }
 
 interface Partition {
@@ -383,11 +396,7 @@ export function heldSaleCreate(session: SaleCreateRecoverySession, intent: SaleC
   if (pending) return pending;
   return session.findReleased(intent).find(released => rows.some(row => !released.knownIds?.includes(row.id!) &&
     (released.clientsId == null || row.clients_id == null || row.clients_id === released.clientsId) &&
-    ["create_date", "sale_invoice_type", "cl_currencies_id", "gross_price"].every(key => {
-      const expected = released.intent.invoicePayload[key];
-      const actual = row[key as keyof SaleInvoice];
-      return expected == null || actual == null || expected === actual;
-    })));
+    saleHeadersMayMatch(released.intent.invoicePayload, row)));
 }
 
 export async function postSaleWithRecovery(

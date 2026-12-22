@@ -21,7 +21,7 @@ import { logAudit } from "../audit-log.js";
 import { classifyMutationFailure, WriteRefusedBeforeSendError } from "../mutation-outcome.js";
 import { completeDeliveryRequest, deliveryChannelRequired } from "../api/sale-invoices.api.js";
 import {
-  saleLedgerScope, matchesSaleEvidence, saleCreateRecoveryFor, saleCreateIntent, heldSaleCreate,
+  saleHeadersMayMatch, saleLedgerScope, matchesSaleEvidence, saleCreateRecoveryFor, saleCreateIntent, heldSaleCreate,
   type SaleCreateIntent, type SaleCreateRecoverySession,
 } from "./create-recovery.js";
 import type { SaleInvoice, SaleInvoiceDeliveryRequest } from "../types/api.js";
@@ -381,10 +381,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       const clientId = retainedEvidence?.clientsId ?? intent.clientsId;
       for (const row of rows) {
         if (clientId !== undefined && row.clients_id != null && row.clients_id !== clientId) continue;
-        if (Object.entries(retainedEvidence.intent.invoicePayload).some(([field, value]) =>
-          ["create_date", "sale_invoice_type", "cl_currencies_id", "gross_price"].includes(field)
-          && value != null && (row as unknown as Record<string, unknown>)[field] != null
-          && (row as unknown as Record<string, unknown>)[field] !== value)) continue;
+        if (!saleHeadersMayMatch(retainedEvidence.intent.invoicePayload, row)) continue;
         if (!Number.isSafeInteger(row.id) || row.id! <= 0) { complete = false; continue; }
         // Candidate identity is deliberately conservative. Partial detail cannot
         // prove absence; a possible persisted invoice holds with its ID too.

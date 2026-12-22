@@ -1,4 +1,5 @@
 import type { Posting } from "../types/api.js";
+import { isSaleCreditNote } from "../money.js";
 import type { FakeRikLedger } from "./fake-rik-ledger.js";
 import { type Method, type Row, conflict, success, requireRow, checkDimension } from "./fake-rik-common.js";
 
@@ -144,6 +145,8 @@ export class FakeInvoices {
         row.number_suffix = String(suffix);
       }
       row.number = String(row.number_prefix) + row.number_suffix;
+      // Live 2026-12-22: a credit note reads back with a hyphen.
+      if (isSaleCreditNote(row)) row.sale_invoice_type = "CREDIT-INVOICE";
       if (data.client_name == null && prior?.clients_id !== row.clients_id) row.client_name = client.name;
       row.gross_price = money(net + sum(items, "vat_amount"));
       for (const pct of [5, 9, 13, 20]) {
@@ -227,7 +230,7 @@ export class FakeInvoices {
     }
     const id = this.ledger.allocateJournalId();
     const postings: Posting[] = [];
-    const direction = purchase ? 1 : invoice.sale_invoice_type === "CREDIT_INVOICE" && gross > 0 ? 1 : -1;
+    const direction = purchase ? 1 : isSaleCreditNote(invoice) && gross > 0 ? 1 : -1;
     const post = (accountId: number, dimension: unknown, value: number) => {
       if (!value) return;
       postings.push({ id: id * 1000 + postings.length, journals_id: id, is_deleted: false, accounts_id: accountId,

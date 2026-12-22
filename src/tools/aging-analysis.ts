@@ -111,7 +111,7 @@ export interface MissingEurAmountInvoice {
 }
 
 // Raw, unformatted aging computation — the single source of the bucketing
-// math (bucket boundaries, CREDIT_INVOICE sign handling, the EUR-only totals,
+// math (bucket boundaries, credit-note sign handling, the EUR-only totals,
 // the create_date <= asOfDate gate, rounding). Lists are returned in full. Callers add their own
 // output shape/warnings/OCR-wrapping. Both compute_receivables_aging and
 // compute_payables_aging and the run_accounting_report aging op route through

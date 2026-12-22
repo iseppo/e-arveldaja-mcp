@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 240393,
+    "toolsListBytes": 240447,
     "descriptionsBytes": 36330,
-    "inputSchemasBytes": 167559,
+    "inputSchemasBytes": 167613,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -2048,7 +2048,7 @@
             "type": "string"
           },
           "sale_invoice_type": {
-            "description": "Type: INVOICE or CREDIT_INVOICE",
+            "description": "Type: INVOICE or CREDIT_INVOICE (e-arveldaja returns a credit note as CREDIT-INVOICE)",
             "type": "string"
           },
           "show_client_balance": {

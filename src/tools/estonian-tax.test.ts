@@ -3815,6 +3815,16 @@ describe("check_vat_registration_threshold", () => {
     expect(payload.input_warnings).toEqual([expect.stringContaining("Sale invoice 3 (US-7) is in USD with no EUR base amount")]);
   });
 
+  it.each([["CREDIT_INVOICE", 3000], ["CREDIT-INVOICE", -3000], ["CREDIT-INVOICE", 3000]])("subtracts a %s of %i once, and an unvalued one keeps an exceeded result open", async (sale_invoice_type, net) => {
+    const sale = makeSaleInvoice({ id: 1, journal_date: "2026-01-15", base_net_price: 45000, net_price: 45000 });
+    const valued = parseResult(await getHandler({ vatRegistered: false, saleInvoices: [
+      sale, makeSaleInvoice({ id: 2, journal_date: "2026-02-15", sale_invoice_type, base_net_price: net, net_price: net })] })({ year: 2026 }));
+    expect(valued).toMatchObject({ sale_invoice_confirmed_turnover: 42000, status: "exceeded" });
+    const unvalued = parseResult(await getHandler({ vatRegistered: false, saleInvoices: [
+      sale, makeSaleInvoice({ id: 2, journal_date: "2026-02-15", sale_invoice_type, cl_currencies_id: "USD", net_price: net, gross_price: net })] })({ year: 2026 }));
+    expect(unvalued).toMatchObject({ sale_invoice_confirmed_turnover: 45000, status: "needs_manual_review" });
+  });
+
   it("does not double-count manual buckets that are already included in confirmed sale invoices", async () => {
     const handler = getHandler({
       vatRegistered: false,

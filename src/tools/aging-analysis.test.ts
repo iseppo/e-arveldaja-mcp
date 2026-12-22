@@ -307,11 +307,11 @@ describe("as_of_date membership", () => {
 // ---------------------------------------------------------------------------
 
 describe("CREDIT_INVOICE sign normalization", () => {
-  it("normalizes a positive-priced credit invoice to a negative contribution, reducing the total", async () => {
+  // RIK returns CREDIT-INVOICE with a negative gross; a positive one must subtract too, and a negative one only once.
+  it.each([["CREDIT_INVOICE", 200], ["CREDIT-INVOICE", -200], ["CREDIT-INVOICE", 200]])("a %s of %i reduces the total", async (sale_invoice_type, gross_price) => {
     const invoices = [
       invoice({ id: 1, gross_price: 500 }),
-      // Positive-priced credit invoice should subtract, not add, to the total.
-      invoice({ id: 2, sale_invoice_type: "CREDIT_INVOICE", gross_price: 200 }),
+      invoice({ id: 2, sale_invoice_type, gross_price }),
     ];
     const handler = setupReceivables(invoices);
     const result = await handler({ as_of_date: "2024-01-31" });

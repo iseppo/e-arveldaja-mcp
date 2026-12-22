@@ -1529,11 +1529,11 @@ describe("month_end credit invoices, foreign currency, missing create_date, trun
     vi.useRealTimers();
   });
 
-  it("excludes unpaid CREDIT_INVOICE sale invoices from overdue receivables and warns", async () => {
+  it.each([["CREDIT_INVOICE", 200], ["CREDIT-INVOICE", -200], ["CREDIT-INVOICE", 200]])("excludes an unpaid %s of %i from overdue receivables and warns", async (sale_invoice_type, gross_price) => {
     const handler = setupTool("month_end_close_checklist", {
       saleInvoices: [
         makeSaleInvoice({ id: 1, number: "A-1", create_date: "2024-03-01", journal_date: "2024-03-01", term_days: 5, gross_price: 500 }),
-        makeSaleInvoice({ id: 2, number: "K-1", sale_invoice_type: "CREDIT_INVOICE", create_date: "2024-03-01", journal_date: "2024-03-01", term_days: 5, gross_price: 200 }),
+        makeSaleInvoice({ id: 2, number: "K-1", sale_invoice_type, create_date: "2024-03-01", journal_date: "2024-03-01", term_days: 5, gross_price }),
       ],
     });
     const payload = parseMcpResponse((await handler({ month: "2024-03" })).content[0]!.text);

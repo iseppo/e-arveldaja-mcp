@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
-import { captureSaleCreateScope, matchesSaleEvidence, saleCreateIntent, saleCreateRecoveryFor, SaleCreateRecoveryGuard } from "./create-recovery.js";
+import { captureSaleCreateScope, heldSaleCreate, matchesSaleEvidence, saleCreateIntent, saleCreateMayBeSameEvent, saleCreateRecoveryFor, SaleCreateRecoveryGuard } from "./create-recovery.js";
 import type { SaleInvoice } from "../types/api.js";
 
 const intent = saleCreateIntent({ action: "create", client: { name: "Buyer", reg_code: "123" }, create_date: "2026-10-18", gross_price: 124, cl_currencies_id: "EUR", items: [] });
@@ -69,6 +69,21 @@ describe("sale create recovery", () => {
       expect(s.release(marker, intent)).toBe(false);
       expect(s.requiresFreshScan(intent)).toBe(true);
       expect(s.requiresFreshScan(explicit)).toBe(true);
+    });
+  });
+
+  it("finds a persisted credit note although RIK returns another spelling and sign", async () => {
+    const payload = { action: "create" as const, clients_id: 77, create_date: "2026-10-18", sale_invoice_type: "CREDIT_INVOICE", gross_price: 124, cl_currencies_id: "EUR" };
+    const credit = saleCreateIntent(payload);
+    expect(saleCreateMayBeSameEvent(credit, saleCreateIntent({ ...payload, sale_invoice_type: "CREDIT-INVOICE", gross_price: -124 }))).toBe(true);
+    expect(saleCreateMayBeSameEvent(credit, saleCreateIntent({ ...payload, sale_invoice_type: "INVOICE" }))).toBe(false);
+    const runtime = createTestRuntimeSafetyContext();
+    await saleCreateRecoveryFor(runtime).withLock(captureSaleCreateScope(runtime), async s => {
+      const { marker } = s.markIndeterminate(s.reserve(credit), { intent: credit, clientsId: 77 }).publicContext;
+      expect(s.release(marker, credit)).toBe(true);
+      const row = (o: object) => [{ id: 500, clients_id: 77, create_date: "2026-10-18", cl_currencies_id: "EUR", ...o } as SaleInvoice];
+      expect(heldSaleCreate(s, credit, row({ sale_invoice_type: "CREDIT-INVOICE", gross_price: -124 }))?.publicContext.marker).toBe(marker);
+      expect(heldSaleCreate(s, credit, row({ sale_invoice_type: "INVOICE", gross_price: 124 }))).toBeUndefined();
     });
   });
 

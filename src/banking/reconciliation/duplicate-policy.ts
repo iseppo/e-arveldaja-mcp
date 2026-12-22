@@ -23,7 +23,7 @@ import { mentionsImporterMarker } from "../../ledger-markers/description-codec.j
 import { bankReferenceClipped } from "../../bank-transaction-create.js";
 import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "../payroll-remainder-route.js";
 import { salaryPaymentEvidence } from "../salary-payment.js";
-import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNote, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNoteOrUnknownType, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -394,7 +394,7 @@ export function computeExactMatchProjection(
   const thirdPartyPayerReviews: ThirdPartyPayerReview[] = [];
   const consumedInvoiceKeys = new Set<string>();
   const salesById = new Map(openSales.map(inv => [inv.id, inv]));
-  const creditNoteIds = new Set(openSales.filter(isSaleCreditNote).map(inv => inv.id!));
+  const creditNoteIds = new Set(openSales.filter(isSaleCreditNoteOrUnknownType).map(inv => inv.id!));
   const purchasesById = new Map(openPurchases.map(inv => [inv.id, inv]));
 
   // A higher threshold disables rule-based admission. Contradictions still require review.

@@ -7,7 +7,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Account, Journal, SaleInvoice, PurchaseInvoice, Transaction } from "../types/api.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
-import { roundMoney, effectiveGross, eurGross } from "../money.js";
+import { roundMoney, effectiveGross, eurGross, isSaleCreditNote } from "../money.js";
 import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { isOpenInvoiceThrough } from "./aging-analysis.js";
@@ -346,7 +346,7 @@ export interface MonthEndScan {
   /** PARTIALLY_PAID invoices across the overdue_* and due_before_month_end_* lists. */
   partiallyPaidReceivables: number;
   partiallyPaidPayables: number;
-  /** Unpaid confirmed CREDIT_INVOICE sale invoices: money owed TO the customer, left out of the receivables lists. */
+  /** Unpaid confirmed sale credit notes: money owed TO the customer, left out of the receivables lists. */
   excludedCreditInvoices: number;
 }
 
@@ -411,10 +411,10 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
   };
 
   // An unpaid credit invoice is money owed TO the customer, not a receivable:
-  // listing it (at positive gross) as overdue would inflate what is owed to us.
+  // listing it as overdue would misstate what is owed to us.
   const openSalesAll = saleInvoices.filter(inv => isOpenInvoiceThrough(inv, dateTo));
   const openSales = openSalesAll
-    .filter(inv => inv.sale_invoice_type !== "CREDIT_INVOICE")
+    .filter(inv => !isSaleCreditNote(inv))
     .map(inv => ({ inv, due: dueDateOf("sale_invoice", inv) }));
   const openPurchases = purchaseInvoices
     .filter(inv => isOpenInvoiceThrough(inv, dateTo))

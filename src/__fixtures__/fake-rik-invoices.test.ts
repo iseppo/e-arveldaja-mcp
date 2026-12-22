@@ -141,6 +141,19 @@ describe("OpenAPI SaleInvoices, SaleInvoicesDeliveryRequest and ApiFile", () => 
     await expect(api.saleInvoices.update(id, { notes: "No items" })).rejects.toMatchObject(conflict);
   });
 
+  it("returns a sale credit note with the live spelling CREDIT-INVOICE and books it the other way round", async () => {
+    const { api, client, journals } = fixture();
+    const product = await client.post<ApiResponse>("/products", { name: "Synthetic service", code: "S1", cl_sale_articles_id: 1 });
+    for (const unit_net_price of [10, -10]) {
+      const id = (await api.saleInvoices.create({ ...header, sale_invoice_type: "CREDIT_INVOICE", cl_templates_id: 1, cl_countries_id: "EST",
+        number_suffix: "", show_client_balance: false, items: [{ products_id: product.created_object_id!, amount: 1, unit_net_price, custom_title: "Service" }] })).created_object_id!;
+      expect(await api.saleInvoices.get(id)).toMatchObject({ sale_invoice_type: "CREDIT-INVOICE", gross_price: unit_net_price });
+      await api.saleInvoices.confirm(id);
+      expect(journals.get((await api.saleInvoices.get(id)).journals![0]!)).toMatchObject({
+        postings: [{ type: "D", accounts_id: 3100, amount: 10 }, { type: "C", accounts_id: 1210, amount: 10 }] });
+    }
+  });
+
   it("derives sales lines and number, limits system files to registered invoices, records offline deliveries", async () => {
     const { api, client, journals } = fixture();
     const product = await client.post<ApiResponse>("/products", { name: "Synthetic service", code: "S1", cl_sale_articles_id: 1 });

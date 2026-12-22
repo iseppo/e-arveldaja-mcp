@@ -482,7 +482,7 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
 - **Invoices:** a proven incoming row only matches sale invoices, a signed outgoing row only
   purchase invoices; an unsigned `C` stays open to both. An unsigned `D` without any marker
   text proves the direction for a sale invoice only (`hasProvenDirectionFor`). A sale credit note
-  (`isSaleCreditNote`; RIK returns `CREDIT-INVOICE`, the tools write `CREDIT_INVOICE`) competes as a
+  (`isSaleCreditNote` in `src/money.ts`, the one definition; RIK returns `CREDIT-INVOICE` with a negative gross, the tools write `CREDIT_INVOICE`) competes as a
   candidate but is never confirmed automatically (`sale_credit_note`).
 - **Own transfers** need the signed marker: a leg proven only by `D` is never deleted, and an
   unsigned `C` + `D` pair is held as `direction_unresolved`.
