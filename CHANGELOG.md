@@ -12,6 +12,10 @@ Details: `TransactionsApi.confirm` refuses when the signed marker (`CRDT`/`IN` o
 
 Details: `bankTransactionDirection` reads the signed marker first, then a stored `D`, else `unknown`; reviewed bank rows are compared with their `type`, so a changed type stops the confirmation as `transaction_material_drift`; a verified CAMT marker without `dir=` takes its direction from the stored type; own-transfer pairing and deletion still need a signed incoming marker; an unsigned `C` + `D` pair returns `direction_unresolved`.
 
+**More customer payments are matched to sales invoices automatically.** A row stored as money in, without an import marker, no longer stops with "direction not proven". The other rules stay the same: the amount, currency and payer must still match, and exactly one open invoice must fit. A row stored as money in is never matched to a purchase invoice. A row whose import marker fails its check still waits for review.
+
+Details: `auto_confirm_exact_matches` accepts a stored `D` as proof of direction for a sale invoice only when the description holds no CAMT or Wise marker text; this also opens the reference-number and invoice-number rules to such rows.
+
 **You can now record when e-arveldaja refuses requests because there were too many.** This is off by default, and nothing changes unless you switch it on. When it is on, each refusal adds one line to a file on your own computer, and the server sends requests more slowly for a few minutes. The file holds no keys, company names or amounts, and it is not sent anywhere.
 
 Details: `EARVELDAJA_RATE_LIMIT_DIAGNOSTICS=true` appends one JSON line per HTTP 429 to `rate-limit-log.jsonl` (0600) in the global config directory: masked path, attempt, requests sent in the last 1/10/60/300 s, failures in the last 60 s, `Retry-After`, `cf-*`, `server` and rate-limit headers, and the kind of body. The interval between requests doubles from 100 ms up to 1000 ms per 429 and halves after every 60 s without one. Counts and slowdown are shared by all connections to the same API server. Retry rules are unchanged.

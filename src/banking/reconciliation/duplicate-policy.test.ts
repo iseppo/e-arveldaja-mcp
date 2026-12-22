@@ -503,6 +503,32 @@ describe("computeExactMatchProjection direction proof for score-qualified matche
     expect(projection.skipped).toEqual([{ transaction_id: 1210, reason: expect.stringContaining("direction_unproven") }]);
   });
 
+  it("takes a stored D without any marker as proof for a sale invoice", () => {
+    const projection = computeExactMatchProjection([row({ type: "D" })], [vendorSale()], NO_PURCHASES, DEFAULT);
+    expect(projection.confirms.map(c => [c.transactionId, c.invoiceType, c.invoiceId, c.direction])).toEqual([[1210, "sale_invoice", 501, "D"]]);
+  });
+
+  it("never lets a stored D prove a direction next to a marker that does not verify", () => {
+    const signed = withSignedCamtMarker(row({ type: "D" }), "CRDT");
+    const failing = { ...signed, description: signed.description!.replace(/sig=[0-9a-f]+/, "sig=0000000000000000") };
+    const poisoned = { ...signed, description: signed.description!.replace(/\]$/, " br=OTHER]") };
+    const legacyFailing = { ...signed, description: signed.description!.replace(/ dir=CRDT/, "") };
+    const wise = row({ type: "D", description: "WISE:TRANSFER-9 Vendor Logistics [source_direction=IN]" });
+    for (const candidate of [failing, poisoned, legacyFailing, wise]) {
+      expect(candidate.description).not.toBe(signed.description);
+      const projection = computeExactMatchProjection([candidate], [vendorSale()], NO_PURCHASES, DEFAULT);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.skipped).toEqual([{ transaction_id: 1210, reason: expect.stringContaining("direction_unproven") }]);
+    }
+  });
+
+  it("never offers a stored D to a purchase invoice, whatever else matches", () => {
+    const bill = { ...sale({ payment_status: "" }), id: 601, number: "P-601", client_name: "Vendor Logistics" } as unknown as PurchaseInvoice;
+    const matching = { clients_id: INVOICE_CLIENT } as Partial<Transaction>;
+    expect(computeExactMatchProjection([row({ ...matching, type: "D" })], [], [bill], DEFAULT).confirms).toEqual([]);
+    expect(computeExactMatchProjection([row({ ...matching, type: "C" })], [], [bill], DEFAULT).confirms).toHaveLength(1);
+  });
+
   it("does not auto-confirm on a partial name when the marker is a Wise or tampered CAMT one", () => {
     const wise = row({ description: "WISE:TRANSFER-9 Vendor Logistics [source_direction=IN]" });
     const signedOut = withSignedCamtMarker(row(), "DBIT");

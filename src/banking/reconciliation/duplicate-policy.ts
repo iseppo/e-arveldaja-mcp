@@ -19,6 +19,7 @@ import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { companyIdentityKey, normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint, storedBankAccountNo } from "../../camt/duplicate-identity.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
+import { mentionsImporterMarker } from "../../ledger-markers/description-codec.js";
 import { bankReferenceClipped } from "../../bank-transaction-create.js";
 import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "../payroll-remainder-route.js";
 import { salaryPaymentEvidence } from "../salary-payment.js";
@@ -96,7 +97,13 @@ export function verifiedCamtDirection(tx: Transaction): "incoming" | "outgoing" 
   return bankTransactionDirection(tx) === direction ? direction : undefined;
 }
 
+/**
+ * Whether the row's direction is proven to fit the invoice kind. For a sale invoice a stored `D` on a row
+ * with no importer marker text at all also counts: such a row is money in. It never opens a purchase
+ * invoice, and a marker that is present must prove the direction itself.
+ */
 function hasProvenDirectionFor(tx: Transaction, type: MatchCandidate["type"]): boolean {
+  if (type === "sale_invoice" && tx.type === "D" && !mentionsImporterMarker(tx.description)) return true;
   return verifiedCamtDirection(tx) === (type === "sale_invoice" ? "incoming" : "outgoing");
 }
 
@@ -160,9 +167,9 @@ function currencyEvidenceGap(tx: Transaction, inv: SaleInvoice | PurchaseInvoice
  * - an explicit EUR row (a missing currency is not proof; no differing base)
  *   vs EUR invoice, cents-exact (`exact_amount`, never Tier A or a
  *   cross-currency reason);
- * - a checksum-verified CAMT direction matching the invoice kind (incoming ↔
- *   sale, outgoing ↔ purchase); an unsigned, Wise-only or tampered row never
- *   qualifies;
+ * - a proven direction matching the invoice kind (`hasProvenDirectionFor`):
+ *   a checksum-verified CAMT marker, or for a sale invoice a stored `D` on a
+ *   row without any marker; a Wise-only or tampered row never qualifies;
  * - the reference names exactly one open invoice of either kind;
  * - the invoice is CONFIRMED and unpaid ("", null, NOT_PAID).
  * The caller still requires a single candidate, consumes the invoice key and
