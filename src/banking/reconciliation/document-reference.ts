@@ -235,6 +235,15 @@ export function saleInvoiceNumber(inv: Pick<SaleInvoice, "number" | "number_pref
   return inv.number ?? `${inv.number_prefix ?? ""}${inv.number_suffix ?? ""}`;
 }
 
+/**
+ * A sale credit note: money owed TO the customer, never settled by a receipt. RIK reads one back as "CREDIT-INVOICE",
+ * the tools create "CREDIT_INVOICE". A missing type alone is an ordinary invoice, so incomplete data holds nothing.
+ */
+export function isSaleCreditNote(inv: Pick<SaleInvoice, "credit_sale_invoices_id"> & { sale_invoice_type?: string | null }): boolean {
+  const type = inv.sale_invoice_type?.trim().toUpperCase();
+  return Boolean(inv.credit_sale_invoices_id) || (type !== undefined && type !== "" && type !== "INVOICE");
+}
+
 /** An invoice a payment text may name, with what the owner needs to see about it. */
 export interface NamedInvoicePoolEntry {
   type: "sale_invoice" | "purchase_invoice";

@@ -810,6 +810,20 @@ describe("analyze_unconfirmed_transactions", () => {
       });
     });
 
+    it("leaves a payment that matches a sale credit note for review, without a distribution", async () => {
+      const handler = setupTool({
+        transactions: [{ id: 50, status: "PROJECT", is_deleted: false, type: "D", amount: 200, date: "2026-03-20", accounts_dimensions_id: 100,
+          cl_currencies_id: "EUR", description: "Incoming payment", bank_account_name: "Vendor OÜ", bank_account_no: null }],
+        bankAccounts: defaultBankAccounts,
+        sales: [{ id: 30, status: "CONFIRMED", payment_status: "NOT_PAID", number: "KR-30", clients_id: 30, client_name: "Vendor OÜ",
+          gross_price: 200, sale_invoice_type: "CREDIT_INVOICE" }],
+      });
+      const [suggestion] = parseToolPayload<AnalyzeUnconfirmedPayload>((await handler({ min_confidence: 0 })).content[0]!.text).suggestions;
+      expect(suggestion).toMatchObject({ suggested_action: "manual_review", candidate_invoices: [{ related_table: "sale_invoices", related_id: 30 }] });
+      expect(suggestion!.reason).toContain("credit note");
+      expect(suggestion!.distribution).toBeUndefined();
+    });
+
     it("matches a purchase invoice by amount", async () => {
       const handler = setupTool({
         transactions: [{

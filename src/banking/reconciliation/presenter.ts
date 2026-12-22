@@ -46,7 +46,8 @@ import type {
 } from "./types.js";
 import type { ReconFailure } from "./executor.js";
 import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, PAYMENT_TEXT_NAMES_VOIDED_INVOICE } from "./document-reference.js";
-import { SALARY_PAYMENT } from "./duplicate-policy.js";
+import { SALARY_PAYMENT, SALE_CREDIT_NOTE } from "./duplicate-policy.js";
+import { DIRECTION_TYPE_CONFLICT } from "../transaction-material-snapshot.js";
 
 // --- Wire payload types ------------------------------------------------------
 //
@@ -925,6 +926,8 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   const documentReviews = projection.skipped.filter(row => row.reason.startsWith("document_reference_review:"));
   const paymentTextConflicts = projection.skipped.filter(row => row.reason.startsWith(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}:`));
   const salaryPayments = projection.skipped.filter(isSalaryPaymentSkip);
+  const creditNotes = projection.skipped.filter(row => row.reason.startsWith(`${SALE_CREDIT_NOTE}:`));
+  const typeConflicts = projection.skipped.filter(row => row.reason.startsWith(`${DIRECTION_TYPE_CONFLICT}:`));
 
   const counts = {
     total_unconfirmed: projection.totalUnconfirmed,
@@ -941,6 +944,8 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     fx_difference_review: fxReviews.length,
     [PAYMENT_TEXT_NAMES_OTHER_INVOICE]: paymentTextConflicts.length,
     [SALARY_PAYMENT]: salaryPayments.length,
+    [SALE_CREDIT_NOTE]: creditNotes.length,
+    [DIRECTION_TYPE_CONFLICT]: typeConflicts.length,
     third_party_payer_reviews: projection.thirdPartyPayerReviews.length,
     blocked_duplicates: projection.blockedDuplicateSuspects.length,
     duplicates: duplicateCount,
@@ -1001,6 +1006,8 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     ["fx_difference_review", fxReviews],
     [PAYMENT_TEXT_NAMES_OTHER_INVOICE, paymentTextConflicts],
     [SALARY_PAYMENT, salaryPayments],
+    [SALE_CREDIT_NOTE, creditNotes],
+    [DIRECTION_TYPE_CONFLICT, typeConflicts],
     ["transaction_not_pending", notPending],
   ] as const) {
     warnings.push(...cappedWarnings(code, rows.map(row => ({
@@ -1171,6 +1178,8 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       foreign_amount_exact: moreHint,
       fx_difference_line: moreHint,
       fx_difference_review: moreHint,
+      [SALE_CREDIT_NOTE]: moreHint,
+      [DIRECTION_TYPE_CONFLICT]: moreHint,
       transaction_not_pending: moreHint,
       possible_duplicate: duplicateHint,
       blocked_duplicate_suspect: blockedHint,

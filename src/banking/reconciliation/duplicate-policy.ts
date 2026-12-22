@@ -23,7 +23,7 @@ import { mentionsImporterMarker } from "../../ledger-markers/description-codec.j
 import { bankReferenceClipped } from "../../bank-transaction-create.js";
 import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "../payroll-remainder-route.js";
 import { salaryPaymentEvidence } from "../salary-payment.js";
-import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNote, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -62,6 +62,8 @@ export const INVOICE_CLIENT_MISSING_NEXT_ACTION =
 export const REFERENCE_CLIPPED = "reference_clipped";
 /** Astra r2 (M3): explicit salary evidence keeps a row out of every automatic invoice match. */
 export const SALARY_PAYMENT = "salary_payment";
+/** Exact-match skip code: the matching sale invoice is a credit note. */
+export const SALE_CREDIT_NOTE = "sale_credit_note";
 
 /**
  * Why a unique exact match must NOT be auto-confirmed, or `undefined` when the
@@ -392,6 +394,7 @@ export function computeExactMatchProjection(
   const thirdPartyPayerReviews: ThirdPartyPayerReview[] = [];
   const consumedInvoiceKeys = new Set<string>();
   const salesById = new Map(openSales.map(inv => [inv.id, inv]));
+  const creditNoteIds = new Set(openSales.filter(isSaleCreditNote).map(inv => inv.id!));
   const purchasesById = new Map(openPurchases.map(inv => [inv.id, inv]));
 
   // A higher threshold disables rule-based admission. Contradictions still require review.
@@ -602,6 +605,17 @@ export function computeExactMatchProjection(
       // split for the owner to approve. Never confirmed here.
       const splitReason = splitWithoutMatch();
       if (splitReason !== undefined) skipped.push({ transaction_id: tx.id, reason: splitReason });
+      continue;
+    }
+    // A credit note keeps competing above, so it never makes another invoice look unique, but it is never settled here.
+    const creditNote = (candidates.length === 0 ? foreignAmountMatches : candidates)
+      .find(c => c.type === "sale_invoice" && creditNoteIds.has(c.id));
+    if (creditNote !== undefined) {
+      skipped.push({
+        transaction_id: tx.id,
+        reason: `${SALE_CREDIT_NOTE}: sale_invoice #${creditNote.id} is a credit note (money owed to the customer), so this payment is not booked to it automatically. `
+          + "Check what the customer paid. Confirm the row by hand against the right invoice, or against the credit note only if the owner says so.",
+      });
       continue;
     }
     if (candidates.length !== 1) continue;

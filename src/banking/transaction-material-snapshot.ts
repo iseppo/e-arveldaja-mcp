@@ -216,12 +216,12 @@ export function changedLinkedInvoiceFields(expected: LinkedInvoiceMaterialSnapsh
   return [...new Set(fields)];
 }
 
-/** A deterministic refusal BEFORE register; a prior own client write may remain. */
 /** `changed_fields` entry of a row whose stored type contradicts its signed marker (`storedTypeContradictsMarker`). */
 export const DIRECTION_TYPE_CONFLICT = "direction_type_conflict";
 export const DIRECTION_TYPE_CONFLICT_REASON = "the bank statement marker and the direction stored in e-arveldaja disagree (money in or money out), so it would be booked the wrong way round";
-export const DIRECTION_TYPE_CONFLICT_NEXT_ACTION = "Check the row against the bank statement. If the statement direction is right, delete this unconfirmed row with the owner's approval and import that statement again, which stores the right direction.";
+export const DIRECTION_TYPE_CONFLICT_NEXT_ACTION = "Check the row against the bank statement. If the statement direction is right, delete this unconfirmed row with the owner's approval (delete_transaction on the standard or full profile, or in e-arveldaja) and import that statement again, which stores the right direction.";
 
+/** A deterministic refusal BEFORE register; a prior own client write may remain. */
 export class TransactionMaterialDriftError extends Error {
   readonly category = "transaction_material_drift";
   readonly register_attempted = false;

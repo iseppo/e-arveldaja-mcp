@@ -30,7 +30,7 @@ import {
 } from "../__fixtures__/accounting-workflow.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { fixturePurchaseReadback } from "../__fixtures__/purchase-readback.js";
-import { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
+import { DIRECTION_TYPE_CONFLICT_NEXT_ACTION, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import { runWithToolProfile } from "../tool-profile.js";
 import type { CreatePurchaseInvoiceData, PurchaseInvoice } from "../types/api.js";
 import type { ClassifiedTransactionGroupResult } from "./classification-types.js";
@@ -1881,7 +1881,7 @@ describe("classification operations — ledger context (F6)", () => {
       description: spec.description ?? "laen",
     });
     return {
-      id: spec.id, status: "PROJECT", is_deleted: false, type: "C", amount: spec.amount, date: spec.date,
+      id: spec.id, status: "PROJECT", is_deleted: false, type: spec.direction === "CRDT" ? "D" : "C", amount: spec.amount, date: spec.date,
       accounts_id: 1020, accounts_dimensions_id: spec.dim ?? 100, bank_account_name: spec.name,
       bank_account_no: null, bank_ref_number: null, ref_number: null, cl_currencies_id: spec.currency ?? "EUR", description,
     };
@@ -2177,6 +2177,20 @@ describe("classification operations — ledger context (F6)", () => {
       transaction_id: 17, code: "camt_marker_unverified",
       next_action: expect.stringMatching(/^legacy_truncated_camt_marker: .*confirm it manually/),
     })]);
+  });
+
+  it("(h3) a marker that contradicts the stored type is review only, with the direction conflict and its next step", async () => {
+    const conflict = { ...camtRow({ id: 18, amount: 900, date: "2026-09-14", direction: "DBIT", name: "Müüja OÜ" }), type: "D" };
+    const { operations } = ledgerOperations({ rows: [conflict] });
+    const result = await analyze(operations);
+    expect(result.groups).toEqual([]);
+    expect(result.possibleDuplicates).toEqual([expect.objectContaining({
+      transaction_id: 18, code: "direction_type_conflict", next_action: DIRECTION_TYPE_CONFLICT_NEXT_ACTION,
+    })]);
+    const compact = JSON.stringify(renderClassificationAnalysisCompact({ result, accountsDimensionsId: 100 }).summary.warnings);
+    expect(compact).toContain("direction_type_conflict");
+    expect(compact).toContain(DIRECTION_TYPE_CONFLICT_NEXT_ACTION);
+    expect(compact).not.toContain("may already be booked");
   });
 
   describe("history-based account distribution (live 2026-10-30 'Kassasse')", () => {
@@ -2790,6 +2804,30 @@ describe("classification operations — ledger context (F6)", () => {
       expect(api.transactions.confirm).toHaveBeenNthCalledWith(2, 62,
         [{ related_table: "accounts", related_id: 1010, related_sub_id: 391, amount: 25 }],
         expect.objectContaining({ expectedLinkedInvoices: {}, expectedTransaction: expect.objectContaining({ clients_id: 77 }) }));
+    });
+
+    it.each(["account_distribution", "purchase_invoice"] as const)("a marker that contradicts the stored type is refused before any write (%s)", async apply_mode => {
+      const history = kassaHistory([[1010, 391], [1010, 391]]);
+      const pending = payments();
+      const good = historyOperations({ rows: [...pending, ...history.transactions], journals: history.journals, accounts: KASSA_ACCOUNTS, allowWrites: true });
+      const group = (await analyze(good.operations)).groups[0]!;
+      const { api, operations } = historyOperations({
+        rows: [...pending.map(row => ({ ...row, type: "D" })), ...history.transactions], journals: history.journals, accounts: KASSA_ACCOUNTS, allowWrites: true,
+      });
+      const classificationsJson = { groups: [{ ...group, apply_mode, ...(apply_mode === "purchase_invoice"
+        ? { category: "saas_subscriptions" as const, suggested_booking: { ...group.suggested_booking, purchase_article_id: 501 } } : {}) }] };
+      const dry = await operations.applyClassifications({ classificationsJson });
+      if (!dry.ok) throw new Error("dry run failed");
+      expect(dry.value.results[0]!.status).toBe("skipped");
+      const notes = dry.value.results[0]!.notes.join(" ");
+      expect(notes).toContain("direction_type_conflict");
+      expect(notes).toContain(DIRECTION_TYPE_CONFLICT_NEXT_ACTION);
+      expect(notes).not.toContain("would");
+      const executed = await operations.applyClassifications({ classificationsJson, execute: true, planHandle: dry.value.planHandle });
+      if (!executed.ok) throw new Error(executed.error.code);
+      expect(executed.value.results[0]!.status).toBe("skipped");
+      expect(api.transactions.update).not.toHaveBeenCalled();
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
     });
 
     it("a history change after the dry run drifts the plan with zero writes", async () => {

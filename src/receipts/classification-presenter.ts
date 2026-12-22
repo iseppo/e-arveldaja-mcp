@@ -9,6 +9,7 @@ import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js"
 import { boundedRecoveryList } from "./recovery-list.js";
 import { bankRecovery } from "./bank-recovery.js";
 import type { PartialClassificationMutation } from "./classification-types.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION } from "../banking/transaction-material-snapshot.js";
 import type {
   ApplyClassificationsResult,
   ApplyClassificationGroupResult,
@@ -111,7 +112,9 @@ function partitionWarnings(result: UnmatchedAnalysisResult): CompactWarning[] {
     ["already_booked", result.alreadyBooked, "already booked by a journal carrying their bank reference; verify, then delete the PROJECT row"],
     ["counterparty_iban_is_source", result.ownTransfers.filter(selfIban), "show the source account as counterparty. Verify the statement and correct the row before booking"],
     ["own_transfers", result.ownTransfers.filter(row => !selfIban(row)), "transfers between own accounts; reconcile with reconcile_bank_transactions mode=\"inter_account_dry_run\""],
-    ["possible_duplicates", result.possibleDuplicates, "may already be booked by a journal; compare before deleting or classifying"],
+    [DIRECTION_TYPE_CONFLICT, result.possibleDuplicates.filter(row => row.code === DIRECTION_TYPE_CONFLICT),
+      `have a statement marker that contradicts the direction stored in e-arveldaja. ${DIRECTION_TYPE_CONFLICT_NEXT_ACTION}`],
+    ["possible_duplicates", result.possibleDuplicates.filter(row => row.code !== DIRECTION_TYPE_CONFLICT), "may already be booked by a journal; compare before deleting or classifying"],
   ];
   warnings.push(...lists
     .filter(([, rows]) => rows.length > 0)

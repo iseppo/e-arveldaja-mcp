@@ -27,6 +27,7 @@ import {
   type OneSidedInference,
 } from "../banking/reconciliation/inter-account-matcher.js";
 import { comparableTransactionAmount, isAmbiguousForeignInvoiceBase, sameAmountToTheCent } from "../banking/reconciliation/match-score.js";
+import { isSaleCreditNote } from "../banking/reconciliation/document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../camt/duplicate-identity.js";
 import { buildBankAccountLookups } from "./inter-account-utils.js";
 import { toUtcDay } from "../date-utils.js";
@@ -739,6 +740,14 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             suggested_action: "manual_review",
             reason: `ambiguous_foreign_invoice_base: ${invoiceCandidates.length} open invoices compete on a foreign-currency invoice base amount; pick the invoice manually.`,
             candidate_invoices: invoiceCandidates.map(c => ({ related_table: c.table, related_id: c.id })),
+          });
+          continue;
+        }
+
+        if (bestInvoiceMatch?.type === "sale_invoice" && openSales.some(inv => inv.id === bestInvoiceMatch!.id && isSaleCreditNote(inv))) {
+          suggestions.push({
+            ...heldForReview(`The amount matches sale_invoice ${bestInvoiceMatch.id}, which is a credit note (money owed to the customer). Check what the customer paid before confirming the row.`),
+            candidate_invoices: [{ related_table: "sale_invoices", related_id: bestInvoiceMatch.id }],
           });
           continue;
         }

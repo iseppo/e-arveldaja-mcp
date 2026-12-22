@@ -10,7 +10,7 @@ import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js"
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, SaleInvoice, Transaction } from "../types/api.js";
 import { roundMoney } from "../money.js";
-import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { withPurchaseInvoiceLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
@@ -22,7 +22,7 @@ import { reportProgress } from "../progress.js";
 import { logAudit } from "../audit-log.js";
 import { createWithFollowUpAudit } from "../documents/purchase-creation-audit.js";
 import { isProjectTransaction } from "../transaction-status.js";
-import { bankTransactionDirection, signedBankTransactionDirection } from "../bank-transaction-direction.js";
+import { bankTransactionDirection, signedBankTransactionDirection, storedTypeContradictsMarker } from "../bank-transaction-direction.js";
 import { isNotFoundHttpError } from "../http-client.js";
 import { isLiveClient } from "../api/clients.api.js";
 import type { AccountDimension, BankAccount, Journal } from "../types/api.js";
@@ -483,6 +483,12 @@ function partitionByLedgerContext(
         next_action: legacyTruncatedCamtMarkerHint(transaction) ??
           "check the row against the bank statement: its CAMT marker checksum does not verify, so neither its direction nor its counterparty account is proven; correct or re-import the row, then classify again",
       });
+      continue;
+    }
+
+    // The confirm refuses such a row, so nothing (client, supplier, invoice) is written for it either.
+    if (storedTypeContradictsMarker(transaction)) {
+      partition.possibleDuplicates.push({ ...base, journal_ids: [], code: DIRECTION_TYPE_CONFLICT, next_action: DIRECTION_TYPE_CONFLICT_NEXT_ACTION });
       continue;
     }
 

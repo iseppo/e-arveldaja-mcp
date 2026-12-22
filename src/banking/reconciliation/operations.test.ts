@@ -85,6 +85,21 @@ it("keeps the earlier sale invoice on a tie even when the future invoice is only
   expect(outcome.ok && outcome.value.matches[0]?.manual_review_required).toContain("2 invoices score equally");
 });
 
+it("suggests no ready distribution for a sale credit note and says why", async () => {
+  const { operations, api } = setup();
+  const suggest = async () => {
+    const outcome = await operations.suggestMatches({ minConfidence: undefined, blockOnDuplicate: undefined });
+    if (!outcome.ok) throw new Error("suggest failed");
+    return outcome.value.matches[0]!;
+  };
+  expect((await suggest()).distribution).toMatchObject({ related_id: 501 });
+  api.saleInvoices.listAll.mockResolvedValue([{ ...matchingSale(), sale_invoice_type: "CREDIT_INVOICE" }]);
+  const held = await suggest();
+  expect(held.best_match.id).toBe(501);
+  expect(held.distribution).toBeUndefined();
+  expect(held.manual_review_required).toContain("sale_invoice #501 is a credit note");
+});
+
 it("rechecks a paid sales invoice named by the payment before executing its earlier approval", async () => {
   const { api, operations, confirm } = setup();
   const row = withSignedCamtMarker({ ...matchingTx(), description: "Arve nr A-27" }, "CRDT");

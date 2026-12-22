@@ -28,9 +28,10 @@ import { weaveFullRefIntoDescription } from "../bank-transaction-create.js";
 /**
  * A row carrying the Wise importer's signed direction. A journal covers an unsigned row only on a
  * shared reference (Astra rr1 C1), so a fixture whose row a ref-less journal covers states its direction.
+ * Like camtSigned it stores the type the marker proves; a contradicting row spreads another `type` afterwards.
  */
 function wiseSigned<T extends { id: number }>(tx: T, direction: "IN" | "OUT"): T & { description: string } {
-  return { ...tx, description: `WISE:TEST-${tx.id} transfer [source_direction=${direction}]` };
+  return { ...tx, ...("type" in tx ? { type: direction === "IN" ? "D" : "C" } : {}), description: `WISE:TEST-${tx.id} transfer [source_direction=${direction}]` };
 }
 
 function camtSigned<T extends Record<string, any>>(tx: T): T {
@@ -40,6 +41,7 @@ function camtSigned<T extends Record<string, any>>(tx: T): T {
   const signed = {
     cl_currencies_id: "EUR",
     ...tx,
+    ...("type" in tx ? { type: direction === "CRDT" ? "D" : "C" } : {}),
     description: buildCamtDescriptionWithMetadata(clean, {
       date: tx.date, amount: tx.amount, currency: tx.cl_currencies_id ?? "EUR", direction,
       counterparty_name: tx.bank_account_name ?? undefined, counterparty_iban: tx.bank_account_no ?? undefined,
@@ -1734,7 +1736,7 @@ describe("reconcile_inter_account_transfers", () => {
     const { handler } = setupInterAccountTool({
       transactions: [
         { id: 1, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", description: "Ülekanne SEB kontole" },
-        { id: 2, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", description: "WISE:transfer LHV own account [source_direction=IN]" },
+        { id: 2, status: "PROJECT", is_deleted: false, type: "D", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", description: "WISE:transfer LHV own account [source_direction=IN]" },
       ],
       bankAccounts,
     });
@@ -1877,11 +1879,11 @@ describe("reconcile_inter_account_transfers", () => {
     expect(reason).toContain("handled on its own (see its own row)");
   });
 
-  it("pairs reciprocal same-type own-IBAN transfers when the mirror carries a signed incoming marker", async () => {
+  it("pairs reciprocal own-IBAN transfers when the mirror carries a signed incoming marker", async () => {
     const { handler } = setupInterAccountTool({
       transactions: [
         { id: 109, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T109 Transfer to SEB [source_direction=OUT]" },
-        camtSigned({ id: 110, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
+        camtSigned({ id: 110, status: "PROJECT", is_deleted: false, type: "D", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
       ],
       bankAccounts,
     });
@@ -1915,11 +1917,11 @@ describe("reconcile_inter_account_transfers", () => {
     expect(payload.ambiguous_refless).toEqual(expect.arrayContaining([expect.objectContaining({ transaction_ids: [116], code: "mirror_direction_unproven" })]));
   });
 
-  it("pairs reciprocal same-type company-name transfers when the mirror carries a signed incoming marker", async () => {
+  it("pairs reciprocal company-name transfers when the mirror carries a signed incoming marker", async () => {
     const { handler } = setupInterAccountTool({
       transactions: [
         camtSigned({ id: 115, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: null, bank_account_name: "Test OÜ", description: "Transfer out\n[e-arveldaja-mcp:camt d=DBIT s=abc123abc123abcd]" }),
-        camtSigned({ id: 116, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: null, bank_account_name: "Test OÜ", description: "Transfer in\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
+        camtSigned({ id: 116, status: "PROJECT", is_deleted: false, type: "D", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: null, bank_account_name: "Test OÜ", description: "Transfer in\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
       ],
       bankAccounts,
       companyName: "Test OÜ",
@@ -1987,7 +1989,7 @@ describe("reconcile_inter_account_transfers", () => {
     const { handler, api } = setupInterAccountTool({
       transactions: [
         { id: 111, status: "CONFIRMED", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T111 Transfer to SEB [source_direction=OUT]" },
-        camtSigned({ id: 112, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
+        camtSigned({ id: 112, status: "PROJECT", is_deleted: false, type: "D", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
       ],
       bankAccounts,
       journals: [registration],
@@ -2089,14 +2091,14 @@ describe("reconcile_inter_account_transfers", () => {
     expect(api.transactions.delete).not.toHaveBeenCalled();
   });
 
-  it("confirms reciprocal same-type own-IBAN transfers with a single journal and deletes the signed duplicate when execute=true", async () => {
+  it("confirms reciprocal own-IBAN transfers with a single journal and deletes the signed duplicate when execute=true", async () => {
     // Same single-journal invariant as the C/D case — confirming one same-type
     // row creates the full journal; the reciprocal PROJECT row, signed
     // incoming, is a duplicate and is deleted instead of being confirmed.
     const { handler, api } = setupInterAccountTool({
       transactions: [
         { id: 111, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432", bank_account_name: "SEB", description: "WISE:T111 Transfer to SEB [source_direction=OUT]" },
-        camtSigned({ id: 112, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
+        camtSigned({ id: 112, status: "PROJECT", is_deleted: false, type: "D", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678", bank_account_name: "LHV", description: "Transfer from LHV\n[e-arveldaja-mcp:camt d=CRDT s=abc123abc123abcd]" }),
       ],
       bankAccounts,
     });
@@ -2151,7 +2153,7 @@ describe("reconcile_inter_account_transfers", () => {
       expect(api.transactions.delete).not.toHaveBeenCalled();
     });
 
-    it.each(["outgoing", "incoming"] as const)("holds contradictory signed C/C legs when keeping %s", async keep_side => {
+    it.each(["outgoing", "incoming"] as const)("holds signed legs without own-origin evidence when keeping %s", async keep_side => {
       for (const [payee, payer] of [["EE11AAAA", "EE11AAAA"], ["EE862200000000000003", null]] as const) {
         const source = camtSigned({ ...outAtoB, bank_account_no: payee, description: "[e-arveldaja-mcp:camt dir=DBIT]" });
         const mirror = camtSigned({ ...outAtoB, id: 2, accounts_dimensions_id: 22, bank_account_no: payer,
@@ -2165,10 +2167,10 @@ describe("reconcile_inter_account_transfers", () => {
       }
     });
 
-    it.each(["target", "different", "single", "reverse"])("holds a self IBAN and any competing mirror (%s)", async mode => {
+    it.each(["target", "single", "reverse"])("holds a self IBAN and any competing mirror (%s)", async mode => {
       const iban = "EE432200000000000001";
       const source = camtSigned({ ...outAtoB, bank_account_no: iban, description: "[e-arveldaja-mcp:camt dir=DBIT]" });
-      const mirror = camtSigned({ ...outAtoB, type: mode === "different" ? "D" : "C", id: 2, accounts_dimensions_id: 22,
+      const mirror = camtSigned({ ...outAtoB, id: 2, accounts_dimensions_id: 22,
         bank_account_no: iban, description: "[e-arveldaja-mcp:camt dir=CRDT]" });
       const { handler, api } = setupInterAccountTool({
         transactions: mode === "single" ? [source] : mode === "reverse" ? [mirror, source] : [source, mirror],
@@ -2349,11 +2351,11 @@ describe("reconcile_inter_account_transfers", () => {
       expect(api.transactions.confirm.mock.calls[0]![0]).toBe(1);
     });
 
-    it("does not delete a same-type IBAN-less receipt whose payer name only contains the company name", async () => {
+    it("does not delete an IBAN-less receipt whose payer name only contains the company name", async () => {
       // Codex probe: both legs read back type C, directions proven by markers;
       // "Männipuu Client AS" contains but does not equal "Männipuu OÜ".
       const out = { ...outAtoB, bank_account_name: "Männipuu OÜ" };
-      const receipt = { id: 2, status: "PROJECT", is_deleted: false, type: "C", amount: 100, date: "2026-10-01", cl_currencies_id: "EUR", accounts_dimensions_id: 22, bank_account_no: null, bank_account_name: "Männipuu Client AS", ref_number: "CUSTOMER-INVOICE-471", clients_id: null, description: "WISE:TRANSFER-2 arve [source_direction=IN]" };
+      const receipt = { id: 2, status: "PROJECT", is_deleted: false, type: "D", amount: 100, date: "2026-10-01", cl_currencies_id: "EUR", accounts_dimensions_id: 22, bank_account_no: null, bank_account_name: "Männipuu Client AS", ref_number: "CUSTOMER-INVOICE-471", clients_id: null, description: "WISE:TRANSFER-2 arve [source_direction=IN]" };
       const { handler, api } = setupInterAccountTool({
         transactions: [out, receipt],
         bankAccounts: threeAccounts.slice(0, 2),
@@ -2431,7 +2433,7 @@ describe("reconcile_inter_account_transfers", () => {
     });
   });
 
-  describe("MAJOR-1 same-type reciprocal direction", () => {
+  describe("MAJOR-1 reciprocal direction", () => {
     it("L5 does not book either leg one-sided when the reciprocal counterpart lacks own-origin evidence", async () => {
       // Both rows infer each other's account by company name, but the incoming
       // one comes from a third-party IBAN: not a deletable mirror, and booking
@@ -2441,7 +2443,7 @@ describe("reconcile_inter_account_transfers", () => {
         { id: 2, account_name_est: "Wise", account_no: "BE22", iban_code: "BE22", accounts_dimensions_id: 22 },
       ];
       const out = camtSigned({ id: 1, status: "PROJECT", is_deleted: false, type: "C", amount: 100, cl_currencies_id: "EUR", date: "2026-10-01", accounts_dimensions_id: 11, bank_account_no: null, bank_account_name: "Test OÜ", clients_id: null, description: "x\n[e-arveldaja-mcp:camt d=DBIT s=abc123abc123abcd]" });
-      const inc = { id: 2, status: "PROJECT", is_deleted: false, type: "C", amount: 100, cl_currencies_id: "EUR", date: "2026-10-01", accounts_dimensions_id: 22, bank_account_no: "EE99THIRD", bank_account_name: "Test OÜ", clients_id: null, description: "WISE:TRANSFER-1 [source_direction=IN]" };
+      const inc = { id: 2, status: "PROJECT", is_deleted: false, type: "D", amount: 100, cl_currencies_id: "EUR", date: "2026-10-01", accounts_dimensions_id: 22, bank_account_no: "EE99THIRD", bank_account_name: "Test OÜ", clients_id: null, description: "WISE:TRANSFER-1 [source_direction=IN]" };
       const { handler, api } = setupInterAccountTool({ transactions: [out, inc], bankAccounts: accounts });
       const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
 
@@ -2568,57 +2570,55 @@ describe("reconcile_inter_account_transfers", () => {
       });
     }
 
-    for (const sameType of [false, true]) {
-      it(`confirms ${sameType ? "same-type" : "opposite-type"} foreign pairs at their verified EUR base`, async () => {
-        const { handler, api } = setupInterAccountTool({
-          transactions: [
-            { id: 141, status: "PROJECT", is_deleted: false, type: "C", amount: 100, base_amount: 90.91,
-              cl_currencies_id: "USD", currency_rate: 1.1, date: "2026-03-20", accounts_dimensions_id: 100,
-              bank_account_no: "EE987654321098765432", description: "WISE:TRANSFER-141 [source_direction=OUT]" },
-            { id: 142, status: "PROJECT", is_deleted: false, type: sameType ? "C" : "D", amount: 100, base_amount: 90.91,
-              cl_currencies_id: "USD", currency_rate: 1.1, date: "2026-03-20", accounts_dimensions_id: 200,
-              bank_account_no: "EE123456789012345678", description: "WISE:TRANSFER-142 [source_direction=IN]" },
-          ],
-          bankAccounts,
-        });
-        const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
-        expect(done.matched_pairs).toBe(1);
-        expect(api.transactions.confirm).toHaveBeenCalledWith(141, [
-          { related_table: "accounts", related_id: 1020, related_sub_id: 200, amount: 90.91 },
-        ], expect.any(Object));
+    it("confirms foreign pairs at their verified EUR base", async () => {
+      const { handler, api } = setupInterAccountTool({
+        transactions: [
+          { id: 141, status: "PROJECT", is_deleted: false, type: "C", amount: 100, base_amount: 90.91,
+            cl_currencies_id: "USD", currency_rate: 1.1, date: "2026-03-20", accounts_dimensions_id: 100,
+            bank_account_no: "EE987654321098765432", description: "WISE:TRANSFER-141 [source_direction=OUT]" },
+          { id: 142, status: "PROJECT", is_deleted: false, type: "D", amount: 100, base_amount: 90.91,
+            cl_currencies_id: "USD", currency_rate: 1.1, date: "2026-03-20", accounts_dimensions_id: 200,
+            bank_account_no: "EE123456789012345678", description: "WISE:TRANSFER-142 [source_direction=IN]" },
+        ],
+        bankAccounts,
       });
+      const done = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
+      expect(done.matched_pairs).toBe(1);
+      expect(api.transactions.confirm).toHaveBeenCalledWith(141, [
+        { related_table: "accounts", related_id: 1020, related_sub_id: 200, amount: 90.91 },
+      ], expect.any(Object));
+    });
 
-      for (const evidence of ["missing_both_bases", "missing_incoming_base", "conflicting_rate"] as const) {
-        it(`holds ${sameType ? "same-type" : "opposite-type"} pairs with ${evidence} through preparation and execution`, async () => {
-          const outgoing = {
-            id: 141, status: "PROJECT", is_deleted: false, type: "C", amount: 100,
-            cl_currencies_id: "USD", currency_rate: 1.1,
-            ...(evidence === "missing_both_bases" ? {} : { base_amount: evidence === "conflicting_rate" ? 100 : 90.91 }),
-            date: "2026-03-20", accounts_dimensions_id: 100,
-            bank_account_no: "EE987654321098765432", description: "WISE:TRANSFER-141 [source_direction=OUT]",
-          };
-          const incoming = {
-            id: 142, status: "PROJECT", is_deleted: false, type: sameType ? "C" : "D", amount: 100,
-            cl_currencies_id: "USD", currency_rate: 1.1,
-            ...(evidence === "conflicting_rate" ? { base_amount: 100 } : {}),
-            date: "2026-03-20", accounts_dimensions_id: 200,
-            bank_account_no: "EE123456789012345678", description: "WISE:TRANSFER-142 [source_direction=IN]",
-          };
-          const { handler, api } = setupInterAccountTool({ transactions: [outgoing, incoming], bankAccounts });
-          const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false })).content[0]!.text);
-          expect(dry.matched_pairs).toBe(0);
-          expect(dry.matched_one_sided).toBe(0);
-          expect(dry.ambiguous_pairs).toEqual([expect.objectContaining({
-            code: "conflicting_transfer_amounts", candidate_incoming_transaction_ids: [142],
-          })]);
-          const done = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: true, plan_handle: dry.plan_handle })).content[0]!.text);
-          expect(done.matched_pairs).toBe(0);
-          expect(done.matched_one_sided).toBe(0);
-          expect(api.transactions.confirm).not.toHaveBeenCalled();
-          expect(api.transactions.update).not.toHaveBeenCalled();
-          expect(api.transactions.delete).not.toHaveBeenCalled();
-        });
-      }
+    for (const evidence of ["missing_both_bases", "missing_incoming_base", "conflicting_rate"] as const) {
+      it(`holds foreign pairs with ${evidence} through preparation and execution`, async () => {
+        const outgoing = {
+          id: 141, status: "PROJECT", is_deleted: false, type: "C", amount: 100,
+          cl_currencies_id: "USD", currency_rate: 1.1,
+          ...(evidence === "missing_both_bases" ? {} : { base_amount: evidence === "conflicting_rate" ? 100 : 90.91 }),
+          date: "2026-03-20", accounts_dimensions_id: 100,
+          bank_account_no: "EE987654321098765432", description: "WISE:TRANSFER-141 [source_direction=OUT]",
+        };
+        const incoming = {
+          id: 142, status: "PROJECT", is_deleted: false, type: "D", amount: 100,
+          cl_currencies_id: "USD", currency_rate: 1.1,
+          ...(evidence === "conflicting_rate" ? { base_amount: 100 } : {}),
+          date: "2026-03-20", accounts_dimensions_id: 200,
+          bank_account_no: "EE123456789012345678", description: "WISE:TRANSFER-142 [source_direction=IN]",
+        };
+        const { handler, api } = setupInterAccountTool({ transactions: [outgoing, incoming], bankAccounts });
+        const dry = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: false })).content[0]!.text);
+        expect(dry.matched_pairs).toBe(0);
+        expect(dry.matched_one_sided).toBe(0);
+        expect(dry.ambiguous_pairs).toEqual([expect.objectContaining({
+          code: "conflicting_transfer_amounts", candidate_incoming_transaction_ids: [142],
+        })]);
+        const done = parseToolPayload<ReconInterAccountPayload>((await handler({ execute: true, plan_handle: dry.plan_handle })).content[0]!.text);
+        expect(done.matched_pairs).toBe(0);
+        expect(done.matched_one_sided).toBe(0);
+        expect(api.transactions.confirm).not.toHaveBeenCalled();
+        expect(api.transactions.update).not.toHaveBeenCalled();
+        expect(api.transactions.delete).not.toHaveBeenCalled();
+      });
     }
   });
 
@@ -3249,11 +3249,11 @@ describe("reconcile_inter_account_transfers", () => {
       ];
       const base = { status: "PROJECT", is_deleted: false, cl_currencies_id: "EUR", date: "2026-10-01", clients_id: null };
 
-      it("reports a same-type pair whose mirror leg lacks own-origin evidence (counterpart_lacks_own_origin)", async () => {
+      it("reports a pair whose mirror leg lacks own-origin evidence (counterpart_lacks_own_origin)", async () => {
         // Neither leg names the other's registered IBAN: the company names alone
         // do not prove the Wise row is this LHV payment's mirror.
         const lhvOut = camtSigned({ ...base, id: 1, type: "C", amount: 100, accounts_dimensions_id: 11, bank_account_no: "BE77OTHER", bank_account_name: "Männipuu OÜ", description: "x\n[e-arveldaja-mcp:camt dir=DBIT sig=abcdefabcdefabcd]" });
-        const wiseIn = { ...base, id: 2, type: "C", amount: 100, accounts_dimensions_id: 22, bank_account_no: "BE99POOL", bank_account_name: "Männipuu OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
+        const wiseIn = { ...base, id: 2, type: "D", amount: 100, accounts_dimensions_id: 22, bank_account_no: "BE99POOL", bank_account_name: "Männipuu OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
         const { handler, api } = setupInterAccountTool({ transactions: [lhvOut, wiseIn], bankAccounts: lhvWise, companyName: "Männipuu OÜ" });
         const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
 
@@ -3276,7 +3276,7 @@ describe("reconcile_inter_account_transfers", () => {
       // the paying account. Together the two legs prove the transfer.
       const lhvToWise = () => camtSigned({ ...base, id: 1, type: "C", amount: 100, accounts_dimensions_id: 11, bank_account_no: "BE22", bank_account_name: "Männipuu OÜ", description: "x\n[e-arveldaja-mcp:camt dir=DBIT sig=abcdefabcdefabcd]" });
       it("pairs an incoming leg from an unregistered IBAN under the company name when the source names its account (signed incoming)", async () => {
-        const wiseIn = { ...base, id: 2, type: "C", amount: 100, accounts_dimensions_id: 22, bank_account_no: "BE99POOL", bank_account_name: "Männipuu OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
+        const wiseIn = { ...base, id: 2, type: "D", amount: 100, accounts_dimensions_id: 22, bank_account_no: "BE99POOL", bank_account_name: "Männipuu OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
         const { handler, api } = setupInterAccountTool({ transactions: [lhvToWise(), wiseIn], bankAccounts: lhvWise, companyName: "Männipuu OÜ" });
         const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
 
@@ -3300,7 +3300,7 @@ describe("reconcile_inter_account_transfers", () => {
       });
 
       it("never deletes an incoming leg from an unregistered IBAN under a third party's name as a mirror", async () => {
-        const wiseIn = { ...base, id: 2, type: "C", amount: 100, accounts_dimensions_id: 22, bank_account_no: "BE99POOL", bank_account_name: "Kuusepuu OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
+        const wiseIn = { ...base, id: 2, type: "D", amount: 100, accounts_dimensions_id: 22, bank_account_no: "BE99POOL", bank_account_name: "Kuusepuu OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
         const { handler, api } = setupInterAccountTool({ transactions: [lhvToWise(), wiseIn], bankAccounts: lhvWise, companyName: "Männipuu OÜ" });
         const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
 
@@ -3310,7 +3310,7 @@ describe("reconcile_inter_account_transfers", () => {
 
       it("never deletes an incoming leg from an own account without a dimension as a mirror", async () => {
         const accounts = [...lhvWise, { id: 3, account_name_est: "Säästukonto", account_no: "EE33", iban_code: "EE33", accounts_dimensions_id: null }];
-        const wiseIn = { ...base, id: 2, type: "C", amount: 100, accounts_dimensions_id: 22, bank_account_no: "EE33", bank_account_name: "Männipuu OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
+        const wiseIn = { ...base, id: 2, type: "D", amount: 100, accounts_dimensions_id: 22, bank_account_no: "EE33", bank_account_name: "Männipuu OÜ", description: "WISE:TRANSFER-1 [source_direction=IN]" };
         const { handler, api } = setupInterAccountTool({ transactions: [lhvToWise(), wiseIn], bankAccounts: accounts, companyName: "Männipuu OÜ" });
         const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler)).content[0]!.text);
 
@@ -3791,7 +3791,7 @@ describe("reconcile_inter_account_transfers", () => {
             id: 32,
             status: "PROJECT",
             is_deleted: false,
-            type: "C",
+            type: "D",
             amount: 110,
             base_amount: 100,
             cl_currencies_id: "USD",
@@ -5878,6 +5878,57 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
     ]);
   });
 
+  describe("a signed marker that contradicts the stored type is held before pairing and any write", () => {
+    const run = async (transactions: unknown[], args: Record<string, unknown> = {}) => {
+      const { handler, api } = setupInterAccountTool({ transactions, bankAccounts: threeAccounts.slice(0, 2), companyName: "Näide OÜ" });
+      const payload = parseToolPayload<ReconInterAccountPayload>((await executeInterAccount(handler, args)).content[0]!.text);
+      return { api, payload };
+    };
+    const writes = (api: { transactions: Record<string, ReturnType<typeof vi.fn>> }) =>
+      ["update", "confirm", "delete"].map(name => api.transactions[name]!.mock.calls.map(call => call[0]));
+    const out = (type: string, id = 5002) => ({ ...camtRow(id), type });
+    const inc = (type: string, o: { date?: string; amount?: number } = {}) =>
+      ({ ...camtRow(5003, { dir: "CRDT", iban: LHV_IBAN, dim: 300, ...o }), type });
+    const held = (...transaction_ids: number[]) => expect.objectContaining({
+      transaction_ids, code: "transfer_direction_type_conflict",
+      reason: expect.stringMatching(/direction_type_conflict.*delete this unconfirmed row with the owner's approval/s),
+    });
+
+    it.each([["outgoing stored D", out("D"), 5002], ["incoming stored C", inc("C"), 5003]])("a lone %s row: no client write", async (_label, row, id) => {
+      const { api, payload } = await run([row]);
+      expect(writes(api)).toEqual([[], [], []]);
+      expect(payload.matched_one_sided).toBe(0);
+      expect(payload.ambiguous_refless).toEqual([held(id)]);
+    });
+
+    it.each(["outgoing", "incoming"] as const)("a pair with either leg contradicting: neither leg is booked or deleted (keep %s)", async keep_side => {
+      for (const [rows, first, second] of [
+        [[out("C"), inc("C")], 5003, 5002], [[out("D"), inc("D")], 5002, 5003],
+        [[out("C"), inc("C", { date: "2026-10-01" })], 5003, 5002], [[out("C"), inc("C", { amount: 599.5 })], 5003, 5002],
+      ] as Array<[unknown[], number, number]>) {
+        const { api, payload } = await run(rows, { keep_side });
+        expect(writes(api)).toEqual([[], [], []]);
+        expect([payload.matched_pairs, payload.matched_one_sided]).toEqual([0, 0]);
+        expect(payload.ambiguous_refless).toEqual([held(first, second)]);
+      }
+    });
+
+    it("both legs contradicting are held", async () => {
+      const { api, payload } = await run([out("D"), inc("C")]);
+      expect(writes(api)).toEqual([[], [], []]);
+      expect(payload.ambiguous_refless).toEqual([held(5002, 5003), held(5003, 5002)]);
+    });
+
+    it("still books agreeing legs, and an unrelated contradicting row holds nothing", async () => {
+      const paired = await run([out("C"), inc("D")]);
+      expect(writes(paired.api)).toEqual([[5002], [5002], [5003]]);
+      const unrelated = { ...camtRow(5009, { dir: "CRDT", iban: "EE111111111111111111", name: "Klient AS" }), type: "C" };
+      const { api, payload } = await run([out("C"), inc("D"), unrelated]);
+      expect(writes(api)).toEqual([[5002], [5002], [5003]]);
+      expect(payload.ambiguous_refless).toEqual([]);
+    });
+  });
+
   describe("a CAMT marker whose sig fails the checksum fails closed (camt_marker_unverified)", () => {
     const twoAccounts = threeAccounts.slice(0, 2);
 
@@ -6066,20 +6117,18 @@ describe("reconcile_inter_account_transfers: LHV InstrId ↔ Wise reference suff
     });
   }
 
-  for (const type of ["C", "D"]) {
-    for (const amount of [540, 500]) {
-      it(`holds EUR to USD pairs with incoming type ${type} and nominal ${amount}`, async () => {
-        const transactions = [lhvOut(1, undefined), {
-          ...wiseIn(11, "NÄIDE OÜ/69"), type, amount, base_amount: 500, currency_rate: amount / 500, cl_currencies_id: "USD",
-        }];
-        const { handler, api } = setupInterAccountTool({ transactions, bankAccounts: accounts, companyName: company });
-        const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
-        await handler({ execute: true, plan_handle: dry.plan_handle });
-        expect(api.transactions.delete).not.toHaveBeenCalled();
-        expect(api.transactions.confirm).not.toHaveBeenCalled();
-        expect(dry.cross_currency_review[0]?.transaction_ids).toEqual([1, 11]);
-      });
-    }
+  for (const amount of [540, 500]) {
+    it(`holds EUR to USD pairs with nominal ${amount}`, async () => {
+      const transactions = [lhvOut(1, undefined), {
+        ...wiseIn(11, "NÄIDE OÜ/69"), amount, base_amount: 500, currency_rate: amount / 500, cl_currencies_id: "USD",
+      }];
+      const { handler, api } = setupInterAccountTool({ transactions, bankAccounts: accounts, companyName: company });
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
+      await handler({ execute: true, plan_handle: dry.plan_handle });
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(dry.cross_currency_review[0]?.transaction_ids).toEqual([1, 11]);
+    });
   }
 
   for (const extra of [wiseIn(13, "NÄIDE OÜ/68"), lhvOut(2, "68")]) {
@@ -6232,7 +6281,7 @@ describe("reconcile_inter_account_transfers: LHV InstrId ↔ Wise reference suff
   /** An incoming LHV MCP row from the own Wise account. */
   function lhvMcpIn(id: number, date = "2026-05-04") {
     return {
-      id, status: "PROJECT", is_deleted: false, type: "C", amount: 75, cl_currencies_id: "EUR", date,
+      id, status: "PROJECT", is_deleted: false, type: "D", amount: 75, cl_currencies_id: "EUR", date,
       accounts_dimensions_id: 100, bank_account_name: company, bank_account_no: null, bank_ref_number: null, ref_number: null,
       description: buildCamtDescriptionWithMetadata(company, {
         date, amount: 75, currency: "EUR", direction: "CRDT", counterparty_name: company,

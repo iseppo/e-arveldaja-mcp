@@ -473,12 +473,17 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
 - **Marker against type:** a row whose signed marker contradicts its stored type (e.g. `IN` +
   `C` from 0.22.0) is never confirmed, because the booking would be reversed:
   `TransactionsApi.confirm` refuses with `changed_fields: ["direction_type_conflict"]` and
-  exact matching skips it with the same code. Exit: delete the draft, import the statement again.
+  exact matching skips it with the same code. It is held before any write: own-transfer matching
+  reports it as `transfer_direction_type_conflict` together with every row within 7 days that may be
+  its other leg (none is paired or booked alone), and classification lists and skips it.
+  Exit: delete the draft, import the statement again.
 - **Legacy CAMT marker** (no `dir=`): signed over the then-stored type, so when it verifies as
   read, that type is the direction; otherwise it is unverified and held. No retry with the other type.
 - **Invoices:** a proven incoming row only matches sale invoices, a signed outgoing row only
   purchase invoices; an unsigned `C` stays open to both. An unsigned `D` without any marker
-  text proves the direction for a sale invoice only (`hasProvenDirectionFor`).
+  text proves the direction for a sale invoice only (`hasProvenDirectionFor`). A sale credit note
+  (`isSaleCreditNote`; RIK returns `CREDIT-INVOICE`, the tools write `CREDIT_INVOICE`) competes as a
+  candidate but is never confirmed automatically (`sale_credit_note`).
 - **Own transfers** need the signed marker: a leg proven only by `D` is never deleted, and an
   unsigned `C` + `D` pair is held as `direction_unresolved`.
 - **Distribution + direction together** determine the journal at confirmation:

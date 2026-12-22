@@ -20,6 +20,13 @@ const confirmOrDeleteInline = (what: string) => ({
   kind: "ledger_correction", what, tools: ["confirm_transaction", "delete_transaction"], profiles: STANDARD_FULL,
 } as const);
 
+/** The signed marker and the stored type disagree: replace the row (DIRECTION_TYPE_CONFLICT_NEXT_ACTION). */
+const DIRECTION_TYPE_CONFLICT_EXIT = {
+  kind: "ledger_correction",
+  what: "The statement marker and the stored direction disagree: check the row against the bank statement, delete this unconfirmed row with the owner's approval and import that statement again.",
+  tools: ["delete_transaction"], profiles: STANDARD_FULL,
+} as const;
+
 function reconciliation<C extends string>(code: C, exit: HoldSpec["exit"], effect: HoldSpec["effect"] = "review"): HoldSpec<C> {
   return { code, domain: "reconciliation", effect, exit, emitted_by: RECONCILE_TOOLS };
 }
@@ -47,6 +54,7 @@ export const INTER_ACCOUNT_REVIEW_SPECS = {
     confirmOrDeleteInline("A ref-less collision: confirm or delete the rows only after explicit approval.")),
   camt_marker_unverified: reconciliation("camt_marker_unverified",
     confirmOrDeleteInline("The CAMT marker fails its signature check: resolve the row by hand from the statement.")),
+  transfer_direction_type_conflict: reconciliation("transfer_direction_type_conflict", DIRECTION_TYPE_CONFLICT_EXIT),
   own_account_not_bookable: reconciliation("own_account_not_bookable", {
     kind: "ledger_correction",
     what: "Give the own bank account a dimension in e-arveldaja, then reconcile again (or confirm inline).",
@@ -117,6 +125,8 @@ export type ExactMatchSkipCode =
   | "currency_unproven"
   | "reference_clipped"
   | "salary_payment"
+  | "sale_credit_note"
+  | "direction_type_conflict"
   | "transaction_not_pending";
 
 /** `skipped` rows of the exact-match pass, by the code that starts their reason. */
@@ -141,6 +151,10 @@ export const EXACT_MATCH_SKIP_SPECS = {
   // Astra r2 (M3): explicit salary evidence; linked to the payroll calculation in the e-arveldaja UI (no API route).
   salary_payment: exactMatch("salary_payment",
     confirmByHand("The row says it is a salary payment (listed in salary_payment_rows, not errors): the owner links it to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus), or, for salary paid another way (Wise money to 1360), confirms the row to 1360 and marks the calculation paid („Märgi makstuks”), or, for a payment in another month than the payout, adds a manual 1360 payment on the payout („Lisa käsitsi”, dated in the payout month) and confirms the row to 1360 with the reporting person's dimension; only a payment the owner says is not salary is confirmed against its invoice individually.")),
+  sale_credit_note: exactMatch("sale_credit_note",
+    confirmByHand("The matching sale invoice is a credit note, money owed to the customer: find what the customer paid, then confirm the transaction by hand against the right invoice.")),
+  // The confirm itself refuses such a row (transactions.api.ts), so the exit is a corrected row, not a confirmation.
+  direction_type_conflict: exactMatch("direction_type_conflict", DIRECTION_TYPE_CONFLICT_EXIT),
   // executor.ts limitProjectionToTransactions: a requested transaction_ids entry that is not pending.
   transaction_not_pending: exactMatch("transaction_not_pending", {
     kind: "not_a_hold",

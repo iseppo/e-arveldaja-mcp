@@ -1,7 +1,7 @@
 import { MAX_INTER_ACCOUNT_DATE_GAP_DAYS, RECONCILE_DEFAULT_MAX_DATE_GAP_DAYS, RECONCILE_WIDE_LEG_EXACT_DATE_GAP_DAYS } from "../../ledger-evidence/windows.js";
 import type { ApiContext } from "../../tools/crud/shared.js";
 import { isLiveClient } from "../../api/clients.api.js";
-import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedInvoiceFields, TransactionMaterialDriftError } from "../transaction-material-snapshot.js";
+import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, TransactionMaterialDriftError } from "../transaction-material-snapshot.js";
 import { findRegistrationJournal } from "../receipt-ledger-check.js";
 import { confirmedDistributionEvidence } from "./confirmed-transfer-proof.js";
 import { positiveEurAmount } from "../eur-amount-proof.js";
@@ -9,7 +9,7 @@ import type { Journal, Transaction, SaleInvoice, PurchaseInvoice } from "../../t
 import { isProjectTransaction } from "../../transaction-status.js";
 import { roundMoney } from "../../money.js";
 import { normalizeCompanyName, sameCompanyIdentity } from "../../company-name.js";
-import { bankPostingSideForInvoiceMatch, bankTransactionDirection, signedBankTransactionDirection } from "../../bank-transaction-direction.js";
+import { bankPostingSideForInvoiceMatch, bankTransactionDirection, signedBankTransactionDirection, storedTypeContradictsMarker } from "../../bank-transaction-direction.js";
 import { decodeInvoiceStatusCritical } from "../../api/critical-codecs.js";
 import { logAudit } from "../../audit-log.js";
 import { reportProgress } from "../../progress.js";
@@ -60,7 +60,7 @@ import {
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { countedNamedNumbers, describeInvoiceState, invoiceLabel, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
+import { countedNamedNumbers, describeInvoiceState, invoiceLabel, isSaleCreditNote, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, foreignSettlementOf, EXACT_FOREIGN_AMOUNT, type MatchCandidate } from "./match-score.js";
 import { fxAccountProblem, fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement, PURCHASE_PREPAYMENT_DAYS } from "./fx-settlement.js";
@@ -587,7 +587,8 @@ export async function runSuggestMatches(
           if (ecbNote !== undefined) fxHold = `${fxHold} ${ecbNote}`;
         }
       }
-      const distribution = crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
+      const creditNote = bestMatch.type === "sale_invoice" && openSales.some(inv => inv.id === bestMatch.id && isSaleCreditNote(inv));
+      const distribution = creditNote || crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
         ? undefined
         : buildSuggestedDistribution(
             bestMatch.type,
@@ -628,6 +629,9 @@ export async function runSuggestMatches(
           `Payer client ${tx.clients_id} differs from the matched ${bestMatch.type}'s client ${bestMatch.clients_id}; `
           + "confirming as-is files the receipt in the payer's sub-ledger. "
           + "Ask on whose behalf the payer paid. Only after verification and approval, confirm with reassign_client_to_invoice: true or match manually.");
+      }
+      if (creditNote) {
+        manualReviewNotes.push(`sale_invoice #${bestMatch.id} is a credit note (money owed to the customer), so no distribution is proposed. Check what the customer paid.`);
       }
       if (bestMatch.partially_paid_warning) {
         manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming. Ask how to allocate pending payments. They do not reduce the booked balance.");
@@ -1369,7 +1373,11 @@ export async function runInterAccountMatching(
   // statement identity (IBAN, direction): it never takes part in automatic
   // pairing, one-sided confirms or mirror handling. Rows it would otherwise
   // have touched as an own transfer are reported for review below.
-  const pairable = unconfirmed.filter(tx => !hasUnverifiableCamtMarker(tx));
+  // A row whose signed marker contradicts its stored type would be booked the
+  // wrong way round (its confirm is refused), so it is held here as well,
+  // before a client is written for it.
+  const typeConflicts = unconfirmed.filter(tx => storedTypeContradictsMarker(tx) && !hasUnverifiableCamtMarker(tx));
+  const pairable = unconfirmed.filter(tx => !hasUnverifiableCamtMarker(tx) && !storedTypeContradictsMarker(tx));
 
   // Rows of unknown direction stay on the outgoing side. An incoming leg here
   // needs a signed marker, because this phase deletes it: a leg proven only by
@@ -1533,6 +1541,39 @@ export async function runInterAccountMatching(
       code: "camt_marker_unverified",
       reason: `Transaction ${tx.id} looks like an own-account transfer, but its CAMT statement marker fails the signature check, so its statement identity (counterparty IBAN, direction) cannot be verified. It is excluded from automatic matching; check the bank statement and resolve it manually.` +
         (legacyTruncatedCamtMarkerHint(tx) ? ` ${legacyTruncatedCamtMarkerHint(tx)}` : ""),
+    });
+  }
+
+  // The rows that may be the other leg of a contradicting row wait with it: they are neither paired nor booked alone.
+  const mayBeOtherLeg = (row: Transaction, other: Transaction): boolean => {
+    if (other.id === row.id || other.accounts_dimensions_id === row.accounts_dimensions_id) return false;
+    const direction = signedBankTransactionDirection(row);
+    if (signedBankTransactionDirection(other) === direction) return false;
+    const [out, inc] = direction === "outgoing" ? [row, other] : [other, row];
+    if (evaluateTransferPair(out, inc, lookups, DUPLICATE_SCAN_WINDOW_DAYS).kind === "admitted") return true;
+    const claim = inferOneSidedTransfer(other, lookups, oneSidedInferenceCache);
+    if (claim.targetDimension !== row.accounts_dimensions_id && !claim.ambiguousTargetDimensions?.includes(row.accounts_dimensions_id)) return false;
+    return possibleFeePair(out, inc, DUPLICATE_SCAN_WINDOW_DAYS) !== undefined ||
+      sameAmountToTheCent(comparableTransactionAmount(out), comparableTransactionAmount(inc)) &&
+      Math.abs(toUtcDay(out.date) - toUtcDay(inc.date)) / DAY_MS <= DUPLICATE_SCAN_WINDOW_DAYS;
+  };
+  for (const tx of typeConflicts) {
+    if (!tx.id) continue;
+    const claim = unverifiedMarkerTransferClaim(tx, lookups);
+    const otherLegs = unconfirmed.filter(other => other.id && mayBeOtherLeg(tx, other));
+    if (!claim && otherLegs.length === 0) continue;
+    for (const other of otherLegs) consumedTxIds.add(other.id!);
+    const targets = claim?.targetDimension !== undefined ? [claim.targetDimension]
+      : claim?.ambiguousTargetDimensions ?? [...new Set(otherLegs.map(other => other.accounts_dimensions_id))];
+    ambiguousRefless.push({
+      transaction_ids: [tx.id, ...otherLegs.map(other => other.id!)], amount: tx.amount, date: tx.date,
+      source_account: dimensionToTitle.get(tx.accounts_dimensions_id) ?? `dim:${tx.accounts_dimensions_id}`,
+      target_account: targets.length > 0
+        ? targets.map(d => dimensionToTitle.get(d) ?? `dim:${d}`).join(" / ") : claim?.unbookableOwnIban ?? claim?.selfIban ?? "",
+      code: "transfer_direction_type_conflict",
+      reason: `${DIRECTION_TYPE_CONFLICT}: transaction ${tx.id} looks like an own-account transfer, but ${DIRECTION_TYPE_CONFLICT_REASON}. `
+        + (otherLegs.length > 0 ? `Transaction(s) ${otherLegs.map(other => other.id).join(", ")} may be its other side and wait with it. ` : "")
+        + DIRECTION_TYPE_CONFLICT_NEXT_ACTION,
     });
   }
 

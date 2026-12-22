@@ -8,6 +8,7 @@ import {
   type AutopilotPreparedInboxData,
 } from "./accounting-inbox-autopilot-service.js";
 import type { AccountingOperations } from "../accounting-operations.js";
+import { DIRECTION_TYPE_CONFLICT_NEXT_ACTION } from "../banking/transaction-material-snapshot.js";
 
 function preparedInbox(overrides: Partial<AutopilotPreparedInboxData> = {}): AutopilotPreparedInboxData {
   return {
@@ -388,6 +389,7 @@ describe("runAccountingInboxDryRunPipeline", () => {
         ambiguousRefless: [
           { transaction_ids: [41, 42], amount: 20, date: "2026-03-04", source_account: "LHV", target_account: "Wise", reason: "same-amount transfers" },
           { transaction_ids: [43], amount: 30, date: "2026-03-05", source_account: "LHV", target_account: "Wise", code: "camt_marker_unverified", reason: "marker fails" },
+          { transaction_ids: [44], amount: 40, date: "2026-03-05", source_account: "LHV", target_account: "Wise", code: "transfer_direction_type_conflict", reason: "marker and type disagree" },
         ],
         crossCurrencyPairs: [{ transaction_ids: [51, 52], amount_out: 100, amount_in: 92, date: "2026-03-06", source_account: "LHV", target_account: "Wise", reason: "base amount only" }],
         errors: [{ transaction_ids: [61], reason: "no EUR amount" }],
@@ -403,12 +405,14 @@ describe("runAccountingInboxDryRunPipeline", () => {
       operations: mockOperations({ prepareInterAccount }),
     });
     expect(result.executed_steps[0]!.preview).toMatchObject({
-      skipped_already_handled: 2, needs_review_ambiguous_refless: 2, cross_currency: 1, proposed_mirrors: 1, error_count: 1,
+      skipped_already_handled: 2, needs_review_ambiguous_refless: 3, cross_currency: 1, proposed_mirrors: 1, error_count: 1,
     });
     const reviews = result.needs_accountant_review;
-    expect(reviews.map(item => item.summary.match(/^\S+ \S+\(?s?\)? ?(\d+(?:, \d+)*)/)?.[1])).toEqual(["41, 42", "43", "51, 52", "31", "61"]);
+    expect(reviews.map(item => item.summary.match(/^\S+ \S+\(?s?\)? ?(\d+(?:, \d+)*)/)?.[1])).toEqual(["41, 42", "43", "44", "51, 52", "31", "61"]);
     expect(reviews[1]!.summary).toContain("camt_marker_unverified");
-    const mirror = reviews[3]!;
+    expect(reviews[2]!.summary).toContain("transfer_direction_type_conflict");
+    expect(reviews[2]!.recommendation).toBe(`Held out of the plan. ${DIRECTION_TYPE_CONFLICT_NEXT_ACTION}`);
+    const mirror = reviews[4]!;
     expect(mirror.summary).toContain("mirror of confirmed transaction 30");
     expect(mirror.recommendation).toContain("only after the owner explicitly approves");
     // Mirror cleanup is plan-gated through reconcile_bank_transactions on every
@@ -420,7 +424,7 @@ describe("runAccountingInboxDryRunPipeline", () => {
     expect(mirror.recommendation).not.toContain("delete_transaction");
     // An already-handled row without a mirror proposal is never offered for deletion.
     expect(reviews.some(item => item.summary.includes("33"))).toBe(false);
-    expect(new Set(reviews.map(item => item.id)).size).toBe(5);
+    expect(new Set(reviews.map(item => item.id)).size).toBe(6);
   });
 
   it("returns every review item with stable resumable IDs (M11)", async () => {
@@ -458,6 +462,17 @@ describe("runAccountingInboxDryRunPipeline", () => {
     expect(reviews[3]!.recommendation).toContain("compare with journal 7002");
     // The remitter-controlled counterparty is sandboxed in the summary.
     expect(reviews[1]!.summary).toContain("UNTRUSTED_OCR_START");
+  });
+
+  it("names the direction conflict and its next step for a row whose marker contradicts the stored type", async () => {
+    const output = await summarizePipelineWithClassificationGroups(0, {
+      possibleDuplicates: [{ transaction_id: 46, date: "2026-10-25", amount: 25.2, journal_ids: [], code: "direction_type_conflict", next_action: DIRECTION_TYPE_CONFLICT_NEXT_ACTION }],
+      totalPartitionedOut: 1,
+    });
+    const [review] = output.needs_accountant_review;
+    expect(review!.summary).toContain("has a statement marker that contradicts the direction stored in e-arveldaja (direction_type_conflict)");
+    expect(review!.summary).not.toContain("may already be booked");
+    expect(review!.recommendation).toBe(DIRECTION_TYPE_CONFLICT_NEXT_ACTION);
   });
 
   it("raises a follow-up for a row kept out of classification because it may pay an open invoice", async () => {

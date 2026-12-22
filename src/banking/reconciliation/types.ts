@@ -348,12 +348,13 @@ export interface AmbiguousReflessRow {
   currency?: string; amount_eur?: number;
   source_account: string; target_account: string; reason: string;
   /** Why the row needs review when it is not a plain ref-less collision: its CAMT
-   * marker sig does not verify, or the counterparty IBAN is an own account that
+   * marker sig does not verify, or its signed marker contradicts the stored type
+   * (transfer_direction_type_conflict), or the counterparty IBAN is an own account that
    * cannot be booked (no dimension, or not registered in e-arveldaja), or it
    * looks like the mirror of a transfer booked one-sided but has no signed
    * incoming direction (mirror_direction_unproven), or an existing journal
    * beyond max_date_gap may already book its other leg (transfer_leg_outside_date_gap). */
-  code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "mirror_direction_unproven" | "source_iban_conflict" | "mirror_iban_conflict" | "transfer_leg_outside_date_gap";
+  code?: "camt_marker_unverified" | "transfer_direction_type_conflict" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "mirror_direction_unproven" | "source_iban_conflict" | "mirror_iban_conflict" | "transfer_leg_outside_date_gap";
 }
 
 export interface CrossCurrencyRow {

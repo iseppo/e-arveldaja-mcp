@@ -1183,3 +1183,57 @@ describe("computeExactMatchProjection: explicit salary evidence", () => {
     expect(projection.confirms.map(confirm => [confirm.transactionId, confirm.invoiceId])).toEqual([[5, 501]]);
   });
 });
+
+// A credit note entered with CREDIT_INVOICE keeps a positive gross, so an incoming payment of the same amount and
+// reference would post D1020/C1210 and mark it PAID. e-arveldaja's own credit notes read back as "CREDIT-INVOICE".
+describe("a sale credit note is never settled automatically", () => {
+  const plain = (overrides: Partial<Transaction> = {}) => tx({ clients_id: undefined, ...overrides } as Partial<Transaction>);
+  const signed = (overrides: Partial<Transaction> = {}) => withSignedCamtMarker(plain(overrides), "CRDT");
+  const usd = { cl_currencies_id: "USD", currency_rate: 1.1, gross_price: 1636.8, base_gross_price: 1488 } as Partial<SaleInvoice>;
+  const rows: Array<[string, Transaction, Partial<SaleInvoice>, number]> = [
+    ["reference, unsigned D", plain(), { client_name: undefined }, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE],
+    ["reference, signed CRDT", signed(), { client_name: undefined }, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE],
+    ["score, same client", tx({ clients_id: INVOICE_CLIENT }), {}, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE],
+    ["score, same payer name", plain({ bank_account_name: "EIS" } as Partial<Transaction>), {}, THRESHOLD],
+    ["payment text", tx({ clients_id: INVOICE_CLIENT, ref_number: undefined, description: "Arve nr 128" } as Partial<Transaction>),
+      { number: "128", bank_ref_number: undefined }, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE],
+    ["foreign invoice, same currency", tx({ clients_id: INVOICE_CLIENT, amount: 1636.8, cl_currencies_id: "USD", currency_rate: 1.1 } as Partial<Transaction>), usd, THRESHOLD],
+  ];
+  const creditNotes: Array<[string, Partial<SaleInvoice>]> = [
+    ["CREDIT_INVOICE", { sale_invoice_type: "CREDIT_INVOICE" }],
+    ["CREDIT-INVOICE", { sale_invoice_type: "CREDIT-INVOICE" }],
+    ["credit_sale_invoices_id", { sale_invoice_type: "INVOICE", credit_sale_invoices_id: 400 }],
+    ["credit_sale_invoices_id without a type", { credit_sale_invoices_id: 400 }],
+  ];
+
+  describe.each(rows)("%s", (_name, row, invoice, threshold) => {
+    it.each(creditNotes)("holds %s with a readable reason", (_kind, credit) => {
+      const projection = computeExactMatchProjection([row], [sale({ ...invoice, ...credit })], NO_PURCHASES, threshold);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.thirdPartyPayerReviews).toEqual([]);
+      expect(projection.skipped).toEqual([{ transaction_id: 1210, reason: expect.stringMatching(/^sale_credit_note: sale_invoice #501 is a credit note/) }]);
+    });
+
+    it.each([["INVOICE"], [undefined], [null], [""]])("still confirms an ordinary invoice (type %s)", type => {
+      const projection = computeExactMatchProjection([row],
+        [sale({ ...invoice, sale_invoice_type: type, credit_sale_invoices_id: null } as Partial<SaleInvoice>)], NO_PURCHASES, threshold);
+      expect(projection.confirms.map(c => c.invoiceId)).toEqual([501]);
+    });
+  });
+
+  it("does not settle a credit note by the payment's reviewed foreign amount", () => {
+    const wise = tx({ clients_id: INVOICE_CLIENT, amount: 1500, base_amount: 1500,
+      description: "WISE:TRANSFER-1 [wise_reviewed] fx=USD:1636.80 EIS [source_direction=IN]" } as Partial<Transaction>);
+    const projection = computeExactMatchProjection([wise], [sale({ ...usd, sale_invoice_type: "CREDIT_INVOICE" })],
+      NO_PURCHASES, 50);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([{ transaction_id: 1210, reason: expect.stringMatching(/^sale_credit_note: sale_invoice #501/) }]);
+  });
+
+  it("does not pick the ordinary invoice when a credit note matches the payment equally", () => {
+    const projection = computeExactMatchProjection([tx({ clients_id: INVOICE_CLIENT })],
+      [sale(), sale({ id: 502, number: "KR-502", sale_invoice_type: "CREDIT_INVOICE" })], NO_PURCHASES, THRESHOLD);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped[0]!.reason).toMatch(/^ambiguous_invoice_candidates: /);
+  });
+});

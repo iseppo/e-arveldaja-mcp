@@ -48,6 +48,7 @@ import { wiseReviewBlocksApproval, wiseSeparateFollowUp } from "../wise/types.js
 import type { ReceiptBatchResult } from "../receipts/types.js";
 import type { UnmatchedAnalysisResult } from "../receipts/classification-operations.js";
 import type { InterAccountPreview } from "../banking/reconciliation/types.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION } from "../banking/transaction-material-snapshot.js";
 
 interface AutopilotRecommendedStep {
   step: number;
@@ -478,6 +479,8 @@ export function interAccountPairRecommendation(code: InterAccountAmbiguousPairCo
 /** Recommendation for an inter-account row held out of the plan. Exhaustive over the hold registry (C1). */
 export function interAccountReflessRecommendation(code: InterAccountReflessCode): string {
   switch (code) {
+    case "transfer_direction_type_conflict":
+      return `Held out of the plan. ${DIRECTION_TYPE_CONFLICT_NEXT_ACTION}`;
     case "ambiguous_refless":
     case "camt_marker_unverified":
     case "own_account_not_bookable":
@@ -944,7 +947,9 @@ function summarizeAutopilotToolResult(
         ...result.possibleDuplicates.map((row) => partitionFollowUp(
           "classification_possible_duplicate", row, row.code === "camt_marker_unverified"
             ? "has a CAMT marker whose checksum does not verify, so its direction and counterparty account are unproven (camt_marker_unverified)."
-            : `may already be booked (${row.code}).`)),
+            : row.code === DIRECTION_TYPE_CONFLICT
+              ? `has a statement marker that contradicts the direction stored in e-arveldaja (${row.code}).`
+              : `may already be booked (${row.code}).`)),
         ...(result.ledgerContextUnavailable !== undefined
           ? [{
               source: tool,

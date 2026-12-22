@@ -121,7 +121,8 @@ function emittedCamtCodes(): Set<string> {
 function emittedExactMatchCodes(): { skips: Set<string>; reviews: Set<string>; resultStatuses: Set<string> } {
   const files = ["banking/reconciliation/duplicate-policy.ts", "banking/reconciliation/document-reference.ts", "banking/reconciliation/executor.ts"].map(readSrc);
   const constants = new Map<string, string>();
-  for (const text of files) {
+  // The conflict code is declared beside the refusal that shares it.
+  for (const text of [...files, readSrc("banking/transaction-material-snapshot.ts")]) {
     for (const match of text.matchAll(/\bconst ([A-Z][A-Z0-9_]*) = "([a-z_]+)"/g)) constants.set(match[1]!, match[2]!);
   }
   const skips = new Set<string>();

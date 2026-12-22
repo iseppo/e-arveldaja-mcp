@@ -12,6 +12,7 @@ import { runWithToolProfile } from "../../tool-profile.js";
 import { roundMoney } from "../../money.js";
 import { wrapUntrustedOcr } from "../../mcp-json.js";
 import { reconInvoiceConfirmCommandId } from "../../tools/bank-reconciliation-plan.js";
+import { DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON } from "../transaction-material-snapshot.js";
 import type { PlanExecutionReport } from "../../plan-execution.js";
 import type {
   DocumentReferenceCandidateRow,
@@ -532,6 +533,21 @@ describe("renderExactMatchCompact", () => {
     const more = summary.warnings?.find(w => w.code === "ref_number_exact_more");
     expect(more?.message).toMatch(/^1 more ref_number_exact item\(s\) not shown; .*PLAN-R/);
     expect(summary.warnings?.filter(w => w.code === "direction_unproven").map(w => w.item_id)).toEqual(["71"]);
+  });
+
+  it("shows credit-note and direction-conflict holds with their reason and next step in the guided and the full output", () => {
+    const skipped = [
+      { transaction_id: 81, reason: "sale_credit_note: sale_invoice #901 is a credit note. Check what the customer paid." },
+      { transaction_id: 82, reason: `direction_type_conflict: ${DIRECTION_TYPE_CONFLICT_REASON}. ${DIRECTION_TYPE_CONFLICT_NEXT_ACTION}` },
+    ];
+    const projection = makeExactProjection(0, { skipped });
+    const { summary } = renderExactMatchCompact({ mode: "DRY_RUN", projection, planHandle: "PLAN-R" });
+    expect(summary.counts).toMatchObject({ skipped: 2, sale_credit_note: 1, direction_type_conflict: 1 });
+    expect(summary.warnings).toEqual(expect.arrayContaining([
+      { item_id: "81", code: "sale_credit_note", message: skipped[0]!.reason },
+      { item_id: "82", code: "direction_type_conflict", message: skipped[1]!.reason },
+    ]));
+    expect(renderExactMatchPayload({ mode: "DRY_RUN", projection }).errors).toEqual(skipped);
   });
 });
 
