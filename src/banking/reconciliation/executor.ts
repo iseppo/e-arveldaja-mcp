@@ -1,7 +1,7 @@
 import { MAX_INTER_ACCOUNT_DATE_GAP_DAYS, RECONCILE_DEFAULT_MAX_DATE_GAP_DAYS, RECONCILE_WIDE_LEG_EXACT_DATE_GAP_DAYS } from "../../ledger-evidence/windows.js";
 import type { ApiContext } from "../../tools/crud/shared.js";
 import { isLiveClient } from "../../api/clients.api.js";
-import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, invoiceDirectionConflictText, PARTLY_SETTLED_NEXT_ACTION, TransactionMaterialDriftError } from "../transaction-material-snapshot.js";
+import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, invoiceDirectionConflictText, saleCreditNoteNextAction, PARTLY_SETTLED_NEXT_ACTION, TransactionMaterialDriftError } from "../transaction-material-snapshot.js";
 import { findRegistrationJournal } from "../receipt-ledger-check.js";
 import { confirmedDistributionEvidence } from "./confirmed-transfer-proof.js";
 import { positiveEurAmount } from "../eur-amount-proof.js";
@@ -639,7 +639,7 @@ export async function runSuggestMatches(
           + "Ask on whose behalf the payer paid. Only after verification and approval, confirm with reassign_client_to_invoice: true or match manually.");
       }
       if (creditNote) {
-        manualReviewNotes.push(`sale_invoice #${bestMatch.id} is a credit note (money owed to the customer), so no distribution is proposed. Check what the customer paid.`);
+        manualReviewNotes.push(`sale_invoice #${bestMatch.id} is a credit note (money owed to the customer), so no distribution is proposed. ${saleCreditNoteNextAction(tx.type)}`);
       }
       if (bestMatch.partially_paid_warning) {
         manualReviewNotes.push(`Invoice is PARTIALLY_PAID: it already has a payment or a credit note. ${PARTLY_SETTLED_NEXT_ACTION} Ask how to allocate pending payments. They do not reduce the booked balance.`);

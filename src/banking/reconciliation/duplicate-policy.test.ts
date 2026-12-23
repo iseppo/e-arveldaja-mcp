@@ -1203,6 +1203,16 @@ describe("computeExactMatchProjection: explicit salary evidence", () => {
 // A credit note entered with CREDIT_INVOICE keeps a positive gross, so an incoming payment of the same amount and
 // reference would post D1020/C1210 and mark it PAID. e-arveldaja's own credit notes read back as "CREDIT-INVOICE".
 describe("a sale credit note is never settled automatically", () => {
+  it.each([
+    ["C", /money out.*1210, with the customer as its client/],
+    ["D", /money in, so it is not a refund.*invoice the customer paid/],
+  ])("advises a type %s row by its direction, never to confirm it against the credit note", (type, advice) => {
+    const row = tx({ type, clients_id: INVOICE_CLIENT } as Partial<Transaction>);
+    const { skipped } = computeExactMatchProjection([row], [sale({ sale_invoice_type: "CREDIT-INVOICE" } as Partial<SaleInvoice>)], NO_PURCHASES, THRESHOLD);
+    expect(skipped[0]!.reason).toMatch(advice);
+    expect(skipped[0]!.reason).not.toContain("against the credit note");
+  });
+
   const plain = (overrides: Partial<Transaction> = {}) => tx({ clients_id: undefined, ...overrides } as Partial<Transaction>);
   const signed = (overrides: Partial<Transaction> = {}) => withSignedCamtMarker(plain(overrides), "CRDT");
   const usd = { cl_currencies_id: "USD", currency_rate: 1.1, gross_price: 1636.8, base_gross_price: 1488 } as Partial<SaleInvoice>;

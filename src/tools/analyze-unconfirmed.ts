@@ -34,7 +34,7 @@ import { legacyTruncatedCamtMarkerHint } from "../camt/duplicate-identity.js";
 import { buildBankAccountLookups } from "./inter-account-utils.js";
 import { toUtcDay } from "../date-utils.js";
 import { bankTransactionDirection, storedTypeContradictsMarker } from "../bank-transaction-direction.js";
-import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON } from "../banking/transaction-material-snapshot.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, saleCreditNoteNextAction } from "../banking/transaction-material-snapshot.js";
 import { decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
 import { BookingGuard } from "../booking-guard.js";
 import { payrollRemainderRoutes, type PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
@@ -58,6 +58,25 @@ function shiftDate(date: string, days: number): string {
   return new Date(toUtcDay(date) + days * MS_PER_DAY).toISOString().slice(0, 10);
 }
 
+/** Rows of `candidate_invoices` per suggestion. */
+const MAX_CANDIDATE_INVOICES = 10;
+
+type InvoiceCandidate = { table: "sale_invoices" | "purchase_invoices"; id: number; confidence: number; reasons: string[] };
+
+/** Each invoice once, best score first. */
+function rankedCandidates(candidates: readonly InvoiceCandidate[]): InvoiceCandidate[] {
+  return [...new Map(candidates.map(c => [`${c.table}:${c.id}`, c])).values()].sort((a, b) => b.confidence - a.confidence);
+}
+
+function candidateInvoices(candidates: readonly InvoiceCandidate[]): Pick<Suggestion, "candidate_invoices" | "candidate_invoice_count"> {
+  const ranked = rankedCandidates(candidates);
+  if (ranked.length === 0) return {};
+  return {
+    candidate_invoices: ranked.slice(0, MAX_CANDIDATE_INVOICES).map(c => ({ related_table: c.table, related_id: c.id })),
+    candidate_invoice_count: ranked.length,
+  };
+}
+
 interface Suggestion {
   transaction_id: number;
   date: string;
@@ -78,7 +97,9 @@ interface Suggestion {
   duplicate_journal_id?: number;
   duplicate_journal_ids?: number[];
   match_confidence?: number;
+  /** The best-scoring matches, at most MAX_CANDIDATE_INVOICES; candidate_invoice_count is how many there are. */
   candidate_invoices?: Array<{ related_table: string; related_id: number }>;
+  candidate_invoice_count?: number;
   /** Set on a review whose CAMT marker sig fails the checksum. */
   code?: "camt_marker_unverified" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "source_iban_conflict" | "mirror_iban_conflict"
     | "direction_type_conflict" | "payroll_payment_link_in_e_arveldaja";
@@ -682,7 +703,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           confidence: number;
         } | undefined;
         // Every candidate at or above the threshold, for the Tier A tie check.
-        const invoiceCandidates: Array<{ table: "sale_invoices" | "purchase_invoices"; id: number; confidence: number; reasons: string[] }> = [];
+        const invoiceCandidates: InvoiceCandidate[] = [];
         const { allowSaleInvoices, allowPurchaseInvoices } = getInvoiceMatchEligibility(tx);
 
         if (allowSaleInvoices) {
@@ -710,8 +731,9 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         // evidence only, never as a distribution. An amount-only payroll hint never outranks an invoice match (step 4).
         const payrollRoute = payrollRoutes.get(tx.id!);
         if (payrollRoute?.basis === "payroll_text") {
-          const competing = [...new Map(invoiceCandidates.map(c => [`${c.table}:${c.id}`, c])).values()];
-          const competingText = competing.map(c => `open ${c.table === "sale_invoices" ? "sale" : "purchase"} invoice ${c.id}`).join(", ");
+          const competing = rankedCandidates(invoiceCandidates);
+          const competingText = competing.slice(0, MAX_CANDIDATE_INVOICES).map(c => `open ${c.table === "sale_invoices" ? "sale" : "purchase"} invoice ${c.id}`).join(", ")
+            + (competing.length > MAX_CANDIDATE_INVOICES ? ` and ${competing.length - MAX_CANDIDATE_INVOICES} more` : "");
           suggestions.push({
             transaction_id: tx.id!,
             date: tx.date,
@@ -725,7 +747,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
               ? ` The amount also matches ${competingText}: evidence only. Confirm it against an invoice only after the owner says this payment is not salary.`
               : ""),
             payroll_guidance: payrollRoute,
-            ...(competing.length > 0 ? { candidate_invoices: competing.map(c => ({ related_table: c.table, related_id: c.id })) } : {}),
+            ...candidateInvoices(competing),
           });
           continue;
         }
@@ -740,14 +762,14 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             bank_account_name: tx.bank_account_name,
             suggested_action: "manual_review",
             reason: `ambiguous_foreign_invoice_base: ${invoiceCandidates.length} open invoices compete on a foreign-currency invoice base amount; pick the invoice manually.`,
-            candidate_invoices: invoiceCandidates.map(c => ({ related_table: c.table, related_id: c.id })),
+            ...candidateInvoices(invoiceCandidates),
           });
           continue;
         }
 
         if (bestInvoiceMatch?.type === "sale_invoice" && openSales.some(inv => inv.id === bestInvoiceMatch!.id && isSaleCreditNoteOrUnknownType(inv))) {
           suggestions.push({
-            ...heldForReview(`The amount matches sale_invoice ${bestInvoiceMatch.id}, which is a credit note (money owed to the customer). Check what the customer paid before confirming the row.`),
+            ...heldForReview(`The amount matches sale_invoice ${bestInvoiceMatch.id}, which is a credit note (money owed to the customer). ${saleCreditNoteNextAction(tx.type)}`),
             candidate_invoices: [{ related_table: "sale_invoices", related_id: bestInvoiceMatch.id }],
           });
           continue;
@@ -789,7 +811,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           suggestions.push({
             ...heldForReview(`Open invoices match this row, but it needs a review before it is confirmed. ${why ? `${why} ` : ""}`
               + `See reconcile_bank_transactions mode "suggest" with transaction_ids: [${tx.id}] and min_confidence: ${threshold} for the full match.`),
-            candidate_invoices: [...new Map(invoiceCandidates.map(c => [`${c.table}:${c.id}`, { related_table: c.table, related_id: c.id }])).values()],
+            ...candidateInvoices(invoiceCandidates),
             ...(duplicateJournalIds.length > 0 ? { duplicate_journal_ids: duplicateJournalIds } : {}),
           });
           continue;

@@ -18,8 +18,8 @@ import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import { resolvePayrollLiability, type PayrollLiabilityResolution } from "../banking/salary-payment.js";
 import {
-  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, TransactionMaterialDriftError,
-  type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceAllocationBar, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
+  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, invoiceAllocationBar, TransactionMaterialDriftError,
+  type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import type { AccountDistributionGuard, EquityBankApproval, EquityBankTransaction } from "../equity-journal-policy.js";
@@ -114,13 +114,6 @@ function allocationFits(invoice: LinkedInvoiceMaterialSnapshot, rows: Transactio
   } catch {
     return false;
   }
-}
-
-/** The invoice itself, not the amount, rules out an allocation: the refusal then names a route that works. */
-function allocationBar(invoice: LinkedInvoiceMaterialSnapshot): InvoiceAllocationBar | undefined {
-  if ((invoice.gross_price ?? 0) < 0) return invoice.table === "sale_invoices" ? "sale_credit_note" : "purchase_credit_invoice";
-  return invoice.payment_status === "PARTIALLY_PAID" || (invoice.payment_status !== "PAID" && (invoice.transactions?.length || invoice.settlements?.length))
-    ? "partly_settled" : undefined;
 }
 
 export interface TransactionConfirmOptions {
@@ -434,7 +427,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     // cannot justify another allocation after a payment or settlement.
     if (snapshot.status !== "CONFIRMED" || snapshot.paid_in_cash || !isUnpaidPaymentStatus(invoice.payment_status) ||
         snapshot.transactions?.length || snapshot.settlements?.length || !allocationFits(snapshot, body, bank)) {
-      throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], key, written, undefined, allocationBar(snapshot));
+      throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], key, written, undefined, invoiceAllocationBar(snapshot, bank.type));
     }
     return snapshot;
   }
@@ -698,7 +691,6 @@ export class TransactionsApi extends BaseResource<Transaction> {
       // Use it for guidance only. Never roll back the client or report success.
       let observation = "Readback did not establish the registration status.";
       let observed: Transaction | undefined;
-      let cause = error;
       try {
         // A reader can refill this key while the write result unwinds.
         this.invalidateItemCache(id);
@@ -708,8 +700,9 @@ export class TransactionsApi extends BaseResource<Transaction> {
             (fresh.status === "PROJECT" || fresh.status === "CONFIRMED" || fresh.status === "VOID")) {
           observation = `Readback showed ${fresh.status}.`;
         }
-      } catch (readError) {
-        cause = readError;
+      } catch {
+        // The lost registration stays the cause: a failed readback says nothing about it.
+        observation = "Readback failed, so the registration status is unknown.";
       } finally {
         this.invalidateConfirmCaches();
       }
@@ -719,7 +712,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
         entityId: id,
         businessKey: "transaction:" + id,
         affectedCaches: [...this.writer.transactionCaches],
-        cause,
+        cause: error,
         nextAction: `${observation} Do not retry automatically. Freshly read transaction ${id} and verify its client, journal and distributions against the approved booking before any correction or retry.`,
       }), id, clientWrite, "unknown", "not_attempted", observed);
     }

@@ -260,6 +260,26 @@ describe("the rest of a partly settled invoice (RC2) and a credit invoice (RC6)"
   });
 });
 
+describe("a bank row that matches a sale credit note", () => {
+  it("names the receivables account for a refund paid out, and that route works", async () => {
+    const w = world();
+    const invoice = await w.sale(100);
+    const note = await w.sale(-30, { sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: invoice });
+    const id = await w.row(30);
+    const { payload } = await w.confirm(id, [saleRow(note, 30)]);
+    expect(payload).toMatchObject({ changed_fields: ["open_balance_unproven"], next_action: expect.stringMatching(/money out.*1210, with the customer as its client/) });
+    expect((await w.confirm(id, [{ related_table: "accounts", related_id: 1210, amount: 30 }], { clients_id: 8 })).isError).toBe(false);
+  });
+
+  it("does not speak of a refund paid out when the row is money in", async () => {
+    const w = world();
+    const invoice = await w.sale(100);
+    const note = await w.sale(-30, { sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: invoice });
+    const { payload } = await w.confirm(await w.row(30, { type: "D" }), [saleRow(note, 30)]);
+    expect(payload.next_action).toMatch(/money in, so it is not a refund.*invoice the customer paid/);
+  });
+});
+
 describe("analyze_unconfirmed_transactions offers only what reconciliation offers (RC3)", () => {
   const expectReview = (suggestion: AnalyzeUnconfirmedPayload["suggestions"][number], ids: number[]) => {
     expect(suggestion.suggested_action).toBe("manual_review");
@@ -300,6 +320,14 @@ describe("analyze_unconfirmed_transactions offers only what reconciliation offer
     const w = world();
     const invoice = await w.purchase("P-7", 70);
     expectReview(await w.analyze(await w.row(70, { clients_id: 9, bank_account_name: "Beeta Teenus AS", description: "Makse" })), [invoice]);
+  });
+
+  it("lists at most ten of many tied invoices, with the total", async () => {
+    const w = world();
+    for (let i = 0; i < 13; i++) await w.purchase(`T-${i}`, 50);
+    const suggestion = await w.analyze(await w.row(50, { description: "Makse" }));
+    expect(suggestion).toMatchObject({ suggested_action: "manual_review", candidate_invoice_count: 13 });
+    expect(suggestion.candidate_invoices).toHaveLength(10);
   });
 
   it("still offers a unique match of the same client", async () => {
