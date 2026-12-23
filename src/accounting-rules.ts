@@ -1441,6 +1441,14 @@ export function pickAutoBookingRule(
 const savedRuleKey = (rule: { match: string; category?: string }) =>
   `${normalizeAutoBookingRuleMatch(rule.match)}\n${(rule.category ?? "").trim().toLowerCase()}`;
 
+/** The files that hold the rule of `input`, when there are several: a save cannot know which one the owner means. */
+export function duplicateRuleFiles(input: SaveAutoBookingRuleInput): string[] | undefined {
+  const storage = resolveStorage();
+  if (storage.mode === "file") return undefined;
+  const targets = autoBookingRuleTargets(storage.dir, input);
+  return targets.length > 1 ? targets.map(file => resolve(storage.dir, file)) : undefined;
+}
+
 /**
  * The file a save of `input` would write over although it holds something else: a rule for another match or
  * category, or a text that is not a rule. An unreadable rule for this match is unreadableSavedRule's case.
@@ -1448,7 +1456,7 @@ const savedRuleKey = (rule: { match: string; category?: string }) =>
 export function ruleFileInTheWay(input: SaveAutoBookingRuleInput): { path: string; holds: "another_rule" | "not_a_rule" } | undefined {
   const storage = resolveStorage();
   if (storage.mode === "file") return undefined;
-  const target = autoBookingConceptRelativeTarget(input.match, input.category);
+  const target = autoBookingRuleTargets(storage.dir, input)[0]!;
   const path = resolve(storage.dir, target);
   if (!existsSync(path)) return undefined;
   const inspected = inspectAutoBookingConcept(target, readFileSync(path, "utf8"));
@@ -1464,13 +1472,13 @@ export function ruleFileInTheWay(input: SaveAutoBookingRuleInput): { path: strin
  * `replaceable`: the save writes over exactly that rule. False when the unreadable file is another one.
  */
 export function unreadableSavedRule(input: SaveAutoBookingRuleInput): (InvalidRuleFile & { replaceable: boolean }) | undefined {
-  const target = autoBookingConceptRelativeTarget(input.match, input.category);
+  const storage = resolveStorage();
+  const target = storage.mode === "file" ? undefined : autoBookingRuleTargets(storage.dir, input)[0];
   const match = normalizeAutoBookingRuleMatch(input.match);
   const entry = loadAccountingRulesState().invalid.find(({ file, match: named }) =>
     file === target || !file.startsWith(`${AUTO_BOOKING_SUBDIR}/`) || (named !== undefined && normalizeAutoBookingRuleMatch(named) === match));
   if (entry) return { ...entry, replaceable: entry.file === target };
   // The legacy table's reader skips a row, or a cell, that it cannot read.
-  const storage = resolveStorage();
   const legacyFile = storage.mode === "file" ? storage.file : bundleHasConcepts(storage.dir) ? undefined : storage.legacyFile;
   if (legacyFile === undefined || !existsSync(legacyFile)) return undefined;
   const section = splitMarkdownSections(readFileSync(legacyFile, "utf8")).get("auto_booking") ?? [];
@@ -2147,14 +2155,28 @@ export function inspectAutoBookingConcept(
   return { kind: "invalid", entry: { file, problem: problems.join("; "), ...(match !== undefined ? { match } : {}) } };
 }
 
-function readAutoBookingConcepts(dir: string, invalid: InvalidRuleFile[]): AccountingAutoBookingRule[] {
+function inspectAutoBookingFolder(dir: string): Array<{ file: string; inspected: ReturnType<typeof inspectAutoBookingConcept> }> {
   const subdir = resolve(dir, AUTO_BOOKING_SUBDIR);
   if (!existsSync(subdir)) return [];
-  const rules: AccountingAutoBookingRule[] = [];
-  for (const name of readdirSync(subdir).sort()) {
-    if (!name.endsWith(".md") || name === "index.md") continue;
+  return readdirSync(subdir).sort().filter(name => name.endsWith(".md") && name !== "index.md").map(name => {
     const file = `${AUTO_BOOKING_SUBDIR}/${name}`;
-    const inspected = inspectAutoBookingConcept(file, readFileSync(resolve(subdir, name), "utf8"));
+    return { file, inspected: inspectAutoBookingConcept(file, readFileSync(resolve(subdir, name), "utf8")) };
+  });
+}
+
+/**
+ * The files a save of `input` may write: the ones that already hold this match and category (the owner may have
+ * renamed them), else the default name. More than one means that nobody can tell which one is meant.
+ */
+function autoBookingRuleTargets(dir: string, input: { match: string; category?: string }): string[] {
+  const holding = inspectAutoBookingFolder(dir)
+    .filter(({ inspected }) => inspected.kind === "rule" && savedRuleKey(inspected.rule) === savedRuleKey(input)).map(({ file }) => file);
+  return holding.length > 0 ? holding : [autoBookingConceptRelativeTarget(input.match, input.category)];
+}
+
+function readAutoBookingConcepts(dir: string, invalid: InvalidRuleFile[]): AccountingAutoBookingRule[] {
+  const rules: AccountingAutoBookingRule[] = [];
+  for (const { file, inspected } of inspectAutoBookingFolder(dir)) {
     if (inspected.kind === "ignored") {
       process.stderr.write(`WARNING: Ignoring ${file} in the accounting rules bundle: it has no frontmatter and is not a rule.\n`);
     } else if (inspected.kind === "rule") {
@@ -2355,8 +2377,9 @@ function buildAutoBookingConcept(rule: AccountingAutoBookingRule): string {
   );
 }
 
-function writeAutoBookingConcept(dir: string, rule: AccountingAutoBookingRule): { file: string; rel: string; action: "inserted" | "updated" } {
-  const rel = autoBookingConceptRelativeTarget(rule.match, rule.category);
+function writeAutoBookingConcept(
+  dir: string, rule: AccountingAutoBookingRule, rel = autoBookingConceptRelativeTarget(rule.match, rule.category),
+): { file: string; rel: string; action: "inserted" | "updated" } {
   const file = resolve(dir, rel);
   const action: "inserted" | "updated" = existsSync(file) ? "updated" : "inserted";
   mkdirSync(dirname(file), { recursive: true, mode: PRIVATE_DIR_MODE });
@@ -2675,7 +2698,9 @@ function saveAutoBookingRuleToBundle(rule: AccountingAutoBookingRule, dir: strin
   match: string;
   category?: string;
 } {
-  const { file, rel, action } = writeAutoBookingConcept(dir, rule);
+  const targets = autoBookingRuleTargets(dir, rule);
+  if (targets.length > 1) throw new Error(`Nothing was saved. Several files hold this booking rule: ${targets.join(", ")}.`);
+  const { file, rel, action } = writeAutoBookingConcept(dir, rule, targets[0]);
   appendBundleLog(dir, [
     `${action} ${rel} (match: ${rule.match}${rule.category ? `, category: ${rule.category}` : ""})`,
   ]);

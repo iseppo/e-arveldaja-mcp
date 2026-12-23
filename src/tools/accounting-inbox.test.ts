@@ -2,7 +2,7 @@ import { createHash } from "crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { twoPageParse } from "../__fixtures__/document-reading/text-hazard-parses.js";
 import { buildOwnerExpenseVatReviewGuidance, buildReceiptReviewGuidance } from "../estonian-accounting-guidance.js";
-import { mkdir, mkdtemp, opendir, readdir, readFile, rm, utimes, writeFile } from "fs/promises";
+import { mkdir, mkdtemp, opendir, readdir, readFile, rename, rm, utimes, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -2357,6 +2357,53 @@ ${entryXml}
       resetAccountingRulesCache();
       expect((await save(prisma)).action).toBe("inserted");
       expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Bolt"))).toMatchObject({ purchase_account_id: 5230 });
+    } finally {
+      vi.unstubAllEnvs();
+      resetAccountingRulesCache();
+    }
+  });
+
+  it.each(["a-old.md", "z-old.md"])("save_auto_booking_rule updates the rule in its renamed file %s, and refuses when two files hold it", async renamed => {
+    const root = await mkdtemp(join(tmpdir(), "earv-auto-rule-renamed-"));
+    workspacesToClean.push(root);
+    const folder = join(root, "accounting-rules", "auto-booking");
+    vi.stubEnv("EARVELDAJA_RULES_FILE", undefined);
+    vi.stubEnv("EARVELDAJA_RULES_DIR", join(root, "accounting-rules"));
+    resetAccountingRulesCache();
+    try {
+      const { handler } = setupAccountingInboxTool({}, "save_auto_booking_rule");
+      const save = async (args: Record<string, unknown>) => parseToolPayload<{ action?: string; path: string; error?: string }>((await handler({ match: "Prisma", ...args })).content[0]!.text);
+      const lookup = () => { resetAccountingRulesCache(); return findAutoBookingRule(normalizeAutoBookingRuleMatch("Prisma")); };
+      const { path } = await save({ purchase_accounts_id: 1, vat_rate_dropdown: "24" });
+      const moved = join(folder, renamed);
+      await rename(path, moved);
+      resetAccountingRulesCache();
+
+      // Its fields are guarded in the renamed file too, and the default name may hold something else by now.
+      await writeFile(path, "Ask the owner about Prisma first.\n");
+      resetAccountingRulesCache();
+      expect(await save({ purchase_accounts_id: 3 })).toMatchObject({ error_code: "auto_booking_rule_fields_dropped", dropped_fields: ["vat_rate_dropdown"] });
+      expect(await save({ match: "PRISMA OÜ", purchase_accounts_id: 3, vat_rate_dropdown: "24" })).toMatchObject({ action: "updated", path: moved });
+      expect(lookup()).toMatchObject({ purchase_account_id: 3 });
+      expect(await readFile(path, "utf8")).toBe("Ask the owner about Prisma first.\n");
+
+      // A second file with the same rule: nobody can tell which one is meant, so nothing is written.
+      const saved = await readFile(moved, "utf8");
+      await writeFile(path, saved);
+      resetAccountingRulesCache();
+      for (const replace of [{}, { replace_existing: true }]) {
+        const refused = await save({ purchase_accounts_id: 5, vat_rate_dropdown: "24", ...replace });
+        expect(refused).toMatchObject({ error_code: "auto_booking_rule_duplicated" });
+        expect(refused.error).toContain(path);
+        expect(refused.error).toContain(moved);
+      }
+      expect([await readFile(path, "utf8"), await readFile(moved, "utf8")]).toEqual([saved, saved]);
+      expect(lookup()).toMatchObject({ purchase_account_id: 3 });
+      await rm(path);
+      resetAccountingRulesCache();
+      expect(await save({ purchase_accounts_id: 5, vat_rate_dropdown: "24" })).toMatchObject({ action: "updated", path: moved });
+      expect(lookup()).toMatchObject({ purchase_account_id: 5 });
+      expect((await readdir(folder)).filter(name => name !== "index.md")).toEqual([renamed]);
     } finally {
       vi.unstubAllEnvs();
       resetAccountingRulesCache();

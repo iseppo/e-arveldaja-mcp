@@ -48,6 +48,7 @@ import {
   normalizeAutoBookingRuleMatch,
   saveAutoBookingRule,
   savedRuleLosingFields,
+  duplicateRuleFiles,
   ruleFileInTheWay,
   unreadableSavedRule,
   describeAccountingRuleScope,
@@ -3932,6 +3933,14 @@ export function registerAccountingInboxTools(
         reversed_vat_id,
         reason: cleanReason,
       };
+      const duplicates = duplicateRuleFiles(rule);
+      if (duplicates) {
+        return toolError({
+          error: `Nothing was saved. Several files hold a rule for this match and category: ${duplicates.join(", ")}. ` +
+            "Ask the owner which one is right, delete the others or move them out of this folder, then repeat the call. replace_existing does not choose between them.",
+          error_code: "auto_booking_rule_duplicated",
+        });
+      }
       // replace_existing means replacing this same rule, so it never writes over another file content.
       const inTheWay = ruleFileInTheWay(rule);
       if (inTheWay) {
