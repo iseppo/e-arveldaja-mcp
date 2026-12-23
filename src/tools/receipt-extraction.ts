@@ -857,11 +857,11 @@ function hasBalanceInTotal(lines: readonly string[]): boolean {
     if (isArrears || PAID_LABEL_RE.test(label)) (isTotal ? inTotalLabel : isArrears ? arrears : paid).push(cents);
     else if (!isTotal && LATE_INTEREST_LABEL_RE.test(label)) lateInterest.push(cents);
   }
-  const sum = (values: Iterable<number>) => [...values].reduce((total, value) => total + value, 0);
+  const totalOf = (values: Iterable<number>) => [...values].reduce((total, value) => total + value, 0);
   // Two old invoices may be equal, and one amount may be printed twice: both sums count.
-  const nets = [sum(arrears) - sum(paid), sum(new Set(arrears)) - sum(new Set(paid))];
+  const nets = [totalOf(arrears) - totalOf(paid), totalOf(new Set(arrears)) - totalOf(new Set(paid))];
   const balances = new Set([...arrears, ...paid, ...inTotalLabel, ...nets.map(Math.abs),
-    ...(arrears.length > 0 ? nets.map(net => Math.abs(net + sum(lateInterest))) : [])]);
+    ...(arrears.length > 0 ? nets.map(net => Math.abs(net + totalOf(lateInterest))) : [])]);
   balances.delete(0);
   return [...totals].some(total => [...balances].some(balance => totals.has(total + balance)));
 }
