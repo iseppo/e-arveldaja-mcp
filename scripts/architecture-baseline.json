@@ -189,7 +189,7 @@
         "financial-period.ts": 3,
         "fx/ecb-rates.ts": 2,
         "guided/process-bank-input.ts": 1,
-        "http-client.ts": 3,
+        "http-client.ts": 1,
         "lightyear/cross-source.ts": 1,
         "lightyear/mcp-account-binding.ts": 1,
         "lightyear/mcp-activity.ts": 4,
