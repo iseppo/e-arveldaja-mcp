@@ -563,7 +563,7 @@ describe("verified reading never turns an undeducted history into a deduction (D
   it("a rate rule for a part of the name does not deduct over a history without a deduction: asked", async () => {
     await withRule({ match: "Näi", vat_rate_dropdown: "24" }, async () => {
       const w = world();
-      undeducted(w);
+      undeducted(w, {});
       const blocked = await w.verify();
       expect(blocked.holds.map((hold: { code: string }) => hold.code)).toContain("reading_input_vat_choice_required");
       expect(blocked.plan_handle).toBeUndefined();
