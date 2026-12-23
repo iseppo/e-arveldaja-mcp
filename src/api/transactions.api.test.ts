@@ -737,6 +737,31 @@ describe("TransactionsApi.confirm", () => {
     ]);
   });
 
+  it.each([
+    ["refused", new HttpError("forbidden", 403, "GET", "/transactions/64")],
+    ["lost", new HttpError("fetch failed", "network", "GET", "/transactions/64")],
+  ])("keeps the lost registration as the cause when the readback is %s", async (_label, readError) => {
+    let registered = false;
+    const { client } = makeClient({
+      getById: path => {
+        if (path !== "/transactions/64") return undefined;
+        if (registered) throw readError;
+        return { id: 64, clients_id: 7, status: "PROJECT" };
+      },
+      patchHandler: ({ path }) => {
+        registered = true;
+        throw new HttpError("server error", 500, "PATCH", path);
+      },
+    });
+
+    await expect(new TransactionsApi(client).confirm(64, [{ related_table: "accounts", related_id: 4000, amount: 10 }]))
+      .rejects.toMatchObject({
+        category: "mutation_indeterminate", mutationMayHaveOccurred: true,
+        cause: { status: 500, method: "PATCH", path: "/transactions/64/register" },
+        nextAction: expect.stringMatching(/Readback failed.*Do not retry automatically/),
+      });
+  });
+
   it("H03 API preserves an auto-set client when register and reread are ambiguous", async () => {
     let txReads = 0;
     const { client, patchCalls } = makeClient({
@@ -776,8 +801,8 @@ describe("TransactionsApi.confirm", () => {
           name: "HttpError",
           message: "fetch failed",
           status: "network",
-          method: "GET",
-          path: "/transactions/9",
+          method: "PATCH",
+          path: "/transactions/9/register",
         },
       });
 
@@ -821,10 +846,10 @@ describe("TransactionsApi.confirm", () => {
         affectedCaches: ["/transactions", "/journals", "/sale_invoices", "/purchase_invoices"],
         cause: {
           name: "HttpError",
-          message: "read lost",
+          message: "register lost",
           status: "network",
-          method: "GET",
-          path: "/transactions/10",
+          method: "PATCH",
+          path: "/transactions/10/register",
         },
       });
 

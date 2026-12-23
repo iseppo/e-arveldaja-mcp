@@ -1,5 +1,5 @@
 import type { Transaction, SaleInvoice, PurchaseInvoice } from "../../types/api.js";
-import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, invoiceDirectionConflictText, snapshotBankTransaction, snapshotLinkedInvoice } from "../transaction-material-snapshot.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, invoiceDirectionConflictText, saleCreditNoteNextAction, snapshotBankTransaction, snapshotLinkedInvoice } from "../transaction-material-snapshot.js";
 import { bankPostingSideForInvoiceMatch, bankTransactionDirection, storedTypeContradictsMarker } from "../../bank-transaction-direction.js";
 import { buildInvoiceIndex, getIndexedCandidates, type InvoiceIndex } from "./invoice-index.js";
 import {
@@ -617,7 +617,7 @@ export function computeExactMatchProjection(
       skipped.push({
         transaction_id: tx.id,
         reason: `${SALE_CREDIT_NOTE}: sale_invoice #${creditNote.id} is a credit note (money owed to the customer), so this payment is not booked to it automatically. `
-          + "Check what the customer paid. Confirm the row by hand against the right invoice, or against the credit note only if the owner says so.",
+          + saleCreditNoteNextAction(tx.type),
       });
       continue;
     }
