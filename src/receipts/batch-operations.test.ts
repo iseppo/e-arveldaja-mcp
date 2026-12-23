@@ -2310,6 +2310,18 @@ describe("receipt batch — document-scope and amount-evidence holds, extraction
       clean: textDocument([...head, ...labelledTrio, "Tasutud 124,00", "Jäänud tasuda 0,00"]),
     },
     {
+      // DOC-2: last month's debt is in the payable total, which is read as the gross.
+      signal: "balance_in_total",
+      held: textDocument([...head, "Käibemaks 0,00", "Arve kokku 500,00", "Võlgnevus 500,00", "Tasuda kokku 1000,00 EUR"]),
+      clean: textDocument([...head, "Käibemaks 0,00", "Arve kokku 500,00", "Võlgnevus 0,00", "Tasuda kokku 500,00 EUR"]),
+    },
+    {
+      signal: "balance_in_total",
+      name: "balance_in_total (prepayment)",
+      held: textDocument([...head, "Käibemaks 0,00", "Arve kokku 500,00", "Ettemaks 200,00", "Tasuda 300,00 EUR"]),
+      clean: textDocument([...head, "Käibemaks 0,00", "Arve kokku 500,00", "Tasutud 500,00 EUR"]),
+    },
+    {
       signal: "buyer_not_active_company",
       held: buyerBlockDocument(["Teine Ettevõte OÜ"]),
       clean: buyerBlockDocument(["Proovi OÜ"]),
@@ -2414,6 +2426,7 @@ describe("receipt batch — document-scope and amount-evidence holds, extraction
         expect(result.status).toBe("needs_review");
         // The signal is the only reason to hold: nothing else would block.
         expect(result.llm_fallback?.confidence_signals.filter(code => code !== "booking_not_from_history")).toEqual([signal]);
+        if (signal === "balance_in_total") expect(result.notes.join("\n")).toContain("with this invoice's own total");
         expect(spies.createAndSetTotals).not.toHaveBeenCalled();
         expect(spies.uploadDocument).not.toHaveBeenCalled();
         expect(spies.confirmWithTotals).not.toHaveBeenCalled();

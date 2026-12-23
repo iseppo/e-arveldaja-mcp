@@ -548,6 +548,8 @@ async function processSingleReceipt(
     if (signals.low_field_ocr_confidence) {
       notes.push(`low_field_ocr_confidence: ${creationGatingSignalWarning("low_field_ocr_confidence", signals)}`);
     }
+    // DOC-2: say how to book it; the signal itself holds creation.
+    if (signals.balance_in_total) notes.push(`balance_in_total: ${creationGatingSignalWarning("balance_in_total", signals)}`);
     const selfVatDetected = signals.self_vat_detected === true;
     const selfRegCodeDetected = signals.self_reg_code_detected === true;
     // #1: an echo-only supplier identifier (rationale coordinate_confirmed_echo)
