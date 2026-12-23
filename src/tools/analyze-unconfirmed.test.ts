@@ -41,12 +41,15 @@ function setupTool(options: {
   const api = {
     transactions: {
       listAll: vi.fn().mockResolvedValue(options.transactions ?? []),
+      invalidateListCache: vi.fn(),
     },
     saleInvoices: {
       listAll: vi.fn().mockResolvedValue(options.sales ?? []),
+      invalidateListCache: vi.fn(),
     },
     purchaseInvoices: {
       listAll: vi.fn().mockResolvedValue(options.purchases ?? []),
+      invalidateListCache: vi.fn(),
     },
     journals: {
       listAllWithPostings: vi.fn().mockResolvedValue(options.journals ?? []),

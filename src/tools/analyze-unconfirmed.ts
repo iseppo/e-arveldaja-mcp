@@ -26,6 +26,8 @@ import {
   unverifiedMarkerTransferClaim,
   type OneSidedInference,
 } from "../banking/reconciliation/inter-account-matcher.js";
+import { runSuggestMatches } from "../banking/reconciliation/executor.js";
+import type { SuggestMatchRow } from "../banking/reconciliation/types.js";
 import { comparableTransactionAmount, isAmbiguousForeignInvoiceBase, sameAmountToTheCent } from "../banking/reconciliation/match-score.js";
 import { isSaleCreditNoteOrUnknownType } from "../banking/reconciliation/document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../camt/duplicate-identity.js";
@@ -284,6 +286,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
       const guard = await BookingGuard.load(api, { ownDimensionIds });
 
       const suggestions: Suggestion[] = [];
+      let reconcileMatches: Map<number | undefined, SuggestMatchRow> | undefined;
       const total = unconfirmed.length;
 
       for (let i = 0; i < unconfirmed.length; i++) {
@@ -676,10 +679,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         let bestInvoiceMatch: {
           type: "sale_invoice" | "purchase_invoice";
           id: number;
-          number: string;
           confidence: number;
-          reasons: string[];
-          partiallyPaidWarning: boolean;
         } | undefined;
         // Every candidate at or above the threshold, for the Tier A tie check.
         const invoiceCandidates: Array<{ table: "sale_invoices" | "purchase_invoices"; id: number; confidence: number; reasons: string[] }> = [];
@@ -687,34 +687,20 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
 
         if (allowSaleInvoices) {
           for (const inv of getIndexedCandidates(saleIndex, tx.ref_number, tx.amount, tx.base_amount)) {
-            const { confidence, reasons, partiallyPaidWarning } = matchScore(tx, inv, tx.amount);
+            const { confidence, reasons } = matchScore(tx, inv, tx.amount);
             if (confidence >= threshold) invoiceCandidates.push({ table: "sale_invoices", id: inv.id!, confidence, reasons });
             if (confidence >= threshold && (!bestInvoiceMatch || confidence > bestInvoiceMatch.confidence)) {
-              bestInvoiceMatch = {
-                type: "sale_invoice",
-                id: inv.id!,
-                number: inv.number ?? `${inv.number_prefix ?? ""}${inv.number_suffix}`,
-                confidence,
-                reasons,
-                partiallyPaidWarning,
-              };
+              bestInvoiceMatch = { type: "sale_invoice", id: inv.id!, confidence };
             }
           }
         }
 
         if (allowPurchaseInvoices) {
           for (const inv of getIndexedCandidates(purchaseIndex, tx.ref_number, tx.amount, tx.base_amount)) {
-            const { confidence, reasons, partiallyPaidWarning } = matchScore(tx, inv, tx.amount);
+            const { confidence, reasons } = matchScore(tx, inv, tx.amount);
             if (confidence >= threshold) invoiceCandidates.push({ table: "purchase_invoices", id: inv.id!, confidence, reasons });
             if (confidence >= threshold && (!bestInvoiceMatch || confidence > bestInvoiceMatch.confidence)) {
-              bestInvoiceMatch = {
-                type: "purchase_invoice",
-                id: inv.id!,
-                number: inv.number,
-                confidence,
-                reasons,
-                partiallyPaidWarning,
-              };
+              bestInvoiceMatch = { type: "purchase_invoice", id: inv.id!, confidence };
             }
           }
         }
@@ -768,28 +754,43 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         }
 
         if (bestInvoiceMatch) {
-          const table = bestInvoiceMatch.type === "sale_invoice" ? "sale_invoices" : "purchase_invoices";
+          // Reconciliation decides (ties, numbers in the payment text, currency, payer, direction, exchange difference):
+          // a distribution is passed on only when it offers one and asks for no review.
+          reconcileMatches ??= new Map((await runSuggestMatches(api, {
+            minConfidence: threshold, blockOnDuplicate: undefined, transactionIds: unconfirmed.flatMap(row => row.id === undefined ? [] : [row.id]),
+          })).matches.map(row => [row.transaction_id, row]));
+          const match = reconcileMatches.get(tx.id);
+          const duplicateJournalIds = match?.possible_duplicate_postings?.map(suspect => suspect.journal_id) ?? [];
+          if (match?.distribution && !match.manual_review_required && !match.fx_difference_distribution && duplicateJournalIds.length === 0) {
+            const best = match.best_match;
+            suggestions.push({
+              transaction_id: tx.id!,
+              date: tx.date,
+              amount: tx.amount,
+              currency: tx.cl_currencies_id,
+              description: tx.description,
+              bank_account_name: tx.bank_account_name,
+              suggested_action: "confirm_invoice",
+              // best.number is OCR-seeded for purchase invoices
+              // (supplier receipt → create_purchase_invoice_from_pdf). Wrap it
+              // inline in the reason prose so the LLM sees the number sandboxed
+              // even though the surrounding prose is developer-controlled.
+              reason: `Matches ${best.type} #${wrapUntrustedOcr(best.number) ?? ""} (${best.match_reasons.join(", ")})`,
+              match_confidence: best.confidence,
+              distribution: match.distribution,
+            });
+            continue;
+          }
+          const why = [
+            match?.manual_review_required,
+            match?.fx_note,
+            duplicateJournalIds.length > 0 ? `Journals ${duplicateJournalIds.join(", ")} may already book this payment.` : undefined,
+          ].filter(Boolean).join(" ");
           suggestions.push({
-            transaction_id: tx.id!,
-            date: tx.date,
-            amount: tx.amount,
-            currency: tx.cl_currencies_id,
-            description: tx.description,
-            bank_account_name: tx.bank_account_name,
-            suggested_action: "confirm_invoice",
-            // bestInvoiceMatch.number is OCR-seeded for purchase invoices
-            // (supplier receipt → create_purchase_invoice_from_pdf). Wrap it
-            // inline in the reason prose so the LLM sees the number sandboxed
-            // even though the surrounding prose is developer-controlled.
-            reason: `Matches ${bestInvoiceMatch.type} #${wrapUntrustedOcr(bestInvoiceMatch.number) ?? ""} (${bestInvoiceMatch.reasons.join(", ")})${bestInvoiceMatch.partiallyPaidWarning ? " — PARTIALLY_PAID, verify remaining balance" : ""}`,
-            match_confidence: bestInvoiceMatch.confidence,
-            ...(!bestInvoiceMatch.partiallyPaidWarning ? {
-              distribution: {
-                related_table: table,
-                related_id: bestInvoiceMatch.id,
-                amount: tx.amount,
-              },
-            } : {}),
+            ...heldForReview(`Open invoices match this row, but it needs a review before it is confirmed. ${why ? `${why} ` : ""}`
+              + `See reconcile_bank_transactions mode "suggest" with transaction_ids: [${tx.id}] and min_confidence: ${threshold} for the full match.`),
+            candidate_invoices: [...new Map(invoiceCandidates.map(c => [`${c.table}:${c.id}`, { related_table: c.table, related_id: c.id }])).values()],
+            ...(duplicateJournalIds.length > 0 ? { duplicate_journal_ids: duplicateJournalIds } : {}),
           });
           continue;
         }
