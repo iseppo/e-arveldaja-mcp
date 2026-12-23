@@ -5,6 +5,7 @@ import { executeExactConfirm, prepareExactConfirm } from "../banking/reconciliat
 import { clearConnectionCaches, clearRuntimeCaches } from "../cache-control.js";
 import { HttpError } from "../http-client.js";
 import { computeTrialBalanceReport } from "../tools/financial-statements.js";
+import { log } from "../logger.js";
 import type { PaginatedResponse } from "../types/api.js";
 import { cache } from "./resource-cache.js";
 
@@ -307,6 +308,7 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
       ["more pages", "last", answer => Object.assign(answer, { total_pages: 5 })],
       ["one row fewer", "last", answer => Object.assign(answer, { items: answer.items.slice(1) })],
       ["another row", "last", answer => Object.assign(answer, { items: [{ id: 9 }, ...answer.items.slice(1)] })],
+      ["rows in another order", "last", answer => Object.assign(answer, { items: [...answer.items].reverse() })],
       ["a row with other content", "last", answer => { Object.assign(answer.items[0]!, { title: "Teine" }); return answer; }],
     ];
     for (const [name, target, tamper] of cases) {
@@ -322,6 +324,8 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
       };
       expect(await w.report(), name).toBeGreaterThanOrEqual(1 + WALK);
       expect(tampered, name).toBe(1);
+      expect(vi.mocked(log).mock.calls.filter(([, line]) => line.includes("not only the changes")), name).toHaveLength(1);
+      vi.mocked(log).mockClear();
     }
   });
 

@@ -35,8 +35,6 @@ export async function loadJournalsWithOpeningBalance(
   api: ApiContext,
   options: { fresh?: boolean; reportOnly?: boolean } = {},
 ): Promise<{ journals: Journal[]; journalsFromApi: Journal[]; opening: OpeningBalanceJournal | null }> {
-  const journals = options.fresh || options.reportOnly
-    ? await api.journals.listAllWithPostings(undefined, options)
-    : await api.journals.listAllWithPostings();
+  const journals = await api.journals.listAllWithPostings(undefined, options);
   return { journals, journalsFromApi: journals, opening: openingFromApi(journals) };
 }

@@ -354,9 +354,7 @@ export async function findDuplicateBankPostings(
 ): Promise<DuplicatePostingScanResult> {
   const windowDays = opts?.windowDays ?? DUPLICATE_SCAN_WINDOW_DAYS;
   try {
-    const journals = opts?.preloadedJournals ?? await (opts?.reportOnly
-      ? api.journals.listAllWithPostings(undefined, { reportOnly: true })
-      : api.journals.listAllWithPostings());
+    const journals = opts?.preloadedJournals ?? await api.journals.listAllWithPostings(undefined, { reportOnly: opts?.reportOnly === true });
     const suspects = findDuplicatePostingsInJournals(journals, candidate, opts);
     return { scan_available: true, window_days: windowDays, suspects };
   } catch (err) {

@@ -340,8 +340,8 @@ export class BookingGuard {
     const needsPostings = ownDimensionIds.size > 0;
     const reportOnly = opts?.reportOnly === true;
     const journals = needsPostings
-      ? await (reportOnly ? api.journals.listAllWithPostings(undefined, { reportOnly }) : api.journals.listAllWithPostings())
-      : await (reportOnly ? api.journals.listAll({ reportOnly }) : api.journals.listAll());
+      ? await api.journals.listAllWithPostings(undefined, { reportOnly })
+      : await api.journals.listAll({ reportOnly });
     return new BookingGuard(api, journals, ownDimensionIds);
   }
 

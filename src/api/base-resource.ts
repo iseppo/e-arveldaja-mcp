@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { answerTime, type HttpClient } from "../http-client.js";
+import { answerTime, HttpError, type HttpClient } from "../http-client.js";
 import { appendPage, PaginationMetadataError, UnstablePageError, validatePage, validateRequestedPage, verifyPageReset } from "./pagination.js";
 import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
 import { cache } from "./resource-cache.js";
@@ -255,6 +255,10 @@ export class BaseResource<T> {
     const base = listBase<T & { id?: unknown }>(this.client.cacheNamespace, this.basePath);
     if (!base) return undefined;
     const gen = cache.generation;
+    const giveUp = (reason: string) => {
+      log("info", `${this.basePath}: reading every page, not only the changes: ${reason}`);
+      return undefined;
+    };
     try {
       const modified_since = modifiedSince(base);
       const modified: T[] = [];
@@ -262,11 +266,12 @@ export class BaseResource<T> {
       const observed: PaginatedResponse<T>[] = [];
       let pages = 1;
       for (let page = 1; page <= pages; page++) {
-        if (isPast(deadline)) return undefined;
+        if (isPast(deadline)) return giveUp("out of time");
         const params = { modified_since, page };
         const response = await this.fetchPage(params, page, this.listCacheKey(params), observed[0]?.total_pages, observed, deadline);
         if (page === 1) {
-          if (!isListBaseCurrent(base, answerTime(response)) || response.total_pages * 2 > base.pages) return undefined;
+          if (!isListBaseCurrent(base, answerTime(response))) return giveUp("the last full read is too old, or the answer has no time");
+          if (response.total_pages * 2 > base.pages) return giveUp(`${response.total_pages} pages changed`);
           pages = response.total_pages;
         }
         observed.push(response);
@@ -274,24 +279,25 @@ export class BaseResource<T> {
       }
       const rows = new Map<unknown, T>();
       for (const row of [...base.rows, ...modified] as Array<T & { id?: unknown }>) {
-        if (typeof row.id !== "number") return undefined;
+        if (typeof row.id !== "number") return giveUp("a row without an id");
         rows.set(row.id, row);
       }
       // A deleted row is not among the modified ones; only the row count shows it. At an exact
       // multiple of the page size the last page is RIK's empty extra one: compare the page before it.
+      // The order is compared too: a new row that is not at the end of the list could not be checked here.
+      const items = [...rows.values()];
       const lastPage = Math.floor(rows.size / LIST_PAGE_SIZE) + 1;
       const lastFull = rows.size % LIST_PAGE_SIZE === 0;
       const page = lastFull ? lastPage - 1 : lastPage;
       const last = await this.fetchPage({ page }, page, undefined, undefined, [], deadline);
-      if (last.total_pages !== lastPage || (page - 1) * LIST_PAGE_SIZE + last.items.length !== rows.size ||
-        !last.items.every(row => isDeepStrictEqual(rows.get((row as { id?: unknown }).id), row))) return undefined;
-      if (lastFull && (await this.readPageIds(lastPage))?.length !== 0) return undefined;
-      const refreshed = { items: [...rows.values()], pages: lastPage };
+      if (last.total_pages !== lastPage || !isDeepStrictEqual(items.slice((page - 1) * LIST_PAGE_SIZE), last.items) ||
+        (lastFull && (await this.readPageIds(lastPage))?.length !== 0)) return giveUp("the row count or the last rows differ");
+      const refreshed = { items, pages: lastPage };
       cache.setIfSameGeneration(refreshedKey, refreshed, gen, 120);
       return refreshed;
-    } catch {
+    } catch (error) {
       // The full walk meets the same failure again if it was not about the refresh.
-      return undefined;
+      return giveUp(error instanceof HttpError ? `HTTP ${error.status}` : error instanceof Error ? error.name : "unknown error");
     }
   }
 
