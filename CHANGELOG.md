@@ -6,7 +6,7 @@
 
 Details: new code `invoice_direction_conflict` (a stored `C` against an ordinary sale invoice, a stored `D` against an ordinary purchase invoice) in `confirm_transaction` and in exact matching, before any write; `suggest` offers no distribution for such rows. Credit notes and rows without a type are not judged by it.
 
-**VAT is no longer deducted by guesswork.** If a supplier's last bill had no VAT deduction, the next one waits for your decision. A saved booking rule answers for later bills: "-" for never, even if the last bill deducted VAT, or the VAT rate for always. Bills deducted by half still ask.
+**VAT is no longer deducted by guesswork.** If a supplier's last bill does not show whether its VAT could be deducted, the next bill with VAT waits for your decision. It does not wait if the last bill kept the VAT in the cost (the next one does the same), or, in the receipt batch, if the bill before it deducted VAT. A saved booking rule answers for later bills: "-" for never, or the VAT rate for always. To overrule how earlier bills were booked, save the rule with the supplier's full name: a rule for "Prisma" does not decide for "Prisma Print OÜ". Bills deducted by half still ask.
 
 **A total that includes an old debt or leaves out a prepayment is held.** Before, a 500 euro invoice with 500 euros of old debt could be prepared as 1000 euros. Now it waits for review, unless net and VAT prove the total.
 

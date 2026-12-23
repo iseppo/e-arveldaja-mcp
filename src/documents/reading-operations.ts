@@ -57,7 +57,7 @@ import { textItemsWithPageNums } from "./buyer-evidence.js";
 import { isCompanyVatRegistered, resolveCompanyVatStatus } from "../company-vat-status.js";
 import { pastInputVat, predatesVatRegistration, withVatOnCostAccount, withoutUndeductedVatFields } from "../input-vat-history.js";
 import { AccountingRulesInvalidError } from "../accounting-rules.js";
-import { neverDeductRuleNote, savedInputVatRate } from "../receipts/saved-supplier-rule.js";
+import { alwaysDeductRuleNote, neverDeductRuleNote, partialRuleReason, savedInputVatRule } from "../receipts/saved-supplier-rule.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
@@ -175,7 +175,7 @@ export interface VerifyDocumentResult {
   itemTitleReason?: "dated" | "not_printed";
   /** The packet prints several distinct valid payment references: none is bound (counted as a card minor note). */
   paymentReferenceNote?: string;
-  /** The saved rule "-" decided the VAT treatment (counted as a card minor note). */
+  /** The saved rule decided the VAT treatment (counted as a card minor note). */
   inputVatNote?: string;
   /** The owner card (present when nothing blocks). */
   card?: ReadingCard;
@@ -582,20 +582,28 @@ function inputVatChoiceRequired(source: ReadingItemsSource | undefined, values: 
 }
 
 /**
- * The history template with the VAT treatment the owner's saved rule states, as in the receipt batch: rate "-" keeps the
- * VAT on the cost account, also over a history that deducted it; a rate above 0 only answers inputVatChoiceRequired.
- * Without a unique document rate the "-" form stays incomplete, so the treatment is asked. Throws
+ * The history template with the VAT treatment the owner's saved rule states, as reviewInputVatDeduction does in the
+ * receipt batch. `ask`: a rule "-" that is not for exactly this supplier meets a history that deducted. Without
+ * a unique document rate the "-" form stays incomplete, so the treatment is asked too. Throws
  * AccountingRulesInvalidError when the rules cannot be read.
  */
-function templateBySavedRule(template: PurchaseInvoiceItem, supplierName: string, values: AcceptedValues, historyInvoiceId: number | undefined): { template: PurchaseInvoiceItem; note?: string } | undefined {
+function templateBySavedRule(
+  template: PurchaseInvoiceItem, supplierName: string, values: AcceptedValues, historyInvoiceId: number | undefined, predates: boolean,
+): { template: PurchaseInvoiceItem; note?: string; ask?: true } | undefined {
   const past = pastInputVat(template, [template]);
   const documentRate = documentVatRate(values);
-  const rate = savedInputVatRate({ supplier_name: supplierName, description: template.custom_title });
-  if (rate === "-") {
+  const vat = values.vat ?? 0;
+  const rule = savedInputVatRule({ supplier_name: supplierName, description: template.custom_title });
+  if (rule?.rate === "-") {
+    if (past === undefined && !rule.exact) {
+      return { template, ask: true, note: `The VAT ${vat} is not decided: ${partialRuleReason(rule.match, historyInvoiceId)}.` };
+    }
     const costForm = withVatOnCostAccount(template, documentRate);
-    return costForm && { template: costForm, ...(documentRate !== undefined ? { note: neverDeductRuleNote(values.vat ?? 0, past === undefined ? historyInvoiceId : undefined) } : {}) };
+    return costForm && { template: costForm, ...(documentRate !== undefined ? { note: neverDeductRuleNote(vat, past === undefined ? historyInvoiceId : undefined) } : {}) };
   }
-  return past === "not_deducted_unclear" && documentRate !== undefined && Number(rate) > 0 ? { template: withoutUndeductedVatFields(template) } : undefined;
+  if (!rule || documentRate === undefined || !(Number(rule.rate) > 0) || past === undefined) return undefined;
+  if (past === "vat_on_cost_account" && !rule.exact && !predates) return undefined;
+  return { template: withoutUndeductedVatFields(template), note: alwaysDeductRuleNote(vat, historyInvoiceId) };
 }
 
 /** The caller's items, else the supplier's one-item history template; undefined when the server has nothing to suggest. */
@@ -1049,26 +1057,27 @@ class ReadingDocumentOperations {
         bookingNotes = decisionNotes(suggestion);
         itemsSource = await resolveItemsSource(this.api, supplierClient.id, input.booking, suggestion);
         const template = itemsSource && "template" in itemsSource ? itemsSource.template : undefined;
+        let ruleNeedsChoice = false;
         if (template && isVatReg && (values.vat ?? 0) > 0 && (template.reversed_vat_id ?? null) === null) {
           const history = suggestion.past_invoices[0];
           const predates = predatesVatRegistration(history?.date, (await resolveCompanyVatStatus(this.api)).effective_from);
           const past = pastInputVat(template, [template]);
           let settledByRule: ReturnType<typeof templateBySavedRule>;
           try {
-            // A VAT already on the cost account is followed whatever the rule says.
-            if (past !== "vat_on_cost_account" || predates) settledByRule = templateBySavedRule(template, supplierClient.name, values, history?.id);
+            settledByRule = templateBySavedRule(template, supplierClient.name, values, history?.id, predates);
           } catch (error) {
-            // An unreadable rule may say "never deduct": ask where the treatment is asked anyway, else refuse.
+            // An unreadable rule may say the opposite of the history: ask where the treatment is asked anyway, else refuse.
             if (!(error instanceof AccountingRulesInvalidError)) throw error;
             if (past !== "not_deducted_unclear" || predates) return fail(error.code, error.message, "never");
           }
           if (settledByRule) {
             itemsSource = { ...itemsSource, template: settledByRule.template };
             inputVatNote = settledByRule.note;
+            ruleNeedsChoice = settledByRule.ask === true;
           // History from before the company's own VAT registration could not deduct, whatever the bill said.
           } else if (predates) itemsSource = { ...itemsSource, template: withoutUndeductedVatFields(template) };
         }
-        vatChoiceRequired = inputVatChoiceRequired(itemsSource, values, isVatReg);
+        vatChoiceRequired = ruleNeedsChoice || inputVatChoiceRequired(itemsSource, values, isVatReg);
         if (vatChoiceRequired) holds.push({ code: INPUT_VAT_CHOICE_HOLD_CODE });
         dimensionChoiceRequired = requiredDimensionChoices(suggestion, itemsSource);
         if (itemsSource) payableAccount = readingPayableAccount(itemsSource, input.booking, suggestion);

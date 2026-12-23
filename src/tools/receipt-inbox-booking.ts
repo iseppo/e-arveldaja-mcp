@@ -260,7 +260,8 @@ export function prepareReceiptInvoiceItems(
   }
 
   const item = buildSyntheticItem(
-    bookingSuggestion,
+    // A bill without VAT has none to leave in the cost: it gets the ordinary untaxed row.
+    vatRate.rate === "-" ? withoutVatOnCostAccount(bookingSuggestion) : bookingSuggestion,
     description,
     // Fold non-deductible source VAT into the expense cost. A rate "-"
     // row has no computed VAT: its accounting net must equal payable gross.
@@ -284,6 +285,13 @@ export function prepareReceiptInvoiceItems(
   return { ok: true, items: [item], grossTotal: extracted.total_gross };
 }
 
+/** The suggestion for a row without VAT: a history row with its VAT on the cost account loses those VAT fields. */
+function withoutVatOnCostAccount(suggestion: BookingSuggestion): BookingSuggestion {
+  const { item } = suggestion;
+  return item.vat_accounts_id != null && item.vat_accounts_id === item.purchase_accounts_id
+    ? { ...suggestion, item: withoutUndeductedVatFields(item) } : suggestion;
+}
+
 function prepareMixedVatRateItems(
   context: Pick<ReceiptProcessingContext, "isVatRegistered" | "purchaseArticlesWithVat">,
   extracted: ExtractedReceiptFields,
@@ -302,8 +310,7 @@ function prepareMixedVatRateItems(
   // Non-taxed lines first, the rated line last: the VAT residue lands on the last row.
   const ordered = [...mixedVatRates.lines].sort((a, b) => (a.rate === null ? 0 : 1) - (b.rate === null ? 0 : 1));
   // The non-taxed line has no VAT to leave in the cost: it keeps the ordinary untaxed row.
-  const untaxedSuggestion = bookingSuggestion.item.vat_accounts_id != null && bookingSuggestion.item.vat_accounts_id === bookingSuggestion.item.purchase_accounts_id
-    ? { ...bookingSuggestion, item: withoutUndeductedVatFields(bookingSuggestion.item) } : bookingSuggestion;
+  const untaxedSuggestion = withoutVatOnCostAccount(bookingSuggestion);
   const items = ordered.map(line => buildSyntheticItem(
     line.rate === null ? untaxedSuggestion : bookingSuggestion, description, line.net, context.purchaseArticlesWithVat, true, line.rate === null ? "-" : String(line.rate),
   ));

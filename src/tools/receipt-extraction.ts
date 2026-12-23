@@ -396,6 +396,8 @@ export interface BookingSuggestion {
   past_input_vat?: PastInputVat;
   /** With `past_input_vat` "not_deducted_unclear": the supplier's newest other invoice on the same cost account, when it deducted its VAT. */
   deducted_on_invoice_id?: number;
+  /** What reviewInputVatDeduction decided about the document's VAT, for the approval card. */
+  input_vat_note?: string;
 }
 
 export interface InvoiceSummaryForMatching {
