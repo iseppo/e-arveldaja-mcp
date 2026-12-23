@@ -21,13 +21,12 @@ import {
   type InvoiceExtractionFallback,
   summarizeInvoiceExtraction,
 } from "../invoice-extraction-fallback.js";
-import { CATEGORY_KEYWORD_MAP, buildKeywordSuggestion } from "./booking-keywords.js";
+import { buildKeywordSuggestion } from "./booking-keywords.js";
 import { computeTermDays } from "./term-days.js";
 import {
   type BookingSuggestion,
   type ExtractedReceiptFields,
   type ReceiptClassification,
-  type TransactionClassificationCategory,
   classifyReceiptDocument,
   computeMinOcrConfidence,
   detectReverseChargeFromText,
@@ -35,14 +34,10 @@ import {
   hasAutoBookableReceiptFields,
   inferSupplierCountry,
   looksLikeOfferDocument,
-  normalizeCounterpartyName,
   suggestBookingInternal,
 } from "../tools/receipt-extraction.js";
 import { resolveSupplierInternal, type SupplierResolution } from "../tools/supplier-resolution.js";
-import {
-  type AccountingAutoBookingRule,
-  findAutoBookingRule,
-} from "../accounting-rules.js";
+import type { AccountingAutoBookingRule } from "../accounting-rules.js";
 import { buildReceiptReviewGuidance } from "../estonian-accounting-guidance.js";
 import { getPurchaseArticlesWithVat } from "../tools/purchase-vat-defaults.js";
 import {
@@ -79,6 +74,7 @@ import { travelTicketPayerCheck, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROV
 import { findTicketExistingBooking, ticketBookingAdvice, ticketFileAlreadyAttachedSentence } from "./ticket-existing-booking.js";
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
+import { findReceiptAutoBookingRule } from "./saved-supplier-rule.js";
 import type {
   ReceiptBatchResult,
   ReceiptBatchRunInput,
@@ -128,15 +124,6 @@ export function resolveReceiptBatchExecutionMode(
 // ---------------------------------------------------------------------------
 // Receipt auto-booking-rule merge chain (batch-only)
 // ---------------------------------------------------------------------------
-
-function inferReceiptAutoBookingCategory(
-  extracted: Pick<ExtractedReceiptFields, "supplier_name" | "description">,
-): TransactionClassificationCategory | undefined {
-  const text = `${extracted.supplier_name ?? ""} ${extracted.description ?? ""}`.toLowerCase();
-  return CATEGORY_KEYWORD_MAP.find(entry =>
-    entry.category !== "unknown" && (entry.receiptAutoBookingPattern ?? entry.pattern).test(text)
-  )?.category;
-}
 
 function mergeReceiptAutoBookingRule(
   bookingSuggestion: BookingSuggestion | undefined,
@@ -223,17 +210,6 @@ function mergeReceiptAutoBookingRule(
     suggested_liability_account_id: mergedLiabilityAccountId,
     item: mergedItem,
   };
-}
-
-function findReceiptAutoBookingRule(
-  extracted: Pick<ExtractedReceiptFields, "supplier_name" | "description">,
-): AccountingAutoBookingRule | undefined {
-  const normalizedSupplier = normalizeCounterpartyName(extracted.supplier_name);
-  if (!normalizedSupplier) return undefined;
-  const inferredCategory = inferReceiptAutoBookingCategory(extracted);
-  return inferredCategory !== undefined
-    ? findAutoBookingRule(normalizedSupplier, inferredCategory)
-    : findAutoBookingRule(normalizedSupplier);
 }
 
 function applyReceiptAutoBookingRule(

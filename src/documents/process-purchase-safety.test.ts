@@ -473,6 +473,39 @@ describe("verified reading never turns an undeducted history into a deduction (D
     }
   });
 
+  it.each([
+    ["-", { total_net_price: 100, vat_rate_dropdown: "24", cl_vat_articles_id: 11 }],
+    ["24", { total_net_price: 100, vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+  ])("the owner's saved rule with the VAT rate %s answers the question", async (rate, expected) => {
+    const rules = await import("../accounting-rules.js");
+    const rule = vi.spyOn(rules, "findAutoBookingRule").mockReturnValue({ match: "x", vat_rate_dropdown: rate });
+    try {
+      const w = world();
+      undeducted(w, {});
+      const costAccount = w.details[501].items[0].purchase_accounts_id;
+      const ready = await w.verify();
+      expect(ready.holds).toEqual([]);
+      expect(ready.status).toBe("ready");
+      const created = await w.call({ mode: "create", file_path: w.path, plan_handle: ready.plan_handle, owner_answers: {} });
+      expect(created.result.created_invoice_id).toBe(900);
+      expect(w.create.mock.calls[0]![0].items[0]).toMatchObject({ ...expected, ...(rate === "-" ? { vat_accounts_id: costAccount } : {}) });
+    } finally {
+      rule.mockRestore();
+    }
+  });
+
+  it("an unreadable rules file still asks", async () => {
+    const rules = await import("../accounting-rules.js");
+    const rule = vi.spyOn(rules, "findAutoBookingRule").mockImplementation(() => { throw new rules.AccountingRulesInvalidError([]); });
+    try {
+      const w = world();
+      undeducted(w, {});
+      expect((await w.verify()).holds.map((hold: { code: string }) => hold.code)).toContain("reading_input_vat_choice_required");
+    } finally {
+      rule.mockRestore();
+    }
+  });
+
   it("follows a history that booked the VAT on the cost account, and deducts after a history from before the company's registration", async () => {
     const cost = world();
     undeducted(cost, { vat_accounts_id: cost.details[501].items[0].purchase_accounts_id, cl_vat_articles_id: 11, vat_rate_dropdown: "24" });

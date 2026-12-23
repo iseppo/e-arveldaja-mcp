@@ -409,7 +409,7 @@ function renderVerify(result: VerifyDocumentResult) {
         ? "An earlier create of a matching document may still complete. Check e-arveldaja: when the invoice is not there, the owner may release the marker by calling mode='verify' again with release_indeterminate set to indeterminate_marker; when it is there, nothing more is needed."
         : result.inputVatChoiceRequired
         ? "The document charges VAT, but the supplier's previous invoice has no VAT deduction, and its record does not show whether that bill had VAT. Ask the owner which is right, then repeat mode='verify' with the same arguments plus full explicit items (accounts, dimensions, VAT settings). " +
-          `Deductible: the document's net and VAT rate with the ordinary input-VAT account. Or ${INPUT_VAT_TREATMENTS.not_deductible}: the document's net and VAT rate with the VAT account and dimension equal to the item's cost account and dimension and VAT article 11, or book the gross at VAT rate "-" with mode='prepare'.`
+          `Deductible: the document's net and VAT rate with the ordinary input-VAT account. Or ${INPUT_VAT_TREATMENTS.not_deductible}: the document's net and VAT rate with the VAT account and dimension equal to the item's cost account and dimension and VAT article 11. If the answer is the same for every bill of this supplier, it can be saved as a booking rule with save_auto_booking_rule: VAT rate "-" (never deduct) or the document's VAT rate (always deduct).`
         : result.bookingItemsRequired && !result.dimensionChoiceRequired?.length
         ? "This supplier has no booked purchase to copy from: repeat mode='verify' with the same arguments plus full explicit items (accounts, dimensions, VAT settings)."
         : result.bookingItemsRequired
