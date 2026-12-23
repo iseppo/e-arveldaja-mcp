@@ -638,7 +638,7 @@ describe("reconcile_transactions", () => {
     expect(match.best_match.ref_number).toMatch(wrap);
   });
 
-  it("matches type C transactions against sale invoices (API always stores type C)", async () => {
+  it("matches a type C row to a sale invoice without a distribution, because it would be booked backwards (full review RC1)", async () => {
     const handler = setupReconciliationTool({
       transactions: [{
         id: 3,
@@ -666,11 +666,8 @@ describe("reconcile_transactions", () => {
 
     expect(payload.matches).toHaveLength(1);
     expect(payload.matches[0]!.best_match.type).toBe("sale_invoice");
-    expect(payload.matches[0]!.distribution).toEqual({
-      related_table: "sale_invoices",
-      related_id: 12,
-      amount: 300,
-    });
+    expect(payload.matches[0]!).not.toHaveProperty("distribution");
+    expect(payload.matches[0]!.manual_review_required).toMatch(/stored as money out \(type C\).*type "D"/s);
   });
 
   it("does not match explicit incoming transactions against purchase invoices", async () => {
@@ -1084,10 +1081,10 @@ describe("auto_confirm_exact_matches", () => {
     expect(payload.auto_confirmed).toBe(0);
   });
 
-  it("auto-confirms type C transaction against sale invoice", async () => {
+  it("auto-confirms an unsigned type D transaction against a sale invoice by payer name", async () => {
     const { handler, api } = setupAutoConfirmTool({
       transactions: [
-        { id: 7, status: "PROJECT", is_deleted: false, type: "C", amount: 150, date: "2026-03-21", bank_account_name: "Delta OU", ref_number: "RF999" },
+        { id: 7, status: "PROJECT", is_deleted: false, type: "D", amount: 150, date: "2026-03-21", bank_account_name: "Delta OU", ref_number: "RF999" },
       ],
       sales: [
         { id: 16, status: "CONFIRMED", payment_status: "NOT_PAID", number: "ARV-16", clients_id: 26, client_name: "Delta OU", gross_price: 150, bank_ref_number: "RF999" },
@@ -1154,7 +1151,7 @@ describe("auto_confirm_exact_matches", () => {
           id: 18,
           status: "PROJECT",
           is_deleted: false,
-          type: "C",
+          type: "D",
           amount: 1000,
           base_amount: 92,
           cl_currencies_id: "SEK",

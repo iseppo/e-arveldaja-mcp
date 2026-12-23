@@ -56,8 +56,6 @@ interface MutableTradeReservationIndex {
 
 interface ConversionCandidateIndex {
   buckets: Map<string, Set<string>>;
-  wildcardCurrencyBuckets: Map<string, Set<string>>;
-  bucketKeysByReference: Map<string, Array<{ wildcard: boolean; key: string }>>;
   evidenceByReference: Map<string, AccountStatementRow[]>;
 }
 
@@ -336,17 +334,11 @@ function reserveAndPruneTradeReference(
 function addReferenceToBucket(
   index: ConversionCandidateIndex,
   reference: string,
-  wildcard: boolean,
   key: string,
 ): void {
-  const buckets = wildcard ? index.wildcardCurrencyBuckets : index.buckets;
-  const references = buckets.get(key) ?? new Set<string>();
-  if (references.has(reference)) return;
+  const references = index.buckets.get(key) ?? new Set<string>();
   references.add(reference);
-  buckets.set(key, references);
-  const keys = index.bucketKeysByReference.get(reference) ?? [];
-  keys.push({ wildcard, key });
-  index.bucketKeysByReference.set(reference, keys);
+  index.buckets.set(key, references);
 }
 
 export function buildConversionCandidateIndex(
@@ -355,8 +347,6 @@ export function buildConversionCandidateIndex(
 ): ConversionCandidateIndex {
   const index: ConversionCandidateIndex = {
     buckets: new Map(),
-    wildcardCurrencyBuckets: new Map(),
-    bucketKeysByReference: new Map(),
     evidenceByReference: new Map(),
   };
   for (const row of rows) {
@@ -369,8 +359,7 @@ export function buildConversionCandidateIndex(
     const evidence = index.evidenceByReference.get(row.reference) ?? [];
     evidence.push(row);
     index.evidenceByReference.set(row.reference, evidence);
-    addReferenceToBucket(index, row.reference, false, candidateBucketKey(day, currency, bucket));
-    addReferenceToBucket(index, row.reference, true, candidateBucketKey(day, "*", bucket));
+    addReferenceToBucket(index, row.reference, candidateBucketKey(day, currency, bucket));
   }
   return index;
 }
@@ -381,14 +370,13 @@ function referenceHasExactCandidateEvidence(
   day: string,
   currency: string,
   amount: number,
-  wildcardCurrency: boolean,
 ): boolean {
   return (index.evidenceByReference.get(reference) ?? []).some(row => {
     const rowCurrency = normalizedCurrency(row.ccy);
     return statementDay(row.date) === day &&
       rowCurrency !== "" &&
       rowCurrency !== "EUR" &&
-      (wildcardCurrency || rowCurrency === currency) &&
+      rowCurrency === currency &&
       hasExactCandidateResidual(row.gross_amount, amount);
   });
 }
@@ -398,14 +386,11 @@ export function probeCappedReferences(
   day: string,
   currency: string,
   amount: number,
-  wildcardCurrency = false,
 ): CappedReferenceMatch {
-  const buckets = wildcardCurrency ? index.wildcardCurrencyBuckets : index.buckets;
-  const bucketCurrency = wildcardCurrency ? "*" : currency;
   let first: string | null = null;
-  for (const key of candidateProbeKeys(day, bucketCurrency, amount)) {
-    for (const reference of buckets.get(key) ?? []) {
-      if (!referenceHasExactCandidateEvidence(index, reference, day, currency, amount, wildcardCurrency)) continue;
+  for (const key of candidateProbeKeys(day, currency, amount)) {
+    for (const reference of index.buckets.get(key) ?? []) {
+      if (!referenceHasExactCandidateEvidence(index, reference, day, currency, amount)) continue;
       if (reference === first) continue;
       if (first === null) {
         first = reference;

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { HttpClient, HttpError, isNotFoundHttpError } from "./http-client.js";
 import { AUTH_BRAKE, authBrakeFor, resetAuthBrakes } from "./api-health.js";
 import { resourceWriter } from "./api/rik-write.js";
-import { MutationIndeterminateError } from "./mutation-outcome.js";
+import { classifyMutationFailure, MutationIndeterminateError } from "./mutation-outcome.js";
 
 const config = {
   apiKeyId: "test-key-id",
@@ -274,8 +274,16 @@ describe("HttpClient", () => {
       expect(await retryDelays("GET", json(503, { "retry-after": "Fri, 11 Dec 2026 10:00:02 GMT" }))).toEqual([2_000]);
     });
 
-    it("bounds Retry-After by the longest backoff wait (4 s), and never waits less than the backoff", async () => {
-      expect(await retryDelays("GET", json(429, { "retry-after": "120" }))).toEqual([4_000]);
+    it.each([["5", 5_000], ["12", 12_000], ["15", 15_000]])("waits out a 429 Retry-After of %s s for reads and writes", async (header, ms) => {
+      expect(await retryDelays("POST", json(429, { "retry-after": header }))).toEqual([ms]);
+      vi.restoreAllMocks();
+      expect(await retryDelays("GET", json(429, { "retry-after": header }))).toEqual([ms]);
+    });
+
+    it("bounds a 503 Retry-After by the longest backoff wait (4 s), and never waits less than the backoff", async () => {
+      expect(await retryDelays("GET", json(503, { "retry-after": "120" }))).toEqual([4_000]);
+      vi.restoreAllMocks();
+      expect(await retryDelays("GET", json(429, { "retry-after": "4" }))).toEqual([4_000]);
       vi.restoreAllMocks();
       expect(await retryDelays("GET", json(429, { "retry-after": "0" }))).toEqual([1_000]);
       vi.restoreAllMocks();
@@ -287,6 +295,214 @@ describe("HttpClient", () => {
       vi.stubGlobal("fetch", fetchMock);
       await expect(new HttpClient(config).post("/transactions", { amount: 1 })).rejects.toThrow("→ 503");
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("429 cooldown", () => {
+    const START = new Date("2026-12-11T10:00:00.000Z");
+    const answer = (status: number, headers: Record<string, string> = {}) =>
+      new Response(JSON.stringify({ messages: ["x"] }), { status, headers: { "content-type": "application/json", ...headers } });
+    const limited = (retryAfter?: string) => answer(429, retryAfter === undefined ? {} : { "retry-after": retryAfter });
+    /** Every request that reached the server, in ms after START. */
+    let sentAt: number[];
+    let respond: (sent: number) => Response | Promise<Response>;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ now: START });
+      sentAt = [];
+      respond = () => answer(200);
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        sentAt.push(Date.now() - START.getTime());
+        return respond(sentAt.length);
+      }));
+    });
+
+    async function run<T>(promise: Promise<T>): Promise<T> {
+      promise.catch(() => undefined);
+      await vi.runAllTimersAsync();
+      return promise;
+    }
+    const failure = (promise: Promise<unknown>) => run(promise.then(
+      () => { throw new Error("expected a refusal"); },
+      (error: unknown) => error as HttpError,
+    ));
+
+    it("60 parallel reads into a 5 minute block send only what was already on the way, and later calls fail at once", async () => {
+      respond = () => limited("300");
+      const client = new HttpClient(config);
+      const results = await run(Promise.allSettled(Array.from({ length: 60 }, (_, id) => client.get(`/purchase_invoices/${id}`))));
+      expect(sentAt).toEqual([0]);
+      expect(results.every(result => result.status === "rejected")).toBe(true);
+      expect(Date.now() - START.getTime()).toBeLessThan(1_000);
+
+      const first = (results[0] as PromiseRejectedResult).reason as HttpError;
+      expect(first).toMatchObject({ status: 429, retry_not_before: "2026-12-11T10:05:00.000Z" });
+      expect(first.code).toBeUndefined();
+      expect(first.message).toContain("try again after 2026-12-11T10:05:00Z");
+      expect(first.recovery_hint).not.toContain("short delay");
+
+      const later = await failure(client.get("/clients"));
+      expect(later).toMatchObject({ status: 429, code: "rate_limit_cooldown", retry_not_before: "2026-12-11T10:05:00.000Z" });
+      expect(later.message).toContain("try again after 2026-12-11T10:05:00Z");
+      expect(later.message).toContain("Nothing was sent");
+      expect(sentAt).toEqual([0]);
+    });
+
+    it("is shared by every connection to the server, not by another server, and ends on time", async () => {
+      respond = () => limited("300");
+      await failure(new HttpClient(config, "connection:0").get("/clients"));
+      respond = () => answer(200);
+      const other = new HttpClient({ ...config, apiKeyId: "other", baseUrl: `${config.baseUrl}/` }, "connection:1");
+      expect(await failure(other.get("/clients"))).toMatchObject({ code: "rate_limit_cooldown" });
+      expect(sentAt).toHaveLength(1);
+      await run(new HttpClient({ ...config, baseUrl: "https://another.example.test/v1" }).get("/clients"));
+      expect(sentAt).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(START.getTime() + 299_999 - Date.now());
+      expect(await failure(other.get("/clients"))).toMatchObject({ code: "rate_limit_cooldown", cooldown_seconds_remaining: 1 });
+      await vi.advanceTimersByTimeAsync(1);
+      await run(other.get("/clients"));
+      expect(sentAt).toHaveLength(3);
+    });
+
+    it("refuses a request that was queued or waiting for a retry when another one hit the block", async () => {
+      // The first request gets a short 429 and sleeps; the second hits the long block meanwhile.
+      respond = sent => sent === 1 ? limited("2") : limited("300");
+      const client = new HttpClient(config);
+      const [sleeping, blocked, queued] = await run(Promise.allSettled([client.get("/a"), client.get("/b"), client.post("/clients", {})]));
+      expect(sentAt).toEqual([0, 100]);
+      expect(blocked).toMatchObject({ reason: { status: 429 } });
+      for (const result of [sleeping, queued]) expect(result).toMatchObject({ reason: { code: "rate_limit_cooldown" } });
+    });
+
+    it.each(["POST", "PATCH", "PUT", "DELETE"] as const)("a %s refused by the cooldown is a definite non-write", async method => {
+      respond = () => limited("300");
+      const client = new HttpClient(config);
+      await failure(client.get("/clients"));
+      const refused = await failure(client.request("/clients/1", { method, body: {} }));
+      expect(classifyMutationFailure(refused)).toBe("definitive");
+      expect(sentAt).toHaveLength(1);
+    });
+
+    it("a write that itself got a long 429 stays a definite rejection with its upstream detail, sent once", async () => {
+      respond = () => limited("300");
+      const error = await failure(new HttpClient(config).post("/journals", {}));
+      expect(error).toMatchObject({ status: 429, method: "POST", upstream_detail: expect.stringContaining("x") });
+      expect(error.code).toBeUndefined();
+      expect(classifyMutationFailure(error)).toBe("definitive");
+      expect(sentAt).toEqual([0]);
+    });
+
+    it("keeps a lost PUT uncertain when its retry is refused by the cooldown", async () => {
+      respond = sent => {
+        if (sent === 1) throw new TypeError("fetch failed");
+        return limited("300");
+      };
+      const client = new HttpClient(config);
+      const [upload] = await run(Promise.allSettled([
+        client.request("/journals/1/document_user", { method: "PUT", body: {} }), client.get("/clients"),
+      ]));
+      expect(sentAt).toEqual([0, 100]);
+      const reason = (upload as PromiseRejectedResult).reason as HttpError;
+      expect(reason).toMatchObject({ status: "network", method: "PUT" });
+      expect(classifyMutationFailure(reason)).toBe("indeterminate");
+    });
+
+    it.each([
+      ["an HTTP date", "Fri, 11 Dec 2026 10:03:00 GMT", 180_000],
+      ["a day in seconds (bounded)", "86400", 900_000],
+      ["an absurd number (bounded)", "9".repeat(400), 900_000],
+      ["a far HTTP date (bounded)", "Fri, 11 Dec 2099 10:00:00 GMT", 900_000],
+    ])("blocks for %s", async (_name, header, waitMs) => {
+      respond = () => limited(header);
+      const error = await failure(new HttpClient(config).get("/clients"));
+      expect(sentAt).toEqual([0]);
+      expect(error.retry_not_before).toBe(new Date(START.getTime() + waitMs).toISOString());
+    });
+
+    it.each([
+      ["no", undefined], ["a short", "1"], ["an invalid", "soon"], ["a past", "Fri, 11 Dec 2026 09:00:00 GMT"], ["a negative", "-5"],
+    ])("%s Retry-After still retries, and blocks for a minute only after the last try is refused too", async (_name, header) => {
+      respond = sent => sent < 4 ? limited(header) : answer(200);
+      const client = new HttpClient(config);
+      await run(client.get("/clients"));
+      expect(sentAt).toEqual([0, 1_000, 3_000, 7_000]);
+      await run(client.get("/clients"));
+      expect(sentAt).toHaveLength(5);
+
+      respond = () => limited(header);
+      const error = await failure(client.get("/clients"));
+      expect(sentAt).toHaveLength(9);
+      expect(error.retry_not_before).toBe(new Date(START.getTime() + sentAt[8]! + 60_000).toISOString());
+      expect(await failure(client.get("/clients"))).toMatchObject({ code: "rate_limit_cooldown" });
+      expect(sentAt).toHaveLength(9);
+    });
+
+    it("a later short answer does not shorten the block, and a 503 never starts one", async () => {
+      // Both requests are on the way; the one answered last asks for less.
+      let answerFirst: (response: Response) => void = () => undefined;
+      const first = new Promise<Response>(resolve => { answerFirst = resolve; });
+      respond = sent => sent === 1 ? first : limited("300");
+      const client = new HttpClient(config);
+      const both = Promise.allSettled([client.get("/a"), client.get("/b")]);
+      await vi.advanceTimersByTimeAsync(200);
+      answerFirst(limited("20"));
+      await both;
+      expect(await failure(client.get("/c"))).toMatchObject({ retry_not_before: "2026-12-11T10:05:00.100Z" });
+
+      resetAuthBrakes();
+      sentAt = [];
+      respond = () => answer(503, { "retry-after": "300" });
+      const fresh = new HttpClient(config);
+      expect(await failure(fresh.get("/a"))).toMatchObject({ status: 503 });
+      respond = () => answer(200);
+      await run(fresh.get("/a"));
+      expect(sentAt).toHaveLength(5);
+    });
+
+    it("blocks at once above 15 s, for the time named", async () => {
+      respond = () => limited("16");
+      const error = await failure(new HttpClient(config).patch("/transactions/1/register", {}));
+      expect(sentAt).toEqual([0]);
+      expect(error.retry_not_before).toBe("2026-12-11T10:00:16.000Z");
+    });
+
+    it.each([["15", [0, 15_000]], ["8", [0, 8_000, 16_000]], ["5", [0, 5_000, 10_000, 15_000]]])(
+      "one write waits at most 20 s in all when the server repeats Retry-After: %s", async (header, expected) => {
+        respond = () => limited(header);
+        const error = await failure(new HttpClient(config).post("/journals", {}));
+        expect(sentAt).toEqual(expected);
+        expect(error.retry_not_before).toBe(new Date(START.getTime() + expected.at(-1)! + 60_000).toISOString());
+      });
+
+    it("one read waits at most 23 s in all when 429 and 503 alternate at their longest", async () => {
+      respond = sent => sent === 1 ? limited("15") : answer(503, { "retry-after": "300" });
+      expect(await failure(new HttpClient(config).get("/clients"))).toMatchObject({ status: 503 });
+      expect(sentAt).toEqual([0, 15_000, 19_000, 23_000]);
+    });
+
+    it.each([["back", -3_600_000], ["forward", 3_600_000]])("setting the clock %s does not change how long the cooldown lasts", async (_name, shift) => {
+      respond = () => limited("300");
+      const client = new HttpClient(config);
+      await failure(client.get("/clients"));
+      vi.setSystemTime(START.getTime() + shift);
+      const refused = await failure(client.get("/clients"));
+      // The shown time follows the clock the owner sees.
+      expect(refused).toMatchObject({
+        code: "rate_limit_cooldown", cooldown_seconds_remaining: 300,
+        retry_not_before: new Date(START.getTime() + shift + 300_000).toISOString(),
+      });
+      await vi.advanceTimersByTimeAsync(300_000);
+      respond = () => answer(200);
+      await run(client.get("/clients"));
+      expect(sentAt).toHaveLength(2);
+    });
+
+    it("leaves the 401 brake alone", async () => {
+      respond = () => limited("300");
+      const client = new HttpClient(config);
+      for (let i = 0; i < 4; i++) await failure(client.get("/clients"));
+      expect(authBrakeFor(config.baseUrl).state()).toMatchObject({ cooldown_until: null, distinct_connections_401: 0 });
     });
   });
 

@@ -19,15 +19,6 @@ import {
 // canonicalization) lives in `../resolution/supplier-default-resolution.ts`.
 // Re-exported here so callers importing from this module keep resolving; the
 // create/persist path + fetchRegistryData network I/O stay below.
-export {
-  matchSupplier,
-  resolveSupplierDefault,
-  type SupplierMatchFields,
-  type SupplierMatchOptions,
-  type SupplierMatchOutcome,
-  type SupplierMatchType,
-  type SupplierRef,
-} from "../resolution/supplier-default-resolution.js";
 
 export type SupplierIdentityFields = Pick<ExtractedReceiptFields,
   "supplier_name" | "supplier_reg_code" | "supplier_vat_no" | "supplier_iban" | "raw_text" | "field_provenance" |

@@ -340,11 +340,11 @@ function signedCamtDirectionToken(tokens: readonly CamtMarkerToken[]): string | 
  * `start` is where the whitespace before the marker begins.
  */
 function trailingDirection(text: string, parts: ParsedDescription):
-  { start: number; markerStart: number; key: string; value: string; trail: string } | undefined {
+  { start: number; key: string; value: string; trail: string } | undefined {
   if (parts.direction) {
     const { lead, key, value, trail } = parts.direction;
     const markerStart = text.length - trail.length - (key.length + value.length + 3);
-    return { start: markerStart - lead.length, markerStart, key, value, trail };
+    return { start: markerStart - lead.length, key, value, trail };
   }
   const camt = parts.camt;
   const last = camt?.tokens.at(-1);
@@ -353,7 +353,7 @@ function trailingDirection(text: string, parts: ParsedDescription):
   if (!nested) return undefined;
   const markerStart = text.length - camt.trail.length - 1 - nested[0].length;
   const lead = nested.index === 0 ? last.separator : "";
-  return { start: markerStart - lead.length, markerStart, key: nested[1]!, value: nested[2]!, trail: camt.trail };
+  return { start: markerStart - lead.length, key: nested[1]!, value: nested[2]!, trail: camt.trail };
 }
 
 /**

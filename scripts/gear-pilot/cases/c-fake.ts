@@ -81,6 +81,7 @@ export class PurchaseLedger extends FakeRikLedger {
       cacheNamespace: this.base.cacheNamespace,
       connectionFingerprint: this.base.connectionFingerprint,
       apiBaseUrl: this.base.apiBaseUrl,
+      assertReadAllowed: () => undefined,
       get: async (path: string, params?: Parameters<HttpClient["get"]>[1]) => this.purchaseGet(path, params),
       post: async (path: string, body: unknown) => this.purchaseWrite("POST", path, body),
       patch: async (path: string, body: unknown) => this.purchaseWrite("PATCH", path, body),

@@ -1,7 +1,7 @@
 import { MAX_INTER_ACCOUNT_DATE_GAP_DAYS, RECONCILE_DEFAULT_MAX_DATE_GAP_DAYS, RECONCILE_WIDE_LEG_EXACT_DATE_GAP_DAYS } from "../../ledger-evidence/windows.js";
 import type { ApiContext } from "../../tools/crud/shared.js";
 import { isLiveClient } from "../../api/clients.api.js";
-import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, TransactionMaterialDriftError } from "../transaction-material-snapshot.js";
+import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, invoiceDirectionConflictText, saleCreditNoteNextAction, PARTLY_SETTLED_NEXT_ACTION, TransactionMaterialDriftError } from "../transaction-material-snapshot.js";
 import { findRegistrationJournal } from "../receipt-ledger-check.js";
 import { confirmedDistributionEvidence } from "./confirmed-transfer-proof.js";
 import { positiveEurAmount } from "../eur-amount-proof.js";
@@ -60,7 +60,7 @@ import {
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { countedNamedNumbers, describeInvoiceState, invoiceLabel, isSaleCreditNoteOrUnknownType, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow } from "./document-reference.js";
+import { countedNamedNumbers, describeInvoiceState, invoiceLabel, isSaleCreditNoteOrUnknownType, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow, storedTypeReversesInvoice } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, foreignSettlementOf, EXACT_FOREIGN_AMOUNT, type MatchCandidate } from "./match-score.js";
 import { fxAccountProblem, fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement, PURCHASE_PREPAYMENT_DAYS } from "./fx-settlement.js";
@@ -498,8 +498,15 @@ export async function runSuggestMatches(
         const prepaidDays = candidate.type === "purchase_invoice" ? PURCHASE_PREPAYMENT_DAYS : 0;
         return days === undefined ? [2, 0] : [days >= -prepaidDays ? 0 : 1, Math.abs(days)];
       };
+      const reversed = (candidate: MatchCandidate): boolean => {
+        const invoice = (candidate.type === "sale_invoice" ? openSales : openPurchases).find(inv => inv.id === candidate.id);
+        return invoice !== undefined && storedTypeReversesInvoice(tx, candidate.type, invoice);
+      };
       candidates.sort((a, b) => {
         if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+        // An invoice the row's stored direction cannot settle never outranks an equal one it can.
+        const wrongWay = Number(reversed(a)) - Number(reversed(b));
+        if (wrongWay !== 0) return wrongWay;
         const [ra, da] = dateRank(a);
         const [rb, db] = dateRank(b);
         return ra - rb || da - db;
@@ -588,7 +595,8 @@ export async function runSuggestMatches(
         }
       }
       const creditNote = bestMatch.type === "sale_invoice" && openSales.some(inv => inv.id === bestMatch.id && isSaleCreditNoteOrUnknownType(inv));
-      const distribution = creditNote || crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
+      const bestReversed = reversed(bestMatch);
+      const distribution = bestReversed || creditNote || crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
         ? undefined
         : buildSuggestedDistribution(
             bestMatch.type,
@@ -631,10 +639,10 @@ export async function runSuggestMatches(
           + "Ask on whose behalf the payer paid. Only after verification and approval, confirm with reassign_client_to_invoice: true or match manually.");
       }
       if (creditNote) {
-        manualReviewNotes.push(`sale_invoice #${bestMatch.id} is a credit note (money owed to the customer), so no distribution is proposed. Check what the customer paid.`);
+        manualReviewNotes.push(`sale_invoice #${bestMatch.id} is a credit note (money owed to the customer), so no distribution is proposed. ${saleCreditNoteNextAction(tx.type)}`);
       }
       if (bestMatch.partially_paid_warning) {
-        manualReviewNotes.push("Invoice is PARTIALLY_PAID; verify the remaining open balance before confirming. Ask how to allocate pending payments. They do not reduce the booked balance.");
+        manualReviewNotes.push(`Invoice is PARTIALLY_PAID: it already has a payment or a credit note. ${PARTLY_SETTLED_NEXT_ACTION} Ask how to allocate pending payments. They do not reduce the booked balance.`);
       }
       if (referencedOthers.length > 0) {
         const stateText = (invoice: SaleInvoice | PurchaseInvoice) => {
@@ -683,6 +691,12 @@ export async function runSuggestMatches(
       }
       if (crossCurrency) {
         manualReviewNotes.push("Cross-currency match: tx amount is in a different currency than the invoice gross. Compute the correct distribution amount manually before confirming.");
+      }
+      // No other advice applies to this row until its direction is settled, a proposed split included.
+      if (bestReversed) {
+        const { reason, nextAction } = invoiceDirectionConflictText(bestMatch.type);
+        manualReviewNotes.splice(0, manualReviewNotes.length, `The best match is ${bestMatch.type} #${bestMatch.id}, but ${reason}. ${nextAction}`);
+        splitDistribution = undefined;
       }
       // RAW domain strings — the presenter is the sole sandbox site and wraps
       // every free-text field (description/bank_account_name/ref_number,

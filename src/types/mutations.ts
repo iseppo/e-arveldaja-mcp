@@ -25,7 +25,6 @@ import type {
 //
 // `CurrencyCode` now has a single canonical home in `../currency-code.ts`
 // (Task 19); it is re-exported here so existing importers keep the same path.
-export type { CurrencyCode } from "../currency-code.js";
 import type { CurrencyCode } from "../currency-code.js";
 export type IsoDate = string & { readonly __brand?: "IsoDate" };
 

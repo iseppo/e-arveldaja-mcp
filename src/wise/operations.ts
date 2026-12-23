@@ -1,7 +1,6 @@
 import { plainFailureOutcome, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
-import type { FileInputSource } from "../file-input-snapshot.js";
 import type { EcbRateDeps } from "../fx/ecb-rates.js";
 import {
   executeWiseImport,
@@ -87,4 +86,3 @@ export function createWiseOperations(
   return new WiseOperationsImpl(api, runtimeSafetyContext, deps);
 }
 
-export type { FileInputSource, WiseFailure };

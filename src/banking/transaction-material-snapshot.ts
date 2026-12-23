@@ -221,6 +221,56 @@ export const DIRECTION_TYPE_CONFLICT = "direction_type_conflict";
 export const DIRECTION_TYPE_CONFLICT_REASON = "the bank statement marker and the direction stored in e-arveldaja disagree (money in or money out), so it would be booked the wrong way round";
 export const DIRECTION_TYPE_CONFLICT_NEXT_ACTION = "Check the row against the bank statement. If the statement direction is right, delete this unconfirmed row with the owner's approval (delete_transaction on the standard or full profile, or in e-arveldaja) and import that statement again, which stores the right direction. Do not reconcile between the two steps: the other side of an own transfer could then be booked twice.";
 
+/** `changed_fields` entry and skip code of a row whose stored type would book the bank side backwards for the invoice (`storedTypeReversesInvoice`). */
+export const INVOICE_DIRECTION_CONFLICT = "invoice_direction_conflict";
+
+export function invoiceDirectionConflictText(kind: "sale_invoice" | "purchase_invoice"): { reason: string; nextAction: string } {
+  const sale = kind === "sale_invoice";
+  const [stored, right] = sale ? ["C", "D"] : ["D", "C"];
+  return {
+    reason: sale
+      ? "the row is stored as money out (type C) but a customer pays a sale invoice with money in, so the bank side would be booked the wrong way round"
+      : "the row is stored as money in (type D) but a purchase invoice is paid with money out, so the bank side would be booked the wrong way round",
+    nextAction: `Check the row against the bank statement. If the money ${sale ? "came in" : "went out"}, the stored type ${stored} is wrong`
+      + `${sale ? " (a row entered without a type, or an incoming row stored by version 0.22.0 of these tools)" : ""}: with the owner's approval delete this unconfirmed row, `
+      + `then import that statement again, or create a hand-entered row again with type "${right}" (delete_transaction and create_transaction on the standard or full profile, or both in e-arveldaja). `
+      + (sale
+        ? "If the money really went out, it does not pay this invoice: a refund to the customer (for a credit note or a double payment) is booked by confirming the row to the receivables account, usually 1210, with the customer as its client."
+        : "If the money really came in, it does not pay this invoice: a refund from the supplier (for a credit invoice or a double payment) is booked by confirming the row to the payables account, usually 2310, with the supplier as its client."),
+  };
+}
+
+/** RIK lists an invoice's payments and credit notes but not what is left open. */
+export const PARTLY_SETTLED_NEXT_ACTION = "e-arveldaja does not report how much of the invoice is still open, so the rest cannot be confirmed against it with these tools, and a new review will not change that. "
+  + "Keep the unconfirmed bank row: the owner checks the remaining open balance, links the payment to the invoice in the e-arveldaja web interface and confirms it there. "
+  + "Confirming the row to the receivables or payables account instead leaves the invoice partly paid.";
+
+/** What to do with a bank row that matches a sale credit note, by the row's stored type: only money out can be a refund. */
+export function saleCreditNoteNextAction(type: string | null | undefined): string {
+  const refund = "confirm the row to the receivables account, usually 1210, with the customer as its client";
+  const received = `find the invoice the customer paid and confirm the row against it; if it pays no open invoice, ${refund}`;
+  if (type === "D") return `The row is stored as money in, so it is not a refund of this credit note. Check the bank statement, then ${received}.`;
+  if (type === "C") return `The row is stored as money out. If the bank statement shows a refund to the customer, ${refund}.`;
+  return `Check the bank statement. For a refund paid to the customer, ${refund}. For money that came in, ${received}.`;
+}
+
+/** Why the invoice itself takes no (further) allocation here, with a route that works; undefined = only the amount does not fit. */
+export interface InvoiceAllocationBar { readonly reason: string; readonly nextAction: string }
+
+export function invoiceAllocationBar(invoice: LinkedInvoiceMaterialSnapshot, bankType: string | null): InvoiceAllocationBar | undefined {
+  if ((invoice.gross_price ?? 0) < 0) {
+    return invoice.table === "sale_invoices"
+      ? { reason: "the invoice is a credit note, and a bank row cannot be linked to one here", nextAction: saleCreditNoteNextAction(bankType) }
+      : {
+        reason: "the invoice is a supplier's credit invoice, and a bank row cannot be linked to one here",
+        nextAction: "Keep the unconfirmed bank row: the owner links the refund to the credit invoice in the e-arveldaja web interface and confirms it there. "
+          + "Confirming the row to the payables account, usually 2310, with the supplier as its client books the money too, but leaves the credit invoice open.",
+      };
+  }
+  return invoice.payment_status === "PARTIALLY_PAID" || (invoice.payment_status !== "PAID" && (invoice.transactions?.length || invoice.settlements?.length))
+    ? { reason: "the invoice already has a payment, a settlement or a credit note", nextAction: PARTLY_SETTLED_NEXT_ACTION } : undefined;
+}
+
 /** A deterministic refusal BEFORE register; a prior own client write may remain. */
 export class TransactionMaterialDriftError extends Error {
   readonly category = "transaction_material_drift";
@@ -233,19 +283,23 @@ export class TransactionMaterialDriftError extends Error {
   readonly client_update: { from: number | null; to: number; outcome: "updated" } | null;
   readonly observed_status?: "PROJECT" | "CONFIRMED" | "VOID" | "UNKNOWN";
   readonly next_action?: string;
-  constructor(readonly transaction_id: number, readonly changed_fields: readonly string[], readonly invoice_key: `${InvoiceTable}:${number}` | null = null, transition?: { from: number | null; to: number }, observed?: Transaction) {
-    super(changed_fields.includes(DIRECTION_TYPE_CONFLICT)
-      ? `Transaction ${transaction_id} was not confirmed: ${DIRECTION_TYPE_CONFLICT_REASON}.`
+  constructor(readonly transaction_id: number, readonly changed_fields: readonly string[], readonly invoice_key: `${InvoiceTable}:${number}` | null = null, transition?: { from: number | null; to: number }, observed?: Transaction, bar?: InvoiceAllocationBar) {
+    const refusal = changed_fields.includes(DIRECTION_TYPE_CONFLICT) ? { reason: DIRECTION_TYPE_CONFLICT_REASON, nextAction: DIRECTION_TYPE_CONFLICT_NEXT_ACTION }
+      : changed_fields.includes(INVOICE_DIRECTION_CONFLICT) ? invoiceDirectionConflictText(invoice_key?.startsWith("sale_invoices:") ? "sale_invoice" : "purchase_invoice")
+      : bar !== undefined ? bar
+      : changed_fields.includes("open_balance_unproven") ? {
+        reason: "the allocation does not fit the invoice's proven open amount",
+        nextAction: "The allocation exceeds the proven unpaid amount or the remaining balance is unknown. Check the currency, invoice total, payments and settlements in e-arveldaja before allocating.",
+      } : undefined;
+    super(refusal
+      ? `Transaction ${transaction_id} was not confirmed: ${refusal.reason}.`
       : `Transaction ${transaction_id} material changed before registration; obtain a fresh review.`);
     this.name = "TransactionMaterialDriftError";
-    if (changed_fields.includes(DIRECTION_TYPE_CONFLICT)) this.next_action = DIRECTION_TYPE_CONFLICT_NEXT_ACTION;
+    if (refusal) this.next_action = refusal.nextAction;
     if (changed_fields.includes("negative_distribution_row")) {
       this.next_action = "A negative distribution row next to a purchase or sale invoice is allowed only for the reviewed exchange-difference settlement of a foreign-currency purchase invoice, "
         + "which bank reconciliation books itself (reconcile_bank_transactions, mode dry_run_auto_confirm then execute_auto_confirm, rule foreign_amount_exact; "
         + "transaction_ids limits it to this payment). Otherwise confirm with positive rows only.";
-    }
-    if (changed_fields.includes("open_balance_unproven")) {
-      this.next_action = "The allocation exceeds the proven unpaid amount or the remaining balance is unknown. Check the currency, invoice total, payments and settlements in e-arveldaja before allocating.";
     }
     if (observed) {
       const status = observed.id === transaction_id && !observed.is_deleted ? observed.status : undefined;

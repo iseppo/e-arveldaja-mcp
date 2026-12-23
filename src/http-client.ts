@@ -3,7 +3,10 @@ import { createAuthHeaders } from "./auth.js";
 import { wrapUntrustedOcr } from "./mcp-json.js";
 import { buildConnectionFingerprint } from "./connection-fingerprint.js";
 import { PACKAGE_VERSION } from "./package-version.js";
-import { AUTH_BRAKE, authBrakeFor, recordAuthenticatedSuccess, type AuthBrake } from "./api-health.js";
+import {
+  AUTH_BRAKE, authBrakeFor, RATE_LIMIT_COOLDOWN, rateLimitCooldownFor, recordAuthenticatedSuccess,
+  type AuthBrake, type RateLimitCooldown,
+} from "./api-health.js";
 import { rateLimitDiagnosticsFor } from "./rate-limit-diagnostics.js";
 
 /** Tells e-arveldaja which client and version sent a request; it names no user or company. */
@@ -41,9 +44,14 @@ export class HttpError extends Error {
     args?: Record<string, unknown>;
     why: string;
   }>;
-  /** `"auth_cooldown"`: refused locally by the per-server consecutive-401 brake, nothing sent. */
-  readonly code?: "auth_cooldown" | "account_not_bank_bindable" | "transaction_client_missing";
+  /**
+   * `"auth_cooldown"`: refused locally by the per-server consecutive-401 brake, nothing sent.
+   * `"rate_limit_cooldown"`: refused locally (status 429) while the server's 429 block lasts, nothing sent.
+   */
+  readonly code?: "auth_cooldown" | "rate_limit_cooldown" | "account_not_bank_bindable" | "transaction_client_missing";
   readonly cooldown_seconds_remaining?: number;
+  /** ISO-8601 end of the server's 429 cooldown: on the 429 that started it and on every local refusal since. */
+  readonly retry_not_before?: string;
   /** On `auth_cooldown`: distinct connections to this server whose 401s tripped the brake. */
   readonly distinct_connections_401?: number;
 
@@ -57,8 +65,9 @@ export class HttpError extends Error {
       recovery_hint?: string;
       upstream_not_found?: boolean;
       next_actions?: Array<{ tool: string; args?: Record<string, unknown>; why: string }>;
-      code?: "auth_cooldown" | "transaction_client_missing";
+      code?: "auth_cooldown" | "rate_limit_cooldown" | "transaction_client_missing";
       cooldown_seconds_remaining?: number;
+      retry_not_before?: string;
       distinct_connections_401?: number;
     },
   ) {
@@ -80,6 +89,7 @@ export class HttpError extends Error {
     if (options?.cooldown_seconds_remaining !== undefined) {
       this.cooldown_seconds_remaining = options.cooldown_seconds_remaining;
     }
+    if (options?.retry_not_before !== undefined) this.retry_not_before = options.retry_not_before;
     if (options?.distinct_connections_401 !== undefined) {
       this.distinct_connections_401 = options.distinct_connections_401;
     }
@@ -89,6 +99,11 @@ export class HttpError extends Error {
 /** True for a 404, or a 409 the upstream flagged as "No such object." (record gone). */
 export function isNotFoundHttpError(error: unknown): boolean {
   return error instanceof HttpError && (error.status === 404 || error.upstream_not_found === true);
+}
+
+/** True once the server is in a 429 cooldown: every further request now is refused, so a batch should stop. */
+export function isRateLimitCooldownError(error: unknown): error is HttpError & { retry_not_before: string } {
+  return error instanceof HttpError && error.retry_not_before !== undefined;
 }
 
 /** RIK refuses a write dated in a closed financial year with 409 "period locked" (live 2026-12-14). */
@@ -158,21 +173,30 @@ const API_DOWN_ADVICE =
 const INITIAL_RETRY_DELAY_MS = 1_000;
 /** The longest exponential-backoff wait (1 s, 2 s, 4 s): also the bound on a server's Retry-After. */
 const MAX_RETRY_DELAY_MS = INITIAL_RETRY_DELAY_MS * (2 ** (MAX_RETRIES - 1));
+/** A 429 Retry-After up to this is waited out: failing at once could leave a row half changed. */
+const MAX_RATE_LIMIT_DELAY_MS = 15_000;
+/**
+ * No 429 wait may bring one request's retry waits above this. With 503 waits
+ * after it the worst case is 23 s (15 + 4 + 4), below the 30 s that another
+ * process waits for a lock this one holds.
+ */
+const MAX_RATE_LIMIT_TOTAL_DELAY_MS = 20_000;
 const BINARY_RESPONSE_MAX_BYTES = 50 * 1024 * 1024; // 50 MB
 
-/**
- * The wait before retry `attempt`: the backoff, or a longer Retry-After
- * (delta-seconds or HTTP-date) on 429/503, never above MAX_RETRY_DELAY_MS.
- */
-function retryDelayMs(attempt: number, response?: Response): number {
-  const backoff = INITIAL_RETRY_DELAY_MS * (2 ** attempt);
+/** The wait a 429/503 asks for (Retry-After as delta-seconds or HTTP-date); undefined when absent, invalid or past. */
+function retryAfterMs(response?: Response): number | undefined {
   const header = response && (response.status === 429 || response.status === 503)
     ? response.headers.get("retry-after")?.trim()
     : undefined;
-  let requested = NaN;
-  if (header && /^\d+$/.test(header)) requested = Number(header) * 1_000;
-  else if (header) requested = Date.parse(header) - Date.now();
-  return Math.min(MAX_RETRY_DELAY_MS, Number.isFinite(requested) ? Math.max(backoff, requested) : backoff);
+  if (!header) return undefined;
+  const requested = /^\d+$/.test(header) ? Number(header) * 1_000 : Date.parse(header) - Date.now();
+  return requested > 0 ? requested : undefined;
+}
+
+/** The wait before retry `attempt`: the backoff, or a longer Retry-After up to the cap of its status. */
+function retryDelayMs(attempt: number, response?: Response): number {
+  const backoff = INITIAL_RETRY_DELAY_MS * (2 ** attempt);
+  return Math.min(response?.status === 429 ? MAX_RATE_LIMIT_DELAY_MS : MAX_RETRY_DELAY_MS, Math.max(backoff, retryAfterMs(response) ?? 0));
 }
 
 /** The body bytes, refusing (and cancelling the stream) once they pass `maxBytes`. */
@@ -210,6 +234,8 @@ export class HttpClient {
   private readonly minIntervalMs = 100; // Max ~10 req/sec
   /** Shared by every connection to the same API server. */
   private readonly authBrake: AuthBrake;
+  /** The server's 429 block, shared like the brake. */
+  private readonly rateLimitCooldown: RateLimitCooldown;
   /** Opt-in 429 log and slowdown, shared like the brake; undefined (no effect) unless switched on. */
   private readonly rateLimitDiagnostics: ReturnType<typeof rateLimitDiagnosticsFor>;
 
@@ -229,6 +255,7 @@ export class HttpClient {
     this.connectionFingerprint = buildConnectionFingerprint(config);
     this.apiBaseUrl = config.baseUrl.trim().replace(/\/+$/, "");
     this.authBrake = authBrakeFor(this.apiBaseUrl);
+    this.rateLimitCooldown = rateLimitCooldownFor(this.apiBaseUrl);
     this.rateLimitDiagnostics = rateLimitDiagnosticsFor(this.apiBaseUrl, this.minIntervalMs);
   }
 
@@ -236,8 +263,15 @@ export class HttpClient {
     this.requestGuard?.(method);
   }
 
+  /** The connection guard of a GET, for a caller served by another caller's request (`shareRead`). */
+  assertReadAllowed(): void {
+    this.assertRequestAllowed("GET");
+  }
+
   private async waitForRateLimitTurn(): Promise<void> {
     const enforce = async () => {
+      // Nothing will be sent: let the whole queue fail at once instead of one per turn.
+      if (this.rateLimitCooldown.remainingMs() > 0) return;
       const delayMs = Math.max(0, this.nextAllowedAt - Date.now(), this.rateLimitDiagnostics?.slowdownWaitMs() ?? 0);
       if (delayMs > 0) {
         await new Promise(resolve => setTimeout(resolve, delayMs));
@@ -459,6 +493,7 @@ export class HttpClient {
    */
   async request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
     this.assertAuthBrakeOpen(options.method ?? "GET", path);
+    this.assertRateLimitCooldownOver(options.method ?? "GET", path);
     // A replacement may have succeeded before its response was lost. A
     // later refusal only describes the retry, even for a local cooldown.
     const retry: { uncertainPut?: HttpError } = {};
@@ -510,6 +545,40 @@ export class HttpClient {
     );
   }
 
+  /** When the 429 cooldown ends, for messages and error fields; undefined when requests may be sent. */
+  private rateLimitRetry(): { seconds: number; notBefore: string; when: string } | undefined {
+    const remainingMs = this.rateLimitCooldown.remainingMs();
+    if (remainingMs <= 0) return undefined;
+    const seconds = Math.ceil(remainingMs / 1000);
+    const until = this.rateLimitCooldown.until;
+    const readable = new Date(Math.ceil(until / 1000) * 1000).toISOString().replace(".000Z", "Z");
+    return { seconds, notBefore: new Date(until).toISOString(), when: `try again after ${readable} (in ${seconds} s)` };
+  }
+
+  /**
+   * Refuses locally while the server's 429 block lasts: sending into it only
+   * prolongs it. Checked at the same two points as the 401 brake. The status
+   * stays 429, a definite non-write for `classifyMutationFailure`.
+   */
+  private assertRateLimitCooldownOver(method: HttpMethod, path: string): void {
+    const retry = this.rateLimitRetry();
+    if (!retry) return;
+    throw new HttpError(
+      `API request refused locally: ${method} ${path} → the e-arveldaja API is not accepting requests because too many ` +
+        `were sent; ${retry.when}. Nothing was sent.`,
+      429,
+      method,
+      path,
+      {
+        code: "rate_limit_cooldown",
+        cooldown_seconds_remaining: retry.seconds,
+        retry_not_before: retry.notBefore,
+        recovery_hint: `Wait until then before calling any e-arveldaja tool again: ${retry.when}. ` +
+          "The pause covers every connection to this server; switching connections does not help.",
+      },
+    );
+  }
+
   /** Advice for a 401, 5xx or network failure, derived from the failure alone. */
   private static enrichFailure(error: HttpError): HttpError {
     const status = error.status;
@@ -548,12 +617,14 @@ export class HttpClient {
     // Sign with path only (no query params)
     const signingPath = url.pathname;
 
+    let waitedMs = 0;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       this.assertRequestAllowed(method);
 
       await this.waitForRateLimitTurn();
       this.assertRequestAllowed(method);
       this.assertAuthBrakeOpen(method, path);
+      this.assertRateLimitCooldownOver(method, path);
       options.beforeSend?.();
 
       // Fresh auth headers for each attempt, signed after the queue wait so
@@ -595,7 +666,9 @@ export class HttpClient {
           ) {
             if (method === "PUT") retry.uncertainPut ??= HttpClient.formatNetworkError(method, path, error);
             this.assertRequestAllowed(method);
-            await HttpClient.sleep(INITIAL_RETRY_DELAY_MS * (2 ** attempt));
+            const delayMs = retryDelayMs(attempt);
+            waitedMs += delayMs;
+            await HttpClient.sleep(delayMs);
             continue;
           }
           throw HttpClient.formatNetworkError(method, path, error);
@@ -616,9 +689,21 @@ export class HttpClient {
         }
 
         if (!response.ok) {
-          if (HttpClient.shouldRetryStatus(method, response.status) && attempt < MAX_RETRIES) {
+          let rateLimitBlocked = false;
+          if (response.status === 429) {
+            // Retrying here is pointless when the server names a longer wait, or
+            // when it still refuses after the retries or the waiting time are used up.
+            const requested = retryAfterMs(response) ?? 0;
+            const named = requested > MAX_RATE_LIMIT_DELAY_MS;
+            rateLimitBlocked = named || attempt === MAX_RETRIES ||
+              waitedMs + retryDelayMs(attempt, response) > MAX_RATE_LIMIT_TOTAL_DELAY_MS;
+            if (rateLimitBlocked) this.rateLimitCooldown.block(named ? requested : RATE_LIMIT_COOLDOWN.defaultMs);
+          }
+          if (!rateLimitBlocked && HttpClient.shouldRetryStatus(method, response.status) && attempt < MAX_RETRIES) {
             this.assertRequestAllowed(method);
-            await HttpClient.sleep(retryDelayMs(attempt, response));
+            const delayMs = retryDelayMs(attempt, response);
+            waitedMs += delayMs;
+            await HttpClient.sleep(delayMs);
             continue;
           }
 
@@ -659,6 +744,15 @@ export class HttpClient {
               upstream_detail: upstreamDetail,
               recovery_hint: `RIK refused the write because ${closed} (for example on the first day of the open financial year, describing what it corrects). ` +
                 "Do not retry with the same date, and do not reopen the closed year from here.",
+            });
+          }
+          const rateLimit = rateLimitBlocked ? this.rateLimitRetry() : undefined;
+          if (rateLimit) {
+            throw new HttpError(`${errorMessage} (too many requests; ${rateLimit.when})`, response.status, method, path, {
+              upstream_detail: upstreamDetail,
+              cooldown_seconds_remaining: rateLimit.seconds,
+              retry_not_before: rateLimit.notBefore,
+              recovery_hint: `Wait before retrying: ${rateLimit.when}. Until then every request to this server is refused locally, on every connection.`,
             });
           }
           throw new HttpError(recordUnavailable

@@ -69,7 +69,8 @@ export type CamtReviewFlagCode =
   | "camt_allocation_unverified"
   | "camt_transfer_leg_acknowledgement_unused"
   | "camt_row_not_written"
-  | "camt_inline_source";
+  | "camt_inline_source"
+  | "camt_possible_client";
 
 /** Refusals of an owner acknowledgement: the row stays held under its review code. */
 export type CamtAcknowledgementRefusalCode = CamtTransferLegAckRefusal | CamtAckRefusalCode;
@@ -220,6 +221,9 @@ export const CAMT_REVIEW_FLAG_SPECS = {
   camt_inline_source: camt("camt_inline_source", "advisory", {
     kind: "fix_input", what: "Pass the same unchanged inline file_path on the first execute call (or with the fresh dry run); the suggested arguments never carry an inline statement.",
   }),
+  camt_possible_client: camt("camt_possible_client", "advisory", {
+    kind: "not_a_hold", reason: "The row is imported without a client. The notice names a client whose name only contains the counterparty's name.",
+  }),
 } as const satisfies HoldRegistry<CamtReviewFlagCode>;
 
 const fixAck = (what: string) => ({ kind: "fix_input", what } as const);
@@ -263,7 +267,3 @@ export const CAMT_ACK_REFUSAL_SPECS = {
     suggested_exit: "Show both rows and let the owner move the claim.",
   }),
 } as const satisfies HoldRegistry<CamtAcknowledgementRefusalCode>;
-
-export function isCamtSkipCode(code: string | undefined): code is CamtSkipCode {
-  return code !== undefined && Object.hasOwn(CAMT_SKIP_SPECS, code);
-}

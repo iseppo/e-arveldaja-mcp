@@ -5,6 +5,7 @@ import { cache } from "./resource-cache.js";
 import { log } from "../logger.js";
 import { reportProgress } from "../progress.js";
 import { resourceWriter, rikReader, type RikReader } from "./rik-write.js";
+import { shareRead } from "./shared-read.js";
 
 export { cache };
 
@@ -52,6 +53,11 @@ export class BaseResource<T> {
     return `${this.client.cacheNamespace}:${key}`;
   }
 
+  /** Identical reads in flight are sent once (see `shareRead`). */
+  protected shareRead<R>(key: string, start: () => Promise<R>): Promise<R> {
+    return shareRead(cache, key, () => this.client.assertReadAllowed(), start);
+  }
+
   protected invalidateCache(pattern = this.basePath): void {
     cache.invalidate(this.cacheKey(pattern));
   }
@@ -97,6 +103,10 @@ export class BaseResource<T> {
         throw error;
       }
     }
+    return this.shareRead(cacheKey, () => this.readPage(params, requestedPage, cacheKey));
+  }
+
+  private async readPage(params: ListParams | undefined, requestedPage: number, cacheKey: string): Promise<PaginatedResponse<T>> {
     // At an exact page-size multiple RIK advertises one final empty page
     // that resets total_pages to 1. Only trust the preceding page for the
     // same connection, resource and filters, never an arbitrary page jump.
@@ -196,6 +206,14 @@ export class BaseResource<T> {
     if (stitched !== undefined && stitched.pages <= maxPages && stitched.items.length <= maxItems) {
       return [...stitched.items];
     }
+    // The caps are part of the key: they decide whether the walk succeeds.
+    const items = await this.shareRead(`${stitchedKey}|${maxPages}|${maxItems}`, () => this.walkAll(params, maxPages, maxItems, stitchedKey));
+    return [...items];
+  }
+
+  private async walkAll(
+    params: Omit<ListParams, "page"> | undefined, maxPages: number, maxItems: number, stitchedKey: string,
+  ): Promise<T[]> {
     const deadline = Date.now() + 300_000;
     try {
       return await this.walkPages(params, maxPages, maxItems, stitchedKey, deadline);

@@ -10,9 +10,8 @@ import { toCents } from "../money-cents.js";
 import { purchaseItemNet } from "../purchase-invoice-readback-numbers.js";
 import { classifyNonVatInvoiceForm, hasVatAccountFields, isNonDeductibleVatItem, normalizeVatRate } from "../purchase-invoice-policy.js";
 export {
-  classifyNonVatInvoiceForm, hasVatAccountFields, isNonDeductibleVatItem, nonVatRegisterRefusal, normalizeVatRate,
-  proveNonDeductibleInvoice, reverseChargeRegisterRefusal, type NonDeductibleProof, type NonDeductibleProofHeader,
-  type NonVatInvoiceForm,
+  classifyNonVatInvoiceForm, hasVatAccountFields, isNonDeductibleVatItem, normalizeVatRate,
+  proveNonDeductibleInvoice, reverseChargeRegisterRefusal,
 } from "../purchase-invoice-policy.js";
 
 const VAT_REGISTERED_FALLBACK = {

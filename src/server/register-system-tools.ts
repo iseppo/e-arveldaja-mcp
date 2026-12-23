@@ -20,6 +20,7 @@ import {
   clearAuditLog,
   AuditEntityType,
   AuditAction,
+  newestAuditEntries,
 } from "../audit-log.js";
 import { getServerStatus } from "./release-notices.js";
 import { buildSetupModePayload, buildSetupInstructionsPayload } from "./setup-mode.js";
@@ -266,12 +267,19 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       }
       // Cap the (untrusted, potentially large) audit blob before wrapping so a
       // long log — especially with no explicit limit — cannot flood the
-      // consuming LLM's context. The truncation notice sits OUTSIDE the sandbox.
-      const capped = capUntrustedText(content, MAX_UNTRUSTED_TEXT_CHARS);
+      // consuming LLM's context. Whole entries go from the OLD end: the newest
+      // answer "was this written?". The notice sits OUTSIDE the sandbox.
+      const newest = newestAuditEntries(content, MAX_UNTRUSTED_TEXT_CHARS);
+      const capped = capUntrustedText(newest.text, MAX_UNTRUSTED_TEXT_CHARS);
       const wrapped = wrapUntrustedOcr(capped.text) ?? capped.text ?? content;
-      const suffix = capped.truncated
-        ? `\n[audit log truncated: ${MAX_UNTRUSTED_TEXT_CHARS} of ${capped.original_length} chars — narrow with date_from / date_to / limit]`
-        : "";
+      const notices = [
+        ...(newest.omitted > 0
+          ? [`only the newest ${newest.shown} of ${newest.shown + newest.omitted} entries are shown, ${newest.omitted} older left out; ` +
+            "read them with date_to set to the time of the oldest entry shown"]
+          : []),
+        ...(capped.truncated ? [`the newest entry is too long: its first ${MAX_UNTRUSTED_TEXT_CHARS} of ${capped.original_length} chars are shown`] : []),
+      ];
+      const suffix = notices.length > 0 ? `\n[audit log shortened: ${notices.join("; ")}]` : "";
       return {
         content: [{
           type: "text",

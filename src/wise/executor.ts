@@ -37,7 +37,6 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import { isRecord } from "../record-utils.js";
 import { logAudit } from "../audit-log.js";
 import { reportProgress } from "../progress.js";
-import { clearRuntimeCaches } from "../cache-control.js";
 import { isNonVoidTransaction } from "../transaction-status.js";
 import { signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
@@ -58,7 +57,7 @@ import { resolve as resolvePath } from "node:path";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { buildBankDimensionCandidates } from "../resolution/bank-account-resolution.js";
 import { buildBankAccountLookups } from "../tools/inter-account-utils.js";
-import { selectClientByName } from "../camt/executor.js";
+import { camtRecheckWindow, selectClientByName } from "../camt/executor.js";
 import { pendingWriteIdentities, recordPendingCamtWrite, resolveRemovedPendingWrites } from "../camt/pending-writes.js";
 import { isLiveClient } from "../api/clients.api.js";
 import { companyIdentityKey, normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
@@ -151,6 +150,7 @@ import type {
   WiseTransferDecision,
   WiseTransferReview,
 } from "./types.js";
+import { createWiseLedgerRecheck, WiseLedgerReadsDisagreeError } from "./recheck-window.js";
 import type { WiseProjectionInput } from "./projection.js";
 import type { WiseImportRenderData } from "./presenter.js";
 
@@ -780,7 +780,12 @@ async function runWiseImport(
   }
   // Planning is always side-effect free: this branch only compiles command
   // payloads. Approved execution consumes them after the digest gate below.
-  clearRuntimeCaches();
+  // Every list and reference record this run reads is read from the API, not
+  // from a cache; other connections and data the import never reads keep theirs.
+  api.transactions.invalidateListCache();
+  api.journals.invalidateListCache();
+  api.clients.invalidateListCache();
+  api.purchaseInvoices?.invalidateListCache();
 
   // Filter rows
   let skippedJarCount = 0;
@@ -850,15 +855,16 @@ async function runWiseImport(
 
   // Bank accounts and the posting dimensions are read for every run: the Wise
   // dimension itself must be a configured bank account (Step 1 gate below).
-  const accountDimensionsSnapshot: AccountDimension[] = await api.readonly.getAccountDimensions();
-  const bankAccountsSnapshot: BankAccount[] = await api.readonly.getBankAccounts();
+  const accountDimensionsSnapshot: AccountDimension[] = await api.readonly.getAccountDimensions({ fresh: true });
+  const bankAccountsSnapshot: BankAccount[] = await api.readonly.getBankAccounts({ fresh: true });
   const { dimensions: bankDimensionIds, identityDimensions } = bankIdentitiesByDimension(bankAccountsSnapshot);
   const postingDimensionsSnapshot = uniqueActivePostingDimensions(accountDimensionsSnapshot);
   const configuredDimensions = new Set(
     [...bankDimensionIds].filter(id => postingDimensionsSnapshot.has(id)),
   );
   // Get existing transactions for duplicate detection
-  const existingTx = (await api.transactions.listAll()).filter(isNonVoidTransaction);
+  const wholeTransactions = await api.transactions.listAll();
+  const existingTx = wholeTransactions.filter(isNonVoidTransaction);
 
   // A Wise dimension that is not a configured bank account (unlinked, deleted,
   // or duplicated) would book every row onto a non-bank account. Same path on
@@ -890,6 +896,7 @@ async function runWiseImport(
   const csvIds = new Set(rows.map(row => wiseActivityConflictKey(row.id) ?? row.id));
   const reviewedCsvMatch = (tx: Transaction) => csvIds.has(reviewedKey(tx) ?? "");
   const journalsReadUpFront = !!activity || hintedRows.length > 0 || untaggedLookalikePossible || existingTx.some(reviewedCsvMatch);
+  let journalsRead = journalsReadUpFront;
   let journalSnapshot: Journal[] = journalsReadUpFront
     ? await api.journals.listAllWithPostings()
     : [];
@@ -935,7 +942,7 @@ async function runWiseImport(
   // they skip as imported and never raise the payroll purpose question.
   const provenStoredActivityRows = new Set<WiseRow>();
   if (activity) {
-    invoiceInfoSnapshot = await api.readonly.getInvoiceInfo();
+    invoiceInfoSnapshot = await api.readonly.getInvoiceInfo({ fresh: true });
     const legalName = invoiceInfoSnapshot.invoice_company_name ?? undefined;
     if (!sameCompanyIdentity(activity.companyName, legalName) ||
         !isWiseEuroAccount(bankAccountsSnapshot, postingDimensionsSnapshot.get(accounts_dimensions_id)!, activity.companyName)) {
@@ -978,7 +985,7 @@ async function runWiseImport(
   const bankAccountLookups = buildBankAccountLookups(bankAccountsSnapshot, accountDimensionsSnapshot);
   const transferDecisions = new Map<WiseRow, WiseTransferDecision>();
   if (hintedRows.length > 0) {
-    invoiceInfoSnapshot ??= await api.readonly.getInvoiceInfo();
+    invoiceInfoSnapshot ??= await api.readonly.getInvoiceInfo({ fresh: true });
     const wiseDimensionId = accounts_dimensions_id;
     const otherBankDimensions = [...bankDimensionIds].filter(id => id !== wiseDimensionId);
     autoDetectedInterAccountDimId = otherBankDimensions.length === 1 ? otherBankDimensions[0] : undefined;
@@ -1222,7 +1229,7 @@ async function runWiseImport(
   let payrollCandidates: WiseRow[] = [];
   let payrollAccounts: readonly number[] = [];
   if (activity && activityClients) {
-    payrollAccounts = payrollLiabilityCandidates(resolvePayrollLiability(await api.readonly.getAccounts()));
+    payrollAccounts = payrollLiabilityCandidates(resolvePayrollLiability(await api.readonly.getAccounts({ fresh: true })));
     payrollCandidates = eligible.filter(row => row.id.startsWith("TRANSFER-") && row.direction === "OUT" &&
       !row.reviewedPayrollPurpose && !provenStoredActivityRows.has(row) &&
       isPayrollRecipient(clientResolutions.get(row)?.clients_id, activityClients, journalSnapshot, payrollAccounts));
@@ -1275,6 +1282,7 @@ async function runWiseImport(
   if (!journalsReadUpFront && projected.commands.some(command =>
     command.action === "main_create" || command.action === "fee_create_and_confirm")) {
     journalSnapshot = await api.journals.listAllWithPostings();
+    journalsRead = true;
     projectionInput.journalSnapshot = journalSnapshot;
     projected = projectWiseCommands(projectionInput);
   }
@@ -1561,6 +1569,21 @@ async function runWiseImport(
       created.splice(0, created.length);
       const runtimeIds = new Map<string, number>();
       const successfulCommands = new Set<string>();
+      // The pre-write checks read the dates of the rows this run writes ± 35
+      // days again and take the rest from the whole reads above (as CAMT
+      // does). Every check is about a command's own row (its nearby bookings,
+      // its Wise ID, its history); rows without a command (filtered out, held,
+      // already imported) only lend their IDs and amounts from the statement.
+      const writtenRows = new Set(commands.map(command => command.row_index));
+      const recheck = createWiseLedgerRecheck(
+        api,
+        camtRecheckWindow({
+          entries: eligible.filter(row => writtenRows.has(row.rowIndex)).map(row => ({ date: wiseRowDate(row) })),
+          statement_metadata: { period: {} },
+        }),
+        { transactions: wholeTransactions, journals: journalsRead ? journalSnapshot : undefined },
+        () => new Set(runtimeIds.values()),
+      );
       let stoppedIndeterminate = false;
       // Per-transfer-leg Wise-side guard: immediately before each write of a
       // transfer row (main create, fee create, fee confirm, inter-account
@@ -1709,31 +1732,30 @@ async function runWiseImport(
       // another bank, the counterpart is re-resolved too (on the same fresh
       // read), so a changed counterpart writes nothing for the row.
       const readWiseLeg = async (command: MainCreateCommand | FeeCreateCommand, legKind: "main" | "fee"): Promise<Transaction[]> => {
-        clearRuntimeCaches();
         const interAccount = legKind === "main"
           ? commands.find((candidate): candidate is InterAccountCommand =>
             candidate.action === "inter_account" && candidate.row_index === command.row_index)
           : undefined;
         if (holdCheckByRow.get(command.row_index)?.legs[legKind] === undefined && interAccount === undefined) {
-          const transactions = await api.transactions.listAll();
+          const transactions = await recheck.readTransactions();
           if (!transactions.some(reviewedCsvMatch)) {
             recheckDrafts(command, transactions, []);
             return transactions;
           }
           // A reviewed draft also requires a journal read. Do not retain
           // these transaction rows through that await.
-          clearRuntimeCaches();
         }
         let freshJournals: Journal[];
         try {
-          freshJournals = await api.journals.listAllWithPostings();
+          freshJournals = await recheck.readJournals();
         } catch (error) {
           blockedRows.add(command.row_index);
+          if (error instanceof WiseLedgerReadsDisagreeError) throw error;
           throw new Error(`Wise-side journal re-check failed before the ${legKind} leg was written: ${error instanceof Error ? error.message : String(error)}`);
         }
         // A competing import can create a second PROJECT during the journal
         // read. Read transactions last, including drafts with no journal yet.
-        const freshTransactions = await api.transactions.listAll();
+        const freshTransactions = await recheck.readTransactions();
         recheckDrafts(command, freshTransactions, freshJournals);
         const block = wiseSideBlock(command, legKind, freshJournals, freshTransactions);
         if (block !== undefined) {
@@ -1800,16 +1822,14 @@ async function runWiseImport(
         const history = command.action === "main_create" && clientResolutions.get(row)?.match_type === "confirmed_history";
         let freshClients: Client[] = [];
         if (activity) {
-          clearRuntimeCaches();
-          if (!exactStateMatches(await api.readonly.getAccountDimensions(), accountDimensionsSnapshot) ||
-              !exactStateMatches(await api.readonly.getBankAccounts(), bankAccountsSnapshot) ||
-              !exactStateMatches(await api.readonly.getInvoiceInfo(), invoiceInfoSnapshot)) {
+          if (!exactStateMatches(await api.readonly.getAccountDimensions({ fresh: true }), accountDimensionsSnapshot) ||
+              !exactStateMatches(await api.readonly.getBankAccounts({ fresh: true }), bankAccountsSnapshot) ||
+              !exactStateMatches(await api.readonly.getInvoiceInfo({ fresh: true }), invoiceInfoSnapshot)) {
             throw new Error("The Wise ledger or account changed before draft creation. Review the remaining payments again.");
           }
         }
         if (activity || history) {
-          if (activity) clearRuntimeCaches();
-          else api.clients.invalidateListCache();
+          api.clients.invalidateListCache();
           freshClients = await api.clients.listAll();
         }
         if (activity) {
@@ -1820,8 +1840,7 @@ async function runWiseImport(
           }
           // Both cards and transfers must still have the full journal snapshot
           // that passed activityJournalConflict, regardless of CSV exemptions.
-          clearRuntimeCaches();
-          if (!exactStateMatches(await api.journals.listAllWithPostings(), journalSnapshot)) {
+          if (!exactStateMatches(await recheck.readJournals(), journalSnapshot)) {
             throw new Error("The Wise journals changed before draft creation. Review the remaining payments again.");
           }
         }
@@ -1952,7 +1971,9 @@ async function runWiseImport(
             // Pin the under-lock comparison to a detail read. A list can
             // omit server fields. Still check the list for edits and other
             // drafts after this GET, as the last read before confirmation.
-            clearRuntimeCaches();
+            // Journals too: the confirm guards may read their cached list.
+            api.transactions.invalidateListCache();
+            api.journals.invalidateListCache();
             const stored = await api.transactions.get(apiId);
             let distribution = command.confirmation_distribution;
             if (command.fx !== undefined) {
@@ -2024,10 +2045,10 @@ async function runWiseImport(
           if (apiId === undefined) throw new Error("Inter-account command dependency returned no transaction ID");
           let clientUpdated = false;
           const guardInterAccount = async () => {
-            clearRuntimeCaches();
-            const freshJournals = await api.journals.listAllWithPostings();
+            const freshJournals = await recheck.readJournals();
+            api.transactions.invalidateListCache();
             const detail = await api.transactions.get(apiId);
-            const freshTransactions = await api.transactions.listAll();
+            const freshTransactions = await recheck.readTransactions();
             recheckDrafts(command, freshTransactions, freshJournals);
             const currentTransaction = freshTransactions.find(transaction => transaction.id === apiId);
             const parentCreateCommand = commands.find((candidate): candidate is MainCreateCommand =>
@@ -2244,7 +2265,8 @@ async function runWiseImport(
           let freshJournals: Journal[] | undefined;
           let readError: string | undefined;
           try {
-            clearRuntimeCaches();
+            // One whole read per run: a mapped journal may have any date.
+            api.journals.invalidateListCache();
             freshJournals = await api.journals.listAllWithPostings();
           } catch (error) {
             readError = error instanceof Error ? error.message : String(error);

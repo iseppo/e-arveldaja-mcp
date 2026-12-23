@@ -54,7 +54,10 @@ import { summarizeInvoiceExtraction } from "../invoice-extraction-fallback.js";
 import { resolveOwnCompanyIdentifiers, type OwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { computeBookingSuggestion, type BookingSuggestionCore } from "./booking-suggestion.js";
 import { textItemsWithPageNums } from "./buyer-evidence.js";
-import { isCompanyVatRegistered } from "../company-vat-status.js";
+import { isCompanyVatRegistered, resolveCompanyVatStatus } from "../company-vat-status.js";
+import { pastInputVat, predatesVatRegistration, withVatOnCostAccount, withoutUndeductedVatFields } from "../input-vat-history.js";
+import { AccountingRulesInvalidError } from "../accounting-rules.js";
+import { alwaysDeductRuleNote, neverDeductRuleNote, partialRuleReason, savedInputVatRule } from "../receipts/saved-supplier-rule.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
@@ -90,6 +93,7 @@ import {
   buildReadingCard,
   recheckFinalValues,
   recheckReading,
+  INPUT_VAT_CHOICE_HOLD_CODE,
   type CardHold,
   type CardHoldCode,
   type ReadingCard,
@@ -160,6 +164,8 @@ export interface VerifyDocumentResult {
   booking?: PlanRecord;
   bookingNotes?: ReadingBookingNotes;
   dimensionChoiceRequired?: BookingSuggestionCore["dimension_conflicts"];
+  /** DOC-1: the document charges VAT but the history template has no deduction: the client repeats verify with `items`. */
+  inputVatChoiceRequired?: true;
   /** The payable account the booking writes and the supplier history's (present when a booking source exists). */
   payableAccount?: ReadingPayableAccount;
   /** Set when the server could not suggest booking items: the client repeats verify with `items`. */
@@ -169,6 +175,8 @@ export interface VerifyDocumentResult {
   itemTitleReason?: "dated" | "not_printed";
   /** The packet prints several distinct valid payment references: none is bound (counted as a card minor note). */
   paymentReferenceNote?: string;
+  /** The saved rule decided the VAT treatment (counted as a card minor note). */
+  inputVatNote?: string;
   /** The owner card (present when nothing blocks). */
   card?: ReadingCard;
   /** The supplier's recent confirmed invoices that came in as e-invoices: advisory, shown before approval. */
@@ -562,6 +570,40 @@ function requiredDimensionChoices(suggestion: BookingSuggestionCore, source: Rea
   return suggestion.dimension_conflicts.filter(conflict => source.template[
     conflict.dimension_field === "purchase_accounts_dimensions_id" ? "purchase_accounts_id" : "vat_accounts_id"
   ] === conflict.account_id);
+}
+
+/**
+ * DOC-1: a VAT-registered company's document charges VAT, but the history template has no deduction and its record
+ * does not show whether that bill had VAT. The owner chooses; the server never turns it into a deduction by itself.
+ */
+function inputVatChoiceRequired(source: ReadingItemsSource | undefined, values: AcceptedValues, isVatReg: boolean): boolean {
+  return isVatReg && (values.vat ?? 0) > 0 && source !== undefined && "template" in source
+    && pastInputVat(source.template, [source.template]) === "not_deducted_unclear";
+}
+
+/**
+ * The history template with the VAT treatment the owner's saved rule states, as reviewInputVatDeduction does in the
+ * receipt batch. `ask`: a rule "-" that is not for exactly this supplier meets a history that deducted. Without
+ * a unique document rate the "-" form stays incomplete, so the treatment is asked too. Throws
+ * AccountingRulesInvalidError when the rules cannot be read.
+ */
+function templateBySavedRule(
+  template: PurchaseInvoiceItem, supplierName: string, values: AcceptedValues, historyInvoiceId: number | undefined, predates: boolean,
+): { template: PurchaseInvoiceItem; note?: string; ask?: true } | undefined {
+  const past = pastInputVat(template, [template]);
+  const documentRate = documentVatRate(values);
+  const vat = values.vat ?? 0;
+  const rule = savedInputVatRule({ supplier_name: supplierName, description: template.custom_title });
+  if (rule?.rate === "-") {
+    if (past === undefined && !rule.exact) {
+      return { template, ask: true, note: `The VAT ${vat} is not decided: ${partialRuleReason(rule.match, historyInvoiceId)}.` };
+    }
+    const costForm = withVatOnCostAccount(template, documentRate);
+    return costForm && { template: costForm, ...(documentRate !== undefined ? { note: neverDeductRuleNote(vat, past === undefined ? historyInvoiceId : undefined) } : {}) };
+  }
+  if (!rule || documentRate === undefined || !(Number(rule.rate) > 0) || past === undefined) return undefined;
+  if (!rule.exact && !predates) return undefined;
+  return { template: withoutUndeductedVatFields(template), note: alwaysDeductRuleNote(vat, historyInvoiceId) };
 }
 
 /** The caller's items, else the supplier's one-item history template; undefined when the server has nothing to suggest. */
@@ -997,6 +1039,8 @@ class ReadingDocumentOperations {
       let bookingNotes: ReadingBookingNotes | undefined;
       const suggestionDescription = currentDescription(input.booking);
       let dimensionChoiceRequired: BookingSuggestionCore["dimension_conflicts"] = [];
+      let vatChoiceRequired = false;
+      let inputVatNote: string | undefined;
       let payableAccount: ReadingPayableAccount | undefined;
       const bookingDeferred = ratesDeferredForLostDate(packet, values.invoice_date);
       // The printed payment reference (viitenumber) is bound into the booking; several distinct ones bind nothing.
@@ -1012,6 +1056,29 @@ class ReadingDocumentOperations {
         const suggestion = await computeBookingSuggestion(this.api, { clients_id: supplierClient.id, description: suggestionDescription, documentVatNo: values.supplier_vat });
         bookingNotes = decisionNotes(suggestion);
         itemsSource = await resolveItemsSource(this.api, supplierClient.id, input.booking, suggestion);
+        const template = itemsSource && "template" in itemsSource ? itemsSource.template : undefined;
+        let ruleNeedsChoice = false;
+        if (template && isVatReg && (values.vat ?? 0) > 0 && (template.reversed_vat_id ?? null) === null) {
+          const history = suggestion.past_invoices[0];
+          const predates = predatesVatRegistration(history?.date, (await resolveCompanyVatStatus(this.api)).effective_from);
+          const past = pastInputVat(template, [template]);
+          let settledByRule: ReturnType<typeof templateBySavedRule>;
+          try {
+            settledByRule = templateBySavedRule(template, supplierClient.name, values, history?.id, predates);
+          } catch (error) {
+            // An unreadable rule may say the opposite of the history: ask where the treatment is asked anyway, else refuse.
+            if (!(error instanceof AccountingRulesInvalidError)) throw error;
+            if (past !== "not_deducted_unclear" || predates) return fail(error.code, error.message, "never");
+          }
+          if (settledByRule) {
+            itemsSource = { ...itemsSource, template: settledByRule.template };
+            inputVatNote = settledByRule.note;
+            ruleNeedsChoice = settledByRule.ask === true;
+          // History from before the company's own VAT registration could not deduct, whatever the bill said.
+          } else if (predates) itemsSource = { ...itemsSource, template: withoutUndeductedVatFields(template) };
+        }
+        vatChoiceRequired = ruleNeedsChoice || inputVatChoiceRequired(itemsSource, values, isVatReg);
+        if (vatChoiceRequired) holds.push({ code: INPUT_VAT_CHOICE_HOLD_CODE });
         dimensionChoiceRequired = requiredDimensionChoices(suggestion, itemsSource);
         if (itemsSource) payableAccount = readingPayableAccount(itemsSource, input.booking, suggestion);
         if (dimensionChoiceRequired.length) holds.push({ code: "reading_dimension_choice_required" });
@@ -1047,7 +1114,7 @@ class ReadingDocumentOperations {
             values,
             evidence: parsedReading.value.evidence,
             holds,
-            noteCount: (check.notes?.length ?? 0) + (paymentReferenceNote !== undefined ? 1 : 0),
+            noteCount: (check.notes?.length ?? 0) + (paymentReferenceNote !== undefined ? 1 : 0) + (inputVatNote !== undefined ? 1 : 0),
             heuristic: heuristic.view,
             supplier: { clientId: supplierClient.id, name: supplierClient.name },
             company: ownCompany,
@@ -1063,8 +1130,10 @@ class ReadingDocumentOperations {
         ...(bookingNotes ? { bookingNotes } : {}),
         ...(payableAccount ? { payableAccount } : {}),
         ...(dimensionChoiceRequired.length ? { dimensionChoiceRequired } : {}),
-        ...(supplierClient?.id !== undefined && (!itemsSource || dimensionChoiceRequired.length) ? { bookingItemsRequired: true as const } : {}),
+        ...(vatChoiceRequired ? { inputVatChoiceRequired: true as const } : {}),
+        ...(supplierClient?.id !== undefined && (!itemsSource || dimensionChoiceRequired.length || vatChoiceRequired) ? { bookingItemsRequired: true as const } : {}),
         ...(paymentReferenceNote !== undefined ? { paymentReferenceNote } : {}),
+        ...(inputVatNote !== undefined ? { inputVatNote } : {}),
         ...(marker ? { indeterminateMarker: marker.id } : {}),
         ...(einvoiceInvoiceIds ? { einvoiceInvoiceIds } : {}),
       };
@@ -1263,6 +1332,7 @@ class ReadingDocumentOperations {
             holds.push({ code: "reading_booking_drift" });
           }
           isVatReg = await isCompanyVatRegistered(this.api, { purchaseDate: final.invoice_date });
+          if (inputVatChoiceRequired(source, final, isVatReg)) holds.push({ code: INPUT_VAT_CHOICE_HOLD_CODE });
           const knownIban = sameIban(final.supplier_iban, supplierClient.bank_account_no) ? final.supplier_iban ?? undefined : undefined;
           const reference = printedPaymentReference(packet);
           booking = await buildReadingBooking(this.api, final, plan.supplier_client_id, plan.items_source as unknown as ReadingItemsSource,

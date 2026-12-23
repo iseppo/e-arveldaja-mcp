@@ -225,6 +225,23 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 `result.statement_balance_check`
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->). If a draft's direction or an opening balance dimension is unknown, the expected balance is incomplete. Check the draft against the statement or resolve the INITIAL posting dimension. A skipped comparison cannot establish agreement or a mismatch.
 - For `camt_client_code_ambiguous`, the entry is held. Show the registry code and candidate client IDs. Check the registry and legal entity with the owner, including possible check-digit separator differences. Resolve conflicting client records and preview again. Never choose by list order or assume punctuation is irrelevant.
+- For a possible client (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
+Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
+
+`camt_possible_client` warning
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided --><!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
+Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
+
+`possible_client` on a row
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->), the row is imported without a client, because the client's name only contains the counterparty's name. Show both names. Use that client in a later booking only if the owner confirms it is the same party<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
+Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_bank_input`, and none of these is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
+
+: a payment matched to an invoice takes that invoice's client; otherwise the owner sets the client on the transaction in e-arveldaja
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided --><!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
+Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `process_camt053`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
+
+ (`clients_id` on `confirm_transaction`; an invoice match takes the invoice's client)
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->.
 - Report the import outcome separately from reconciliation. A foreign-currency statement close (`closing_balance_fx_skipped`) is informational because the ledger is in EUR. No balance comparison was made. For `closing_balance_unverified` or `comparison_unavailable`, explain why the comparison failed and what to check. A saved statement balance alone does not prove that the ledger agrees. Repeat the comparison after resolving the issue without reimporting booked rows.
 - side effect: PROJECT (draft/unconfirmed) bank transactions created in e-arveldaja
 

@@ -42,6 +42,7 @@ export function receiptAttachmentTransport(options: ReceiptTransportOptions) {
       : { cl_vat_articles_id: null, vat_accounts_id: null, vat_accounts_dimensions_id: null, vat_rate: null, vat_amount: null }),
   });
   const client: any = { cacheNamespace: `receipt-attachment-${Math.random()}`, connectionFingerprint: "receipt-attachment", apiBaseUrl: "https://fake.invalid",
+    assertReadAllowed: () => undefined,
     get: vi.fn(async (path: string) => {
       calls.push({ method: "GET", path });
       if (path === "/purchase_invoices") return { current_page: 1, total_pages: 1, items: [] };

@@ -118,6 +118,53 @@ export function getAuthBrakeStates(now = Date.now()): AuthBrakeState[] {
     .filter(state => state.cooldown_until !== null || state.distinct_connections_401 > 0);
 }
 
+/**
+ * 429 cooldown: how long to hold requests back when the server refuses for
+ * longer than the client's own retry wait. `defaultMs` applies when it names no
+ * usable time but refused every retry too; `maxMs` bounds what it names, so a
+ * nonsense value cannot stop the work for days (after it, one request asks again).
+ */
+export const RATE_LIMIT_COOLDOWN = Object.freeze({
+  defaultMs: 60_000,
+  maxMs: 15 * 60_000,
+});
+
+/** The time before which one API server answers only 429, shared by every connection to it. */
+export class RateLimitCooldown {
+  /** On the monotonic clock, so that changing the system time cannot lengthen or shorten the wait. */
+  private blockedUntil = 0;
+
+  constructor(
+    private readonly monotonicNow: () => number = () => performance.now(),
+    private readonly wallNow: () => number = Date.now,
+  ) {}
+
+  /** Milliseconds left, 0 when requests may be sent. */
+  remainingMs(): number {
+    return Math.max(0, this.blockedUntil - this.monotonicNow());
+  }
+
+  /** End of the cooldown as the system clock shows it (epoch ms); only meaningful while `remainingMs` is above 0. */
+  get until(): number {
+    return this.wallNow() + this.remainingMs();
+  }
+
+  /** A later answer can extend the cooldown, never shorten it. */
+  block(waitMs: number): void {
+    this.blockedUntil = Math.max(this.blockedUntil, this.monotonicNow() + Math.min(waitMs, RATE_LIMIT_COOLDOWN.maxMs));
+  }
+}
+
+const rateLimitCooldowns = new Map<string, RateLimitCooldown>();
+
+/** The one 429 cooldown shared by every connection to `baseUrl`'s server. */
+export function rateLimitCooldownFor(baseUrl: string): RateLimitCooldown {
+  const server = normalizeServer(baseUrl);
+  let cooldown = rateLimitCooldowns.get(server);
+  if (!cooldown) rateLimitCooldowns.set(server, cooldown = new RateLimitCooldown());
+  return cooldown;
+}
+
 /** Connection fingerprints that got a successful (2xx) authenticated answer in this process. */
 const authenticatedConnections = new Set<string>();
 
@@ -130,8 +177,9 @@ export function hasAuthenticatedSuccess(connectionFingerprint: string): boolean 
   return authenticatedConnections.has(connectionFingerprint);
 }
 
-/** Test hook: forget every brake. */
+/** Test hook: forget every brake and 429 cooldown. */
 export function resetAuthBrakes(): void {
   brakes.clear();
+  rateLimitCooldowns.clear();
   authenticatedConnections.clear();
 }

@@ -34,7 +34,6 @@ import {
 // module (e.g. bank-transaction-create.test). The definitions now live in the
 // pure ../camt/* modules.
 export { extractCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
-export type { ParsedCamtEntry, CamtParseResult, CamtStatementMetadata } from "../camt/types.js";
 
 /** A plan / upstream failure from the operations layer (parse, dry run or execute). */
 export type CamtPlanErrorPayload = {

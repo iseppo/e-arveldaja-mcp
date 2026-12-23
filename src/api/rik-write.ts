@@ -9,12 +9,13 @@ import type { ApiResponse, SaleInvoiceDeliveryRequest, TransactionDistribution }
 import { journalPostingsAfterWrite } from "./journal-postings-cache.js";
 
 /** Callers retain the read surface. Only this module dispatches writes. */
-export type RikReader = Pick<HttpClient, "get" | "cacheNamespace" | "apiBaseUrl" | "connectionFingerprint">;
+export type RikReader = Pick<HttpClient, "get" | "assertReadAllowed" | "cacheNamespace" | "apiBaseUrl" | "connectionFingerprint">;
 
 /** Do not leave a raw write-capable client on a resource instance. */
 export function rikReader(client: HttpClient): RikReader {
   return {
     get: (...args) => client.get(...args),
+    assertReadAllowed: () => client.assertReadAllowed(),
     get cacheNamespace() { return client.cacheNamespace; },
     get apiBaseUrl() { return client.apiBaseUrl; },
     get connectionFingerprint() { return client.connectionFingerprint; },

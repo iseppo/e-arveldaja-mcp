@@ -36,7 +36,6 @@ import type { WiseCounterpartBasis, WiseRow, WiseTransferReview } from "./types.
 // hold is acceptable, a false create or confirm is not, so anything uncertain
 // holds. No MCP/HTTP/fs/audit/env.
 
-export type { WiseCounterpartBasis };
 type WiseCounterpartHoldCode = "wise_transfer_counterpart_conflict" | "wise_transfer_dimensions_unverified";
 
 interface WiseCounterpartHold {

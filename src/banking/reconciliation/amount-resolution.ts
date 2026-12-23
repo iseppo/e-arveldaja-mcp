@@ -1,7 +1,6 @@
 import type { Transaction } from "../../types/api.js";
 import { quotedEuroAmount, roundMoney } from "../../money.js";
-import { toCents, centsEqual, centsWithinTolerance, ONE_CENT } from "../../money-cents.js";
-import { comparableTransactionAmount } from "./match-score.js";
+import { toCents, centsWithinTolerance, ONE_CENT } from "../../money-cents.js";
 
 // ---------------------------------------------------------------------------
 // One-sided EUR amount resolution, partial-payment / cross-currency REJECTION.
@@ -123,12 +122,6 @@ export function resolveOneSidedTransferAmount(tx: Transaction): OneSidedEurAmoun
     currency,
     amountEur: roundedBase ?? roundedRateAmount!,
   };
-}
-
-export function hasMeaningfulComparableAmount(tx: Transaction): boolean {
-  // The comparable (base) amount and the nominal amount are each cent-rounded,
-  // so "differs by at least one cent" is exactly "not equal in integer cents".
-  return !centsEqual(toCents(comparableTransactionAmount(tx)), toCents(roundMoney(tx.amount)));
 }
 
 export function transactionCurrency(tx: Transaction): string {

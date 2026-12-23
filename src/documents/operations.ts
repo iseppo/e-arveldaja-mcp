@@ -869,7 +869,6 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
           : {}),
         blockers,
         warnings,
-        planProjection,
         ...(orderReferenceNote !== undefined ? { orderReferenceNote } : {}),
         ...(planHandle !== undefined ? { planHandle } : {}),
         ...(bookingProjection !== undefined ? { bookingProjection } : {}),

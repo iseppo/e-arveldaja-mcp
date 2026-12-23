@@ -153,7 +153,7 @@ describe("WiseOperations", () => {
     api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
     const invoice = { id: 51, number: "A", client_name: "Vendor AS", create_date: "2026-03-01", status: "CONFIRMED", gross_price: 30 };
     const listAll = vi.fn().mockResolvedValueOnce([{ ...invoice, gross_price: 30.05 }]).mockResolvedValue([invoice, { ...invoice, id: 52 }]);
-    Object.assign(api, { purchaseInvoices: { listAll } });
+    Object.assign(api, { purchaseInvoices: { invalidateListCache: vi.fn(), listAll } });
     const held = await operations.prepare(reviewedInput());
     expect(!held.ok && held.error.code).toBe("wise_activity_review_required");
     expect(!held.ok && held.error.message).toMatch(/activity index 0.*TRANSFER-101.*invoice ID 51/);
@@ -166,7 +166,7 @@ describe("WiseOperations", () => {
     api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
     const invoice = { id: 61, number: "USD-61", client_name: "Vendor AS", create_date: "2026-03-01", status: "CONFIRMED",
       cl_currencies_id: "USD", gross_price: 20, base_gross_price: 18.52, currency_rate: 1.0799 };
-    Object.assign(api, { purchaseInvoices: { listAll: vi.fn().mockResolvedValue([invoice]) } });
+    Object.assign(api, { purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([invoice]) } });
     const input = reviewedInput("CARD_TRANSACTION-201", 18.64);
     Object.assign(input.reviewedActivity.rows[0]!, { reviewedFx: { currency: "USD", amount: "20.00" } });
     const dry = await operations.prepare(input);

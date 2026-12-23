@@ -7,8 +7,8 @@ import { wiseEcbDeps } from "./wise-ecb.js";
 type WiseOperationsApiMock = {
   clients: Record<"invalidateListCache" | "listAll" | "findByName", Mock>;
   readonly: Record<"getAccountDimensions" | "getAccounts" | "getBankAccounts" | "getInvoiceInfo" | "getVatInfo", Mock>;
-  journals: { listAllWithPostings: Mock };
-  transactions: Record<"listAll" | "create" | "get" | "update" | "confirm", Mock> & { connectionFingerprint: string };
+  journals: Record<"invalidateListCache" | "listAllWithPostings", Mock>;
+  transactions: Record<"invalidateListCache" | "listAll" | "create" | "get" | "update" | "confirm", Mock> & { connectionFingerprint: string };
   purchaseInvoices: undefined;
 };
 
@@ -35,9 +35,10 @@ export function setup(): {
       getInvoiceInfo: vi.fn().mockResolvedValue({}),
       getVatInfo: vi.fn().mockResolvedValue({}),
     },
-    journals: { listAllWithPostings: vi.fn().mockResolvedValue([]) },
+    journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn().mockResolvedValue([]) },
     transactions: {
       connectionFingerprint: "wise-ops-test",
+      invalidateListCache: vi.fn(),
       listAll: vi.fn().mockResolvedValue([]),
       create,
       get: vi.fn(),

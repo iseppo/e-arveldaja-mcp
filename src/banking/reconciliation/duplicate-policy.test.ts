@@ -217,12 +217,14 @@ describe("computeExactMatchProjection signed-outgoing invoice eligibility", () =
     expect(projection.confirms.map(c => [c.transactionId, c.invoiceTable, c.invoiceId])).toEqual([[1210, "purchase_invoices", 601]]);
   });
 
-  it("keeps the sale-invoice fallback for a legacy unsigned C row", () => {
-    const projection = computeExactMatchProjection(
-      [tx({ type: "C", clients_id: INVOICE_CLIENT, description: "legacy row" })],
-      [sale()], NO_PURCHASES, THRESHOLD,
-    );
-    expect(projection.confirms.map(c => [c.transactionId, c.invoiceTable])).toEqual([[1210, "sale_invoices"]]);
+  // Full review RC1: registration books the bank side from the stored type, so this row would be booked backwards.
+  it("holds a legacy unsigned C row that matches a sale invoice, and confirms the same row stored as D", () => {
+    const row = (type: string) => tx({ type, clients_id: INVOICE_CLIENT, description: "legacy row" } as Partial<Transaction>);
+    const held = computeExactMatchProjection([row("C")], [sale()], NO_PURCHASES, THRESHOLD);
+    expect(held.confirms).toEqual([]);
+    expect(held.skipped).toEqual([{ transaction_id: 1210, reason: expect.stringMatching(/^invoice_direction_conflict: it matches sale_invoice #501/) }]);
+    const right = computeExactMatchProjection([row("D")], [sale()], NO_PURCHASES, THRESHOLD);
+    expect(right.confirms.map(c => [c.transactionId, c.invoiceTable])).toEqual([[1210, "sale_invoices"]]);
   });
 });
 
@@ -497,8 +499,9 @@ describe("computeExactMatchProjection direction proof for score-qualified matche
     description: "Payment ARV-501", ...overrides,
   } as Partial<Transaction>);
 
-  it("does not auto-confirm an unsigned row on a partial payer name; skips it as direction_unproven", () => {
-    const projection = computeExactMatchProjection([row()], [vendorSale()], NO_PURCHASES, DEFAULT);
+  it("does not auto-confirm an unsigned row on a partial payee name; skips it as direction_unproven", () => {
+    const bill = { ...vendorSale(), id: 601, number: "P-601" } as unknown as PurchaseInvoice;
+    const projection = computeExactMatchProjection([row()], [], [bill], DEFAULT);
     expect(projection.confirms).toEqual([]);
     expect(projection.skipped).toEqual([{ transaction_id: 1210, reason: expect.stringContaining("direction_unproven") }]);
   });
@@ -538,14 +541,16 @@ describe("computeExactMatchProjection direction proof for score-qualified matche
     }
   });
 
-  it("still auto-confirms an unsigned row whose clients_id equals the invoice's", () => {
-    const projection = computeExactMatchProjection([row({ clients_id: INVOICE_CLIENT })], [vendorSale()], NO_PURCHASES, DEFAULT);
-    expect(projection.confirms.map(c => [c.transactionId, c.invoiceId, c.confidence])).toEqual([[1210, 501, 95]]);
-  });
-
-  it("still auto-confirms an unsigned native-import row whose payer name equals the invoice client", () => {
-    const projection = computeExactMatchProjection([row({ bank_account_name: "VENDOR" })], [vendorSale()], NO_PURCHASES, DEFAULT);
-    expect(projection.confirms.map(c => [c.transactionId, c.invoiceId, c.confidence])).toEqual([[1210, 501, 90]]);
+  // Full review RC1: the same client or name does not make a stored "C" book the bank side of a sale invoice right.
+  it.each([
+    ["clients_id equals the invoice's", { clients_id: INVOICE_CLIENT }, 95],
+    ["payer name equals the invoice client", { bank_account_name: "VENDOR" }, 90],
+  ] as Array<[string, Partial<Transaction>, number]>)("holds an unsigned C row whose %s, and confirms it when stored as D", (_label, overrides, confidence) => {
+    const held = computeExactMatchProjection([row(overrides)], [vendorSale()], NO_PURCHASES, DEFAULT);
+    expect(held.confirms).toEqual([]);
+    expect(held.skipped).toEqual([{ transaction_id: 1210, reason: expect.stringMatching(/^invoice_direction_conflict: /) }]);
+    const projection = computeExactMatchProjection([row({ ...overrides, type: "D" })], [vendorSale()], NO_PURCHASES, DEFAULT);
+    expect(projection.confirms.map(c => [c.transactionId, c.invoiceId, c.confidence])).toEqual([[1210, 501, confidence]]);
   });
 
   it("auto-confirms a partial-name match whose verified CAMT direction matches the invoice kind", () => {
@@ -561,7 +566,7 @@ describe("computeExactMatchProjection currency evidence", () => {
   // proven separately before anything is confirmed automatically.
   const DEFAULT = EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE;
   const vendorRow = (overrides: Partial<Transaction> = {}) => tx({
-    id: 2001, type: "C", amount: 100, base_amount: undefined, ref_number: "202618", clients_id: undefined,
+    id: 2001, type: "D", amount: 100, base_amount: undefined, ref_number: "202618", clients_id: undefined,
     bank_account_name: "Vendor", cl_currencies_id: "EUR", description: "Arve 202618", ...overrides,
   } as Partial<Transaction>);
   const vendorSale = (overrides: Partial<SaleInvoice> = {}) => sale({
@@ -663,8 +668,19 @@ describe("computeExactMatchProjection explains an unverifiable CAMT marker", () 
   });
 
   it("keeps the plain direction_unproven reason for an unsigned row", () => {
-    const projection = computeExactMatchProjection([row({ bank_account_name: "Vendor Logistics" })], [liveSale()], NO_PURCHASES, DEFAULT);
-    expect(projection.skipped[0]!.reason).toMatch(/^direction_unproven: sale_invoice #501/);
+    const bill = { ...liveSale(), id: 601, number: "P-601" } as unknown as PurchaseInvoice;
+    const projection = computeExactMatchProjection([row({ bank_account_name: "Vendor Logistics" })], [], [bill], DEFAULT);
+    expect(projection.skipped[0]!.reason).toMatch(/^direction_unproven: purchase_invoice #601/);
+  });
+
+  it("names the exit that works when the unverifiable row is stored as C and matches a sale invoice", () => {
+    const signed = withSignedCamtMarker(row({ bank_account_name: undefined }), "DBIT");
+    const legacy = { ...signed, description: signed.description!.replace(/ dir=DBIT/, "").replace("Payment", "Paymant") };
+    const { confirms, skipped } = computeExactMatchProjection([legacy], [liveSale()], NO_PURCHASES, DEFAULT);
+    expect(confirms).toEqual([]);
+    expect(skipped[0]!.reason).toMatch(/^direction_unproven: CAMT marker checksum does not verify; sale_invoice #501/);
+    expect(skipped[0]!.reason).toMatch(/type "D"/);
+    expect(skipped[0]!.reason).not.toContain("confirm manually");
   });
 });
 
@@ -1187,6 +1203,16 @@ describe("computeExactMatchProjection: explicit salary evidence", () => {
 // A credit note entered with CREDIT_INVOICE keeps a positive gross, so an incoming payment of the same amount and
 // reference would post D1020/C1210 and mark it PAID. e-arveldaja's own credit notes read back as "CREDIT-INVOICE".
 describe("a sale credit note is never settled automatically", () => {
+  it.each([
+    ["C", /money out.*1210, with the customer as its client/],
+    ["D", /money in, so it is not a refund.*invoice the customer paid/],
+  ])("advises a type %s row by its direction, never to confirm it against the credit note", (type, advice) => {
+    const row = tx({ type, clients_id: INVOICE_CLIENT } as Partial<Transaction>);
+    const { skipped } = computeExactMatchProjection([row], [sale({ sale_invoice_type: "CREDIT-INVOICE" } as Partial<SaleInvoice>)], NO_PURCHASES, THRESHOLD);
+    expect(skipped[0]!.reason).toMatch(advice);
+    expect(skipped[0]!.reason).not.toContain("against the credit note");
+  });
+
   const plain = (overrides: Partial<Transaction> = {}) => tx({ clients_id: undefined, ...overrides } as Partial<Transaction>);
   const signed = (overrides: Partial<Transaction> = {}) => withSignedCamtMarker(plain(overrides), "CRDT");
   const usd = { cl_currencies_id: "USD", currency_rate: 1.1, gross_price: 1636.8, base_gross_price: 1488 } as Partial<SaleInvoice>;

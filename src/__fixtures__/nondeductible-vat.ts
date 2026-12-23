@@ -136,7 +136,7 @@ export function fakeEarveldaja(options: FakeEarveldajaOptions = {}) {
     cacheNamespace: `nondeductible-${Math.random().toString(16).slice(2)}`,
     connectionFingerprint: "fake",
     apiBaseUrl: "https://fake.invalid",
-    get, post, patch, request, delete: del,
+    assertReadAllowed: () => undefined, get, post, patch, request, delete: del,
   } as unknown as HttpClient;
 
   const purchaseInvoices = new PurchaseInvoicesApi(client);

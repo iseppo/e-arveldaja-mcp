@@ -201,9 +201,15 @@ export interface CamtPossibleDuplicateMatch {
 export interface ClientResolution {
   candidate_client_ids?: number[];
   clients_id?: number;
-  /** `deactivated_only`: only a deactivated client matches; `clients_id` stays unset. */
+  /**
+   * `deactivated_only`: only a deactivated client matches; `clients_id` stays unset.
+   * `single_name_match`: one client's name only contains the counterparty's name.
+   * That is not identity: `clients_id` stays unset and `possible_client` names it.
+   */
   match_type?: "reg_code" | "exact_name" | "single_name_match" | "deactivated_only" | "ambiguous_code";
   matched_client_name?: string;
+  /** Set with `single_name_match` only: shown to the owner, never booked. */
+  possible_client?: { id: number; name: string };
 }
 
 export interface ClientResolutionCache {

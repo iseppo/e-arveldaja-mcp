@@ -159,7 +159,6 @@ function thresholdStatus(input: {
 
 // The CIT rate timeline (TuMS § 50) lives in estonian-tax-rules.ts with the
 // other date-gated statutory data; re-exported here for existing importers.
-export { getCitRateForDate } from "../estonian-tax-rules.js";
 
 /**
  * Resolve the profit-and-loss income-tax-expense account (the "Tulumaks" line)

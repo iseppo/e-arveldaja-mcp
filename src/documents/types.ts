@@ -1,5 +1,5 @@
 import type { CompactReviewItem, CompactWarning, OperationOutcome } from "../operation-outcome.js";
-import type { PlanData, PlanRecord } from "../plan-store.js";
+import type { PlanRecord } from "../plan-store.js";
 import type { Resolution } from "../resolution/types.js";
 import type { SupplierRef } from "../resolution/supplier-default-resolution.js";
 import type { ExtractedReceiptFields } from "../tools/receipt-extraction.js";
@@ -118,7 +118,6 @@ export interface AccountingDocumentPreview {
   readonly blockers: readonly CompactReviewItem[];
   readonly warnings: readonly CompactWarning[];
   /** Public, review-only plan projection (no private fingerprint). */
-  readonly planProjection: PlanData;
   /** The canonical `Ostukorvi/tellimuse nr: <value>` notes line derived from the
    * document (UNWRAPPED document text); a bound booking's notes carry it. */
   readonly orderReferenceNote?: string;

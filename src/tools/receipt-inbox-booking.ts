@@ -14,6 +14,7 @@ import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, n
 import { journalReferenceKey } from "../journal-reference-scan.js";
 import { scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { einvoiceSupplierInvoiceIds, einvoiceSupplierSignal } from "../documents/einvoice-supplier.js";
+import { recheckedJournals } from "../receipts/journal-recheck.js";
 import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
 import { isTravelTicketDocument, TRAVEL_TICKET_PAYER_UNPROVEN } from "../receipts/company-paid-ticket.js";
 import type { OwnerReceiptHold } from "../receipts/owner-booking.js";
@@ -25,6 +26,7 @@ import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import type { CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { type ApiContext, tagNotes } from "./crud/shared.js";
 import { applyPurchaseVatDefaults, normalizeVatRate } from "./purchase-vat-defaults.js";
+import { withoutUndeductedVatFields } from "../input-vat-history.js";
 import type { BookingSuggestion, ExtractedReceiptFields, InvoiceSummaryForMatching } from "./receipt-extraction.js";
 import { computeTermDays } from "../receipts/term-days.js";
 import { amountConsistencyIssues, extractOrderReferences, extractPaymentReferences, snapVatRate } from "./receipt-extraction.js";
@@ -258,7 +260,8 @@ export function prepareReceiptInvoiceItems(
   }
 
   const item = buildSyntheticItem(
-    bookingSuggestion,
+    // A bill without VAT has none to leave in the cost: it gets the ordinary untaxed row.
+    vatRate.rate === "-" ? withoutVatOnCostAccount(bookingSuggestion) : bookingSuggestion,
     description,
     // Fold non-deductible source VAT into the expense cost. A rate "-"
     // row has no computed VAT: its accounting net must equal payable gross.
@@ -282,6 +285,13 @@ export function prepareReceiptInvoiceItems(
   return { ok: true, items: [item], grossTotal: extracted.total_gross };
 }
 
+/** The suggestion for a row without VAT: a history row with its VAT on the cost account loses those VAT fields. */
+function withoutVatOnCostAccount(suggestion: BookingSuggestion): BookingSuggestion {
+  const { item } = suggestion;
+  return item.vat_accounts_id != null && item.vat_accounts_id === item.purchase_accounts_id
+    ? { ...suggestion, item: withoutUndeductedVatFields(item) } : suggestion;
+}
+
 function prepareMixedVatRateItems(
   context: Pick<ReceiptProcessingContext, "isVatRegistered" | "purchaseArticlesWithVat">,
   extracted: ExtractedReceiptFields,
@@ -299,8 +309,10 @@ function prepareMixedVatRateItems(
   }
   // Non-taxed lines first, the rated line last: the VAT residue lands on the last row.
   const ordered = [...mixedVatRates.lines].sort((a, b) => (a.rate === null ? 0 : 1) - (b.rate === null ? 0 : 1));
+  // The non-taxed line has no VAT to leave in the cost: it keeps the ordinary untaxed row.
+  const untaxedSuggestion = withoutVatOnCostAccount(bookingSuggestion);
   const items = ordered.map(line => buildSyntheticItem(
-    bookingSuggestion, description, line.net, context.purchaseArticlesWithVat, true, line.rate === null ? "-" : String(line.rate),
+    line.rate === null ? untaxedSuggestion : bookingSuggestion, description, line.net, context.purchaseArticlesWithVat, true, line.rate === null ? "-" : String(line.rate),
   ));
   // Q14: the non-taxed line stays rate "-" (no input VAT) after the VAT defaults.
   if (ordered.some((line, index) => line.rate === null && normalizeVatRate(items[index]!.vat_rate_dropdown) !== "-")) {
@@ -416,8 +428,10 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // journal ids.
   const grossTotal = prepared.grossTotal;
   const invoiceDate = extracted.invoice_date;
+  /** The journals both scans read: the live lists, or at execute the recheck window over the run's read (P4). */
+  let scannedJournals: Pick<ApiContext["journals"], "listAll" | "listAllWithPostings"> = api.journals;
   const appendIntakeDuplicateNotes = async () => {
-    const duplicateScan = await checkIntakeCashDuplicates(api, {
+    const duplicateScan = await checkIntakeCashDuplicates({ readonly: api.readonly, journals: scannedJournals }, {
       grossAmountEur: grossTotal,
       invoiceDate,
     });
@@ -444,8 +458,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
   const invoiceNumber = extracted.invoice_number;
   const scanReferences = [invoiceNumber, ...extractPaymentReferences(extracted.raw_text ?? "")];
   const findReferencingJournals = async (): Promise<{ hits: JournalReferenceHit[]; unavailable: boolean }> => {
-    let referenceScan = await checkJournalReferences(api, scanReferences);
-    if (!referenceScan.scan_available) referenceScan = await checkJournalReferences(api, scanReferences);
+    const reader = { journals: scannedJournals };
+    let referenceScan = await checkJournalReferences(reader, scanReferences);
+    if (!referenceScan.scan_available) referenceScan = await checkJournalReferences(reader, scanReferences);
     if (!referenceScan.scan_available && referenceScan.scan_note) notes.push(referenceScan.scan_note);
     return { hits: referenceScan.hits, unavailable: !referenceScan.scan_available };
   };
@@ -696,7 +711,13 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // completed intake of the first writer.
   const createLocked = async () => {
     api.journals.invalidateListCache();
+    const run = context.runJournals;
+    if (run) scannedJournals = recheckedJournals(api.journals, run, invoiceDate, consumedTransactionIds);
     const held = await holdIfAlreadyBooked();
+    if (run?.disagree) {
+      notes.push("Held (ledger_reads_disagree): two journal reads of this run show the same journal in different states (registered or deleted), so the duplicate check before creating this invoice is not reliable. Nothing was created for this file. Run a fresh dry run.");
+      return { ...held, notes, status: "needs_review" as const };
+    }
     if (held) return held;
     const duplicates = await scanPurchaseIntakeDuplicates(api, { supplierClientId: supplierId, invoiceNumber, grossPrice: grossTotal, invoiceDate, currency: invoiceCurrency });
     if (duplicates.comparisonUnavailable?.length) {

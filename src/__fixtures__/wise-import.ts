@@ -17,7 +17,6 @@ type WriteSpy = Mock<(...args: unknown[]) => Promise<unknown>>;
 export function createWiseImportFixture(
   mockedLogAudit: ClearableSpy,
   mockedReportProgress: ClearableSpy,
-  mockedClearRuntimeCaches: ClearableSpy,
 ) {
   function setupWiseTool(
     existingTransactions: unknown[],
@@ -93,10 +92,12 @@ export function createWiseImportFixture(
         getVatInfo: vi.fn<() => Promise<unknown>>().mockResolvedValue({}),
       },
       journals: {
+        invalidateListCache: vi.fn<() => void>(),
         listAllWithPostings: vi.fn<() => Promise<readonly unknown[]>>().mockResolvedValue(options.journals ?? []),
       },
       transactions: {
         connectionFingerprint: options.connectionFingerprint ?? "wise-test-connection",
+        invalidateListCache: vi.fn<() => void>(),
         listAll: vi.fn<(...args: unknown[]) => Promise<unknown[]>>().mockImplementation(async () => [...existingTransactions, ...runtimeCreatedTransactions]),
         get: vi.fn<(id: number) => Promise<unknown>>().mockImplementation(async id =>
           [...existingTransactions, ...runtimeCreatedTransactions].find(tx => (tx as { id?: number }).id === id)),
@@ -109,6 +110,7 @@ export function createWiseImportFixture(
         confirm: vi.fn<(id: number) => Promise<unknown>>().mockResolvedValue({}),
       },
       purchaseInvoices: options.purchaseInvoices === undefined ? undefined : {
+        invalidateListCache: vi.fn<() => void>(),
         listAll: vi.fn<() => Promise<unknown[]>>().mockResolvedValue(options.purchaseInvoices),
         update: purchaseInvoiceUpdate as WriteSpy,
       },
@@ -177,7 +179,6 @@ export function createWiseImportFixture(
     }
     mockedLogAudit.mockClear();
     mockedReportProgress.mockClear();
-    mockedClearRuntimeCaches.mockClear();
   }
 
   function expectNoWiseMutations(api: WiseApiDouble): void {

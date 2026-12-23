@@ -21,13 +21,12 @@ import {
   type InvoiceExtractionFallback,
   summarizeInvoiceExtraction,
 } from "../invoice-extraction-fallback.js";
-import { CATEGORY_KEYWORD_MAP, buildKeywordSuggestion } from "./booking-keywords.js";
+import { buildKeywordSuggestion } from "./booking-keywords.js";
 import { computeTermDays } from "./term-days.js";
 import {
   type BookingSuggestion,
   type ExtractedReceiptFields,
   type ReceiptClassification,
-  type TransactionClassificationCategory,
   classifyReceiptDocument,
   computeMinOcrConfidence,
   detectReverseChargeFromText,
@@ -35,14 +34,10 @@ import {
   hasAutoBookableReceiptFields,
   inferSupplierCountry,
   looksLikeOfferDocument,
-  normalizeCounterpartyName,
   suggestBookingInternal,
 } from "../tools/receipt-extraction.js";
 import { resolveSupplierInternal, type SupplierResolution } from "../tools/supplier-resolution.js";
-import {
-  type AccountingAutoBookingRule,
-  findAutoBookingRule,
-} from "../accounting-rules.js";
+import type { AccountingAutoBookingRule } from "../accounting-rules.js";
 import { buildReceiptReviewGuidance } from "../estonian-accounting-guidance.js";
 import { getPurchaseArticlesWithVat } from "../tools/purchase-vat-defaults.js";
 import {
@@ -67,16 +62,19 @@ import { checkCurrencyEquivalent } from "../currency-equivalent-check.js";
 import { resolveCompanyVatStatus, requireKnownCompanyVatStatus } from "../company-vat-status.js";
 import { createDocumentInterpreter } from "../ee-documents.js";
 import { limitedVatPointOfUseNote } from "../limited-vat.js";
+import { detectVatDeductionNotes } from "../estonian-tax-rules.js";
 import { isInvoiceImage, textHazardSignals } from "../tools/document-text-hazards.js";
 import { groupByDigest } from "../file-digest-groups.js";
 import { deriveOwnCompanyRegistryCode } from "../company-registry-code.js";
-import { applyReverseChargeAutoDetection, reverseChargePhraseOnEstonianSupplier, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
+import { applyReverseChargeAutoDetection, reviewInputVatDeduction, reverseChargePhraseOnEstonianSupplier, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
+import { readRunJournals } from "./journal-recheck.js";
 import { buildExtractionConfidenceSignals } from "./extraction-signals.js";
 import { buildReferencedInvoiceForPaymentReceipt, selectBatchBankTransactions } from "./payment-matching.js";
 import { travelTicketPayerCheck, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN } from "./company-paid-ticket.js";
 import { findTicketExistingBooking, ticketBookingAdvice, ticketFileAlreadyAttachedSentence } from "./ticket-existing-booking.js";
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
+import { findReceiptAutoBookingRule, savedInputVatRule } from "./saved-supplier-rule.js";
 import type {
   ReceiptBatchResult,
   ReceiptBatchRunInput,
@@ -126,15 +124,6 @@ export function resolveReceiptBatchExecutionMode(
 // ---------------------------------------------------------------------------
 // Receipt auto-booking-rule merge chain (batch-only)
 // ---------------------------------------------------------------------------
-
-function inferReceiptAutoBookingCategory(
-  extracted: Pick<ExtractedReceiptFields, "supplier_name" | "description">,
-): TransactionClassificationCategory | undefined {
-  const text = `${extracted.supplier_name ?? ""} ${extracted.description ?? ""}`.toLowerCase();
-  return CATEGORY_KEYWORD_MAP.find(entry =>
-    entry.category !== "unknown" && (entry.receiptAutoBookingPattern ?? entry.pattern).test(text)
-  )?.category;
-}
 
 function mergeReceiptAutoBookingRule(
   bookingSuggestion: BookingSuggestion | undefined,
@@ -232,15 +221,7 @@ function applyReceiptAutoBookingRule(
     return bookingSuggestion;
   }
 
-  const normalizedSupplier = normalizeCounterpartyName(extracted.supplier_name);
-  if (!normalizedSupplier) {
-    return bookingSuggestion;
-  }
-
-  const inferredCategory = inferReceiptAutoBookingCategory(extracted);
-  const rule = inferredCategory !== undefined
-    ? findAutoBookingRule(normalizedSupplier, inferredCategory)
-    : findAutoBookingRule(normalizedSupplier);
+  const rule = findReceiptAutoBookingRule(extracted);
   if (!rule) {
     return bookingSuggestion;
   }
@@ -544,6 +525,8 @@ async function processSingleReceipt(
     if (signals.low_field_ocr_confidence) {
       notes.push(`low_field_ocr_confidence: ${creationGatingSignalWarning("low_field_ocr_confidence", signals)}`);
     }
+    // DOC-2: say how to book it; the signal itself holds creation.
+    if (signals.balance_in_total) notes.push(`balance_in_total: ${creationGatingSignalWarning("balance_in_total", signals)}`);
     const selfVatDetected = signals.self_vat_detected === true;
     const selfRegCodeDetected = signals.self_reg_code_detected === true;
     // #1: an echo-only supplier identifier (rationale coordinate_confirmed_echo)
@@ -828,6 +811,25 @@ async function processSingleReceipt(
       }
       if (reverseChargePhraseOnEstonianSupplier(bookingSuggestion, supplierResolution)) {
         signals.domestic_reverse_charge_phrase_unverified = true;
+      }
+      if (context.isVatRegistered) {
+        const inputVat = reviewInputVatDeduction(bookingSuggestion, extracted, {
+          matchedInvoiceDate: context.purchaseInvoices.find(invoice => invoice.id === bookingSuggestion.matched_invoice_id)?.create_date,
+          fullVatRegistrationFrom: context.fullVatRegistrationFrom,
+          savedRule: () => savedInputVatRule({ ...extracted, client_name: supplierResolution.client?.name }),
+        });
+        if (inputVat.note) {
+          notes.push(inputVat.note);
+          bookingSuggestion.input_vat_note = inputVat.note;
+        }
+        if (inputVat.hold) signals.input_vat_deduction_unclear = true;
+        // The KMS § 30 notes the single-document path shows, when there is printed VAT to deduct.
+        if ((extracted.total_vat ?? 0) > 0 && (bookingSuggestion.item.reversed_vat_id ?? null) === null) {
+          notes.push(...detectVatDeductionNotes({
+            supplierName: supplierResolution.client?.name ?? supplierResolution.preview_client?.name ?? extracted.supplier_name,
+            descriptions: [extracted.description, bookingSuggestion.item.custom_title],
+          }).map(note => `${note.code}: ${note.title}. ${note.detail}`));
+        }
       }
       signals.booking_from_history = bookingSuggestion.source === "supplier_history";
       if (
@@ -1233,7 +1235,8 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         // Execute gates writes on these reads (existing supplier / invoice
         // duplicate / bank match / intake cash-duplicate scan): re-read them
         // uncached once, before the projection pass. In-run creates are pushed
-        // onto the in-memory lists, so no per-row re-read is needed.
+        // onto the in-memory lists. Right before each create the purchase
+        // invoices are read again, and the journals around its date (P4).
         this.api.clients.invalidateListCache();
         this.api.purchaseInvoices.invalidateListCache();
         this.api.transactions.invalidateListCache();
@@ -1483,6 +1486,8 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         typeof review.file_index === "number" && review.bank_confirmation !== null
           ? [[review.file_index, review.bank_confirmation.transaction_id] as const]
           : []));
+      // P4: the projection pass has just read the journals, so this is normally served from the cache.
+      if (projection.some(result => result.status === "dry_run_preview")) context.runJournals = await readRunJournals(this.api.journals);
       const results = await runLoop(input.executionMode, false, input.legacyExecuteCreate, { backfill: false, approved, approvedBankTransactionIds });
       return finish(results, false);
     } finally {
@@ -1551,13 +1556,15 @@ function preparedBookingOf(
 function preparedBookingSnapshot(
   prepared: ReturnType<typeof prepareReceiptInvoiceItems>,
   extracted: ExtractedReceiptFields,
-  bookingSuggestion: Pick<BookingSuggestion, "suggested_liability_account_id">,
+  bookingSuggestion: Pick<BookingSuggestion, "suggested_liability_account_id" | "input_vat_note">,
   context: Pick<ReceiptProcessingContext, "isVatRegistered">,
 ): PlanData {
   if (!prepared.ok) return { held: true };
   const repairs = decimalShiftNotes(extracted);
   return stripUndefinedDeep({
     ...(repairs.length ? { ocr_decimal_shift_notes: repairs } : {}),
+    // Why the VAT is (not) deducted, when a rule or the history decided it: the guided batch shows no other row notes.
+    input_vat_note: bookingSuggestion.input_vat_note,
     // The dates the create writes (create_date = journal_date = invoice date;
     // term_days from the due date), bound and shown on the approval card.
     invoice_date: extracted.invoice_date ?? null,

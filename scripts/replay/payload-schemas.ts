@@ -110,6 +110,7 @@ const CamtInterAccountTransferTagSchema = z.strictObject({
 
 const CamtImportResultRowSchema = z.strictObject({
   client_note: z.string().optional(),
+  possible_client: z.strictObject({ id: z.number(), name: z.string() }).optional(),
   api_id: z.number().optional(),
   review_note: z.string().optional(),
   description_truncated: z.strictObject({

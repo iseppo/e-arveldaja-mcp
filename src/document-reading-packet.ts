@@ -8,7 +8,6 @@ import { stripSandboxMarkers } from "./sandbox-markers.js";
 import type { ReadingField } from "./document-reading-schemas.js";
 import { COLUMN_MARK, isWholeToken, lostValueLeaders } from "./document-reading-tokens.js";
 
-export { COLUMN_MARK };
 
 export const PACKET_BUILDER_VERSION = "1";
 /** RESPONSE_BUDGETS.detail.target (response-budget.ts), pinned here to keep this module pure. */

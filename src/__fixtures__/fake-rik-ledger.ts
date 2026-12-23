@@ -134,6 +134,7 @@ export class FakeRikLedger {
       cacheNamespace: namespace,
       connectionFingerprint: namespace,
       apiBaseUrl: `https://${namespace}.invalid/v1`,
+      assertReadAllowed: () => undefined,
       get: (path: string, params?: Row) => this.request("GET", path, undefined, params),
       post: (path: string, body: unknown) => this.request("POST", path, body),
       patch: (path: string, body: unknown) => this.request("PATCH", path, body),

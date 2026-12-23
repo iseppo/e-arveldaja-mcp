@@ -94,7 +94,6 @@ export interface PartialClassificationMutation {
   failed_stage:
     | "transaction_drift"
     | "transaction_reread"
-    | "invoice_invalidation"
     | "invoice_confirmation"
     | "transaction_confirmation";
   created_invoice_id: number;

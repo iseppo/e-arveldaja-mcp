@@ -1009,6 +1009,23 @@ function getAuditLogFromFile(filePath: string, filter?: AuditLogFilter): string 
   return filtered.join(ENTRY_SEPARATOR) + (filtered.length > 0 ? ENTRY_SEPARATOR : "");
 }
 
+/**
+ * The newest whole entries of a rendered log (oldest first, as in the file)
+ * that fit in `maxChars`. The newest entry is always returned, even when it is
+ * longer than that on its own: the caller caps it.
+ */
+export function newestAuditEntries(content: string, maxChars: number): { text: string; shown: number; omitted: number } {
+  const sections = splitAuditSections(content);
+  let first = Math.max(0, sections.length - 1);
+  let length = (sections[first]?.length ?? 0) + ENTRY_SEPARATOR.length;
+  while (first > 0) {
+    length += sections[first - 1]!.length + ENTRY_SEPARATOR.length;
+    if (length > maxChars) break;
+    first -= 1;
+  }
+  return { text: renderMergedSections(sections.slice(first)), shown: sections.length - first, omitted: first };
+}
+
 /** Read the current connection's audit log. Returns raw Markdown content. */
 export function getAuditLog(filter?: AuditLogFilter): string {
   return getAuditLogFromFile(getLogFilePath(), filter);

@@ -27,6 +27,7 @@ import type {
 } from "./types.js";
 import { TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN } from "./company-paid-ticket.js";
 import { ATTACHMENT_CHECK_INCOMPLETE } from "./already-booked.js";
+import { INPUT_VAT_DEDUCTION_UNCLEAR, INPUT_VAT_HOLD_NOTE } from "./booking-policy.js";
 
 // OUTPUT layer for the receipt batch. The only receipt-batch module that shapes
 // MCP envelopes. It owns ALL OCR/untrusted-text sandboxing for the batch surface
@@ -599,6 +600,9 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
           message: `Purchase invoices from the same supplier ${detail}. Review every match before booking or skipping.`,
         };
       }
+      // Server-generated, like the ticket note: the reason and the owner's ways out.
+      const inputVat = row.notes.find(note => note.startsWith(INPUT_VAT_HOLD_NOTE));
+      if (inputVat && duplicateIds.length === 0) return { item_id: itemId, code: INPUT_VAT_DEDUCTION_UNCLEAR, message: inputVat };
       return duplicateIds.length > 0
         ? {
           item_id: itemId,

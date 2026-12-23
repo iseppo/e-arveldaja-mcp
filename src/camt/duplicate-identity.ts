@@ -39,15 +39,9 @@ import { camtMarkerLine } from "../ledger-markers/description-codec.js";
 // Keep the existing identity imports stable. Both renderers use the same marker format.
 export {
   CAMT_DESCRIPTION_METADATA_PREFIX,
-  type CamtDescriptionMetadata,
-  bankReferenceHash,
   bankReferenceLookupKey,
   buildCamtEntrySignatureForParsedEntry,
-  encodeCamtMetadataValue,
-  entryBankReferenceKey,
   extractCamtDescriptionMetadata,
-  legacyTransactionTypeForDirection,
-  markerInstructionId,
   markerSafeDescription,
   normalizeOptionalReference,
   stripCamtDescriptionMetadata,
@@ -676,6 +670,25 @@ function storedTextIsRenderedDescription(stored: string | null | undefined, clea
     .some(rendered => rendered.length > 0 && text === rendered);
 }
 
+/** Every marker `sig` a release could have stored for this entry. */
+function computeMarkerSignatures(entry: ParsedCamtEntry): ReadonlySet<string> {
+  const cleanDescription = markerSafeDescription(entry.description);
+  const preExtension = preExtensionIdentity(entry);
+  // A CAMT entry with `t=`/`l=` today was stored without them by earlier releases.
+  return new Set([entry, ...(preExtension ? [{ ...entry, ...preExtension }] : [])].flatMap((entry) => [
+    extractCamtDescriptionMetadata(buildCamtDescriptionWithMetadata(entry.description, entry)).entry_sig,
+    // What a release before #9 stored for a text that does not fit.
+    extractCamtDescriptionMetadata(renderCamtDescriptionLegacyCut(entry.description, entry)).entry_sig,
+    // What a release before #64 stored for this entry, with and without `instr=`.
+    extractCamtDescriptionMetadata(buildCamtDescriptionWithMetadataV1(entry.description, entry)).entry_sig,
+    extractCamtDescriptionMetadata(renderCamtDescriptionV1(entry.description, entry)).entry_sig,
+    // The `x=i` rendering, whatever today's ownership evidence says.
+    extractCamtDescriptionMetadata(renderCamtDescriptionIbanOmitted(entry.description, entry)).entry_sig,
+    buildCamtEntrySignatureForParsedEntry(entry, cleanDescription, false, undefined, false, camtMarkerExtension(entry)),
+    buildCamtEntrySignatureForParsedEntry(entry, cleanDescription, true),
+  ]).filter((signature): signature is string => signature !== undefined));
+}
+
 /**
  * Stored rows on this dimension whose CAMT marker `sig` is the one this entry
  * produces (over the stored text, over the full text as releases before
@@ -690,24 +703,12 @@ export function findMarkerSignatureMatches(
   entry: ParsedCamtEntry,
   lookup: DuplicateLookup,
   selectedDimensionId: number,
+  cache?: CamtIdentityCache,
 ): number[] {
   const entryReferenceKey = entryBankReferenceKey(entry);
   if (!entryReferenceKey) return [];
   const cleanDescription = markerSafeDescription(entry.description);
-  const preExtension = preExtensionIdentity(entry);
-  // A CAMT entry with `t=`/`l=` today was stored without them by earlier releases.
-  const signatures = new Set([entry, ...(preExtension ? [{ ...entry, ...preExtension }] : [])].flatMap((entry) => [
-    extractCamtDescriptionMetadata(buildCamtDescriptionWithMetadata(entry.description, entry)).entry_sig,
-    // What a release before #9 stored for a text that does not fit.
-    extractCamtDescriptionMetadata(renderCamtDescriptionLegacyCut(entry.description, entry)).entry_sig,
-    // What a release before #64 stored for this entry, with and without `instr=`.
-    extractCamtDescriptionMetadata(buildCamtDescriptionWithMetadataV1(entry.description, entry)).entry_sig,
-    extractCamtDescriptionMetadata(renderCamtDescriptionV1(entry.description, entry)).entry_sig,
-    // The `x=i` rendering, whatever today's ownership evidence says.
-    extractCamtDescriptionMetadata(renderCamtDescriptionIbanOmitted(entry.description, entry)).entry_sig,
-    buildCamtEntrySignatureForParsedEntry(entry, cleanDescription, false, undefined, false, camtMarkerExtension(entry)),
-    buildCamtEntrySignatureForParsedEntry(entry, cleanDescription, true),
-  ]).filter((signature): signature is string => signature !== undefined));
+  const signatures = memoized(cache?.signatures, entry, selectedDimensionId, () => computeMarkerSignatures(entry));
   const entryIban = normalizePossibleDuplicateIban(entry.counterparty_iban);
   const entryName = normalizeBatchDuplicateKeyPart(entry.counterparty_name);
   const entryRef = normalizeBatchDuplicateKeyPart(canonicalRefNumber(entry.reference_number).value);
@@ -796,9 +797,55 @@ function transactionTypesForDuplicateCompatibility(entry: ParsedCamtEntry): Arra
   return legacyType === "C" ? ["C"] : ["C", legacyType];
 }
 
-export function buildExistingDuplicateKeysForEntry(entry: ParsedCamtEntry, selectedDimensionId: number): string[] {
-  const { current, alias } = existingDuplicateKeysByKind(entry, selectedDimensionId);
+interface ExistingDuplicateKeys {
+  readonly current: readonly string[];
+  readonly alias: readonly string[];
+  readonly lossy: ReadonlySet<string>;
+}
+
+/**
+ * One execute run's memo of what a statement entry's identity renders to: its
+ * exact ledger keys and its marker signatures. The run needs both for every
+ * entry again before every write, and they depend only on the entry and the
+ * dimension. Entries are looked up by their content, so a copy with new
+ * duplicate ids shares the result and a changed entry never gets a stale one.
+ * Create one per run and drop it with the run.
+ */
+export interface CamtIdentityCache {
+  readonly keys: Map<string, ExistingDuplicateKeys>;
+  readonly signatures: Map<string, ReadonlySet<string>>;
+}
+
+export function createCamtIdentityCache(): CamtIdentityCache {
+  return { keys: new Map(), signatures: new Map() };
+}
+
+/** Everything of the entry except the duplicate decision, which no key reads. */
+function identityCacheKey(entry: ParsedCamtEntry, selectedDimensionId: number): string {
+  const { duplicate: _duplicate, duplicate_transaction_ids: _ids, legacy_identities: legacy, ...identity } = entry;
+  // An alias field set to undefined clears the entry's own value: JSON alone would drop it.
+  const aliases = legacy?.map((alias) => Object.entries(alias).map(([field, value]) => value === undefined ? [field] : [field, value]));
+  return JSON.stringify([selectedDimensionId, identity, aliases]);
+}
+
+function memoized<T>(cache: Map<string, T> | undefined, entry: ParsedCamtEntry, selectedDimensionId: number, compute: () => T): T {
+  if (cache === undefined) return compute();
+  const key = identityCacheKey(entry, selectedDimensionId);
+  let value = cache.get(key);
+  if (value === undefined) {
+    value = compute();
+    cache.set(key, value);
+  }
+  return value;
+}
+
+export function buildExistingDuplicateKeysForEntry(entry: ParsedCamtEntry, selectedDimensionId: number, cache?: CamtIdentityCache): string[] {
+  const { current, alias } = existingDuplicateKeysByKind(entry, selectedDimensionId, cache);
   return [...current, ...alias];
+}
+
+function existingDuplicateKeysByKind(entry: ParsedCamtEntry, selectedDimensionId: number, cache?: CamtIdentityCache): ExistingDuplicateKeys {
+  return memoized(cache?.keys, entry, selectedDimensionId, () => computeExistingDuplicateKeys(entry, selectedDimensionId));
 }
 
 /**
@@ -807,10 +854,7 @@ export function buildExistingDuplicateKeysForEntry(entry: ParsedCamtEntry, selec
  * part of the entry's identity (IBAN left out, or text cut), so two different
  * entries can share them (findLossyIdentityConflicts).
  */
-function existingDuplicateKeysByKind(
-  entry: ParsedCamtEntry,
-  selectedDimensionId: number,
-): { current: string[]; alias: string[]; lossy: Set<string> } {
+function computeExistingDuplicateKeys(entry: ParsedCamtEntry, selectedDimensionId: number): ExistingDuplicateKeys {
   const bankReference = normalizeOptionalReference(entry.bank_reference);
   const bankReferenceKey = dimensionScopedBankReferenceLookupKey(
     entryBankReferenceKey(entry),
@@ -897,11 +941,12 @@ export function findLossyIdentityConflicts(
   entries: ParsedCamtEntry[],
   lookup: DuplicateLookup,
   selectedDimensionId: number,
+  cache?: CamtIdentityCache,
 ): Set<string> {
   const keysByBatchKey = new Map<string, { entry: ParsedCamtEntry; keys: ReturnType<typeof existingDuplicateKeysByKind> }>();
   for (const entry of entries) {
     const batchKey = buildBatchDuplicateKey(entry);
-    if (!keysByBatchKey.has(batchKey)) keysByBatchKey.set(batchKey, { entry, keys: existingDuplicateKeysByKind(entry, selectedDimensionId) });
+    if (!keysByBatchKey.has(batchKey)) keysByBatchKey.set(batchKey, { entry, keys: existingDuplicateKeysByKind(entry, selectedDimensionId, cache) });
   }
   const claimantsByKey = new Map<string, string[]>();
   for (const [batchKey, { keys }] of keysByBatchKey) {
@@ -921,7 +966,7 @@ export function findLossyIdentityConflicts(
       exactCompetitors.get(batchKey)!.add(key);
     }
   }
-  const occurrences = findExactKeyOccurrences(entries, selectedDimensionId);
+  const occurrences = findExactKeyOccurrences(entries, selectedDimensionId, cache);
   const untruncatedIdentity = (entry: ParsedCamtEntry) => JSON.stringify([
     normalizeBatchDuplicateKeyPart(entry.counterparty_iban),
     normalizeBatchDuplicateKeyPart(markerSafeDescription(entry.description)),
@@ -961,13 +1006,14 @@ export function findLossyIdentityConflicts(
 export function findExactKeyOccurrences(
   entries: ParsedCamtEntry[],
   selectedDimensionId: number,
+  cache?: CamtIdentityCache,
 ): Map<string, Map<string, number>> {
   const occurrences = new Map<string, Map<string, number>>();
-  const keysByBatchKey = new Map<string, { current: string[]; alias: string[] }>();
+  const keysByBatchKey = new Map<string, ExistingDuplicateKeys>();
   for (const entry of entries) {
     const batchKey = buildBatchDuplicateKey(entry);
     if (keysByBatchKey.has(batchKey)) continue;
-    keysByBatchKey.set(batchKey, existingDuplicateKeysByKind(entry, selectedDimensionId));
+    keysByBatchKey.set(batchKey, existingDuplicateKeysByKind(entry, selectedDimensionId, cache));
     occurrences.set(batchKey, new Map<string, number>());
   }
   const countsByExactKey = new Map<string, number>();
@@ -1000,6 +1046,7 @@ export function findPartialLegacyEntries(
   lookup: DuplicateLookup,
   selectedDimensionId: number,
   possible: PossibleDuplicateLookup,
+  cache?: CamtIdentityCache,
 ): Set<ParsedCamtEntry> {
   const partial = new Set<ParsedCamtEntry>();
   const groups: ParsedCamtEntry[][] = [];
@@ -1019,7 +1066,7 @@ export function findPartialLegacyEntries(
       const explained = new Set<number>();
       for (const entry of group) {
         if (!entry.bank_reference || !entry.duplicate) continue;
-        const { current, lossy } = existingDuplicateKeysByKind(entry, selectedDimensionId);
+        const { current, lossy } = existingDuplicateKeysByKind(entry, selectedDimensionId, cache);
         const ids = new Set(current.filter(key => !lossy.has(key)).flatMap(key => lookup.byEntryKey.get(key) ?? []));
         if (ids.size === 1) for (const id of ids) explained.add(id);
       }
@@ -1036,14 +1083,14 @@ export function findPartialLegacyEntries(
       }
     }
     if (!group.some((entry) => entry.legacy_identities)) continue;
-    const currentKeys = new Set(group.flatMap((entry) => existingDuplicateKeysByKind(entry, selectedDimensionId).current));
+    const currentKeys = new Set(group.flatMap((entry) => existingDuplicateKeysByKind(entry, selectedDimensionId, cache).current));
     const legacyLegs = group.flatMap((entry) => entry.legacy_identities
       ? entry.legacy_identities.map((legacy) => ({
           entry,
           alias: true,
-          keys: buildExistingDuplicateKeysForEntry({ ...entry, ...legacy, legacy_identities: undefined }, selectedDimensionId),
+          keys: buildExistingDuplicateKeysForEntry({ ...entry, ...legacy, legacy_identities: undefined }, selectedDimensionId, cache),
         }))
-      : [{ entry, alias: false, keys: existingDuplicateKeysByKind(entry, selectedDimensionId).current }]);
+      : [{ entry, alias: false, keys: existingDuplicateKeysByKind(entry, selectedDimensionId, cache).current }]);
     if (legacyLegs.length < 2) continue;
     const oldRowPresent = legacyLegs.some((leg) => leg.alias &&
       leg.keys.some((key) => !currentKeys.has(key) && (lookup.byEntryKey.get(key)?.length ?? 0) > 0));
@@ -1145,8 +1192,9 @@ export function findDuplicateTransactionIds(
   repeatedBankReferences: ReadonlySet<string>,
   selectedDimensionId: number,
   exactKeyOccurrences?: ReadonlyMap<string, number>,
+  cache?: CamtIdentityCache,
 ): number[] {
-  for (const exactKey of buildExistingDuplicateKeysForEntry(entry, selectedDimensionId)) {
+  for (const exactKey of buildExistingDuplicateKeysForEntry(entry, selectedDimensionId, cache)) {
     const exactMatches = lookup.byEntryKey.get(exactKey) ?? [];
     if (exactMatches.length >= (exactKeyOccurrences?.get(exactKey) ?? 1) && exactMatches.length > 0) {
       return [...new Set(exactMatches)].sort((left, right) => left - right);
@@ -1165,7 +1213,7 @@ export function findDuplicateTransactionIds(
   for (const id of lookup.byBankRef.get(bankReferenceKey) ?? []) {
     matches.add(id);
   }
-  for (const id of findMarkerSignatureMatches(entry, lookup, selectedDimensionId)) {
+  for (const id of findMarkerSignatureMatches(entry, lookup, selectedDimensionId, cache)) {
     matches.add(id);
   }
 

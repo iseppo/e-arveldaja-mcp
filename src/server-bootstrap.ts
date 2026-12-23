@@ -11,9 +11,5 @@
  *
  * New code should import directly from the owning module.
  */
-export {
-  createMcpServer,
-  type McpBootstrapOptions,
-  type McpBootstrapResult,
-} from "./server/create-server.js";
+export { createMcpServer } from "./server/create-server.js";
 export { buildSetupInstructionsPayload } from "./server/setup-mode.js";

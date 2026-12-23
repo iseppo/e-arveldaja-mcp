@@ -8,7 +8,7 @@ import { logAudit } from "../../audit-log.js";
 import { toolError } from "../../tool-error.js";
 import { toolResponse } from "../../tool-response.js";
 import { equityReviewParam, lifecycleHandler, uncertainLifecycle } from "./lifecycle-handler.js";
-import { isNotFoundHttpError } from "../../http-client.js";
+import { isNotFoundHttpError, isRateLimitCooldownError } from "../../http-client.js";
 import { applyListView, viewParam } from "../../list-views.js";
 import { validatePostingDimensions } from "../../account-validation.js";
 import {
@@ -23,7 +23,7 @@ import {
   type DuplicatePostingCandidate,
   type DuplicatePostingScanResult,
 } from "../../bank-posting-duplicate-guard.js";
-import type { ApiContext } from "./shared.js";
+import { rateLimitBatchStop, type ApiContext, type RateLimitBatchStop } from "./shared.js";
 import type { Account, Posting } from "../../types/api.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import {
@@ -135,6 +135,8 @@ export interface BatchConfirmJournalsPayload {
   indeterminate_count: number;
   held_count: number;
   reason: string;
+  /** Set when a 429 cooldown ended the batch before every ID was tried. */
+  stopped_early?: RateLimitBatchStop;
   results: BatchConfirmJournalResult[];
 }
 
@@ -735,7 +737,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       // Use one fresh detail read under the journal lock for both status and postings.
       const results: BatchConfirmJournalResult[] = [];
       let accounts: Account[] | undefined;
-      for (const id of unique) {
+      let stoppedEarly: RateLimitBatchStop | undefined;
+      for (const [index, id] of unique.entries()) {
         // Equity guards with no flags: an exception is confirmed alone with confirm_journal.
         // A guarded draft holds the connection's equity lock from its check through its confirm (Astra rr1 A1).
         let releaseEquityLock: () => void = () => {};
@@ -796,6 +799,10 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
             status: readingJournal && isNotFoundHttpError(error) ? "skipped_missing" : "lookup_failed",
             error: error instanceof Error ? error.message : String(error),
           });
+          if (isRateLimitCooldownError(error)) {
+            stoppedEarly = rateLimitBatchStop(error, unique.slice(index + 1));
+            break;
+          }
           continue;
         }
         try {
@@ -821,6 +828,10 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
           } else {
             results.push({ id, status: "failed", error: message });
           }
+          if (isRateLimitCooldownError(error)) {
+            stoppedEarly = rateLimitBatchStop(error, unique.slice(index + 1));
+            break;
+          }
         } finally {
           releaseEquityLock();
           releaseJournalLock();
@@ -843,6 +854,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         indeterminate_count: indeterminate,
         held_count: held,
         reason,
+        ...(stoppedEarly ? { stopped_early: stoppedEarly } : {}),
         results,
       };
       return {

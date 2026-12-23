@@ -20,7 +20,6 @@ export const AUDIT_LABEL_FAILURE_RETRY_MS = 5 * 60_000;
 
 export interface AuditLabelResolver {
   /** Recompute + apply audit-log labels from the currently-resolved company names. */
-  applyAuditLogLabels(): void;
   /** Resolve (once, on first use) the audit-log company name for a connection index. */
   ensureAuditLogLabelResolved(index: number): Promise<void>;
   /** Verified company identity for a connection index, or null if not yet resolved. */
@@ -117,7 +116,6 @@ export function createAuditLabelResolver(opts: {
   }
 
   return {
-    applyAuditLogLabels,
     ensureAuditLogLabelResolved,
     getVerifiedCompanyIdentity: (index) => resolvedAuditCompanyNames.get(index) ?? null,
   };

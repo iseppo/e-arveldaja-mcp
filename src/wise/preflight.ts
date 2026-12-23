@@ -7,7 +7,7 @@ import { DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT } from "../accounting-defaults.
 import { assertRealDate, capture, reject } from "../camt/preflight.js";
 import { isStrictDate } from "../strict-date.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
-import { startsWithWiseCardTransaction, withoutDirectionMarker, withoutLeadingWiseTag } from "../ledger-markers/description-codec.js";
+import { startsWithWiseCardTransaction } from "../ledger-markers/description-codec.js";
 import type {
   ImportRejectedField,
   ValidatedWiseFields,
@@ -789,10 +789,6 @@ export function wiseCardClientEvidence(
     matching.some(tx => (tx.bank_account_name ?? "").length >= WISE_BANK_ACCOUNT_NAME_MAX_LENGTH)
   ) return { ambiguous };
   return { clients_id: clientsId, ambiguous };
-}
-
-export function stripWisePrefix(description?: string | null): string {
-  return withoutDirectionMarker(withoutLeadingWiseTag(description)).trim();
 }
 
 export function withWiseSourceDirection(description: string, sourceDirection: "IN" | "OUT"): string {
