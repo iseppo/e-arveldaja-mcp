@@ -67,10 +67,11 @@ import { checkCurrencyEquivalent } from "../currency-equivalent-check.js";
 import { resolveCompanyVatStatus, requireKnownCompanyVatStatus } from "../company-vat-status.js";
 import { createDocumentInterpreter } from "../ee-documents.js";
 import { limitedVatPointOfUseNote } from "../limited-vat.js";
+import { detectVatDeductionNotes } from "../estonian-tax-rules.js";
 import { isInvoiceImage, textHazardSignals } from "../tools/document-text-hazards.js";
 import { groupByDigest } from "../file-digest-groups.js";
 import { deriveOwnCompanyRegistryCode } from "../company-registry-code.js";
-import { applyReverseChargeAutoDetection, reverseChargePhraseOnEstonianSupplier, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
+import { applyReverseChargeAutoDetection, reviewInputVatDeduction, reverseChargePhraseOnEstonianSupplier, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
 import { buildExtractionConfidenceSignals } from "./extraction-signals.js";
 import { buildReferencedInvoiceForPaymentReceipt, selectBatchBankTransactions } from "./payment-matching.js";
 import { travelTicketPayerCheck, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN } from "./company-paid-ticket.js";
@@ -223,6 +224,17 @@ function mergeReceiptAutoBookingRule(
   };
 }
 
+function findReceiptAutoBookingRule(
+  extracted: Pick<ExtractedReceiptFields, "supplier_name" | "description">,
+): AccountingAutoBookingRule | undefined {
+  const normalizedSupplier = normalizeCounterpartyName(extracted.supplier_name);
+  if (!normalizedSupplier) return undefined;
+  const inferredCategory = inferReceiptAutoBookingCategory(extracted);
+  return inferredCategory !== undefined
+    ? findAutoBookingRule(normalizedSupplier, inferredCategory)
+    : findAutoBookingRule(normalizedSupplier);
+}
+
 function applyReceiptAutoBookingRule(
   bookingSuggestion: BookingSuggestion | undefined,
   extracted: Pick<ExtractedReceiptFields, "supplier_name" | "description">,
@@ -232,15 +244,7 @@ function applyReceiptAutoBookingRule(
     return bookingSuggestion;
   }
 
-  const normalizedSupplier = normalizeCounterpartyName(extracted.supplier_name);
-  if (!normalizedSupplier) {
-    return bookingSuggestion;
-  }
-
-  const inferredCategory = inferReceiptAutoBookingCategory(extracted);
-  const rule = inferredCategory !== undefined
-    ? findAutoBookingRule(normalizedSupplier, inferredCategory)
-    : findAutoBookingRule(normalizedSupplier);
+  const rule = findReceiptAutoBookingRule(extracted);
   if (!rule) {
     return bookingSuggestion;
   }
@@ -828,6 +832,22 @@ async function processSingleReceipt(
       }
       if (reverseChargePhraseOnEstonianSupplier(bookingSuggestion, supplierResolution)) {
         signals.domestic_reverse_charge_phrase_unverified = true;
+      }
+      if (context.isVatRegistered) {
+        const inputVat = reviewInputVatDeduction(bookingSuggestion, extracted, {
+          matchedInvoiceDate: context.purchaseInvoices.find(invoice => invoice.id === bookingSuggestion.matched_invoice_id)?.create_date,
+          fullVatRegistrationFrom: context.fullVatRegistrationFrom,
+          savedRuleVatRate: () => findReceiptAutoBookingRule(extracted)?.vat_rate_dropdown,
+        });
+        if (inputVat.note) notes.push(inputVat.note);
+        if (inputVat.hold) signals.input_vat_deduction_unclear = true;
+        // The KMS § 30 notes the single-document path shows, when there is printed VAT to deduct.
+        if ((extracted.total_vat ?? 0) > 0 && (bookingSuggestion.item.reversed_vat_id ?? null) === null) {
+          notes.push(...detectVatDeductionNotes({
+            supplierName: supplierResolution.client?.name ?? supplierResolution.preview_client?.name ?? extracted.supplier_name,
+            descriptions: [extracted.description, bookingSuggestion.item.custom_title],
+          }).map(note => `${note.code}: ${note.title}. ${note.detail}`));
+        }
       }
       signals.booking_from_history = bookingSuggestion.source === "supplier_history";
       if (

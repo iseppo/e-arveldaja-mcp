@@ -61,6 +61,13 @@ export interface ExtractionConfidenceSignals {
    */
   domestic_reverse_charge_phrase_unverified?: boolean;
   /**
+   * DOC-1: the document charges VAT, but the supplier's earlier invoice or the
+   * saved booking rule has no input-VAT deduction, and nothing shows whether
+   * that was a choice (KMS § 30) or a bill without VAT. Medium signal, gated
+   * from automatic creation in every mode.
+   */
+  input_vat_deduction_unclear?: boolean;
+  /**
    * EST-supplier invoice (country inferred) but no supplier VAT recovered —
    * KMS § 37 compliance risk. Medium signal: routes to review, but a
    * non-VAT-registered Estonian supplier legitimately has no KMKR.
@@ -421,6 +428,7 @@ export function summarizeInvoiceExtraction(
   if (signals?.booking_history_conflict) mediumSignals.push("booking_history_conflict");
   if (signals?.foreign_reverse_charge_default_unverified) mediumSignals.push("foreign_reverse_charge_default_unverified");
   if (signals?.domestic_reverse_charge_phrase_unverified) mediumSignals.push("domestic_reverse_charge_phrase_unverified");
+  if (signals?.input_vat_deduction_unclear) mediumSignals.push("input_vat_deduction_unclear");
   if (signals?.missing_supplier_vat_on_est_invoice) mediumSignals.push("missing_supplier_vat_on_est_invoice");
   if (signals?.partial_ocr_failure) mediumSignals.push("partial_ocr_failure");
   if (signals?.low_ocr_confidence) mediumSignals.push("low_ocr_confidence");

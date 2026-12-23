@@ -1,4 +1,8 @@
+import { roundMoney } from "../money.js";
+import { INPUT_VAT_TREATMENTS } from "../estonian-tax-rules.js";
 import { reverseChargeSuggestion } from "../reverse-charge.js";
+import { predatesVatRegistration, withoutUndeductedVatFields } from "../input-vat-history.js";
+import { normalizeVatRate } from "../purchase-invoice-policy.js";
 import { CREATION_GATING_EXTRACTION_SIGNALS, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import { detectReverseChargeFromText, type BookingSuggestion, type ExtractedReceiptFields } from "../tools/receipt-extraction.js";
 import type { ReceiptBatchExecutionMode } from "../tools/receipt-inbox-types.js";
@@ -23,6 +27,8 @@ export function shouldGateCreation(
   const domesticPhraseUnverified = summary.confidence_signals.includes(
     "domestic_reverse_charge_phrase_unverified",
   );
+  // DOC-1: deducting VAT the earlier booking did not deduct is the owner's call.
+  const inputVatUnclear = summary.confidence_signals.includes("input_vat_deduction_unclear");
   // #4: an echo-only supplier identifier may be a buyer code misread from a
   // supplier-column reference line — booking a purchase invoice against it would
   // book to the wrong (or the active) company. Gate creation in every mode (like
@@ -52,6 +58,7 @@ export function shouldGateCreation(
   const gate = summary.confidence === "low" ||
     foreignDefaultUnverified ||
     domesticPhraseUnverified ||
+    inputVatUnclear ||
     supplierIdentifierEchoUnconfirmed ||
     totalGrossConflict ||
     currencyEquivalentAmbiguity ||
@@ -160,4 +167,61 @@ export function applyReverseChargeAutoDetection(
   }
 
   bookingSuggestion.reverse_charge_reason = "none";
+}
+
+/**
+ * DOC-1: a VAT-registered company's document charges VAT, but the booking it
+ * would copy has no input-VAT deduction. RIK keeps no trace of whether the
+ * earlier bill had VAT that was left in the cost (hosting guests, private
+ * use) or had no VAT at all (a supplier registered since), so the row is held
+ * and both treatments are named. It is not held when something settles it:
+ * - the earlier invoice predates this company's full VAT registration;
+ * - the supplier's saved rule states a VAT rate above 0: the owner's choice to
+ *   deduct (not for a bill split in halves, whose deducted half has a rate too);
+ * - the earlier bill's VAT was booked on the cost account: this one follows it.
+ * `savedRuleVatRate` is read only when needed (the rules file may refuse).
+ */
+export function reviewInputVatDeduction(
+  bookingSuggestion: BookingSuggestion,
+  extracted: Pick<ExtractedReceiptFields, "total_vat" | "total_net" | "total_gross" | "mixed_vat_rates">,
+  evidence: { matchedInvoiceDate?: string | null; fullVatRegistrationFrom?: string | null; savedRuleVatRate: () => string | undefined },
+): { hold: boolean; note?: string } {
+  const { item, past_input_vat: past, matched_invoice_id: invoiceId } = bookingSuggestion;
+  const vat = extracted.total_vat ?? 0;
+  if (vat <= 0 || (item.reversed_vat_id ?? null) !== null) return { hold: false };
+  const fromRule = bookingSuggestion.source === "local_rules" && normalizeVatRate(evidence.savedRuleVatRate()) === "-";
+  if (!past && !fromRule) return { hold: false };
+  const deduct = (note: string) => {
+    bookingSuggestion.item = withoutUndeductedVatFields(item);
+    return { hold: false, note };
+  };
+  if (past && predatesVatRegistration(evidence.matchedInvoiceDate, evidence.fullVatRegistrationFrom)) {
+    return deduct(`Input VAT ${vat} is deducted: the supplier's earlier purchase invoice ${invoiceId} has no deduction because it predates the company's VAT registration (${evidence.fullVatRegistrationFrom}).`);
+  }
+  if (past === "vat_on_cost_account" && !extracted.mixed_vat_rates?.proven) {
+    if (item.purchase_accounts_dimensions_id != null) item.vat_accounts_dimensions_id = item.purchase_accounts_dimensions_id;
+    return { hold: false, note: `The VAT ${vat} is booked on the cost account without a deduction, like the supplier's earlier purchase invoice ${invoiceId}.` };
+  }
+  if (past === "not_deducted_unclear" && Number(normalizeVatRate(evidence.savedRuleVatRate())) > 0) {
+    return deduct(`Input VAT ${vat} is deducted: the supplier's saved booking rule has a VAT rate, although its earlier purchase invoice ${invoiceId} has no deduction.`);
+  }
+  const reason = fromRule
+    ? 'the saved booking rule for this supplier has the VAT rate "-" (no VAT)'
+    : past === "partly_deducted"
+      ? `the supplier's earlier purchase invoice ${invoiceId} deducted only half of the VAT`
+      : past === "vat_on_cost_account"
+        ? `the supplier's earlier purchase invoice ${invoiceId} booked its VAT on the cost account, and this document has several VAT rates`
+        : `the supplier's earlier purchase invoice ${invoiceId} has no VAT deduction, and its record does not show whether that bill had VAT`;
+  const net = extracted.total_net ?? (extracted.total_gross !== undefined ? roundMoney(extracted.total_gross - vat) : undefined);
+  const treatments = [
+    `(1) ${INPUT_VAT_TREATMENTS.not_deductible}: book the gross ${extracted.total_gross ?? ""} as cost with VAT rate "-"`,
+    ...(past === "partly_deducted" ? [`(2) ${INPUT_VAT_TREATMENTS.half_deductible}: two rows as on that invoice`] : []),
+    `(${past === "partly_deducted" ? 3 : 2}) deductible: book net ${net ?? ""} and deduct VAT ${vat}`,
+  ];
+  return {
+    hold: true,
+    note: `Held (input_vat_deduction_unclear): this document charges VAT ${vat}, but ${reason}. Ask the owner which treatment is right: ${treatments.join("; ")}. ` +
+      "Then book this one document on its own with that treatment (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface)." +
+      (past === "partly_deducted" ? "" : " If this supplier's VAT is always deductible, save a booking rule with the VAT rate for this supplier (save_auto_booking_rule) and run the batch again."),
+  };
 }

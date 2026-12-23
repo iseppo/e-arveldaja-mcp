@@ -177,6 +177,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
   - `invoice_date_unlabelled`: no invoice-date label was found (the date is just the first date on the page).
   - `invoice_date_ambiguous`: the invoice date is written with slashes and both parts are 12 or less (03/11/2026 can be 3 November or 11 March); it was read day-first. Ask the owner which date the document means.
   - `non_invoice_heading`: the document is headed as a prepayment invoice (ettemaksuarve), proforma, order confirmation or payment reminder. Ask whether it is the final invoice; usually only the final invoice is booked.
+  - `input_vat_deduction_unclear`: the document charges VAT, but the supplier's earlier invoice or the saved booking rule has no input-VAT deduction, and nothing shows whether that was a choice (KMS § 30, for example hosting guests) or a bill without VAT. Show both treatments from the note and ask the owner. Book the document on its own with the chosen treatment; if this supplier's VAT is always deductible, save a booking rule with the VAT rate (`save_auto_booking_rule`) and repeat the dry run.
   - `foreign_currency_marker`: a non-EUR currency code or symbol appears next to an amount on a document read as EUR.
   - `text_layer_value_lost`: a printed value (e.g. the invoice number or date after a dot leader) was lost from the text layer.
   - `credit_word_present`, `signed_amount_present`: a credit/refund word, or a negative or parenthesised amount, suggests a credit note.

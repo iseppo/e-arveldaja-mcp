@@ -3,6 +3,7 @@ import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { recommendVision, visionOptions, visionImages, visionPreview, visionFailure, type VisionRequest } from "../vision-review.js";
 import { isStrictDate } from "../strict-date.js";
+import { INPUT_VAT_TREATMENTS } from "../estonian-tax-rules.js";
 import { batch, create as createAnnotation } from "../annotations.js";
 import { capUntrustedText, MAX_UNTRUSTED_TEXT_CHARS, toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { type ApiContext, coerceId, jsonObjectArrayInput } from "../tools/crud-tools.js";
@@ -392,6 +393,7 @@ function renderVerify(result: VerifyDocumentResult) {
     } : {}),
     ...(result.payableAccount ? { payable_account: result.payableAccount } : {}),
     ...(result.dimensionChoiceRequired ? { dimension_choice_required: result.dimensionChoiceRequired } : {}),
+    ...(result.inputVatChoiceRequired ? { input_vat_choice_required: true } : {}),
     ...(result.bookingItemsRequired ? { booking_items_required: true } : {}),
     ...(result.itemTitleRequired ? { item_title_required: true, ...(result.itemTitleReason ? { item_title_required_reason: result.itemTitleReason } : {}) } : {}),
     ...(result.paymentReferenceNote !== undefined ? { payment_reference_note: result.paymentReferenceNote } : {}),
@@ -405,6 +407,9 @@ function renderVerify(result: VerifyDocumentResult) {
         ? "The marker is released. Call mode='verify' again with the same file and objects, without release_indeterminate: the duplicate scans re-run uncached before a plan_handle is issued."
       : result.indeterminateMarker
         ? "An earlier create of a matching document may still complete. Check e-arveldaja: when the invoice is not there, the owner may release the marker by calling mode='verify' again with release_indeterminate set to indeterminate_marker; when it is there, nothing more is needed."
+        : result.inputVatChoiceRequired
+        ? "The document charges VAT, but the supplier's previous invoice has no VAT deduction, and its record does not show whether that bill had VAT. Ask the owner which is right, then repeat mode='verify' with the same arguments plus full explicit items (accounts, dimensions, VAT settings). " +
+          `Deductible: the document's net and VAT rate with the ordinary input-VAT account. Or ${INPUT_VAT_TREATMENTS.not_deductible}: the document's net and VAT rate with the VAT account and dimension equal to the item's cost account and dimension and VAT article 11, or book the gross at VAT rate "-" with mode='prepare'.`
         : result.bookingItemsRequired && !result.dimensionChoiceRequired?.length
         ? "This supplier has no booked purchase to copy from: repeat mode='verify' with the same arguments plus full explicit items (accounts, dimensions, VAT settings)."
         : result.bookingItemsRequired

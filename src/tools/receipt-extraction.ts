@@ -38,6 +38,7 @@ import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import type { Account, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { normalizeVatRate } from "./purchase-vat-defaults.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import { pastInputVat, type PastInputVat } from "../input-vat-history.js";
 import { COLUMN_MARK, LEADER_RUN_RE, lineCells, lostValueLeaders } from "../document-reading-tokens.js";
 
 // ---------------------------------------------------------------------------
@@ -389,6 +390,8 @@ export interface BookingSuggestion {
    * receipt to review.
    */
   history_conflict_note?: string;
+  /** DOC-1: the matched invoice did not (clearly) deduct input VAT; judged against the new document by reviewInputVatDeduction. */
+  past_input_vat?: PastInputVat;
 }
 
 export interface InvoiceSummaryForMatching {
@@ -5406,6 +5409,7 @@ async function suggestBookingInternalImpl(
     const title = historyTitlePeriodTokens(historyTitle).every(token => printedPeriodTokens.has(token))
       ? historyTitle
       : withoutHistoryTitlePeriod(historyTitle) || suggestedArticle?.name_est || suggestedArticle?.name_eng || description;
+    const pastVat = pastInputVat(matchedItem, fullInvoice.items ?? [matchedItem]);
 
     return {
       source: "supplier_history",
@@ -5427,6 +5431,7 @@ async function suggestBookingInternalImpl(
         custom_title: title,
         amount: 1,
       },
+      ...(pastVat ? { past_input_vat: pastVat } : {}),
     };
   };
 

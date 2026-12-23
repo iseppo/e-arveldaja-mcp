@@ -215,6 +215,7 @@ export const READING_SIGNAL_CLASS = {
   reverse_charge_phrase_unhandled: "booking_side",
   foreign_reverse_charge_default_unverified: "booking_side",
   domestic_reverse_charge_phrase_unverified: "booking_side",
+  input_vat_deduction_unclear: "booking_side",
   supplier_resolution_failed: "unattended_gate",
   booking_from_history: "unattended_gate",
   improbable_fixed_asset: "unattended_gate",
