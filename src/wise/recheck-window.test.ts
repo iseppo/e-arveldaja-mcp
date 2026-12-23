@@ -155,6 +155,53 @@ describe("P1: GETs of a Wise execute do not grow with the ledger per row", () =>
   });
 });
 
+describe("P1: only the rows this run writes set the window", () => {
+  const old = { ...card(9), date: OLD_DAY };
+  async function run(legs: Leg[], range: Record<string, string>, during?: (world: World) => void, before?: (world: World) => void) {
+    const world = newWorld();
+    seedHistory(world, 4);
+    before?.(world);
+    const args = { ...csvArgs(world, legs), ...range };
+    const plan = await call(world, args);
+    if (during) afterCreate(world, 1, () => during(world));
+    const { counts } = countGets(world.ledger);
+    return { result: await call(world, approved(args, plan)), counts, world };
+  }
+
+  it("a row that date_from filters out does not widen it", async () => {
+    const legs = [transfer(1), transfer(2)];
+    const without = await run(legs, { date_from: "2026-01-01" });
+    const withOld = await run([...legs, old], { date_from: "2026-01-01" });
+    expect(creates(withOld.world)).toHaveLength(4);
+    expect(registers(withOld.world)).toHaveLength(4);
+    expect(withOld.counts).toEqual(without.counts);
+  });
+
+  it("an old row that is already imported does not widen it", async () => {
+    const legs = [transfer(1), transfer(2)];
+    const imported = (world: World) => world.ledger.transactions.set(900_006, {
+      id: 900_006, accounts_dimensions_id: WISE.dimensionId, stored_type: "C", amount: 19, base_amount: 19, cl_currencies_id: "EUR",
+      date: OLD_DAY, description: "WISE:CARD_TRANSACTION-9 Shop [source_direction=OUT]", bank_account_name: "Shop", status: "PROJECT", is_deleted: false,
+    } as never);
+    const without = await run(legs, {}, undefined, imported);
+    const withOld = await run([...legs, old], {}, undefined, imported);
+    expect(creates(withOld.world)).toHaveLength(4);
+    expect(withOld.counts).toEqual(without.counts);
+  });
+
+  it("an old row the run does write is still covered: its own booking made elsewhere is caught", async () => {
+    // The old row is written second; the date filter is absent.
+    const { world, result } = await run([card(1), old], {}, ({ ledger }) => {
+      ledger.transactions.set(900_005, {
+        id: 900_005, accounts_dimensions_id: WISE.dimensionId, stored_type: "C", amount: 19, base_amount: 19, cl_currencies_id: "EUR",
+        date: OLD_DAY, description: "WISE:CARD_TRANSACTION-9 Shop [source_direction=OUT]", status: "PROJECT", is_deleted: false,
+      } as never);
+    });
+    expect(creates(world)).toHaveLength(1);
+    expect(JSON.stringify(result)).toMatch(/transaction 900005/);
+  });
+});
+
 describe("P1: a write made elsewhere inside the window is caught before each kind of write", () => {
   const storedRow = (world: World, id: number, description: string, amount: number, date = DAY) => {
     world.ledger.transactions.set(id, {
@@ -233,7 +280,11 @@ describe("P1: reads that disagree stop the rest of the run", () => {
     const run = await call(world, approved(args, plan));
     expect(creates(world)).toHaveLength(1);
     expect(run.execution.errors.map(error => error.wise_id)).toEqual(["CARD_TRANSACTION-2", "CARD_TRANSACTION-3"]);
-    expect(JSON.stringify(run.execution.errors)).toContain("ledger_reads_disagree");
+    const errors = JSON.stringify(run.execution.errors);
+    expect(errors).toContain("ledger_reads_disagree");
+    // The owner needs the record to look at, and to know what the run left behind.
+    expect(errors).toContain("transaction 900004");
+    expect(errors).toMatch(/already created may remain an unconfirmed draft/);
     await call(world, approved(args, await call(world, args)));
     expect(creates(world)).toHaveLength(3);
   });
@@ -380,6 +431,6 @@ describe("createWiseLedgerRecheck", () => {
       if (params?.start_date === undefined) page.items = page.items.filter(item => item.id !== 3);
       return page;
     };
-    await expect(ids()).rejects.toThrow(WiseLedgerReadsDisagreeError);
+    await expect(ids()).rejects.toThrow(/ledger_reads_disagree.*lists transaction 3, another does not/);
   });
 });

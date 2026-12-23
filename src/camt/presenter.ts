@@ -424,7 +424,7 @@ export function camtResultRow(
     ...(descriptor.clientResolution.possible_client !== undefined
       ? {
           possible_client: descriptor.clientResolution.possible_client,
-          client_note: "The name of possible_client only contains this counterparty's name; no client was set. If it is the same party, choose that client when booking this payment.",
+          client_note: "The name of possible_client only contains this counterparty's name; no client was set. If it is the same party, pass its id as clients_id to confirm_transaction when booking this payment (an invoice match takes the invoice's client).",
         }
       : {}),
     ...(apiId !== undefined ? { api_id: apiId } : {}),
@@ -1211,7 +1211,7 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   if (possibleClients.length > 0) {
     warnings.push({
       code: "camt_possible_client",
-      message: `${possibleClients.length} row(s) have no client: a client's name only contains the counterparty's name. If it is the same party, choose that client when booking the payment. ` +
+      message: `${possibleClients.length} row(s) have no client: a client's name only contains the counterparty's name. If the owner confirms it is the same party: a payment matched to an invoice takes that invoice's client; otherwise set the client on the transaction in e-arveldaja. ` +
         possibleClients.slice(0, 3).map(row =>
           `${row.date} ${row.amount.toFixed(2)}: possible client ${row.possible_client!.id} ${wrapUntrustedOcr(row.possible_client!.name)}`).join("; ") +
         (possibleClients.length > 3 ? `; ${possibleClients.length - 3} more not listed.` : "."),

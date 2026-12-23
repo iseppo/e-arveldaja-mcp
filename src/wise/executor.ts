@@ -1569,11 +1569,18 @@ async function runWiseImport(
       created.splice(0, created.length);
       const runtimeIds = new Map<string, number>();
       const successfulCommands = new Set<string>();
-      // The pre-write checks read the statement dates ± 35 days again and take
-      // the rest from the whole reads above (as CAMT does).
+      // The pre-write checks read the dates of the rows this run writes ± 35
+      // days again and take the rest from the whole reads above (as CAMT
+      // does). Every check is about a command's own row (its nearby bookings,
+      // its Wise ID, its history); rows without a command (filtered out, held,
+      // already imported) only lend their IDs and amounts from the statement.
+      const writtenRows = new Set(commands.map(command => command.row_index));
       const recheck = createWiseLedgerRecheck(
         api,
-        camtRecheckWindow({ entries: rows.map(row => ({ date: wiseRowDate(row) })), statement_metadata: { period: {} } }),
+        camtRecheckWindow({
+          entries: eligible.filter(row => writtenRows.has(row.rowIndex)).map(row => ({ date: wiseRowDate(row) })),
+          statement_metadata: { period: {} },
+        }),
         { transactions: wholeTransactions, journals: journalsRead ? journalSnapshot : undefined },
         () => new Set(runtimeIds.values()),
       );
