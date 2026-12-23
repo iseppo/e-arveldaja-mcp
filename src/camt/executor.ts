@@ -1115,7 +1115,10 @@ function shiftIsoDay(day: string, days: number): string {
 }
 
 /** The date range the pre-write re-check reads again; undefined (read everything) when the statement has no dates. */
-export function camtRecheckWindow(loaded: CamtParseResult): { start_date: string; end_date: string } | undefined {
+export function camtRecheckWindow(loaded: {
+  readonly entries: readonly { readonly date: string }[];
+  readonly statement_metadata: Pick<CamtParseResult["statement_metadata"], "period" | "closing_balance">;
+}): { start_date: string; end_date: string } | undefined {
   const { period, closing_balance: closing } = loaded.statement_metadata;
   const days = [...loaded.entries.map(entry => entry.date), period.from?.slice(0, 10), period.to?.slice(0, 10), closing?.date]
     .filter((day): day is string => typeof day === "string" && ISO_DAY.test(day) && Number.isFinite(toUtcDay(day)))
