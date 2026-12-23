@@ -1391,27 +1391,39 @@ function legacySaveAutoBookingRule(input: SaveAutoBookingRuleInput, path: string
 }
 
 /**
+ * Every saved rule whose match is part of the counterparty's name. Throws
+ * AccountingRulesInvalidError when a malformed rule file could apply (its match
+ * is in the counterparty, or it names no readable match).
+ */
+export function matchingAutoBookingRules(normalizedCounterparty: string): AccountingAutoBookingRule[] {
+  const { rules, invalid } = loadAccountingRulesState();
+  const blocking = invalid.filter(entry =>
+    entry.match === undefined || normalizedCounterparty.includes(normalizeAutoBookingRuleMatch(entry.match)));
+  if (blocking.length > 0) throw new AccountingRulesInvalidError(blocking);
+  return rules.auto_booking?.counterparties?.filter((rule) =>
+    normalizedCounterparty.includes(
+      normalizeAutoBookingRuleMatch(rule.match)
+    )
+  ) ?? [];
+}
+
+/**
  * The saved rule for a counterparty: the most specific match, preferring the
- * category's rule. Throws AccountingRulesInvalidError when a malformed rule
- * file could apply (its match is in the counterparty, or it names no readable
- * match), instead of returning a less specific rule or none.
+ * category's rule. Throws AccountingRulesInvalidError as matchingAutoBookingRules
+ * does, instead of returning a less specific rule or none.
  */
 export function findAutoBookingRule(
   normalizedCounterparty: string,
   category?: z.infer<typeof transactionCategorySchema>,
 ): AccountingAutoBookingRule | undefined {
-  const { rules, invalid } = loadAccountingRulesState();
-  const blocking = invalid.filter(entry =>
-    entry.match === undefined || normalizedCounterparty.includes(normalizeAutoBookingRuleMatch(entry.match)));
-  if (blocking.length > 0) throw new AccountingRulesInvalidError(blocking);
-  const matches = rules.auto_booking?.counterparties?.filter((rule) =>
-    normalizedCounterparty.includes(
-      normalizeAutoBookingRuleMatch(rule.match)
-    )
-  );
-  if (!matches || matches.length === 0) {
-    return undefined;
-  }
+  return pickAutoBookingRule(matchingAutoBookingRules(normalizedCounterparty), category);
+}
+
+/** The most specific of `matches`, preferring the category's rule over an uncategorised one. */
+export function pickAutoBookingRule(
+  matches: readonly AccountingAutoBookingRule[],
+  category?: z.infer<typeof transactionCategorySchema>,
+): AccountingAutoBookingRule | undefined {
   // Most specific (longest normalized match) wins, deterministically, so the
   // result never depends on counterparty file/row ordering (legacy markdown row
   // order vs bundle filename order).

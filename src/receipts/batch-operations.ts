@@ -74,7 +74,7 @@ import { travelTicketPayerCheck, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROV
 import { findTicketExistingBooking, ticketBookingAdvice, ticketFileAlreadyAttachedSentence } from "./ticket-existing-booking.js";
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
-import { findReceiptAutoBookingRule, savedInputVatRate } from "./saved-supplier-rule.js";
+import { findReceiptAutoBookingRule, savedInputVatRule } from "./saved-supplier-rule.js";
 import type {
   ReceiptBatchResult,
   ReceiptBatchRunInput,
@@ -816,9 +816,12 @@ async function processSingleReceipt(
         const inputVat = reviewInputVatDeduction(bookingSuggestion, extracted, {
           matchedInvoiceDate: context.purchaseInvoices.find(invoice => invoice.id === bookingSuggestion.matched_invoice_id)?.create_date,
           fullVatRegistrationFrom: context.fullVatRegistrationFrom,
-          savedRuleVatRate: () => savedInputVatRate(extracted),
+          savedRule: () => savedInputVatRule({ ...extracted, client_name: supplierResolution.client?.name }),
         });
-        if (inputVat.note) notes.push(inputVat.note);
+        if (inputVat.note) {
+          notes.push(inputVat.note);
+          bookingSuggestion.input_vat_note = inputVat.note;
+        }
         if (inputVat.hold) signals.input_vat_deduction_unclear = true;
         // The KMS § 30 notes the single-document path shows, when there is printed VAT to deduct.
         if ((extracted.total_vat ?? 0) > 0 && (bookingSuggestion.item.reversed_vat_id ?? null) === null) {
@@ -1553,13 +1556,15 @@ function preparedBookingOf(
 function preparedBookingSnapshot(
   prepared: ReturnType<typeof prepareReceiptInvoiceItems>,
   extracted: ExtractedReceiptFields,
-  bookingSuggestion: Pick<BookingSuggestion, "suggested_liability_account_id">,
+  bookingSuggestion: Pick<BookingSuggestion, "suggested_liability_account_id" | "input_vat_note">,
   context: Pick<ReceiptProcessingContext, "isVatRegistered">,
 ): PlanData {
   if (!prepared.ok) return { held: true };
   const repairs = decimalShiftNotes(extracted);
   return stripUndefinedDeep({
     ...(repairs.length ? { ocr_decimal_shift_notes: repairs } : {}),
+    // Why the VAT is (not) deducted, when a rule or the history decided it: the guided batch shows no other row notes.
+    input_vat_note: bookingSuggestion.input_vat_note,
     // The dates the create writes (create_date = journal_date = invoice date;
     // term_days from the due date), bound and shown on the approval card.
     invoice_date: extracted.invoice_date ?? null,

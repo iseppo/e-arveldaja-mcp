@@ -473,13 +473,27 @@ describe("verified reading never turns an undeducted history into a deduction (D
     }
   });
 
+  type SavedRule = Omit<Parameters<typeof import("../accounting-rules.js").saveAutoBookingRule>[0], "match"> & { match?: string };
+  /** Real rules file and matcher; an Error stands for a file that cannot be read. */
+  const withRule = async (saved: SavedRule | SavedRule[] | Error, run: () => Promise<void>) => {
+    const rules = await import("../accounting-rules.js");
+    const spy = saved instanceof Error
+      ? vi.spyOn(rules, "matchingAutoBookingRules").mockImplementation(() => { throw saved; }) : undefined;
+    vi.stubEnv("EARVELDAJA_RULES_FILE", join(mkdtempSync(join(tmpdir(), "earv-vat-rules-")), "accounting-rules.md"));
+    rules.resetAccountingRulesCache();
+    if (!(saved instanceof Error)) for (const rule of [saved].flat()) rules.saveAutoBookingRule({ match: "NÄIDIS", purchase_article_id: 1, ...rule });
+    try { await run(); } finally {
+      spy?.mockRestore();
+      vi.unstubAllEnvs();
+      rules.resetAccountingRulesCache();
+    }
+  };
+
   it.each([
     ["-", { total_net_price: 100, vat_rate_dropdown: "24", cl_vat_articles_id: 11 }],
     ["24", { total_net_price: 100, vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
   ])("the owner's saved rule with the VAT rate %s answers the question", async (rate, expected) => {
-    const rules = await import("../accounting-rules.js");
-    const rule = vi.spyOn(rules, "findAutoBookingRule").mockReturnValue({ match: "x", vat_rate_dropdown: rate });
-    try {
+    await withRule({ vat_rate_dropdown: rate }, async () => {
       const w = world();
       undeducted(w, {});
       const costAccount = w.details[501].items[0].purchase_accounts_id;
@@ -489,19 +503,8 @@ describe("verified reading never turns an undeducted history into a deduction (D
       const created = await w.call({ mode: "create", file_path: w.path, plan_handle: ready.plan_handle, owner_answers: {} });
       expect(created.result.created_invoice_id).toBe(900);
       expect(w.create.mock.calls[0]![0].items[0]).toMatchObject({ ...expected, ...(rate === "-" ? { vat_accounts_id: costAccount } : {}) });
-    } finally {
-      rule.mockRestore();
-    }
-  });
-
-  const withRule = async (rule: Record<string, unknown> | Error, run: () => Promise<void>) => {
-    const rules = await import("../accounting-rules.js");
-    const spy = vi.spyOn(rules, "findAutoBookingRule").mockImplementation(() => {
-      if (rule instanceof Error) throw rule;
-      return { match: "x", ...rule };
     });
-    try { await run(); } finally { spy.mockRestore(); }
-  };
+  });
 
   it("an explicit rule '-' wins over a history that deducted, with a note, and create books it", async () => {
     await withRule({ vat_rate_dropdown: "-", purchase_account_id: 5999 }, async () => {
@@ -531,6 +534,41 @@ describe("verified reading never turns an undeducted history into a deduction (D
     });
   });
 
+  it("a rule '-' for a part of the name asks over a deducting history, naming the rule and the exit", async () => {
+    await withRule({ match: "Näi", vat_rate_dropdown: "-" }, async () => {
+      const blocked = await world().verify();
+      expect(blocked.holds.map((hold: { code: string }) => hold.code)).toContain("reading_input_vat_choice_required");
+      expect(blocked.plan_handle).toBeUndefined();
+      expect(blocked.input_vat_note).toContain('the saved booking rule "Näi" has the VAT rate "-"');
+      expect(blocked.next_step).toContain("with the supplier's full name in e-arveldaja as match, without a category");
+    });
+  });
+
+  it.each([undefined, "saas_subscriptions"] as const)("a rate rule for the full name wins over the shorter '-' rule (category %s) and over VAT kept on the cost account", async category => {
+    await withRule([{ match: "Näi", category, vat_rate_dropdown: "-" }, { vat_rate_dropdown: "24" }], async () => {
+      const title = "Software subscription";
+      const deducting = await world([title], undefined, title).verify();
+      expect(deducting.status).toBe("ready");
+      expect(deducting.booking_review.items[0]).toMatchObject({ vat_accounts_id: 1510, cl_vat_articles_id: 1 });
+
+      const w = world([title], undefined, title);
+      undeducted(w, { vat_accounts_id: w.details[501].items[0].purchase_accounts_id, cl_vat_articles_id: 11, vat_rate_dropdown: "24" });
+      const ready = await w.verify();
+      expect(ready.status).toBe("ready");
+      expect(ready.input_vat_note).toContain("Input VAT 24 is deducted");
+      expect(ready.booking_review.items[0]).toMatchObject({ vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 });
+    });
+  });
+
+  it("a rate rule for a part of the name leaves VAT on the cost account", async () => {
+    await withRule({ match: "Näi", vat_rate_dropdown: "24" }, async () => {
+      const w = world();
+      const costAccount = w.details[501].items[0].purchase_accounts_id;
+      undeducted(w, { vat_accounts_id: costAccount, cl_vat_articles_id: 11, vat_rate_dropdown: "24" });
+      expect((await w.verify()).booking_review.items[0]).toMatchObject({ vat_accounts_id: costAccount, cl_vat_articles_id: 11 });
+    });
+  });
+
   it("a rule '-' on a document without one VAT rate asks instead of deducting", async () => {
     const tax = await import("../estonian-tax-rules.js");
     const rates = vi.spyOn(tax, "vatRatesInForceOn").mockReturnValue([24, 24.01]);
@@ -557,27 +595,20 @@ describe("verified reading never turns an undeducted history into a deduction (D
   });
 
   it("a saved reverse-charge rule still asks", async () => {
-    const rules = await import("../accounting-rules.js");
-    const rule = vi.spyOn(rules, "findAutoBookingRule").mockReturnValue({ match: "x", vat_rate_dropdown: "-", reversed_vat_id: 1 });
-    try {
+    await withRule({ vat_rate_dropdown: "-", reversed_vat_id: 1 }, async () => {
       const w = world();
       undeducted(w, {});
       expect((await w.verify()).holds.map((hold: { code: string }) => hold.code)).toContain("reading_input_vat_choice_required");
-    } finally {
-      rule.mockRestore();
-    }
+    });
   });
 
   it("an unreadable rules file still asks", async () => {
     const rules = await import("../accounting-rules.js");
-    const rule = vi.spyOn(rules, "findAutoBookingRule").mockImplementation(() => { throw new rules.AccountingRulesInvalidError([]); });
-    try {
+    await withRule(new rules.AccountingRulesInvalidError([]), async () => {
       const w = world();
       undeducted(w, {});
       expect((await w.verify()).holds.map((hold: { code: string }) => hold.code)).toContain("reading_input_vat_choice_required");
-    } finally {
-      rule.mockRestore();
-    }
+    });
   });
 
   it("follows a history that booked the VAT on the cost account, and deducts after a history from before the company's registration", async () => {
