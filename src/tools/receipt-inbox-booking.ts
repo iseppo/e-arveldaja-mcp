@@ -26,6 +26,7 @@ import { isInvalidatedPurchaseInvoice } from "../purchase-invoice-status.js";
 import type { CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { type ApiContext, tagNotes } from "./crud/shared.js";
 import { applyPurchaseVatDefaults, normalizeVatRate } from "./purchase-vat-defaults.js";
+import { withoutUndeductedVatFields } from "../input-vat-history.js";
 import type { BookingSuggestion, ExtractedReceiptFields, InvoiceSummaryForMatching } from "./receipt-extraction.js";
 import { computeTermDays } from "../receipts/term-days.js";
 import { amountConsistencyIssues, extractOrderReferences, extractPaymentReferences, snapVatRate } from "./receipt-extraction.js";
@@ -300,8 +301,11 @@ function prepareMixedVatRateItems(
   }
   // Non-taxed lines first, the rated line last: the VAT residue lands on the last row.
   const ordered = [...mixedVatRates.lines].sort((a, b) => (a.rate === null ? 0 : 1) - (b.rate === null ? 0 : 1));
+  // The non-taxed line has no VAT to leave in the cost: it keeps the ordinary untaxed row.
+  const untaxedSuggestion = bookingSuggestion.item.vat_accounts_id != null && bookingSuggestion.item.vat_accounts_id === bookingSuggestion.item.purchase_accounts_id
+    ? { ...bookingSuggestion, item: withoutUndeductedVatFields(bookingSuggestion.item) } : bookingSuggestion;
   const items = ordered.map(line => buildSyntheticItem(
-    bookingSuggestion, description, line.net, context.purchaseArticlesWithVat, true, line.rate === null ? "-" : String(line.rate),
+    line.rate === null ? untaxedSuggestion : bookingSuggestion, description, line.net, context.purchaseArticlesWithVat, true, line.rate === null ? "-" : String(line.rate),
   ));
   // Q14: the non-taxed line stays rate "-" (no input VAT) after the VAT defaults.
   if (ordered.some((line, index) => line.rate === null && normalizeVatRate(items[index]!.vat_rate_dropdown) !== "-")) {

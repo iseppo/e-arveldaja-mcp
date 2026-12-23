@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pastInputVat } from "../input-vat-history.js";
 import { readFile, readdir, realpath, stat } from "fs/promises";
 import { getAllowedRoots, resolveFilePath, validateFilePath } from "../file-validation.js";
 import { parseDocument } from "../document-parser.js";
@@ -5152,7 +5153,7 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
 
   async function run(
     items: HistoryItem[] | undefined,
-    options: { ruleRate?: string; historyDate?: string; registeredFrom?: string; vat?: number } = {},
+    options: { ruleRate?: string; historyDate?: string; registeredFrom?: string; vat?: number; olderItems?: HistoryItem[][]; mixed?: boolean; costDimension?: number; ruleReverseCharge?: boolean; ruleWithoutRate?: boolean; ruleAccount?: number } = {},
   ) {
     const actual = await vi.importActual<typeof import("../tools/receipt-extraction.js")>("../tools/receipt-extraction.js");
     const fallback = await vi.importActual<typeof import("../invoice-extraction-fallback.js")>("../invoice-extraction-fallback.js");
@@ -5162,23 +5163,27 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
     vi.mocked(extractReceiptFieldsFromText).mockReturnValue({
       supplier_name: "Supplier OÜ", supplier_vat_no: "EE100000010", invoice_number: "INV-1", invoice_date: "2026-03-20", due_date: "2026-03-20",
       total_net: 100, total_vat: vat, total_gross: 100 + vat, currency: "EUR", description: "Lõunasöök restoranis", raw_text: "Lõunasöök restoranis",
+      ...(options.mixed ? { total_net: 110, total_gross: 134, mixed_vat_rates: { proven: true, lines: [{ rate: null, net: 10 }, { rate: 24, net: 100 }] } } : {}),
     });
     const { api, spies } = makeApi();
     const typedApi: ApiContext = api;
     if (items) {
-      const previous = {
-        id: 2, clients_id: 7, client_name: "Supplier OU", number: "H-2", create_date: options.historyDate ?? "2026-02-20",
-        journal_date: options.historyDate ?? "2026-02-20", term_days: 0, status: "CONFIRMED", cl_currencies_id: "EUR", items,
-      };
-      vi.mocked(typedApi.purchaseInvoices.listAll).mockResolvedValue([previous as never]);
+      const invoices = [items, ...(options.olderItems ?? [])].map((rows, index) => {
+        const date = index === 0 ? options.historyDate ?? "2026-02-20" : `2026-01-${20 - index}`;
+        return { id: 2 + index, clients_id: 7, client_name: "Supplier OU", number: `H-${2 + index}`, create_date: date,
+          journal_date: date, term_days: 0, status: "CONFIRMED", cl_currencies_id: "EUR", items: rows };
+      });
+      vi.mocked(typedApi.purchaseInvoices.listAll).mockResolvedValue(invoices as never);
       const get = typedApi.purchaseInvoices.get;
-      typedApi.purchaseInvoices.get = async (id, ...args) => id === 2 ? previous as never : get(id, ...args);
+      typedApi.purchaseInvoices.get = async (id, ...args) => (invoices.find(invoice => invoice.id === id) as never) ?? get(id, ...args);
     }
     vi.mocked(typedApi.readonly.getPurchaseArticles).mockResolvedValue([
       { id: 501, name_est: "Esinduskulud", name_eng: "Hosting", accounts_id: 5230, level: 1, cl_account_groups: [] },
     ]);
-    const rule = vi.spyOn(accountingRules, "findAutoBookingRule").mockReturnValue(options.ruleRate === undefined ? undefined
-      : { match: "supplier", purchase_article_id: 501, purchase_account_id: 5230, vat_rate_dropdown: options.ruleRate });
+    const rule = vi.spyOn(accountingRules, "findAutoBookingRule").mockReturnValue(options.ruleRate === undefined && !options.ruleWithoutRate ? undefined
+      : { match: "supplier", purchase_article_id: 501, purchase_account_id: options.ruleAccount ?? 5230, ...(options.ruleRate !== undefined ? { vat_rate_dropdown: options.ruleRate } : {}),
+        ...(options.ruleReverseCharge ? { reversed_vat_id: 1 } : {}),
+        ...(options.costDimension !== undefined ? { purchase_account_dimensions_id: options.costDimension } : {}) });
     const status = await import("../company-vat-status.js");
     const resolved = await status.resolveCompanyVatStatus(typedApi);
     const vatStatus = vi.spyOn(status, "resolveCompanyVatStatus")
@@ -5197,7 +5202,8 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
         statuses.push(executed.value.results[0]!.status);
       }
       const preview = dry.value.results[0]!;
-      return { preview, statuses, spies, notes: preview.notes.join("\n"), bodies: spies.createAndSetTotals.mock.calls.map(call => call[0].items[0]) };
+      return { preview, statuses, spies, notes: preview.notes.join("\n"), bodies: spies.createAndSetTotals.mock.calls.map(call => call[0].items[0]),
+        rows: spies.createAndSetTotals.mock.calls[0]?.[0].items };
     } finally {
       rule.mockRestore();
       vatStatus.mockRestore();
@@ -5205,20 +5211,97 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
   }
 
   const deductedRow = { ...cost, total_net_price: 100, vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 };
+  const costRow = { ...deductedRow, vat_accounts_id: 5230, cl_vat_articles_id: 11 };
+
+  it.each<[string, HistoryItem[] | undefined, string?]>([
+    ["history rate '-'", [noVat]],
+    ["no history", undefined],
+    ["a '-' history from before the company's VAT registration", [noVat], "2026-03-01"],
+    ["a '-' bill among bills that deducted VAT", [noVat]],
+  ])("the owner's saved rule '-' (never deduct) books the VAT on the cost account, %s", async (name, items, registeredFrom) => {
+    const outcome = await run(items, { ruleRate: "-", registeredFrom, ...(name.includes("among") ? { olderItems: [[deductedRow]] } : {}) });
+    expect(outcome.preview.llm_fallback?.confidence_signals ?? []).not.toContain("input_vat_deduction_unclear");
+    expect(outcome.notes).toContain('booked on the cost account without a deduction, because the saved booking rule for this supplier has the VAT rate "-"');
+    expect(outcome.statuses[0]).toBe("created");
+    expect(outcome.bodies[0]).toMatchObject({ total_net_price: 100, vat_rate_dropdown: "24", purchase_accounts_id: 5230, vat_accounts_id: 5230, cl_vat_articles_id: 11 });
+    // What the batch wrote settles the next bill without a rule.
+    expect(pastInputVat(outcome.bodies[0]!, outcome.rows!)).toBe("vat_on_cost_account");
+  });
+
+  const overrides = "differs from the supplier's earlier purchase invoice 2: only its VAT treatment is overridden";
+
+  it("an explicit rule '-' wins over a history that deducted, for the VAT only: account and dimension stay the history's", async () => {
+    const outcome = await run([{ ...deductedRow, purchase_accounts_dimensions_id: 88 }], { ruleRate: "-", ruleAccount: 5510, costDimension: 77 });
+    expect(outcome.notes).toContain(overrides);
+    expect(outcome.preview.booking_suggestion).toMatchObject({ source: "supplier_history", matched_invoice_id: 2 });
+    expect(outcome.statuses[0]).toBe("created");
+    expect(outcome.bodies[0]).toMatchObject({ total_net_price: 100, vat_rate_dropdown: "24", purchase_accounts_id: 5230, purchase_accounts_dimensions_id: 88,
+      vat_accounts_id: 5230, vat_accounts_dimensions_id: 88, cl_vat_articles_id: 11 });
+  });
+
+  it.each<[string, HistoryItem[], Parameters<typeof run>[1], Record<string, unknown>]>([
+    ["a rule that states no VAT rate", [deductedRow], { ruleWithoutRate: true }, { vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+    ["a reverse-charge rule saved with '-'", [deductedRow], { ruleRate: "-", ruleReverseCharge: true }, { vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+    ["a rule with a rate", [deductedRow], { ruleRate: "9" }, { vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+    ["a rule '-' and a bill without VAT", [deductedRow], { ruleRate: "-", vat: 0 }, { total_net_price: 100, vat_rate_dropdown: "-", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+  ])("%s leaves a deducting history in charge", async (_name, items, options, expected) => {
+    const outcome = await run(items, options);
+    expect(outcome.notes).not.toContain("saved booking rule");
+    expect(outcome.statuses[0]).toBe("created");
+    expect(outcome.bodies[0]).toMatchObject(expected);
+  });
+
+  it.each(["-", "24"])("a saved reverse-charge rule (rate %s) is no answer about deducting printed VAT: still held", async ruleRate => {
+    const outcome = await run([noVat], { ruleRate, ruleReverseCharge: true });
+    expect(outcome.preview.llm_fallback?.confidence_signals).toContain("input_vat_deduction_unclear");
+    expect(outcome.statuses).toEqual(["needs_review", "needs_review"]);
+    expect(outcome.spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it("the rule '-' puts the VAT on the cost account's dimension too", async () => {
+    const outcome = await run(undefined, { ruleRate: "-", costDimension: 77 });
+    expect(outcome.bodies[0]).toMatchObject({ purchase_accounts_dimensions_id: 77, vat_accounts_id: 5230, vat_accounts_dimensions_id: 77 });
+  });
+
+  it("a mixed-rate bill under a rule '-': the untaxed line stays untaxed, the rated line keeps its VAT in the cost, and the next bill follows", async () => {
+    const outcome = await run([noVat], { ruleRate: "-", mixed: true });
+    expect(outcome.statuses[0]).toBe("created");
+    expect(outcome.rows).toHaveLength(2);
+    expect(outcome.rows![0]).toMatchObject({ total_net_price: 10, vat_rate_dropdown: "-", vat_accounts_id: 1510 });
+    expect(outcome.rows![1]).toMatchObject({ total_net_price: 100, vat_rate_dropdown: "24", vat_accounts_id: 5230, cl_vat_articles_id: 11 });
+    const next = await run(outcome.rows as unknown as HistoryItem[], { mixed: true });
+    expect(next.statuses[0]).toBe("created");
+    expect(next.rows![1]).toMatchObject({ vat_accounts_id: 5230, cl_vat_articles_id: 11 });
+  });
+
+  it("one bill without VAT does not hold the next when the bill before it deducted VAT on the same account", async () => {
+    const outcome = await run([noVat], { olderItems: [[deductedRow]] });
+    expect(outcome.notes).toContain("Input VAT 24 is deducted, as on the supplier's purchase invoice 3");
+    expect(outcome.statuses[0]).toBe("created");
+    expect(outcome.bodies[0]).toMatchObject({ vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 });
+  });
+
+  it("a deduction on another cost account does not settle it", async () => {
+    const outcome = await run([noVat], { olderItems: [[{ ...deductedRow, purchase_accounts_id: 5510 }]] });
+    expect(outcome.preview.llm_fallback?.confidence_signals).toContain("input_vat_deduction_unclear");
+  });
 
   it.each([
     ["history rate '-'", [noVat], undefined, "does not show whether that bill had VAT"],
-    ["history rate '-' and a saved rule '-'", [noVat], "-", "does not show whether that bill had VAT"],
     ["VAT account = cost account without the full form", [{ ...deductedRow, vat_accounts_id: 5230 }], undefined, "does not show whether that bill had VAT"],
-    ["a saved rule '-' without history", undefined, "-", "saved booking rule"],
     ["a bill booked in halves", [deductedRow, { ...noVat, total_net_price: 124 }], undefined, "deducted only half"],
+    ["two bills in a row without VAT", [noVat], undefined, "does not show whether that bill had VAT", [[noVat], [deductedRow]]],
+    ["the bill before it booked in halves", [noVat], undefined, "does not show whether that bill had VAT", [[deductedRow, costRow]]],
+    ["a bill booked in halves, the other half's VAT on the cost account", [deductedRow, costRow], undefined, "deducted only half"],
+    ["the same halves, cost half first", [costRow, deductedRow], undefined, "deducted only half"],
+    ["a bill booked in halves, with a '-' rule", [deductedRow, costRow], "-", "deducted only half"],
     ["a bill booked in halves, with a rate rule", [deductedRow, { ...noVat, total_net_price: 124 }], "24", "deducted only half"],
-  ])("%s: held in every mode with zero writes, both treatments named", async (_name, items, ruleRate, reason) => {
-    const outcome = await run(items, { ruleRate });
+  ] as Array<[string, HistoryItem[], string | undefined, string, HistoryItem[][]?]>)("%s: held in every mode with zero writes, both treatments named", async (_name, items, ruleRate, reason, olderItems) => {
+    const outcome = await run(items, { ruleRate, olderItems });
     expect(outcome.preview.status).toBe("needs_review");
     expect(outcome.preview.llm_fallback?.confidence_signals).toContain("input_vat_deduction_unclear");
     expect(outcome.notes).toContain(reason);
-    expect(outcome.notes).toContain('book the gross 124 as cost with VAT rate "-"');
+    expect(outcome.notes).toContain("book net 100 at the document's VAT rate, with the VAT account and dimension equal to the cost account and dimension and VAT article 11");
     expect(outcome.notes).toContain("book net 100 and deduct VAT 24");
     expect(outcome.statuses).toEqual(["needs_review", "needs_review"]);
     expect(outcome.spies.createAndSetTotals).not.toHaveBeenCalled();
