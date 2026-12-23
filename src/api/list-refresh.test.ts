@@ -15,6 +15,12 @@ const BANK = 100;
 const OTHER_BANK = 101;
 const EXPENSE = 4000;
 const MINUTE = 60_000;
+/**
+ * GETs of a report's full walk of `/journals` (4 pages) and `/transactions` (3): it reads the
+ * last page before the others and page 1 after them, to prove that no row moved meanwhile.
+ */
+const WALK = 4 + 2;
+const ROWS_WALK = 3 + 2;
 type Params = { page?: number; modified_since?: string };
 type Get = (path: string, params?: Params) => Promise<unknown>;
 type Rows = PaginatedResponse<{ id: number }>;
@@ -139,16 +145,16 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
     expect(await after(() => elsewhere.delete(`/journals/${id}`))).toEqual([2, 2]);
     const known = ledger.seeded.journals.at(-1)!;
     await elsewhere.patch(`/journals/${known}/invalidate`, {});
-    // 1 modified page, the last page, then all 4.
-    expect(await after(() => elsewhere.delete(`/journals/${known}`))).toEqual([2 + 4, 2]);
+    // 1 modified page, the last page, then the walk.
+    expect(await after(() => elsewhere.delete(`/journals/${known}`))).toEqual([2 + WALK, 2]);
     expect(await after(async () => { row = await post("/transactions", { ...bankRow(), clients_id: ledger.companyClientId }); })).toEqual([2, 2]);
     expect(await after(() => elsewhere.patch(`/transactions/${row}`, { description: "Muudetud" }))).toEqual([2, 2]);
     const booking = [{ related_table: "accounts", related_id: EXPENSE, amount: 7 }];
     expect(await after(() => elsewhere.patch(`/transactions/${row}/register`, booking))).toEqual([2, 2]);
     // Invalidating a bank row deletes its journal.
     const [booked] = ledger.seeded.rows;
-    expect(await after(() => elsewhere.patch(`/transactions/${booked}/invalidate`, {}))).toEqual([2 + 4, 2]);
-    expect(await after(() => elsewhere.delete(`/transactions/${booked}`))).toEqual([2, 2 + 3]);
+    expect(await after(() => elsewhere.patch(`/transactions/${booked}/invalidate`, {}))).toEqual([2 + WALK, 2]);
+    expect(await after(() => elsewhere.delete(`/transactions/${booked}`))).toEqual([2, 2 + ROWS_WALK]);
   });
 
   it("notices a deletion that a creation makes up for in the row count", async () => {
@@ -157,17 +163,16 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
     await elsewhere.patch(`/journals/${oldest}/invalidate`, {});
     await elsewhere.delete(`/journals/${oldest}`);
     await elsewhere.post("/journals", journal("Asemel"));
-    expect(await report()).toBe(2 + 4);
+    expect(await report()).toBe(2 + WALK);
   });
 
   it.each([
     ["unchanged at 400", 150, 0, 0, 3],
     ["399 to 400", 149, 1, 0, 3],
     ["400 to 401", 150, 1, 0, 2],
-    // The empty extra page alone cannot tell 400 rows from 399: fetchPage reads page 4 as well.
-    ["400 to 399", 150, 0, 1, 3 + 4],
+    ["400 to 399", 150, 0, 1, 2 + WALK],
     // The full walk of exactly 400 rows reads pages 1-4 twice around the empty page 5.
-    ["401 to 400", 151, 0, 1, 3 + 9],
+    ["401 to 400", 151, 0, 1, 3 + 9 + 2],
   ])("counts rows at a multiple of 100: %s", async (_name, manual, created, deleted, expected) => {
     const { ledger, elsewhere, report } = await walked({ manual });
     for (let index = 0; index < created; index++) await elsewhere.post("/journals", journal("Uus"));
@@ -185,7 +190,7 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
     const changed = await walked();
     for (const row of changed.ledger.journals.values()) row.title = "Kõik muudetud";
     // One modified_since page announces 4, then the walk.
-    expect(await changed.report()).toBe(1 + 4);
+    expect(await changed.report()).toBe(1 + WALK);
   });
 
   it("does not pass off a list that changed during the refresh, nor cache one over an own write", async () => {
@@ -217,9 +222,9 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
     await first.truth("/journals");
     await second.settle();
     first.ledger.now = second.ledger.now;
-    expect(await first.report()).toBe(4);
+    expect(await first.report()).toBe(WALK);
     // Nothing of the first one's walk serves the second.
-    expect(await second.report()).toBe(4);
+    expect(await second.report()).toBe(WALK);
     first.later(3);
     second.ledger.now = first.ledger.now;
     expect(await first.report()).toBe(2);
@@ -232,7 +237,7 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
       expect(await report()).toBe(2);
       later(8);
     }
-    expect(await report()).toBe(4);
+    expect(await report()).toBe(WALK);
     later(3);
     expect(await report()).toBe(2);
   });
@@ -240,11 +245,11 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
   it("drops the base on clear_cache and on a connection switch", async () => {
     const { ledger, client, report } = await walked();
     clearRuntimeCaches();
-    expect(await report()).toBe(4);
+    expect(await report()).toBe(WALK);
     client.cacheNamespace = "connection:3";
     await report();
     clearConnectionCaches(3);
-    expect(await report()).toBe(4);
+    expect(await report()).toBe(WALK);
     expect(ledger.writeCount()).toBe(0);
   });
 
@@ -264,7 +269,7 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
         vi.setSystemTime(Date.now() - 60 * MINUTE);
         ledger.now += 40 * MINUTE;
         cache.invalidate(`${ledger.client.cacheNamespace}:/journals`);
-        expect(await report(), `${hours} h off, set back`).toBe(1 + 4);
+        expect(await report(), `${hours} h off, set back`).toBe(1 + WALK);
       }
     });
 
@@ -278,7 +283,7 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
     ])("finds a change around a clock change: %s", async (_name, walkedAt, minutes, since) => {
       const { ledger, elsewhere, gets, later, report, settle } = world({ now: Date.parse(walkedAt) - 24 * 60 * MINUTE });
       await settle();
-      expect(await report()).toBe(4);
+      expect(await report()).toBe(WALK);
       later(minutes);
       ledger.journals.get(ledger.seeded.journals[0]!)!.title = "Muudetud";
       await elsewhere.post("/journals", journal("Uus"));
@@ -315,12 +320,93 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
         tampered++;
         return tamper(answer);
       };
-      expect(await w.report(), name).toBeGreaterThanOrEqual(1 + 4);
+      expect(await w.report(), name).toBeGreaterThanOrEqual(1 + WALK);
       expect(tampered, name).toBe(1);
     }
   });
 
+  describe("a full walk becomes a base only when no row moved during it", () => {
+    it.each([
+      // [journals beyond the 250 of the bank rows, the read of the walk after which it happens, what happens]
+      ["a row of page 1 is deleted after page 2 was read", 140, 3, [5], 0],
+      ["a row of page 1 is deleted right after page 1 was read", 140, 1, [5], 0],
+      ["a row of page 1 is deleted after the first read of the last page", 140, 2, [5], 0],
+      ["a row of page 2 is deleted after page 3 was read", 140, 4, [105], 0],
+      ["a row of page 1 is deleted and another created", 140, 3, [5], 1],
+      ["a row of page 1 is deleted and another created right after page 1 was read", 140, 1, [5], 1],
+      ["a row of the last page is deleted", 140, 3, [380], 0],
+      ["a row of the last page is deleted and another created", 140, 3, [380], 1],
+      ["the last row is deleted after everything was read", 140, 5, [389], 0],
+      ["400 rows: one of page 1 is deleted and another created", 150, 3, [5], 1],
+      ["400 rows: one of page 1 is deleted and another created right after page 1 was read", 150, 1, [5], 1],
+      ["401 rows: one of page 1 is deleted", 151, 3, [5], 0],
+    ])("%s", async (_name, manual, afterRead, deleted, created) => {
+      const w = world({ manual });
+      await w.settle();
+      const ids = (await w.truth("/journals") as Array<{ id: number }>).map(row => row.id);
+      const recorded = w.client.get;
+      let reads = 0;
+      w.client.get = async (path, params) => {
+        const answer = await recorded(path, params);
+        if (++reads === afterRead) {
+          for (const index of deleted) w.ledger.journals.get(ids[index]!)!.is_deleted = true;
+          for (let index = 0; index < created; index++) await w.elsewhere.post("/journals", journal("Uus"));
+        }
+        return answer;
+      };
+      await w.ledger.api.journals.listAll({ reportOnly: true });
+      w.client.get = recorded;
+      w.later(3);
+      // `report` compares with the server's list.
+      await w.report();
+    });
+  });
+
+  it("compares the last full page when the row count is a multiple of 100", async () => {
+    const w = await walked({ manual: 150 });
+    const recorded = w.client.get;
+    w.client.get = async (path, params) => {
+      const answer = await recorded(path, params) as Rows;
+      // As if the change were missing from the modified rows.
+      if (params?.modified_since) answer.items = [];
+      return answer;
+    };
+    w.ledger.journals.get(w.ledger.seeded.journals.at(-1)!)!.title = "Muudetud";
+    expect(await w.report()).toBeGreaterThan(3);
+  });
+
+  it("keeps no base of a walk that an own write or an invalidation overtook", async () => {
+    for (const overtake of [
+      (w: ReturnType<typeof world>) => w.ledger.api.journals.uploadDocument(w.ledger.seeded.journals.at(-1)!, "a.pdf", "YWJj"),
+      async (w: ReturnType<typeof world>) => w.ledger.api.journals.invalidateListCache(),
+    ]) {
+      const w = world();
+      await w.settle();
+      const recorded = w.client.get;
+      let overtaken = false;
+      w.client.get = async (path, params) => {
+        const answer = await recorded(path, params);
+        if (!overtaken && path === "/journals" && params?.page === 2) {
+          overtaken = true;
+          await overtake(w);
+        }
+        return answer;
+      };
+      await w.ledger.api.journals.listAll({ reportOnly: true });
+      expect(overtaken).toBe(true);
+      w.later(3);
+      expect(await w.report()).toBe(WALK);
+    }
+  });
+
   it("hands out copies: a caller's edit does not reach a later report", async () => {
+    const first = world();
+    await first.settle();
+    const walkedRows = await first.ledger.api.journals.listAll({ reportOnly: true });
+    walkedRows[0]!.title = "Muudetud mälus";
+    first.later(3);
+    expect(await first.report()).toBe(2);
+
     const { ledger, later, report } = await walked();
     const rows = await ledger.api.journals.listAll({ reportOnly: true });
     rows[0]!.title = "Muudetud mälus";
@@ -349,7 +435,7 @@ describe("reads that a write relies on walk every page", () => {
     later(3);
     expect(await pages("/journals", () => journals.listAllWithPostings(undefined, { fresh: true, reportOnly: true }))).toBe(4);
     journals.invalidateListCache();
-    expect(await report()).toBe(4);
+    expect(await report()).toBe(WALK);
     journals.invalidateListCache({ forPreview: true });
     expect(await report()).toBe(2);
     journals.invalidateListCache({ forPreview: true });
@@ -362,7 +448,7 @@ describe("reads that a write relies on walk every page", () => {
   it("an own write keeps a base only when its effect on that list is known", async () => {
     const { ledger, later, report } = await walked();
     const { clients, journals, transactions, purchaseInvoices } = ledger.api;
-    /** GETs of [/journals, /transactions] by the reports after an own write: 4 and 3 are full walks. */
+    /** GETs of [/journals, /transactions] by the reports after an own write. */
     const after = async (write: () => Promise<unknown>) => {
       await write();
       const counts = [await report("/journals"), await report("/transactions")];
@@ -374,20 +460,20 @@ describe("reads that a write relies on walk every page", () => {
     expect(await after(async () => { id = (await journals.create(journal("Uus"))).created_object_id!; })).toEqual([2, 2]);
     expect(await after(() => journals.confirm(id))).toEqual([2, 2]);
     expect(await after(() => journals.invalidate(id))).toEqual([2, 2]);
-    expect(await after(() => journals.update(id, { title: "Teine" }))).toEqual([4, 3]);
-    expect(await after(() => journals.uploadDocument(id, "a.pdf", "YWJj"))).toEqual([4, 3]);
-    expect(await after(() => journals.delete(id))).toEqual([4, 2]);
+    expect(await after(() => journals.update(id, { title: "Teine" }))).toEqual([WALK, ROWS_WALK]);
+    expect(await after(() => journals.uploadDocument(id, "a.pdf", "YWJj"))).toEqual([WALK, ROWS_WALK]);
+    expect(await after(() => journals.delete(id))).toEqual([WALK, 2]);
     expect(await after(async () => {
       row = (await transactions.create({ ...bankRow(), clients_id: ledger.companyClientId } as never)).created_object_id!;
     })).toEqual([2, 2]);
     expect(await after(() => transactions.confirm(row, [{ related_table: "accounts", related_id: EXPENSE, amount: 7 }]))).toEqual([2, 2]);
-    expect(await after(() => transactions.invalidate(row))).toEqual([4, 2]);
-    expect(await after(() => transactions.delete(row))).toEqual([2, 3]);
+    expect(await after(() => transactions.invalidate(row))).toEqual([WALK, 2]);
+    expect(await after(() => transactions.delete(row))).toEqual([2, ROWS_WALK]);
     expect(await after(() => clients.create({ name: "Uus klient", is_physical_entity: true, cl_code_country: "EST" } as never))).toEqual([2, 2]);
-    expect(await after(() => clients.update(ledger.companyClientId, { name: "Uus nimi" }))).toEqual([4, 3]);
+    expect(await after(() => clients.update(ledger.companyClientId, { name: "Uus nimi" }))).toEqual([WALK, ROWS_WALK]);
     // A lost answer: the write may still arrive.
     ledger.faults.push({ method: "POST", path: "/journals", status: "timeout" });
-    expect(await after(() => journals.create(journal("Kadunud")).catch(() => undefined))).toEqual([4, 3]);
+    expect(await after(() => journals.create(journal("Kadunud")).catch(() => undefined))).toEqual([WALK, ROWS_WALK]);
     ledger.faults.push({ method: "PATCH", path: "/purchase_invoices/1/register", status: "timeout" });
     expect(await after(() => purchaseInvoices.invalidate(1).catch(() => undefined))).toEqual([2, 2]); // refused with 409: nothing was written
   });
@@ -404,11 +490,11 @@ describe("GET counts", () => {
       await run();
       return { journals: w.listGets("/journals"), transactions: w.listGets("/transactions") };
     };
-    expect(await count(() => computeTrialBalanceReport(api))).toEqual({ journals: 4, transactions: 0 });
+    expect(await count(() => computeTrialBalanceReport(api))).toEqual({ journals: WALK, transactions: 0 });
     w.later(3);
     expect(await count(() => computeTrialBalanceReport(api))).toEqual({ journals: 2, transactions: 0 });
     const input = { minConfidence: 90, blockOnDuplicate: false, transactionIds: undefined };
-    expect(await count(() => prepareExactConfirm(api, context, input))).toMatchObject({ transactions: 3 });
+    expect(await count(() => prepareExactConfirm(api, context, input))).toMatchObject({ transactions: ROWS_WALK });
     let planHandle = "";
     expect(await count(async () => { ({ planHandle } = await prepareExactConfirm(api, context, input)); })).toMatchObject({ transactions: 2 });
     expect(await count(() => executeExactConfirm(api, context, { ...input, planHandle }))).toMatchObject({ transactions: 3 });

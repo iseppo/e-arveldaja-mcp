@@ -59,11 +59,14 @@ const KEPT_AFTER_OWN_WRITE: Readonly<Record<string, readonly string[]>> = {
 
 const baseKey = (namespace: string, path: string) => `${namespace}:list-base:${path}`;
 
-/** Keep a completed full walk, unless a cache invalidation (a write) happened since `generation`. */
+/** Whether a full walk of this many pages may become a base. */
+export const canKeepListBase = (path: string, pages: number) => LISTS.includes(path) && pages >= LIST_BASE_MIN_PAGES;
+
+/** Keep a full walk proven complete, unless a cache invalidation (a write) happened since `generation`. */
 export function rememberListBase<T>(
   namespace: string, path: string, rows: readonly T[], pages: number, walkedAt: number | undefined, generation: number,
 ): void {
-  if (!LISTS.includes(path) || pages < LIST_BASE_MIN_PAGES || walkedAt === undefined) return;
+  if (!canKeepListBase(path, pages) || walkedAt === undefined) return;
   // Copied here and in listBase: callers share the row objects of a read.
   cache.setIfSameGeneration(baseKey(namespace, path), { rows: structuredClone(rows), pages, walkedAt }, generation, LIST_BASE_MAX_AGE_MS / 1000);
 }

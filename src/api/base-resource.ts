@@ -5,7 +5,7 @@ import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
 import { cache } from "./resource-cache.js";
 import { log } from "../logger.js";
 import { reportProgress } from "../progress.js";
-import { dropListBase, isListBaseCurrent, listBase, modifiedSince, rememberListBase } from "./list-base.js";
+import { canKeepListBase, dropListBase, isListBaseCurrent, listBase, modifiedSince, rememberListBase } from "./list-base.js";
 import { resourceWriter, rikReader, type RikReader } from "./rik-write.js";
 import { shareRead } from "./shared-read.js";
 
@@ -38,6 +38,8 @@ function sortedListParams(params?: ListParams): string {
 }
 
 interface StitchedList<T> { items: T[]; pages: number }
+
+const rowIds = (rows: readonly unknown[]) => rows.map(row => (row as { id?: unknown }).id);
 
 const isPast = (deadline: number) => Date.now() > deadline;
 
@@ -215,7 +217,8 @@ export class BaseResource<T> {
    * a cached result is reused only while it fits the caller's caps.
    *
    * `reportOnly`: the caller only reports or previews. Its unfiltered read may
-   * then be refreshed from the last full walk (`refreshList`). A read that a
+   * then be refreshed from its last full walk (`refreshList`); a full walk for
+   * it reads two pages again to prove itself a base for that. A read that a
    * write relies on never sets it, and never gets a refreshed list: those are
    * cached under a key of their own.
    */
@@ -230,14 +233,16 @@ export class BaseResource<T> {
     const stitched = cache.get<StitchedList<T>>(stitchedKey);
     if (fits(stitched)) return [...stitched.items];
     const deadline = Date.now() + 300_000;
-    if (reportOnly && filterKey === "") {
+    const forBase = reportOnly === true && filterKey === "";
+    if (forBase) {
       const refreshedKey = this.cacheKey(`${this.basePath}:refreshed`);
       const refreshed = cache.get<StitchedList<T>>(refreshedKey)
         ?? await this.shareRead(refreshedKey, () => this.refreshList(refreshedKey, deadline));
       if (fits(refreshed)) return [...refreshed.items];
     }
     // The caps are part of the key: they decide whether the walk succeeds.
-    const items = await this.shareRead(`${stitchedKey}|${maxPages}|${maxItems}`, () => this.walkAll(filters, maxPages, maxItems, stitchedKey, deadline));
+    const items = await this.shareRead(`${stitchedKey}|${maxPages}|${maxItems}|${forBase}`,
+      () => this.walkAll(filters, maxPages, maxItems, stitchedKey, deadline, forBase));
     return [...items];
   }
 
@@ -273,11 +278,14 @@ export class BaseResource<T> {
         rows.set(row.id, row);
       }
       // A deleted row is not among the modified ones; only the row count shows it. At an exact
-      // multiple of the page size this asks for RIK's empty extra page, which fetchPage verifies.
+      // multiple of the page size the last page is RIK's empty extra one: compare the page before it.
       const lastPage = Math.floor(rows.size / LIST_PAGE_SIZE) + 1;
-      const last = await this.fetchPage({ page: lastPage }, lastPage, undefined, undefined, [], deadline);
-      if (last.total_pages !== lastPage || (lastPage - 1) * LIST_PAGE_SIZE + last.items.length !== rows.size ||
+      const lastFull = rows.size % LIST_PAGE_SIZE === 0;
+      const page = lastFull ? lastPage - 1 : lastPage;
+      const last = await this.fetchPage({ page }, page, undefined, undefined, [], deadline);
+      if (last.total_pages !== lastPage || (page - 1) * LIST_PAGE_SIZE + last.items.length !== rows.size ||
         !last.items.every(row => isDeepStrictEqual(rows.get((row as { id?: unknown }).id), row))) return undefined;
+      if (lastFull && (await this.readPageIds(lastPage))?.length !== 0) return undefined;
       const refreshed = { items: [...rows.values()], pages: lastPage };
       cache.setIfSameGeneration(refreshedKey, refreshed, gen, 120);
       return refreshed;
@@ -287,22 +295,31 @@ export class BaseResource<T> {
     }
   }
 
+  /** The row ids of a page as it is now; undefined when it cannot be read. */
+  private async readPageIds(page: number): Promise<unknown[] | undefined> {
+    try {
+      return rowIds((await this.client.get<PaginatedResponse<T>>(this.basePath, { page })).items);
+    } catch {
+      return undefined;
+    }
+  }
+
   private async walkAll(
-    params: Omit<ListParams, "page">, maxPages: number, maxItems: number, stitchedKey: string, deadline: number,
+    params: Omit<ListParams, "page">, maxPages: number, maxItems: number, stitchedKey: string, deadline: number, forBase: boolean,
   ): Promise<T[]> {
     try {
-      return await this.walkPages(params, maxPages, maxItems, stitchedKey, deadline);
+      return await this.walkPages(params, maxPages, maxItems, stitchedKey, deadline, forBase);
     } catch (error) {
       // The first walk has already invalidated its pages. Start at page one
       // once, sharing the deadline. Never accept a second unstable snapshot.
       if (!(error instanceof UnstablePageError)) throw error;
-      return this.walkPages(params, maxPages, maxItems, stitchedKey, deadline);
+      return this.walkPages(params, maxPages, maxItems, stitchedKey, deadline, forBase);
     }
   }
 
   private async walkPages(
     params: Omit<ListParams, "page">, maxPages: number, maxItems: number,
-    stitchedKey: string, deadline: number,
+    stitchedKey: string, deadline: number, forBase: boolean,
   ): Promise<T[]> {
     const gen = cache.generation;
     const allItems: T[] = [];
@@ -312,6 +329,7 @@ export class BaseResource<T> {
     let pinnedTotalPages: number | undefined;
     const observed: PaginatedResponse<T>[] = [];
     let pinnedTotalItems: number | undefined;
+    let lastIdsAtStart: unknown[] | undefined;
 
     try {
       do {
@@ -340,6 +358,7 @@ export class BaseResource<T> {
           );
         }
         totalPages = response.total_pages;
+        if (forBase && page === 1 && canKeepListBase(this.basePath, totalPages)) lastIdsAtStart = await this.readPageIds(totalPages);
         if (totalPages > 1 && page === 1) {
           log("info", `${this.basePath}: fetching ${totalPages} pages...`);
         }
@@ -356,7 +375,12 @@ export class BaseResource<T> {
     }
 
     cache.setIfSameGeneration(stitchedKey, { items: [...allItems], pages: totalPages }, gen, 120);
-    if (sortedListParams(params) === "") {
+    // A row deleted elsewhere during the walk moves the later ones up a place: the walk can keep the
+    // deleted row and miss another, with the right count. A deletion after the first read of the last
+    // page changes that page, an earlier one on page 1 changes page 1, and an earlier one on any other
+    // page came before that page was read. If either page changed, the walk is no base.
+    if (lastIdsAtStart && isDeepStrictEqual(lastIdsAtStart, rowIds(observed.at(-1)!.items)) &&
+      isDeepStrictEqual(await this.readPageIds(1), rowIds(observed[0]!.items))) {
       rememberListBase(this.client.cacheNamespace, this.basePath, allItems, totalPages, answerTime(observed[0]), gen);
     }
     return allItems;

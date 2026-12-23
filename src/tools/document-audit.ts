@@ -47,8 +47,9 @@ export async function computeMissingDocuments(
   api: ApiContext,
   { date_from, date_to }: MissingDocumentsFilters,
 ): Promise<MissingDocumentsCore> {
+  // Never `reportOnly`: whether `modified_since` returns a row whose document changed was not checked live.
   // Journals without documents
-  const allJournals = await api.journals.listAll({ reportOnly: true });
+  const allJournals = await api.journals.listAll();
   const journalsWithout = allJournals.filter(j => {
     if (j.is_deleted) return false;
     if (date_from && j.effective_date < date_from) return false;
@@ -62,7 +63,7 @@ export async function computeMissingDocuments(
   });
 
   // Transactions without documents
-  const allTx = await api.transactions.listAll({ reportOnly: true });
+  const allTx = await api.transactions.listAll();
   const txWithout = allTx.filter(tx => {
     if (tx.is_deleted) return false;
     if (date_from && tx.date < date_from) return false;
