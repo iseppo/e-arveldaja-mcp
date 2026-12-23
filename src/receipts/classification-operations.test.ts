@@ -394,6 +394,16 @@ it.each(["history drift", "unknown creation"])("retains the first payment when t
   expect(summary.blockers).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/42.*9001/) }));
 });
 
+it("a dry-run group of two transactions counts two invoices; a skipped row is not counted", async () => {
+  const second = withSignedCamtMarker({ ...SAAS_TX, id: 43, description: "Second subscription" }, "DBIT");
+  for (const [row, count] of [[second, 2], [{ ...second, status: "CONFIRMED" }, 1]] as const) {
+    const { operations } = makeSaasOperations(SAAS_TX, { transactionDetails: { 42: SAAS_TX, 43: row } });
+    const outcome = await operations.applyClassifications({ classificationsJson: { groups: [saasGroup({ transactions: [SAAS_TX, second], total_amount: 50 })] } });
+    if (!outcome.ok) throw new Error(outcome.error.code);
+    expect(outcome.value.results[0]).toMatchObject({ status: "dry_run_preview", would_create_invoices: count });
+  }
+});
+
 it("A7: supplier history on retained earnings creates no purchase invoice, in preview or execute (Astra rr1)", async () => {
   // The supplier's last invoice booked a prior-period correction on 2960; a new 25 EUR payment must not copy it.
   const { operations, api } = makeSaasOperations(SAAS_TX, {

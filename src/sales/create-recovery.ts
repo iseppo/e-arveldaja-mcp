@@ -397,8 +397,11 @@ export function saleCreateRecoveryFor(runtime: RuntimeSafetyContext): SaleCreate
 
 /** How the owner settles the marker of a direct or recurring create; the tool for it is hidden on the standard profile. */
 export function saleCreateRecoveryRoute(): string {
-  const switchProfile = isToolVisibleForProfile("manage_sale_invoice", currentToolProfile()) ? ""
-    : "The tool for this is not in the current profile: restart the server with EARVELDAJA_PROFILE=full and connect to the same company (the marker is kept). ";
+  const profile = currentToolProfile();
+  // A legacy exposure setting keeps the profile custom whatever EARVELDAJA_PROFILE says.
+  const legacySettings = profile === "custom" ? "remove the EARVELDAJA_DISABLE_* and EARVELDAJA_EXPOSE_* settings (they override EARVELDAJA_PROFILE), " : "";
+  const switchProfile = isToolVisibleForProfile("manage_sale_invoice", profile) ? ""
+    : `The tool for this is not in the current profile: ${legacySettings}restart the server with EARVELDAJA_PROFILE=full and connect to the same company (the marker is kept). `;
   return `${switchProfile}Settle the marker with manage_sale_invoice mode='prepare' action='create', no payload, release_indeterminate=<recovery.marker>, ` +
     "and adopt_invoice_id when the owner found the invoice.";
 }

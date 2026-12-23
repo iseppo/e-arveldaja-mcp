@@ -117,6 +117,8 @@ it.each([["standard", true], ["custom", true], ["full", false]] as const)("an un
   const failed = await runWithToolProfile(profile, () => f.run.direct({ items: [f.line(1)] }));
   expect(failed.error).toContain("release_indeterminate=<recovery.marker>");
   expect(failed.error!.includes("EARVELDAJA_PROFILE=full")).toBe(needsSwitch);
+  // A legacy exposure setting keeps the profile custom, so the switch alone would change nothing.
+  expect(failed.error!.includes("remove the EARVELDAJA_DISABLE_* and EARVELDAJA_EXPOSE_* settings")).toBe(profile === "custom");
   const released = await f.call("manage_sale_invoice", { mode: "prepare", action: "create", release_indeterminate: failed.recovery!.marker });
   expect(released).toMatchObject({ status: "recovery_released", next_step: expect.stringContaining("action='recurring' for a recurring copy") });
 });

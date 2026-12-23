@@ -211,6 +211,8 @@ export interface ApplyClassificationGroupResult {
   transactions: number[];
   /** An account_distribution group: its rows are confirmed straight to a GL account; no purchase invoice is created. */
   direct_confirmation?: true;
+  /** Dry run: the purchase invoices execute would create, one per transaction that was not skipped. */
+  would_create_invoices?: number;
   direct_partials?: Array<{
     transaction_id: number;
     confirmation: "unknown" | "not_attempted" | "failed";
@@ -2124,6 +2126,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           notes,
           transactions: transactionIds,
           ...(status === "failed" && linkedPairs.length ? { linked_pairs: linkedPairs } : {}),
+          ...(dryRun && wouldCreateCount > 0 ? { would_create_invoices: wouldCreateCount } : {}),
           created_invoice_ids: dryRun ? undefined : createdInvoiceIds,
           linked_transaction_ids: dryRun ? undefined : linkedTransactionIds,
           partial_mutations: partialMutations.length > 0 ? partialMutations : undefined,

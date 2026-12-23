@@ -152,15 +152,20 @@ function directConfirmationCount(result: ApplyClassificationsResult): number {
   return result.results.filter(group => group.status === "dry_run_preview" && group.direct_confirmation === true).length;
 }
 
+/** Execute creates one purchase invoice per transaction, so a group can hold several. */
+function plannedInvoiceCount(result: ApplyClassificationsResult): number {
+  return result.results.reduce((total, group) => total + (group.would_create_invoices ?? 0), 0);
+}
+
 function applyClassificationsMessage(result: ApplyClassificationsResult): string {
   const { dryRun, summary } = result;
   if (!dryRun) return `Applied ${summary.applied} classification group(s), skipped ${summary.skipped}, and failed ${summary.failed}.`;
   const direct = directConfirmationCount(result);
-  const invoices = result.results.filter(group => group.status === "dry_run_preview").length - direct;
+  const groups = result.results.filter(group => group.status === "dry_run_preview").length - direct;
   const directPart = direct > 0
     ? `, confirm the bank transactions of ${direct} group(s) directly to an account (no purchase invoice)`
     : "";
-  return `Classification dry run would create ${invoices} purchase invoice group(s)${directPart}, skip ${summary.skipped}, and fail ${summary.failed}.`;
+  return `Classification dry run would create ${plannedInvoiceCount(result)} purchase invoice(s) in ${groups} group(s)${directPart}, skip ${summary.skipped}, and fail ${summary.failed}.`;
 }
 
 export function renderApplyClassificationsFull(input: ApplyClassificationsFullInput): Record<string, unknown> {
@@ -197,7 +202,7 @@ export function renderApplyClassificationsFull(input: ApplyClassificationsFullIn
           tool: "apply_transaction_classifications",
           summary: workflowSummary,
           suggested_args: workflowArgs,
-          preview: { ...summary, direct_confirmation: directConfirmationCount(result) },
+          preview: { ...summary, direct_confirmation: directConfirmationCount(result), would_create: plannedInvoiceCount(result) },
         }]
       : [],
   });

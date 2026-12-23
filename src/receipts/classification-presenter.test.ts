@@ -338,9 +338,9 @@ describe("classification apply compact", () => {
   });
 
   it.each([
-    ["direct-distribution only", [true], ["1 group whose bank transactions are confirmed directly to an account (no purchase invoice)"], "Classification dry run would create 0 purchase invoice group(s), confirm the bank transactions of 1 group(s) directly to an account (no purchase invoice), skip 0, and fail 0."],
-    ["mixed", [true, false], ["1 purchase invoice group", "1 group whose bank transactions are confirmed directly to an account (no purchase invoice)"], "Classification dry run would create 1 purchase invoice group(s), confirm the bank transactions of 1 group(s) directly to an account (no purchase invoice), skip 0, and fail 0."],
-    ["purchase-invoice only", [false], ["1 purchase invoice group"], "Classification dry run would create 1 purchase invoice group(s), skip 0, and fail 0."],
+    ["direct-distribution only", [true], ["1 group whose bank transactions are confirmed directly to an account (no purchase invoice)"], "Classification dry run would create 0 purchase invoice(s) in 0 group(s), confirm the bank transactions of 1 group(s) directly to an account (no purchase invoice), skip 0, and fail 0."],
+    ["mixed", [true, false], ["3 purchase invoices", "1 purchase invoice group", "1 group whose bank transactions are confirmed directly to an account (no purchase invoice)"], "Classification dry run would create 3 purchase invoice(s) in 1 group(s), confirm the bank transactions of 1 group(s) directly to an account (no purchase invoice), skip 0, and fail 0."],
+    ["purchase-invoice only", [false], ["2 purchase invoices", "1 purchase invoice group"], "Classification dry run would create 2 purchase invoice(s) in 1 group(s), skip 0, and fail 0."],
   ])("the dry-run approval summary names the actual effects (%s; review 2026-11-04 MINOR 5)", (_label, kinds, impact, expected) => {
     const result: ApplyClassificationsResult = {
       mode: "DRY_RUN",
@@ -352,7 +352,8 @@ describe("classification apply compact", () => {
         status: "dry_run_preview" as const,
         notes: [],
         transactions: [60 + index],
-        ...(direct ? { direct_confirmation: true as const } : {}),
+        // Execute creates one invoice per transaction, so the group count is not the invoice count.
+        ...(direct ? { direct_confirmation: true as const } : { would_create_invoices: kinds.length + 1 }),
       })),
       planHandle: "plan-1",
     };

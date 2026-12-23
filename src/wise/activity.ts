@@ -113,7 +113,9 @@ function consistentDate(activity: Activity, day: string, input: ActivityInput, t
   // Visibility may precede or follow booking, particularly around midnight.
   // Never derive the booking date from it. The window is in Tallinn time and the
   // booking date in UTC, so the window's first hours carry the day before.
-  return day >= addUtcDays(input.date_from, -1) && day <= input.date_to && day <= today &&
+  const visibleDay = todayInTallinn(new Date(visible));
+  const fromDay = visibleDay >= input.date_from && visibleDay <= input.date_to ? addUtcDays(input.date_from, -1) : input.date_from;
+  return day >= fromDay && day <= input.date_to && day <= today &&
     Math.abs(Date.parse(day) - Date.parse(visible.slice(0, 10))) <= 86_400_000;
 }
 

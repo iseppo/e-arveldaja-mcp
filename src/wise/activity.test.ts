@@ -222,9 +222,12 @@ describe("foreign-currency card payment settled on the EUR balance", () => {
     input.activities[0]!.visibleOn = "2025-02-28T22:30:00Z";
     input.activities[0]!.verified!.booking_date = "2025-02-28";
     expect(reviewActivity(input).held).toEqual([]);
-    input.activities[0]!.visibleOn = "2025-02-27T22:30:00Z";
-    input.activities[0]!.verified!.booking_date = "2025-02-27";
-    expect(reviewActivity(input).held).toEqual([{ index: 0, reason: "date_mismatch" }]);
+    // The same UTC day, but the payment's Tallinn day is before the window.
+    for (const visibleOn of ["2025-02-28T12:00:00Z", "2025-02-28T21:59:00Z", "2025-02-27T22:30:00Z"]) {
+      input.activities[0]!.visibleOn = visibleOn;
+      input.activities[0]!.verified!.booking_date = visibleOn.slice(0, 10);
+      expect(reviewActivity(input).held, visibleOn).toEqual([{ index: 0, reason: "date_mismatch" }]);
+    }
   });
 
   const refused: Record<string, [string, (row: ActivityInput["activities"][number]) => void]> = {

@@ -684,17 +684,19 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
   {
     tool: "apply_transaction_classifications",
     title: "Approve transaction classification booking",
-    defaultSummary: counts => `Classification dry run would create ${counts.wouldCreate} purchase invoice group(s) and confirm ${counts.direct} group(s) directly to an account.`,
+    defaultSummary: counts => `Classification dry run would create ${counts.invoices} purchase invoice(s) and confirm ${counts.direct} group(s) directly to an account.`,
     executeArgs: withExecuteTrue,
     extractCounts: preview => ({
-      wouldCreate: numberAt(preview, "would_create") ?? (numberAt(preview, "dry_run_preview") ?? 0) - (numberAt(preview, "direct_confirmation") ?? 0),
+      invoices: numberAt(preview, "would_create") ?? 0,
+      invoiceGroups: (numberAt(preview, "dry_run_preview") ?? 0) - (numberAt(preview, "direct_confirmation") ?? 0),
       direct: numberAt(preview, "direct_confirmation") ?? 0,
       skipped: numberAt(preview, "skipped") ?? 0,
       failed: numberAt(preview, "failed") ?? 0,
     }),
-    canApprove: counts => counts.wouldCreate + counts.direct > 0 && counts.failed <= 0,
+    canApprove: counts => counts.invoices + counts.direct > 0 && counts.failed <= 0,
     buildImpact: counts => [
-      impactLine(counts.wouldCreate, "purchase invoice group"),
+      impactLine(counts.invoices, "purchase invoice"),
+      impactLine(counts.invoiceGroups, "purchase invoice group"),
       impactLine(counts.direct, "group whose bank transactions are confirmed directly to an account (no purchase invoice)", "groups whose bank transactions are confirmed directly to an account (no purchase invoice)"),
       impactLine(counts.skipped, "skipped classification"),
       counts.failed > 0 ? `${counts.failed} classification group(s) failed and should be fixed before approval` : undefined,

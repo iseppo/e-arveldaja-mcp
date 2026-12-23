@@ -2282,7 +2282,7 @@ describe("receipt inbox tool status handling", () => {
       approval_previews: [
         expect.objectContaining({
           title: "Approve transaction classification booking",
-          accounting_impact: expect.arrayContaining(["1 purchase invoice"]),
+          accounting_impact: ["1 purchase invoice", "1 purchase invoice group"],
         }),
       ],
     });
