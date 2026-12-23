@@ -4255,7 +4255,7 @@ describe("camt import: a client whose name only contains the counterparty's is a
       status: "would_create",
       client_match: "single_name_match",
       possible_client: { id: 91, name: expect.stringMatching(wrapped("Vendor OÜ Print")) },
-      client_note: expect.stringContaining("no client was set"),
+      client_note: expect.stringMatching(/no client was set.*confirm_transaction/s),
     });
     expect(row).not.toHaveProperty("clients_id");
 
@@ -4277,6 +4277,11 @@ describe("camt import: a client whose name only contains the counterparty's is a
       message: expect.stringMatching(/client 91 .*UNTRUSTED_OCR_START.*Vendor OÜ Print/s),
     });
     expect(compact.summary.message).toContain("After explicit approval");
+    // No guided tool takes a client for a bank row: only exits that exist there are named.
+    const note = compact.summary.warnings!.find(warning => warning.code === "camt_possible_client")!.message;
+    expect(note).toMatch(/matched to an invoice takes that invoice's client/);
+    expect(note).toMatch(/otherwise .* in e-arveldaja/);
+    expect(note).not.toMatch(/confirm_transaction|choose that client when booking/);
   });
 
   it("executes a reviewed plan when only the possible client changed", async () => {
