@@ -1,0 +1,66 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, expect, it, vi } from "vitest";
+
+afterEach(() => vi.restoreAllMocks());
+
+/** Writes one entry per summary, oldest first, and returns what get_session_log shows. */
+async function sessionLog(summaries: string[], args: Record<string, unknown> = {}): Promise<string> {
+  // audit-log binds its directory at import time.
+  vi.resetModules();
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(mkdtempSync(join(tmpdir(), "session-log-")));
+  const { logAudit } = await import("../audit-log.js");
+  cwd.mockRestore();
+  const { createMcpServer } = await import("./create-server.js");
+  const { server } = await createMcpServer({ configs: [], toolProfile: "full", connect: false });
+  const client = new Client({ name: "session-log-test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(b), client.connect(a)]);
+  try {
+    for (const summary of summaries) {
+      expect(logAudit({ tool: "create_client", action: "CREATED", entity_type: "client", entity_id: 1, summary, details: {} })).toBe(true);
+    }
+    const result = await client.callTool({ name: "get_session_log", arguments: args });
+    return (result.content as Array<{ text: string }>)[0]!.text;
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+}
+const entry = (i: number, size = 700) => `entry-${i}-end ${"x".repeat(size)}`;
+const shownEntries = (text: string) => [...text.matchAll(/entry-(\d+)-end/g)].map(match => Number(match[1]));
+
+it("a long log shows its newest entries, oldest first, and says that older ones were left out", async () => {
+  const text = await sessionLog(Array.from({ length: 60 }, (_, i) => entry(i + 1)));
+  const shown = shownEntries(text);
+  expect(shown.length).toBeGreaterThan(10);
+  expect(shown.length).toBeLessThan(60);
+  expect(shown).toEqual(Array.from({ length: shown.length }, (_, i) => 60 - shown.length + 1 + i));
+  expect(text).toContain(`only the newest ${shown.length} of 60 entries are shown, ${60 - shown.length} older left out`);
+  // The notice is ours, so it stands outside the untrusted-text delimiters.
+  expect(text).toContain("UNTRUSTED_OCR_END");
+  expect(text.lastIndexOf("[audit log shortened")).toBeGreaterThan(text.lastIndexOf("UNTRUSTED_OCR_END"));
+});
+
+it("a log that fits is shown whole, without a notice", async () => {
+  const text = await sessionLog([entry(1), entry(2), entry(3)]);
+  expect(shownEntries(text)).toEqual([1, 2, 3]);
+  expect(text).not.toContain("audit log shortened");
+});
+
+it("a limit still selects the newest entries", async () => {
+  const text = await sessionLog([entry(1), entry(2), entry(3)], { limit: 2 });
+  expect(shownEntries(text)).toEqual([2, 3]);
+});
+
+it("a newest entry longer than the cap is still returned, for the caller to cut (written before entries were bounded)", async () => {
+  const { newestAuditEntries } = await import("../audit-log.js");
+  const section = (i: number, size: number) =>
+    `### 2026-01-0${i} 10:00:00 — CREATED\n<!-- audit:${JSON.stringify({ t: "x", a: "CREATED", e: "client" })} -->\n${entry(i, size)}\n---\n\n`;
+  const content = section(1, 100) + section(2, 25_000);
+  const newest = newestAuditEntries(content, 20_000);
+  expect(newest).toEqual({ text: section(2, 25_000), shown: 1, omitted: 1 });
+  expect(newestAuditEntries(content, 30_000)).toEqual({ text: content, shown: 2, omitted: 0 });
+});

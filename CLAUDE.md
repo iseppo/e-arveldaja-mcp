@@ -814,6 +814,7 @@ src/
   prompts.ts             # Registers the rendered prompts as MCP prompts (text comes from the pipeline above)
   api/
     base-resource.ts     # Generic CRUD with caching (listAll max 200 pages)
+    shared-read.ts       # Identical list reads in flight are sent once, per cache key + cache generation (a read after an invalidation, incl. `fresh`, never joins an older one); a joining caller runs its own connection guard
     clients.api.ts       # Clients (buyers/suppliers)
     products.api.ts      # Products/services
     journals.api.ts      # Journal entries with postings
@@ -993,8 +994,10 @@ journal, same effective date, same posting multiset) and broker TRANSACTION tran
 - HTTP client rate-limits to ~10 req/sec
 - No health probe: failure advice comes from the failing request alone, no extra request is sent. An unauthenticated probe cannot tell a healthy API from an all-401 incident / IP block — the healthy live API answers unauthenticated `GET /v1/openapi.yaml` with 401 (live-verified 2026-11-04) — so it was removed. A 401 gets the key/IP/clock list plus "if several connections fail at once or this one worked moments ago, suspect a server/IP-side block, do not change keys"; 5xx/network/timeout gets "API did not answer, probably not credentials, retry later"
 - 401 brake (`src/api-health.ts`, `authBrakeFor(baseUrl)`): ONE brake per API server shared by every connection (switching connections does not bypass it). each connection keeps its own 401 history (a success resets only that connection's history, so a healthy connection cannot erase a stale one's failures); 3×401 within a sliding 60 s across those histories → 60 s local `auth_cooldown` (nothing sent) with `distinct_connections_401` (connection labels counted, never secrets; ≥ 2 = server/IP-side problem). The cooldown is rechecked immediately before every fetch (after rate-limit waits and retry delays); the local refusal is never counted as an upstream 401. Expired sub-threshold 401s drop out of `get_server_status`. The per-tool audit-label lookup (`GET /invoice_info`, `src/runtime/audit-label-resolver.ts`) is not retried for 5 min after a failure, never feeds the brake (`excludeFromAuthBrake`; the cooldown still refuses it), and never runs for `get_server_status` or the catalog's `setup` / `connection` groups, so credential-free tools on stale keys cannot trip the brake
+- 429 cooldown (`src/api-health.ts`, `rateLimitCooldownFor(baseUrl)`): ONE per API server shared by every connection. A 429 whose Retry-After (seconds or HTTP date) exceeds the 4 s retry cap, or a 429 on the last retry (no, short, invalid or past Retry-After: 60 s), blocks further sends until then, bounded to 15 min and never shortened by a later answer. Later, queued and retry-sleeping requests are refused locally before sending (`HttpError` status 429, code `rate_limit_cooldown`, `retry_not_before`), a definite non-write; a lost PUT whose retry is refused stays uncertain. The 429 that started it carries `retry_not_before` without the code. `batch_confirm_journals` / `batch_delete_transactions` stop there (`stopped_early.not_attempted_ids`). A 503 never starts it
 - Error messages are sanitized — upstream API body text is kept off `Error.message` and forwarded on `HttpError.upstream_detail`, OCR-sandbox-wrapped
 - Cache is bounded to 500 entries with LRU eviction
+- `get_session_log` drops whole entries from the old end when the text passes 20,000 characters (`newestAuditEntries`) and says how many were left out
 - `logAudit` warns (non-blocking) when an entry exceeds PIPE_BUF (4096 B); cross-process append atomicity is guaranteed only below that bound
 
 ### OCR / untrusted-text sandbox policy

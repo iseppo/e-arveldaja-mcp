@@ -166,8 +166,9 @@ describe("rate-limit diagnostics", () => {
     await run(a.get("/clients"));
     expect(await gap()).toEqual([200, 200]);
 
-    answer(...Array.from({ length: 4 }, () => refused));
-    await run(a.get("/clients").catch(() => undefined));
+    // Three refusals, then an answer: a fourth would start the 429 cooldown instead.
+    answer(...Array.from({ length: 3 }, () => refused));
+    await run(a.get("/clients"));
     expect(await gap()).toEqual([1_000, 1_000]);
 
     const steps: number[][] = [];

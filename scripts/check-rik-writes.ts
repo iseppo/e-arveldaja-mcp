@@ -4,7 +4,7 @@ import { literal, memberName, unwrap, walk } from "./architecture-ast.js";
 
 const writerOwners = new Set(["api/base-resource.ts", "api/readonly.api.ts"]);
 const transportOwners = new Set(["server/create-server.ts", "lightyear/rebuild.ts"]);
-const readerMembers = new Set(["get", "cacheNamespace", "connectionFingerprint", "apiBaseUrl"]);
+const readerMembers = new Set(["get", "assertReadAllowed", "cacheNamespace", "connectionFingerprint", "apiBaseUrl"]);
 // The name "client" alone also denotes a customer record. Only apply the
 // strict allowlist with transport evidence, even across local aliases.
 const transportMethods = new Set(["request", "sendRequest", "post", "patch", "delete"]);

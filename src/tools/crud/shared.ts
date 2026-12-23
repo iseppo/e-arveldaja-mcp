@@ -30,6 +30,25 @@ export interface ApiContext {
   readonly: ReferenceDataApi;
 }
 
+/** Why a batch ended before trying every ID: the server's 429 cooldown would refuse each of them the same way. */
+export interface RateLimitBatchStop {
+  reason: "rate_limited";
+  /** ISO-8601 end of the cooldown. */
+  retry_not_before: string;
+  not_attempted_ids: number[];
+  next_action: string;
+}
+
+export function rateLimitBatchStop(error: { retry_not_before: string }, notAttemptedIds: number[]): RateLimitBatchStop {
+  return {
+    reason: "rate_limited",
+    retry_not_before: error.retry_not_before,
+    not_attempted_ids: notAttemptedIds,
+    next_action: "The e-arveldaja API is not accepting requests because too many were sent. After retry_not_before, run the batch " +
+      "again with the last ID in results and not_attempted_ids.",
+  };
+}
+
 export const MAX_JSON_INPUT_SIZE = 1024 * 1024; // 1 MB
 
 export function safeJsonParse(input: string, label: string): unknown {
