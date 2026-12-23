@@ -71,10 +71,10 @@ describe("journal postings cache (item 8)", () => {
       await api.transactions.delete(id);
     }
     // Without the cache every read after a write fetched every journal again: 955 journal GETs.
-    // With it: each seeded journal once, each registration journal once when created and once when deleted.
-    expect(gets.journalById).toBe(SEEDED_JOURNALS + 10 + 10);
+    // With it: each seeded journal and each registration journal once (a deleted one leaves the list).
+    expect(gets.journalById).toBe(SEEDED_JOURNALS + 10);
     const journals = await api.journals.listAllWithPostings();
-    expect(journals.filter(journal => journal.operation_type === "TRANSACTION" && journal.is_deleted)).toHaveLength(10);
+    expect(journals).toHaveLength(SEEDED_JOURNALS);
     expect(journals.every(journal => journal.postings.length === 2)).toBe(true);
   });
 

@@ -5,7 +5,8 @@ import { PurchaseInvoicesApi } from "../api/purchase-invoices.api.js";
 import { ReferenceDataApi } from "../api/readonly.api.js";
 import { SaleInvoicesApi } from "../api/sale-invoices.api.js";
 import { TransactionsApi } from "../api/transactions.api.js";
-import { type HttpClient, type RequestOptions } from "../http-client.js";
+import { recordAnswerTime, type HttpClient, type RequestOptions } from "../http-client.js";
+import { tallinnLocalTime } from "../settlement-time.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import { checkDimension, conflict, requireRow, success, type Method, type Row } from "./fake-rik-common.js";
 import { checkRoute, injectFault, type FakeFault } from "./fake-rik-transport.js";
@@ -27,6 +28,9 @@ import type { ApiFile, Account, AccountDimension, BankAccount, Client, Journal, 
 // - ref_number is capped at 20 characters (409 otherwise).
 // - list pages carry no total_items; a page past the end is
 //   {current_page: N+1, total_pages: 1, items: []}.
+// - modified_since (Estonian local time) returns created, changed, registered and
+//   invalidated rows. A deleted row is in no list, also the journal of an
+//   invalidated bank row or invoice (live 2026-12-23).
 // - journal lists include postings in the recorded snapshots. The cache
 //   tests also exercise the compact variant with an extra GET per journal.
 // - confirmed item readback uses relation_table "accounts" with the native
@@ -45,6 +49,7 @@ export interface FakeBankAccountSpec {
 export interface FakeLedgerOptions {
   companyName?: string;
   faults?: FakeFault[];
+  /** Estonian local time (YYYY-MM-DDTHH:MM:SS) at which the server's clock stands; tests move `now`. */
   timestamp?: string;
   omitJournalPostings?: boolean;
   /** Shared demo rule in reference_register_no_docnumber. Own-bank fixtures allow distinct dimensions. */
@@ -94,7 +99,10 @@ export class FakeRikLedger {
   readonly reference: FakeReference;
   readonly userDocuments = new Map<string, ApiFile>();
   readonly faults: FakeFault[];
-  readonly timestamp: string;
+  /** The server's clock (epoch ms). It stands still unless a test moves it. */
+  now: number;
+  /** Content and local time of the last change of each row, as first seen by a request. */
+  private readonly changes = new Map<string, { content: string; at: string }>();
   private readonly rejectSameAccount: boolean;
   private readonly omitJournalPostings: boolean;
   private nextAttachmentId = 90001;
@@ -124,7 +132,8 @@ export class FakeRikLedger {
 
     this.companyClientId = this.addClient(this.companyName);
     this.faults = structuredClone(options.faults ?? []);
-    this.timestamp = options.timestamp ?? "2026-12-20T12:00:00";
+    const local = Date.parse(`${options.timestamp ?? "2026-12-20T12:00:00"}Z`);
+    this.now = local - (Date.parse(`${tallinnLocalTime(local).replace(" ", "T")}Z`) - local);
     this.rejectSameAccount = options.rejectSameAccount ?? false;
     this.omitJournalPostings = options.omitJournalPostings ?? false;
     this.reference = new FakeReference(this);
@@ -151,6 +160,20 @@ export class FakeRikLedger {
       purchaseInvoices: new PurchaseInvoicesApi(client),
       readonly: new ReferenceDataApi(client),
     };
+  }
+
+  /** The server's clock as Estonian local time. */
+  get timestamp(): string {
+    return tallinnLocalTime(this.now).slice(0, 19).replace(" ", "T");
+  }
+
+  /** Stamp every row that changed since the last look, however it changed (a request, a seed or a test's direct edit). */
+  private noteChanges(root: string): void {
+    for (const [id, row] of this.collection(root) ?? []) {
+      const content = JSON.stringify(row);
+      const known = this.changes.get(`${root}/${id}`);
+      if (known?.content !== content) this.changes.set(`${root}/${id}`, { content, at: this.timestamp });
+    }
   }
 
   addClient(name: string, code?: string): number {
@@ -256,13 +279,11 @@ export class FakeRikLedger {
     if (since != null && !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$/.test(String(since))) {
       throw conflict("GET", "/" + root, "Invalid modified_since.");
     }
+    if (requested === 1 || since) this.noteChanges(root);
     const dateField = { journals: "effective_date", transactions: "date", purchase_invoices: "create_date", sale_invoices: "journal_date" }[root];
     const filtered = (rows as Row[]).filter(row => {
-      const listedJournal = root === "journals" &&
-        (row.operation_type === "TRANSACTION" || row.operation_type === "ENTRY" || row.operation_type === "INITIAL");
-      if (row.is_deleted && root !== "clients" && !listedJournal) return false;
-      // The fixture clock is frozen for all records, including trusted seeds.
-      if (since && String(since) > this.timestamp) return false;
+      if (row.is_deleted && root !== "clients") return false;
+      if (since && String(this.changes.get(`${root}/${row.id}`)?.at) < String(since)) return false;
       if (dateField) {
         const date = String(row[dateField] ?? row.create_date);
         if (params.start_date && date < String(params.start_date)) return false;
@@ -326,8 +347,11 @@ export class FakeRikLedger {
     if (method === "DELETE" && /^\/[a-z_]+\/\d+$/.test(path)) this.userDocuments.delete(path + "/document_user");
     const created = (result as Row)?.created_object_id;
     if (mutation && typeof created === "number") mutation.created_id = created;
+    if (method !== "GET") for (const root of ["journals", "transactions"]) this.noteChanges(root);
     afterCommit?.();
-    return structuredClone(result);
+    const answer = structuredClone(result);
+    recordAnswerTime(answer, new Date(this.now).toUTCString());
+    return answer;
   }
 
   // Keep the original get/applyWrite seams for case-specific GEAR ledgers.
@@ -341,9 +365,6 @@ export class FakeRikLedger {
       if (root === "projects") return this.listPage(root, this.reference.projects, params);
     }
     if (rows && rawId && !action) {
-      // Soft-deleted registration journals remain available to listAllWithPostings.
-      const journal = root === "journals" && this.journals.get(id);
-      if (journal && journal.operation_type === "TRANSACTION") return journal;
       const row = requireRow(rows, id, method, path);
       return root === "transactions" ? this.readTransaction(row as StoredTransaction) : row;
     }

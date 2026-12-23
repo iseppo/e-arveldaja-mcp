@@ -226,6 +226,19 @@ export function writeResponseStatus(result: unknown): number | undefined {
   return typeof result === "object" && result !== null ? writeStatuses.get(result) : undefined;
 }
 
+/** The server's own time (its Date header) on each JSON answer, keyed by the returned body. */
+const answerTimes = new WeakMap<object, number>();
+
+export function recordAnswerTime(result: unknown, dateHeader: string | null): void {
+  const time = dateHeader === null ? NaN : Date.parse(dateHeader);
+  if (typeof result === "object" && result !== null && Number.isFinite(time)) answerTimes.set(result, time);
+}
+
+/** Epoch ms by the server's clock when it answered with `result` (undefined when it sent no readable Date). */
+export function answerTime(result: unknown): number | undefined {
+  return typeof result === "object" && result !== null ? answerTimes.get(result) : undefined;
+}
+
 export class HttpClient {
   public readonly connectionFingerprint: string;
   /** API environment (demo vs live server), normalised like the fingerprint's. */
@@ -786,6 +799,7 @@ export class HttpClient {
           try {
             const parsed: unknown = await response.json();
             if (method !== "GET" && typeof parsed === "object" && parsed !== null) writeStatuses.set(parsed, response.status);
+            recordAnswerTime(parsed, response.headers.get("date"));
             return parsed as T;
           } catch (bodyError) {
             throw HttpClient.formatNetworkError(method, path, bodyError);

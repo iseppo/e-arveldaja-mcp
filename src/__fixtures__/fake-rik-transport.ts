@@ -71,7 +71,7 @@ export async function fakeRikResponse(
       default: checkRoute(method, path);
     }
     outcome(200);
-    return Response.json(result);
+    return Response.json(result, { headers: { Date: new Date(ledger.now).toUTCString() } });
   } catch (error) {
     if (!(error instanceof HttpError)) throw error; // surface fixture bugs
     const { status, upstream_detail } = error;

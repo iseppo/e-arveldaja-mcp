@@ -135,13 +135,11 @@ describe("OpenAPI ListOfTransactions, TransactionsDistribution and Journals", ()
     await client.patch(path, { postings: [postings[0]] });
     await expect(client.patch(path + "/register", {})).rejects.toMatchObject({ status: 409 });
     await client.patch(`/journals/${initial}/invalidate`, {});
-    // Keep soft-deleted journals visible in lists only (Journals.is_deleted).
+    // A deleted journal is in no list (live 2026-12-23).
     for (const [operation, journalId] of [["ENTRY", id], ["INITIAL", initial]] as const) {
       const journalPath = `/journals/${journalId}`;
       await client.delete(journalPath);
-      expect(await client.get(`/journals?operation_type=${operation}`)).toMatchObject({
-        items: [{ id: journalId, operation_type: operation, is_deleted: true }],
-      });
+      expect(await client.get(`/journals?operation_type=${operation}`)).toMatchObject({ items: [] });
       await expect(client.get(journalPath)).rejects.toMatchObject({ status: 409, upstream_not_found: true });
       await expect(client.patch(journalPath, {})).rejects.toMatchObject({ status: 409, upstream_not_found: true });
     }
