@@ -57,7 +57,7 @@ import { textItemsWithPageNums } from "./buyer-evidence.js";
 import { isCompanyVatRegistered, resolveCompanyVatStatus } from "../company-vat-status.js";
 import { pastInputVat, predatesVatRegistration, withVatOnCostAccount, withoutUndeductedVatFields } from "../input-vat-history.js";
 import { AccountingRulesInvalidError } from "../accounting-rules.js";
-import { savedInputVatRate } from "../receipts/saved-supplier-rule.js";
+import { neverDeductRuleNote, savedInputVatRate } from "../receipts/saved-supplier-rule.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
@@ -175,6 +175,8 @@ export interface VerifyDocumentResult {
   itemTitleReason?: "dated" | "not_printed";
   /** The packet prints several distinct valid payment references: none is bound (counted as a card minor note). */
   paymentReferenceNote?: string;
+  /** The saved rule "-" decided the VAT treatment (counted as a card minor note). */
+  inputVatNote?: string;
   /** The owner card (present when nothing blocks). */
   card?: ReadingCard;
   /** The supplier's recent confirmed invoices that came in as e-invoices: advisory, shown before approval. */
@@ -580,20 +582,20 @@ function inputVatChoiceRequired(source: ReadingItemsSource | undefined, values: 
 }
 
 /**
- * The owner's saved rule for this supplier answers inputVatChoiceRequired, as in the receipt batch: rate "-" books the
- * VAT on the cost account, a rate above 0 deducts it. No rule, an unreadable rules file or no unique rate: still asked.
+ * The history template with the VAT treatment the owner's saved rule states, as in the receipt batch: rate "-" keeps the
+ * VAT on the cost account, also over a history that deducted it; a rate above 0 only answers inputVatChoiceRequired.
+ * Without a unique document rate the "-" form stays incomplete, so the treatment is asked. Throws
+ * AccountingRulesInvalidError when the rules cannot be read.
  */
-function templateBySavedRule(template: PurchaseInvoiceItem, supplierName: string, values: AcceptedValues): PurchaseInvoiceItem | undefined {
+function templateBySavedRule(template: PurchaseInvoiceItem, supplierName: string, values: AcceptedValues, historyInvoiceId: number | undefined): { template: PurchaseInvoiceItem; note?: string } | undefined {
+  const past = pastInputVat(template, [template]);
   const documentRate = documentVatRate(values);
-  if (documentRate === undefined) return undefined;
-  try {
-    const rate = savedInputVatRate({ supplier_name: supplierName, description: template.custom_title });
-    if (rate === "-") return withVatOnCostAccount(template, documentRate);
-    return Number(rate) > 0 ? withoutUndeductedVatFields(template) : undefined;
-  } catch (error) {
-    if (error instanceof AccountingRulesInvalidError) return undefined;
-    throw error;
+  const rate = savedInputVatRate({ supplier_name: supplierName, description: template.custom_title });
+  if (rate === "-") {
+    const costForm = withVatOnCostAccount(template, documentRate);
+    return costForm && { template: costForm, ...(documentRate !== undefined ? { note: neverDeductRuleNote(values.vat ?? 0, past === undefined ? historyInvoiceId : undefined) } : {}) };
   }
+  return past === "not_deducted_unclear" && documentRate !== undefined && Number(rate) > 0 ? { template: withoutUndeductedVatFields(template) } : undefined;
 }
 
 /** The caller's items, else the supplier's one-item history template; undefined when the server has nothing to suggest. */
@@ -1030,6 +1032,7 @@ class ReadingDocumentOperations {
       const suggestionDescription = currentDescription(input.booking);
       let dimensionChoiceRequired: BookingSuggestionCore["dimension_conflicts"] = [];
       let vatChoiceRequired = false;
+      let inputVatNote: string | undefined;
       let payableAccount: ReadingPayableAccount | undefined;
       const bookingDeferred = ratesDeferredForLostDate(packet, values.invoice_date);
       // The printed payment reference (viitenumber) is bound into the booking; several distinct ones bind nothing.
@@ -1046,13 +1049,24 @@ class ReadingDocumentOperations {
         bookingNotes = decisionNotes(suggestion);
         itemsSource = await resolveItemsSource(this.api, supplierClient.id, input.booking, suggestion);
         const template = itemsSource && "template" in itemsSource ? itemsSource.template : undefined;
-        const settledByRule = template && inputVatChoiceRequired(itemsSource, values, isVatReg)
-          ? templateBySavedRule(template, supplierClient.name, values) : undefined;
-        if (settledByRule) itemsSource = { ...itemsSource, template: settledByRule };
-        // History from before the company's own VAT registration could not deduct, whatever the bill said.
-        else if (isVatReg && (values.vat ?? 0) > 0 && template
-          && predatesVatRegistration(suggestion.past_invoices[0]?.date, (await resolveCompanyVatStatus(this.api)).effective_from)) {
-          itemsSource = { ...itemsSource, template: withoutUndeductedVatFields(template) };
+        if (template && isVatReg && (values.vat ?? 0) > 0 && (template.reversed_vat_id ?? null) === null) {
+          const history = suggestion.past_invoices[0];
+          const predates = predatesVatRegistration(history?.date, (await resolveCompanyVatStatus(this.api)).effective_from);
+          const past = pastInputVat(template, [template]);
+          let settledByRule: ReturnType<typeof templateBySavedRule>;
+          try {
+            // A VAT already on the cost account is followed whatever the rule says.
+            if (past !== "vat_on_cost_account" || predates) settledByRule = templateBySavedRule(template, supplierClient.name, values, history?.id);
+          } catch (error) {
+            // An unreadable rule may say "never deduct": ask where the treatment is asked anyway, else refuse.
+            if (!(error instanceof AccountingRulesInvalidError)) throw error;
+            if (past !== "not_deducted_unclear" || predates) return fail(error.code, error.message, "never");
+          }
+          if (settledByRule) {
+            itemsSource = { ...itemsSource, template: settledByRule.template };
+            inputVatNote = settledByRule.note;
+          // History from before the company's own VAT registration could not deduct, whatever the bill said.
+          } else if (predates) itemsSource = { ...itemsSource, template: withoutUndeductedVatFields(template) };
         }
         vatChoiceRequired = inputVatChoiceRequired(itemsSource, values, isVatReg);
         if (vatChoiceRequired) holds.push({ code: INPUT_VAT_CHOICE_HOLD_CODE });
@@ -1091,7 +1105,7 @@ class ReadingDocumentOperations {
             values,
             evidence: parsedReading.value.evidence,
             holds,
-            noteCount: (check.notes?.length ?? 0) + (paymentReferenceNote !== undefined ? 1 : 0),
+            noteCount: (check.notes?.length ?? 0) + (paymentReferenceNote !== undefined ? 1 : 0) + (inputVatNote !== undefined ? 1 : 0),
             heuristic: heuristic.view,
             supplier: { clientId: supplierClient.id, name: supplierClient.name },
             company: ownCompany,
@@ -1110,6 +1124,7 @@ class ReadingDocumentOperations {
         ...(vatChoiceRequired ? { inputVatChoiceRequired: true as const } : {}),
         ...(supplierClient?.id !== undefined && (!itemsSource || dimensionChoiceRequired.length || vatChoiceRequired) ? { bookingItemsRequired: true as const } : {}),
         ...(paymentReferenceNote !== undefined ? { paymentReferenceNote } : {}),
+        ...(inputVatNote !== undefined ? { inputVatNote } : {}),
         ...(marker ? { indeterminateMarker: marker.id } : {}),
         ...(einvoiceInvoiceIds ? { einvoiceInvoiceIds } : {}),
       };

@@ -24,6 +24,13 @@ export function findReceiptAutoBookingRule(
     : findAutoBookingRule(normalizedSupplier);
 }
 
+/** Preview note for a bill booked by an explicit rule "-"; `overriddenInvoiceId` when the supplier's history was booked another way. */
+export function neverDeductRuleNote(vat: number, overriddenInvoiceId?: number): string {
+  return `The VAT ${vat} is booked on the cost account without a deduction, because the saved booking rule for this supplier has the VAT rate "-" (never deduct).` +
+    (overriddenInvoiceId !== undefined
+      ? ` This differs from the supplier's earlier purchase invoice ${overriddenInvoiceId}: only its VAT treatment is overridden, the account and other fields follow it.` : "");
+}
+
 /**
  * What the saved rule says about deducting VAT the document charges: "-" (never), a rate (deduct), or undefined. A
  * reverse-charge rule is stored with the rate "-" too, but says nothing about VAT the supplier charged.

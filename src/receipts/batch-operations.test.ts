@@ -5153,7 +5153,7 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
 
   async function run(
     items: HistoryItem[] | undefined,
-    options: { ruleRate?: string; historyDate?: string; registeredFrom?: string; vat?: number; olderItems?: HistoryItem[][]; mixed?: boolean; costDimension?: number; ruleReverseCharge?: boolean } = {},
+    options: { ruleRate?: string; historyDate?: string; registeredFrom?: string; vat?: number; olderItems?: HistoryItem[][]; mixed?: boolean; costDimension?: number; ruleReverseCharge?: boolean; ruleWithoutRate?: boolean; ruleAccount?: number } = {},
   ) {
     const actual = await vi.importActual<typeof import("../tools/receipt-extraction.js")>("../tools/receipt-extraction.js");
     const fallback = await vi.importActual<typeof import("../invoice-extraction-fallback.js")>("../invoice-extraction-fallback.js");
@@ -5180,8 +5180,8 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
     vi.mocked(typedApi.readonly.getPurchaseArticles).mockResolvedValue([
       { id: 501, name_est: "Esinduskulud", name_eng: "Hosting", accounts_id: 5230, level: 1, cl_account_groups: [] },
     ]);
-    const rule = vi.spyOn(accountingRules, "findAutoBookingRule").mockReturnValue(options.ruleRate === undefined ? undefined
-      : { match: "supplier", purchase_article_id: 501, purchase_account_id: 5230, vat_rate_dropdown: options.ruleRate,
+    const rule = vi.spyOn(accountingRules, "findAutoBookingRule").mockReturnValue(options.ruleRate === undefined && !options.ruleWithoutRate ? undefined
+      : { match: "supplier", purchase_article_id: 501, purchase_account_id: options.ruleAccount ?? 5230, ...(options.ruleRate !== undefined ? { vat_rate_dropdown: options.ruleRate } : {}),
         ...(options.ruleReverseCharge ? { reversed_vat_id: 1 } : {}),
         ...(options.costDimension !== undefined ? { purchase_account_dimensions_id: options.costDimension } : {}) });
     const status = await import("../company-vat-status.js");
@@ -5226,6 +5226,29 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
     expect(outcome.bodies[0]).toMatchObject({ total_net_price: 100, vat_rate_dropdown: "24", purchase_accounts_id: 5230, vat_accounts_id: 5230, cl_vat_articles_id: 11 });
     // What the batch wrote settles the next bill without a rule.
     expect(pastInputVat(outcome.bodies[0]!, outcome.rows!)).toBe("vat_on_cost_account");
+  });
+
+  const overrides = "differs from the supplier's earlier purchase invoice 2: only its VAT treatment is overridden";
+
+  it("an explicit rule '-' wins over a history that deducted, for the VAT only: account and dimension stay the history's", async () => {
+    const outcome = await run([{ ...deductedRow, purchase_accounts_dimensions_id: 88 }], { ruleRate: "-", ruleAccount: 5510, costDimension: 77 });
+    expect(outcome.notes).toContain(overrides);
+    expect(outcome.preview.booking_suggestion).toMatchObject({ source: "supplier_history", matched_invoice_id: 2 });
+    expect(outcome.statuses[0]).toBe("created");
+    expect(outcome.bodies[0]).toMatchObject({ total_net_price: 100, vat_rate_dropdown: "24", purchase_accounts_id: 5230, purchase_accounts_dimensions_id: 88,
+      vat_accounts_id: 5230, vat_accounts_dimensions_id: 88, cl_vat_articles_id: 11 });
+  });
+
+  it.each<[string, HistoryItem[], Parameters<typeof run>[1], Record<string, unknown>]>([
+    ["a rule that states no VAT rate", [deductedRow], { ruleWithoutRate: true }, { vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+    ["a reverse-charge rule saved with '-'", [deductedRow], { ruleRate: "-", ruleReverseCharge: true }, { vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+    ["a rule with a rate", [deductedRow], { ruleRate: "9" }, { vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+    ["a rule '-' and a bill without VAT", [deductedRow], { ruleRate: "-", vat: 0 }, { total_net_price: 100, vat_rate_dropdown: "-", vat_accounts_id: 1510, cl_vat_articles_id: 1 }],
+  ])("%s leaves a deducting history in charge", async (_name, items, options, expected) => {
+    const outcome = await run(items, options);
+    expect(outcome.notes).not.toContain("saved booking rule");
+    expect(outcome.statuses[0]).toBe("created");
+    expect(outcome.bodies[0]).toMatchObject(expected);
   });
 
   it.each(["-", "24"])("a saved reverse-charge rule (rate %s) is no answer about deducting printed VAT: still held", async ruleRate => {

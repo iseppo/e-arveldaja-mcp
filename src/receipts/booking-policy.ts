@@ -3,6 +3,7 @@ import { INPUT_VAT_TREATMENTS } from "../estonian-tax-rules.js";
 import { reverseChargeSuggestion } from "../reverse-charge.js";
 import { predatesVatRegistration, withVatOnCostAccount, withoutUndeductedVatFields } from "../input-vat-history.js";
 import { normalizeVatRate } from "../purchase-invoice-policy.js";
+import { neverDeductRuleNote } from "./saved-supplier-rule.js";
 import { CREATION_GATING_EXTRACTION_SIGNALS, type InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
 import { detectReverseChargeFromText, type BookingSuggestion, type ExtractedReceiptFields } from "../tools/receipt-extraction.js";
 import type { ReceiptBatchExecutionMode } from "../tools/receipt-inbox-types.js";
@@ -177,6 +178,8 @@ export function applyReverseChargeAutoDetection(
  * and both treatments are named. It is not held when something settles it:
  * - the supplier's saved rule states the owner's choice: the VAT rate "-" (never
  *   deduct: the VAT is booked on the cost account) or a rate above 0 (deduct).
+ *   An explicit "-" also wins over history that deducted (owner decision
+ *   2026-12-23), for the VAT only: account and other fields stay the history's.
  *   Neither settles a supplier whose last bill was booked in halves;
  * - the earlier invoice predates this company's full VAT registration;
  * - the earlier bill's VAT was booked on the cost account: this one follows it;
@@ -193,8 +196,9 @@ export function reviewInputVatDeduction(
   const vat = extracted.total_vat ?? 0;
   if (vat <= 0 || (item.reversed_vat_id ?? null) !== null) return { hold: false };
   const predates = past !== undefined && predatesVatRegistration(evidence.matchedInvoiceDate, evidence.fullVatRegistrationFrom);
-  const ruleDecides = past === undefined ? bookingSuggestion.source === "local_rules" : past === "not_deducted_unclear" || (past === "vat_on_cost_account" && predates);
-  const ruleRate = ruleDecides ? normalizeVatRate(evidence.savedRuleVatRate()) : undefined;
+  // The rule cannot change these two: a bill in halves is asked about, and a VAT already on the cost account is followed.
+  const settledWithoutRule = past === "partly_deducted" || (past === "vat_on_cost_account" && !predates);
+  const ruleRate = !settledWithoutRule ? normalizeVatRate(evidence.savedRuleVatRate()) : undefined;
   if (!past && ruleRate !== "-") return { hold: false };
   const deduct = (note: string) => {
     bookingSuggestion.item = withoutUndeductedVatFields(item);
@@ -203,8 +207,9 @@ export function reviewInputVatDeduction(
   const costForm = past === "partly_deducted" ? undefined : withVatOnCostAccount(item);
   if (costForm && (ruleRate === "-" || (past === "vat_on_cost_account" && !predates))) {
     bookingSuggestion.item = costForm;
-    return { hold: false, note: `The VAT ${vat} is booked on the cost account without a deduction, ` +
-      (ruleRate === "-" ? 'because the saved booking rule for this supplier has the VAT rate "-" (never deduct).' : `like the supplier's earlier purchase invoice ${invoiceId}.`) };
+    return { hold: false, note: ruleRate === "-"
+      ? neverDeductRuleNote(vat, past === undefined && bookingSuggestion.source === "supplier_history" ? invoiceId : undefined)
+      : `The VAT ${vat} is booked on the cost account without a deduction, like the supplier's earlier purchase invoice ${invoiceId}.` };
   }
   if (predates) {
     return deduct(`Input VAT ${vat} is deducted: the supplier's earlier purchase invoice ${invoiceId} has no deduction because it predates the company's VAT registration (${evidence.fullVatRegistrationFrom}).`);
