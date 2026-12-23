@@ -72,6 +72,7 @@ import { isInvoiceImage, textHazardSignals } from "../tools/document-text-hazard
 import { groupByDigest } from "../file-digest-groups.js";
 import { deriveOwnCompanyRegistryCode } from "../company-registry-code.js";
 import { applyReverseChargeAutoDetection, reviewInputVatDeduction, reverseChargePhraseOnEstonianSupplier, shouldGateCreation, supplierCountryNeedsReview } from "./booking-policy.js";
+import { readRunJournals } from "./journal-recheck.js";
 import { buildExtractionConfidenceSignals } from "./extraction-signals.js";
 import { buildReferencedInvoiceForPaymentReceipt, selectBatchBankTransactions } from "./payment-matching.js";
 import { travelTicketPayerCheck, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN } from "./company-paid-ticket.js";
@@ -1255,7 +1256,8 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         // Execute gates writes on these reads (existing supplier / invoice
         // duplicate / bank match / intake cash-duplicate scan): re-read them
         // uncached once, before the projection pass. In-run creates are pushed
-        // onto the in-memory lists, so no per-row re-read is needed.
+        // onto the in-memory lists. Right before each create the purchase
+        // invoices are read again, and the journals around its date (P4).
         this.api.clients.invalidateListCache();
         this.api.purchaseInvoices.invalidateListCache();
         this.api.transactions.invalidateListCache();
@@ -1505,6 +1507,8 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         typeof review.file_index === "number" && review.bank_confirmation !== null
           ? [[review.file_index, review.bank_confirmation.transaction_id] as const]
           : []));
+      // P4: the projection pass has just read the journals, so this is normally served from the cache.
+      if (projection.some(result => result.status === "dry_run_preview")) context.runJournals = await readRunJournals(this.api.journals);
       const results = await runLoop(input.executionMode, false, input.legacyExecuteCreate, { backfill: false, approved, approvedBankTransactionIds });
       return finish(results, false);
     } finally {

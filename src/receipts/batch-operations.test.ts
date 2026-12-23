@@ -2692,8 +2692,9 @@ describe("receipt batch — journal already references the invoice number (Messe
     if (!outcome.ok) throw new Error(`runBatch failed: ${outcome.error.code}`);
     expect(outcome.value.results[0]!.status).toBe("created");
     expect(spies.createAndSetTotals).toHaveBeenCalledTimes(1);
-    // Execute: projection read + pre-create read, no retry needed.
-    expect(journalsOf(api).listAll).toHaveBeenCalledTimes(4);
+    // Execute: projection read + the run's whole read (P4; cached outside this mock) + pre-create window read, no retry needed.
+    expect(journalsOf(api).listAll).toHaveBeenCalledTimes(5);
+    expect(journalsOf(api).listAll).toHaveBeenLastCalledWith({ start_date: "2026-08-19", end_date: "2026-10-28" });
   });
 
   // Codex P0 review: the preview and the execute projection both read cleanly;
@@ -2722,8 +2723,8 @@ describe("receipt batch — journal already references the invoice number (Messe
     expect(result.status).toBe("needs_review");
     expect(result.journal_reference_scan_unavailable).toBe(true);
     expect(journalsOf(api).invalidateListCache).toHaveBeenCalledTimes(2);
-    // dry run 1 + projection 1 + pre-create 2 (the retry).
-    expect(journalsOf(api).listAll).toHaveBeenCalledTimes(4);
+    // dry run 1 + projection 1 + the run's whole read 1 (P4; cached outside this mock) + pre-create 2 (the retry).
+    expect(journalsOf(api).listAll).toHaveBeenCalledTimes(5);
     expectZeroWrites(spies);
   });
 
