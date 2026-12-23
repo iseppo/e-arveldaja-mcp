@@ -253,6 +253,7 @@ describe("HttpClient", () => {
 
     async function retryDelays(method: "GET" | "POST", first: Response): Promise<number[]> {
       vi.useFakeTimers();
+      resetAuthBrakes(); // the fake clock starts over, so the shared pace must too
       vi.setSystemTime(new Date("2026-12-11T10:00:00.000Z"));
       const fetchMock = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(json(200));
       const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");

@@ -165,6 +165,60 @@ export function rateLimitCooldownFor(baseUrl: string): RateLimitCooldown {
   return cooldown;
 }
 
+/**
+ * How many requests one API server gets from this process in any minute.
+ * Cloudflare in front of it does not publish its limit; it refused everything
+ * for five minutes after 238, 270 and 342 requests in 60 s (live, 2026-12-22/23).
+ * Up to `freeBurst` requests in the window go out at full speed.
+ */
+export const REQUEST_PACE = Object.freeze({
+  maxPerWindow: 220,
+  freeBurst: 110,
+  windowMs: 60_000,
+});
+
+/**
+ * Keeps this process below `REQUEST_PACE` for one API server, shared by every
+ * connection to it. Above the free burst the requests left in the window are
+ * spread evenly, so no single wait passes about windowMs / freeBurst (0.55 s):
+ * a long stop could leave a row half written or outlast a lock wait.
+ */
+export class RequestPace {
+  /** Send times of the last window, oldest first, on the monotonic clock. */
+  private slots: number[] = [];
+
+  constructor(private readonly monotonicNow: () => number = () => performance.now()) {}
+
+  /** Reserves the next send, at least `minDelayMs` from now, and returns the wait until it. */
+  reserve(minDelayMs = 0): number {
+    const now = this.monotonicNow();
+    const last = this.slots.at(-1);
+    const slot = Math.max(now + minDelayMs, last === undefined ? now : last + this.intervalAfter(last));
+    this.slots = this.slots.filter(at => slot - at < REQUEST_PACE.windowMs);
+    this.slots.push(slot);
+    return slot - now;
+  }
+
+  /** The smallest even spacing after `last` with which no later window goes over the maximum. */
+  private intervalAfter(last: number): number {
+    const recent = this.slots.filter(at => last - at < REQUEST_PACE.windowMs);
+    if (recent.length < REQUEST_PACE.freeBurst) return 0;
+    const free = REQUEST_PACE.maxPerWindow - recent.length;
+    // The extra millisecond absorbs rounding, which would let one request too many in at the window's edge.
+    return 1 + Math.max(...recent.map((at, index) => (at + REQUEST_PACE.windowMs - last) / (free + index + 1)));
+  }
+}
+
+const requestPaces = new Map<string, RequestPace>();
+
+/** The one request pace shared by every connection to `baseUrl`'s server. */
+export function requestPaceFor(baseUrl: string): RequestPace {
+  const server = normalizeServer(baseUrl);
+  let pace = requestPaces.get(server);
+  if (!pace) requestPaces.set(server, pace = new RequestPace());
+  return pace;
+}
+
 /** Connection fingerprints that got a successful (2xx) authenticated answer in this process. */
 const authenticatedConnections = new Set<string>();
 
@@ -177,9 +231,10 @@ export function hasAuthenticatedSuccess(connectionFingerprint: string): boolean 
   return authenticatedConnections.has(connectionFingerprint);
 }
 
-/** Test hook: forget every brake and 429 cooldown. */
+/** Test hook: forget every brake, 429 cooldown and request pace. */
 export function resetAuthBrakes(): void {
   brakes.clear();
   rateLimitCooldowns.clear();
+  requestPaces.clear();
   authenticatedConnections.clear();
 }

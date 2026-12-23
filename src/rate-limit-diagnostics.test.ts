@@ -51,7 +51,7 @@ beforeEach(() => {
   logFile = join(root, "config", RATE_LIMIT_LOG_FILE_NAME);
   vi.stubEnv("EARVELDAJA_CONFIG_DIR", join(root, "config"));
   vi.stubEnv("EARVELDAJA_RATE_LIMIT_DIAGNOSTICS", "true");
-  vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
   sentAt = [];
