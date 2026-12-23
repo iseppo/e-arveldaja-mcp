@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+**A bank row stored with the wrong direction is no longer booked to an invoice backwards.** A customer's payment entered without a direction was stored as money out, and confirming it to the sales invoice reduced your bank balance instead of increasing it. Now nothing is booked, and you are told how to correct the row or how to book a real refund. If you confirmed such a payment earlier, the bank balance in e-arveldaja differs from your statement.
+
+Details: new code `invoice_direction_conflict` (a stored `C` against an ordinary sale invoice, a stored `D` against an ordinary purchase invoice) in `confirm_transaction` and in exact matching, before any write; `suggest` offers no distribution for such rows. Credit notes and rows without a type are not judged by it.
+
+**VAT is no longer deducted by guesswork.** If a supplier's last bill had no VAT deduction, the next one waits for your decision. A saved booking rule answers for later bills: "-" for never, even if the last bill deducted VAT, or the VAT rate for always. Bills deducted by half still ask.
+
+**A total that includes an old debt or leaves out a prepayment is held.** Before, a 500 euro invoice with 500 euros of old debt could be prepared as 1000 euros. Now it waits for review, unless net and VAT prove the total.
+
+Details: `input_vat_deduction_unclear`, `reading_input_vat_choice_required`, `input_vat_note`, `balance_in_total`; a rule "-" books VAT on the cost account (article 11); the receipt batch shows the KMS § 30 notes.
+
+**The overview of unconfirmed bank rows no longer proposes the wrong invoice** when several match, when the payment text names another, or when the currency or the payer differs. It lists the possible invoices instead.
+
+**Payments for partly paid or partly credited invoices get an honest answer.** The tools cannot prove how much of such an invoice is open. They now say so and point to e-arveldaja, instead of asking for a new preview that would never help.
+
+Details: `analyze_unconfirmed_transactions` reuses the reconcile suggestion and otherwise returns `manual_review` with at most 10 `candidate_invoices` and `candidate_invoice_count`; `open_balance_unproven` explains partly settled and credit invoices; advice for payments that match a credit note fits the direction of the payment.
+
+**Bank import no longer guesses the client from part of a name.** A card payment to "Prisma" used to be linked to "Prisma Print OÜ" if that was the only client containing the name, and could then be booked from that supplier's history. The row is now imported without a client, and the possible client is shown to you.
+
+Details: CAMT `clients_id` is set only for `reg_code` and `exact_name`; new `possible_client` field and `camt_possible_client` warning.
+
+**Imports are much faster and send far fewer requests.** Before every write the tools still check the books again, but Wise and receipt imports now check only 35 days either side of the rows being written. A change that somebody makes elsewhere during the import, dated outside that window, is not noticed. If a bank row or journal inside it is confirmed or cancelled during the import, the remaining rows are not written and a new preview is needed.
+
+Details, measured on a synthetic ledger: Wise own transfer 127 to 10 GETs, card row 16 to 1, five receipts 285 to 165; CAMT and LHV execute computes each row's identity once per run (60 rows: 53 s to 11 s CPU). Disagreeing reads stop with `ledger_reads_disagree`. Identical list reads in flight are shared.
+
+**When e-arveldaja says "too many requests", the server now waits instead of pushing on.** Pauses of up to 15 seconds are waited out without an error. For a longer pause you get one clear message with the time to try again, and nothing is sent until then. A long session log now shows the newest entries.
+
+Details: per-server 429 cooldown (`rate_limit_cooldown`, `retry_not_before`, at most 15 min; at most 20 s of 429 waits per request); `stopped_early` in `batch_confirm_journals` and `batch_delete_transactions`; `get_session_log` drops whole entries from the old end.
+
 ## [0.58.1] - 2026-12-22
 
 **Matching bank payments no longer takes hundreds of extra requests when you have years of paid invoices.** The assistant checks fresh invoice lists at preview and again before confirming. It still checks order numbers in the notes of paid purchases.
