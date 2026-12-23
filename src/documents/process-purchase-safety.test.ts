@@ -496,56 +496,67 @@ describe("verified reading never turns an undeducted history into a deduction (D
 
   interface HandlerPayload {
     status?: string; saved?: boolean; unresolved_questions?: string[]; next_step_summary?: string;
-    result?: { workflow: { needs_review: unknown[] } }; proposed_action?: { args: Record<string, unknown> };
+    result?: { workflow: { needs_review: unknown[] }; plan_handles?: { create: string }; approved_manifest?: unknown[] }; proposed_action?: { args: Record<string, unknown> };
   }
 
-  it("a held receipt: the question, the owner's saved rule, and a batch that no longer holds; or this one bill booked alone (M07)", async () => {
+  it.each(["-", "24", "one bill", "half"] as const)("a held receipt, its question and the owner's answer through the real handlers: %s (M07)", async answer => {
     const rules = await import("../accounting-rules.js");
-    for (const exit of ["rule", "one bill"] as const) {
-      vi.stubEnv("EARVELDAJA_RULES_FILE", join(mkdtempSync(join(tmpdir(), "earv-vat-exit-")), "accounting-rules.md"));
-      rules.resetAccountingRulesCache();
-      try {
-        const w = world();
-        undeducted(w, {});
-        vi.stubEnv("EARVELDAJA_ALLOWED_PATHS", dirname(w.path));
-        const server = createMockToolServer();
-        registerReceiptInboxTools(server, w.api, w.runtime);
-        registerAccountingInboxTools(server, w.api, w.runtime);
-        const tool = async (name: string, args: Record<string, unknown>) => parseToolPayload<HandlerPayload>((await getRegisteredToolHandler(server, name)(args)).content[0]!.text);
-        const batch = async () => (await tool("receipt_batch", { mode: "dry_run", folder_path: dirname(w.path), accounts_dimensions_id: 100 })).result!.workflow.needs_review;
-        const held = await batch();
-        expect(held).toHaveLength(1);
-        const review_item_json = JSON.stringify({ review_type: "receipt_review", item: held[0] });
+    vi.stubEnv("EARVELDAJA_RULES_FILE", join(mkdtempSync(join(tmpdir(), "earv-vat-exit-")), "accounting-rules.md"));
+    rules.resetAccountingRulesCache();
+    try {
+      const w = world();
+      const onCost = { ...w.details[501].items[0], vat_accounts_id: 5000, cl_vat_articles_id: 11 };
+      if (answer === "half") w.details[501].items = [w.details[501].items[0], onCost];
+      else undeducted(w, {});
+      vi.stubEnv("EARVELDAJA_ALLOWED_PATHS", dirname(w.path));
+      const server = createMockToolServer();
+      registerReceiptInboxTools(server, w.api, w.runtime);
+      registerAccountingInboxTools(server, w.api, w.runtime);
+      const tool = async (name: string, args: Record<string, unknown>) => parseToolPayload<HandlerPayload>((await getRegisteredToolHandler(server, name)(args)).content[0]!.text);
+      const batch = async (args: Record<string, unknown> = { mode: "dry_run" }) => (await tool("receipt_batch", { folder_path: dirname(w.path), accounts_dimensions_id: 100, ...args })).result!;
+      const held = (await batch()).workflow.needs_review;
+      expect(held).toHaveLength(1);
+      const review_item_json = JSON.stringify({ review_type: "receipt_review", item: held[0] });
 
-        const resolved = await tool("continue_accounting_workflow", { action: "resolve_review", review_item_json });
-        expect(resolved.status).toBe("needs_answers");
-        expect(resolved.unresolved_questions).toHaveLength(1);
-        // The next step names both exits.
-        expect(resolved.next_step_summary).toMatch(/For this bill only: book this one document .*process_accounting_document/);
-        expect(resolved.next_step_summary).toMatch(/every bill of this supplier: .*save_as_rule=true and rule_override_json .*"vat_rate_dropdown": "-"/);
+      const resolved = await tool("continue_accounting_workflow", { action: "resolve_review", review_item_json });
+      expect(resolved.status).toBe("needs_answers");
+      expect(resolved.unresolved_questions).toEqual([expect.stringContaining(answer === "half" ? "half deductible" : "or deductible?")]);
+      expect(resolved.next_step_summary).toMatch(/For this bill only: book this one document .*process_accounting_document/);
+      const prepare = (rule: Record<string, unknown>) => tool("continue_accounting_workflow", { action: "prepare_action", save_as_rule: true, review_item_json, rule_override_json: JSON.stringify(rule) });
 
-        if (exit === "one bill") {
-          const items = [{ ...w.booking.items[0], vat_accounts_id: w.booking.items[0]!.purchase_accounts_id, cl_vat_articles_id: 11 }];
-          const ready = await w.verify({ items });
-          await w.call({ mode: "create", file_path: w.path, plan_handle: ready.plan_handle, owner_answers: {} });
-          expect(w.create.mock.calls[0]![0].items[0]).toMatchObject({ total_net_price: 100, vat_accounts_id: 5000, cl_vat_articles_id: 11 });
-          continue;
+      if (answer === "one bill" || answer === "half") {
+        const base = w.booking.items[0]!;
+        const cost = { ...base, vat_accounts_id: 5000, cl_vat_articles_id: 11 };
+        const items = answer === "half" ? [{ ...base, total_net_price: 50 }, { ...cost, total_net_price: 50 }] : [cost];
+        if (answer === "half") {
+          // No rule is offered, and one saved anyway does not settle this supplier.
+          expect((await prepare({ match: "Näidis OÜ", vat_rate_dropdown: "-" })).status).toBe("needs_answers");
+          rules.saveAutoBookingRule({ match: "Näidis OÜ", vat_rate_dropdown: "-" });
+          expect((await batch()).workflow.needs_review).toHaveLength(1);
         }
+        const ready = await w.verify({ items });
+        expect(ready.status).toBe("ready");
+        await w.call({ mode: "create", file_path: w.path, plan_handle: ready.plan_handle, owner_answers: {} });
+        expect(w.create.mock.calls[0]![0].items).toMatchObject(items.map(({ total_net_price, vat_accounts_id }) => ({ total_net_price, vat_accounts_id })));
+        return;
+      }
 
-        const prepare = (rule: Record<string, unknown>) => tool("continue_accounting_workflow", { action: "prepare_action", save_as_rule: true, review_item_json, rule_override_json: JSON.stringify(rule) });
-        // No answer, an answer without the supplier, and a rate that is none leave a question open.
-        for (const open of [{ match: "Näidis OÜ" }, { vat_rate_dropdown: "-" }, { match: "Näidis OÜ", vat_rate_dropdown: "never" }]) {
-          const again = await prepare(open);
-          expect(again.status, JSON.stringify(open)).toBe("needs_answers");
-          expect(again.unresolved_questions).toHaveLength(1);
-        }
-        const prepared = await prepare({ match: "Näidis OÜ", vat_rate_dropdown: "-" });
-        expect(prepared).toMatchObject({ status: "ready_for_approval", unresolved_questions: [], proposed_action: { tool: "save_auto_booking_rule", approval_required: true } });
-        const saved = await tool("save_auto_booking_rule", desandboxAllStrings(prepared.proposed_action!.args));
-        expect(saved).toMatchObject({ saved: true });
-        expect(await batch()).toEqual([]);
-      } finally { vi.unstubAllEnvs(); rules.resetAccountingRulesCache(); }
-    }
+      expect(resolved.next_step_summary).toMatch(/every bill of this supplier: .*save_as_rule=true and rule_override_json .*"vat_rate_dropdown": "-"/);
+      // No answer, an answer without the supplier, and a rate that is none leave a question open.
+      for (const open of [{ match: "Näidis OÜ" }, { vat_rate_dropdown: answer }, { match: "Näidis OÜ", vat_rate_dropdown: "never" }]) {
+        const again = await prepare(open);
+        expect(again.status, JSON.stringify(open)).toBe("needs_answers");
+        expect(again.unresolved_questions).toHaveLength(1);
+      }
+      const prepared = await prepare({ match: "Näidis OÜ", vat_rate_dropdown: answer });
+      expect(prepared).toMatchObject({ status: "ready_for_approval", unresolved_questions: [], proposed_action: { tool: "save_auto_booking_rule", approval_required: true } });
+      expect(await tool("save_auto_booking_rule", desandboxAllStrings(prepared.proposed_action!.args))).toMatchObject({ saved: true });
+      const rerun = await batch();
+      expect(rerun.workflow.needs_review).toEqual([]);
+      await batch({ mode: "create", plan_handle: rerun.plan_handles!.create, approved_manifest: rerun.approved_manifest });
+      expect(w.create.mock.calls[0]![0].items).toMatchObject([{ total_net_price: 100, vat_rate_dropdown: "24",
+        ...(answer === "-" ? { vat_accounts_id: 5000, cl_vat_articles_id: 11 } : { vat_accounts_id: 1510, cl_vat_articles_id: 1 }) }]);
+    } finally { vi.unstubAllEnvs(); rules.resetAccountingRulesCache(); }
   });
 
   it.each([
