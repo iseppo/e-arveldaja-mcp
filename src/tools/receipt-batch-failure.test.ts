@@ -235,13 +235,14 @@ async function dryRunApproval(
 }
 
 describe("process_receipt_batch rollback handling", () => {
-  it("prefers accounting-rules.md over generic fallback suggestions in dry run", async () => {
+  // DOC-1: a rule rate "-" on a bill that charges VAT is held; before, the batch deducted that VAT.
+  it.each([["24", false], ["-", true]] as const)("prefers accounting-rules.md over generic fallback suggestions in dry run (rule rate %s)", async (rate, held) => {
     useRulesFile(`# Accounting Rules
 
 ## Auto Booking
 | match | category | purchase_article_id | purchase_account_id | vat_rate_dropdown | reason |
 | --- | --- | --- | --- | --- | --- |
-| Runikon Retail OÜ | saas_subscriptions | 999 | 5510 | - | Supplier-specific receipt rule |
+| Runikon Retail OÜ | saas_subscriptions | 999 | 5510 | ${rate} | Supplier-specific receipt rule |
 `);
 
     mockReceiptFolder();
@@ -295,9 +296,13 @@ describe("process_receipt_batch rollback handling", () => {
       item: {
         cl_purchase_articles_id: 999,
         purchase_accounts_id: 5510,
-        vat_rate_dropdown: "-",
+        vat_rate_dropdown: rate,
       },
     });
+    if (held) {
+      expect(payload.results[0]).toMatchObject({ status: "needs_review", llm_fallback: { confidence_signals: expect.arrayContaining(["input_vat_deduction_unclear"]) } });
+      return;
+    }
     expect(payload.workflow).toMatchObject({
       contract: "workflow_action_v1",
       recommended_next_action: {
