@@ -1438,6 +1438,18 @@ export function pickAutoBookingRule(
   return pick(rule => rule.category === undefined);
 }
 
+/**
+ * The saved rule that a save of `input` would replace, when it holds booking fields that `input` leaves out: a save
+ * writes the whole rule, so those fields would be lost. A rule file that cannot be read is not reported.
+ */
+export function savedRuleLosingFields(input: SaveAutoBookingRuleInput): { rule: AccountingAutoBookingRule; dropped: string[] } | undefined {
+  const key = (rule: Pick<SaveAutoBookingRuleInput, "match" | "category">) =>
+    `${normalizeAutoBookingRuleMatch(rule.match)}\n${(rule.category ?? "").trim().toLowerCase()}`;
+  const rule = loadAccountingRules().auto_booking?.counterparties?.find(saved => key(saved) === key(input));
+  const dropped = rule ? AUTO_BOOKING_RULE_ACTION_FIELDS.filter(field => rule[field] !== undefined && input[field] === undefined) : [];
+  return rule && dropped.length > 0 ? { rule, dropped } : undefined;
+}
+
 export function getLiabilityClassificationRule(accountId: number): LiabilityClassificationRule | undefined {
   return loadAccountingRules().annual_report?.liability_classification?.[String(accountId)];
 }

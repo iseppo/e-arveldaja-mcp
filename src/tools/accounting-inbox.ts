@@ -47,9 +47,16 @@ import {
   hasAnyAutoBookingRuleActionField,
   normalizeAutoBookingRuleMatch,
   saveAutoBookingRule,
+  savedRuleLosingFields,
   describeAccountingRuleScope,
   type AccountingRuleScope,
 } from "../accounting-rules.js";
+
+/** The rule store's field names that save_auto_booking_rule calls differently. */
+const PUBLIC_RULE_ARG_NAME: Record<string, string> = {
+  purchase_account_id: "purchase_accounts_id",
+  liability_account_id: "liability_accounts_id",
+};
 
 /** Payload of save_auto_booking_rule. */
 export interface SaveAutoBookingRulePayload extends AccountingRuleScope {
@@ -60,6 +67,7 @@ export interface SaveAutoBookingRulePayload extends AccountingRuleScope {
   category?: string;
   note: string;
 }
+import { toolError } from "../tool-error.js";
 import { projectWorkflowResponse, remapHiddenGranularTool, remapHiddenGranularWorkflowEnvelope, workflowFromAccountingInboxPayload, type WorkflowEnvelope } from "../workflow-response.js";
 import { createPublicWorkflowStateDetail, WorkflowStateStoreError, type PublicWorkflowStateDetail } from "../workflow-state-store.js";
 import { incompleteDayNotice, runAccountingInboxDryRunPipeline } from "./accounting-inbox-autopilot-service.js";
@@ -2293,10 +2301,6 @@ function prepareReviewAction(
       // outbound args target the public save_auto_booking_rule tool, whose
       // account params were pluralized (purchase_accounts_id / liability_accounts_id)
       // in the 1.0 contract pass. Read internal, emit the public param name.
-      const PUBLIC_RULE_ARG_NAME: Record<string, string> = {
-        purchase_account_id: "purchase_accounts_id",
-        liability_account_id: "liability_accounts_id",
-      };
       for (const key of [
         "purchase_article_id",
         "purchase_account_id",
@@ -3831,7 +3835,7 @@ export function registerAccountingInboxTools(
 
   registerTool(server,
     "save_auto_booking_rule",
-    "Save or update one stable counterparty auto-booking default. Use only after the treatment has been confirmed and approved.",
+    "Save or update one stable counterparty auto-booking default. A save writes the whole rule: to change one field, pass the saved ones too. Use only after the treatment has been confirmed and approved.",
     {
       match: z.string().min(1).describe("Counterparty match text, usually the supplier or counterparty name stem"),
       category: z.enum(AUTO_BOOKING_CATEGORIES).optional().describe("Optional classification category such as saas_subscriptions or bank_fees"),
@@ -3842,9 +3846,10 @@ export function registerAccountingInboxTools(
       vat_rate_dropdown: z.string().optional().describe("Optional VAT rate dropdown value"),
       reversed_vat_id: z.number().int().optional().describe("Optional reverse-charge VAT flag"),
       reason: z.string().optional().describe("Optional short explanation for the rule"),
+      replace_existing: z.boolean().optional().describe("True only when the owner approved dropping the saved rule's fields that are left out here"),
     },
     { ...mutate, title: "Save Auto-Booking Rule" },
-    async ({ match, category, purchase_article_id, purchase_accounts_id, purchase_account_dimensions_id, liability_accounts_id, vat_rate_dropdown, reversed_vat_id, reason }) => {
+    async ({ match, category, purchase_article_id, purchase_accounts_id, purchase_account_dimensions_id, liability_accounts_id, vat_rate_dropdown, reversed_vat_id, reason, replace_existing }) => {
       // Public params use the plural FK convention; the persisted rule store and
       // its downstream consumers keep the legacy singular field names.
       const purchase_account_id = purchase_accounts_id;
@@ -3883,7 +3888,7 @@ export function registerAccountingInboxTools(
         );
       }
 
-      const result = saveAutoBookingRule({
+      const rule = {
         match: cleanMatch,
         category,
         purchase_article_id,
@@ -3893,7 +3898,21 @@ export function registerAccountingInboxTools(
         vat_rate_dropdown: cleanVatRateDropdown,
         reversed_vat_id,
         reason: cleanReason,
-      });
+      };
+      const losing = replace_existing === true ? undefined : savedRuleLosingFields(rule);
+      if (losing) {
+        const publicName = (field: string) => PUBLIC_RULE_ARG_NAME[field] ?? field;
+        const dropped = losing.dropped.map(publicName);
+        return toolError({
+          error: `Nothing was saved. A rule for this match and category exists, and this save would drop its ${dropped.join(", ")}. ` +
+            "Repeat the call with the fields of saved_rule that stay, or, when the owner approves dropping them, with replace_existing: true.",
+          error_code: "auto_booking_rule_fields_dropped",
+          dropped_fields: dropped,
+          saved_rule: Object.fromEntries(Object.entries(losing.rule).map(([field, value]) => [publicName(field), value])),
+        });
+      }
+
+      const result = saveAutoBookingRule(rule);
 
       const payload: SaveAutoBookingRulePayload = {
         saved: true,

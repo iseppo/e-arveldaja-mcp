@@ -31,7 +31,7 @@ import {
   type InboxLightyearFilePayload,
   type SaveAutoBookingRulePayload,
 } from "./accounting-inbox.js";
-import { initAccountingRulesConnection } from "../accounting-rules.js";
+import { findAutoBookingRule, normalizeAutoBookingRuleMatch, initAccountingRulesConnection } from "../accounting-rules.js";
 import { registerReceiptInboxTools } from "./receipt-inbox.js";
 import { registerLightyearTools } from "./lightyear-investments.js";
 import { preflightCamt053Xml } from "../camt/parser.js";
@@ -2224,6 +2224,35 @@ ${entryXml}
       restore("EARVELDAJA_RULES_FILE", saved.file);
       restore("EARVELDAJA_CONFIG_DIR", saved.config);
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["file", "dir"])("save_auto_booking_rule does not drop a saved rule's other fields unasked (rules %s)", async storage => {
+    const root = await mkdtemp(join(tmpdir(), "earv-auto-rule-drop-"));
+    workspacesToClean.push(root);
+    vi.stubEnv("EARVELDAJA_RULES_FILE", storage === "file" ? join(root, "accounting-rules.md") : undefined);
+    vi.stubEnv("EARVELDAJA_RULES_DIR", storage === "dir" ? join(root, "accounting-rules") : undefined);
+    try {
+      const { handler } = setupAccountingInboxTool({}, "save_auto_booking_rule");
+      const save = async (args: Record<string, unknown>) => parseToolPayload<{ action?: string; saved_rule?: unknown }>((await handler(args)).content[0]!.text);
+      const full = { match: "Näidis OÜ", purchase_accounts_id: 5230, liability_accounts_id: 2315, vat_rate_dropdown: "24" };
+      expect((await save(full)).action).toBe("inserted");
+
+      const refused = await save({ match: "näidis oü", vat_rate_dropdown: "-" });
+      expect(refused).toMatchObject({
+        error_code: "auto_booking_rule_fields_dropped",
+        dropped_fields: ["purchase_accounts_id", "liability_accounts_id"],
+      });
+      expect(desandboxAllStrings(refused.saved_rule)).toEqual(full);
+      expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Näidis OÜ"))).toMatchObject({ purchase_account_id: 5230, vat_rate_dropdown: "24" });
+
+      // Another category is another rule; the full set and an approved replacement are written.
+      expect((await save({ match: "Näidis OÜ", category: "bank_fees", vat_rate_dropdown: "-" })).action).toBe("inserted");
+      expect((await save({ ...full, vat_rate_dropdown: "-" })).action).toBe("updated");
+      expect((await save({ match: "Näidis OÜ", purchase_accounts_id: 5230, replace_existing: true })).action).toBe("updated");
+      expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Näidis OÜ"))).toEqual(expect.objectContaining({ purchase_account_id: 5230, liability_account_id: undefined }));
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
