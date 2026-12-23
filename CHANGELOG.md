@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-23
+
 **A bank row stored with the wrong direction is no longer booked to an invoice backwards.** A customer's payment entered without a direction was stored as money out, and confirming it to the sales invoice reduced your bank balance instead of increasing it. Now nothing is booked, and you are told how to correct the row or how to book a real refund. If you confirmed such a payment earlier, the bank balance in e-arveldaja differs from your statement.
 
 Details: new code `invoice_direction_conflict` (a stored `C` against an ordinary sale invoice, a stored `D` against an ordinary purchase invoice) in `confirm_transaction` and in exact matching, before any write; `suggest` offers no distribution for such rows. Credit notes and rows without a type are not judged by it.
