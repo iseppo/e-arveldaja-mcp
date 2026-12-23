@@ -27,7 +27,6 @@ export interface DistributionCommand {
 export interface DistributionsProjection {
   commands: DistributionCommand[];
   manualResults: Array<Record<string, unknown>>;
-  reviewedInOrder: LightyearDistribution[];
   distributionsInOrder: LightyearDistribution[];
   newSet: Set<number>;
   duplicates: LightyearDistribution[];
@@ -332,7 +331,6 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
 
   return {
     commands, manualResults,
-    reviewedInOrder: reviewed,
     distributionsInOrder: distributions,
     newSet, duplicates, reviewCandidates,
     warnings,

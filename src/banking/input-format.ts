@@ -1,7 +1,7 @@
 import type { FileInputSnapshot } from "../file-input-snapshot.js";
 import { preflightCamt053Xml } from "../camt/parser.js";
 import { preflightWiseCsv } from "../wise/preflight.js";
-import type { CamtPreflightResult, ImportRejectedField } from "../camt/types.js";
+import type { CamtPreflightResult } from "../camt/types.js";
 import type { WisePreflightResult } from "../wise/types.js";
 import { probeLhvStatementJson } from "../lhv/statement-adapter.js";
 
@@ -83,4 +83,3 @@ export function detectBankInputFormat(snapshot: FileInputSnapshot): BankInputFor
   };
 }
 
-export type { ImportRejectedField };

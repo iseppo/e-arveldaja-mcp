@@ -5,7 +5,7 @@ import { isStrictDate } from "../strict-date.js";
 import { instantMs, tallinnDateOf, tallinnLocalTime } from "../settlement-time.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 
-export { instantMs, tallinnDateOf, tallinnLocalTime };
+export { tallinnDateOf, tallinnLocalTime };
 import type {
   CamtBalance,
   CamtProvisionalRowOptIn,
@@ -19,9 +19,6 @@ import type {
 // the rows go through the CAMT import pipeline unchanged. No MCP, HTTP,
 // filesystem, audit or environment module. `today` (Europe/Tallinn) is
 // injected by the caller.
-
-/** The bank-input format name of an LHV MCP statement. */
-export const LHV_JSON_FORMAT = "lhv_json" as const;
 
 /** The account currency this adapter supports (non-EUR LHV sub-accounts are out of scope). */
 const LHV_ACCOUNT_CURRENCY = "EUR";

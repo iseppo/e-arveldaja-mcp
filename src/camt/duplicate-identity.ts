@@ -39,15 +39,9 @@ import { camtMarkerLine } from "../ledger-markers/description-codec.js";
 // Keep the existing identity imports stable. Both renderers use the same marker format.
 export {
   CAMT_DESCRIPTION_METADATA_PREFIX,
-  type CamtDescriptionMetadata,
-  bankReferenceHash,
   bankReferenceLookupKey,
   buildCamtEntrySignatureForParsedEntry,
-  encodeCamtMetadataValue,
-  entryBankReferenceKey,
   extractCamtDescriptionMetadata,
-  legacyTransactionTypeForDirection,
-  markerInstructionId,
   markerSafeDescription,
   normalizeOptionalReference,
   stripCamtDescriptionMetadata,

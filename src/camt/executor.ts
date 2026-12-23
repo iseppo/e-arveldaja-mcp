@@ -20,7 +20,7 @@ import { HttpError } from "../http-client.js";
 import { roundMoney } from "../money.js";
 import { CROSS_SOURCE_BALANCE_GATE, CROSS_SOURCE_SETTLEMENT_WINDOW_DAYS, dayHoldFor, isCrossSourceSituation } from "./day-reconciliation.js";
 import { appendStatementBalance, getStatementBalanceIdentityWarning, readStatementBalances } from "../statement-balance-store.js";
-import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
+import { PlanStoreError, type PlanRecord } from "../plan-store.js";
 import {
   assertFileInputSnapshotIdentity,
   capturePlanBoundFileInputSnapshot,
@@ -1708,4 +1708,3 @@ async function executeLockedCamtImport(
 }
 
 // Re-exports used by the operation facade.
-export type { FileInputSource, PlanData };

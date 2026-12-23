@@ -11,12 +11,6 @@ import type {
   WorkflowStateStatus,
 } from "./workflow-state-types.js";
 
-export type {
-  PublicWorkflowRecord,
-  PublicWorkflowScalar,
-  PublicWorkflowValue,
-  WorkflowStateStatus,
-} from "./workflow-state-types.js";
 
 // A workflow handle carries inert, server-owned state between continuation
 // calls of an in-progress workflow. Unlike the operation-result store it has NO

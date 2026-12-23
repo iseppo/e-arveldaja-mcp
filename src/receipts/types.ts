@@ -21,7 +21,6 @@ export type {
   ReceiptFileInfo,
   ReceiptScanResult,
 } from "../tools/receipt-inbox-types.js";
-export type { ReceiptDirectoryAccessOptions } from "../tools/receipt-inbox-files.js";
 
 /**
  * Resolved inputs for one receipt-batch run. The file-reference resolution,

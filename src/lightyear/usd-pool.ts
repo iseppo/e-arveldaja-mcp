@@ -108,7 +108,7 @@ export interface UsdPoolEvent {
 
 export type UsdPoolRecord = UsdPoolEvent | UsdPoolCheckpoint;
 
-export { canonicalPoolPostings, isEurJournal, journalBrokerNetCents, type PoolPosting } from "./journal-evidence.js";
+export { canonicalPoolPostings, isEurJournal, type PoolPosting } from "./journal-evidence.js";
 
 /** A statement leg of a conversion, as normalized for journal-free evidence (amounts signed as on the statement). */
 export interface ConversionLegEvidence {

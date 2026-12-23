@@ -20,10 +20,8 @@ import {
 } from "../purchase-invoice-totals.js";
 
 // Preserve the adapter's public API for existing callers.
-export { purchaseBaseAmountAgrees, purchaseBaseTotalsAgree, purchaseDraftTotalsAgree } from "../purchase-invoice-policy.js";
 export {
   normalizeItemsForNonVat, predictPurchaseItemAmounts, previewPurchaseInvoiceTotals, purchaseItemsAllZeroPriceRefusal,
-  resolvePurchaseInvoiceTotals, type PurchaseInvoiceTotalsResolution, type PurchaseItemAmounts,
 } from "../purchase-invoice-totals.js";
 
 export type CreatedDraftCleanup = "not_attempted" | "deleted" | "invalidated" | "failed" | "unknown";

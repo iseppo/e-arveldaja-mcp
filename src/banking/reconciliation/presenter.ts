@@ -302,9 +302,8 @@ export type ReconCompactPayload = { summary: OperationSummaryV1 };
 export function reconPlanErrorPayload(
   category: string,
   message: string,
-  retry: OperationFailure["retry"] = "never",
 ): ReconPlanErrorPayload {
-  return { error: message, category, retry, mutation_occurred: false };
+  return { error: message, category, retry: "never", mutation_occurred: false };
 }
 
 export function reconPlanError(category: string, message: string): CallToolResult {

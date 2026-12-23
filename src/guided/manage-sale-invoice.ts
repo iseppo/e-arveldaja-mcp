@@ -48,11 +48,6 @@ function renderRead(value: SaleInvoiceReadResult, view: "brief" | "full" | undef
   return { mode: "read", action: value.action, data: value.data };
 }
 
-export type ManageSaleInvoiceRecoveryPayload = {
-  mutation_occurred: false;
-  next_step: string;
-} & ({ status: "recovery_adopted"; invoice_id: number } | { status: "recovery_released"; released_marker: string });
-
 /** The manage_sale_invoice mode='execute' success payload. */
 export interface ManageSaleInvoiceExecutePayload {
   mode: "execute";

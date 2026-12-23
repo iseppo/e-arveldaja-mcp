@@ -1973,11 +1973,9 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             const ambiguous = isAmbiguousPostCreateFailure(error);
             const nextAction = failedStage === "transaction_reread"
               ? `Use existing purchase invoice ${invoiceId}. Freshly read transaction ${transaction.id}, then continue only after explicit approval.`
-              : failedStage === "invoice_invalidation"
-                ? `Freshly read existing purchase invoice ${invoiceId} before any further action, then continue only after explicit approval.`
-                : failedStage === "invoice_confirmation"
-                  ? `Use existing purchase invoice ${invoiceId}. Freshly read that invoice and transaction ${transaction.id}, then continue only after explicit approval.`
-                  : `Use existing ${createdInvoiceStatus === "CONFIRMED" ? "confirmed " : ""}purchase invoice ${invoiceId} (status ${createdInvoiceStatus}). Freshly read transaction ${transaction.id}, then continue only after explicit approval.`;
+              : failedStage === "invoice_confirmation"
+                ? `Use existing purchase invoice ${invoiceId}. Freshly read that invoice and transaction ${transaction.id}, then continue only after explicit approval.`
+                : `Use existing ${createdInvoiceStatus === "CONFIRMED" ? "confirmed " : ""}purchase invoice ${invoiceId} (status ${createdInvoiceStatus}). Freshly read transaction ${transaction.id}, then continue only after explicit approval.`;
             const bank = bankConfirmationPartial(error, transaction.id!);
             partialMutations.push({
               ...(bank ? { changed_fields: bank.changed_fields, bank_partial: bank } : {}),

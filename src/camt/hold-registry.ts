@@ -263,7 +263,3 @@ export const CAMT_ACK_REFUSAL_SPECS = {
     suggested_exit: "Show both rows and let the owner move the claim.",
   }),
 } as const satisfies HoldRegistry<CamtAcknowledgementRefusalCode>;
-
-export function isCamtSkipCode(code: string | undefined): code is CamtSkipCode {
-  return code !== undefined && Object.hasOwn(CAMT_SKIP_SPECS, code);
-}

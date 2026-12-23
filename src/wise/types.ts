@@ -456,4 +456,3 @@ export interface WiseForeignInvoiceNote {
   message?: string;
 }
 
-export type { PurchaseInvoice };

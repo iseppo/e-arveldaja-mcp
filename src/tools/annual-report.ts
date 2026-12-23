@@ -62,7 +62,7 @@ interface PostingPreview {
 }
 
 interface JournalProposal {
-  source: "closing" | "accrual";
+  source: "closing";
   auto_executable: boolean;
   dry_run: boolean;
   title: string;
