@@ -48,6 +48,7 @@ import {
   normalizeAutoBookingRuleMatch,
   saveAutoBookingRule,
   savedRuleLosingFields,
+  ruleFileInTheWay,
   unreadableSavedRule,
   describeAccountingRuleScope,
   type AccountingRuleScope,
@@ -3931,6 +3932,16 @@ export function registerAccountingInboxTools(
         reversed_vat_id,
         reason: cleanReason,
       };
+      // replace_existing means replacing this same rule, so it never writes over another file content.
+      const inTheWay = ruleFileInTheWay(rule);
+      if (inTheWay) {
+        return toolError({
+          error: `Nothing was saved. This rule would be written to ${inTheWay.path}, but that file already holds ` +
+            `${inTheWay.holds === "another_rule" ? "a rule for another counterparty or category" : "a text that is not a booking rule"}. ` +
+            "Rename or move that file, then repeat the call. replace_existing does not write over it.",
+          error_code: "auto_booking_rule_file_in_use",
+        });
+      }
       const unreadable = unreadableSavedRule(rule);
       if (unreadable && !(unreadable.replaceable && replace_existing === true)) {
         return toolError({

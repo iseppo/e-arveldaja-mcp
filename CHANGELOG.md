@@ -10,9 +10,9 @@ Details: `transfer_leg_outside_date_gap` reason and the reconcile-bank workflow;
 
 Details: a partial `"-"` rule holds as `input_vat_deduction_unclear` / `reading_input_vat_choice_required` unless the history kept the VAT in the cost; `review_guidance` lists the VAT treatments, so `resolve_review` returns `needs_answers`; `prepare_action` with `save_as_rule` accepts `match` and `vat_rate_dropdown` as the answer. An open account or supplier question is asked beside it.
 
-**Changing one field of a saved booking rule no longer silently deletes the others.** Nothing is saved until the other fields are repeated or you agree to drop them. A saved rule that cannot be read is not written over either.
+**Changing one field of a saved booking rule no longer silently deletes the others.** Nothing is saved until the other fields are repeated or you agree to drop them. A saved rule that cannot be read is not written over either, and neither is a file that holds another rule or your own notes: you are told which file to rename or move.
 
-Details: `save_auto_booking_rule` returns `auto_booking_rule_fields_dropped` with `saved_rule` (a `reason` counts too), or `auto_booking_rule_unreadable`; new optional `replace_existing`.
+Details: `save_auto_booking_rule` returns `auto_booking_rule_fields_dropped` with `saved_rule` (a `reason` counts too), `auto_booking_rule_unreadable`, or `auto_booking_rule_file_in_use` (`replace_existing` does not override this one); new optional `replace_existing`.
 
 **Previews show what you are approving.** Recurring sales invoices show the currency of each amount, and a source invoice without a currency is not copied. Bank import approval pages show the bank account and the client. Classification approvals show how many purchase invoices will be created, apart from the bank rows that are booked directly to an account.
 

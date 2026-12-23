@@ -1442,6 +1442,24 @@ const savedRuleKey = (rule: { match: string; category?: string }) =>
   `${normalizeAutoBookingRuleMatch(rule.match)}\n${(rule.category ?? "").trim().toLowerCase()}`;
 
 /**
+ * The file a save of `input` would write over although it holds something else: a rule for another match or
+ * category, or a text that is not a rule. An unreadable rule for this match is unreadableSavedRule's case.
+ */
+export function ruleFileInTheWay(input: SaveAutoBookingRuleInput): { path: string; holds: "another_rule" | "not_a_rule" } | undefined {
+  const storage = resolveStorage();
+  if (storage.mode === "file") return undefined;
+  const target = autoBookingConceptRelativeTarget(input.match, input.category);
+  const path = resolve(storage.dir, target);
+  if (!existsSync(path)) return undefined;
+  const inspected = inspectAutoBookingConcept(target, readFileSync(path, "utf8"));
+  if (inspected.kind === "ignored") return { path, holds: "not_a_rule" };
+  const same = inspected.kind === "rule"
+    ? savedRuleKey(inspected.rule) === savedRuleKey(input)
+    : inspected.entry.match === undefined || normalizeAutoBookingRuleMatch(inspected.entry.match) === normalizeAutoBookingRuleMatch(input.match);
+  return same ? undefined : { path, holds: "another_rule" };
+}
+
+/**
  * The saved rule of `input` that cannot be read, so a save would lose or shadow fields nobody can name.
  * `replaceable`: the save writes over exactly that rule. False when the unreadable file is another one.
  */

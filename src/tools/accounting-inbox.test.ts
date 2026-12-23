@@ -2316,6 +2316,53 @@ ${entryXml}
     }
   });
 
+  it("save_auto_booking_rule does not write over a file that holds something else, also with replace_existing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "earv-auto-rule-in-the-way-"));
+    workspacesToClean.push(root);
+    const folder = join(root, "accounting-rules", "auto-booking");
+    vi.stubEnv("EARVELDAJA_RULES_FILE", undefined);
+    vi.stubEnv("EARVELDAJA_RULES_DIR", join(root, "accounting-rules"));
+    resetAccountingRulesCache();
+    try {
+      const { handler } = setupAccountingInboxTool({}, "save_auto_booking_rule");
+      const save = async (args: Record<string, unknown>) => parseToolPayload<{ action?: string; path: string; error?: string }>((await handler(args)).content[0]!.text);
+      const prisma = { match: "Prisma", purchase_accounts_id: 5230 };
+      const { path } = await save(prisma);
+      const own = await readFile(path, "utf8");
+      // The same rule in another spelling is still updated in the same file.
+      expect(await save({ ...prisma, match: " PRISMA OÜ " })).toMatchObject({ action: "updated", path });
+
+      for (const [content, holds] of [
+        [own.replace("match: Prisma", "match: Bolt"), "a rule for another counterparty or category"],
+        [own.replace("match: Prisma", "match: Prisma\ncategory: bank_fees"), "a rule for another counterparty or category"],
+        [own.replace("match: Prisma", "match: Bolt").replace("5230", "52x0"), "a rule for another counterparty or category"],
+        ["Ask the owner about Prisma first.\n", "a text that is not a booking rule"],
+      ] as const) {
+        expect(content).not.toBe(own);
+        await writeFile(path, content);
+        resetAccountingRulesCache();
+        for (const replace of [{}, { replace_existing: true }]) {
+          const refused = await save({ ...prisma, ...replace });
+          expect(refused).toMatchObject({ error_code: "auto_booking_rule_file_in_use" });
+          expect(refused.error).toContain(path);
+          expect(refused.error).toContain(holds);
+          expect(refused.error).toContain("Rename or move that file");
+          expect(await readFile(path, "utf8")).toBe(content);
+        }
+      }
+
+      // Renamed as told, the other rule still works beside the new one.
+      await writeFile(join(folder, "bolt.md"), own.replace("match: Prisma", "match: Bolt"));
+      await rm(path);
+      resetAccountingRulesCache();
+      expect((await save(prisma)).action).toBe("inserted");
+      expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Bolt"))).toMatchObject({ purchase_account_id: 5230 });
+    } finally {
+      vi.unstubAllEnvs();
+      resetAccountingRulesCache();
+    }
+  });
+
   it("save_auto_booking_rule rejects reason-only rules", async () => {
     const { handler } = setupAccountingInboxTool({}, "save_auto_booking_rule");
 
