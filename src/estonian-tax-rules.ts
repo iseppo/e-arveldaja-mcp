@@ -755,6 +755,12 @@ export function classifyExpenseForVat(text: string | undefined | null): ExpenseV
   };
 }
 
+/** The input-VAT treatments the owner chooses between when a document charges VAT but its booking source deducted none. */
+export const INPUT_VAT_TREATMENTS = {
+  not_deductible: "not deductible (KMS § 30, for example hosting guests)",
+  half_deductible: "half deductible (KMS § 30 lg 4, passenger car)",
+} as const;
+
 /**
  * Detect deterministic input-VAT deduction restrictions for a purchase booking
  * from the supplier name and line descriptions. Returns structured notes the

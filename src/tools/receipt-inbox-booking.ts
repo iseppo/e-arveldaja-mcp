@@ -14,6 +14,7 @@ import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, n
 import { journalReferenceKey } from "../journal-reference-scan.js";
 import { scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { einvoiceSupplierInvoiceIds, einvoiceSupplierSignal } from "../documents/einvoice-supplier.js";
+import { recheckedJournals } from "../receipts/journal-recheck.js";
 import { withTicketCheckedCreate } from "../documents/ticket-payer.js";
 import { isTravelTicketDocument, TRAVEL_TICKET_PAYER_UNPROVEN } from "../receipts/company-paid-ticket.js";
 import type { OwnerReceiptHold } from "../receipts/owner-booking.js";
@@ -416,8 +417,10 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // journal ids.
   const grossTotal = prepared.grossTotal;
   const invoiceDate = extracted.invoice_date;
+  /** The journals both scans read: the live lists, or at execute the recheck window over the run's read (P4). */
+  let scannedJournals: Pick<ApiContext["journals"], "listAll" | "listAllWithPostings"> = api.journals;
   const appendIntakeDuplicateNotes = async () => {
-    const duplicateScan = await checkIntakeCashDuplicates(api, {
+    const duplicateScan = await checkIntakeCashDuplicates({ readonly: api.readonly, journals: scannedJournals }, {
       grossAmountEur: grossTotal,
       invoiceDate,
     });
@@ -444,8 +447,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
   const invoiceNumber = extracted.invoice_number;
   const scanReferences = [invoiceNumber, ...extractPaymentReferences(extracted.raw_text ?? "")];
   const findReferencingJournals = async (): Promise<{ hits: JournalReferenceHit[]; unavailable: boolean }> => {
-    let referenceScan = await checkJournalReferences(api, scanReferences);
-    if (!referenceScan.scan_available) referenceScan = await checkJournalReferences(api, scanReferences);
+    const reader = { journals: scannedJournals };
+    let referenceScan = await checkJournalReferences(reader, scanReferences);
+    if (!referenceScan.scan_available) referenceScan = await checkJournalReferences(reader, scanReferences);
     if (!referenceScan.scan_available && referenceScan.scan_note) notes.push(referenceScan.scan_note);
     return { hits: referenceScan.hits, unavailable: !referenceScan.scan_available };
   };
@@ -696,7 +700,13 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // completed intake of the first writer.
   const createLocked = async () => {
     api.journals.invalidateListCache();
+    const run = context.runJournals;
+    if (run) scannedJournals = recheckedJournals(api.journals, run, invoiceDate, consumedTransactionIds);
     const held = await holdIfAlreadyBooked();
+    if (run?.disagree) {
+      notes.push("Held (ledger_reads_disagree): two journal reads of this run show the same journal in different states (registered or deleted), so the duplicate check before creating this invoice is not reliable. Nothing was created for this file. Run a fresh dry run.");
+      return { ...held, notes, status: "needs_review" as const };
+    }
     if (held) return held;
     const duplicates = await scanPurchaseIntakeDuplicates(api, { supplierClientId: supplierId, invoiceNumber, grossPrice: grossTotal, invoiceDate, currency: invoiceCurrency });
     if (duplicates.comparisonUnavailable?.length) {

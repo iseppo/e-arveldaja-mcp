@@ -38,6 +38,7 @@ import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import type { Account, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { normalizeVatRate } from "./purchase-vat-defaults.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import { pastInputVat, type PastInputVat } from "../input-vat-history.js";
 import { COLUMN_MARK, LEADER_RUN_RE, lineCells, lostValueLeaders } from "../document-reading-tokens.js";
 
 // ---------------------------------------------------------------------------
@@ -332,6 +333,8 @@ export interface ExtractedReceiptFields {
   labelled_amount_over_max?: boolean;
   /** A total (not a remaining-balance) label states a zero amount. */
   zero_total_stated?: boolean;
+  /** DOC-2: two printed totals differ by exactly a printed arrears or already-paid amount (hasBalanceInTotal). */
+  balance_in_total?: boolean;
   /**
    * #65 part 3: the OCR word a booked gross, VAT or invoice date was read from has a confidence below
    * LOW_FIELD_OCR_CONFIDENCE_THRESHOLD; `low_field_ocr_confidence_fields` names the fields. Holds creation.
@@ -389,6 +392,8 @@ export interface BookingSuggestion {
    * receipt to review.
    */
   history_conflict_note?: string;
+  /** DOC-1: the matched invoice did not (clearly) deduct input VAT; judged against the new document by reviewInputVatDeduction. */
+  past_input_vat?: PastInputVat;
 }
 
 export interface InvoiceSummaryForMatching {
@@ -780,6 +785,77 @@ function statesZeroTotal(text: string): boolean {
     if (parseAmount(match[0]) === 0 && isZeroTotalLabel(labelText)) return true;
   }
   return false;
+}
+
+// DOC-2: an amount owed from before ("Võlgnevus", "Eelmine saldo", "Previous balance") ...
+const ARREARS_LABEL_RE =
+  /(?<!\p{L})(?:võlg(?!nik)\p{L}*|(?:eelmi\p{L}*|varasem\p{L}*|eelneva\p{L}*)\s+(?:perioodi\s+|kuu\s+)?(?:saldo|jää[kg]|arve)\p{L}*|algsaldo|saldo\s+perioodi\s+algus\p{L}*|tasumata\s+(?:arve|summa)\p{L}*|arrears|overdue|past\s+due|(?:previous|prior|opening|outstanding|unpaid)\s+(?:balance|amount|invoices?)|(?:balance\s+)?brought\s+forward)(?!\p{L})/iu;
+// ... and an amount already paid ("Ettemaks", "Tasutud", "Amount paid", "Less deposit").
+const PAID_LABEL_RE =
+  /(?<!\p{L})(?:ettemaks\p{L}*|tasutud|makstud|laekunud|laekumi\p{L}*|pre-?paid|pre-?payments?|advances?|paid|payments?\s+(?:received|made|applied)|less\s+(?:deposit|payments?)|deposit\s+(?:received|applied))(?!\p{L})/iu;
+// This document's own amount, beyond the total labels.
+const CURRENT_CHARGES_LABEL_RE =
+  /(?<!\p{L})(?:invoice\s+amount|(?:current|new)\s+charges|arvestatud|(?:käesolev\p{L}*|jooksv\p{L}*)\s+(?:arve|kuu|periood)\p{L}*|lõppsaldo|closing\s+balance)(?!\p{L})/iu;
+
+// MONEY_TOKEN_RE with at most three thousands groups, so a long run of digit groups on any line is read in linear time.
+const LABELLED_MONEY_TOKEN_RE = /(?<![\p{L}\d.,])-?\d{1,3}(?:[  .]?\d{3}){0,3}[.,]\d{2}(?![\d%]|[.,]\d|\s*%)/gu;
+
+/** The printed amounts of `lines` with the label text each one belongs to. */
+function labelledAmounts(lines: readonly string[]): Array<{ label: string; cents: number }> {
+  const found: Array<{ label: string; cents: number }> = [];
+  let labelLine = "";
+  for (const line of lines) {
+    const tokens = [...line.matchAll(LABELLED_MONEY_TOKEN_RE)];
+    if (tokens.length === 0) {
+      // A whole-euro amount ("Võlgnevus 120 EUR"), or a line of labels for the amounts on the next line.
+      const whole = ARREARS_LABEL_RE.test(line) || PAID_LABEL_RE.test(line) || RECEIPT_TOTAL_LABEL_RE.test(line) || CURRENT_CHARGES_LABEL_RE.test(line)
+        ? extractAmountsFromLine(line) : [];
+      if (whole.length === 1) found.push({ label: line, cents: toCents(Math.abs(whole[0]!)) });
+      labelLine = whole.length === 0 ? line : "";
+      continue;
+    }
+    const columns = labelLine.trim().split(/\s{2,}|\t/);
+    let labelStart = 0;
+    let label = "";
+    tokens.forEach((token, index) => {
+      const before = line.slice(labelStart, token.index).replace(/\b(?:eur|euro)\b/giu, " ");
+      labelStart = token.index + token[0].length;
+      if (/\p{L}{2}/u.test(before)) label = before;
+      const value = parseAmount(token[0]);
+      if (value === undefined) return;
+      const above = columns.length === tokens.length ? columns[index]! : labelLine;
+      found.push({ label: label || above, cents: toCents(Math.abs(value)) });
+    });
+    labelLine = "";
+  }
+  return found;
+}
+
+/**
+ * DOC-2: two different totals are printed, and their difference is exactly a printed arrears or already-paid amount
+ * ("Arve kokku 500,00 / Võlgnevus 500,00 / Tasuda kokku 1000,00"): the payable total is not this invoice's gross. A
+ * label naming both ("Tasuda koos võlgnevusega") counts as a total and as a balance. Zero amounts say nothing here: an
+ * invoice paid in full ("Jäänud tasuda 0,00") keeps its one total.
+ */
+function hasBalanceInTotal(lines: readonly string[]): boolean {
+  if (!lines.some(line => ARREARS_LABEL_RE.test(line) || PAID_LABEL_RE.test(line))) return false;
+  const totals = new Set<number>();
+  const arrears = new Set<number>();
+  const paid = new Set<number>();
+  const inTotalLabel = new Set<number>();
+  for (const { label, cents } of labelledAmounts(lines)) {
+    if (cents === 0) continue;
+    const isTotal = (RECEIPT_TOTAL_LABEL_RE.test(label) || RECEIPT_GROSS_WITH_VAT_RE.test(label) || CURRENT_CHARGES_LABEL_RE.test(label) || BALANCE_LABEL_RE.test(label)) &&
+      !RECEIPT_NET_LABEL_RE.test(label);
+    if (isTotal) totals.add(cents);
+    const isArrears = ARREARS_LABEL_RE.test(label);
+    if (!isArrears && !PAID_LABEL_RE.test(label)) continue;
+    (isTotal ? inTotalLabel : isArrears ? arrears : paid).add(cents);
+  }
+  const sum = (values: ReadonlySet<number>) => [...values].reduce((total, value) => total + value, 0);
+  const balances = new Set([...arrears, ...paid, ...inTotalLabel, Math.abs(sum(arrears) - sum(paid))]);
+  balances.delete(0);
+  return [...totals].some(total => [...balances].some(balance => totals.has(total + balance)));
 }
 
 function isLikelyYearAmount(amount: number, line: string): boolean {
@@ -5184,6 +5260,9 @@ export function extractReceiptFieldsFromText(
     ...(invoice_date_unlabelled ? { invoice_date_unlabelled: true } : {}),
     ...(invoice_date_ambiguous ? { invoice_date_ambiguous: true } : {}),
     ...(hasNonInvoiceHeading(text) ? { non_invoice_heading: true } : {}),
+    ...(hasBalanceInTotal(text.split(/\r?\n/)) ||
+      hasBalanceInTotal(groupLayoutRows(options?.textItems ?? []).map(row => row.items.map(item => clampTextLine(item.text)).join("  ")))
+      ? { balance_in_total: true } : {}),
     ...(lowConfidenceFields.length > 0
       ? { low_field_ocr_confidence: true, low_field_ocr_confidence_fields: [...new Set(lowConfidenceFields)] }
       : {}),
@@ -5406,6 +5485,7 @@ async function suggestBookingInternalImpl(
     const title = historyTitlePeriodTokens(historyTitle).every(token => printedPeriodTokens.has(token))
       ? historyTitle
       : withoutHistoryTitlePeriod(historyTitle) || suggestedArticle?.name_est || suggestedArticle?.name_eng || description;
+    const pastVat = pastInputVat(matchedItem, fullInvoice.items ?? [matchedItem]);
 
     return {
       source: "supplier_history",
@@ -5427,6 +5507,7 @@ async function suggestBookingInternalImpl(
         custom_title: title,
         amount: 1,
       },
+      ...(pastVat ? { past_input_vat: pastVat } : {}),
     };
   };
 

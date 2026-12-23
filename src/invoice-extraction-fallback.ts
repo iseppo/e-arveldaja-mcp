@@ -61,6 +61,13 @@ export interface ExtractionConfidenceSignals {
    */
   domestic_reverse_charge_phrase_unverified?: boolean;
   /**
+   * DOC-1: the document charges VAT, but the supplier's earlier invoice or the
+   * saved booking rule has no input-VAT deduction, and nothing shows whether
+   * that was a choice (KMS § 30) or a bill without VAT. Medium signal, gated
+   * from automatic creation in every mode.
+   */
+  input_vat_deduction_unclear?: boolean;
+  /**
    * EST-supplier invoice (country inferred) but no supplier VAT recovered —
    * KMS § 37 compliance risk. Medium signal: routes to review, but a
    * non-VAT-registered Estonian supplier legitimately has no KMKR.
@@ -186,6 +193,11 @@ export interface ExtractionConfidenceSignals {
    */
   non_invoice_heading?: boolean;
   /**
+   * DOC-2: two printed totals differ by exactly a printed arrears, previous-balance, prepayment or already-paid
+   * amount, so the payable total may not be this invoice's gross. Gated from automatic creation in every mode.
+   */
+  balance_in_total?: boolean;
+  /**
    * Text hazards (documentTextHazards, shared with the reading checker; P2 E0),
    * computed on the caller's own parse by textHazardSignals.
    * A credit or refund word appears as whole tokens.
@@ -244,6 +256,7 @@ export const CREATION_GATING_EXTRACTION_SIGNALS = [
   "gross_unlabelled",
   "labelled_amount_over_max",
   "zero_total_stated",
+  "balance_in_total",
   "supplier_from_footer_block",
   "supplier_identifier_ambiguous",
   "invoice_date_unlabelled",
@@ -276,6 +289,7 @@ export const CREATION_GATING_SIGNAL_WARNINGS: Record<typeof CREATION_GATING_EXTR
   gross_unlabelled: "The gross is the largest unlabelled amount; verify the payable amount before booking.",
   labelled_amount_over_max: "A labelled amount exceeds the receipt amount maximum; verify the totals before booking.",
   zero_total_stated: "The document states a zero total (credit note, prepaid or zero invoice); verify before booking.",
+  balance_in_total: "The document prints two totals that differ by exactly its arrears, previous balance, prepayment or already-paid amount; the payable total may include another invoice's debt or leave out what was already paid. Book this document on its own (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface) with this invoice's own total.",
   supplier_from_footer_block: "The supplier was read only from a footer identity block (name, registry code, VAT); it is a suggestion — verify the supplier before booking.",
   supplier_identifier_ambiguous: "The document labels two or more different supplier registry codes or VAT numbers (one may be the buyer's); verify the supplier before booking.",
   invoice_date_unlabelled: "No invoice-date label was found; the date is the first date on the page. Verify the invoice date before booking.",
@@ -421,6 +435,7 @@ export function summarizeInvoiceExtraction(
   if (signals?.booking_history_conflict) mediumSignals.push("booking_history_conflict");
   if (signals?.foreign_reverse_charge_default_unverified) mediumSignals.push("foreign_reverse_charge_default_unverified");
   if (signals?.domestic_reverse_charge_phrase_unverified) mediumSignals.push("domestic_reverse_charge_phrase_unverified");
+  if (signals?.input_vat_deduction_unclear) mediumSignals.push("input_vat_deduction_unclear");
   if (signals?.missing_supplier_vat_on_est_invoice) mediumSignals.push("missing_supplier_vat_on_est_invoice");
   if (signals?.partial_ocr_failure) mediumSignals.push("partial_ocr_failure");
   if (signals?.low_ocr_confidence) mediumSignals.push("low_ocr_confidence");

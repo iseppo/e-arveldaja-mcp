@@ -1,3 +1,4 @@
+import type { RunJournalReads } from "../receipts/journal-recheck.js";
 import type { Account, Client, PurchaseInvoice } from "../types/api.js";
 import type { DocumentKnowledge } from "../ee-documents.js";
 import type { InvoiceExtractionFallback } from "../invoice-extraction-fallback.js";
@@ -125,6 +126,8 @@ export interface ReceiptProcessingContext {
   fullVatRegistrationFrom?: string | null;
   /** The company VAT status (src/company-vat-status.ts); drives the KMS § 21 advisory note only. */
   companyVatStatus?: "none" | "limited" | "full";
+  /** Execute only (P4): the run's whole journal read; each create rechecks only the dates around its receipt. */
+  runJournals?: RunJournalReads;
 }
 
 export interface ReceiptBatchFileResult {

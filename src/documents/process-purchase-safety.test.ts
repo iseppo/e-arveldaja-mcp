@@ -444,3 +444,54 @@ describe("verified reading warns about a supplier whose invoices come in as e-in
     expect(preview.einvoice_supplier).toBeUndefined();
   });
 });
+
+describe("verified reading never turns an undeducted history into a deduction (DOC-1)", () => {
+  const undeducted = (w: ReturnType<typeof world>, fields: Record<string, unknown>) => {
+    const { vat_accounts_id: _account, cl_vat_articles_id: _article, ...item } = w.details[501].items[0];
+    w.details[501].items = [{ ...item, vat_rate_dropdown: "-", ...fields }];
+  };
+
+  it("holds a printed VAT over a rate '-' history and asks for the treatment; both explicit treatments proceed", async () => {
+    for (const treatment of ["deduct", "cost"] as const) {
+      const w = world(["Lõunasöök klientidega"], undefined, "Lõunasöök klientidega");
+      undeducted(w, {});
+      const blocked = await w.verify();
+      expect(blocked.status).toBe("blocked");
+      expect(blocked.plan_handle).toBeUndefined();
+      expect(blocked.holds.map((hold: { code: string }) => hold.code)).toContain("reading_input_vat_choice_required");
+      expect(blocked).toMatchObject({ input_vat_choice_required: true, booking_items_required: true });
+      expect(blocked.next_step).toContain("KMS § 30");
+
+      const base = { ...w.booking.items[0], custom_title: "Lõunasöök klientidega" };
+      const items = treatment === "deduct" ? [base] : [{ ...base, vat_accounts_id: base.purchase_accounts_id, cl_vat_articles_id: 11, vat_rate_dropdown: "24" }];
+      const ready = await w.verify({ items });
+      expect(ready.status).toBe("ready");
+      const created = await w.call({ mode: "create", file_path: w.path, plan_handle: ready.plan_handle, owner_answers: {} });
+      expect(created.result.created_invoice_id).toBe(900);
+      expect(w.create.mock.calls[0]![0].items[0]).toMatchObject(treatment === "deduct"
+        ? { total_net_price: 100, vat_accounts_id: 1510 } : { total_net_price: 100, vat_accounts_id: base.purchase_accounts_id, cl_vat_articles_id: 11 });
+    }
+  });
+
+  it("follows a history that booked the VAT on the cost account, and deducts after a history from before the company's registration", async () => {
+    const cost = world();
+    undeducted(cost, { vat_accounts_id: cost.details[501].items[0].purchase_accounts_id, cl_vat_articles_id: 11, vat_rate_dropdown: "24" });
+    const followed = await cost.verify();
+    expect(followed.status).toBe("ready");
+    expect(followed.booking_review.items[0]).toMatchObject({ vat_accounts_id: cost.details[501].items[0].purchase_accounts_id, cl_vat_articles_id: 11 });
+
+    const status = await import("../company-vat-status.js");
+    const resolved = await status.resolveCompanyVatStatus(cost.api);
+    const spy = vi.spyOn(status, "resolveCompanyVatStatus").mockResolvedValue({ ...resolved, effective_from: "2026-03-01" });
+    try {
+      const registered = world();
+      undeducted(registered, { cl_vat_articles_id: 11 });
+      const ready = await registered.verify();
+      expect(ready.holds).toEqual([]);
+      expect(ready.status).toBe("ready");
+      expect(ready.booking_review.items[0]).toMatchObject({ vat_rate_dropdown: "24", vat_accounts_id: 1510, cl_vat_articles_id: 1 });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
