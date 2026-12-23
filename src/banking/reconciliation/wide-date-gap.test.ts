@@ -356,6 +356,19 @@ describe("inter-account legs beyond max_date_gap", () => {
     expect(reason).not.toMatch(/raise max_date_gap|confirm it once/);
   });
 
+  it.each(["2026-01-20", "2026-01-26", "2026-01-19"])("names the journal of %s that already books a wide pair, and never offers to confirm one of its rows", async date => {
+    const out = lhvOut("2026-01-19");
+    const inc = wiseIn("2026-01-26");
+    const match = await dryRun([out, inc], [manualTransferJournal(905, date)]);
+    expect(match.confirmActions).toEqual([]);
+    const reasons = match.ambiguousPairs.map(row => row.reason);
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toContain("existing journal(s) #905 already move this money");
+    expect(reasons[0]).toContain("never confirm this row or the other one(s)");
+    expect(reasons[0]).toContain("delete every draft row of this transfer whose bank account the journal already moves");
+    expect(reasons[0]).not.toContain("confirm one of them inline");
+  });
+
   it("ignores a same-account journal a week earlier (a previous transfer, not this row's other leg)", async () => {
     const previous = lhvOut("2026-01-16", { status: "CONFIRMED" });
     const out = lhvOut("2026-01-23");

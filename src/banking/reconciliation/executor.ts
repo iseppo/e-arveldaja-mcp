@@ -2397,6 +2397,8 @@ export async function runInterAccountMatching(
   const mirrorProposals: Array<{ row: SkippedAlreadyHandledRow; proposal: NonNullable<SkippedAlreadyHandledRow["mirror_proposal"]> }> = [];
   // The journal each review matched counts as claimed.
   const mirrorReviewJournalClaims = new Map<number, number>();
+  // The journal of a row held although it matched one, by transaction id.
+  const heldRowJournals = new Map<number, number>();
 
   for (const tx of remaining) {
     if (!tx.id || blockedOneSidedTxIds.has(tx.id) || consumedTxIds.has(tx.id)) continue;
@@ -2477,11 +2479,16 @@ export async function runInterAccountMatching(
         // further than two business days: never book either leg one-sided.
         consumedTxIds.add(tx.id);
         const rows = wideLegs.flatMap(leg => leg.kind === "row" ? [leg.tx] : []);
-        const journalIds = wideLegs.flatMap(leg => leg.kind === "journal" ? [leg.journalId] : []);
+        // A row already matched to a journal claims it, so the search above may not find that journal again: it is named from the match.
+        const journalIds = [...new Set([
+          ...wideLegs.flatMap(leg => leg.kind === "journal" ? [leg.journalId] : []),
+          ...rows.flatMap(row => heldRowJournals.get(row.id!) ?? []),
+          ...skippedAlreadyHandled.filter(skipped => rows.some(row => row.id === skipped.transaction_id)).map(skipped => skipped.existing_journal_id),
+        ])];
         for (const row of rows) blockedOneSidedTxIds.add(row.id!);
         // A named journal may already book this transfer, so it is checked before any confirmation is offered.
         const nextStep = journalIds.length > 0
-          ? ` First check whether existing journal(s) #${journalIds.join(", #")} already move this money between the two accounts. If so, the transfer is booked: never confirm this row${rows.length > 0 ? " or the other one(s)" : ""}; delete the mirror row after the owner approves. Only a movement that the bank statements show is not booked yet is confirmed inline, with block_on_duplicate: true.`
+          ? ` First check whether existing journal(s) #${journalIds.join(", #")} already move this money between the two accounts. If so, the transfer is booked: never confirm this row${rows.length > 0 ? " or the other one(s)" : ""}; after the owner approves, delete every draft row of this transfer whose bank account the journal already moves (importing the same statement later may create it again: delete it again). Only a movement that the bank statements show is not booked yet is confirmed inline, with block_on_duplicate: true.`
           : " Check the bank statements: if they are one transfer, raise max_date_gap or confirm one of them inline, never both; if they are separate transfers, confirm each inline. Confirm with block_on_duplicate: true.";
         const feeRows = wideLegs.flatMap(leg => leg.kind === "row" && leg.feeDeducted ? [leg.tx.id] : []);
         const feeNote = feeRows.length > 0 ? ` Transaction(s) ${feeRows.join(", ")} differ by a possible fee: if one transfer, book it once with the fee split.` : "";
@@ -2509,6 +2516,7 @@ export async function runInterAccountMatching(
     if (resolution.status === "matched" && resolution.matched_on !== "reference" &&
       signedBankTransactionDirection(tx) === undefined) {
       consumedTxIds.add(tx.id);
+      heldRowJournals.set(tx.id, resolution.journal_id);
       ambiguousRefless.push({
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
         source_account: sourceTitle, target_account: targetTitle,
@@ -2523,6 +2531,7 @@ export async function runInterAccountMatching(
       // bank row of the other account; it cannot be told apart from a separate
       // transfer whose other leg is not imported yet.
       consumedTxIds.add(tx.id);
+      heldRowJournals.set(tx.id, resolution.journal_id);
       ambiguousRefless.push({
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
         source_account: sourceTitle, target_account: targetTitle, code: "transfer_leg_outside_date_gap",

@@ -85,7 +85,7 @@ describe("bank workflow approval and execution checks", () => {
   it.each(["standard", "full", "guided", "guided-sales"] as const)("checks a named journal before a transfer leg is confirmed on %s", profile => {
     const bank = render("reconcile-bank", profile);
     const rule = bank.split("\n").find(line => line.includes("- `transfer_leg_outside_date_gap`"))!;
-    expect(rule).toMatch(/names a journal, first check whether it already books this transfer: if so, never confirm the row/);
+    expect(rule).toMatch(/names a journal, first check whether it already books this transfer: if so, never confirm its rows; after approval delete each row whose account it moves/);
     expect(rule).toMatch(/unbooked: .*separate transfers → confirm each; inline, with `block_on_duplicate: true`/);
   });
 
