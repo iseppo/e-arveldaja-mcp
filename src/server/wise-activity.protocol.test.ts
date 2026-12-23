@@ -69,7 +69,7 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
   it("returns the FX-at-reconciliation note for a fileless foreign card payment of a foreign invoice", async () => {
     const { api, runtimeSafetyContext } = setup();
     api.readonly.getInvoiceInfo.mockResolvedValue({ invoice_company_name: "Example OÜ" });
-    Object.assign(api, { purchaseInvoices: { listAll: vi.fn().mockResolvedValue([{
+    Object.assign(api, { purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([{
       id: 61, number: "USD-61", client_name: "Store", create_date: "2026-03-02", status: "CONFIRMED",
       cl_currencies_id: "USD", gross_price: 20, base_gross_price: 18.52,
     }]) } });
@@ -188,7 +188,7 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
     const confirm = vi.fn();
     const update = vi.fn();
     const api = {
-      clients: { listAll: async () => [{ id: 88, name: "Store AS" }] },
+      clients: { invalidateListCache: () => undefined, listAll: async () => [{ id: 88, name: "Store AS" }] },
       readonly: {
         getAccountDimensions: async () => [{ id: 5, accounts_id: 1010, title_est: "Wise", is_deleted: false }],
         getBankAccounts: async () => [{ accounts_dimensions_id: 5, account_name_est: "Wise EUR", cl_currencies_id: "EUR" }],
@@ -196,8 +196,8 @@ describe.each(["import_wise_transactions", "process_bank_input"])("%s reviewed W
         getVatInfo: async () => ({ tax_refnumber: "12345678", vat_number: null }),
         getAccounts: async () => [{ id: 2610, name_est: "Võlad töövõtjatele", is_valid: true }],
       },
-      journals: { listAllWithPostings: async () => [] },
-      transactions: { connectionFingerprint: "synthetic", listAll: async () => [], create, confirm, update },
+      journals: { invalidateListCache: () => undefined, listAllWithPostings: async () => [] },
+      transactions: { connectionFingerprint: "synthetic", invalidateListCache: () => undefined, listAll: async () => [], create, confirm, update },
     };
     const register = name === "process_bank_input" ? registerProcessBankInputTool : registerWiseImportTools;
     register(server, api as never, createTestRuntimeSafetyContext());

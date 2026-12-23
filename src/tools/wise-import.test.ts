@@ -13,7 +13,6 @@ import type {
   WiseImportFullPayload,
   WisePreflightFailurePayload,
 } from "../wise/presenter.js";
-import { clearRuntimeCaches } from "../cache-control.js";
 import { reportProgress } from "../progress.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { createExecutionPlanPageHandler, type ExecutionPlanPagePayload } from "../plan-tools.js";
@@ -71,14 +70,6 @@ vi.mock("../progress.js", () => ({
   reportProgress: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock("../cache-control.js", () => ({
-  clearRuntimeCaches: vi.fn(() => ({
-    scope: "all",
-    caches_cleared: ["api_responses", "reference_data", "vat_warning_dedupe"],
-    message: "Cleared all cached e-arveldaja data for this MCP server process.",
-  })),
-}));
-
 const reviewedConfirm = (id: unknown) => ({
   expectedTransaction: expect.objectContaining({ id, contract: "bank_transaction_material_v1", status: "PROJECT", invalid: [] }),
   expectedLinkedInvoices: {},
@@ -86,7 +77,6 @@ const reviewedConfirm = (id: unknown) => ({
 
 const mockedReadFile = vi.mocked(readFile);
 const mockedResolveFileInput = vi.mocked(resolveFileInput);
-const mockedClearRuntimeCaches = vi.mocked(clearRuntimeCaches);
 const mockedReportProgress = vi.mocked(reportProgress);
 
 const CSV_HEADER = [
@@ -233,14 +223,13 @@ const M03_DIMENSIONS_REASON = "Wise and target dimensions must resolve to two di
 
 const {
   setupWiseTool, parseWiseResponse, wiseMutationSpies, clearWiseCallHistory, expectNoWiseMutations, runApprovedWiseImport,
-} = createWiseImportFixture(mockedLogAudit, mockedReportProgress, mockedClearRuntimeCaches);
+} = createWiseImportFixture(mockedLogAudit, mockedReportProgress);
 
 describe("wise import tool", () => {
   beforeEach(() => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -3238,7 +3227,6 @@ describe("wise import tool", () => {
     } = {}) => {
       const csv = `${prefix}${buildCsvRows(rows)}`;
       const bytes = installExactBytes(csv);
-      const flushIndex = mockedClearRuntimeCaches.mock.calls.length;
       const setup = setupWiseTool(existing, undefined, { ...defaultOptions(), ...options });
       const payload = parseWiseResponse(await setup.handler({
         file_path: "/tmp/wise.csv",
@@ -3253,8 +3241,8 @@ describe("wise import tool", () => {
         payload,
         setup,
         bytes,
-        flushCount: mockedClearRuntimeCaches.mock.calls.length - flushIndex,
-        flushOrder: mockedClearRuntimeCaches.mock.invocationCallOrder[flushIndex],
+        flushCount: setup.api.transactions.invalidateListCache.mock.calls.length,
+        flushOrder: setup.api.transactions.invalidateListCache.mock.invocationCallOrder[0],
       };
     };
 
@@ -3622,7 +3610,7 @@ describe("wise import tool", () => {
       }
       mockedReadFile.mockClear();
       mockedReadFile.mockResolvedValue(csv);
-      const flushBefore = mockedClearRuntimeCaches.mock.calls.length;
+      const flushBefore = setup.api.transactions.invalidateListCache.mock.calls.length;
       const progressBefore = mockedReportProgress.mock.calls.length;
       const auditBefore = mockedLogAudit.mock.calls.length;
       const result = await setup.rawHandler({
@@ -3638,7 +3626,7 @@ describe("wise import tool", () => {
         payload: parseWiseResponse<WiseFailurePayload>(result),
         api: setup.api,
         fileCalls: mockedReadFile.mock.calls.length,
-        cacheFlushes: mockedClearRuntimeCaches.mock.calls.length - flushBefore,
+        cacheFlushes: setup.api.transactions.invalidateListCache.mock.calls.length - flushBefore,
         progressCalls: mockedReportProgress.mock.calls.length - progressBefore,
         auditCalls: mockedLogAudit.mock.calls.length - auditBefore,
         malformed,
@@ -3885,9 +3873,9 @@ describe("wise import tool", () => {
     // the client update and the confirmation each need a fresh journal snapshot.
     expect(setup.api.journals.listAllWithPostings).toHaveBeenCalledTimes(6);
     expect(setup.api.purchaseInvoices!.listAll).toHaveBeenCalledTimes(1);
-    // Each ledger read clears caches once, including the fee detail read
-    // and the post-client-update check.
-    expect(mockedClearRuntimeCaches).toHaveBeenCalledTimes(8);
+    // Every ledger read bypasses the caches: each of the 7 transaction reads,
+    // and the 3 detail reads (the fee, the transfer before and after its client update).
+    expect(setup.api.transactions.invalidateListCache).toHaveBeenCalledTimes(10);
     const runtimeObjectIds = new Set([9710, 9711, 9712, 9811, 9812]);
     const numericLeaves: number[] = [];
     const runtimeIdKeys: string[] = [];
@@ -4945,7 +4933,7 @@ describe("wise import tool", () => {
       expect(api.readonly.getAccountDimensions).not.toHaveBeenCalled();
       expect(api.transactions.listAll).not.toHaveBeenCalled();
       expect(api.transactions.create).not.toHaveBeenCalled();
-      expect(mockedClearRuntimeCaches).not.toHaveBeenCalled();
+      expect(api.transactions.invalidateListCache).not.toHaveBeenCalled();
       expect(mockedReportProgress).not.toHaveBeenCalled();
       expectNoWiseMutations(api);
     }
@@ -5325,8 +5313,8 @@ describe("wise import tool", () => {
       }));
       expect(preview).not.toHaveProperty("category", "import_preflight_failed");
       expect(preview.approved_command_digest).toMatch(/^[0-9a-f]{64}$/);
-      // Planning clears the runtime cache exactly once.
-      expect(mockedClearRuntimeCaches).toHaveBeenCalledTimes(1);
+      // Planning drops the cached ledger exactly once.
+      expect(api.transactions.invalidateListCache).toHaveBeenCalledTimes(1);
       expectNoWiseMutations(api);
 
       // Only the canonical row is planned. tx-2 (CANCELLED), tx-3 (NEUTRAL),
@@ -5576,7 +5564,6 @@ describe("wise import server plan handle (P12/P19)", () => {
   beforeEach(() => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -5993,7 +5980,6 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -7201,7 +7187,7 @@ describe("wise import review fixes (M1/M2/m1-m6)", () => {
       mockedReadFile.mockResolvedValue(buildCsvRows([transferIn("TRANSFER-RACE-LABEL", "2026-02-02")]));
       const setup = setupWiseTool([], undefined, transferOptions());
       const labelled = {
-        id: 992, is_deleted: false, registered: true, effective_date: "2026-03-10", document_number: "WISE:TRANSFER-RACE-LABEL", operation_type: "ENTRY",
+        id: 992, is_deleted: false, registered: true, effective_date: "2026-03-09", document_number: "WISE:TRANSFER-RACE-LABEL", operation_type: "ENTRY",
         postings: [
           { is_deleted: false, accounts_id: 5000, type: "D", amount: 77, base_amount: 77 },
           { is_deleted: false, accounts_id: 2500, type: "C", amount: 77, base_amount: 77 },
@@ -7379,7 +7365,6 @@ describe("Wise transfer counterpart unresolved (per-row hold, no whole-plan bloc
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -7566,7 +7551,6 @@ describe("Wise dimension must be a configured bank account (wise_dimension_not_b
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
   const baseArgs = { file_path: "/tmp/wise.csv", accounts_dimensions_id: 5 };
@@ -7635,7 +7619,6 @@ describe("Wise per-row counterpart (own-account evidence on the other banks)", (
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -7955,7 +7938,6 @@ describe("Wise row booked by a journal labelled with its exact Wise ID (live 202
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -8363,7 +8345,6 @@ describe("Wise transfer to a third party is imported as an ordinary payment (okt
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -8794,7 +8775,6 @@ describe("not_own_transfer_ids: the owner marks a transfer as a payment to a thi
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -8984,7 +8964,6 @@ describe("Wise ownership reviews do not block approval; every other review does 
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -9057,7 +9036,6 @@ describe("wise ordinary-payment client comes only from the counterparty endpoint
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -9106,7 +9084,6 @@ describe("wise card client from confirmed history (live Anthropic shape, 2026-10
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -9272,7 +9249,6 @@ describe("wise fee client: only a live Wise client is selected", () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -9482,7 +9458,6 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/wise.csv" });
     mockedReadFile.mockReset();
     mockedLogAudit.mockClear();
-    mockedClearRuntimeCaches.mockClear();
     mockedReportProgress.mockClear();
   });
 
@@ -9693,7 +9668,7 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
     setup.api.journals.listAllWithPostings.mockImplementation(async () =>
       setup.api.transactions.create.mock.calls.length >= count ? [{
         ...manualFeeJournal, operation_type: "TRANSACTION", operations_id: 8801,
-        document_number: "WISE:FEE:CARD_TRANSACTION-9101:EUR-2", effective_date: "2026-03-01",
+        document_number: "WISE:FEE:CARD_TRANSACTION-9101:EUR-2", effective_date: "2026-06-01",
       }] : []);
     const { executed } = await runApprovedWiseImport(setup, args);
     expect(setup.api.transactions.create).toHaveBeenCalledTimes(count);
@@ -9749,7 +9724,7 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
     const setup = setupWiseTool([], undefined, { journals: [manualFeeJournal] });
     const original = [manualFeeJournal];
     const after = mode === "new label"
-      ? [...original, { ...manualFeeJournal, id: 951, effective_date: "2026-03-01", document_number: "WISE:FEE:CARD_TRANSACTION-9101" }]
+      ? [...original, { ...manualFeeJournal, id: 951, effective_date: "2026-06-01", document_number: "WISE:FEE:CARD_TRANSACTION-9101" }]
       : mode === "changed" ? [{ ...manualFeeJournal, effective_date: "2026-03-01" }] : mode === "removed" ? [] : original;
     setup.api.journals.listAllWithPostings.mockImplementation(async () =>
       setup.api.transactions.create.mock.calls.length >= 2 ? after : original);

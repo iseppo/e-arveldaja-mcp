@@ -34,7 +34,7 @@ function setup() {
   const server = { registerTool: vi.fn() } as any;
   const create = vi.fn().mockResolvedValue({ created_object_id: 9001 });
   const api = {
-    clients: { listAll: vi.fn().mockResolvedValue([{ id: 77, name: "Wise" }]), findByName: vi.fn().mockResolvedValue([]) },
+    clients: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([{ id: 77, name: "Wise" }]), findByName: vi.fn().mockResolvedValue([]) },
     readonly: {
       // The Wise account (dimension 5) is a linked bank account.
       getAccountDimensions: vi.fn().mockResolvedValue([
@@ -45,9 +45,10 @@ function setup() {
       getInvoiceInfo: vi.fn().mockResolvedValue({}),
       getVatInfo: vi.fn().mockResolvedValue({}),
     },
-    journals: { listAllWithPostings: vi.fn().mockResolvedValue([]) },
+    journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn().mockResolvedValue([]) },
     transactions: {
       connectionFingerprint: "wise-compact-test",
+      invalidateListCache: vi.fn(),
       listAll: vi.fn().mockResolvedValue([]),
       create,
       update: vi.fn().mockResolvedValue({}),
