@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { sameCompanyIdentity, normalizeCompanyName } from "../company-name.js";
+import { addUtcDays } from "../date-utils.js";
 import { todayInTallinn } from "../local-date.js";
 import { isStrictDate } from "../strict-date.js";
 import { isWiseCounterpartyName, WISE_BANK_ACCOUNT_NAME_MAX_LENGTH } from "./preflight.js";
@@ -110,8 +111,9 @@ function consistentDate(activity: Activity, day: string, input: ActivityInput, t
   const visible = activity.visibleOn;
   if (!visible || !utc.safeParse(visible).success || !/(?:Z|\+00:00)$/.test(visible)) return false;
   // Visibility may precede or follow booking, particularly around midnight.
-  // Never derive the booking date from it.
-  return day >= input.date_from && day <= input.date_to && day <= today &&
+  // Never derive the booking date from it. The window is in Tallinn time and the
+  // booking date in UTC, so the window's first hours carry the day before.
+  return day >= addUtcDays(input.date_from, -1) && day <= input.date_to && day <= today &&
     Math.abs(Date.parse(day) - Date.parse(visible.slice(0, 10))) <= 86_400_000;
 }
 

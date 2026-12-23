@@ -217,6 +217,16 @@ describe("foreign-currency card payment settled on the EUR balance", () => {
     expect(reviewed.rows.map(r => r.id)).toEqual(["TRANSFER-124"]);
   });
 
+  it("accepts the window's first Tallinn hours, whose UTC booking date is the day before", () => {
+    const input = sample();
+    input.activities[0]!.visibleOn = "2025-02-28T22:30:00Z";
+    input.activities[0]!.verified!.booking_date = "2025-02-28";
+    expect(reviewActivity(input).held).toEqual([]);
+    input.activities[0]!.visibleOn = "2025-02-27T22:30:00Z";
+    input.activities[0]!.verified!.booking_date = "2025-02-27";
+    expect(reviewActivity(input).held).toEqual([{ index: 0, reason: "date_mismatch" }]);
+  });
+
   const refused: Record<string, [string, (row: ActivityInput["activities"][number]) => void]> = {
     eurCents: ["amount_mismatch", row => { row.verified!.amount_eur = "18.65"; }],
     eurAsForeign: ["amount_mismatch", row => { row.verified!.amount_eur = "20.00"; }],

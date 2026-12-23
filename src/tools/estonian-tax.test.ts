@@ -3813,6 +3813,11 @@ describe("check_vat_registration_threshold", () => {
     expect(payload.confirmed_sale_invoice_count).toBe(3);
     expect(payload.status).toBe("needs_manual_review");
     expect(payload.input_warnings).toEqual([expect.stringContaining("Sale invoice 3 (US-7) is in USD with no EUR base amount")]);
+    // The action names the reason that applies: the missing EUR value, the incidental turnover, or both.
+    expect(payload.suggested_action).toMatch(/eurosummad ja lisa iga arve .* üks kord/);
+    expect(payload.suggested_action).not.toContain("juhuslik");
+    const both = parseResult(await handler({ year: 2026, financial_turnover: 38000 })).suggested_action;
+    expect(both).toMatch(/eurosummad .*juhuslik/);
   });
 
   it.each([["CREDIT_INVOICE", 3000], ["CREDIT-INVOICE", -3000], ["CREDIT-INVOICE", 3000]])("subtracts a %s of %i once, and an unvalued one keeps an exceeded result open", async (sale_invoice_type, net) => {

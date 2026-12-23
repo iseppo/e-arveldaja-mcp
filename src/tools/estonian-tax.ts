@@ -1805,7 +1805,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
 
       const inputWarnings: string[] = [];
       for (const invoice of unvaluedSales) {
-        inputWarnings.push(`Sale invoice ${invoice.id ?? "unknown"} (${invoice.number ?? "no number"}) is in ${invoice.cl_currencies_id} with no EUR base amount (base_net_price/base_gross_price); it is left out of the EUR turnover. Add its EUR value through taxable_turnover_adjustment.`);
+        inputWarnings.push(`Sale invoice ${invoice.id ?? "unknown"} (${invoice.number ?? "no number"}) is in ${invoice.cl_currencies_id} with no EUR base amount (base_net_price/base_gross_price); it is left out of the EUR turnover. Add its EUR value once through taxable_turnover_adjustment; this warning stays after that.`);
       }
       if (manualBucketSource === "included_in_sale_invoices" && reclassifiedFromSaleInvoices > saleInvoiceConfirmedTurnover) {
         inputWarnings.push("manual_bucket_source='included_in_sale_invoices' was used, but manual buckets exceed confirmed sale-invoice turnover. Check whether some buckets are actually outside sale invoices.");
@@ -1824,7 +1824,14 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         : status === "exceeded"
           ? `Tavalise maksustatava/0% käibe põhjal on ${VAT_REGISTRATION_THRESHOLD_DISPLAY} piirmäär ületatud; kontrolli kuupäeva, millal registreerimiskohustus tekkis, ja valmista KMKR avaldus.`
           : status === "needs_manual_review"
-            ? `${VAT_REGISTRATION_THRESHOLD_DISPLAY} piirmäära ületamine sõltub finants-, kindlustus- või kinnisasjakäibe mitte-juhuslikuks lugemisest. Märgi juhuslik osa incidental_excluded_turnover alla või lisa mitte-juhuslik osa vastavasse käibeliiki.`
+            ? [
+              ...(unvaluedSales.length > 0
+                ? [`${VAT_REGISTRATION_THRESHOLD_DISPLAY} piirmäära ületamine sõltub välisvaluutas müügiarvetest, millel puudub eurosumma (vt input_warnings). Küsi omanikult nende eurosummad ja lisa iga arve taxable_turnover_adjustment kaudu üks kord; juba lisatud arvet ära lisa uuesti.`]
+                : []),
+              ...(computedStatus === "needs_manual_review"
+                ? [`${VAT_REGISTRATION_THRESHOLD_DISPLAY} piirmäära ületamine sõltub finants-, kindlustus- või kinnisasjakäibe mitte-juhuslikuks lugemisest. Märgi juhuslik osa incidental_excluded_turnover alla või lisa mitte-juhuslik osa vastavasse käibeliiki.`]
+                : []),
+            ].join(" ")
             : status === "approaching"
               ? "Piirmäärale lähenetakse; jälgi järgmisi müügiarveid ja hinda eraldi finants-, kindlustus- ning kinnisasjakäibe juhuslikkust."
               : "Piirmäär ei ole sisestatud andmete põhjal lähedal.";

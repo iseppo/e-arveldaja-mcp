@@ -81,4 +81,23 @@ describe("bank workflow approval and execution checks", () => {
     expect(broker).toMatch(/pending_duplicate_journals.*draft check above/);
     expect(broker).toMatch(/revaluation journal is a draft.*draft check above/);
   });
+
+  it.each(["standard", "full", "guided", "guided-sales"] as const)("checks a named journal before a transfer leg is confirmed on %s", profile => {
+    const bank = render("reconcile-bank", profile);
+    const rule = bank.split("\n").find(line => line.includes("- `transfer_leg_outside_date_gap`"))!;
+    expect(rule).toMatch(/names a journal, first check whether it already books this transfer: if so, never confirm the row/);
+    expect(rule).toMatch(/unbooked: .*separate transfers → confirm each; inline, with `block_on_duplicate: true`/);
+  });
+
+  it.each(["standard", "full"] as const)("applies a tax note only when its conditions fit the cost on %s", profile => {
+    const invoice = buildWorkflowPromptSourceText("book-invoice", {}, undefined, { toolProfile: profile });
+    expect(invoice).toMatch(/first establish what this document's cost is for/);
+    expect(invoice).toMatch(/`KMS § 30` note, when the cost is confirmed as hosting guests/);
+    expect(invoice).not.toContain("an entertainment note means input VAT is non-deductible");
+  });
+
+  it.each(["standard", "guided"] as const)("leaves a payment on a partly paid invoice to the web interface on %s", profile => {
+    const classify = buildWorkflowPromptSourceText("classify-unmatched", {}, undefined, { toolProfile: profile });
+    expect(classify).toMatch(/\*\*Reconcile Bank\*\*, except a residual payment on a partly paid invoice .*web interface/);
+  });
 });
