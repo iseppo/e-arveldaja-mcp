@@ -602,7 +602,7 @@ function templateBySavedRule(
     return costForm && { template: costForm, ...(documentRate !== undefined ? { note: neverDeductRuleNote(vat, past === undefined ? historyInvoiceId : undefined) } : {}) };
   }
   if (!rule || documentRate === undefined || !(Number(rule.rate) > 0) || past === undefined) return undefined;
-  if (past === "vat_on_cost_account" && !rule.exact && !predates) return undefined;
+  if (!rule.exact && !predates) return undefined;
   return { template: withoutUndeductedVatFields(template), note: alwaysDeductRuleNote(vat, historyInvoiceId) };
 }
 

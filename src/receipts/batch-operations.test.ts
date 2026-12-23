@@ -5300,6 +5300,13 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
     }
   });
 
+  it("a rate rule for only a part of the name does not deduct over a history without a deduction: held", async () => {
+    const outcome = await run([noVat], { clientName: "Prisma Print OÜ", rules: [{ match: "Prisma", rate: "24" }] });
+    expect(outcome.preview.llm_fallback?.confidence_signals).toContain("input_vat_deduction_unclear");
+    expect(outcome.notes).toContain("with the supplier's full name in e-arveldaja as match");
+    expect(outcome.spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
   it("a rate rule for only a part of the name does not override a bill with its VAT on the cost account", async () => {
     const outcome = await run([costRow], { clientName: "Prisma Print OÜ", rules: [{ match: "Prisma", rate: "24" }] });
     expect(outcome.statuses[0]).toBe("created");

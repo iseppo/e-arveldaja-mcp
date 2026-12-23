@@ -183,8 +183,9 @@ export function applyReverseChargeAutoDetection(
  *   VAT is booked on the cost account) or a rate above 0 (deduct). A rule for
  *   exactly this supplier also wins over history that did the opposite
  *   (owner decision 2026-12-23), for the VAT only: account and other fields stay
- *   the history's. A rule "-" that names only a part of the supplier's name does
- *   not: over history that deducted, the row is held. No rule settles a
+ *   the history's. A rule that names only a part of the supplier's name does
+ *   not: "-" over history that deducted, or a rate over history that did not
+ *   clearly deduct, is held. No rule settles a
  *   supplier whose last bill was booked in halves;
  * - the earlier invoice predates this company's full VAT registration;
  * - the earlier bill's VAT was booked on the cost account: this one follows it;
@@ -224,7 +225,7 @@ export function reviewInputVatDeduction(
   if (predates) {
     return deduct(`Input VAT ${vat} is deducted: the supplier's earlier purchase invoice ${invoiceId} has no deduction because it predates the company's VAT registration (${evidence.fullVatRegistrationFrom}).`);
   }
-  if (alwaysDeduct) return deduct(alwaysDeductRuleNote(vat, invoiceId));
+  if (alwaysDeduct && rule?.exact) return deduct(alwaysDeductRuleNote(vat, invoiceId));
   if (past === "not_deducted_unclear" && deductedOn !== undefined && !never) {
     return deduct(`Input VAT ${vat} is deducted, as on the supplier's purchase invoice ${deductedOn}; its purchase invoice ${invoiceId} has no VAT.`);
   }
