@@ -70,6 +70,40 @@ describe("HttpClient pace", () => {
     await vi.advanceTimersByTimeAsync(180_000);
     await all;
     expect(sends).toHaveLength(300);
-    expect(busiestWindow(sends)).toBeLessThanOrEqual(REQUEST_PACE.maxPerWindow + 2); // whole-millisecond timers
+    expect(busiestWindow(sends)).toBeLessThanOrEqual(REQUEST_PACE.maxPerWindow);
+  });
+
+  it("counts retries, and refused requests during a cooldown take no place", async () => {
+    const reserve = vi.spyOn(RequestPace.prototype, "reserve");
+    const answers = [503, 200, 429];
+    const fetchMock = vi.fn(async () => {
+      const status = answers.shift()!;
+      return new Response("{}", { status, headers: { "content-type": "application/json", ...(status === 429 ? { "retry-after": "300" } : {}) } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HttpClient(config("a"));
+
+    const retried = client.request("/clients", {});
+    await vi.advanceTimersByTimeAsync(10_000);
+    await retried;
+    expect(reserve).toHaveBeenCalledTimes(2);
+
+    await expect(client.request("/clients", {})).rejects.toMatchObject({ status: 429 });
+    await expect(client.request("/clients", {})).rejects.toMatchObject({ code: "rate_limit_cooldown" });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(reserve).toHaveBeenCalledTimes(3);
+    reserve.mockRestore();
+  });
+
+  it("a system clock set back does not hold up any connection", async () => {
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const clients = [new HttpClient(config("a")), new HttpClient(config("b"))];
+    await clients[0]!.request("/clients", {});
+    vi.setSystemTime(Date.now() - 600_000);
+    const all = Promise.all(clients.map(client => client.request("/clients", {})));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await all;
   });
 });

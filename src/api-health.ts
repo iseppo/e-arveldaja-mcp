@@ -180,8 +180,9 @@ export const REQUEST_PACE = Object.freeze({
 /**
  * Keeps this process below `REQUEST_PACE` for one API server, shared by every
  * connection to it. Above the free burst the requests left in the window are
- * spread evenly, so no single wait passes about windowMs / freeBurst (0.55 s):
- * a long stop could leave a row half written or outlast a lock wait.
+ * spread evenly, so the gap it puts between two sends stays below about
+ * windowMs / freeBurst (0.55 s); requests waiting at the same time queue behind
+ * each other. One long stop could leave a row half written or outlast a lock wait.
  */
 export class RequestPace {
   /** Send times of the last window, oldest first, on the monotonic clock. */

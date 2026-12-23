@@ -72,7 +72,7 @@ async function setup(registerAnswers: Response[] = []) {
 describe("sale invoice registration re-checks edits right before it is sent", () => {
   beforeEach(() => {
     resetAuthBrakes();
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   });
   afterEach(() => {
     vi.useRealTimers();

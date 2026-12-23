@@ -177,8 +177,9 @@ const MAX_RETRY_DELAY_MS = INITIAL_RETRY_DELAY_MS * (2 ** (MAX_RETRIES - 1));
 const MAX_RATE_LIMIT_DELAY_MS = 15_000;
 /**
  * No 429 wait may bring one request's retry waits above this. With 503 waits
- * after it the worst case is 23 s (15 + 4 + 4), below the 30 s that another
- * process waits for a lock this one holds.
+ * after it the worst case is 23 s (15 + 4 + 4) plus about 2 s of request pace
+ * for its four sends, below the 30 s that another process waits for a lock
+ * this one holds.
  */
 const MAX_RATE_LIMIT_TOTAL_DELAY_MS = 20_000;
 const BINARY_RESPONSE_MAX_BYTES = 50 * 1024 * 1024; // 50 MB
@@ -230,6 +231,7 @@ export class HttpClient {
   /** API environment (demo vs live server), normalised like the fingerprint's. */
   public readonly apiBaseUrl: string;
   private lastRequest = Promise.resolve();
+  /** On the monotonic clock: a changed system clock must not hold up the shared pace. */
   private nextAllowedAt = 0;
   private readonly minIntervalMs = 100; // Max ~10 req/sec
   /** Shared by every connection to the same API server. */
@@ -275,11 +277,11 @@ export class HttpClient {
     const enforce = async () => {
       // Nothing will be sent: let the whole queue fail at once instead of one per turn.
       if (this.rateLimitCooldown.remainingMs() > 0) return;
-      const delayMs = this.requestPace.reserve(Math.max(0, this.nextAllowedAt - Date.now(), this.rateLimitDiagnostics?.slowdownWaitMs() ?? 0));
+      const delayMs = this.requestPace.reserve(Math.max(0, this.nextAllowedAt - performance.now(), this.rateLimitDiagnostics?.slowdownWaitMs() ?? 0));
       if (delayMs > 0) {
         await new Promise(resolve => setTimeout(resolve, delayMs));
       }
-      this.nextAllowedAt = Date.now() + this.minIntervalMs;
+      this.nextAllowedAt = performance.now() + this.minIntervalMs;
     };
     // Assign before awaiting so concurrent callers chain off this promise
     const myTurn = this.lastRequest.then(enforce, enforce);

@@ -26,9 +26,9 @@ Details: CAMT `clients_id` is set only for `reg_code` and `exact_name`; new `pos
 
 Details, measured on a synthetic ledger: Wise own transfer 127 to 10 GETs, card row 16 to 1, five receipts 285 to 165; CAMT and LHV execute computes each row's identity once per run (60 rows: 53 s to 11 s CPU). Disagreeing reads stop with `ledger_reads_disagree`. Identical list reads in flight are shared.
 
-**The server now slows down before e-arveldaja blocks it.** Many operations in a row in a larger company could send so many requests that e-arveldaja refused everything for five minutes. The server now sends at most 220 requests a minute. Small jobs run as fast as before; big ones get short pauses of about half a second or less. Two servers running at the same time each count only their own requests, so together they can still reach the limit.
+**The server now slows down before e-arveldaja blocks it.** Many operations in a row in a larger company could send so many requests that e-arveldaja refused everything for five minutes. The server now sends at most 220 requests a minute. Small jobs run as fast as before, unless they start right after a big one; big ones get short pauses of about half a second between requests. Two servers running at the same time each count only their own requests, so together they can still reach the limit.
 
-Details: `REQUEST_PACE`, a sliding 60 s window per API server and process; the first 110 requests in the window are not slowed.
+Details: `REQUEST_PACE`, a sliding 60 s window per API server and process; the first 110 requests in the window are not slowed further. Request spacing uses the monotonic clock, so a changed system clock does not stall it. The payroll-link check of a list may take 15 s (was 10 s).
 
 **When e-arveldaja says "too many requests", the server now waits instead of pushing on.** Pauses of up to 15 seconds are waited out without an error. For a longer pause you get one clear message with the time to try again, and nothing is sent until then. A long session log now shows the newest entries.
 
