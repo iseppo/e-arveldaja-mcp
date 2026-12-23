@@ -1,6 +1,7 @@
 import type { InvoiceExtractionFallback } from "./invoice-extraction-fallback.js";
 import { describeIntakePostings } from "./documents/duplicate-evidence.js";
-import { classifyExpenseForVat } from "./estonian-tax-rules.js";
+import { INPUT_VAT_HOLD_NOTE } from "./receipts/booking-policy.js";
+import { classifyExpenseForVat, INPUT_VAT_TREATMENTS } from "./estonian-tax-rules.js";
 import { capUntrustedText, wrapUntrustedOcr } from "./mcp-json.js";
 import { currentToolProfile, isToolVisibleForProfile } from "./tool-profile.js";
 import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "./banking/payroll-remainder-route.js";
@@ -305,6 +306,11 @@ export function buildReceiptReviewGuidance(params: {
     };
   }
 
+  const vatHold = params.notes.find(note => note.startsWith(INPUT_VAT_HOLD_NOTE));
+  const vatQuestion = vatHold !== undefined
+    ? `Is the VAT on this document ${INPUT_VAT_TREATMENTS.not_deductible}, ${vatHold.includes(INPUT_VAT_TREATMENTS.half_deductible) ? `${INPUT_VAT_TREATMENTS.half_deductible}, ` : ""}or deductible?`
+    : undefined;
+
   if (missingFields.length > 0 || params.notes.some(note => note.includes("Missing supplier name"))) {
     const readableFields = missingFields.map(formatMissingField);
     return {
@@ -315,8 +321,16 @@ export function buildReceiptReviewGuidance(params: {
         BASIS_RPS_DOCUMENT,
         BASIS_KMS_INVOICE,
       ],
-      follow_up_questions: buildMissingFieldQuestions(missingFields),
+      follow_up_questions: [...buildMissingFieldQuestions(missingFields), ...(vatQuestion !== undefined ? [vatQuestion] : [])],
       policy_hint: "If OCR keeps missing the same fields for this supplier, reuse its earlier confirmed invoices or a booking-rule default (save_auto_booking_rule), but only once the core data is confirmed.",
+    };
+  }
+
+  if (vatQuestion !== undefined) {
+    return {
+      recommendation: `Recommendation: do not book this until the owner has chosen the VAT treatment; the note that starts with "${INPUT_VAT_HOLD_NOTE}" gives the reason and how to book each answer.`,
+      compliance_basis: [BASIS_KMS_DEDUCTION, BASIS_KMS_RESTRICTIONS],
+      follow_up_questions: [vatQuestion],
     };
   }
 

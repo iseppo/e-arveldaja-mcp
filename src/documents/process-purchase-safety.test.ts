@@ -544,6 +544,23 @@ describe("verified reading never turns an undeducted history into a deduction (D
     });
   });
 
+  it("a rule '-' for a part of the name asks over a bill that does not show its VAT, and follows one that kept it in the cost", async () => {
+    await withRule({ match: "Näi", vat_rate_dropdown: "-" }, async () => {
+      const unclear = world();
+      undeducted(unclear, {});
+      const blocked = await unclear.verify();
+      expect(blocked.holds.map((hold: { code: string }) => hold.code)).toContain("reading_input_vat_choice_required");
+      expect(blocked.input_vat_note).toContain("earlier purchase invoice 501 does not show how its VAT was treated");
+
+      const cost = world();
+      const costAccount = cost.details[501].items[0].purchase_accounts_id;
+      undeducted(cost, { vat_accounts_id: costAccount, cl_vat_articles_id: 11, vat_rate_dropdown: "24" });
+      const ready = await cost.verify();
+      expect(ready.status).toBe("ready");
+      expect(ready.booking_review.items[0]).toMatchObject({ vat_accounts_id: costAccount, cl_vat_articles_id: 11 });
+    });
+  });
+
   it.each([undefined, "saas_subscriptions"] as const)("a rate rule for the full name wins over the shorter '-' rule (category %s) and over VAT kept on the cost account", async category => {
     await withRule([{ match: "Näi", category, vat_rate_dropdown: "-" }, { vat_rate_dropdown: "24" }], async () => {
       const title = "Software subscription";

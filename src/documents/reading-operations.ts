@@ -583,7 +583,7 @@ function inputVatChoiceRequired(source: ReadingItemsSource | undefined, values: 
 
 /**
  * The history template with the VAT treatment the owner's saved rule states, as reviewInputVatDeduction does in the
- * receipt batch. `ask`: a rule "-" that is not for exactly this supplier meets a history that deducted. Without
+ * receipt batch. `ask`: a rule "-" that is not for exactly this supplier, unless the history kept the VAT in the cost. Without
  * a unique document rate the "-" form stays incomplete, so the treatment is asked too. Throws
  * AccountingRulesInvalidError when the rules cannot be read.
  */
@@ -595,8 +595,10 @@ function templateBySavedRule(
   const vat = values.vat ?? 0;
   const rule = savedInputVatRule({ supplier_name: supplierName, description: template.custom_title });
   if (rule?.rate === "-") {
-    if (past === undefined && !rule.exact) {
-      return { template, ask: true, note: `The VAT ${vat} is not decided: ${partialRuleReason(rule.match, historyInvoiceId)}.` };
+    if (!rule.exact) {
+      if (past === "vat_on_cost_account" && !predates) return undefined;
+      const reason = partialRuleReason(rule.match, past === undefined ? { deductedInvoiceId: historyInvoiceId } : { unclearInvoiceId: historyInvoiceId });
+      return { template, ask: true, note: `The VAT ${vat} is not decided: ${reason}.` };
     }
     const costForm = withVatOnCostAccount(template, documentRate);
     return costForm && { template: costForm, ...(documentRate !== undefined ? { note: neverDeductRuleNote(vat, past === undefined ? historyInvoiceId : undefined) } : {}) };

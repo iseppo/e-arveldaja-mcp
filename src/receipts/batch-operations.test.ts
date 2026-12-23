@@ -5287,6 +5287,28 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
     expect(warning?.message).toContain("full name in e-arveldaja as match");
   });
 
+  it.each<[string, HistoryItem[] | undefined, string | undefined, string]>([
+    ["a bill that does not show its VAT", [noVat], undefined, "earlier purchase invoice 2 does not show how its VAT was treated"],
+    ["no earlier bill", undefined, undefined, "has no earlier purchase invoice that shows the treatment"],
+    ["a bill from before the company's VAT registration", [noVat], "2026-03-01", "earlier purchase invoice 2 does not show how its VAT was treated"],
+  ])("a rule '-' for \"Prisma\" does not decide for Prisma Print OÜ after %s: held", async (_name, items, registeredFrom, reason) => {
+    const outcome = await run(items, { clientName: "Prisma Print OÜ", registeredFrom, rules: [{ match: "Prisma", rate: "-" }] });
+    expect(outcome.preview.llm_fallback?.confidence_signals).toContain("input_vat_deduction_unclear");
+    expect(outcome.notes).toContain(reason);
+    expect(outcome.notes).toContain('the saved booking rule "Prisma" has the VAT rate "-"');
+    expect(outcome.preview.review_guidance?.follow_up_questions).toEqual([expect.stringContaining("Is the VAT on this document not deductible")]);
+    expect(outcome.statuses).toEqual(["needs_review", "needs_review"]);
+    expect(outcome.spies.createAndSetTotals).not.toHaveBeenCalled();
+  });
+
+  it("a rule '-' for a part of the name is not asked about when the history itself kept the VAT in the cost", async () => {
+    const outcome = await run([costRow], { clientName: "Prisma Print OÜ", rules: [{ match: "Prisma", rate: "-" }] });
+    expect(outcome.statuses[0]).toBe("created");
+    expect(outcome.bodies[0]).toMatchObject(costForm);
+    expect(outcome.notes).toContain("like the supplier's earlier purchase invoice 2");
+    expect(outcome.notes).not.toContain("saved booking rule for this supplier");
+  });
+
   it.each<[string, HistoryItem, string, Record<string, unknown>]>([
     ["24 over the deducting history", deductedRow, "24", deductedForm],
     ["24 over a bill with its VAT on the cost account", costRow, "24", deductedForm],

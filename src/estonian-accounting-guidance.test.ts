@@ -5,6 +5,8 @@ import {
   buildOwnerExpenseVatReviewGuidance,
   buildReceiptReviewGuidance,
 } from "./estonian-accounting-guidance.js";
+import { reviewInputVatDeduction } from "./receipts/booking-policy.js";
+import type { BookingSuggestion } from "./tools/receipt-extraction.js";
 
 describe("estonian accounting guidance", () => {
   it("uses a conservative 50% default for owner-paid vehicle costs", () => {
@@ -36,6 +38,20 @@ describe("estonian accounting guidance", () => {
     expect(guidance!.recommendation).toContain("attach_document entity_type=journal");
     expect(guidance!.recommendation).toContain("journal(s) 28427570");
     expect(guidance!.follow_up_questions).toEqual(["Is journal 29551084 this document's booking?"]);
+  });
+
+  it.each([false, true])("asks the owner for the VAT treatment of a held receipt (half deducted before: %s)", half => {
+    const { note } = reviewInputVatDeduction(
+      { item: { cl_purchase_articles_id: 1, purchase_accounts_id: 5000, vat_rate_dropdown: "-" }, past_input_vat: half ? "partly_deducted" : "not_deducted_unclear", matched_invoice_id: 7, source: "supplier_history" } as unknown as BookingSuggestion,
+      { total_net: 100, total_vat: 24, total_gross: 124 },
+      { savedRule: () => undefined },
+    );
+    const guidance = buildReceiptReviewGuidance({ classification: "purchase_invoice", notes: [note!], extracted: { supplier_name: "Näidis OÜ" } })!;
+    expect(guidance.follow_up_questions).toEqual([expect.stringMatching(/^Is the VAT on this document not deductible .* or deductible\?$/)]);
+    expect(guidance.follow_up_questions[0]!.includes("half deductible")).toBe(half);
+    expect(guidance.recommendation).toContain("Held (input_vat_deduction_unclear):");
+    const incomplete = buildReceiptReviewGuidance({ classification: "purchase_invoice", notes: [note!, "Missing supplier name"] })!;
+    expect(incomplete.follow_up_questions).toContain(guidance.follow_up_questions[0]);
   });
 
   it("asks for source-document fields before auto-booking an incomplete receipt", () => {

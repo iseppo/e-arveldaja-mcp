@@ -184,8 +184,8 @@ export function applyReverseChargeAutoDetection(
  *   exactly this supplier also wins over history that did the opposite
  *   (owner decision 2026-12-23), for the VAT only: account and other fields stay
  *   the history's. A rule that names only a part of the supplier's name does
- *   not: "-" over history that deducted, or a rate over history that did not
- *   clearly deduct, is held. No rule settles a
+ *   not: "-" is held unless the history itself kept the VAT in the cost, and a
+ *   rate is held over history that did not clearly deduct. No rule settles a
  *   supplier whose last bill was booked in halves;
  * - the earlier invoice predates this company's full VAT registration;
  * - the earlier bill's VAT was booked on the cost account: this one follows it;
@@ -212,17 +212,17 @@ export function reviewInputVatDeduction(
   };
   const overriddenInvoiceId = !never ? undefined : past === "not_deducted_unclear" ? deductedOn
     : past === undefined && bookingSuggestion.source === "supplier_history" ? invoiceId : undefined;
-  const partialRule = overriddenInvoiceId !== undefined && !rule?.exact;
   const alwaysDeduct = Number(rule?.rate) > 0;
   const followsCostAccount = past === "vat_on_cost_account" && !predates && !(alwaysDeduct && rule?.exact);
+  const partialRule = never && !rule?.exact && !followsCostAccount;
   const costForm = past === "partly_deducted" ? undefined : withVatOnCostAccount(item);
   if (costForm && !partialRule && (never || followsCostAccount)) {
     bookingSuggestion.item = costForm;
-    return { hold: false, note: never
+    return { hold: false, note: never && rule?.exact
       ? neverDeductRuleNote(vat, overriddenInvoiceId)
       : `The VAT ${vat} is booked on the cost account without a deduction, like the supplier's earlier purchase invoice ${invoiceId}.` };
   }
-  if (predates) {
+  if (predates && !partialRule) {
     return deduct(`Input VAT ${vat} is deducted: the supplier's earlier purchase invoice ${invoiceId} has no deduction because it predates the company's VAT registration (${evidence.fullVatRegistrationFrom}).`);
   }
   if (alwaysDeduct && rule?.exact) return deduct(alwaysDeductRuleNote(vat, invoiceId));
@@ -230,7 +230,7 @@ export function reviewInputVatDeduction(
     return deduct(`Input VAT ${vat} is deducted, as on the supplier's purchase invoice ${deductedOn}; its purchase invoice ${invoiceId} has no VAT.`);
   }
   const reason = partialRule
-    ? partialRuleReason(rule?.match ?? "", overriddenInvoiceId)
+    ? partialRuleReason(rule?.match ?? "", { deductedInvoiceId: overriddenInvoiceId, unclearInvoiceId: past !== undefined ? invoiceId : undefined })
     : never
       ? 'the saved booking rule for this supplier has the VAT rate "-" and names no cost account to book the VAT on'
       : past === "partly_deducted"

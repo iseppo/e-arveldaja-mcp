@@ -69,10 +69,17 @@ export function alwaysDeductRuleNote(vat: number, overriddenInvoiceId: number | 
   return `Input VAT ${vat} is deducted: the supplier's saved booking rule has a VAT rate, although its earlier purchase invoice ${overriddenInvoiceId} has no deduction.`;
 }
 
-/** Why a rule "-" that is not for exactly this supplier does not override a history that was booked another way. */
-export function partialRuleReason(match: string, historyInvoiceId: number | undefined): string {
+/**
+ * Why a rule "-" that is not for exactly this supplier does not decide alone: the supplier's history was booked another
+ * way (`deductedInvoiceId`), or it does not show the treatment (`unclearInvoiceId`, or no earlier invoice at all).
+ */
+export function partialRuleReason(match: string, history: { deductedInvoiceId?: number; unclearInvoiceId?: number }): string {
   const shown = match.replace(/\s+/g, " ").trim().slice(0, 80);
-  return `the saved booking rule "${shown}" has the VAT rate "-" (never deduct) but is not saved under this supplier's full name, and the supplier's earlier purchase invoice ${historyInvoiceId} was booked without that restriction`;
+  return `the saved booking rule "${shown}" has the VAT rate "-" (never deduct) but is not saved under this supplier's full name, and ` + (history.deductedInvoiceId !== undefined
+    ? `the supplier's earlier purchase invoice ${history.deductedInvoiceId} was booked without that restriction`
+    : history.unclearInvoiceId !== undefined
+      ? `the supplier's earlier purchase invoice ${history.unclearInvoiceId} does not show how its VAT was treated`
+      : "the supplier has no earlier purchase invoice that shows the treatment");
 }
 
 /** How the owner settles the VAT treatment for every bill of one supplier. */
