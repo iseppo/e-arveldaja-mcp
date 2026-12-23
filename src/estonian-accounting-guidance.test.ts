@@ -52,6 +52,16 @@ describe("estonian accounting guidance", () => {
     expect(guidance.recommendation).toContain("Held (input_vat_deduction_unclear):");
     const incomplete = buildReceiptReviewGuidance({ classification: "purchase_invoice", notes: [note!, "Missing supplier name"] })!;
     expect(incomplete.follow_up_questions).toContain(guidance.follow_up_questions[0]);
+    // A second open question is asked beside it, not hidden by it.
+    for (const [other, question] of [
+      ["Could not find a purchase article / account suggestion", "What is the actual economic substance"],
+      ["Supplier could not be resolved", "What is the supplier's official name"],
+    ] as const) {
+      const both = buildReceiptReviewGuidance({ classification: "purchase_invoice", notes: [note!, other], extracted: { supplier_name: "Näidis OÜ" } })!;
+      expect(both.follow_up_questions).toEqual(expect.arrayContaining([expect.stringContaining(question), guidance.follow_up_questions[0]]));
+      expect(both.recommendation).toContain("Held (input_vat_deduction_unclear):");
+      expect(both.compliance_basis).toEqual(expect.arrayContaining(guidance.compliance_basis));
+    }
   });
 
   it("asks for source-document fields before auto-booking an incomplete receipt", () => {

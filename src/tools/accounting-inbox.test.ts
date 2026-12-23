@@ -1,8 +1,8 @@
 import { createHash } from "crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { twoPageParse } from "../__fixtures__/document-reading/text-hazard-parses.js";
-import { buildOwnerExpenseVatReviewGuidance } from "../estonian-accounting-guidance.js";
-import { mkdir, mkdtemp, opendir, readFile, rm, utimes, writeFile } from "fs/promises";
+import { buildOwnerExpenseVatReviewGuidance, buildReceiptReviewGuidance } from "../estonian-accounting-guidance.js";
+import { mkdir, mkdtemp, opendir, readdir, readFile, rm, utimes, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -31,7 +31,7 @@ import {
   type InboxLightyearFilePayload,
   type SaveAutoBookingRulePayload,
 } from "./accounting-inbox.js";
-import { findAutoBookingRule, normalizeAutoBookingRuleMatch, initAccountingRulesConnection } from "../accounting-rules.js";
+import { findAutoBookingRule, normalizeAutoBookingRuleMatch, initAccountingRulesConnection, resetAccountingRulesCache } from "../accounting-rules.js";
 import { registerReceiptInboxTools } from "./receipt-inbox.js";
 import { registerLightyearTools } from "./lightyear-investments.js";
 import { preflightCamt053Xml } from "../camt/parser.js";
@@ -2235,13 +2235,13 @@ ${entryXml}
     try {
       const { handler } = setupAccountingInboxTool({}, "save_auto_booking_rule");
       const save = async (args: Record<string, unknown>) => parseToolPayload<{ action?: string; saved_rule?: unknown }>((await handler(args)).content[0]!.text);
-      const full = { match: "Näidis OÜ", purchase_accounts_id: 5230, liability_accounts_id: 2315, vat_rate_dropdown: "24" };
+      const full = { match: "Näidis OÜ", purchase_accounts_id: 5230, liability_accounts_id: 2315, vat_rate_dropdown: "24", reason: "Agreed with the owner" };
       expect((await save(full)).action).toBe("inserted");
 
       const refused = await save({ match: "näidis oü", vat_rate_dropdown: "-" });
       expect(refused).toMatchObject({
         error_code: "auto_booking_rule_fields_dropped",
-        dropped_fields: ["purchase_accounts_id", "liability_accounts_id"],
+        dropped_fields: ["purchase_accounts_id", "liability_accounts_id", "reason"],
       });
       expect(desandboxAllStrings(refused.saved_rule)).toEqual(full);
       expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Näidis OÜ"))).toMatchObject({ purchase_account_id: 5230, vat_rate_dropdown: "24" });
@@ -2253,6 +2253,66 @@ ${entryXml}
       expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Näidis OÜ"))).toEqual(expect.objectContaining({ purchase_account_id: 5230, liability_account_id: undefined }));
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+
+  it("a held VAT question with an open account needs both answers in the rule; a half-deducted supplier has no rule exit (M07)", async () => {
+    const { handler } = setupAccountingInboxTool({}, "continue_accounting_workflow");
+    const item = (note: string, ...notes: string[]) => JSON.stringify({ review_type: "receipt_review", item: { classification: "purchase_invoice",
+      review_guidance: buildReceiptReviewGuidance({ classification: "purchase_invoice", notes: [note, ...notes], extracted: { supplier_name: "Näidis OÜ" } }) } });
+    const prepare = async (review_item_json: string, rule: Record<string, unknown>) => parseToolPayload<{ status: string; unresolved_questions: string[]; next_step_summary: string }>(
+      (await handler({ action: "prepare_action", save_as_rule: true, review_item_json, rule_override_json: JSON.stringify({ match: "Näidis OÜ", ...rule }) })).content[0]!.text);
+
+    const both = item("Held (input_vat_deduction_unclear): reason", "Could not find a purchase article / account suggestion");
+    const vatOnly = await prepare(both, { vat_rate_dropdown: "-" });
+    expect(vatOnly.status).toBe("needs_answers");
+    expect(vatOnly.unresolved_questions.join(" ")).not.toContain("Is the VAT on this document");
+    expect(vatOnly.next_step_summary).toContain("purchase_article_id or purchase_account_id");
+    expect((await prepare(both, { purchase_account_id: 5230 })).status).toBe("needs_answers");
+    expect((await prepare(both, { vat_rate_dropdown: "24", purchase_account_id: 5230 })).status).toBe("ready_for_approval");
+
+    const half = await prepare(item("Held (input_vat_deduction_unclear): half deductible (KMS § 30 lg 4, passenger car)"), { vat_rate_dropdown: "-" });
+    expect(half.status).toBe("needs_answers");
+    expect(half.next_step_summary).toContain("A saved rule does not settle this supplier");
+    expect(half.next_step_summary).not.toContain("save_as_rule");
+  });
+
+  it.each(["file", "dir"])("save_auto_booking_rule does not write over a saved rule it cannot read (rules %s)", async storage => {
+    const root = await mkdtemp(join(tmpdir(), "earv-auto-rule-unreadable-"));
+    workspacesToClean.push(root);
+    const rulesFile = join(root, "accounting-rules.md");
+    const rulesDir = join(root, "accounting-rules");
+    vi.stubEnv("EARVELDAJA_RULES_FILE", storage === "file" ? rulesFile : undefined);
+    vi.stubEnv("EARVELDAJA_RULES_DIR", storage === "dir" ? rulesDir : undefined);
+    try {
+      const { handler } = setupAccountingInboxTool({}, "save_auto_booking_rule");
+      const save = async (args: Record<string, unknown>) => parseToolPayload<{ action?: string; path: string; error?: string }>((await handler(args)).content[0]!.text);
+      await save({ match: "Näidis OÜ", purchase_accounts_id: 5230, vat_rate_dropdown: "24" });
+      const path = storage === "file" ? rulesFile : join(rulesDir, "auto-booking", (await readdir(join(rulesDir, "auto-booking"))).find(name => name !== "index.md")!);
+      const broken = (await readFile(path, "utf8")).replace("5230", "52x0");
+      await writeFile(path, broken);
+      resetAccountingRulesCache();
+
+      const refused = await save({ match: "Näidis OÜ", vat_rate_dropdown: "-" });
+      expect(refused).toMatchObject({ error_code: "auto_booking_rule_unreadable" });
+      expect(refused.error).toContain("replace_existing: true");
+      expect(await readFile(path, "utf8")).toBe(broken);
+      // Another supplier's rule is saved; the owner may replace the unreadable one.
+      expect((await save({ match: "Teine Firma OÜ", vat_rate_dropdown: "-" })).action).toBe("inserted");
+      expect((await save({ match: "Näidis OÜ", vat_rate_dropdown: "-", replace_existing: true })).action).toBe("updated");
+      expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Näidis OÜ"))).toMatchObject({ vat_rate_dropdown: "-" });
+
+      if (storage === "dir") {
+        // The same supplier in a file of another name: this save would not repair it, so it never writes beside it.
+        await writeFile(join(rulesDir, "auto-booking", "by-hand.md"), "---\ntype: SupplierBookingRule\nmatch: Kolmas Firma\npurchase_account_id: 52x0\n---\n");
+        resetAccountingRulesCache();
+        const beside = await save({ match: "Kolmas Firma OÜ", vat_rate_dropdown: "-", replace_existing: true });
+        expect(beside).toMatchObject({ error_code: "auto_booking_rule_unreadable" });
+        expect(beside.error).not.toContain("replace_existing");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      resetAccountingRulesCache();
     }
   });
 

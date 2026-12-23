@@ -1130,7 +1130,7 @@ export class AccountingRulesInvalidError extends Error {
       (files.some(entry => entry.match === undefined)
         ? "The counterparty a file applies to could not be read either, so it holds every counterparty, not only its own. "
         : "") +
-      "Fix or delete the file (or save the rule again with save_auto_booking_rule), then retry.",
+      "Fix or delete the file (or, when the owner approves losing what it holds, save the rule again with save_auto_booking_rule and replace_existing: true), then retry.",
     );
     this.name = "AccountingRulesInvalidError";
   }
@@ -1438,15 +1438,39 @@ export function pickAutoBookingRule(
   return pick(rule => rule.category === undefined);
 }
 
+const savedRuleKey = (rule: { match: string; category?: string }) =>
+  `${normalizeAutoBookingRuleMatch(rule.match)}\n${(rule.category ?? "").trim().toLowerCase()}`;
+
 /**
- * The saved rule that a save of `input` would replace, when it holds booking fields that `input` leaves out: a save
- * writes the whole rule, so those fields would be lost. A rule file that cannot be read is not reported.
+ * The saved rule of `input` that cannot be read, so a save would lose or shadow fields nobody can name.
+ * `replaceable`: the save writes over exactly that rule. False when the unreadable file is another one.
+ */
+export function unreadableSavedRule(input: SaveAutoBookingRuleInput): (InvalidRuleFile & { replaceable: boolean }) | undefined {
+  const target = autoBookingConceptRelativeTarget(input.match, input.category);
+  const match = normalizeAutoBookingRuleMatch(input.match);
+  const entry = loadAccountingRulesState().invalid.find(({ file, match: named }) =>
+    file === target || !file.startsWith(`${AUTO_BOOKING_SUBDIR}/`) || (named !== undefined && normalizeAutoBookingRuleMatch(named) === match));
+  if (entry) return { ...entry, replaceable: entry.file === target };
+  // The legacy table's reader skips a row, or a cell, that it cannot read.
+  const storage = resolveStorage();
+  const legacyFile = storage.mode === "file" ? storage.file : bundleHasConcepts(storage.dir) ? undefined : storage.legacyFile;
+  if (legacyFile === undefined || !existsSync(legacyFile)) return undefined;
+  const section = splitMarkdownSections(readFileSync(legacyFile, "utf8")).get("auto_booking") ?? [];
+  const row = parseMarkdownTable(section).find(cells => cells.match !== undefined && savedRuleKey({ match: cells.match, category: cells.category }) === savedRuleKey(input));
+  if (!row) return undefined;
+  const cells = AUTO_BOOKING_INT_FIELDS.filter(field => row[field] !== undefined && parseOptionalInt(row[field]) === undefined);
+  const problem = cells.length > 0 ? `${cells.join(", ")} is not a whole number`
+    : parseAutoBookingRules(section)?.counterparties?.some(rule => savedRuleKey(rule) === savedRuleKey(input)) ? undefined : "its row is not a valid rule";
+  return problem === undefined ? undefined : { file: legacyFile, problem, replaceable: true };
+}
+
+/**
+ * The saved rule that a save of `input` would replace, when it holds fields that `input` leaves out: a save
+ * writes the whole rule, so those fields would be lost. See unreadableSavedRule for a rule that cannot be read.
  */
 export function savedRuleLosingFields(input: SaveAutoBookingRuleInput): { rule: AccountingAutoBookingRule; dropped: string[] } | undefined {
-  const key = (rule: Pick<SaveAutoBookingRuleInput, "match" | "category">) =>
-    `${normalizeAutoBookingRuleMatch(rule.match)}\n${(rule.category ?? "").trim().toLowerCase()}`;
-  const rule = loadAccountingRules().auto_booking?.counterparties?.find(saved => key(saved) === key(input));
-  const dropped = rule ? AUTO_BOOKING_RULE_ACTION_FIELDS.filter(field => rule[field] !== undefined && input[field] === undefined) : [];
+  const rule = loadAccountingRules().auto_booking?.counterparties?.find(saved => savedRuleKey(saved) === savedRuleKey(input));
+  const dropped = rule ? [...AUTO_BOOKING_RULE_ACTION_FIELDS, "reason" as const].filter(field => rule[field] !== undefined && input[field] === undefined) : [];
   return rule && dropped.length > 0 ? { rule, dropped } : undefined;
 }
 

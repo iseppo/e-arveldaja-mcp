@@ -201,6 +201,28 @@ export function buildOwnerExpenseVatReviewGuidance(params: {
   };
 }
 
+const INPUT_VAT_QUESTION_START = "Is the VAT on this document";
+const FOREIGN_SERVICE_ACCOUNT_QUESTIONS: readonly string[] = [
+  "Is the supplier a foreign business, and is the place of supply of the service in Estonia?",
+  "Is the service used for taxable business activity, and is there a basis for reverse charge?",
+  "Which expense account should this service go to by default from now on?",
+];
+const ACCOUNT_QUESTIONS: readonly string[] = [
+  "What is the actual economic substance of these goods or this service, to choose the account by?",
+  "Is there an earlier confirmed invoice from the same supplier whose treatment could be adopted as the default?",
+];
+
+/** The input-VAT question of a held receipt. A saved rule answers it, except for a supplier whose VAT was deducted in half. */
+export function inputVatQuestion(questions: readonly string[]): { question: string; ruleAnswers: boolean } | undefined {
+  const question = questions.find(candidate => candidate.startsWith(INPUT_VAT_QUESTION_START));
+  return question === undefined ? undefined : { question, ruleAnswers: !question.includes(INPUT_VAT_TREATMENTS.half_deductible) };
+}
+
+/** True for the questions that a chosen purchase account or article answers. */
+export function isAccountChoiceQuestion(question: string): boolean {
+  return FOREIGN_SERVICE_ACCOUNT_QUESTIONS.includes(question) || ACCOUNT_QUESTIONS.includes(question);
+}
+
 export function buildReceiptReviewGuidance(params: {
   classification: ReceiptClassification;
   notes: string[];
@@ -219,7 +241,8 @@ export function buildReceiptReviewGuidance(params: {
   const text = normalizedText(
     params.extracted?.supplier_name,
     params.extracted?.description,
-    params.notes.join(" "),
+    // The input-VAT note is server text ("hosting guests"), not evidence of a foreign service.
+    params.notes.filter(note => !note.startsWith(INPUT_VAT_HOLD_NOTE)).join(" "),
   );
   const missingFields = params.llmFallback?.missing_required_fields ?? [];
   const postingEvidence = describeIntakePostings(params.possibleDuplicatePostings ?? []);
@@ -308,7 +331,7 @@ export function buildReceiptReviewGuidance(params: {
 
   const vatHold = params.notes.find(note => note.startsWith(INPUT_VAT_HOLD_NOTE));
   const vatQuestion = vatHold !== undefined
-    ? `Is the VAT on this document ${INPUT_VAT_TREATMENTS.not_deductible}, ${vatHold.includes(INPUT_VAT_TREATMENTS.half_deductible) ? `${INPUT_VAT_TREATMENTS.half_deductible}, ` : ""}or deductible?`
+    ? `${INPUT_VAT_QUESTION_START} ${INPUT_VAT_TREATMENTS.not_deductible}, ${vatHold.includes(INPUT_VAT_TREATMENTS.half_deductible) ? `${INPUT_VAT_TREATMENTS.half_deductible}, ` : ""}or deductible?`
     : undefined;
 
   if (missingFields.length > 0 || params.notes.some(note => note.includes("Missing supplier name"))) {
@@ -326,16 +349,21 @@ export function buildReceiptReviewGuidance(params: {
     };
   }
 
-  if (vatQuestion !== undefined) {
-    return {
-      recommendation: `Recommendation: do not book this until the owner has chosen the VAT treatment; the note that starts with "${INPUT_VAT_HOLD_NOTE}" gives the reason and how to book each answer.`,
-      compliance_basis: [BASIS_KMS_DEDUCTION, BASIS_KMS_RESTRICTIONS],
-      follow_up_questions: [vatQuestion],
-    };
-  }
+  const vatGuidance: ReviewGuidance | undefined = vatQuestion === undefined ? undefined : {
+    recommendation: `Recommendation: do not book this until the owner has chosen the VAT treatment; the note that starts with "${INPUT_VAT_HOLD_NOTE}" gives the reason and how to book each answer.`,
+    compliance_basis: [BASIS_KMS_DEDUCTION, BASIS_KMS_RESTRICTIONS],
+    follow_up_questions: [vatQuestion],
+  };
+  // The VAT question never hides another open question: both are asked.
+  const withVatQuestion = (guidance: ReviewGuidance): ReviewGuidance => vatGuidance === undefined ? guidance : {
+    ...guidance,
+    recommendation: `${guidance.recommendation} ${vatGuidance.recommendation}`,
+    compliance_basis: dedupe([...guidance.compliance_basis, ...vatGuidance.compliance_basis]),
+    follow_up_questions: [...guidance.follow_up_questions, ...vatGuidance.follow_up_questions],
+  };
 
   if (params.notes.some(note => note.includes("Supplier could not be resolved"))) {
-    return {
+    return withVatQuestion({
       recommendation: "Recommendation: link or create the supplier only after the supplier name and, where possible, the registry code, VAT number (KMKR) or IBAN are confirmed from the source document.",
       compliance_basis: [
         BASIS_RPS_DOCUMENT,
@@ -346,12 +374,12 @@ export function buildReceiptReviewGuidance(params: {
         "Does the document show an IBAN or another identifier that reliably links the supplier to an existing client?",
       ],
       policy_hint: "Once the supplier is confirmed, its default treatment can be stored in the company booking rules (save_auto_booking_rule), or the system can reuse an earlier confirmed invoice.",
-    };
+    });
   }
 
   if (params.notes.some(note => note.includes("Could not find a purchase article / account suggestion"))) {
     const foreignService = hasAnyKeyword(text, /\b(openai|google|microsoft|zoom|slack|github|hosting|cloud|subscription|software)\b/u);
-    return {
+    return withVatQuestion({
       recommendation: foreignService
         ? "Recommendation: treat this as a service purchase by default and confirm whether it is a service from a foreign business that needs reverse charge (pöördmaksustamine). Only then choose the account/article or save it as a rule."
         : "Recommendation: choose the account and article by the actual substance of the cost, using an earlier confirmed invoice from the same supplier as the default precedent where available.",
@@ -365,21 +393,12 @@ export function buildReceiptReviewGuidance(params: {
             BASIS_RPS_SUBSTANCE,
             BASIS_RPS_DOCUMENT,
           ],
-      follow_up_questions: foreignService
-        ? [
-            "Is the supplier a foreign business, and is the place of supply of the service in Estonia?",
-            "Is the service used for taxable business activity, and is there a basis for reverse charge?",
-            "Which expense account should this service go to by default from now on?",
-          ]
-        : [
-            "What is the actual economic substance of these goods or this service, to choose the account by?",
-            "Is there an earlier confirmed invoice from the same supplier whose treatment could be adopted as the default?",
-          ],
+      follow_up_questions: [...(foreignService ? FOREIGN_SERVICE_ACCOUNT_QUESTIONS : ACCOUNT_QUESTIONS)],
       policy_hint: "If the treatment of this supplier or expense type recurs, save it in the company booking rules as an auto-booking rule (save_auto_booking_rule).",
-    };
+    });
   }
 
-  return undefined;
+  return vatGuidance;
 }
 
 export function buildClassificationReviewGuidance(params: {

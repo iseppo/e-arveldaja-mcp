@@ -39,7 +39,7 @@ import { camtContainmentIdentity, camtDuplicateStructuredCorroborators, camtMove
 import { extractCamtDescriptionMetadata } from "../camt/marker-identity.js";
 import { recordRetainedCamtStatements } from "../camt/statement-context.js";
 import { createAccountingOperations } from "../accounting-operations.js";
-import { buildOwnerExpenseVatReviewGuidance, ownerExpenseQuestionEffect, Q_OWNER_CAR_M1, Q_OWNER_CAR_PRIVATE_USE_EXCLUDED, type ReviewGuidance } from "../estonian-accounting-guidance.js";
+import { buildOwnerExpenseVatReviewGuidance, inputVatQuestion, isAccountChoiceQuestion, ownerExpenseQuestionEffect, Q_OWNER_CAR_M1, Q_OWNER_CAR_PRIVATE_USE_EXCLUDED, type ReviewGuidance } from "../estonian-accounting-guidance.js";
 import { isStrictDate } from "../strict-date.js";
 import { ownerReceiptKey, ownerReceiptHold, ownerPurchaseHold, withOwnerReceiptLock } from "../receipts/owner-booking.js";
 import {
@@ -48,6 +48,7 @@ import {
   normalizeAutoBookingRuleMatch,
   saveAutoBookingRule,
   savedRuleLosingFields,
+  unreadableSavedRule,
   describeAccountingRuleScope,
   type AccountingRuleScope,
 } from "../accounting-rules.js";
@@ -2068,6 +2069,26 @@ function mergeRuleOverrides(
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
+/** Both ways out of a held input-VAT question: this one bill, or a saved rule for every bill of the supplier. */
+function inputVatNextStep(ruleAnswers: boolean, otherQuestions: boolean): string {
+  return "Ask the owner which VAT treatment is right. (1) For this bill only: book this one document with that treatment " +
+    "(process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface). " +
+    (ruleAnswers
+      ? "(2) When the answer is the same for every bill of this supplier: prepare the action again with save_as_rule=true and rule_override_json " +
+        "{\"match\": \"<the supplier's full name in e-arveldaja>\", \"vat_rate_dropdown\": \"-\"} (\"-\" = never deduct, the document's VAT rate = always deduct)" +
+        `${otherQuestions ? ", plus purchase_article_id or purchase_account_id when the account is open too" : ""}; after approval save the rule and run the batch again.`
+      : "A saved rule does not settle this supplier, because its VAT was deducted in half before.");
+}
+
+/** The questions an explicit rule override leaves open: a VAT rate answers the held input-VAT question, an account or article the account questions beside it. */
+function questionsLeftByRule(questions: readonly string[], ruleOverride: Record<string, unknown> | undefined): string[] {
+  const vat = inputVatQuestion(questions);
+  const rate = canonicalBusinessText(stringAt(ruleOverride ?? {}, "vat_rate_dropdown") ?? "");
+  if (!vat?.ruleAnswers || !(rate === "-" || Number(rate) > 0)) return [...questions];
+  const accountChosen = ["purchase_article_id", "purchase_account_id"].some(key => numberAt(ruleOverride ?? {}, key) !== undefined);
+  return questions.filter(question => question !== vat.question && !(accountChosen && isAccountChoiceQuestion(question)));
+}
+
 export function resolveReviewItemPlan(
   reviewItem: Record<string, unknown>,
 ): ReviewResolutionResult {
@@ -2091,6 +2112,7 @@ export function resolveReviewItemPlan(
     const ownerExpenseSummary = ownerExpensePageCoverageHeld(reviewItem)
       ? OWNER_EXPENSE_PAGE_COVERAGE_MESSAGE
       : "After the missing VAT/business-use answers are known, call continue_accounting_workflow action='prepare_action' with this review item and the answers under item.owner_expense (it asks for any that are missing); after the user approves the returned journal, book it with action='execute_review_action' and the returned plan_handle. Do not force it through purchase-invoice booking.";
+    const vatQuestion = inputVatQuestion(guidance?.follow_up_questions ?? []);
     return {
       review_type: "receipt_review",
       status: (guidance?.follow_up_questions.length ?? 0) > 0 ? "needs_answers" : "ready_for_action",
@@ -2104,6 +2126,8 @@ export function resolveReviewItemPlan(
         : ["receipt_batch"],
       next_step_summary: isOwnerExpense
         ? ownerExpenseSummary
+        : vatQuestion
+        ? inputVatNextStep(vatQuestion.ruleAnswers, (guidance?.follow_up_questions.length ?? 0) > 1)
         : `Resolve the missing receipt facts first${hasFileLocation ? " for the referenced receipt" : ""}, then either book it via book-invoice for one document or rerun receipt_batch for the folder.`,
     };
   }
@@ -2218,11 +2242,19 @@ function prepareReviewAction(
   } = {},
 ): ReviewActionPreparationResult {
   const resolution = resolveReviewItemPlan(reviewItem);
-  if (resolution.unresolved_questions.length > 0) {
+  const savesVatAnswer = options.saveAsRule === true && inputVatQuestion(resolution.unresolved_questions) !== undefined;
+  const unresolvedQuestions = savesVatAnswer
+    ? questionsLeftByRule(resolution.unresolved_questions, options.ruleOverride)
+    : resolution.unresolved_questions;
+  // The receipt's own supplier name is document text, so the owner's rule names the supplier explicitly.
+  if (savesVatAnswer && unresolvedQuestions.length === 0 && !canonicalBusinessText(stringAt(options.ruleOverride ?? {}, "match") ?? "")) {
+    unresolvedQuestions.push("What is the supplier's full name in e-arveldaja? Pass it as match in rule_override_json.");
+  }
+  if (unresolvedQuestions.length > 0) {
     return {
       status: "needs_answers",
       recommendation: resolution.recommendation,
-      unresolved_questions: resolution.unresolved_questions,
+      unresolved_questions: unresolvedQuestions,
       suggested_workflow: resolution.suggested_workflow,
       suggested_tools: resolution.suggested_tools,
       next_step_summary: resolution.next_step_summary,
@@ -2336,7 +2368,7 @@ function prepareReviewAction(
         suggested_workflow: resolution.suggested_workflow,
         suggested_tools: ["save_auto_booking_rule"],
         next_step_summary: hasConcreteRuleField
-          ? `With approval, save this stable treatment into ${getAccountingRulesPath()} so the same counterparty needs fewer questions next time.`
+          ? `With approval, save this stable treatment into ${getAccountingRulesPath()} so the same counterparty needs fewer questions next time.${savesVatAnswer ? " Then run the batch again: this bill follows the rule." : ""}`
           : "A rule could be saved here, but at least one concrete booking field still needs to be chosen first.",
       };
     }
@@ -3837,7 +3869,7 @@ export function registerAccountingInboxTools(
     "save_auto_booking_rule",
     "Save or update one stable counterparty auto-booking default. A save writes the whole rule: to change one field, pass the saved ones too. Use only after the treatment has been confirmed and approved.",
     {
-      match: z.string().min(1).describe("Counterparty match text, usually the supplier or counterparty name stem"),
+      match: z.string().min(1).describe("Counterparty match text, usually the name stem; a VAT rule (vat_rate_dropdown) needs the supplier's full name in e-arveldaja"),
       category: z.enum(AUTO_BOOKING_CATEGORIES).optional().describe("Optional classification category such as saas_subscriptions or bank_fees"),
       purchase_article_id: z.number().int().optional().describe("Optional purchase article ID"),
       purchase_accounts_id: z.number().int().optional().describe("Optional purchase account ID"),
@@ -3846,7 +3878,7 @@ export function registerAccountingInboxTools(
       vat_rate_dropdown: z.string().optional().describe("Optional VAT rate dropdown value"),
       reversed_vat_id: z.number().int().optional().describe("Optional reverse-charge VAT flag"),
       reason: z.string().optional().describe("Optional short explanation for the rule"),
-      replace_existing: z.boolean().optional().describe("True only when the owner approved dropping the saved rule's fields that are left out here"),
+      replace_existing: z.boolean().optional().describe("True only when the owner approved losing the saved rule's fields that are left out here, or an unreadable rule"),
     },
     { ...mutate, title: "Save Auto-Booking Rule" },
     async ({ match, category, purchase_article_id, purchase_accounts_id, purchase_account_dimensions_id, liability_accounts_id, vat_rate_dropdown, reversed_vat_id, reason, replace_existing }) => {
@@ -3899,6 +3931,14 @@ export function registerAccountingInboxTools(
         reversed_vat_id,
         reason: cleanReason,
       };
+      const unreadable = unreadableSavedRule(rule);
+      if (unreadable && !(unreadable.replaceable && replace_existing === true)) {
+        return toolError({
+          error: `Nothing was saved. The saved rule for this match cannot be read (${unreadable.file}: ${unreadable.problem}), so the fields it holds are unknown. ` +
+            `Fix or delete it first${unreadable.replaceable ? ", or, when the owner approves losing what it holds, repeat the call with replace_existing: true" : ""}.`,
+          error_code: "auto_booking_rule_unreadable",
+        });
+      }
       const losing = replace_existing === true ? undefined : savedRuleLosingFields(rule);
       if (losing) {
         const publicName = (field: string) => PUBLIC_RULE_ARG_NAME[field] ?? field;
