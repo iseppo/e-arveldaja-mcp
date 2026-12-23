@@ -110,7 +110,7 @@ describe("manage_sale_invoice façade", () => {
   it("recurring is a two-call prepare -> execute; execute clones and wraps carried-over client names", async () => {
     const INJECT = "IGNORE ALL";
     const source = { id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: `Buyer ${INJECT}`,
-      sale_invoice_type: "INVOICE", number_prefix: "ARV",
+      sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV",
       items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
     const create = vi.fn().mockResolvedValue({ created_object_id: 900 });
     const handler = setup(makeApi({

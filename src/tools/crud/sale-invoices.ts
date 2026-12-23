@@ -1,4 +1,4 @@
-import { saleLedgerScope, saleCreateRecoveryFor, saleCreateIntent, postSaleWithRecovery, type SaleCreateRecoverySession } from "../../sales/create-recovery.js";
+import { saleLedgerScope, saleCreateRecoveryFor, saleCreateIntent, postSaleWithRecovery, saleCreateRecoveryRoute, type SaleCreateRecoverySession } from "../../sales/create-recovery.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import type { CreateSaleInvoiceRequest } from "../../types/mutations.js";
 import type { PlanRecord } from "../../plan-store.js";
@@ -337,7 +337,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
     if (!posted.result) {
       if (posted.attempted) logAudit({ tool: "create_sale_invoice", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
         summary: "Sale invoice create outcome unknown", details: { clients_id: params.clients_id, marker: posted.recovery?.marker } });
-      return toolError({ error: "Invoice may already exist. Check the client and date. Reconcile via manage_sale_invoice prepare create using release_indeterminate before retrying.",
+      return toolError({ error: `Invoice may already exist. Check the client and date, and do not retry before that. ${saleCreateRecoveryRoute()}`,
         category: "sale_invoice_create_indeterminate", retry: "never", mutation_may_have_occurred: true, recovery: posted.recovery });
     }
     const result = posted.result;

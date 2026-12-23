@@ -341,7 +341,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
   it("recurring: prepare returns the dry-run preview + a plan handle without cloning", async () => {
     const source = { id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
-      sale_invoice_type: "INVOICE", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
+      sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
     const create = vi.fn().mockResolvedValue({ created_object_id: 900 });
     const listAll = vi.fn().mockResolvedValue([source]);
     const get = vi.fn().mockResolvedValue(source);
@@ -357,7 +357,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
   it("recurring: execute with the handle runs the real clone (dryRun=false), invoices created", async () => {
     const source = { id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
-      sale_invoice_type: "INVOICE", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
+      sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
     const create = vi.fn().mockResolvedValue({ created_object_id: 900 });
     const api = makeApi({ listAll: vi.fn().mockResolvedValue([source]), get: vi.fn().mockResolvedValue(source), create });
     const runtime = createTestRuntimeSafetyContext();
@@ -374,7 +374,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
   it("recurring: execute with DIFFERENT params than reviewed → plan_drift, no clone", async () => {
     const source = { id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
-      sale_invoice_type: "INVOICE", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
+      sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
     const create = vi.fn().mockResolvedValue({ created_object_id: 900 });
     const api = makeApi({ listAll: vi.fn().mockResolvedValue([source]), get: vi.fn().mockResolvedValue(source), create });
     const runtime = createTestRuntimeSafetyContext();
@@ -390,7 +390,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
   it("recurring: execute with auto_confirm=true against an auto_confirm-absent preview → plan_drift, no clone (no silent DRAFT→register escalation)", async () => {
     const source = { id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
-      sale_invoice_type: "INVOICE", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
+      sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
     const create = vi.fn().mockResolvedValue({ created_object_id: 900 });
     const confirm = vi.fn().mockResolvedValue({ status: "CONFIRMED" });
     const api = makeApi({ listAll: vi.fn().mockResolvedValue([source]), get: vi.fn().mockResolvedValue(source), create, confirm });
@@ -410,7 +410,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
   it("recurring: execute with auto_confirm matching the reviewed preview runs the real clone", async () => {
     const source = { net_price: 100, vat20_price: 24, gross_price: 124, id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
-      sale_invoice_type: "INVOICE", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
+      sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
     const create = vi.fn().mockResolvedValue({ created_object_id: 900 });
     const confirm = vi.fn().mockResolvedValue({ status: "CONFIRMED" });
     const api = makeApi({ listAll: vi.fn().mockResolvedValue([source]), get: vi.fn(async (id: number) => id === 900
@@ -429,7 +429,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
   // ---- M1 — the plan binds the preview's would-create source set (id + gross
   // + type); execute cannot create a clone the approved preview never showed.
   const m1Source = (over: Record<string, unknown> = {}) => ({ id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
-    sale_invoice_type: "INVOICE", number_prefix: "ARV", gross_price: 124,
+    sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV", gross_price: 124,
     items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }], ...over });
   const m1Params = { source_month: "2026-01", target_date: "2026-02-01", target_journal_date: "2026-02-01", auto_confirm: true };
 
@@ -1009,7 +1009,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
   // BEFORE any clone / API read.
   const recurringSource = {
     id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
-    sale_invoice_type: "INVOICE", number_prefix: "ARV",
+    sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV",
     items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }],
   };
 
@@ -1265,7 +1265,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
 
   it("P2 §10: recurring EXECUTE with a non-existent date does NOT consume the plan handle (rejected pre-consume)", async () => {
     const source = { id: 1, status: "CONFIRMED", create_date: "2026-01-15", number: "SI-1", client_name: "Acme OU",
-      sale_invoice_type: "INVOICE", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
+      sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", number_prefix: "ARV", items: [{ products_id: 9, custom_title: "svc", amount: 1, unit_net_price: 100, total_net_price: 100 }] };
     const create = vi.fn().mockResolvedValue({ created_object_id: 900 });
     const api = makeApi({ listAll: vi.fn().mockResolvedValue([source]), get: vi.fn().mockResolvedValue(source), create });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());

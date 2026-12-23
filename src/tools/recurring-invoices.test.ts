@@ -103,7 +103,8 @@ describe("recurring invoices tool", () => {
     });
     const response = await handler({ source_month: "2026-01", target_date: date, target_journal_date: date, dry_run: true });
     expect(parseToolPayload<RecurringInvoicePayload>(response.content[0]!.text)).toMatchObject({
-      results: [{ status: "indeterminate", existing_id: 999, retry: "never", recovery: { marker: recovery.marker } }],
+      results: [{ status: "indeterminate", existing_id: 999, retry: "never", recovery: { marker: recovery.marker },
+        error: expect.stringContaining("EARVELDAJA_PROFILE=full") }],
     });
     expect(api.saleInvoices.create).not.toHaveBeenCalled();
   });

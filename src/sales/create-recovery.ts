@@ -10,6 +10,7 @@ import { withOwnedFileLock } from "../file-lock.js";
 import { saleInvoiceTypeKey } from "../money.js";
 import { saleInvoiceNumber } from "../banking/reconciliation/document-reference.js";
 import { createHash, randomUUID } from "node:crypto";
+import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord } from "../plan-store.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
@@ -392,6 +393,14 @@ export function saleCreateRecoveryFor(runtime: RuntimeSafetyContext): SaleCreate
   let guard = guards.get(runtime);
   if (!guard) { guard = new SaleCreateRecoveryGuard(); guards.set(runtime, guard); }
   return guard;
+}
+
+/** How the owner settles the marker of a direct or recurring create; the tool for it is hidden on the standard profile. */
+export function saleCreateRecoveryRoute(): string {
+  const switchProfile = isToolVisibleForProfile("manage_sale_invoice", currentToolProfile()) ? ""
+    : "The tool for this is not in the current profile: restart the server with EARVELDAJA_PROFILE=full and connect to the same company (the marker is kept). ";
+  return `${switchProfile}Settle the marker with manage_sale_invoice mode='prepare' action='create', no payload, release_indeterminate=<recovery.marker>, ` +
+    "and adopt_invoice_id when the owner found the invoice.";
 }
 
 /** Keep direct and recurring writes in the same recovery partition as guided creation. */

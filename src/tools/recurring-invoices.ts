@@ -1,4 +1,4 @@
-import { saleCreateRecoveryFor, saleLedgerScope, saleCreateIntent, heldSaleCreate, postSaleWithRecovery, type SaleCreateRecoverySession } from "../sales/create-recovery.js";
+import { saleCreateRecoveryFor, saleCreateRecoveryRoute, saleLedgerScope, saleCreateIntent, heldSaleCreate, postSaleWithRecovery, type SaleCreateRecoverySession } from "../sales/create-recovery.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { withSaleInvoiceLock } from "../sales/invoice-lock.js";
 import { captureSaleReview } from "../sales/invoice-review.js";
@@ -252,7 +252,8 @@ export function recurringNumberRefusal(preview: RecurringInvoicePayload): Record
   return blocked && {
     ...preview,
     note: "Nothing was written and there is no plan_handle.",
-    error: `${String(blocked.error)} Set one active default invoice series in e-arveldaja and preview again, or create each invoice with its number (create_sale_invoice or manage_sale_invoice action='create').`,
+    error: `${String(blocked.error)} Set one active default invoice series in e-arveldaja and preview again, or create each invoice with its number (create_sale_invoice or manage_sale_invoice action='create'), ` +
+      `dated in ${preview.target_date.slice(0, 7)} and with ${RECURRING_CLONE_MARKER_PREFIX}:<source_id>:TARGET_DATE:${preview.target_date} in its notes: without that text a later recurring run for this month copies the same source again.`,
   };
 }
 
@@ -406,7 +407,7 @@ async function runRecurringClone(
         if (pending?.intent.recurringKey === cloneKey) {
           results.push({ source_id: source.id, status: "indeterminate", retry: "never", mutation_may_have_occurred: true,
             recovery: pending.publicContext, existing_id: existingCloneMarkers.get(cloneKey)?.id,
-            error: "Previous clone may exist. Check the target month, including drafts. Reconcile this marker in manage_sale_invoice prepare create without payload before another create." });
+            error: `Previous clone may exist. Check the target month, including drafts, before another create. ${saleCreateRecoveryRoute()}` });
           continue;
         }
         const existingClone = existingCloneMarkers.get(cloneKey);
@@ -449,6 +450,7 @@ async function runRecurringClone(
           source_status: full.status,
           source_sale_invoice_type: full.sale_invoice_type,
           source_create_date: full.create_date,
+          cl_currencies_id: full.cl_currencies_id,
           ...(invoice_ids && (typeof full.create_date !== "string" || full.create_date < sourceFrom || full.create_date > sourceTo)
             ? { warning: `Source invoice date ${String(full.create_date)} is outside source_month ${source_month}` }
             : {}),
@@ -464,6 +466,11 @@ async function runRecurringClone(
             status: "error",
             error: "Source invoice has no items to clone",
           });
+          continue;
+        }
+
+        if (!full.cl_currencies_id) {
+          results.push({ ...sourceFacts, status: "error", error: "Source invoice has no currency, so its amount cannot be approved. Not cloned" });
           continue;
         }
 
@@ -573,7 +580,7 @@ async function runRecurringClone(
             if (posted.attempted) logAudit({ tool: "create_recurring_sale_invoices", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
               summary: "Recurring invoice create outcome unknown", details: { source_id: source.id, target_date, marker: posted.recovery?.marker } });
             results.push({ ...sourceFacts, status: "indeterminate", retry: "never", mutation_may_have_occurred: true,
-              recovery: posted.recovery, error: "Check the target month for a persisted draft. Do not retry manually. Re-preview and reconcile the marker using manage_sale_invoice prepare create." });
+              recovery: posted.recovery, error: `Check the target month for a persisted draft. Do not retry manually. ${saleCreateRecoveryRoute()}` });
             continue;
           }
           const result = posted.result;
@@ -679,8 +686,8 @@ async function runRecurringClone(
         ...(yearWarnings.length > 0 ? { warnings: yearWarnings } : {}),
         ...(isDryRun && {
           note: autoConfirmEffective
-            ? "Preview only. auto_confirm=true: on execute each clone is CREATED and immediately REGISTERED (confirmed) — it enters the ledger as a booked receivable, NOT an editable draft. Only execute after owner approval, using the reviewed plan_handle."
-            : "Preview only. Each clone is created as an editable DRAFT (not registered). Only execute after owner approval, using the reviewed plan_handle.",
+            ? "Preview only. Show the owner each gross_price with its currency (cl_currencies_id). auto_confirm=true: on execute each clone is CREATED and immediately REGISTERED (confirmed) — it enters the ledger as a booked receivable, NOT an editable draft. Only execute after owner approval, using the reviewed plan_handle."
+            : "Preview only. Show the owner each gross_price with its currency (cl_currencies_id). Each clone is created as an editable DRAFT (not registered). Only execute after owner approval, using the reviewed plan_handle.",
         }),
       };
 }

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoiceSeries } from "../__fixtures__/invoice-series.js";
 import { SALE_HEADER, setupSaleTools, type Row } from "../__fixtures__/sale-tools.js";
 import { HttpError } from "../http-client.js";
+import { runWithToolProfile } from "../tool-profile.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { InvoiceSeries } from "../types/api.js";
 import { invoiceNumberPassed, invoiceNumberYearWarnings, nextInvoiceNumbers } from "./invoice-number.js";
@@ -110,6 +111,16 @@ describe.each(["direct", "guided"] as const)("proposed invoice number, %s route"
   });
 });
 
+it.each([["standard", true], ["custom", true], ["full", false]] as const)("an uncertain direct create on %s names a recovery route that exists there", async (profile, needsSwitch) => {
+  const f = await setupSaleTools();
+  f.create.mockRejectedValueOnce(new HttpError("lost", "network", "POST", "/sale_invoices"));
+  const failed = await runWithToolProfile(profile, () => f.run.direct({ items: [f.line(1)] }));
+  expect(failed.error).toContain("release_indeterminate=<recovery.marker>");
+  expect(failed.error!.includes("EARVELDAJA_PROFILE=full")).toBe(needsSwitch);
+  const released = await f.call("manage_sale_invoice", { mode: "prepare", action: "create", release_indeterminate: failed.recovery!.marker });
+  expect(released).toMatchObject({ status: "recovery_released", next_step: expect.stringContaining("action='recurring' for a recurring copy") });
+});
+
 describe("the reviewed number is bound", () => {
   it.each(["2026_32", "2026_40"])("guided: plan_drift when %s was taken after the preview", async number => {
     const f = await setupSaleTools();
@@ -166,6 +177,29 @@ describe("the reviewed number is bound", () => {
       expect(answer.plan_handle).toBeUndefined();
       expect(answer.error).toMatch(/default invoice series/);
       expect(rows(answer as Row)).toMatchObject([{ source_id: f.original, gross_price: 30, status: "invoice_number_required" }]);
+    });
+
+    it("shows each copy's currency; a source without one is not copied", async () => {
+      const f = await setupSaleTools();
+      const usd = await f.sale({ clients_id: 9 });
+      f.ledger.invoices.sales.get(usd)!.cl_currencies_id = "USD";
+      const { preview, rows } = recurring[route](f);
+      expect(rows(await preview() as Row).map(result => [result.source_id, result.cl_currencies_id])).toEqual([[f.original, "EUR"], [usd, "USD"]]);
+      expect(JSON.stringify(await preview())).toContain("Show the owner each gross_price with its currency (cl_currencies_id)");
+      f.ledger.invoices.sales.get(usd)!.cl_currencies_id = "";
+      expect(rows(await preview() as Row)[1]).toMatchObject({ source_id: usd, status: "error", error: expect.stringContaining("no currency") });
+    });
+
+    it("an invoice created by hand with the notes text the refusal names is not copied again", async () => {
+      const f = await setupSaleTools();
+      const series = f.ledger.reference.series[0]!;
+      series.is_default = false;
+      const { preview, rows } = recurring[route](f);
+      const [, text] = /with (RECURRING_\S+) in its notes/.exec(String((await preview()).error))!;
+      await f.run.direct({ create_date: month.target_date, journal_date: month.target_date, number_suffix: "77", items: [f.line(1)],
+        notes: text!.replace("<source_id>", String(f.original)) });
+      series.is_default = true;
+      expect(rows(await preview() as Row)).toMatchObject([{ source_id: f.original, status: "would_skip_existing" }]);
     });
 
     it("warns when the default series is for another year", async () => {
