@@ -2,25 +2,25 @@
 
 ## [Unreleased]
 
-**A transfer between your own accounts is less likely to be booked twice.** When a bank row may be the other half of a transfer that a journal already contains, the assistant is now told to check that journal first and never to confirm the second half if it is there.
+**A transfer between your own accounts is less likely to be booked twice.** When a bank row may be the other half of a transfer that a journal already contains, the assistant is now told to check that journal first and never to confirm the second half if it is there. The unconfirmed rows that the journal covers are then deleted with your approval; left in place, they count the money twice.
 
-Details: `transfer_leg_outside_date_gap` reason and the reconcile-bank workflow; inline confirmation only for movements shown to be unbooked, with `block_on_duplicate: true`.
+Details: `transfer_leg_outside_date_gap` reason and the reconcile-bank workflow; the reason also names a journal already matched to the other row; inline confirmation only for movements shown to be unbooked, with `block_on_duplicate: true`.
 
-**A saved booking rule for a part of a supplier's name no longer decides about VAT on its own.** A rule "never deduct" for "Prisma" also matched "Prisma Print OÜ". If that supplier's earlier bills do not show how VAT was treated, or there are none, the bill now waits for your decision. A rule saved with the supplier's full name works as before. A bill held for this reason now also comes with the question to answer.
+**A saved booking rule for a part of a supplier's name no longer decides about VAT on its own.** A rule "never deduct" for "Prisma" also matched "Prisma Print OÜ". If that supplier's earlier bills do not show how VAT was treated, or there are none, the bill now waits for your decision. A rule saved with the supplier's full name works as before. A bill held for this reason now also comes with the question to answer. You can answer it for that one bill, or for every bill of the supplier with a saved rule.
 
-Details: a partial `"-"` rule holds as `input_vat_deduction_unclear` / `reading_input_vat_choice_required` unless the history kept the VAT in the cost; `review_guidance` lists the VAT treatments, so `resolve_review` returns `needs_answers`.
+Details: a partial `"-"` rule holds as `input_vat_deduction_unclear` / `reading_input_vat_choice_required` unless the history kept the VAT in the cost; `review_guidance` lists the VAT treatments, so `resolve_review` returns `needs_answers`; `prepare_action` with `save_as_rule` accepts `match` and `vat_rate_dropdown` as the answer. An open account or supplier question is asked beside it.
 
-**Changing one field of a saved booking rule no longer silently deletes the others.** Nothing is saved until the other fields are repeated or you agree to drop them.
+**Changing one field of a saved booking rule no longer silently deletes the others.** Nothing is saved until the other fields are repeated or you agree to drop them. A saved rule that cannot be read is not written over either.
 
-Details: `save_auto_booking_rule` returns `auto_booking_rule_fields_dropped` with `saved_rule`; new optional `replace_existing`.
+Details: `save_auto_booking_rule` returns `auto_booking_rule_fields_dropped` with `saved_rule` (a `reason` counts too), or `auto_booking_rule_unreadable`; new optional `replace_existing`.
 
-**Previews show what you are approving.** Recurring sales invoices show the currency of each amount, and a source invoice without a currency is not copied. Bank import approval pages show the bank account and the client. Classification approvals separate new purchase invoices from bank rows that are booked directly to an account.
+**Previews show what you are approving.** Recurring sales invoices show the currency of each amount, and a source invoice without a currency is not copied. Bank import approval pages show the bank account and the client. Classification approvals show how many purchase invoices will be created, apart from the bank rows that are booked directly to an account.
 
-Details: `cl_currencies_id` on recurring rows; `accounts_dimensions_id`, `clients_id`, `client_match` and `possible_client` on CAMT plan pages; `direct_confirmation` in the classification approval preview.
+Details: `cl_currencies_id` on recurring rows; `accounts_dimensions_id`, `clients_id`, `client_match` and `possible_client` on CAMT plan pages; `would_create` and `direct_confirmation` in the classification approval preview, `would_create_invoices` per group.
 
 **The advice you get now leads somewhere.** A payment for the rest of a partly paid invoice is sent to the e-arveldaja web interface, because these tools cannot link it. If it is unclear whether a sales invoice was created, you are told which profile has the tool to settle it. An invoice you create by hand instead of a recurring copy can carry a note that prevents a second copy. A tax note about hosting guests is applied only when the cost really is that. In the VAT registration check, a foreign invoice without a euro value is named as the reason, and its value is to be added only once. A Wise payment made in the first hours of the chosen period is no longer refused because of its UTC date.
 
-Details: `invoice_partly_paid` warning; recovery texts name `EARVELDAJA_PROFILE=full` where `manage_sale_invoice` is hidden; `RECURRING_SOURCE_INVOICE:<source_id>:TARGET_DATE:<date>` in `notes`; `suggested_action` in the VAT threshold estimate; `booking_date` may be one UTC day before `date_from`.
+Details: `invoice_partly_paid` warning; recovery texts name `EARVELDAJA_PROFILE=full` where `manage_sale_invoice` is hidden, and the old `EARVELDAJA_DISABLE_*` / `EARVELDAJA_EXPOSE_*` settings to remove where they override it; `RECURRING_SOURCE_INVOICE:<source_id>:TARGET_DATE:<date>` in `notes`; `suggested_action` in the VAT threshold estimate; `booking_date` may be one UTC day before `date_from` when the payment's Tallinn date is inside the period.
 
 ## [0.60.0] - 2026-12-23
 

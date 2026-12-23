@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 241701,
+    "toolsListBytes": 241775,
     "descriptionsBytes": 36479,
-    "inputSchemasBytes": 168718,
+    "inputSchemasBytes": 168792,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -8615,7 +8615,7 @@
             "type": "integer"
           },
           "match": {
-            "description": "Counterparty match text, usually the supplier or counterparty name stem",
+            "description": "Counterparty match text, usually the name stem; a VAT rule (vat_rate_dropdown) needs the supplier's full name in e-arveldaja",
             "minLength": 1,
             "type": "string"
           },
@@ -8642,7 +8642,7 @@
             "type": "string"
           },
           "replace_existing": {
-            "description": "True only when the owner approved dropping the saved rule's fields that are left out here",
+            "description": "True only when the owner approved losing the saved rule's fields that are left out here, or an unreadable rule",
             "type": "boolean"
           },
           "reversed_vat_id": {
