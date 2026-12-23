@@ -404,7 +404,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
       }
       const cacheClear = fresh ? clearRuntimeCaches() : undefined;
       const [{ journals: allJournals, journalsFromApi, opening }, dimensions] = await Promise.all([
-        loadJournalsWithOpeningBalance(api),
+        loadJournalsWithOpeningBalance(api, { reportOnly: true }),
         accounts_dimensions_id !== undefined ? api.readonly.getAccountDimensions() : undefined,
       ]);
       if (accounts_dimensions_id !== undefined) {
@@ -505,7 +505,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
       const grouping = group_by ?? "dimension";
       const cacheClear = fresh ? clearRuntimeCaches() : undefined;
       const [{ journals: allJournals, journalsFromApi, opening }, account, dimensions] = await Promise.all([
-        loadJournalsWithOpeningBalance(api),
+        loadJournalsWithOpeningBalance(api, { reportOnly: true }),
         api.readonly.getAccount(account_id),
         api.readonly.getAccountDimensions(),
       ]);
@@ -621,7 +621,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
       const cacheClear = fresh ? clearRuntimeCaches() : undefined;
 
       // Load journals once, share across all account balance computations
-      const { journals: allJournals, opening } = await loadJournalsWithOpeningBalance(api);
+      const { journals: allJournals, opening } = await loadJournalsWithOpeningBalance(api, { reportOnly: true });
 
       const results = [];
       const partialAccounts: number[] = [];

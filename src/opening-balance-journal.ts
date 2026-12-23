@@ -29,11 +29,14 @@ export function openingFromApi(journals: Journal[]): OpeningBalanceJournal | nul
 /**
  * Preserve the complete API journal set; INITIAL is identified, never prepended.
  * `fresh`: past the list cache and the postings store (draft-reading checks).
+ * `reportOnly`: no write relies on this read (see `BaseResource.listAll`).
  */
 export async function loadJournalsWithOpeningBalance(
   api: ApiContext,
-  options: { fresh?: boolean } = {},
+  options: { fresh?: boolean; reportOnly?: boolean } = {},
 ): Promise<{ journals: Journal[]; journalsFromApi: Journal[]; opening: OpeningBalanceJournal | null }> {
-  const journals = options.fresh ? await api.journals.listAllWithPostings(undefined, { fresh: true }) : await api.journals.listAllWithPostings();
+  const journals = options.fresh || options.reportOnly
+    ? await api.journals.listAllWithPostings(undefined, options)
+    : await api.journals.listAllWithPostings();
   return { journals, journalsFromApi: journals, opening: openingFromApi(journals) };
 }

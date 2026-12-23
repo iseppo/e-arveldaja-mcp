@@ -388,7 +388,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
   }
 
   public invalidateTransactionsAfterAmbiguousCleanup(): void {
-    this.invalidateCache();
+    this.invalidateListCache();
   }
 
   // Narrow the create/update boundary from the inherited `Partial<Transaction>`

@@ -340,7 +340,7 @@ export async function annotateDistinctSourceReferences(
 }
 
 /**
- * API-facing scan: loads `opts.preloadedJournals` or
+ * API-facing scan (`reportOnly`: for a preview, see `BaseResource.listAll`): loads `opts.preloadedJournals` or
  * `api.journals.listAllWithPostings()` and runs the pure matcher over it.
  * Degrades gracefully — a guard failure must never fail a host tool. ANY
  * throw while loading journals (e.g. past `BaseResource.listAll`'s 200-page
@@ -348,13 +348,15 @@ export async function annotateDistinctSourceReferences(
  * suspect list; it is never re-thrown.
  */
 export async function findDuplicateBankPostings(
-  api: { journals: { listAllWithPostings(): Promise<Journal[]> } },
+  api: { journals: { listAllWithPostings(range?: undefined, options?: { reportOnly?: boolean }): Promise<Journal[]> } },
   candidate: DuplicatePostingCandidate,
-  opts?: { windowDays?: number; amountTolerance?: number; preloadedJournals?: Journal[] },
+  opts?: { windowDays?: number; amountTolerance?: number; preloadedJournals?: Journal[]; reportOnly?: boolean },
 ): Promise<DuplicatePostingScanResult> {
   const windowDays = opts?.windowDays ?? DUPLICATE_SCAN_WINDOW_DAYS;
   try {
-    const journals = opts?.preloadedJournals ?? (await api.journals.listAllWithPostings());
+    const journals = opts?.preloadedJournals ?? await (opts?.reportOnly
+      ? api.journals.listAllWithPostings(undefined, { reportOnly: true })
+      : api.journals.listAllWithPostings());
     const suspects = findDuplicatePostingsInJournals(journals, candidate, opts);
     return { scan_available: true, window_days: windowDays, suspects };
   } catch (err) {

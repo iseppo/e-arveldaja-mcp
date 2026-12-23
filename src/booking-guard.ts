@@ -324,11 +324,12 @@ export class BookingGuard {
   /**
    * Load one snapshot of all journals (with postings, needed for Lane B) and
    * build both indexes. `ownDimensionIds` is only required for Lane B
-   * inter-account matching — Lane A works without it.
+   * inter-account matching — Lane A works without it. `reportOnly`: a preview,
+   * no write relies on this snapshot (see `BaseResource.listAll`).
    */
   static async load(
     api: ApiContext,
-    opts?: { ownDimensionIds?: Set<number> },
+    opts?: { ownDimensionIds?: Set<number>; reportOnly?: boolean },
   ): Promise<BookingGuard> {
     const ownDimensionIds = opts?.ownDimensionIds ?? new Set<number>();
     // Lane B (inter-account) needs postings to find the two bank legs, and it
@@ -337,9 +338,10 @@ export class BookingGuard {
     // the cheaper list endpoint carries — so a Lane-A-only caller avoids the
     // per-journal posting fetches that listAllWithPostings performs.
     const needsPostings = ownDimensionIds.size > 0;
+    const reportOnly = opts?.reportOnly === true;
     const journals = needsPostings
-      ? await api.journals.listAllWithPostings()
-      : await api.journals.listAll();
+      ? await (reportOnly ? api.journals.listAllWithPostings(undefined, { reportOnly }) : api.journals.listAllWithPostings())
+      : await (reportOnly ? api.journals.listAll({ reportOnly }) : api.journals.listAll());
     return new BookingGuard(api, journals, ownDimensionIds);
   }
 

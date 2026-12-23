@@ -7,6 +7,7 @@ import {
 } from "../mutation-outcome.js";
 import type { ApiResponse, SaleInvoiceDeliveryRequest, TransactionDistribution } from "../types/api.js";
 import { journalPostingsAfterWrite } from "./journal-postings-cache.js";
+import { listBasesAfterWrite } from "./list-base.js";
 
 /** Callers retain the read surface. Only this module dispatches writes. */
 export type RikReader = Pick<HttpClient, "get" | "assertReadAllowed" | "cacheNamespace" | "apiBaseUrl" | "connectionFingerprint">;
@@ -87,11 +88,13 @@ async function attempt(client: HttpClient, wire: WireRequest, invalidate: Invali
     if (status === "indeterminate") {
       caches.forEach(invalidate);
       journalPostingsAfterWrite(client.cacheNamespace, wire.path);
+      listBasesAfterWrite(client.cacheNamespace, wire.method, wire.path, false);
     }
     return { status, error };
   }
   caches.forEach(invalidate);
   journalPostingsAfterWrite(client.cacheNamespace, wire.path);
+  listBasesAfterWrite(client.cacheNamespace, wire.method, wire.path, true);
   // A create without a valid returned ID is still ambiguous to its caller
   // (booking-guard verifies it by re-reading): it does not count as a write.
   if (wire.method !== "POST" || isCreatedId(response.created_object_id)) client.onWriteSucceeded?.(wire.method, status);

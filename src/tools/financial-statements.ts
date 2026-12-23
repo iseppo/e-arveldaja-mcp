@@ -174,7 +174,7 @@ export async function computeTrialBalanceReport(
   dateFrom?: string,
   dateTo?: string,
 ): Promise<Omit<TrialBalanceResult, "report">> {
-  const { journals, opening } = await loadJournalsWithOpeningBalance(api);
+  const { journals, opening } = await loadJournalsWithOpeningBalance(api, { reportOnly: true });
   const balances = await computeAllBalances(api, dateFrom, dateTo, { preloadedJournals: journals });
   // Use the raw-accumulated grand totals from computeAllBalances, not a sum of
   // the already-rounded per-account debit_total/credit_total — summing N
@@ -199,7 +199,7 @@ export async function computeBalanceSheetReport(
   dateTo?: string,
 ): Promise<Omit<BalanceSheetResult, "report">> {
   const date = dateTo ?? todayInTallinn();
-  const { journals, opening } = await loadJournalsWithOpeningBalance(api);
+  const { journals, opening } = await loadJournalsWithOpeningBalance(api, { reportOnly: true });
   // The year-end closing journal stays in: for the balance sheet it is a real
   // posting that moves the year's result into equity.
   const balances = await computeAllBalances(api, undefined, date, { preloadedJournals: journals });
@@ -263,7 +263,7 @@ export async function computeProfitAndLossReport(
   dateFrom: string,
   dateTo: string,
 ): Promise<Omit<ProfitAndLossResult, "report">> {
-  const [{ journals, opening }, accounts] = await Promise.all([loadJournalsWithOpeningBalance(api), api.readonly.getAccounts()]);
+  const [{ journals, opening }, accounts] = await Promise.all([loadJournalsWithOpeningBalance(api, { reportOnly: true }), api.readonly.getAccounts()]);
   const calculatedResultAccount = resolveCalculatedResultAccount(accounts);
   const currentYearProfitAccount = resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule());
   const profitAndLossAccounts = closingProfitAndLossAccountIds(accounts, calculatedResultAccount);
@@ -471,8 +471,8 @@ export async function loadMonthEndScan(
   const dateTo = `${month}-${String(lastDay).padStart(2, "0")}`;
 
   const [allJournals, allTx, allSales, allPurchases] = await Promise.all([
-    api.journals.listAll(),
-    api.transactions.listAll(),
+    api.journals.listAll({ reportOnly: true }),
+    api.transactions.listAll({ reportOnly: true }),
     enableSales ? api.saleInvoices.listAll() : Promise.resolve([] as SaleInvoice[]),
     api.purchaseInvoices.listAll(),
   ]);
@@ -494,7 +494,7 @@ export async function loadMonthEndScan(
   const warnings = monthEndWarnings(scan, month, dateTo, today);
   if (hasEmta || (scan.earlierUnconfirmedJournalsInYear.length > 0 && allJournals.some(j => j.registered && !j.is_deleted && j.effective_date <= dateTo))) {
     try {
-      const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings()]);
+      const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings(undefined, { reportOnly: true })]);
       const { openBooksStart } = await import("./annual-report.js");
       const openFrom = openBooksStart(accounts, journals, dateFrom, dateTo);
       scan.earlierUnconfirmedJournalsInYear = scan.earlierUnconfirmedJournalsInYear.filter(j => j.effective_date >= openFrom);
@@ -540,7 +540,7 @@ export async function loadMonthEndScan(
   let payrollRoutes = new Map<number, PayrollRemainderRoute>();
   if (scan.unconfirmedTransactions.some(tx => bankTransactionDirection(tx) !== "incoming")) {
     try {
-      const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings()]);
+      const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings(undefined, { reportOnly: true })]);
       payrollRoutes = payrollRemainderRoutes({ transactions: scan.unconfirmedTransactions, journals, accounts });
     } catch (error) {
       process.stderr.write(`month_end_close_checklist: payroll guidance check skipped: ${error instanceof Error ? error.message : String(error)}\n`);

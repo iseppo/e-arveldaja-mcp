@@ -1,9 +1,11 @@
-import type { HttpClient } from "../http-client.js";
+import { isDeepStrictEqual } from "node:util";
+import { answerTime, type HttpClient } from "../http-client.js";
 import { appendPage, PaginationMetadataError, UnstablePageError, validatePage, validateRequestedPage, verifyPageReset } from "./pagination.js";
 import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
 import { cache } from "./resource-cache.js";
 import { log } from "../logger.js";
 import { reportProgress } from "../progress.js";
+import { dropListBase, isListBaseCurrent, listBase, modifiedSince, rememberListBase } from "./list-base.js";
 import { resourceWriter, rikReader, type RikReader } from "./rik-write.js";
 import { shareRead } from "./shared-read.js";
 
@@ -28,9 +30,16 @@ export interface ListParams {
   operation_type?: string;
 }
 
+/** Rows on a full list page. */
+const LIST_PAGE_SIZE = 100;
+
 function sortedListParams(params?: ListParams): string {
   return params ? Object.keys(params).sort().map(k => `${k}=${(params as Record<string, unknown>)[k]}`).join("&") : "";
 }
+
+interface StitchedList<T> { items: T[]; pages: number }
+
+const isPast = (deadline: number) => Date.now() > deadline;
 
 export class BaseResource<T> {
   protected readonly client: RikReader;
@@ -73,9 +82,14 @@ export class BaseResource<T> {
    * snapshot can still predate the ambiguous write. BookingGuard's
    * verify-then-retry calls this on journals before re-scanning to check
    * whether the ambiguous journal actually committed.
+   *
+   * It also drops the base of incremental refreshes, so whatever reads the list
+   * next walks every page. `forPreview` keeps the base: for a preview that must
+   * see changes made elsewhere and reads with `reportOnly`. Never before a write.
    */
-  invalidateListCache(): void {
+  invalidateListCache(options: { forPreview?: boolean } = {}): void {
     this.invalidateCache();
+    if (!options.forPreview) dropListBase(this.client.cacheNamespace, this.basePath);
   }
 
   /** Drop only the cached `get(id)` of one record, so the next `get(id)` reads it live; list caches stay. */
@@ -199,22 +213,83 @@ export class BaseResource<T> {
    * `${basePath}:listAll:<params>` (a `basePath` prefix, so
    * `invalidateCache()` / `invalidateListCache()` clear it with the pages);
    * a cached result is reused only while it fits the caller's caps.
+   *
+   * `reportOnly`: the caller only reports or previews. Its unfiltered read may
+   * then be refreshed from the last full walk (`refreshList`). A read that a
+   * write relies on never sets it, and never gets a refreshed list: those are
+   * cached under a key of their own.
    */
-  async listAll(params?: Omit<ListParams, "page">, maxPages = 200, maxItems = 50_000): Promise<T[]> {
-    const stitchedKey = this.cacheKey(`${this.basePath}:listAll:${sortedListParams(params)}`);
-    const stitched = cache.get<{ items: T[]; pages: number }>(stitchedKey);
-    if (stitched !== undefined && stitched.pages <= maxPages && stitched.items.length <= maxItems) {
-      return [...stitched.items];
+  async listAll(
+    params: Omit<ListParams, "page"> & { reportOnly?: boolean } = {}, maxPages = 200, maxItems = 50_000,
+  ): Promise<T[]> {
+    const { reportOnly, ...filters } = params;
+    const filterKey = sortedListParams(filters);
+    const stitchedKey = this.cacheKey(`${this.basePath}:listAll:${filterKey}`);
+    const fits = (list?: StitchedList<T>): list is StitchedList<T> =>
+      list !== undefined && list.pages <= maxPages && list.items.length <= maxItems;
+    const stitched = cache.get<StitchedList<T>>(stitchedKey);
+    if (fits(stitched)) return [...stitched.items];
+    const deadline = Date.now() + 300_000;
+    if (reportOnly && filterKey === "") {
+      const refreshedKey = this.cacheKey(`${this.basePath}:refreshed`);
+      const refreshed = cache.get<StitchedList<T>>(refreshedKey)
+        ?? await this.shareRead(refreshedKey, () => this.refreshList(refreshedKey, deadline));
+      if (fits(refreshed)) return [...refreshed.items];
     }
     // The caps are part of the key: they decide whether the walk succeeds.
-    const items = await this.shareRead(`${stitchedKey}|${maxPages}|${maxItems}`, () => this.walkAll(params, maxPages, maxItems, stitchedKey));
+    const items = await this.shareRead(`${stitchedKey}|${maxPages}|${maxItems}`, () => this.walkAll(filters, maxPages, maxItems, stitchedKey, deadline));
     return [...items];
   }
 
+  /**
+   * The list as the last full walk plus the rows modified since. Undefined, so
+   * that the caller walks every page, when there is no usable base, when it
+   * would save little, or when anything at all does not add up.
+   */
+  private async refreshList(refreshedKey: string, deadline: number): Promise<StitchedList<T> | undefined> {
+    const base = listBase<T & { id?: unknown }>(this.client.cacheNamespace, this.basePath);
+    if (!base) return undefined;
+    const gen = cache.generation;
+    try {
+      const modified_since = modifiedSince(base);
+      const modified: T[] = [];
+      const seenIds = new Set<string>();
+      const observed: PaginatedResponse<T>[] = [];
+      let pages = 1;
+      for (let page = 1; page <= pages; page++) {
+        if (isPast(deadline)) return undefined;
+        const params = { modified_since, page };
+        const response = await this.fetchPage(params, page, this.listCacheKey(params), observed[0]?.total_pages, observed, deadline);
+        if (page === 1) {
+          if (!isListBaseCurrent(base, answerTime(response)) || response.total_pages * 2 > base.pages) return undefined;
+          pages = response.total_pages;
+        }
+        observed.push(response);
+        appendPage(response, pages, seenIds, modified);
+      }
+      const rows = new Map<unknown, T>();
+      for (const row of [...base.rows, ...modified] as Array<T & { id?: unknown }>) {
+        if (typeof row.id !== "number") return undefined;
+        rows.set(row.id, row);
+      }
+      // A deleted row is not among the modified ones; only the row count shows it. At an exact
+      // multiple of the page size this asks for RIK's empty extra page, which fetchPage verifies.
+      const lastPage = Math.floor(rows.size / LIST_PAGE_SIZE) + 1;
+      const last = await this.fetchPage({ page: lastPage }, lastPage, undefined, undefined, [], deadline);
+      if (last.total_pages !== lastPage || (lastPage - 1) * LIST_PAGE_SIZE + last.items.length !== rows.size ||
+        !last.items.every(row => isDeepStrictEqual(rows.get((row as { id?: unknown }).id), row))) return undefined;
+      const refreshed = { items: [...rows.values()], pages: lastPage };
+      cache.setIfSameGeneration(refreshedKey, refreshed, gen, 120);
+      return refreshed;
+    } catch {
+      // The full walk meets the same failure again if it was not about the refresh.
+      return undefined;
+    }
+  }
+
   private async walkAll(
-    params: Omit<ListParams, "page"> | undefined, maxPages: number, maxItems: number, stitchedKey: string,
+    params: Omit<ListParams, "page">, maxPages: number, maxItems: number, stitchedKey: string, deadline: number,
   ): Promise<T[]> {
-    const deadline = Date.now() + 300_000;
     try {
       return await this.walkPages(params, maxPages, maxItems, stitchedKey, deadline);
     } catch (error) {
@@ -226,7 +301,7 @@ export class BaseResource<T> {
   }
 
   private async walkPages(
-    params: Omit<ListParams, "page"> | undefined, maxPages: number, maxItems: number,
+    params: Omit<ListParams, "page">, maxPages: number, maxItems: number,
     stitchedKey: string, deadline: number,
   ): Promise<T[]> {
     const gen = cache.generation;
@@ -240,7 +315,7 @@ export class BaseResource<T> {
 
     try {
       do {
-        if (Date.now() > deadline) {
+        if (isPast(deadline)) {
           throw new Error(
             `${this.basePath}: pagination timed out after 5 minutes (${allItems.length} items loaded from ${page - 1} pages). ` +
             `Use date filters to narrow the query.`
@@ -275,12 +350,15 @@ export class BaseResource<T> {
       } while (page <= totalPages);
     } catch (error) {
       if (error instanceof PaginationMetadataError) {
-        this.invalidateCache();
+        this.invalidateListCache();
       }
       throw error;
     }
 
     cache.setIfSameGeneration(stitchedKey, { items: [...allItems], pages: totalPages }, gen, 120);
+    if (sortedListParams(params) === "") {
+      rememberListBase(this.client.cacheNamespace, this.basePath, allItems, totalPages, answerTime(observed[0]), gen);
+    }
     return allItems;
   }
 

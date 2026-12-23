@@ -541,7 +541,7 @@ export function openBooksStart(accounts: Account[], journals: Journal[], monthSt
  * the owner (a FinancialPeriodError). Read errors propagate.
  */
 export async function resolveFinancialYearContaining(api: ApiContext, date: string): Promise<{ year: number; period: FinancialPeriod } | undefined> {
-  const [accounts, { journals }] = await Promise.all([api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api)]);
+  const [accounts, { journals }] = await Promise.all([api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, { reportOnly: true })]);
   const ids = resolveCloseAccounts(accounts);
   const calendarYear = Number(date.slice(0, 4));
   for (const year of [calendarYear, calendarYear + 1]) {
@@ -1394,7 +1394,7 @@ function buildCashFlowAccountReviews(
 export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string, periodEnd?: string): Promise<Record<string, unknown>> {
   const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases] = await Promise.all([
     api.readonly.getAccounts(),
-    loadJournalsWithOpeningBalance(api),
+    loadJournalsWithOpeningBalance(api, { reportOnly: true }),
     api.readonly.getInvoiceInfo(),
     api.readonly.getVatInfo(),
     api.clients.listAll(),

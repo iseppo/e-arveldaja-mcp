@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**Reports in a larger company are much faster when you ask for them again.** The first report still reads all journals and bank rows. For the next half hour, reports and bank-matching previews read only what was added or changed since then, also after your own bookings. The number of rows is then compared with e-arveldaja; if anything does not add up, everything is read again. Before booking, the tools still check the full books as before. After a change made directly in e-arveldaja, run `clear_cache` if a report must be certain to show it.
+
+Details: `/journals` and `/transactions` lists with at least 3 pages are refreshed with `modified_since` (2 hours of overlap, on the server's clock) plus the last page, from a full read at most 30 minutes old. Used by trial balance, balance sheet, profit and loss, account balances, month end, missing documents, annual report data, `analyze_unconfirmed_transactions` and the reconciliation suggestions and dry runs. An edit of a journal, a document, a client or a purchase invoice, and any write with an unknown outcome, makes the next report read everything. `clear_cache`, `fresh` and a company switch do too. Measured on a synthetic ledger with 40 journal and 22 bank row pages, repeated after the 2-minute cache: trial balance 40 to 2 GETs, month end 65 to 7, reconciliation suggestions 64 to 6.
+
 ## [0.59.0] - 2026-12-23
 
 **A bank row stored with the wrong direction is no longer booked to an invoice backwards.** A customer's payment entered without a direction was stored as money out, and confirming it to the sales invoice reduced your bank balance instead of increasing it. Now nothing is booked, and you are told how to correct the row or how to book a real refund. If you confirmed such a payment earlier, the bank balance in e-arveldaja differs from your statement.

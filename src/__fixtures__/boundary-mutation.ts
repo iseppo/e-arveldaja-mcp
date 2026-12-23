@@ -989,11 +989,11 @@ export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
 
 /** Every detected threshold that is not a registered constant boundary, by constant name. */
 export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
-  // size (55)
+  // size (56)
   MAX_DOCUMENT_ENTRY_BYTES: "size", BODY_SNIFF_MAX_CHARS: "size", RATE_LIMIT_LOG_MAX_BYTES: "size",
   ARIREGISTER_MAX_BYTES: "size", FAILURE_DETAIL_TEXT_MAX: "size", BINARY_RESPONSE_MAX_BYTES: "size", CACHE_MAX_ENTRIES: "size", CSV_MAX_SIZE_DEFAULT: "size",
   ECB_CACHE_MAX_ENTRIES: "size", ECB_MAX_BODY_BYTES: "size", EMTA_MAX_BODY_BYTES: "size", JOURNAL_TITLE_MAX_LENGTH: "size",
-  LHV_PROVISIONAL_ROW_IDS_MAX: "size", LOST_VALUE_MAX_CROPS: "size", LOST_VALUE_MAX_PAGES: "size", LOST_VALUE_OCR_QUEUE_MAX: "size",
+  LHV_PROVISIONAL_ROW_IDS_MAX: "size", LIST_PAGE_SIZE: "size", LOST_VALUE_MAX_CROPS: "size", LOST_VALUE_MAX_PAGES: "size", LOST_VALUE_OCR_QUEUE_MAX: "size",
   MAX_CANONICAL_PATH_CHARS: "size", MAX_COMMANDS: "size", MAX_COMPANY_DATA_BYTES: "size", MAX_INLINE_DOCUMENT_BYTES: "size",
   MAX_INVOICE_DOCUMENT_SIZE: "size", MAX_JSON_INPUT_SIZE: "size", MAX_KNOWN_OBJECTS_PER_COMMAND: "size", MAX_KNOWN_OBJECTS_TOTAL: "size",
   MAX_MAPPING_BYTES: "size", MAX_PAGES: "size", MAX_PLAN_ARRAY_ITEMS: "size", MAX_PLAN_CANONICAL_BYTES: "size", MAX_PLAN_DEPTH: "size",
@@ -1004,8 +1004,8 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   PACKET_MAX_TEXT_BYTES: "size", PNG_CROP_MAX_INPUT_PIXELS: "size", PNG_CROP_MAX_OUTPUT_BYTES: "size", PROOF_MAX_BYTES: "size",
   READING_MAX_BYTES: "size", SALE_ITEM_TITLE_MAX_LENGTH: "size", STREAM_KEYWORD_MAX_COUNT: "size",
   TRANSACTION_DESCRIPTION_MAX_LENGTH: "size", WISE_BANK_ACCOUNT_NAME_MAX_LENGTH: "size",
-  // budget (10)
-  CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget", MAX_ATTACHMENT_READS: "budget",
+  // budget (11)
+  CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget", LIST_BASE_MIN_PAGES: "budget", MAX_ATTACHMENT_READS: "budget",
   MAX_MONTH_CANDIDATES: "budget", MAX_POOL_JOURNAL_READS: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   MAX_PAYMENT_LINK_READS: "budget", PENDING_DUPLICATE_DETAIL_LIMIT: "budget", PAYROLL_LINK_READ_LIMIT: "budget",
   // display (12)
@@ -1013,10 +1013,10 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
   PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display", ZERO_WRITE_HELD_LIST_CHARS: "display",
-  // time (12)
+  // time (13)
   INITIAL_RETRY_DELAY_MS: "time", MAX_RATE_LIMIT_DELAY_MS: "time", MAX_RATE_LIMIT_TOTAL_DELAY_MS: "time",
   AUDIT_LABEL_FAILURE_RETRY_MS: "time", AUDIT_LOCK_SLOW_WAIT_MS: "time", BUNDLE_LOCK_MAX_WAIT_MS: "time", COMPANY_IDENTITY_RETRY_MS: "time",
-  FAILURE_RETRY_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time",
+  FAILURE_RETRY_MS: "time", LIST_BASE_MAX_AGE_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time",
   SENT_HISTORY_MS: "time", SLOWDOWN_STEP_MS: "time",
   // unit (6); CENT_SNAP_NOISE is float representation error of a cent value (1e-13 relative), no money bound;
   // FLOAT_NOISE_MIN_DIGITS is DBL_DIG + 1 (a double keeps every decimal of up to 15 significant digits), pinned both

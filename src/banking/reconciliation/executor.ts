@@ -321,12 +321,12 @@ export async function runSuggestMatches(
   // by another process (a second MCP server, the e-arveldaja UI), so two
   // surfaces over the same books could report different matches (live
   // 2026-10-30: an invoice confirmed 9 s earlier elsewhere was missing).
-  api.transactions.invalidateListCache();
+  api.transactions.invalidateListCache({ forPreview: true });
   api.saleInvoices.invalidateListCache();
   api.purchaseInvoices.invalidateListCache();
 
   // Get all unconfirmed transactions
-  const allTx = await api.transactions.listAll();
+  const allTx = await api.transactions.listAll({ reportOnly: true });
   const unconfirmed = allTx.filter(isProjectTransaction);
   const requested = input.transactionIds !== undefined ? new Set(input.transactionIds) : undefined;
   const notPendingTransactionIds = requested === undefined ? undefined
@@ -616,7 +616,7 @@ export async function runSuggestMatches(
             amount: eur.value,
             direction: bankPostingSideForInvoiceMatch(tx, bestMatch.type),
             date: tx.date,
-          }),
+          }, { reportOnly: true }),
           () => transactionSourceReferenceIdentity(tx),
           async () => allTx,
         );
@@ -794,6 +794,7 @@ async function enrichExactMatchProjectionWithDuplicateGuard(
   blockOnDuplicate: boolean,
   allTransactions: readonly Transaction[],
   pendingTransactions: readonly Transaction[],
+  reportOnly: boolean,
 ): Promise<void> {
   if (projection.confirms.length === 0) return;
 
@@ -828,7 +829,7 @@ async function enrichExactMatchProjectionWithDuplicateGuard(
     // The source-reference annotation is advisory: it never changes which
     // suspects block, and the plan fingerprint binds only their journal ids.
     const scan = await annotateDistinctSourceReferences(
-      await findDuplicateBankPostings(api, candidate),
+      await findDuplicateBankPostings(api, candidate, { reportOnly }),
       () => {
         const transaction = pendingTransactions.find(tx => tx.id === descriptor.transactionId);
         return transaction ? transactionSourceReferenceIdentity(transaction) : undefined;
@@ -1133,11 +1134,13 @@ async function loadExactMatchProjection(
 ): Promise<{ projection: ExactMatchProjection; threshold: number; purchases: readonly PurchaseInvoice[] }> {
   const threshold = input.minConfidence ?? EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE;
   // Preview and execute both need fresh lists. A payment may have settled since preview.
+  // Execute (`fresh`) walks them in full; the preview may refresh them incrementally.
+  const reportOnly = opts?.fresh !== true;
   if (opts?.fresh) api.journals.invalidateListCache();
-  api.transactions.invalidateListCache();
+  api.transactions.invalidateListCache({ forPreview: reportOnly });
   api.saleInvoices.invalidateListCache();
   api.purchaseInvoices.invalidateListCache();
-  const allTx = await api.transactions.listAll();
+  const allTx = await api.transactions.listAll({ reportOnly });
   const unconfirmed = await loadPendingTransactions(api, allTx);
   const total = unconfirmed.length;
   for (let i = 0; i < total; i++) await reportProgress(i, total);
@@ -1173,7 +1176,7 @@ async function loadExactMatchProjection(
   };
   const projection = computeExactMatchProjection(unconfirmed, allSales.filter(isOpen), allPurchases.filter(isOpen), threshold, allPurchases, allSales, fxAccount);
   if (input.transactionIds !== undefined) limitProjectionToTransactions(projection, input.transactionIds, unconfirmed);
-  await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed);
+  await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed, reportOnly);
   return { projection, threshold, purchases: allPurchases };
 }
 
@@ -1337,9 +1340,10 @@ export async function runInterAccountMatching(
 
   // Selection now relies on list status, so do not reuse a cached CONFIRMED
   // row after it has been invalidated back to PROJECT in another session.
-  api.transactions.invalidateListCache();
+  const reportOnly = opts?.fresh !== true;
+  api.transactions.invalidateListCache({ forPreview: reportOnly });
   const [listedTx, bankAccounts, accountDimensions, invoiceInfo] = await Promise.all([
-    api.transactions.listAll(),
+    api.transactions.listAll({ reportOnly }),
     api.readonly.getBankAccounts({fresh:true}),
     api.readonly.getAccountDimensions({fresh:true}),
     api.readonly.getInvoiceInfo(),
@@ -1413,7 +1417,7 @@ export async function runInterAccountMatching(
   if (unconfirmed.length === 0) return finish(null);
 
   // Load one BookingGuard snapshot of existing confirmed inter-account journals.
-  const guard = await BookingGuard.load(api, { ownDimensionIds });
+  const guard = await BookingGuard.load(api, { ownDimensionIds, reportOnly });
 
   const DAY_MS = 86_400_000;
 

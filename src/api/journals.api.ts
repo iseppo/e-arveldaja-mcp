@@ -63,23 +63,30 @@ export class JournalsApi extends BaseResource<Journal> {
    * caches. A draft's postings can be edited outside this process without
    * changing its list row, so draft-reading checks ask for this; the fetched
    * journals still refresh the postings store.
+   * `reportOnly`: as for `listAll`, never for a read that a write relies on;
+   * without `range` only, and `fresh` overrides it.
    */
-  async listAllWithPostings(range?: { start_date: string; end_date: string }, options: { fresh?: boolean } = {}): Promise<Journal[]> {
-    const cacheKey = this.cacheKey(range === undefined
+  async listAllWithPostings(
+    range?: { start_date: string; end_date: string }, options: { fresh?: boolean; reportOnly?: boolean } = {},
+  ): Promise<Journal[]> {
+    const fullKey = this.cacheKey(range === undefined
       ? `${this.basePath}:allWithPostings`
       : `${this.basePath}:allWithPostings:${range.start_date}:${range.end_date}`);
     if (options.fresh) this.invalidateListCache();
-    const cached = cache.get<Journal[]>(cacheKey);
+    const reportOnly = options.reportOnly === true && range === undefined && !options.fresh;
+    const refreshedKey = this.cacheKey(`${this.basePath}:refreshedWithPostings`);
+    const cached = cache.get<Journal[]>(fullKey) ?? (reportOnly ? cache.get<Journal[]>(refreshedKey) : undefined);
     if (cached) return cached;
+    const cacheKey = reportOnly ? refreshedKey : fullKey;
     // A fresh read has just started a new cache generation, so it joins no older read.
-    return this.shareRead(cacheKey, () => this.readAllWithPostings(cacheKey, range, options.fresh === true));
+    return this.shareRead(cacheKey, () => this.readAllWithPostings(cacheKey, range, options.fresh === true, reportOnly));
   }
 
   private async readAllWithPostings(
-    cacheKey: string, range: { start_date: string; end_date: string } | undefined, fresh: boolean,
+    cacheKey: string, range: { start_date: string; end_date: string } | undefined, fresh: boolean, reportOnly: boolean,
   ): Promise<Journal[]> {
     const gen = cache.generation;
-    const all = await this.listAll(range);
+    const all = await this.listAll(reportOnly ? { reportOnly } : range);
     const namespace = this.client.cacheNamespace;
 
     // Identify which journals need individual fetch (missing postings, not fetched for this list row before)

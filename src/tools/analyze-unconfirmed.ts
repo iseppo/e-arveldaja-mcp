@@ -173,13 +173,13 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
 
       // Fetch all data in parallel
       const [allTx, allSales, allPurchases, bankAccounts, accountDimensions, invoiceInfo, allJournals] = await Promise.all([
-        api.transactions.listAll(),
+        api.transactions.listAll({ reportOnly: true }),
         api.saleInvoices.listAll(),
         api.purchaseInvoices.listAll(),
         api.readonly.getBankAccounts(),
         api.readonly.getAccountDimensions(),
         api.readonly.getInvoiceInfo(),
-        api.journals.listAllWithPostings(),
+        api.journals.listAllWithPostings(undefined, { reportOnly: true }),
       ]);
 
       // Filter unconfirmed transactions
@@ -304,7 +304,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
 
       // Lane B snapshot: an own-account transfer is only suggested for
       // confirmation when no inter-account journal already covers it.
-      const guard = await BookingGuard.load(api, { ownDimensionIds });
+      const guard = await BookingGuard.load(api, { ownDimensionIds, reportOnly: true });
 
       const suggestions: Suggestion[] = [];
       let reconcileMatches: Map<number | undefined, SuggestMatchRow> | undefined;
