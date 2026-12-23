@@ -168,12 +168,13 @@ export function rateLimitCooldownFor(baseUrl: string): RateLimitCooldown {
 /**
  * How many requests one API server gets from this process in any minute.
  * Cloudflare in front of it does not publish its limit; it refused everything
- * for five minutes after 238, 270 and 342 requests in 60 s (live, 2026-12-22/23).
+ * for five minutes after 212, 238, 270 and 342 requests in 60 s (live,
+ * 2026-12-22/23), which fits a limit of about 200 a minute.
  * Up to `freeBurst` requests in the window go out at full speed.
  */
 export const REQUEST_PACE = Object.freeze({
-  maxPerWindow: 220,
-  freeBurst: 110,
+  maxPerWindow: 180,
+  freeBurst: 90,
   windowMs: 60_000,
 });
 
@@ -181,7 +182,7 @@ export const REQUEST_PACE = Object.freeze({
  * Keeps this process below `REQUEST_PACE` for one API server, shared by every
  * connection to it. Above the free burst the requests left in the window are
  * spread evenly, so the gap it puts between two sends stays below about
- * windowMs / freeBurst (0.55 s); requests waiting at the same time queue behind
+ * windowMs / freeBurst (0.67 s); requests waiting at the same time queue behind
  * each other. One long stop could leave a row half written or outlast a lock wait.
  */
 export class RequestPace {

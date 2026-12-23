@@ -177,7 +177,7 @@ const MAX_RETRY_DELAY_MS = INITIAL_RETRY_DELAY_MS * (2 ** (MAX_RETRIES - 1));
 const MAX_RATE_LIMIT_DELAY_MS = 15_000;
 /**
  * No 429 wait may bring one request's retry waits above this. With 503 waits
- * after it the worst case is 23 s (15 + 4 + 4) plus about 2 s of request pace
+ * after it the worst case is 23 s (15 + 4 + 4) plus about 3 s of request pace
  * for its four sends, below the 30 s that another process waits for a lock
  * this one holds.
  */

@@ -8,7 +8,7 @@ import { salaryPaymentEvidence } from "./salary-payment.js";
 export const PAYROLL_LINK_READ_LIMIT = 20;
 /**
  * The list must not wait for a slow detail read (a GET alone may retry for minutes).
- * Above 11 s, which the request pace alone can take for the most rows after a burst.
+ * Above the 13 s or so the request pace alone can take for the most rows after a burst.
  */
 export const PAYROLL_LINK_DEADLINE_MS = 15_000;
 const BATCH_SIZE = 5;
