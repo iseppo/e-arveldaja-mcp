@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 131,
-    "toolsListBytes": 195966,
-    "descriptionsBytes": 30774,
-    "inputSchemasBytes": 133602,
+    "toolsListBytes": 196186,
+    "descriptionsBytes": 30850,
+    "inputSchemasBytes": 133746,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -6891,7 +6891,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Save or update one stable counterparty auto-booking default. Use only after the treatment has been confirmed and approved.",
+      "description": "Save or update one stable counterparty auto-booking default. A save writes the whole rule: to change one field, pass the saved ones too. Use only after the treatment has been confirmed and approved.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6945,6 +6945,10 @@
           "reason": {
             "description": "Optional short explanation for the rule",
             "type": "string"
+          },
+          "replace_existing": {
+            "description": "True only when the owner approved dropping the saved rule's fields that are left out here",
+            "type": "boolean"
           },
           "reversed_vat_id": {
             "description": "Optional reverse-charge VAT flag",

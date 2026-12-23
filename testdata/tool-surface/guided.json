@@ -2,9 +2,9 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 41092,
-    "descriptionsBytes": 4315,
-    "inputSchemasBytes": 32145,
+    "toolsListBytes": 41312,
+    "descriptionsBytes": 4391,
+    "inputSchemasBytes": 32289,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -1467,7 +1467,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Save or update one stable counterparty auto-booking default. Use only after the treatment has been confirmed and approved.",
+      "description": "Save or update one stable counterparty auto-booking default. A save writes the whole rule: to change one field, pass the saved ones too. Use only after the treatment has been confirmed and approved.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1521,6 +1521,10 @@
           "reason": {
             "description": "Optional short explanation for the rule",
             "type": "string"
+          },
+          "replace_existing": {
+            "description": "True only when the owner approved dropping the saved rule's fields that are left out here",
+            "type": "boolean"
           },
           "reversed_vat_id": {
             "description": "Optional reverse-charge VAT flag",
