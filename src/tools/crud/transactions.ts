@@ -10,7 +10,7 @@ import { logAudit } from "../../audit-log.js";
 import { toolError } from "../../tool-error.js";
 import { toolResponse } from "../../tool-response.js";
 import { equityReviewParam, lifecycleHandler } from "./lifecycle-handler.js";
-import { isNotFoundHttpError } from "../../http-client.js";
+import { isNotFoundHttpError, isRateLimitCooldownError } from "../../http-client.js";
 import { isMutationIndeterminate } from "../../mutation-outcome.js";
 import {
   uncertainClientRollback,
@@ -67,7 +67,7 @@ import {
   renderDuplicatePostingSuspects,
 } from "../../bank-posting-duplicate-guard.js";
 import type { BankAccount, Transaction } from "../../types/api.js";
-import type { ApiContext } from "./shared.js";
+import { rateLimitBatchStop, type ApiContext, type RateLimitBatchStop } from "./shared.js";
 import { ProtectedEquityDistributionError, evaluateJournalRemoval, withEquityLock } from "../../equity-journal-policy.js";
 import { SalaryPaymentRefusedError, salaryBankConfirmCheck, salaryDeleteCheck } from "../../banking/salary-payment-guard.js";
 import {
@@ -1231,7 +1231,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       existing = await api.transactions.get(id);
     } catch (error) {
       return { status: isNotFoundHttpError(error) ? "skipped_missing" as const : "lookup_failed" as const,
-        error: error instanceof Error ? error.message : String(error) };
+        error: error instanceof Error ? error.message : String(error), cause: error };
     }
     if (existing.id !== id || existing.status !== "PROJECT" || (existing.is_deleted !== undefined && existing.is_deleted !== false)) {
       if (existing.id === id && existing.status === "CONFIRMED") {
@@ -1251,7 +1251,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       raw = await api.transactions.delete(id);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (!isMutationIndeterminate(error)) return { status: "failed" as const, error: message };
+      if (!isMutationIndeterminate(error)) return { status: "failed" as const, error: message, cause: error };
       const saved = logAudit({
         tool, action: "MUTATION_INDETERMINATE", entity_type: "transaction", entity_id: id,
         summary: `Delete of transaction ${id} is indeterminate`,
@@ -1295,12 +1295,17 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         category?: string;
         next_action?: string;
       }> = [];
-      for (const id of unique) {
-        const result = await deleteDraft(id, reason);
+      let stoppedEarly: RateLimitBatchStop | undefined;
+      for (const [index, id] of unique.entries()) {
+        const { cause, ...result } = { cause: undefined, ...await deleteDraft(id, reason) };
         results.push(result.status === "deleted" ? { id, status: "deleted", audit_warning: result.audit_warning }
           : result.status === "held_salary_payment"
             ? { id, status: result.status, error: result.error, category: String(result.refusal.category), next_action: String(result.refusal.next_action) }
             : { id, ...result });
+        if (isRateLimitCooldownError(cause)) {
+          stoppedEarly = rateLimitBatchStop(cause, unique.slice(index + 1));
+          break;
+        }
       }
       const deleted = results.filter(r => r.status === "deleted").length;
       const skipped = results.filter(r => r.status === "skipped_confirmed" || r.status === "skipped_missing").length;
@@ -1320,6 +1325,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             indeterminate_count: indeterminate,
             held_count: held,
             reason,
+            ...(stoppedEarly ? { stopped_early: stoppedEarly } : {}),
             results,
           }),
         }],

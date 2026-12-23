@@ -5179,6 +5179,58 @@ describe("F3 / minors on transactions", () => {
   });
 });
 
+describe("batches stop at a 429 cooldown", () => {
+  const blocked = (options: object = {}) => new HttpError("refused; try again after 2026-12-23T12:05:00Z", 429, "GET", "/x",
+    { code: "rate_limit_cooldown", retry_not_before: "2026-12-23T12:05:00.000Z", ...options });
+  const payload = (result: unknown) => parseToolPayload<{
+    failed_count: number; lookup_failed_count: number;
+    stopped_early?: { reason: string; retry_not_before: string; not_attempted_ids: number[] };
+    results: Array<{ id: number; status: string }>;
+  }>((result as { content: Array<{ text: string }> }).content[0]!.text);
+  const stopped = (ids: number[]) => ({ reason: "rate_limited", retry_not_before: "2026-12-23T12:05:00.000Z", not_attempted_ids: ids });
+
+  it.each(["lookup", "write"] as const)("batch_confirm_journals: a refused %s ends the batch and names the rest", async step => {
+    const get = vi.fn(async (id: number) => {
+      if (step === "lookup" && id === 6) throw blocked();
+      return { id, registered: id === 5, postings: [] };
+    });
+    const confirm = vi.fn().mockRejectedValue(blocked());
+    const { handler } = getCrudToolHarness("batch_confirm_journals", {
+      journals: { get, confirm }, readonly: { getAccounts: vi.fn().mockResolvedValue([]) },
+    });
+    const body = payload(await handler({ ids: [5, 6, 7, 8], reason: "r" }));
+    expect(body.results.map(row => [row.id, row.status])).toEqual([
+      [5, "skipped_already_confirmed"], [6, step === "lookup" ? "lookup_failed" : "failed"],
+    ]);
+    expect(body.stopped_early).toMatchObject(stopped([7, 8]));
+    expect(confirm).toHaveBeenCalledTimes(step === "lookup" ? 0 : 1);
+  });
+
+  it.each(["lookup", "write"] as const)("batch_delete_transactions: a refused %s ends the batch and names the rest", async step => {
+    const get = vi.fn(async (id: number) => {
+      if (step === "lookup" && id === 6) throw blocked();
+      return { id, status: id === 5 ? "CONFIRMED" : "PROJECT", is_deleted: false };
+    });
+    const remove = vi.fn().mockRejectedValue(blocked());
+    const { handler } = getCrudToolHarness("batch_delete_transactions", { transactions: { get, delete: remove } });
+    const body = payload(await handler({ ids: [5, 6, 7, 8], reason: "r" }));
+    expect(body.results.map(row => [row.id, row.status])).toEqual([
+      [5, "skipped_confirmed"], [6, step === "lookup" ? "lookup_failed" : "failed"],
+    ]);
+    expect(body.results[1]).not.toHaveProperty("cause");
+    expect(body.stopped_early).toMatchObject(stopped([7, 8]));
+    expect(remove).toHaveBeenCalledTimes(step === "lookup" ? 0 : 1);
+  });
+
+  it("goes on after any other refusal of one row", async () => {
+    const get = vi.fn().mockRejectedValue(new HttpError("conflict", 409, "GET", "/journals/5"));
+    const { handler } = getCrudToolHarness("batch_confirm_journals", { journals: { get } });
+    const body = payload(await handler({ ids: [5, 6], reason: "r" }));
+    expect(body.lookup_failed_count).toBe(2);
+    expect(body).not.toHaveProperty("stopped_early");
+  });
+});
+
 describe("M5 create_client / update_client identity guards", () => {
   beforeEach(() => vi.mocked(logAudit).mockClear());
   const base = { name: "Acme OÜ", is_client: false, is_supplier: true, is_physical_entity: false, code: "17133416" };
