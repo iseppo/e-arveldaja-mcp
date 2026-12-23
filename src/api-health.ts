@@ -131,23 +131,27 @@ export const RATE_LIMIT_COOLDOWN = Object.freeze({
 
 /** The time before which one API server answers only 429, shared by every connection to it. */
 export class RateLimitCooldown {
+  /** On the monotonic clock, so that changing the system time cannot lengthen or shorten the wait. */
   private blockedUntil = 0;
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly monotonicNow: () => number = () => performance.now(),
+    private readonly wallNow: () => number = Date.now,
+  ) {}
 
   /** Milliseconds left, 0 when requests may be sent. */
   remainingMs(): number {
-    return Math.max(0, this.blockedUntil - this.now());
+    return Math.max(0, this.blockedUntil - this.monotonicNow());
   }
 
-  /** End of the cooldown (epoch ms); only meaningful while `remainingMs` is above 0. */
+  /** End of the cooldown as the system clock shows it (epoch ms); only meaningful while `remainingMs` is above 0. */
   get until(): number {
-    return this.blockedUntil;
+    return this.wallNow() + this.remainingMs();
   }
 
   /** A later answer can extend the cooldown, never shorten it. */
   block(waitMs: number): void {
-    this.blockedUntil = Math.max(this.blockedUntil, this.now() + Math.min(waitMs, RATE_LIMIT_COOLDOWN.maxMs));
+    this.blockedUntil = Math.max(this.blockedUntil, this.monotonicNow() + Math.min(waitMs, RATE_LIMIT_COOLDOWN.maxMs));
   }
 }
 
