@@ -1,4 +1,5 @@
 import type { PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
+import { INVOICE_DIRECTION_CONFLICT, invoiceDirectionConflictText } from "../transaction-material-snapshot.js";
 import { sameCompanyIdentity } from "../../company-name.js";
 import { journalReferenceKey, textCarriesStrongReference } from "../../journal-reference-scan.js";
 import { isSaleCreditNote, saleInvoiceTypeKey } from "../../money.js";
@@ -242,6 +243,27 @@ export function saleInvoiceNumber(inv: Pick<SaleInvoice, "number" | "number_pref
  */
 export function isSaleCreditNoteOrUnknownType(inv: Parameters<typeof isSaleCreditNote>[0]): boolean {
   return isSaleCreditNote(inv) || !["", "INVOICE"].includes(saleInvoiceTypeKey(inv.sale_invoice_type));
+}
+
+/**
+ * Registration takes the bank side from the row's stored type, whatever the money really did: "C" credits the
+ * bank and "D" debits it. So a stored "C" on an ordinary sale invoice and a stored "D" on an ordinary purchase
+ * invoice always book the bank backwards. A credit note (negative gross, or a sale type other than INVOICE) is not
+ * ordinary: money out settles a sale credit note.
+ */
+export function storedTypeReversesInvoice(
+  tx: { type?: string | null },
+  kind: "sale_invoice" | "purchase_invoice",
+  invoice: Parameters<typeof isSaleCreditNote>[0] & { gross_price?: number | null; base_gross_price?: number | null },
+): boolean {
+  if (!((invoice.gross_price ?? invoice.base_gross_price ?? 0) > 0)) return false;
+  return kind === "sale_invoice" ? tx.type === "C" && !isSaleCreditNoteOrUnknownType(invoice) : tx.type === "D";
+}
+
+/** The exact-match skip reason of such a row. */
+export function invoiceDirectionConflictSkip(kind: "sale_invoice" | "purchase_invoice", invoiceIds: readonly number[]): string {
+  const { reason, nextAction } = invoiceDirectionConflictText(kind);
+  return `${INVOICE_DIRECTION_CONFLICT}: it matches ${invoiceIds.map(id => `${kind} #${id}`).join(", ")}, but ${reason}. ${nextAction}`;
 }
 
 /** An invoice a payment text may name, with what the owner needs to see about it. */
@@ -573,7 +595,7 @@ export function invoiceNamedByPaymentText(
 
 /** The review reason proposing the split of a payment no single invoice matches, else undefined. */
 export function paymentTextSplitWithoutMatch(
-  tx: Pick<Transaction, "clients_id" | "bank_account_name">,
+  tx: Pick<Transaction, "clients_id" | "bank_account_name" | "type">,
   payment: PaymentTextPayment,
   namedNumbers: ReadonlySet<string>,
   pool: readonly NamedInvoicePoolEntry[],
@@ -582,6 +604,8 @@ export function paymentTextSplitWithoutMatch(
 ): string | undefined {
   const found = findSplitWithoutMatch(tx, payment, namedNumbers, pool, allowed, consumed);
   if (found === undefined) return undefined;
+  // The rows of an exact split are open invoices with a positive amount; an incoming row never reaches a purchase split.
+  if (found.type === "sale_invoice" && tx.type === "C") return invoiceDirectionConflictSkip("sale_invoice", found.split.map(row => row.related_id));
   return `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: no single invoice matches the payment, but its text names ${describeNamedNumbers(found.readings)}. `
     + splitInstruction(found.split);
 }

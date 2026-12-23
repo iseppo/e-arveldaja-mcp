@@ -1,5 +1,5 @@
 import type { Transaction, SaleInvoice, PurchaseInvoice } from "../../types/api.js";
-import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, snapshotBankTransaction, snapshotLinkedInvoice } from "../transaction-material-snapshot.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, invoiceDirectionConflictText, snapshotBankTransaction, snapshotLinkedInvoice } from "../transaction-material-snapshot.js";
 import { bankPostingSideForInvoiceMatch, bankTransactionDirection, storedTypeContradictsMarker } from "../../bank-transaction-direction.js";
 import { buildInvoiceIndex, getIndexedCandidates, type InvoiceIndex } from "./invoice-index.js";
 import {
@@ -23,7 +23,7 @@ import { mentionsImporterMarker } from "../../ledger-markers/description-codec.j
 import { bankReferenceClipped } from "../../bank-transaction-create.js";
 import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "../payroll-remainder-route.js";
 import { salaryPaymentEvidence } from "../salary-payment.js";
-import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNoteOrUnknownType, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote } from "./document-reference.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceDirectionConflictSkip, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNoteOrUnknownType, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, storedTypeReversesInvoice } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -456,9 +456,12 @@ export function computeExactMatchProjection(
     const foreignAmountMatches: Array<{ type: MatchCandidate["type"]; id: number }> = [];
     let candidates = collectExactMatchCandidates(tx, saleIndex, purchaseIndex, threshold, consumedInvoiceKeys, unverifiedMarkerMatches, foreignAmountMatches);
     if (candidates.length === 0 && unverifiedMarkerMatches.length > 0) {
+      // A stored "C" is refused on a sale invoice by the confirm too: name the exit that works.
+      const conflict = tx.type === "C" && unverifiedMarkerMatches.some(match => match.startsWith("sale_invoice")) ? invoiceDirectionConflictText("sale_invoice") : undefined;
       skipped.push({
         transaction_id: tx.id,
-        reason: withLegacyTruncationHint(tx, `direction_unproven: CAMT marker checksum does not verify; ${unverifiedMarkerMatches.join(", ")} would match by reference number and exact amount; confirm manually.`),
+        reason: withLegacyTruncationHint(tx, `direction_unproven: CAMT marker checksum does not verify; ${unverifiedMarkerMatches.join(", ")} would match by reference number and exact amount`
+          + (conflict ? `, but ${conflict.reason}. ${conflict.nextAction}` : "; confirm manually.")),
       });
       continue;
     }
@@ -620,6 +623,13 @@ export function computeExactMatchProjection(
     }
     if (candidates.length !== 1) continue;
     const match = candidates[0]!;
+
+    // Before the invoice is consumed: such a row can never settle it, so a rightly stored payment still may.
+    const matched = match.type === "sale_invoice" ? salesById.get(match.id) : purchasesById.get(match.id);
+    if (matched !== undefined && storedTypeReversesInvoice(tx, match.type, matched)) {
+      skipped.push({ transaction_id: tx.id, reason: invoiceDirectionConflictSkip(match.type, [match.id]) });
+      continue;
+    }
 
     // Astra B4: the payment text alone selected the invoice. A payee whose
     // account or registered name positively contradicts the invoice's party is
