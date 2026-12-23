@@ -50,6 +50,7 @@ import {
   buildDuplicateLookup,
   buildPossibleDuplicateLookup,
   findDuplicateTransactionIds,
+  createCamtIdentityCache,
   findExactKeyOccurrences,
   findLossyIdentityConflicts,
   findPartialLegacyEntries,
@@ -330,6 +331,8 @@ export async function assertStatementAccountMatchesDimension(
  * The counterparty-name client rule, shared with the Wise importer: among the
  * `findByName` matches, the single one whose normalized name equals the
  * counterparty's (`exact_name`), else the only match (`single_name_match`).
+ * A `single_name_match` only contains the counterparty's name ("Prisma" in
+ * "Prisma Print OÜ"): a hint for the owner, never identity; no caller books it.
  * A selection whose stored registry code contradicts `regCode` is dropped.
  * `ambiguous` is true when several clients matched and none was selected;
  * `exact_match_count` counts the normalized-name matches.
@@ -431,7 +434,9 @@ async function resolveClientForEntry(
     selectClientByName(normalizedName, matches.filter(client => !isLiveClient(client)), entry.counterparty_reg_code).selected !== undefined
   );
 
-  const resolution: ClientResolution = selected?.id
+  const resolution: ClientResolution = selected?.id && matchType === "single_name_match"
+    ? { match_type: matchType, possible_client: { id: selected.id, name: selected.name } }
+    : selected?.id
     ? {
         clients_id: selected.id,
         match_type: matchType,
@@ -1292,7 +1297,9 @@ async function executeLockedCamtImport(
 
   const createdApiIdByIndex = new Map<number, number>();
   const completedIndices = new Set<number>();
-  const exactKeyOccurrences = findExactKeyOccurrences(projection.parsed.entries, accountsDimensionsId);
+  // The statement does not change during the run: its keys are rendered once, not before every write.
+  const identityCache = createCamtIdentityCache();
+  const exactKeyOccurrences = findExactKeyOccurrences(projection.parsed.entries, accountsDimensionsId, identityCache);
   // The duplicate rechecks and the creates run under one lock per company +
   // bank dimension (in-process queue plus file lock), taken before the plan
   // was consumed and held to the end of the run. A concurrent execute of the
@@ -1396,11 +1403,12 @@ async function executeLockedCamtImport(
     unlistedCreated = createdDescriptors.filter((_, i) => listedAs[i] === undefined);
     const lookup = buildDuplicateLookup(ledger, accountsDimensionsId);
     const entries = projection.parsed.entries;
-    const lossyKeys = findLossyIdentityConflicts(entries, lookup, accountsDimensionsId);
+    const lossyKeys = findLossyIdentityConflicts(entries, lookup, accountsDimensionsId, identityCache);
     const freshEntries = entries.map(entry => {
       const ids = findDuplicateTransactionIds(
         entry, lookup, projection.repeatedBankReferences, accountsDimensionsId,
         exactKeyOccurrences.get(buildBatchDuplicateKey(entry)),
+        identityCache,
       );
       return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
     });
@@ -1410,7 +1418,7 @@ async function executeLockedCamtImport(
     const ownIds = new Set([...createdThisRun.map(row => row.id), ...claimed]);
     const external = ledger.filter(row => !ownIds.has(row.id));
     const possible = buildPossibleDuplicateLookup(external, accountsDimensionsId);
-    const partialFresh = findPartialLegacyEntries(freshEntries, lookup, accountsDimensionsId, possible);
+    const partialFresh = findPartialLegacyEntries(freshEntries, lookup, accountsDimensionsId, possible, identityCache);
     const partial = new Set(entries.filter((_, index) => partialFresh.has(freshEntries[index]!)));
     api.journals.invalidateListCache();
     let snapshot: CamtJournalSnapshot;
@@ -1453,6 +1461,7 @@ async function executeLockedCamtImport(
       const ids = findDuplicateTransactionIds(
         entry, externalLookup, projection.repeatedBankReferences, accountsDimensionsId,
         exactKeyOccurrences.get(buildBatchDuplicateKey(entry)),
+        identityCache,
       );
       return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
     });
@@ -1504,6 +1513,7 @@ async function executeLockedCamtImport(
       const duplicateIds = findDuplicateTransactionIds(
         descriptor.entry, lookup, projection.repeatedBankReferences, accountsDimensionsId,
         exactKeyOccurrences.get(buildBatchDuplicateKey(descriptor.entry)),
+        identityCache,
       );
       if (duplicateIds.length > 0) return { outcome: "drift", error_code: "duplicate_appeared" };
       if (findPoisonedMarkerHolds(descriptor.entry, lookup).length > 0) {

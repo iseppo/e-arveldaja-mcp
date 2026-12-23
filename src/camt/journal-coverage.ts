@@ -136,17 +136,18 @@ export function buildCamtJournalCoverageContext(input: CamtJournalCoverageInput)
     list.push(journal);
     registrationJournals.set(journal.operations_id, list);
   }
-  const statementReferenceKeys = new Set(entries
-    .map((entry) => bankReferenceLookupKey(entry.bank_reference))
-    .filter((key): key is string => key !== undefined));
+  // One hash per entry, not one per entry and journal.
+  const ownReferenceKeys = entries.map((entry) => bankReferenceLookupKey(entry.bank_reference));
+  const statementReferenceKeys = new Set(ownReferenceKeys.filter((key): key is string => key !== undefined));
   // One journal books one movement: a journal whose document reference
   // aliases two different statement references can cover neither.
   const identityClaims = new Map<number, Set<string>>();
   for (const journal of journals) {
     const documentKeys = journalDocumentReferenceKeys(journal.document_number);
-    for (const [index, entry] of entries.entries()) {
+    if (documentKeys.length === 0) continue;
+    for (const [index, ownKey] of ownReferenceKeys.entries()) {
       // Distinct references have distinct keys, so a hash-only entry competes too.
-      const key = bankReferenceLookupKey(entry.bank_reference) ?? entryReferenceKeys?.[index];
+      const key = ownKey ?? entryReferenceKeys?.[index];
       if (!key || !documentKeys.includes(key)) continue;
       const claims = identityClaims.get(journal.id!) ?? new Set<string>();
       claims.add(key);
