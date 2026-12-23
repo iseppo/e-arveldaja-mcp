@@ -9,7 +9,7 @@ import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js"
 import { boundedRecoveryList } from "./recovery-list.js";
 import { bankRecovery } from "./bank-recovery.js";
 import type { PartialClassificationMutation } from "./classification-types.js";
-import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION } from "../banking/transaction-material-snapshot.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, PARTLY_SETTLED_NEXT_ACTION } from "../banking/transaction-material-snapshot.js";
 import type {
   ApplyClassificationsResult,
   ApplyClassificationGroupResult,
@@ -101,14 +101,17 @@ function partitionWarnings(result: UnmatchedAnalysisResult): CompactWarning[] {
   const invoiceList = (rows: InvoiceMatchedRow[]) => rows.slice(0, 5)
     .map(row => `${row.transaction_id} → ${row.invoice_type === "sale_invoice" ? "sale" : "purchase"} invoice ${row.invoice_id ?? "?"} by ${row.matched_by}`)
     .join("; ");
-  const warnings: CompactWarning[] = result.invoiceMatched.length > 0
+  const residual = result.invoiceMatched.filter(row => row.matched_by === "partial_payment_residual");
+  const matched = result.invoiceMatched.filter(row => row.matched_by !== "partial_payment_residual");
+  const warnings: CompactWarning[] = matched.length > 0
     ? [{
         code: "invoice_matched",
-        message: `${result.invoiceMatched.length} transaction(s) may pay an open invoice and were not classified; reconcile them with reconcile_bank_transactions mode="suggest" (${invoiceList(result.invoiceMatched)}${result.invoiceMatched.length > 5 ? "; …" : ""})`,
+        message: `${matched.length} transaction(s) may pay an open invoice and were not classified; reconcile them with reconcile_bank_transactions mode="suggest" (${invoiceList(matched)}${matched.length > 5 ? "; …" : ""})`,
       }]
     : [];
   const selfIban = (row: UnmatchedAnalysisResult["ownTransfers"][number]) => row.reasons.includes("counterparty_iban_is_source");
   const lists: Array<[string, Array<{ transaction_id: number }>, string]> = [
+    ["invoice_partly_paid", residual, `may pay the rest of a partly paid invoice (${invoiceList(residual)}). ${PARTLY_SETTLED_NEXT_ACTION}`],
     ["already_booked", result.alreadyBooked, "already booked by a journal carrying their bank reference; verify, then delete the PROJECT row"],
     ["counterparty_iban_is_source", result.ownTransfers.filter(selfIban), "show the source account as counterparty. Verify the statement and correct the row before booking"],
     ["own_transfers", result.ownTransfers.filter(row => !selfIban(row)), "transfers between own accounts; reconcile with reconcile_bank_transactions mode=\"inter_account_dry_run\""],
@@ -145,12 +148,15 @@ export interface ApplyClassificationsFullInput {
  * confirmations (history-based account_distribution, no invoice) are counted
  * separately, so the summary names the effect execute will have.
  */
+function directConfirmationCount(result: ApplyClassificationsResult): number {
+  return result.results.filter(group => group.status === "dry_run_preview" && group.direct_confirmation === true).length;
+}
+
 function applyClassificationsMessage(result: ApplyClassificationsResult): string {
   const { dryRun, summary } = result;
   if (!dryRun) return `Applied ${summary.applied} classification group(s), skipped ${summary.skipped}, and failed ${summary.failed}.`;
-  const previewed = result.results.filter(group => group.status === "dry_run_preview");
-  const direct = previewed.filter(group => group.direct_confirmation === true).length;
-  const invoices = previewed.length - direct;
+  const direct = directConfirmationCount(result);
+  const invoices = result.results.filter(group => group.status === "dry_run_preview").length - direct;
   const directPart = direct > 0
     ? `, confirm the bank transactions of ${direct} group(s) directly to an account (no purchase invoice)`
     : "";
@@ -191,7 +197,7 @@ export function renderApplyClassificationsFull(input: ApplyClassificationsFullIn
           tool: "apply_transaction_classifications",
           summary: workflowSummary,
           suggested_args: workflowArgs,
-          preview: summary,
+          preview: { ...summary, direct_confirmation: directConfirmationCount(result) },
         }]
       : [],
   });

@@ -1773,6 +1773,17 @@ describe("classification operations — a document-reference candidate is never 
     });
   });
 
+  it("points a payment for the rest of a partly paid invoice at the web interface, not at reconcile", async () => {
+    const { operations } = setup(cardTx("Kaardimakse 18.03.2026", 77), { ...TICKET, payment_status: "PARTIALLY_PAID", gross_price: 60, base_gross_price: 60 });
+    const analysis = await operations.analyzeUnmatched({ accountsDimensionsId: 100 });
+    if (!analysis.ok) throw new Error("analysis failed");
+    const row = analysis.value.invoiceMatched[0]!;
+    expect(row).toMatchObject({ invoice_id: 701, matched_by: "partial_payment_residual" });
+    expect(row.next_action).toContain("partly paid purchase invoice 701; never book it as a new expense");
+    expect(row.next_action).toContain("web interface");
+    expect(row.next_action).not.toContain("reconcile_bank_transactions");
+  });
+
   // Sol review MINOR 1: only the visible payment text names a document; the
   // reference inside the signed CAMT marker (br=, instr=) never does.
   it("classifies a payment whose cart number appears only as the marker's bank reference (br=)", async () => {

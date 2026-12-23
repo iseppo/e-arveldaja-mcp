@@ -88,7 +88,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `classify_bank_transactions`, and none of these is advertised: `list_account_dimensions`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
 The `invoice_matched` count and warning in `result.summary` give the number of rows and name at most 5 of them with their invoices (`; …` marks more). To identify every row, re-run step 1 with a narrower `date_from` / `date_to` range or use the `standard` or `full` profile's full result
-<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->. Review these payments in **Reconcile Bank**. Also keep out any row with an unresolved payment-text conflict identified by Reconcile Bank, even if it appears in a classification group.
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->. Review these payments in **Reconcile Bank**, except a residual payment on a partly paid invoice (`matched_by: "partial_payment_residual"`, or the `invoice_partly_paid` warning): these tools cannot link it, so follow its `next_action` or warning and leave the row for the owner to link in the e-arveldaja web interface. Also keep out any row with an unresolved payment-text conflict identified by Reconcile Bank, even if it appears in a classification group.
 
 Rows the ledger check took out of the groups are never applied here; report each with its `next_action`:
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->

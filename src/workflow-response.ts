@@ -684,16 +684,18 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
   {
     tool: "apply_transaction_classifications",
     title: "Approve transaction classification booking",
-    defaultSummary: counts => `Classification dry run would create ${counts.wouldCreate} invoice(s).`,
+    defaultSummary: counts => `Classification dry run would create ${counts.wouldCreate} purchase invoice group(s) and confirm ${counts.direct} group(s) directly to an account.`,
     executeArgs: withExecuteTrue,
     extractCounts: preview => ({
-      wouldCreate: numberAt(preview, "would_create") ?? numberAt(preview, "dry_run_preview") ?? 0,
+      wouldCreate: numberAt(preview, "would_create") ?? (numberAt(preview, "dry_run_preview") ?? 0) - (numberAt(preview, "direct_confirmation") ?? 0),
+      direct: numberAt(preview, "direct_confirmation") ?? 0,
       skipped: numberAt(preview, "skipped") ?? 0,
       failed: numberAt(preview, "failed") ?? 0,
     }),
-    canApprove: counts => counts.wouldCreate > 0 && counts.failed <= 0,
+    canApprove: counts => counts.wouldCreate + counts.direct > 0 && counts.failed <= 0,
     buildImpact: counts => [
-      impactLine(counts.wouldCreate, "purchase invoice"),
+      impactLine(counts.wouldCreate, "purchase invoice group"),
+      impactLine(counts.direct, "group whose bank transactions are confirmed directly to an account (no purchase invoice)", "groups whose bank transactions are confirmed directly to an account (no purchase invoice)"),
       impactLine(counts.skipped, "skipped classification"),
       counts.failed > 0 ? `${counts.failed} classification group(s) failed and should be fixed before approval` : undefined,
     ].filter((line): line is string => line !== undefined),

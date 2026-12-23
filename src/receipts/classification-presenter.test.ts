@@ -198,6 +198,19 @@ describe("classification analysis — ledger partitions (F6)", () => {
     expect(compact.summary.next_action?.args.mode).toBe("dry_run_apply");
   });
 
+  it("does not send a payment on a partly paid invoice to reconcile, which cannot link it", () => {
+    const result = partitioned();
+    result.invoiceMatched.push({ ...result.invoiceMatched[0]!, transaction_id: 45, invoice_id: 702, matched_by: "partial_payment_residual" });
+    const warnings = renderClassificationAnalysisCompact({ result, accountsDimensionsId: 100 }).summary.warnings!;
+    const matched = warnings.find(warning => warning.code === "invoice_matched")!.message;
+    expect(matched).toContain("1 transaction(s)");
+    expect(matched).not.toContain("702");
+    const partlyPaid = warnings.find(warning => warning.code === "invoice_partly_paid")!.message;
+    expect(partlyPaid).toContain("45 → purchase invoice 702");
+    expect(partlyPaid).toContain("web interface");
+    expect(partlyPaid).not.toContain("reconcile_bank_transactions");
+  });
+
   it("needs review when the ledger context could not be read", () => {
     const result = analysis(1);
     result.ledgerContextUnavailable = "The journals or bank accounts could not be read.";
@@ -325,10 +338,10 @@ describe("classification apply compact", () => {
   });
 
   it.each([
-    ["direct-distribution only", [true], "Classification dry run would create 0 purchase invoice group(s), confirm the bank transactions of 1 group(s) directly to an account (no purchase invoice), skip 0, and fail 0."],
-    ["mixed", [true, false], "Classification dry run would create 1 purchase invoice group(s), confirm the bank transactions of 1 group(s) directly to an account (no purchase invoice), skip 0, and fail 0."],
-    ["purchase-invoice only", [false], "Classification dry run would create 1 purchase invoice group(s), skip 0, and fail 0."],
-  ])("the dry-run approval summary names the actual effects (%s; review 2026-11-04 MINOR 5)", (_label, kinds, expected) => {
+    ["direct-distribution only", [true], ["1 group whose bank transactions are confirmed directly to an account (no purchase invoice)"], "Classification dry run would create 0 purchase invoice group(s), confirm the bank transactions of 1 group(s) directly to an account (no purchase invoice), skip 0, and fail 0."],
+    ["mixed", [true, false], ["1 purchase invoice group", "1 group whose bank transactions are confirmed directly to an account (no purchase invoice)"], "Classification dry run would create 1 purchase invoice group(s), confirm the bank transactions of 1 group(s) directly to an account (no purchase invoice), skip 0, and fail 0."],
+    ["purchase-invoice only", [false], ["1 purchase invoice group"], "Classification dry run would create 1 purchase invoice group(s), skip 0, and fail 0."],
+  ])("the dry-run approval summary names the actual effects (%s; review 2026-11-04 MINOR 5)", (_label, kinds, impact, expected) => {
     const result: ApplyClassificationsResult = {
       mode: "DRY_RUN",
       dryRun: true,
@@ -343,8 +356,9 @@ describe("classification apply compact", () => {
       })),
       planHandle: "plan-1",
     };
-    const full = renderApplyClassificationsFull({ result, classificationsJson: { groups: [] } }) as { workflow: { summary: string } };
+    const full = renderApplyClassificationsFull({ result, classificationsJson: { groups: [] } }) as { workflow: { summary: string; approval_previews: Array<{ accounting_impact: string[] }> } };
     expect(full.workflow.summary).toBe(expected);
+    expect(full.workflow.approval_previews.map(approval => approval.accounting_impact)).toEqual([impact]);
     const compact = renderApplyClassificationsCompact({ result, classificationsJson: { groups: [] } });
     expect(compact.summary.message).toBe(expected);
   });

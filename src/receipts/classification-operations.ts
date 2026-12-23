@@ -10,7 +10,7 @@ import type { ExecutionPlanInput, PlanData, PlanRecord } from "../plan-store.js"
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { Account, Client, CreatePurchaseInvoiceData, PurchaseInvoice, PurchaseInvoiceItem, SaleInvoice, Transaction } from "../types/api.js";
 import { roundMoney } from "../money.js";
-import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
+import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, PARTLY_SETTLED_NEXT_ACTION, snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice, TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { withPurchaseInvoiceLock, scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { draftFingerprint, draftReadbackMismatches } from "../documents/purchase-draft-verification.js";
@@ -1229,7 +1229,9 @@ class ClassificationOperationsImpl implements ClassificationOperations {
         amount: transaction.amount,
         ...(transaction.bank_account_name ? { counterparty: transaction.bank_account_name } : {}),
         ...match,
-        next_action: `reconcile_bank_transactions mode="suggest" and confirm the row against open ${invoice} if it pays it; never book it as a new expense`
+        next_action: match.matched_by === "partial_payment_residual"
+          ? `This may pay the rest of partly paid ${invoice}; never book it as a new expense. ${PARTLY_SETTLED_NEXT_ACTION}`
+          : `reconcile_bank_transactions mode="suggest" and confirm the row against open ${invoice} if it pays it; never book it as a new expense`
           // The near-amount veto is tolerant, so its exit names the genuinely separate purchase.
           + (match.matched_by === OPEN_INVOICE_NEAR_AMOUNT
             ? `. If comparing them shows a genuinely separate purchase, book its receipt on its own through single-document intake (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface), then reconcile the row against that invoice`

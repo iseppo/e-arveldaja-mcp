@@ -4248,7 +4248,8 @@ describe("camt import: a client whose name only contains the counterparty's is a
   });
 
   it("creates the row without a client and shows the possible client's name and id", async () => {
-    const { api, handler } = setupCamtTool({ allowWrites: true, findByNameResult: [longerName] });
+    const runtimeSafetyContext = createTestRuntimeSafetyContext();
+    const { api, handler } = setupCamtTool({ allowWrites: true, findByNameResult: [longerName], runtimeSafetyContext });
     const preview = parseToolPayload<CamtImportFullPayload>((await handler(args)).content[0]!.text);
     const row = preview.sample[0]!;
     expect(row).toMatchObject({
@@ -4258,6 +4259,10 @@ describe("camt import: a client whose name only contains the counterparty's is a
       client_note: expect.stringMatching(/no client was set.*confirm_transaction/s),
     });
     expect(row).not.toHaveProperty("clients_id");
+    // The plan page is all that a truncated preview leaves to approve from: it shows the bank account and the client.
+    const page = runtimeSafetyContext.planStore.inspect(preview.plan_handle!).commands[0]!.reviewProjection;
+    expect(page).toMatchObject({ accounts_dimensions_id: 7, client_match: "single_name_match", possible_client: { id: 91 } });
+    expect(page).not.toHaveProperty("clients_id");
 
     const executed = await handler({ ...args, execute: true, plan_handle: preview.plan_handle });
     expect(parseToolPayload<CamtImportFullPayload>(executed.content[0]!.text).created_count).toBe(1);

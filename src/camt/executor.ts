@@ -801,6 +801,10 @@ function camtReviewCommands(projection: CamtImportProjection): CamtPlanReviewCom
       bank_reference: descriptor.entry.bank_reference,
       ref_number: canonicalRefNumber(descriptor.entry.reference_number).value,
       review_note: descriptor.entry.review_note,
+      accounts_dimensions_id: descriptor.payload.accounts_dimensions_id,
+      clients_id: descriptor.payload.clients_id,
+      client_match: descriptor.clientResolution.match_type,
+      possible_client: descriptor.clientResolution.possible_client,
     }),
   }));
 }
