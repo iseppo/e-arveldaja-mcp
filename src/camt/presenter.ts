@@ -421,6 +421,12 @@ export function camtResultRow(
     ...(descriptor.clientResolution.match_type === "deactivated_only"
       ? { client_note: "Only a deactivated client matches this counterparty; no client was set. Reactivate it or choose another client." }
       : {}),
+    ...(descriptor.clientResolution.possible_client !== undefined
+      ? {
+          possible_client: descriptor.clientResolution.possible_client,
+          client_note: "The name of possible_client only contains this counterparty's name; no client was set. If it is the same party, choose that client when booking this payment.",
+        }
+      : {}),
     ...(apiId !== undefined ? { api_id: apiId } : {}),
     ...(descriptor.entry.review_note !== undefined ? { review_note: descriptor.entry.review_note } : {}),
     ...(descriptor.storedDescription !== descriptor.entry.description
@@ -588,6 +594,9 @@ export function renderCamtImportPayload(input: CamtImportRenderInput): CamtImpor
     counterparty: wrapUntrustedOcr(row.counterparty),
     bank_reference: wrapUntrustedOcr(row.bank_reference),
     ref_number: wrapUntrustedOcr(row.ref_number),
+    ...(row.possible_client !== undefined
+      ? { possible_client: { id: row.possible_client.id, name: wrapUntrustedOcr(row.possible_client.name) ?? "" } }
+      : {}),
   }));
   // No statement text: date, amount, the wrapped bank reference and lengths only.
   const descriptionTruncatedRows = input.results
@@ -1197,6 +1206,17 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
   // A plan may also cover the writable subset of a statement with holds.
   const cleanFilePlan = dryRun && data.planHandle && !data.inlineSource && data.createdCount > 0 &&
     data.errorCount === 0 && heldCount === 0 && possibleDuplicateCount === 0 && warnings.length === 0;
+  // A hint about a later booking, not about this import: it does not make the file less clean.
+  const possibleClients = data.results.filter(row => row.possible_client !== undefined);
+  if (possibleClients.length > 0) {
+    warnings.push({
+      code: "camt_possible_client",
+      message: `${possibleClients.length} row(s) have no client: a client's name only contains the counterparty's name. If it is the same party, choose that client when booking the payment. ` +
+        possibleClients.slice(0, 3).map(row =>
+          `${row.date} ${row.amount.toFixed(2)}: possible client ${row.possible_client!.id} ${wrapUntrustedOcr(row.possible_client!.name)}`).join("; ") +
+        (possibleClients.length > 3 ? `; ${possibleClients.length - 3} more not listed.` : "."),
+    });
+  }
   const message = (zeroWrite
     ? `Nothing to approve: the CAMT dry run found no rows to write (${data.projection.skipped.length} skipped); no plan handle was issued.`
     : dryRun

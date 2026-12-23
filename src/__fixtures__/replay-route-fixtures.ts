@@ -178,7 +178,7 @@ function camtRenderInputs(): Array<Parameters<typeof renderCamtImportPayload>[0]
   const truncated = descriptor({
     entry: entry({ review_note: "Fixed review text.", description: "Arve 2026-17 kaubad ja teenused pikk tekst" }),
     storedDescription: "Arve 2026-17 kaubad", description_truncated: { stored_length: 19, full_length: 41 }, counterparty_iban_omitted: true,
-    clientResolution: { match_type: "deactivated_only", candidate_client_ids: [7] },
+    clientResolution: { match_type: "single_name_match", possible_client: { id: 7, name: `${SUPPLIER.name} Pluss` } },
     inter_account_transfer: { counterparty_dimension_id: 102 },
   });
   const duplicate = descriptor({

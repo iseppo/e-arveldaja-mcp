@@ -330,6 +330,8 @@ export async function assertStatementAccountMatchesDimension(
  * The counterparty-name client rule, shared with the Wise importer: among the
  * `findByName` matches, the single one whose normalized name equals the
  * counterparty's (`exact_name`), else the only match (`single_name_match`).
+ * A `single_name_match` only contains the counterparty's name ("Prisma" in
+ * "Prisma Print OÜ"): a hint for the owner, never identity; no caller books it.
  * A selection whose stored registry code contradicts `regCode` is dropped.
  * `ambiguous` is true when several clients matched and none was selected;
  * `exact_match_count` counts the normalized-name matches.
@@ -431,7 +433,9 @@ async function resolveClientForEntry(
     selectClientByName(normalizedName, matches.filter(client => !isLiveClient(client)), entry.counterparty_reg_code).selected !== undefined
   );
 
-  const resolution: ClientResolution = selected?.id
+  const resolution: ClientResolution = selected?.id && matchType === "single_name_match"
+    ? { match_type: matchType, possible_client: { id: selected.id, name: selected.name } }
+    : selected?.id
     ? {
         clients_id: selected.id,
         match_type: matchType,

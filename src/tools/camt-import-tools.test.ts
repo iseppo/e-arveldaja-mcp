@@ -2258,15 +2258,17 @@ describe("camt import tool", () => {
       return payload.sample[0]!;
     };
 
-    // Substring match with a different code -> no client.
-    expect((await resolveWith([{ id: 42, name: "Acme Holding OÜ", code: "22222222" }])).clients_id).toBeUndefined();
+    // Substring match with a different code -> no client, not even as a possible one.
+    const conflicting = await resolveWith([{ id: 42, name: "Acme Holding OÜ", code: "22222222" }]);
+    expect(conflicting.clients_id).toBeUndefined();
+    expect(conflicting).not.toHaveProperty("possible_client");
     // Exact-name match with a different code -> no client.
     expect((await resolveWith([{ id: 43, name: "Acme", code: "22222222" }])).clients_id).toBeUndefined();
-    // Same code or no stored code still resolves by name.
-    expect((await resolveWith([{ id: 44, name: "Acme Holding OÜ", code: "11111111" }])).clients_id).toBe(44);
-    expect((await resolveWith([{ id: 45, name: "Acme Holding OÜ", code: null }])).clients_id).toBe(45);
+    // The same code or no stored code resolves by exact name.
+    expect((await resolveWith([{ id: 44, name: "Acme", code: "11111111" }])).clients_id).toBe(44);
+    expect((await resolveWith([{ id: 45, name: "Acme", code: null }])).clients_id).toBe(45);
     // The same code formatted differently is not a conflict.
-    expect((await resolveWith([{ id: 46, name: "Acme Holding OÜ", code: "1111 1111" }])).clients_id).toBe(46);
+    expect((await resolveWith([{ id: 46, name: "Acme", code: "1111 1111" }])).clients_id).toBe(46);
   });
 
   it("flags likely duplicates against older manual transactions in dry run", async () => {
@@ -4194,7 +4196,7 @@ describe("camt import — deactivated clients are never auto-selected (#12)", ()
     expect(preview.sample[0]!.clients_id).toBeUndefined();
   });
 
-  it("chooses the live client over a deactivated exact-name twin", async () => {
+  it("only names a live client with a longer name next to a deactivated exact-name twin", async () => {
     mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
     mockedReadFile.mockResolvedValue(singleEntryXml);
     const { handler } = setupCamtTool({
@@ -4206,7 +4208,18 @@ describe("camt import — deactivated clients are never auto-selected (#12)", ()
     });
     const result = await handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 });
     const payload = parseToolPayload<CamtImportFullPayload>(result.content[0]!.text);
-    expect(payload.sample[0]).toMatchObject({ clients_id: 91, client_match: "single_name_match" });
+    expect(payload.sample[0]).toMatchObject({ client_match: "single_name_match", possible_client: { id: 91 } });
+    expect(payload.sample[0]).not.toHaveProperty("clients_id");
+  });
+
+  it("chooses the live exact-name client over a deactivated twin", async () => {
+    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/camt.xml" });
+    mockedReadFile.mockResolvedValue(singleEntryXml);
+    const { handler } = setupCamtTool({
+      findByNameResult: [{ id: 90, name: "Vendor OÜ", is_active: false }, { id: 91, name: "Vendor OÜ" }],
+    });
+    const payload = parseToolPayload<CamtImportFullPayload>((await handler({ file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 })).content[0]!.text);
+    expect(payload.sample[0]).toMatchObject({ clients_id: 91, client_match: "exact_name" });
   });
 
   it("leaves the client unset with deactivated_only when only a deactivated client matches", async () => {
@@ -4221,6 +4234,85 @@ describe("camt import — deactivated clients are never auto-selected (#12)", ()
     expect(row.client_match).toBe("deactivated_only");
     expect(row.clients_id).toBeUndefined();
     expect(row.client_note).toContain("deactivated");
+  });
+});
+
+describe("camt import: a client whose name only contains the counterparty's is a note, not the client", () => {
+  const args = { file_path: "/tmp/camt.xml", accounts_dimensions_id: 7 };
+  const longerName = { id: 91, name: "Vendor OÜ Print" };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockedResolveFileInput.mockResolvedValue({ path: args.file_path });
+    mockedReadFile.mockResolvedValue(singleEntryXml);
+  });
+
+  it("creates the row without a client and shows the possible client's name and id", async () => {
+    const { api, handler } = setupCamtTool({ allowWrites: true, findByNameResult: [longerName] });
+    const preview = parseToolPayload<CamtImportFullPayload>((await handler(args)).content[0]!.text);
+    const row = preview.sample[0]!;
+    expect(row).toMatchObject({
+      status: "would_create",
+      client_match: "single_name_match",
+      possible_client: { id: 91, name: expect.stringMatching(wrapped("Vendor OÜ Print")) },
+      client_note: expect.stringContaining("no client was set"),
+    });
+    expect(row).not.toHaveProperty("clients_id");
+
+    const executed = await handler({ ...args, execute: true, plan_handle: preview.plan_handle });
+    expect(parseToolPayload<CamtImportFullPayload>(executed.content[0]!.text).created_count).toBe(1);
+    expect(api.transactions.create).toHaveBeenCalledTimes(1);
+    expect(api.transactions.create.mock.calls[0]![0].clients_id).toBeUndefined();
+  });
+
+  it("names the possible client on the guided surface and keeps the row approvable", async () => {
+    const { api } = setupCamtTool({ findByNameResult: [longerName] });
+    const prepared = await createCamtOperations(api, createTestRuntimeSafetyContext()).prepareImport({
+      source: { file_path: args.file_path }, accountsDimensionsId: 7, dateFrom: undefined, dateTo: undefined,
+    });
+    if (!prepared.ok) throw new Error("prepare failed");
+    const compact = renderCamtImportCompact({ mode: "DRY_RUN", data: prepared.value });
+    expect(compact.summary.warnings).toContainEqual({
+      code: "camt_possible_client",
+      message: expect.stringMatching(/client 91 .*UNTRUSTED_OCR_START.*Vendor OÜ Print/s),
+    });
+    expect(compact.summary.message).toContain("After explicit approval");
+  });
+
+  it("executes a reviewed plan when only the possible client changed", async () => {
+    const { api, handler } = setupCamtTool({ allowWrites: true, findByNameResult: [longerName] });
+    const plan_handle = await issueCamtPlanHandle(handler, args);
+    api.clients.findByName.mockResolvedValue([longerName, { id: 92, name: "Vendor OÜ Repair" }]);
+    const executed = await handler({ ...args, execute: true, plan_handle });
+    expect(parseToolPayload<CamtImportFullPayload>(executed.content[0]!.text).created_count).toBe(1);
+  });
+
+  it("refuses a reviewed plan when the exact client appeared after the preview", async () => {
+    const { api, handler } = setupCamtTool({ allowWrites: true, findByNameResult: [longerName] });
+    const plan_handle = await issueCamtPlanHandle(handler, args);
+    api.clients.findByName.mockResolvedValue([longerName, { id: 93, name: "Vendor OÜ" }]);
+    const executed = await handler({ ...args, execute: true, plan_handle });
+    expect(parseToolPayload<CamtPlanErrorPayload>(executed.content[0]!.text).category).toBe("plan_drift");
+    expect(api.transactions.create).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("still recognises a row an earlier release stored with that client (direct bank reference: %s)", async directReference => {
+    const parsed = preflightCamt053Xml(singleEntryXml);
+    if (!parsed.ok) throw new Error("fixture preflight failed");
+    const entry = parsed.value.entries[0]!;
+    const { api, handler } = setupCamtTool({
+      allowWrites: true,
+      findByNameResult: [longerName],
+      existingTransactions: [{
+        id: 501, status: "PROJECT", accounts_dimensions_id: 7, date: entry.date, type: "C", amount: entry.amount,
+        cl_currencies_id: "EUR", bank_ref_number: directReference ? "REF-VOID-1" : null, bank_account_name: "Vendor OÜ", ref_number: null,
+        description: buildCamtDescriptionWithMetadata(entry.description, entry), clients_id: 91,
+      }],
+    });
+    const again = parseToolPayload<CamtImportFullPayload>((await handler(args)).content[0]!.text);
+    expect(again).toMatchObject({ created_count: 0, skipped_count: 1 });
+    expect(again.execution.skipped[0]).toMatchObject({ duplicate_transaction_ids: [501] });
+    expect(api.transactions.create).not.toHaveBeenCalled();
   });
 });
 
