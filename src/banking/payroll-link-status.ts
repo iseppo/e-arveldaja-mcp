@@ -6,8 +6,11 @@ import { salaryPaymentEvidence } from "./salary-payment.js";
 
 /** Most rows opened for one list response; live pages of 100 rows had at most 7 (2026-12-22). */
 export const PAYROLL_LINK_READ_LIMIT = 20;
-/** The list must not wait for a slow detail read (a GET alone may retry for minutes). */
-export const PAYROLL_LINK_DEADLINE_MS = 10_000;
+/**
+ * The list must not wait for a slow detail read (a GET alone may retry for minutes).
+ * Above the 13 s or so the request pace alone can take for the most rows after a burst.
+ */
+export const PAYROLL_LINK_DEADLINE_MS = 15_000;
 const BATCH_SIZE = 5;
 /** Allocation tables that prove a row went somewhere other than a payout. */
 const OTHER_TABLES = new Set(["accounts", "purchase_invoices", "sale_invoices"]);

@@ -51,7 +51,7 @@ beforeEach(() => {
   logFile = join(root, "config", RATE_LIMIT_LOG_FILE_NAME);
   vi.stubEnv("EARVELDAJA_CONFIG_DIR", join(root, "config"));
   vi.stubEnv("EARVELDAJA_RATE_LIMIT_DIAGNOSTICS", "true");
-  vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.useFakeTimers({ now: START, toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
   sentAt = [];
@@ -161,7 +161,7 @@ describe("rate-limit diagnostics", () => {
     const normal = await gap();
     expect(normal).toEqual([0, 100]);
 
-    vi.setSystemTime(Date.now() + 10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
     answer(refused);
     await run(a.get("/clients"));
     expect(await gap()).toEqual([200, 200]);
@@ -173,7 +173,7 @@ describe("rate-limit diagnostics", () => {
 
     const steps: number[][] = [];
     for (let i = 0; i < 4; i++) {
-      vi.setSystemTime(Date.now() + 60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
       steps.push(await gap());
     }
     expect(steps).toEqual([[500, 500], [250, 250], [125, 125], normal]);

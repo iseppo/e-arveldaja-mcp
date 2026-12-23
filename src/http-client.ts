@@ -4,8 +4,8 @@ import { wrapUntrustedOcr } from "./mcp-json.js";
 import { buildConnectionFingerprint } from "./connection-fingerprint.js";
 import { PACKAGE_VERSION } from "./package-version.js";
 import {
-  AUTH_BRAKE, authBrakeFor, RATE_LIMIT_COOLDOWN, rateLimitCooldownFor, recordAuthenticatedSuccess,
-  type AuthBrake, type RateLimitCooldown,
+  AUTH_BRAKE, authBrakeFor, RATE_LIMIT_COOLDOWN, rateLimitCooldownFor, recordAuthenticatedSuccess, requestPaceFor,
+  type AuthBrake, type RateLimitCooldown, type RequestPace,
 } from "./api-health.js";
 import { rateLimitDiagnosticsFor } from "./rate-limit-diagnostics.js";
 
@@ -177,8 +177,9 @@ const MAX_RETRY_DELAY_MS = INITIAL_RETRY_DELAY_MS * (2 ** (MAX_RETRIES - 1));
 const MAX_RATE_LIMIT_DELAY_MS = 15_000;
 /**
  * No 429 wait may bring one request's retry waits above this. With 503 waits
- * after it the worst case is 23 s (15 + 4 + 4), below the 30 s that another
- * process waits for a lock this one holds.
+ * after it the worst case is 23 s (15 + 4 + 4) plus about 3 s of request pace
+ * for its four sends, below the 30 s that another process waits for a lock
+ * this one holds.
  */
 const MAX_RATE_LIMIT_TOTAL_DELAY_MS = 20_000;
 const BINARY_RESPONSE_MAX_BYTES = 50 * 1024 * 1024; // 50 MB
@@ -230,12 +231,15 @@ export class HttpClient {
   /** API environment (demo vs live server), normalised like the fingerprint's. */
   public readonly apiBaseUrl: string;
   private lastRequest = Promise.resolve();
+  /** On the monotonic clock: a changed system clock must not hold up the shared pace. */
   private nextAllowedAt = 0;
   private readonly minIntervalMs = 100; // Max ~10 req/sec
   /** Shared by every connection to the same API server. */
   private readonly authBrake: AuthBrake;
   /** The server's 429 block, shared like the brake. */
   private readonly rateLimitCooldown: RateLimitCooldown;
+  /** Keeps the requests per minute below the server's limit, shared like the brake. */
+  private readonly requestPace: RequestPace;
   /** Opt-in 429 log and slowdown, shared like the brake; undefined (no effect) unless switched on. */
   private readonly rateLimitDiagnostics: ReturnType<typeof rateLimitDiagnosticsFor>;
 
@@ -256,6 +260,7 @@ export class HttpClient {
     this.apiBaseUrl = config.baseUrl.trim().replace(/\/+$/, "");
     this.authBrake = authBrakeFor(this.apiBaseUrl);
     this.rateLimitCooldown = rateLimitCooldownFor(this.apiBaseUrl);
+    this.requestPace = requestPaceFor(this.apiBaseUrl);
     this.rateLimitDiagnostics = rateLimitDiagnosticsFor(this.apiBaseUrl, this.minIntervalMs);
   }
 
@@ -272,11 +277,11 @@ export class HttpClient {
     const enforce = async () => {
       // Nothing will be sent: let the whole queue fail at once instead of one per turn.
       if (this.rateLimitCooldown.remainingMs() > 0) return;
-      const delayMs = Math.max(0, this.nextAllowedAt - Date.now(), this.rateLimitDiagnostics?.slowdownWaitMs() ?? 0);
+      const delayMs = this.requestPace.reserve(Math.max(0, this.nextAllowedAt - performance.now(), this.rateLimitDiagnostics?.slowdownWaitMs() ?? 0));
       if (delayMs > 0) {
         await new Promise(resolve => setTimeout(resolve, delayMs));
       }
-      this.nextAllowedAt = Date.now() + this.minIntervalMs;
+      this.nextAllowedAt = performance.now() + this.minIntervalMs;
     };
     // Assign before awaiting so concurrent callers chain off this promise
     const myTurn = this.lastRequest.then(enforce, enforce);
