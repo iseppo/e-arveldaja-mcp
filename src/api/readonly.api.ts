@@ -7,6 +7,7 @@ import type {
 import { Cache } from "../cache.js";
 import { referenceWriter, rikReader, type RikReader } from "./rik-write.js";
 import { appendPage, validatePage, verifyPageReset } from "./pagination.js";
+import { shareRead } from "./shared-read.js";
 
 const REFERENCE_TTL_SECONDS = 600; // 10 min cache for reference data
 
@@ -42,7 +43,10 @@ async function readonlyCachedGetAll<T>(client: RikReader, path: string): Promise
   const cacheKey = readonlyCacheKey(client, `${path}:all`);
   const readonlyCached = readonlyCache.get<T[]>(cacheKey);
   if (readonlyCached !== undefined) return readonlyCached;
+  return shareRead(readonlyCache, cacheKey, () => client.assertReadAllowed(), () => readReferenceList<T>(client, path, cacheKey));
+}
 
+async function readReferenceList<T>(client: RikReader, path: string, cacheKey: string): Promise<T[]> {
   const gen = readonlyCache.generation;
 
   // First request - detect if paginated or plain array

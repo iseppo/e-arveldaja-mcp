@@ -71,7 +71,13 @@ export class JournalsApi extends BaseResource<Journal> {
     if (options.fresh) this.invalidateListCache();
     const cached = cache.get<Journal[]>(cacheKey);
     if (cached) return cached;
+    // A fresh read has just started a new cache generation, so it joins no older read.
+    return this.shareRead(cacheKey, () => this.readAllWithPostings(cacheKey, range, options.fresh === true));
+  }
 
+  private async readAllWithPostings(
+    cacheKey: string, range: { start_date: string; end_date: string } | undefined, fresh: boolean,
+  ): Promise<Journal[]> {
     const gen = cache.generation;
     const all = await this.listAll(range);
     const namespace = this.client.cacheNamespace;
@@ -82,7 +88,7 @@ export class JournalsApi extends BaseResource<Journal> {
       const journal = all[i]!;
       if (!journal.postings || journal.postings.length === 0) {
         if (journal.id == null) continue;
-        const known = options.fresh ? undefined : cachedJournalWithPostings(namespace, journal);
+        const known = fresh ? undefined : cachedJournalWithPostings(namespace, journal);
         if (known) all[i] = known;
         else fetchIndices.push(i);
       }

@@ -808,6 +808,7 @@ src/
   prompts.ts             # Registers the rendered prompts as MCP prompts (text comes from the pipeline above)
   api/
     base-resource.ts     # Generic CRUD with caching (listAll max 200 pages)
+    shared-read.ts       # Identical list reads in flight are sent once, per cache key + cache generation (a read after an invalidation, incl. `fresh`, never joins an older one); a joining caller runs its own connection guard
     clients.api.ts       # Clients (buyers/suppliers)
     products.api.ts      # Products/services
     journals.api.ts      # Journal entries with postings

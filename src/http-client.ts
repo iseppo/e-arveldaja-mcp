@@ -255,6 +255,11 @@ export class HttpClient {
     this.requestGuard?.(method);
   }
 
+  /** The connection guard of a GET, for a caller served by another caller's request (`shareRead`). */
+  assertReadAllowed(): void {
+    this.assertRequestAllowed("GET");
+  }
+
   private async waitForRateLimitTurn(): Promise<void> {
     const enforce = async () => {
       // Nothing will be sent: let the whole queue fail at once instead of one per turn.
