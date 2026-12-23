@@ -274,7 +274,13 @@ describe("HttpClient", () => {
       expect(await retryDelays("GET", json(503, { "retry-after": "Fri, 11 Dec 2026 10:00:02 GMT" }))).toEqual([2_000]);
     });
 
-    it("bounds Retry-After by the longest backoff wait (4 s), and never waits less than the backoff", async () => {
+    it.each([["5", 5_000], ["12", 12_000], ["15", 15_000]])("waits out a 429 Retry-After of %s s for reads and writes", async (header, ms) => {
+      expect(await retryDelays("POST", json(429, { "retry-after": header }))).toEqual([ms]);
+      vi.restoreAllMocks();
+      expect(await retryDelays("GET", json(429, { "retry-after": header }))).toEqual([ms]);
+    });
+
+    it("bounds a 503 Retry-After by the longest backoff wait (4 s), and never waits less than the backoff", async () => {
       expect(await retryDelays("GET", json(503, { "retry-after": "120" }))).toEqual([4_000]);
       vi.restoreAllMocks();
       expect(await retryDelays("GET", json(429, { "retry-after": "4" }))).toEqual([4_000]);
@@ -352,9 +358,9 @@ describe("HttpClient", () => {
       await run(new HttpClient({ ...config, baseUrl: "https://another.example.test/v1" }).get("/clients"));
       expect(sentAt).toHaveLength(2);
 
-      vi.setSystemTime(START.getTime() + 299_999);
+      await vi.advanceTimersByTimeAsync(START.getTime() + 299_999 - Date.now());
       expect(await failure(other.get("/clients"))).toMatchObject({ code: "rate_limit_cooldown", cooldown_seconds_remaining: 1 });
-      vi.setSystemTime(START.getTime() + 300_000);
+      await vi.advanceTimersByTimeAsync(1);
       await run(other.get("/clients"));
       expect(sentAt).toHaveLength(3);
     });
@@ -440,7 +446,7 @@ describe("HttpClient", () => {
       const client = new HttpClient(config);
       const both = Promise.allSettled([client.get("/a"), client.get("/b")]);
       await vi.advanceTimersByTimeAsync(200);
-      answerFirst(limited("5"));
+      answerFirst(limited("20"));
       await both;
       expect(await failure(client.get("/c"))).toMatchObject({ retry_not_before: "2026-12-11T10:05:00.100Z" });
 
@@ -452,6 +458,44 @@ describe("HttpClient", () => {
       respond = () => answer(200);
       await run(fresh.get("/a"));
       expect(sentAt).toHaveLength(5);
+    });
+
+    it("blocks at once above 15 s, for the time named", async () => {
+      respond = () => limited("16");
+      const error = await failure(new HttpClient(config).patch("/transactions/1/register", {}));
+      expect(sentAt).toEqual([0]);
+      expect(error.retry_not_before).toBe("2026-12-11T10:00:16.000Z");
+    });
+
+    it.each([["15", [0, 15_000]], ["8", [0, 8_000, 16_000]], ["5", [0, 5_000, 10_000, 15_000]]])(
+      "one write waits at most 20 s in all when the server repeats Retry-After: %s", async (header, expected) => {
+        respond = () => limited(header);
+        const error = await failure(new HttpClient(config).post("/journals", {}));
+        expect(sentAt).toEqual(expected);
+        expect(error.retry_not_before).toBe(new Date(START.getTime() + expected.at(-1)! + 60_000).toISOString());
+      });
+
+    it("one read waits at most 23 s in all when 429 and 503 alternate at their longest", async () => {
+      respond = sent => sent === 1 ? limited("15") : answer(503, { "retry-after": "300" });
+      expect(await failure(new HttpClient(config).get("/clients"))).toMatchObject({ status: 503 });
+      expect(sentAt).toEqual([0, 15_000, 19_000, 23_000]);
+    });
+
+    it.each([["back", -3_600_000], ["forward", 3_600_000]])("setting the clock %s does not change how long the cooldown lasts", async (_name, shift) => {
+      respond = () => limited("300");
+      const client = new HttpClient(config);
+      await failure(client.get("/clients"));
+      vi.setSystemTime(START.getTime() + shift);
+      const refused = await failure(client.get("/clients"));
+      // The shown time follows the clock the owner sees.
+      expect(refused).toMatchObject({
+        code: "rate_limit_cooldown", cooldown_seconds_remaining: 300,
+        retry_not_before: new Date(START.getTime() + shift + 300_000).toISOString(),
+      });
+      await vi.advanceTimersByTimeAsync(300_000);
+      respond = () => answer(200);
+      await run(client.get("/clients"));
+      expect(sentAt).toHaveLength(2);
     });
 
     it("leaves the 401 brake alone", async () => {
