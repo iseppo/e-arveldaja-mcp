@@ -991,6 +991,7 @@ journal, same effective date, same posting multiset) and broker TRANSACTION tran
 - 429 cooldown (`src/api-health.ts`, `rateLimitCooldownFor(baseUrl)`): ONE per API server shared by every connection. A 429 whose Retry-After (seconds or HTTP date) exceeds the 4 s retry cap, or a 429 on the last retry (no, short, invalid or past Retry-After: 60 s), blocks further sends until then, bounded to 15 min and never shortened by a later answer. Later, queued and retry-sleeping requests are refused locally before sending (`HttpError` status 429, code `rate_limit_cooldown`, `retry_not_before`), a definite non-write; a lost PUT whose retry is refused stays uncertain. The 429 that started it carries `retry_not_before` without the code. `batch_confirm_journals` / `batch_delete_transactions` stop there (`stopped_early.not_attempted_ids`). A 503 never starts it
 - Error messages are sanitized — upstream API body text is kept off `Error.message` and forwarded on `HttpError.upstream_detail`, OCR-sandbox-wrapped
 - Cache is bounded to 500 entries with LRU eviction
+- `get_session_log` drops whole entries from the old end when the text passes 20,000 characters (`newestAuditEntries`) and says how many were left out
 - `logAudit` warns (non-blocking) when an entry exceeds PIPE_BUF (4096 B); cross-process append atomicity is guaranteed only below that bound
 
 ### OCR / untrusted-text sandbox policy
