@@ -494,6 +494,18 @@ describe("verified reading never turns an undeducted history into a deduction (D
     }
   });
 
+  it("a saved reverse-charge rule still asks", async () => {
+    const rules = await import("../accounting-rules.js");
+    const rule = vi.spyOn(rules, "findAutoBookingRule").mockReturnValue({ match: "x", vat_rate_dropdown: "-", reversed_vat_id: 1 });
+    try {
+      const w = world();
+      undeducted(w, {});
+      expect((await w.verify()).holds.map((hold: { code: string }) => hold.code)).toContain("reading_input_vat_choice_required");
+    } finally {
+      rule.mockRestore();
+    }
+  });
+
   it("an unreadable rules file still asks", async () => {
     const rules = await import("../accounting-rules.js");
     const rule = vi.spyOn(rules, "findAutoBookingRule").mockImplementation(() => { throw new rules.AccountingRulesInvalidError([]); });

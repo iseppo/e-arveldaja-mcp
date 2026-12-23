@@ -74,7 +74,7 @@ import { travelTicketPayerCheck, TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROV
 import { findTicketExistingBooking, ticketBookingAdvice, ticketFileAlreadyAttachedSentence } from "./ticket-existing-booking.js";
 import { corroboratedNumberMatch } from "./duplicate-corroboration.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
-import { findReceiptAutoBookingRule } from "./saved-supplier-rule.js";
+import { findReceiptAutoBookingRule, savedInputVatRate } from "./saved-supplier-rule.js";
 import type {
   ReceiptBatchResult,
   ReceiptBatchRunInput,
@@ -816,7 +816,7 @@ async function processSingleReceipt(
         const inputVat = reviewInputVatDeduction(bookingSuggestion, extracted, {
           matchedInvoiceDate: context.purchaseInvoices.find(invoice => invoice.id === bookingSuggestion.matched_invoice_id)?.create_date,
           fullVatRegistrationFrom: context.fullVatRegistrationFrom,
-          savedRuleVatRate: () => findReceiptAutoBookingRule(extracted)?.vat_rate_dropdown,
+          savedRuleVatRate: () => savedInputVatRate(extracted),
         });
         if (inputVat.note) notes.push(inputVat.note);
         if (inputVat.hold) signals.input_vat_deduction_unclear = true;

@@ -57,7 +57,7 @@ import { textItemsWithPageNums } from "./buyer-evidence.js";
 import { isCompanyVatRegistered, resolveCompanyVatStatus } from "../company-vat-status.js";
 import { pastInputVat, predatesVatRegistration, withVatOnCostAccount, withoutUndeductedVatFields } from "../input-vat-history.js";
 import { AccountingRulesInvalidError } from "../accounting-rules.js";
-import { findReceiptAutoBookingRule } from "../receipts/saved-supplier-rule.js";
+import { savedInputVatRate } from "../receipts/saved-supplier-rule.js";
 import { resolveSupplierDefault } from "../resolution/supplier-default-resolution.js";
 import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { findInvoiceNumberMatchesAnySupplier } from "../tools/receipt-inbox-matching.js";
@@ -587,7 +587,7 @@ function templateBySavedRule(template: PurchaseInvoiceItem, supplierName: string
   const documentRate = documentVatRate(values);
   if (documentRate === undefined) return undefined;
   try {
-    const rate = normalizeVatRate(findReceiptAutoBookingRule({ supplier_name: supplierName, description: template.custom_title })?.vat_rate_dropdown);
+    const rate = savedInputVatRate({ supplier_name: supplierName, description: template.custom_title });
     if (rate === "-") return withVatOnCostAccount(template, documentRate);
     return Number(rate) > 0 ? withoutUndeductedVatFields(template) : undefined;
   } catch (error) {

@@ -5153,7 +5153,7 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
 
   async function run(
     items: HistoryItem[] | undefined,
-    options: { ruleRate?: string; historyDate?: string; registeredFrom?: string; vat?: number; olderItems?: HistoryItem[][]; mixed?: boolean; costDimension?: number } = {},
+    options: { ruleRate?: string; historyDate?: string; registeredFrom?: string; vat?: number; olderItems?: HistoryItem[][]; mixed?: boolean; costDimension?: number; ruleReverseCharge?: boolean } = {},
   ) {
     const actual = await vi.importActual<typeof import("../tools/receipt-extraction.js")>("../tools/receipt-extraction.js");
     const fallback = await vi.importActual<typeof import("../invoice-extraction-fallback.js")>("../invoice-extraction-fallback.js");
@@ -5182,6 +5182,7 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
     ]);
     const rule = vi.spyOn(accountingRules, "findAutoBookingRule").mockReturnValue(options.ruleRate === undefined ? undefined
       : { match: "supplier", purchase_article_id: 501, purchase_account_id: 5230, vat_rate_dropdown: options.ruleRate,
+        ...(options.ruleReverseCharge ? { reversed_vat_id: 1 } : {}),
         ...(options.costDimension !== undefined ? { purchase_account_dimensions_id: options.costDimension } : {}) });
     const status = await import("../company-vat-status.js");
     const resolved = await status.resolveCompanyVatStatus(typedApi);
@@ -5225,6 +5226,13 @@ describe("an undeducted booking source never becomes an automatic VAT deduction 
     expect(outcome.bodies[0]).toMatchObject({ total_net_price: 100, vat_rate_dropdown: "24", purchase_accounts_id: 5230, vat_accounts_id: 5230, cl_vat_articles_id: 11 });
     // What the batch wrote settles the next bill without a rule.
     expect(pastInputVat(outcome.bodies[0]!, outcome.rows!)).toBe("vat_on_cost_account");
+  });
+
+  it.each(["-", "24"])("a saved reverse-charge rule (rate %s) is no answer about deducting printed VAT: still held", async ruleRate => {
+    const outcome = await run([noVat], { ruleRate, ruleReverseCharge: true });
+    expect(outcome.preview.llm_fallback?.confidence_signals).toContain("input_vat_deduction_unclear");
+    expect(outcome.statuses).toEqual(["needs_review", "needs_review"]);
+    expect(outcome.spies.createAndSetTotals).not.toHaveBeenCalled();
   });
 
   it("the rule '-' puts the VAT on the cost account's dimension too", async () => {
