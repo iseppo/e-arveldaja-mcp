@@ -74,7 +74,7 @@ Show a summary grouped by confidence level:
 
 **LOW (<50):** Unlikely matches, shown for reference only.
 
-If no `distribution` key is present or there is a partially paid warning, say clearly that no ready-to-use distribution is provided and the remaining open balance must be checked manually first.
+If no `distribution` key is present, say so and why. The rest of a partly paid or partly credited invoice (it may show no match) cannot be confirmed here: the owner links the payment to it in the e-arveldaja web interface. Never book it to 1210/2310 instead.
 
 **Manual review.** Read the reason in `manual_review_required` before proposing an action. A tie, a partially paid invoice, a currency mismatch, or a conflict in the payment text needs its own check. If the payment text names another invoice, compare both invoice IDs and the original payment text with the owner before offering any confirmation. The other invoice may already be paid. Until resolved, leave the row out of direct confirmation, Step 5, and Classify Unmatched on every profile and in every mode.
 
@@ -191,7 +191,7 @@ per row in `result.errors`; `result.skipped` is only a count
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `reconcile_bank_transactions`, and none of these is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
 the warnings and plan `section: "exclusions"`
-<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->), including `direction_unproven`, `ambiguous_invoice_candidates`, `document_reference_review`, and `payment_text_names_other_invoice`. Present them for review before proposing a confirmation.
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->), including `direction_unproven`, `invoice_direction_conflict`, `ambiguous_invoice_candidates`, `document_reference_review`, and `payment_text_names_other_invoice`. Present them for review before proposing a confirmation.
 - every possible-duplicate suspect and `blocked_duplicate_suspect` row (with the suspect journal IDs), plus any <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
@@ -241,8 +241,7 @@ For approved matches, call `confirm_transaction`:
 - `id`: transaction ID
 - `distributions`: `[match.distribution]`
 
-Only do this when a `distribution` key is present.
-- If no `distribution` key is present or the invoice is partially paid, inspect the invoice first and prepare the distribution manually instead of reusing `match.distribution`.
+- If no `distribution` key is present, inspect the invoice and prepare it manually. A partly paid invoice or `invoice_direction_conflict` is refused: follow its `next_action`.
 - Pass the distributions as a top-level array (JSON strings are legacy compatibility only).
 - A manual confirm takes positive rows only; a negative row next to an invoice is refused (`negative_distribution_row`). An exchange gain on a foreign invoice is booked only by the Auto-mode exact-match plan (`foreign_amount_exact`, limited to the payment with `transaction_ids`).
 - Only confirm one explicitly approved match at a time; do not auto-confirm ambiguous transactions.
@@ -256,7 +255,7 @@ Only do this when a `distribution` key is present.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
 Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `reconcile_bank_transactions`, and none of these is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
-This profile confirms invoice matches only through the reviewed exact-match plan (Auto mode), which includes the `ref_number_exact`, `document_reference_exact`, `payment_text_invoice_number` and `foreign_amount_exact` rows described above (with any exchange-difference line). Other matches below the auto threshold, `direction_unproven`, `ambiguous_invoice_candidates`, `document_reference_review` and `fx_difference_review` skips, tied candidates, partially paid invoices, and approved third-party-payer matches (which need a confirm with `reassign_client_to_invoice: true`) need a single-transaction confirm that this profile does not expose: list them with any verified distribution, leave ties unresolved until all competing invoices have been identified and tell the user to run this workflow on the `standard` or `full` profile (`EARVELDAJA_PROFILE`) to confirm them inline.
+This profile confirms invoice matches only through the reviewed exact-match plan (Auto mode), which includes the `ref_number_exact`, `document_reference_exact`, `payment_text_invoice_number` and `foreign_amount_exact` rows described above (with any exchange-difference line). Other matches below the auto threshold, `direction_unproven`, `ambiguous_invoice_candidates`, `document_reference_review` and `fx_difference_review` skips, tied candidates, and approved third-party-payer matches (which need a confirm with `reassign_client_to_invoice: true`) need a single-transaction confirm that this profile does not expose: list them with any verified distribution, leave ties unresolved until all competing invoices have been identified and tell the user to run this workflow on the `standard` or `full` profile (`EARVELDAJA_PROFILE`) to confirm them inline.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:alignment-report -->
 Capability condition for `alignment-report`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `run_accounting_report`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.

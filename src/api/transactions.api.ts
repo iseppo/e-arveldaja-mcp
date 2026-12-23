@@ -5,6 +5,7 @@ import { exactCents } from "../money-cents.js";
 import { settlementRateAgrees } from "../money.js";
 import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
 import { fxLineLimitCents } from "../banking/reconciliation/fx-settlement.js";
+import { storedTypeReversesInvoice } from "../banking/reconciliation/document-reference.js";
 import type { HttpClient } from "../http-client.js";
 import { HttpError, type HttpMethod } from "../http-client.js";
 import type { Transaction, TransactionDistribution, PurchaseInvoice, SaleInvoice, ApiResponse } from "../types/api.js";
@@ -17,8 +18,8 @@ import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import { resolvePayrollLiability, type PayrollLiabilityResolution } from "../banking/salary-payment.js";
 import {
-  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, TransactionMaterialDriftError,
-  type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
+  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, TransactionMaterialDriftError,
+  type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceAllocationBar, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
 import type { AccountDistributionGuard, EquityBankApproval, EquityBankTransaction } from "../equity-journal-policy.js";
@@ -113,6 +114,13 @@ function allocationFits(invoice: LinkedInvoiceMaterialSnapshot, rows: Transactio
   } catch {
     return false;
   }
+}
+
+/** The invoice itself, not the amount, rules out an allocation: the refusal then names a route that works. */
+function allocationBar(invoice: LinkedInvoiceMaterialSnapshot): InvoiceAllocationBar | undefined {
+  if ((invoice.gross_price ?? 0) < 0) return invoice.table === "sale_invoices" ? "sale_credit_note" : "purchase_credit_invoice";
+  return invoice.payment_status === "PARTIALLY_PAID" || (invoice.payment_status !== "PAID" && (invoice.transactions?.length || invoice.settlements?.length))
+    ? "partly_settled" : undefined;
 }
 
 export interface TransactionConfirmOptions {
@@ -419,11 +427,14 @@ export class TransactionsApi extends BaseResource<Transaction> {
     const changed = expected ? changedLinkedInvoiceFields(expected, invoice) : snapshot.invalid.map(field => field.field);
     if (snapshot.id !== invoiceId && !changed.includes("id")) changed.push("id");
     if (changed.length) throw new TransactionMaterialDriftError(id, changed, key, written);
+    if (storedTypeReversesInvoice(bank, table === "sale_invoices" ? "sale_invoice" : "purchase_invoice", snapshot)) {
+      throw new TransactionMaterialDriftError(id, [INVOICE_DIRECTION_CONFLICT], key, written);
+    }
     // RIK returns linked IDs but no outstanding amount. The face amount
     // cannot justify another allocation after a payment or settlement.
     if (snapshot.status !== "CONFIRMED" || snapshot.paid_in_cash || !isUnpaidPaymentStatus(invoice.payment_status) ||
         snapshot.transactions?.length || snapshot.settlements?.length || !allocationFits(snapshot, body, bank)) {
-      throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], key, written);
+      throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], key, written, undefined, allocationBar(snapshot));
     }
     return snapshot;
   }

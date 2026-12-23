@@ -127,6 +127,7 @@ export type ExactMatchSkipCode =
   | "salary_payment"
   | "sale_credit_note"
   | "direction_type_conflict"
+  | "invoice_direction_conflict"
   | "transaction_not_pending";
 
 /** `skipped` rows of the exact-match pass, by the code that starts their reason. */
@@ -155,6 +156,13 @@ export const EXACT_MATCH_SKIP_SPECS = {
     confirmByHand("The matching sale invoice is a credit note, money owed to the customer: find what the customer paid, then confirm the transaction by hand against the right invoice.")),
   // The confirm itself refuses such a row (transactions.api.ts), so the exit is a corrected row, not a confirmation.
   direction_type_conflict: exactMatch("direction_type_conflict", DIRECTION_TYPE_CONFLICT_EXIT),
+  // Refused by the confirm itself too (invoiceDirectionConflictText): a wrong type is corrected by a new row, a real refund goes to 1210 / 2310.
+  invoice_direction_conflict: exactMatch("invoice_direction_conflict", {
+    kind: "ledger_correction",
+    what: "The stored direction is the wrong way round for the matched invoice: check the bank statement. A wrong type is corrected by deleting this unconfirmed row with the owner's approval and importing the statement again or creating the row again with the right type; a real refund is confirmed to the receivables or payables account.",
+    tools: ["delete_transaction", "create_transaction", "confirm_transaction"],
+    profiles: STANDARD_FULL,
+  }),
   // executor.ts limitProjectionToTransactions: a requested transaction_ids entry that is not pending.
   transaction_not_pending: exactMatch("transaction_not_pending", {
     kind: "not_a_hold",
