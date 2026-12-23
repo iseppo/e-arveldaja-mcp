@@ -2479,10 +2479,13 @@ export async function runInterAccountMatching(
         const rows = wideLegs.flatMap(leg => leg.kind === "row" ? [leg.tx] : []);
         const journalIds = wideLegs.flatMap(leg => leg.kind === "journal" ? [leg.journalId] : []);
         for (const row of rows) blockedOneSidedTxIds.add(row.id!);
-        const journalNote = journalIds.length > 0 ? ` Existing journal(s) #${journalIds.join(", #")} may already book its other leg.` : "";
+        // A named journal may already book this transfer, so it is checked before any confirmation is offered.
+        const nextStep = journalIds.length > 0
+          ? ` First check whether existing journal(s) #${journalIds.join(", #")} already move this money between the two accounts. If so, the transfer is booked: never confirm this row${rows.length > 0 ? " or the other one(s)" : ""}; delete the mirror row after the owner approves. Only a movement that the bank statements show is not booked yet is confirmed inline, with block_on_duplicate: true.`
+          : " Check the bank statements: if they are one transfer, raise max_date_gap or confirm one of them inline, never both; if they are separate transfers, confirm each inline. Confirm with block_on_duplicate: true.";
         const feeRows = wideLegs.flatMap(leg => leg.kind === "row" && leg.feeDeducted ? [leg.tx.id] : []);
         const feeNote = feeRows.length > 0 ? ` Transaction(s) ${feeRows.join(", ")} differ by a possible fee: if one transfer, book it once with the fee split.` : "";
-        const reason = `Transaction ${tx.id} (${amountEur} EUR, ${sourceTitle} -> ${targetTitle}) may be the same transfer as ${rows.length > 0 ? `transaction(s) ${rows.map(row => row.id).join(", ")}` : "an existing booking"} dated within ±${DUPLICATE_SCAN_WINDOW_DAYS} days but beyond max_date_gap ${maxGap}, and it cannot be paired automatically (several candidates, a leg more than ${WIDE_PAIR_MAX_BUSINESS_DAYS} business days away, or missing pair evidence).${journalNote}${feeNote} Check the bank statements: if they are one transfer, raise max_date_gap or confirm it once inline; if they are separate transfers, confirm each inline.`;
+        const reason = `Transaction ${tx.id} (${amountEur} EUR, ${sourceTitle} -> ${targetTitle}) may be the same transfer as ${rows.length > 0 ? `transaction(s) ${rows.map(row => row.id).join(", ")}` : "an existing booking"} dated within ±${DUPLICATE_SCAN_WINDOW_DAYS} days but beyond max_date_gap ${maxGap}, and it cannot be paired automatically (several candidates, a leg more than ${WIDE_PAIR_MAX_BUSINESS_DAYS} business days away, or missing pair evidence).${feeNote}${nextStep}`;
         if (rows.length > 0) {
           ambiguousPairs.push({
             outgoing_transaction_id: tx.id, amount: tx.amount, date_out: tx.date,

@@ -337,7 +337,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
  If the other account is set up in e-arveldaja, the owner confirms it, and no statement will follow, confirm the row inline against that account after approval (`confirm_transaction` with `block_on_duplicate: true`). An own account not set up in e-arveldaja has nothing to confirm against; the owner adds it first.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
-  - `transfer_leg_outside_date_gap` (also in ambiguous pairs): the other leg of this own transfer may be a row or journal dated beyond `max_date_gap` but within 7 days (several candidates, more than 2 business days away, or no pair evidence). Neither leg is booked. Check both statements with the owner: one transfer → re-run the dry run with a larger `max_date_gap` or confirm it once inline; separate transfers → confirm each inline.
+  - `transfer_leg_outside_date_gap` (also in ambiguous pairs): the other leg of this own transfer may be a row or journal beyond `max_date_gap` but within 7 days. If the `reason` names a journal, first check whether it already books this transfer: if so, never confirm the row (a mirror: delete after approval). Rows that both statements show unbooked: one transfer → re-run with a larger `max_date_gap` or confirm one leg; separate transfers → confirm each; inline, with `block_on_duplicate: true`.
   - `camt_marker_unverified` means the marker does not prove direction or counterparty. Check the original bank statement, amount, date, parties and possible duplicates with the owner. Never guess from the stored type.<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 
@@ -366,7 +366,7 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 - After inter-account execute, inspect `summary.status`, `summary.blockers` and `summary.warnings`. Follow `summary.details` with `get_operation_result_page`, using its supplied arguments and every `next_cursor`, to inspect affected rows when details are available. A `partial` status or undeleted-mirror warning needs explicit follow-up; do not retry automatically, re-run the inter-account dry run for a fresh plan.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->
 
-**WARNING:** Do not manually confirm Wise-side transfers that were already confirmed via the other bank's CAMT import — this creates duplicate journal entries.
+**WARNING:** Never confirm Wise-side transfers already confirmed via the other bank's import: they would be booked twice.
 
 ## Step 5: Unmatched transactions
 

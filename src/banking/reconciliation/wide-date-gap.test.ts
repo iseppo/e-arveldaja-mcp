@@ -166,6 +166,7 @@ describe("inter-account legs beyond max_date_gap", () => {
       candidate_incoming_transaction_ids: [expect.any(Number)],
     })]);
     const held = match.ambiguousPairs[0]!;
+    expect(held.reason).toContain("confirm one of them inline, never both");
     expect([held.outgoing_transaction_id, ...held.candidate_incoming_transaction_ids].sort()).toEqual([out.id, inc.id].sort());
   });
 
@@ -347,6 +348,12 @@ describe("inter-account legs beyond max_date_gap", () => {
     expect(match.ambiguousRefless).toEqual([expect.objectContaining({
       transaction_ids: [mirror.id], code: "transfer_leg_outside_date_gap",
     })]);
+    // The journal may already book this transfer: it is checked before any confirmation, which must block duplicates.
+    const { reason } = match.ambiguousRefless[0]!;
+    expect(reason).toContain("First check whether existing journal(s) #901 already move this money");
+    expect(reason.indexOf("never confirm this row")).toBeGreaterThan(-1);
+    expect(reason.indexOf("never confirm this row")).toBeLessThan(reason.indexOf("confirmed inline, with block_on_duplicate: true"));
+    expect(reason).not.toMatch(/raise max_date_gap|confirm it once/);
   });
 
   it("ignores a same-account journal a week earlier (a previous transfer, not this row's other leg)", async () => {
