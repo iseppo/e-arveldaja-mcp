@@ -50,6 +50,7 @@ import {
   buildDuplicateLookup,
   buildPossibleDuplicateLookup,
   findDuplicateTransactionIds,
+  createCamtIdentityCache,
   findExactKeyOccurrences,
   findLossyIdentityConflicts,
   findPartialLegacyEntries,
@@ -1293,7 +1294,9 @@ async function executeLockedCamtImport(
 
   const createdApiIdByIndex = new Map<number, number>();
   const completedIndices = new Set<number>();
-  const exactKeyOccurrences = findExactKeyOccurrences(projection.parsed.entries, accountsDimensionsId);
+  // The statement does not change during the run: its keys are rendered once, not before every write.
+  const identityCache = createCamtIdentityCache();
+  const exactKeyOccurrences = findExactKeyOccurrences(projection.parsed.entries, accountsDimensionsId, identityCache);
   // The duplicate rechecks and the creates run under one lock per company +
   // bank dimension (in-process queue plus file lock), taken before the plan
   // was consumed and held to the end of the run. A concurrent execute of the
@@ -1397,11 +1400,12 @@ async function executeLockedCamtImport(
     unlistedCreated = createdDescriptors.filter((_, i) => listedAs[i] === undefined);
     const lookup = buildDuplicateLookup(ledger, accountsDimensionsId);
     const entries = projection.parsed.entries;
-    const lossyKeys = findLossyIdentityConflicts(entries, lookup, accountsDimensionsId);
+    const lossyKeys = findLossyIdentityConflicts(entries, lookup, accountsDimensionsId, identityCache);
     const freshEntries = entries.map(entry => {
       const ids = findDuplicateTransactionIds(
         entry, lookup, projection.repeatedBankReferences, accountsDimensionsId,
         exactKeyOccurrences.get(buildBatchDuplicateKey(entry)),
+        identityCache,
       );
       return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
     });
@@ -1411,7 +1415,7 @@ async function executeLockedCamtImport(
     const ownIds = new Set([...createdThisRun.map(row => row.id), ...claimed]);
     const external = ledger.filter(row => !ownIds.has(row.id));
     const possible = buildPossibleDuplicateLookup(external, accountsDimensionsId);
-    const partialFresh = findPartialLegacyEntries(freshEntries, lookup, accountsDimensionsId, possible);
+    const partialFresh = findPartialLegacyEntries(freshEntries, lookup, accountsDimensionsId, possible, identityCache);
     const partial = new Set(entries.filter((_, index) => partialFresh.has(freshEntries[index]!)));
     api.journals.invalidateListCache();
     let snapshot: CamtJournalSnapshot;
@@ -1454,6 +1458,7 @@ async function executeLockedCamtImport(
       const ids = findDuplicateTransactionIds(
         entry, externalLookup, projection.repeatedBankReferences, accountsDimensionsId,
         exactKeyOccurrences.get(buildBatchDuplicateKey(entry)),
+        identityCache,
       );
       return { ...entry, duplicate: ids.length > 0, duplicate_transaction_ids: ids };
     });
@@ -1505,6 +1510,7 @@ async function executeLockedCamtImport(
       const duplicateIds = findDuplicateTransactionIds(
         descriptor.entry, lookup, projection.repeatedBankReferences, accountsDimensionsId,
         exactKeyOccurrences.get(buildBatchDuplicateKey(descriptor.entry)),
+        identityCache,
       );
       if (duplicateIds.length > 0) return { outcome: "drift", error_code: "duplicate_appeared" };
       if (findPoisonedMarkerHolds(descriptor.entry, lookup).length > 0) {
