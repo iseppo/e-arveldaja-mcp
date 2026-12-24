@@ -162,12 +162,12 @@ function isPostedClose(journal: Journal, accounts: FinancialPeriodAccounts): boo
     isPostedLegacyClose(journal, Number(journal.effective_date?.slice(0, 4)), accounts);
 }
 
-/** Native closes, and closes titled "periood:", later than every readable period: their financial years are unknown. */
+/** Native closes, and closes titled with a "periood", later than every readable period: their financial years are unknown. */
 export function unreadableCloses(journals: Journal[], accounts: FinancialPeriodAccounts): Journal[] {
   const readable = nativeClosePeriods(journals, accounts);
   const last = readable.map((period) => period.to).sort().at(-1) ?? "";
   return journals.filter((journal) => isPostedClose(journal, accounts) && !readable.some((period) => period.journal_id === journal.id) &&
-    (journal.operation_type === "YEAR_CLOSING" || /periood:/iu.test(journal.title ?? "")) && (journal.effective_date ?? "") > last);
+    (journal.operation_type === "YEAR_CLOSING" || /\bperiood\b/iu.test(journal.title ?? "")) && (journal.effective_date ?? "") > last);
 }
 
 /**
