@@ -22,6 +22,8 @@ import {
   TransactionClientChangedError,
 } from "../../api/transactions.api.js";
 import { BookingGuard } from "../../booking-guard.js";
+import { feeDifferingTransferJournals, journalRegistersRowOn } from "../../banking/reconciliation/inter-account-matcher.js";
+import { comparableTransactionAmount } from "../../banking/reconciliation/match-score.js";
 import { snapshotBankTransaction, TransactionMaterialDriftError } from "../../banking/transaction-material-snapshot.js";
 import { isStrictDate } from "../../strict-date.js";
 import { bankConfirmationPartial } from "../../banking/confirmation-outcome.js";
@@ -66,7 +68,7 @@ import {
   type DuplicatePostingSuspect,
   renderDuplicatePostingSuspects,
 } from "../../bank-posting-duplicate-guard.js";
-import type { BankAccount, Transaction } from "../../types/api.js";
+import type { Journal, BankAccount, Transaction } from "../../types/api.js";
 import { rateLimitBatchStop, type ApiContext, type RateLimitBatchStop } from "./shared.js";
 import { ProtectedEquityDistributionError, evaluateJournalRemoval, withEquityLock } from "../../equity-journal-policy.js";
 import { SalaryPaymentRefusedError, salaryBankConfirmCheck, salaryDeleteCheck } from "../../banking/salary-payment-guard.js";
@@ -782,6 +784,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           });
         }
         const existingJournalIds: number[] = [];
+        let feeJournalIds: number[] = [];
         const suspects: DuplicatePostingSuspect[] = [];
         try {
           // Inside the try: a failed read degrades this advisory to a warning
@@ -843,11 +846,20 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
               }
             }
           }
+          // The transfer's other side may be booked at its own amount (a fee was taken on the way).
+          const feeCandidates = (registersOwnRow: (journal: Journal) => boolean) => transferRows.flatMap(row => feeDifferingTransferJournals(guard.journals, {
+            dimensionId: tx.accounts_dimensions_id, targetDim: row.related_sub_id!, amountsEur: [comparableTransactionAmount(tx), row.amount],
+            date: tx.date, direction: signedBankTransactionDirection(tx), maxGap: CONFIRM_TRANSACTION_LANE_B_GAP_DAYS,
+          }, registersOwnRow));
+          // The bank rows are read only when a journal is in question.
+          if (feeCandidates(() => false).length > 0) {
+            feeJournalIds = feeCandidates(journalRegistersRowOn(tx.accounts_dimensions_id, await api.transactions.listAll()));
+          }
         } catch {
           incomplete = true;
           interAccountWarnings.push("Inter-account duplicate check unavailable: the transaction or journal snapshot could not be read.");
         }
-        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id)])];
+        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...feeJournalIds])];
         if ((block_on_duplicate === true || camt_review_digest) && conflictingJournalIds.length > 0) {
           return toolError({
             error: "Possible duplicate inter-account booking",
@@ -865,6 +877,12 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           interAccountWarnings.push(
             `POSSIBLE duplicate: an inter-account journal between these bank accounts for this amount already exists ` +
             `(journal(s) ${existingJournalIds.join(", ")}, ±1 day). Confirming may book the transfer twice.`,
+          );
+        }
+        if (feeJournalIds.length > 0) {
+          interAccountWarnings.push(
+            `POSSIBLE duplicate: journal(s) ${feeJournalIds.join(", ")} already move a slightly different amount between these bank accounts, ` +
+            "as when a fee is taken on the way. If this is the same transfer, confirming books it twice.",
           );
         }
         if (suspects.length > 0) {

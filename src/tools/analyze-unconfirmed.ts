@@ -17,6 +17,9 @@ import {
   hasUnverifiableCamtMarker,
   inferOneSidedTransfer,
   sourceIbanConflicts,
+  feeDifferingJournalReason,
+  feeDifferingTransferJournals,
+  journalRegistersRowOn,
   possibleFeePair,
   isCamtCounterpartyIbanOmitted,
   journalEurNetCents,
@@ -33,7 +36,7 @@ import { isSaleCreditNoteOrUnknownType } from "../banking/reconciliation/documen
 import { legacyTruncatedCamtMarkerHint } from "../camt/duplicate-identity.js";
 import { buildBankAccountLookups } from "./inter-account-utils.js";
 import { toUtcDay } from "../date-utils.js";
-import { bankTransactionDirection, storedTypeContradictsMarker } from "../bank-transaction-direction.js";
+import { bankTransactionDirection, storedTypeContradictsMarker, signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, saleCreditNoteNextAction } from "../banking/transaction-material-snapshot.js";
 import { decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
 import { BookingGuard } from "../booking-guard.js";
@@ -252,9 +255,19 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           }
           const reciprocalIbans = otherTarget.reasons.includes("counterparty_iban_is_own_account") &&
             inferOneSidedTransfer(tx, inferenceLookups, inferenceCache).reasons.includes("counterparty_iban_is_own_account");
-          if (possibleFeePair(tx, other, UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reciprocalIbans)) {
+          if (possibleFeePair(tx, other, UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reciprocalIbans, UNCONFIRMED_DUPLICATE_WINDOW_DAYS)) {
             return `Possible fee-deducted transfer with transaction ${other.id} (${tx.amount} vs ${other.amount}); reconcile holds the pair for review. If they are the same transfer, book it once with the fee split; otherwise confirm each separately.`;
           }
+        }
+        const feeJournalIds = feeDifferingTransferJournals(allJournals, {
+          dimensionId: tx.accounts_dimensions_id, targetDim, amountsEur: [comparableTransactionAmount(tx)], date: tx.date,
+          direction: signedBankTransactionDirection(tx), maxGap: UNCONFIRMED_DUPLICATE_WINDOW_DAYS,
+          otherLegs: allProject.filter(other => other.id !== tx.id && other.accounts_dimensions_id === tx.accounts_dimensions_id &&
+            inferOneSidedTransfer(other, inferenceLookups, inferenceCache).targetDimension === targetDim),
+        }, journalRegistersRowOn(tx.accounts_dimensions_id, allTx));
+        if (feeJournalIds.length > 0) {
+          const title = (dim: number) => dimensionToTitle.get(dim) ?? `dim:${dim}`;
+          return feeDifferingJournalReason(tx.id!, comparableTransactionAmount(tx), title(tx.accounts_dimensions_id), title(targetDim), feeJournalIds);
         }
         return undefined;
       };

@@ -489,6 +489,7 @@ export function interAccountReflessRecommendation(code: InterAccountReflessCode)
     case "source_iban_conflict":
     case "mirror_iban_conflict":
     case "transfer_leg_outside_date_gap":
+    case "possible_fee_deducted_transfer":
       return "Held out of the plan. Check the bank statements and resolve these rows with the owner; delete or confirm a row only after explicit approval.";
     default:
       return unroutedHoldCode(code);

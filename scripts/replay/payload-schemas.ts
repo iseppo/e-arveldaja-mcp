@@ -1059,7 +1059,7 @@ const AmbiguousReflessRowSchema = z.strictObject({
   source_account: z.string(),
   target_account: z.string(),
   reason: z.string(),
-  code: z.enum(["transfer_leg_outside_date_gap", "camt_marker_unverified", "transfer_direction_type_conflict", "own_account_not_bookable", "unregistered_iban_needs_mirror", "mirror_direction_unproven", "source_iban_conflict", "mirror_iban_conflict"]).optional(),
+  code: z.enum(["transfer_leg_outside_date_gap", "possible_fee_deducted_transfer", "camt_marker_unverified", "transfer_direction_type_conflict", "own_account_not_bookable", "unregistered_iban_needs_mirror", "mirror_direction_unproven", "source_iban_conflict", "mirror_iban_conflict"]).optional(),
 });
 
 const CrossCurrencyRowSchema = z.strictObject({

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**A transfer between your own accounts that lost a fee on the way is no longer booked twice.** If 100 euros left one account and 97 reached the other, and the two sides were reconciled at different times, the second side used to be booked as a new transfer: 197 euros in the books instead of 100. Now the second side waits for you, and you are told which journal may already contain it. If it is the same transfer, the existing booking is corrected with your approval so that the difference goes to the fee account you name; no fee is booked for you. If it is a separate transfer, you can still confirm it. Now and then a separate transfer of almost the same size, within a week of another one, will also wait for your answer.
+
+Details: `reconcile_inter_account_transfers` holds the row as `possible_fee_deducted_transfer` in `ambiguous_refless`; `import_wise_transactions` holds it as `wise_transfer_journal_ambiguous` (released by `acknowledged_journal_holds`) in the plan and in the check before the write; `analyze_unconfirmed_transactions` returns `manual_review`; `confirm_transaction` warns, and refuses with `block_on_duplicate: true`. Compared are journals that move the same amount on both own accounts in the row's direction, within 7 days (or `max_date_gap`, if larger), when the difference is what a fee can explain: from 0.10 EUR up to 5 EUR or 5 %, whichever is larger. The same limit now applies when both sides are still unconfirmed (before: 1 EUR or 2 %).
+
 ## [0.61.0] - 2026-12-24
 
 **A transfer between your own accounts is less likely to be booked twice.** When a bank row may be the other half of a transfer that a journal already contains, the assistant is now told to check that journal first and never to confirm the second half if it is there. The unconfirmed rows that the journal covers are then deleted with your approval; left in place, they count the money twice.

@@ -3,11 +3,13 @@ import type { Journal, Transaction } from "../../types/api.js";
 import { buildCamtDescriptionWithMetadata } from "../../camt/duplicate-identity.js";
 import {
   counterpartyIbanOf,
+  feeDifferingTransferJournals,
   hasMirrorPostingEvidence,
   hasUnverifiableCamtMarker,
   inferOneSidedTransfer,
   sourceIbanConflicts,
   journalEurNetCents,
+  journalRegistersRowOn,
   unverifiedMarkerTransferClaim,
   type InterAccountMatchLookups,
 } from "./inter-account-matcher.js";
@@ -230,5 +232,78 @@ describe("hasMirrorPostingEvidence", () => {
 
   it("refuses a counterpart signed in the row's own direction", () => {
     expect(hasMirrorPostingEvidence(row, counterpart({ description: "WISE:TRANSFER-1 top-up [source_direction=OUT]" }), 300, journal(), own)).toBe(false);
+  });
+});
+
+describe("feeDifferingTransferJournals", () => {
+  const DAY = "2026-09-07";
+  type Leg = [dim: number, type: "D" | "C", amount: number, extra?: Record<string, unknown>];
+  /** A journal moving money from account 100 to account 300, seen from 300. */
+  const journal = (legs: Leg[], extra: Partial<Journal> = {}): Journal => ({
+    id: 900, registered: true, is_deleted: false, effective_date: DAY, operation_type: "ENTRY", cl_currencies_id: "EUR",
+    postings: legs.map(([dim, type, amount, posting], index) => ({ id: index + 1, accounts_dimensions_id: dim, type, amount, is_deleted: false, ...posting })),
+    ...extra,
+  }) as unknown as Journal;
+  const moved = (amount: number, extra?: Partial<Journal>) => journal([[100, "C", amount], [300, "D", amount]], extra);
+  const find = (journals: Journal[], amount: number, overrides: Partial<Parameters<typeof feeDifferingTransferJournals>[1]> = {}, transactions: Transaction[] = []) =>
+    feeDifferingTransferJournals(journals, {
+      dimensionId: 300, targetDim: 100, amountsEur: [amount], date: DAY, direction: "incoming", maxGap: 1, ...overrides,
+    }, journalRegistersRowOn(overrides.dimensionId ?? 300, transactions));
+  const outgoing = { dimensionId: 100, targetDim: 300, direction: "outgoing" as const };
+
+  it.each([
+    ["exactly 5 EUR on a small transfer", 50, 45, true],
+    ["one cent over 5 EUR", 50, 44.99, false],
+    ["exactly 5 % of a larger transfer", 1000, 950, true],
+    ["one cent over 5 %", 1000, 949.99, false],
+    ["10 cents", 100, 99.9, true],
+    ["9 cents, no fee", 100, 99.91, false],
+    ["the same amount (the exact check decides)", 100, 100, false],
+    ["more than the journal moved", 100, 103, false],
+  ])("incoming: %s", (_case, booked, amount, held) => {
+    expect(find([moved(booked)], amount)).toEqual(held ? [900] : []);
+  });
+
+  it("outgoing: only a row larger than the journal", () => {
+    expect(find([moved(97)], 100, outgoing)).toEqual([900]);
+    expect(find([moved(100)], 97, outgoing)).toEqual([]);
+  });
+
+  it.each([["2026-09-14", true], ["2026-08-31", true], ["2026-09-15", false], ["2026-08-30", false]])("a journal dated %s", (effective_date, held) => {
+    expect(find([moved(100, { effective_date })], 97)).toEqual(held ? [900] : []);
+  });
+
+  it("a wider max_date_gap widens the search", () => {
+    expect(find([moved(100, { effective_date: "2026-09-17" })], 97, { maxGap: 10 })).toEqual([900]);
+  });
+
+  it.each([
+    ["a journal the other way", [[100, "D", 100], [300, "C", 100]] as Leg[], {}],
+    ["a journal that already carries the fee", [[100, "C", 100], [300, "D", 98], [500, "D", 2]] as Leg[], {}],
+    ["a transfer with a third account", [[400, "C", 100], [300, "D", 100]] as Leg[], {}],
+    ["a foreign posting without an EUR base", [[100, "C", 100, { cl_currencies_id: "USD" }], [300, "D", 100]] as Leg[], {}],
+    ["an unregistered journal", [[100, "C", 100], [300, "D", 100]] as Leg[], { registered: false }],
+    ["a deleted journal", [[100, "C", 100], [300, "D", 100]] as Leg[], { is_deleted: true }],
+  ])("%s is no evidence", (_case, legs, extra) => {
+    expect(find([journal(legs, extra)], 97)).toEqual([]);
+  });
+
+  it("an unsigned row is held on a journal either way, as a fee can explain it", () => {
+    expect(find([moved(100)], 97, { direction: undefined })).toEqual([900]);
+    expect(find([journal([[100, "D", 97], [300, "C", 97]])], 100, { direction: undefined })).toEqual([900]);
+  });
+
+  it("a journal registering a row of the row's own account is another movement", () => {
+    const registration = moved(100, { operation_type: "TRANSACTION", operations_id: 7 } as Partial<Journal>);
+    const row = (dim: number) => [{ id: 7, accounts_dimensions_id: dim, is_deleted: false } as unknown as Transaction];
+    expect(find([registration], 97, {}, row(300))).toEqual([]);
+    expect(find([registration], 97, {}, row(100))).toEqual([900]);
+  });
+
+  it("another waiting row with the journal's exact amount is that journal's other leg, one row per journal", () => {
+    const leg = { id: 8, amount: 100, cl_currencies_id: "EUR", date: DAY, type: "D", accounts_dimensions_id: 300 } as unknown as Transaction;
+    expect(find([moved(100)], 97, { otherLegs: [leg] })).toEqual([]);
+    expect(find([moved(100), moved(100, { id: 901 })], 97, { otherLegs: [leg] })).toEqual([900, 901]);
+    expect(find([moved(100)], 97, { otherLegs: [{ ...leg, amount: 99 }] })).toEqual([900]);
   });
 });

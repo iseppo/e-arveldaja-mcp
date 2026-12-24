@@ -19,9 +19,9 @@
 //   receipt gross checks): an equality test, not a window;
 // - `FX_INVOICE_MAX_DAYS_BEFORE_PAYMENT` (62 days): decides whether an FX line
 //   may be added to a settlement, not whether something is already booked;
-// - the fee-pair amount tolerance max(1 EUR, 2 %) in `possibleFeePair`: a
-//   two-part relative tolerance, kept at its one site (its date bound is
-//   passed in from this table);
+// - the fee amount tolerances max(1 EUR, 2 %) in `possibleFeePair` and
+//   max(5 EUR, 5 %) in `transferFeeLimitCents`: two-part relative tolerances,
+//   kept in inter-account-matcher.ts (their date bounds come from this table);
 // - ECB rate lookback/lookahead and the Wise activity visibility-vs-booking
 //   date check: input validity, not identity.
 

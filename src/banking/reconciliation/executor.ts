@@ -90,6 +90,8 @@ import {
   hasTransferPairOriginEvidence,
   mirrorIbanConflict,
   sourceIbanConflicts,
+  feeDifferingJournalReason,
+  feeDifferingTransferJournals,
   possibleFeePair,
   hasMirrorPostingEvidence,
   journalMovesTransfer,
@@ -2295,7 +2297,7 @@ export async function runInterAccountMatching(
       if (!resolved.ok) continue;
       if (sameAmountToTheCent(resolved.amountEur, amountEur)) {
         found.push({ kind: "row", tx: other, businessDays: businessDaysApart(tx.date, other.date) });
-      } else if (possibleFeePair(tx, other, DUPLICATE_SCAN_WINDOW_DAYS)) {
+      } else if (possibleFeePair(tx, other, DUPLICATE_SCAN_WINDOW_DAYS, false, maxGap)) {
         found.push({ kind: "row", tx: other, businessDays: businessDaysApart(tx.date, other.date), feeDeducted: true });
       }
     }
@@ -2318,8 +2320,8 @@ export async function runInterAccountMatching(
   // are two legs of ONE transfer when their amounts differ only by a plausible
   // fee (Phase 1 needs equal amounts, so a fee-deducted transfer reaches here).
   // Booking both would double-book it, so route both to review instead.
-  // Tolerance: a non-zero difference of at most max(1 EUR, 2% of the larger
-  // leg), on the comparable (base EUR) amounts, within the pairing date gap —
+  // Tolerance: a non-zero difference of at most transferFeeLimitCents (max(5
+  // EUR, 5 %)), on the comparable (base EUR) amounts, within the pairing date gap —
   // waived when both legs' counterparty IBANs prove the reciprocal transfer.
   // Rows already covered by an existing journal keep the journal path.
   for (let i = 0; i < remaining.length; i++) {
@@ -2334,7 +2336,7 @@ export async function runInterAccountMatching(
       const reciprocalIbans =
         aTarget.reasons.includes("counterparty_iban_is_own_account") &&
         bTarget.reasons.includes("counterparty_iban_is_own_account");
-      const pair = possibleFeePair(a, b, maxGap, reciprocalIbans);
+      const pair = possibleFeePair(a, b, maxGap, reciprocalIbans, maxGap);
       if (!pair) continue;
       const { out, inc, directionsProven, aAmount, bAmount } = pair;
       // An existing journal already covering either leg is handled by the
@@ -2620,6 +2622,23 @@ export async function runInterAccountMatching(
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
         source_account: sourceTitle, target_account: targetTitle, code: "unregistered_iban_needs_mirror",
         reason: `The counterparty name is the company's, but its counterparty IBAN is not a registered own bank account (an own account not set up in e-arveldaja, or a payment provider's pooled account). It is booked automatically only once the other account's mirror row proves the transfer; register the account or confirm inline if this is a transfer to ${targetTitle}.`,
+      });
+      continue;
+    }
+
+    // The other leg may already be booked at its own amount (a fee was taken
+    // on the way): booking this one too would count the transfer twice.
+    const feeJournalIds = feeDifferingTransferJournals(guard.journals, {
+      dimensionId: tx.accounts_dimensions_id, targetDim: targetDimension, amountsEur: [amountEur], date: tx.date,
+      direction: signedBankTransactionDirection(tx), maxGap,
+      otherLegs: unconfirmed.filter(other => other.id !== tx.id && other.accounts_dimensions_id === tx.accounts_dimensions_id &&
+        inferOneSidedTransfer(other, lookups, oneSidedInferenceCache).targetDimension === targetDimension),
+    }, journal => registersRowOn(journal.id!, [tx.accounts_dimensions_id]));
+    if (feeJournalIds.length > 0) {
+      ambiguousRefless.push({
+        transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
+        source_account: sourceTitle, target_account: targetTitle, code: "possible_fee_deducted_transfer",
+        reason: feeDifferingJournalReason(tx.id, amountEur, sourceTitle, targetTitle, feeJournalIds),
       });
       continue;
     }
