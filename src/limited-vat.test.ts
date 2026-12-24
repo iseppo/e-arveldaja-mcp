@@ -384,7 +384,7 @@ describe("limited VAT month computation", () => {
       expect(figures.kmd_steps).toEqual([
         ...common(142.59, 34.22),
         { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra." },
-        { step: 6, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (muude tarnijate teenuste väärtus): 92.59 EUR." },
+        { step: 6, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (muude tarnijate teenuste väärtus): 92.59 EUR, millele liida realt 6 ümber tõstetud summad." },
         ...tail(7, 34.22),
       ]);
       expect(figures.kmd_steps.find(step => step.row === "12")!.amount).toBe(figures.row_4_vat);

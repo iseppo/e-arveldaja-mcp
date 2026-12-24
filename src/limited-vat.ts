@@ -694,7 +694,7 @@ export function kmdSteps(month: string, figures: Omit<LimitedVatKmdFigures, "not
       steps.push({ action: "enter_amount", row: "6", amount: figures.row_6_eu_services_value, text: `Rida 6 (ELi tarnijate teenuste väärtus): ${eur(figures.row_6_eu_services_value)} EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra.` });
     }
     if (figures.row_7_non_eu_services_value !== 0) {
-      steps.push({ action: "enter_amount", row: "7", amount: figures.row_7_non_eu_services_value, text: `Rida 7 (muude tarnijate teenuste väärtus): ${eur(figures.row_7_non_eu_services_value)} EUR.` });
+      steps.push({ action: "enter_amount", row: "7", amount: figures.row_7_non_eu_services_value, text: `Rida 7 (muude tarnijate teenuste väärtus): ${eur(figures.row_7_non_eu_services_value)} EUR${figures.row_6_eu_services_value !== 0 ? ", millele liida realt 6 ümber tõstetud summad" : ""}.` });
     }
     steps.push({ action: "enter_amount", row: "12", amount: figures.row_4_vat, text: `Rida 12 (tasumisele kuuluv käibemaks), kui e-arveldaja seda salvestamisel küsib, täida käsitsi: ${eur(figures.row_4_vat)} EUR (= rida 4, sest sisendkäibemaksu maha ei arvata).` });
     steps.push(reminder(`Esita KMD ja tasu käibemaks hiljemalt ${deadline}. See server KMD-d ei esita.`));

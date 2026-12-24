@@ -99,6 +99,18 @@ describe("dated VAT evidence", () => {
     expect(difference(24.24)).toEqual([]);
     expect(difference(240)).toEqual([216]);
   });
+  it("does not let an EX supplier's credit note or taxed invoice hide other VAT", () => {
+    const d = books("limited");
+    const ex = { ...client, id: 9001, invoice_vat_no: "FI102EX" };
+    d.clients = [client, ex];
+    purchase(d, 100, day, true);
+    for (const value of [200, -150]) purchase(d, value, day, true).invoice.clients_id = ex.id;
+    expect(inspect(d).issues).toMatchObject([{ amounts: { difference: -24 } }]);
+    const taxed = purchase(d, 10, day, true).invoice;
+    Object.assign(taxed, { clients_id: ex.id, vat_price: 2.4, gross_price: 12.4 });
+    d.journals.push({ ...row(900, 410, 404, 240, "2032-03-31"), document_number: "PKM-2032-03" });
+    expect(inspect(d).issues).toMatchObject([{ amounts: { difference: 216 } }]);
+  });
   it("does not clear an untaxed purchase from a name alone or conflicting supplier countries", () => {
     const d = books("full");
     const { invoice } = purchase(d, 90, day, true);

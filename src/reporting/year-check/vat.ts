@@ -123,8 +123,8 @@ export function checkVat(data: YearLedger): CheckResult {
   const clients = new Map(data.clients?.filter(c => !c.is_deleted).map(c => [c.id, c]));
   const sales = new Map(data.sales?.filter(i => !i.is_deleted && i.status === "CONFIRMED").map(i => [i.id, i]));
   const incompleteMonths = new Set<string>();
-  /** Per month, how far undecided EX suppliers may move the VAT due from the certain amount. */
-  const exRange = new Map<string, { low: number; high: number }>();
+  /** Per month and undecided EX supplier: the VAT due if its exemption does not apply in Estonia, credits deducted. */
+  const exVat = new Map<string, Map<number, number>>();
   const timing = purchaseTiming(data, incompleteMonths);
   const journals = data.journals.filter(j => j.registered && !j.is_deleted && j.effective_date >= start &&
     j.effective_date <= data.asOf && !["INITIAL","YEAR_CLOSING","EMTA_VAT_DECLARATION","EMTA_PREPAYMENT"].includes(j.operation_type ?? ""))
@@ -270,11 +270,13 @@ export function checkVat(data: YearLedger): CheckResult {
       // Exempt only if the supplier applies the scheme in Estonia: neither due nor cleared here.
       if (supplier.decision === "ex_unconfirmed" && noReverse && serviceInPeriod) {
         if (status === "limited") {
-          const month = taxDate.slice(0,7), range = exRange.get(month) ?? { low: 0, high: 0 };
+          const month = taxDate.slice(0,7), suppliers = exVat.get(month) ?? new Map<number, number>();
           // An amount that cannot be computed may explain any extra VAT, never a shortfall.
-          const cents = asCents(computeLimitedVatMonth(month, [{ invoice, client, payments: time.payments }],
-            new Map([[invoice.clients_id, "counts"]]), {}).included[0]?.vat) ?? Infinity;
-          exRange.set(month, { low: range.low + Math.min(cents, 0), high: range.high + Math.max(cents, 0) });
+          const cents = supplierChargedVat(invoice) ? 0
+            : asCents(computeLimitedVatMonth(month, [{ invoice, client, payments: time.payments }],
+              new Map([[invoice.clients_id, "counts"]]), {}).included[0]?.vat) ?? Infinity;
+          suppliers.set(invoice.clients_id, (suppliers.get(invoice.clients_id) ?? 0) + cents);
+          exVat.set(month, suppliers);
         }
         gaps.add("Tarnija number lõpeb \"EX\": kontrolli, kas väikeettevõtja maksuvabastus kehtib Eestis.");
       }
@@ -356,8 +358,10 @@ export function checkVat(data: YearLedger): CheckResult {
     }
     const expected = expectedRows.reduce((s,r) => s+r.cents,0);
     const actual = actualRows.reduce((s,r) => s+r.cents,0);
-    const ex = exRange.get(month);
-    if (ex && actual >= expected + ex.low - 1 && actual <= expected + ex.high + 1) continue;
+    // Each supplier is decided as a whole, so its amount is either due or not.
+    const ex = [...exVat.get(month)?.values() ?? []];
+    const low = ex.reduce((sum, cents) => sum + Math.min(cents, 0), 0), high = ex.reduce((sum, cents) => sum + Math.max(cents, 0), 0);
+    if (ex.length && actual >= expected + low - 1 && actual <= expected + high + 1) continue;
     if (Math.abs(actual - expected) > 1) findings.push({
       ...evidence([...expectedRows,...actualRows]), code: "reverse_vat_review", level: "question",
       amounts: { amount: actual/100, expected: expected/100, difference: (actual-expected)/100 },
