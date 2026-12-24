@@ -137,4 +137,15 @@ describe("shutdown", () => {
     expect(drained).toHaveBeenCalledOnce();
     expect((proc.stdout as unknown as { write: (text: string) => boolean }).write("x")).toBe(true);
   });
+
+  it("does not wait forever for a call that never ends", async () => {
+    const call = callWithOpenWrite();
+    proc.stdin.emit("end");
+    await vi.advanceTimersByTimeAsync(89_000);
+    expect(exit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(exit).toHaveBeenCalledWith(0);
+    call.answer();
+    await call.done;
+  });
 });

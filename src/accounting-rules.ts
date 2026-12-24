@@ -1,4 +1,5 @@
-import { closeSync, constants as fsConstants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "fs";
+import { assertLocalChangeAllowed, noteLocalChange } from "./invocation-stop.js";
+import { closeSync, constants as fsConstants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync as writeFileSyncRaw, writeSync } from "fs";
 import { createHash, randomUUID } from "crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "path";
 import { z } from "zod";
@@ -8,6 +9,13 @@ import { getGlobalConfigDir, writePrivateFile } from "./config.js";
 import { normalizeCompanyName } from "./company-name.js";
 import { canonicalBusinessText } from "./mcp-json.js";
 import { MAX_JSON_INPUT_SIZE, safeJsonParse } from "./tools/crud/shared.js";
+
+/** A call stopped before its first change leaves the files as they are. */
+const writeFileSync: typeof writeFileSyncRaw = (...args) => {
+  assertLocalChangeAllowed();
+  writeFileSyncRaw(...args);
+  noteLocalChange();
+};
 
 const liabilityClassificationSchema = z.enum(["current", "non_current"]);
 const cashFlowCategorySchema = z.enum(["operating", "investing", "financing"]);

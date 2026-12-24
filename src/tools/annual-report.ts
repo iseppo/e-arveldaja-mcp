@@ -2348,6 +2348,8 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
               year,
               close_status_before: analysis.close_status,
               created_journals: created,
+              ...(created.length < executableProposals.length
+                ? { stopped: true, remaining_proposals: executableProposals.length - created.length } : {}),
               ...(analysis.blocked_entries.length > 0 ? { skipped_blocked_entries: analysis.blocked_entries } : {}),
               preflight: {
                 execution_status: analysis.execution_status,
@@ -2355,7 +2357,8 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
                 balance_sheet_check: analysis.balance_sheet_check,
                 warnings: analysis.warnings,
               },
-              note: "Closing journals were created as drafts. Read each back with get_journal, compare its postings with the approved preview, " +
+              note: (created.length < executableProposals.length ? "The call was stopped before every closing journal was created. Make a new preview for the rest. " : "") +
+                "The created_journals are drafts. Read each back with get_journal, compare its postings with the approved preview, " +
                 "and confirm each one separately with confirm_journal after the owner approves it.",
             }),
           }],

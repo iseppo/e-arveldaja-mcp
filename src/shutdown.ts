@@ -4,6 +4,8 @@ import { markShuttingDown, runningInvocations, type InvocationRun } from "./invo
 const RECORD_AFTER_MS = 1_000;
 /** After a signal the process ends at the latest after this. */
 const SIGNAL_GRACE_MS = 10_000;
+/** After the client closed the input: longer than one request may take (60 s). */
+const CLOSED_INPUT_GRACE_MS = 90_000;
 const POLL_MS = 25;
 /** Between attempts to write an entry while another process holds the audit log. */
 const RECORD_RETRY_MS = 1_000;
@@ -24,7 +26,8 @@ const SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
 export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (code: number) => void = code => proc.exit(code)): void {
   let exitCode: number | undefined;
   let clientGone = false;
-  let signalDeadline = Infinity;
+  let deadline = Infinity;
+  let signalled = false;
   let recordAt = Infinity;
   /** Writes each call had sent when it was last recorded. */
   const recorded = new WeakMap<InvocationRun, number>();
@@ -37,28 +40,31 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
   const recordRunning = () => {
     if (performance.now() < retryAt) return;
     for (const run of runningInvocations()) {
-      if (run.writesSent === 0 || recorded.get(run) === run.writesSent) continue;
-      const writes = run.writesSent;
+      const writes = run.writesSent + run.localChanges;
+      if (writes === 0 || recorded.get(run) === writes) continue;
       if (run.record?.() === false) retryAt = performance.now() + RECORD_RETRY_MS;
       else recorded.set(run, writes);
     }
   };
   const waiting = () => [...runningInvocations()].some(run =>
     // A read-only call only matters while its answer can still be delivered.
-    run.mayWrite || (!clientGone && signalDeadline === Infinity));
+    run.mayWrite || (!clientGone && !signalled));
 
   const step = () => {
     const now = performance.now();
     if (now >= recordAt) recordRunning();
-    if (now >= signalDeadline) return exit(exitCode!);
+    if (now >= deadline) return exit(exitCode!);
     if (waiting()) return void setTimeout(step, POLL_MS);
     setTimeout(() => exit(exitCode!), FLUSH_MS);
   };
   const begin = (code: number, recordDelayMs: number) => {
     recordAt = Math.min(recordAt, performance.now() + recordDelayMs);
     markShuttingDown();
+    deadline = Math.min(deadline, performance.now() + CLOSED_INPUT_GRACE_MS);
     if (exitCode !== undefined) return;
     exitCode = code;
+    // A message held up by an unread pipe must not keep its call from ending.
+    proc.stdout.emit("drain");
     step();
   };
 
@@ -82,7 +88,8 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
     proc.on(signal, () => {
       signals += 1;
       markShuttingDown();
-      if (signals === 1) signalDeadline = performance.now() + SIGNAL_GRACE_MS;
+      signalled = true;
+      if (signals === 1) deadline = Math.min(deadline, performance.now() + SIGNAL_GRACE_MS);
       recordRunning();
       if (signals > 1) return exit(code);
       begin(code, 0);

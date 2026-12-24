@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { noteLocalWrite, runInvocation, stoppedBeforeLocalWrite, trackWrite, type InvocationRun } from "./invocation-stop.js";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { writePrivateFile } from "./config.js";
+import { assertInvocationMayWrite, hasWritten, InvocationStoppedError, runInvocation, trackWrite, type InvocationRun } from "./invocation-stop.js";
 import { runPlanCommands } from "./plan-execution.js";
 
 const COMMANDS = [
@@ -48,15 +52,39 @@ describe("a stopped plan", () => {
   });
 });
 
-describe("local stores", () => {
+describe("local files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "earveldaja-stop-"));
+  const file = join(dir, "settings.json");
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
   it("are not changed by a call cancelled before it wrote anything", async () => {
+    writePrivateFile(file, "old");
     const abort = new AbortController();
-    await runInvocation({ toolName: "clear_session_log", mayWrite: true, signal: abort.signal }, async () => {
-      expect(stoppedBeforeLocalWrite()).toBe(false);
+    await runInvocation({ toolName: "import_accounting_data", mayWrite: true, signal: abort.signal }, async run => {
       abort.abort();
-      expect(stoppedBeforeLocalWrite()).toBe(true);
-      noteLocalWrite("USD pool");
-      expect(stoppedBeforeLocalWrite()).toBe(false);
+      expect(() => writePrivateFile(file, "new")).toThrow(InvocationStoppedError);
+      expect(hasWritten(run)).toBe(false);
     });
+    expect(readFileSync(file, "utf8")).toBe("old");
+  });
+
+  it("can still be tidied up by a call that had already changed one", async () => {
+    const abort = new AbortController();
+    await runInvocation({ toolName: "book_lightyear_trades", mayWrite: true, signal: abort.signal }, async run => {
+      writePrivateFile(file, "reserved");
+      abort.abort();
+      // The booking itself was never sent, so it stays refused.
+      expect(() => assertInvocationMayWrite("POST")).toThrow(InvocationStoppedError);
+      writePrivateFile(file, "released");
+      expect(run.localChanges).toBe(2);
+    });
+    expect(readFileSync(file, "utf8")).toBe("released");
+  });
+
+  it("stay writable for a read-only call that keeps its own records", async () => {
+    const abort = new AbortController();
+    abort.abort();
+    await runInvocation({ toolName: "list_clients", mayWrite: false, signal: abort.signal }, async () => writePrivateFile(file, "record"));
+    expect(readFileSync(file, "utf8")).toBe("record");
   });
 });

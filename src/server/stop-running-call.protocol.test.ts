@@ -2,12 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "./create-server.js";
-import { logAudit } from "../audit-log.js";
+import * as auditLog from "../audit-log.js";
 import { markShuttingDown, runningInvocations } from "../invocation-stop.js";
 import { resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
 import type { NamedConfig } from "../config.js";
 
-vi.mock("../audit-log.js", async importOriginal => ({ ...await importOriginal<typeof import("../audit-log.js")>(), logAudit: vi.fn(() => true) }));
+vi.mock("../audit-log.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../audit-log.js")>(),
+  logAudit: vi.fn(() => true),
+  clearAuditLog: vi.fn(() => ({ cleared: true, entries_removed: 0 })),
+}));
+const { logAudit } = auditLog;
 
 const OWN: NamedConfig = {
   name: "own", verifiedCompanyName: "Synthetic Own OÜ",
@@ -128,5 +133,28 @@ describe("stopping a running call", () => {
     await expect(client.callTool({ name: "batch_confirm_journals", arguments: args }, undefined, { signal: abort.signal })).rejects.toThrow();
     await settled();
     expect(stoppedEntries()[0]!.details).toMatchObject({ writes_without_answer: "PATCH /journals/1/register" });
+  });
+
+  it("tries again when the audit log is locked at the end of a stopped call", async () => {
+    const abort = new AbortController();
+    fakeRik(request => { if (request.startsWith("PATCH")) abort.abort("user pressed stop"); });
+    let refusals = 1;
+    vi.mocked(logAudit).mockImplementation(entry => !(entry.action === "STOPPED" && refusals-- > 0));
+    const client = await start();
+    await expect(client.callTool({ name: "batch_confirm_journals", arguments: args }, undefined, { signal: abort.signal })).rejects.toThrow();
+    await settled();
+    vi.mocked(logAudit).mockImplementation(() => true);
+    expect(stoppedEntries()).toHaveLength(2);
+  });
+
+  it("keeps the audit log when clear_session_log is cancelled first", async () => {
+    const abort = new AbortController();
+    fakeRik(request => { if (request.startsWith("GET")) abort.abort("user pressed stop"); });
+    const cleared = vi.mocked(auditLog.clearAuditLog);
+    const client = await start();
+    await client.callTool({ name: "clear_session_log", arguments: {} }, undefined, { signal: abort.signal }).catch(() => undefined);
+    await settled();
+    expect(abort.signal.aborted).toBe(true);
+    expect(cleared).not.toHaveBeenCalled();
   });
 });

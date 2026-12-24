@@ -24,6 +24,8 @@ export interface InvocationRun {
   readonly mayWrite: boolean;
   readonly signal?: AbortSignal;
   writesSent: number;
+  /** Finished changes to files on this computer (rules, settings, reservations). */
+  localChanges: number;
   /** Sent, but not answered yet. */
   readonly openWrites: Set<OpenWrite>;
   /** The latest write sent, answered or not. */
@@ -55,6 +57,10 @@ export function runningInvocations(): ReadonlySet<InvocationRun> {
   return activeRuns;
 }
 
+export function isShuttingDown(): boolean {
+  return shuttingDown;
+}
+
 export function markShuttingDown(value = true): void {
   shuttingDown = value;
 }
@@ -70,7 +76,7 @@ export async function runInvocation<T>(
   call: Pick<InvocationRun, "toolName" | "mayWrite" | "signal">,
   fn: (run: InvocationRun) => Promise<T>,
 ): Promise<T> {
-  const run: InvocationRun = { ...call, writesSent: 0, openWrites: new Set(), uncertainWrites: [], notStarted: [] };
+  const run: InvocationRun = { ...call, writesSent: 0, localChanges: 0, openWrites: new Set(), uncertainWrites: [], notStarted: [] };
   activeRuns.add(run);
   try {
     return await storage.run(run, () => fn(run));
@@ -117,20 +123,24 @@ export function noteUncertainWrite(method: string, path: string): void {
 }
 
 /**
- * Asked right before a change to a local store (audit log, USD pool) that
- * follows reads. True: the call was stopped before it wrote anything.
+ * Called by every helper that changes a local file (rules, settings,
+ * reservations), right before the change. Refuses the first change of a call
+ * stopped before it wrote anything. Once it changed something, it may finish:
+ * undoing a reservation is a change too.
  */
-export function stoppedBeforeLocalWrite(): boolean {
+export function assertLocalChangeAllowed(): void {
   const run = storage.getStore();
-  return stopCauseOf(run) !== undefined && run!.writesSent === 0;
+  const cause = stopCauseOf(run);
+  if (cause && !hasWritten(run!)) throw new InvocationStoppedError(cause);
 }
 
-/** A finished change to a local store counts as a write of the call. */
-export function noteLocalWrite(store: string): void {
+export function noteLocalChange(): void {
   const run = storage.getStore();
-  if (!run) return;
-  run.writesSent += 1;
-  run.lastWrite = { method: "local", path: store };
+  if (run) run.localChanges += 1;
+}
+
+export function hasWritten(run: InvocationRun): boolean {
+  return run.writesSent + run.localChanges > 0;
 }
 
 /** A stopped call that ended early for another reason: name what it left undone too. */

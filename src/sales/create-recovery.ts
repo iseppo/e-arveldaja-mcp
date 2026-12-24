@@ -1,9 +1,10 @@
+import { assertLocalChangeAllowed, noteLocalChange } from "../invocation-stop.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import type { CreateSaleInvoiceRequest } from "../types/mutations.js";
 import { parseSaleInvoiceItems, totalWithAbsoluteDiscount, type ApiContext } from "../tools/crud/shared.js";
 import { desandboxAllStrings } from "../external-text-renderer.js";
 import type { SaleInvoice } from "../types/api.js";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync as writeFileSyncRaw } from "node:fs";
 import { join } from "node:path";
 import { getGlobalConfigDir } from "../config.js";
 import { withOwnedFileLock } from "../file-lock.js";
@@ -15,6 +16,13 @@ import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord } from "../plan-store.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { OperationRecoveryContext } from "../operation-outcome.js";
+
+/** A call stopped before its first change leaves the files as they are. */
+const writeFileSync: typeof writeFileSyncRaw = (...args) => {
+  assertLocalChangeAllowed();
+  writeFileSyncRaw(...args);
+  noteLocalChange();
+};
 
 export interface SaleCreateScope {
   readonly connectionFingerprint: string;

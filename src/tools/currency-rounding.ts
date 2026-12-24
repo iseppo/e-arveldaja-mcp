@@ -1001,9 +1001,10 @@ export function registerCurrencyRoundingTools(
         error?: string;
       }> = [];
 
+      let stopped = false;
       if (!dryRun) {
         for (const [index, c] of candidates.entries()) {
-          if (stopBeforeNextItem(candidates.length - index, "invoices")) break;
+          if (stopBeforeNextItem(candidates.length - index, "invoices")) { stopped = true; break; }
           if (c.category === "review") continue;
           if (c.diff_eur === null || c.paid_eur === null || c.liability_account_id === null) continue;
           // Idempotency guard: an FX journal already exists for this invoice.
@@ -1166,7 +1167,7 @@ export function registerCurrencyRoundingTools(
             ...(planHandle !== undefined ? { plan_handle: planHandle } : {}),
             note: dryRun
               ? "Dry run. After the owner approves, re-run with execute=true and this plan_handle (same arguments) to book the fx_difference journals (and, only for invoices in adjust_invoice_rate_invoice_ids, the in-place small_rounding rate fix). For a residual below 0.10 EUR, small_residual_options shows both treatments. Drift before the batch prevents all writes. Later drift stops further writes and reports earlier results in applied. Review items are never auto-applied."
-              : "Applied.",
+              : stopped ? "Stopped before every invoice was handled. applied lists what was done; make a new dry run for the rest." : "Applied.",
           }),
         }],
       };

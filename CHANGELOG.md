@@ -2,13 +2,13 @@
 
 ## [Unreleased]
 
-**Stopping the assistant now really stops the work.** Before, if you cancelled a large import or confirmation, it went on in the background and booked everything that was left. Now the item in progress is finished and no new one is started. If nothing had been written yet, nothing is written. The audit log says what was done and what was not started. Finished bookings are not undone.
+**Stopping the assistant now really stops the work.** Before, if you cancelled a large import or confirmation, it went on in the background and booked everything that was left. Now the item in progress is finished and no new one is started. If nothing had been written yet, nothing is written. The audit log says what was done and what was not started. Finished bookings are not undone. The same goes for changes on your own computer, such as importing rules, changing settings or clearing the audit log.
 
-Details: a cancelled MCP request is honoured before the first write and between the items of `batch_confirm_journals`, `batch_delete_transactions`, receipt batches, classifications, CAMT, LHV, Wise and Lightyear imports, reconciliation, recurring invoices, currency rounding and the year-end close. The new audit action `STOPPED` lists `writes_sent`, `writes_without_answer`, `last_write` and `not_started`. Steps that belong together, such as confirming a transfer and deleting its duplicate, are finished together. `switch_connection` is possible as soon as the item in progress is finished.
+Details: a cancelled MCP request is honoured before the first write and between the items of `batch_confirm_journals`, `batch_delete_transactions`, receipt batches, classifications, CAMT, LHV, Wise and Lightyear imports, reconciliation, recurring invoices, currency rounding and the year-end close. The new audit action `STOPPED` lists `writes_sent`, `writes_without_answer`, `last_write` and `not_started`. Steps that belong together, such as confirming a transfer and deleting its duplicate, are finished together. Setting the missing client on a bank transaction before its confirmation now has its own audit entry. `switch_connection` is possible as soon as the item in progress is finished.
 
 **Closing the program in the middle of a booking no longer leaves you guessing.** The server now waits for the write in progress. If e-arveldaja has not answered by then, the audit log says which write is uncertain, so that you can check it before repeating anything. A forced kill or a power cut still leaves no entry.
 
-Details: on a closed stdin, SIGTERM, SIGINT or SIGHUP no new item is started. An unanswered write is recorded after 1 s, or at once on a signal; a signal ends the process within 10 s, a second one immediately. A closed output pipe no longer ends the process in the middle of a write. A single write sent to a server whose stdin is already closed is refused.
+Details: on a closed stdin, SIGTERM, SIGINT or SIGHUP no new item is started. An unanswered write is recorded after 1 s, or at once on a signal; a signal ends the process within 10 s, a second one immediately. After a closed stdin the process ends within 90 s at the latest. A closed output pipe no longer ends the process in the middle of a write. A single write sent to a server whose stdin is already closed is refused.
 
 ## [0.62.0] - 2026-12-24
 

@@ -4387,7 +4387,7 @@ describe("reconcile_inter_account_transfers", () => {
         transaction_ids: [8402], amount: 100, currency: "USD", amount_eur: 90,
       });
       expect(payload.execution.skipped[0]).toMatchObject(payload.ambiguous_refless[0]);
-      expect(mockedLogAudit).toHaveBeenCalledTimes(1);
+      expect(mockedLogAudit.mock.calls.map(call => call[0].action)).toEqual(["UPDATED", "CONFIRMED"]);
 
       mockedLogAudit.mockClear();
       const control = setupInterAccountTool({

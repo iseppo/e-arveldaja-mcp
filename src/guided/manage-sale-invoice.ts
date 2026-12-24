@@ -21,8 +21,8 @@ import type {
 
 /** A recurring run can end without a copy, for example when it was stopped before the first one. */
 function recurringWroteSomething(result: unknown): boolean {
-  const counts = result as { created?: number; confirmed?: number; errors?: number } | undefined;
-  return counts?.created !== 0 || Boolean(counts.confirmed) || Boolean(counts.errors);
+  const counts = result as { created?: number; confirmed?: number; mutation_may_have_occurred?: boolean } | undefined;
+  return counts?.created !== 0 || Boolean(counts.confirmed) || Boolean(counts.mutation_may_have_occurred);
 }
 
 // GUIDED-SALES FAÇADE. `manage_sale_invoice` absorbs all 11 granular

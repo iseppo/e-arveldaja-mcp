@@ -1,4 +1,4 @@
-import { stoppedBeforeLocalWrite } from "../invocation-stop.js";
+import { assertLocalChangeAllowed } from "../invocation-stop.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -323,9 +323,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
           hint: "Call get_setup_instructions and configure credentials before using mutating session-log tools.",
         }));
       }
-      if (stoppedBeforeLocalWrite()) {
-        return toolError({ error: "The call was stopped; the audit log was left unchanged.", category: "call_stopped", mutation_occurred: false });
-      }
+      assertLocalChangeAllowed();
       const result = clearAuditLog();
       if (!result.cleared) {
         return toolError({

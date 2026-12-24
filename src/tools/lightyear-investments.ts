@@ -87,7 +87,7 @@ import { toolError } from "../tool-error.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "../lightyear/projection-types.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
 import { HttpError } from "../http-client.js";
-import { InvocationStoppedError, noteLocalWrite, stoppedBeforeLocalWrite } from "../invocation-stop.js";
+import { InvocationStoppedError } from "../invocation-stop.js";
 import { CompanySwitchConfirmationRequiredError } from "../connection-safety.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
@@ -812,10 +812,6 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
         return { outcome: "failed", error_code: "usd_pool_source_unbound", mutation_occurred: false };
       }
       if (poolEvent && params.pool) {
-        if (stoppedBeforeLocalWrite()) {
-          createdByIndex.set(index, { status: "failed" });
-          return { outcome: "failed", error_code: "call_stopped", mutation_occurred: false };
-        }
         // Journal-free conversions commit in one step. All other events
         // must reserve a fresh intent before the first external write.
         try {
@@ -832,7 +828,6 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
           return { outcome: "failed", error_code: "usd_pool_intent_write_failed", mutation_occurred: false };
         }
         if (poolEvent.source_evidence) {
-          noteLocalWrite("USD pool");
           createdByIndex.set(index, { status: "recorded" });
           return { outcome: "completed" };
         }
@@ -3381,13 +3376,9 @@ export function registerLightyearTools(
         }
         const { evaluation } = result;
         if (evaluation.kind === "opening" || evaluation.kind === "checkpoint_only") {
-          if (stoppedBeforeLocalWrite()) {
-            return toolError({ error: "The call was stopped; nothing was recorded.", category: "call_stopped", retry: "safe", mutation_occurred: false });
-          }
           try {
             usdPoolStore.upsert([{ ...evaluation.checkpoint, recorded_at: new Date().toISOString() }]);
-            noteLocalWrite("USD pool");
-          } catch {
+            } catch {
             return toolError({ error: "The USD pool store could not be written; nothing was recorded.", category: "internal", retry: "safe", mutation_occurred: false });
           }
           return { content: [{ type: "text", text: toMcpJson(render(result, evaluation.kind === "opening" ? "opening_stored" : "checkpoint_recorded")) }] };

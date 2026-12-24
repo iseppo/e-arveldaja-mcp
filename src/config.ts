@@ -1,3 +1,4 @@
+import { assertLocalChangeAllowed, noteLocalChange } from "./invocation-stop.js";
 import dotenv from "dotenv";
 import { createHash, randomBytes } from "node:crypto";
 import { resolve, win32 } from "path";
@@ -848,6 +849,7 @@ function removeStoredCredentialBlock(
  * primitive as the credential .env writer; the two paths must never diverge.
  */
 export function writePrivateFile(filePath: string, content: string): void {
+  assertLocalChangeAllowed();
   try {
     const info = lstatSync(filePath);
     if (info.isSymbolicLink()) {
@@ -890,6 +892,7 @@ export function writePrivateFile(filePath: string, content: string): void {
     }
     throw error;
   }
+  noteLocalChange();
 }
 
 function writePrivateEnvFile(filePath: string, content: string): void {

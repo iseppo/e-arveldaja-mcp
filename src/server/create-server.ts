@@ -1,4 +1,4 @@
-import { assertInvocationMayWrite, runInvocation, stopCauseOf, type InvocationRun } from "../invocation-stop.js";
+import { assertInvocationMayWrite, hasWritten, runInvocation, stopCauseOf, type InvocationRun } from "../invocation-stop.js";
 import { installShutdownHandlers } from "../shutdown.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -528,7 +528,7 @@ export async function createMcpServer(
       // Do not issue a new review while the edit waits for hidden identity reads.
       const finishEdit = isSaleEdit(toolName, args[0]) ? beginSaleEdit() : undefined;
       try {
-        return await runInvocation({ toolName, mayWrite: trackMutation, signal: extra?.signal }, run => invocationStorage.run(snapshot, async () => {
+        return await runInvocation({ toolName, mayWrite: !isReadOnly, signal: extra?.signal }, run => invocationStorage.run(snapshot, async () => {
           run.record = () => recordStoppedCall(run, snapshot);
           // A year check must neither migrate audit files nor persist an
           // identity mapping or issue a KMKR POST. It reads /invoice_info itself.
@@ -554,10 +554,7 @@ export async function createMcpServer(
           const runInExtra = extra
             ? () => runWithExtra(extra, () => handler(...args))
             : () => handler(...args);
-          const result = await runInExtra().finally(() => {
-            // The client gets no answer to a stopped call.
-            if (stopCauseOf(run) && run.writesSent > 0) run.record?.();
-          });
+          const result = await runInExtra().finally(() => recordStopAtEnd(run));
           // A handler that records per-row errors still gets the stop. The
           // refused call sent no write: its own unconfirmed pending switch
           // refused its first write (or plan consumption) and every request
@@ -642,6 +639,7 @@ export async function createMcpServer(
           : "e-arveldaja answered every write that was sent."),
       details: {
         writes_sent: run.writesSent,
+        ...(run.localChanges > 0 ? { local_changes: run.localChanges } : {}),
         ...(uncertain.length > 0 ? { writes_without_answer: uncertain.join("; ") } : {}),
         ...(run.lastWrite ? { last_write: name(run.lastWrite) } : {}),
         ...(run.notStarted.length > 0 ? { not_started: run.notStarted.join("; ") } : {}),
@@ -649,7 +647,17 @@ export async function createMcpServer(
           ? "Check in e-arveldaja whether the unanswered write was applied before repeating anything."
           : "Check the last write in e-arveldaja if no entry above describes it. Make a new preview for the rest.",
       },
-    }, { ...(connectionName ? { connectionName } : {}), ...(cause === "shutdown" ? { lockTimeoutMs: 300 } : {}) });
+    // A long wait would block the signal handling: the caller tries again instead.
+    }, { ...(connectionName ? { connectionName } : {}), lockTimeoutMs: 300 });
+  }
+
+  /** The client gets no answer to a stopped call. The call stays listed as running until this is written. */
+  async function recordStopAtEnd(run: InvocationRun): Promise<void> {
+    if (!stopCauseOf(run) || !hasWritten(run)) return;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      if (run.record?.() !== false) return;
+      await new Promise(resolve => setTimeout(resolve, 700));
+    }
   }
 
   function companySwitchPayload({ fromIndex, toIndex }: { fromIndex: number; toIndex: number }) {
