@@ -156,6 +156,7 @@ describe("limited VAT month computation", () => {
     const run = (classification?: "counts" | "excluded") => computeLimitedVatMonth("2026-03",
       [input(invoice(3, 20, "2026-03-02", [item(40)]), ex)], new Map(classification ? [[20, classification]] : []), {});
     expect(run()).toMatchObject({ included: [], excluded: [], reviews: [{ code: "limited_vat_supplier_ex_number" }] });
+    expect(JSON.stringify(run().reviews)).toContain("https://ec.europa.eu/taxation_customs/sme-verification");
     expect(run("counts").included).toEqual([expect.objectContaining({ base_eur: 40, vat: 9.6 })]);
     expect(run("excluded").excluded).toEqual([expect.objectContaining({ invoice_id: 3, reason: "owner" })]);
   });

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+**You can now check a supplier's EX number yourself.** When a foreign supplier's VAT number ends with "EX", the assistant gives you the link to the European Commission's check, which shows in which countries the supplier's small-business exemption applies. The check shows today's state, so for an earlier invoice also ask the supplier from which date it applies in Estonia.
+
+Details: https://ec.europa.eu/taxation_customs/sme-verification in the `limited_vat` texts (`limited_vat_supplier_ex_number`, `ex_supplier_note`, mode `guide`) and in the booking note. Calculations do not change.
+
+**The assistant can explain how to get an EX number for your own company.** With it, a small Estonian company can sell in other EU countries without charging their VAT, for example to private persons or at an event held there. The assistant explains who can use it, how to apply in e-MTA and which reports follow. It does not apply for you or track the limits of other countries.
+
+Details: `small_business_abroad_rules` in `earveldaja://tax_rules` (KMS § 19¹).
+
 ## [0.63.0] - 2026-12-24
 
 The Christmas edition. Häid jõule!
