@@ -15,7 +15,7 @@ function setup(rows: any[], details = rows) {
     saleInvoices: { listAll: vi.fn().mockResolvedValue([]), get: vi.fn(), invalidateListCache: vi.fn() },
     purchaseInvoices: { listAll: vi.fn().mockResolvedValue([]), get: vi.fn(), invalidateListCache: vi.fn() },
     journals: { listAll: vi.fn().mockResolvedValue([]), listAllWithPostings: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },
-    clients: { findByName: vi.fn().mockResolvedValue([]) },
+    clients: { findByName: vi.fn().mockResolvedValue([]), listAllCached: vi.fn(async () => []) },
     readonly: {
       getBankAccounts: vi.fn().mockResolvedValue([]),
       getAccountDimensions: vi.fn().mockResolvedValue([]),

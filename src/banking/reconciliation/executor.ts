@@ -105,7 +105,7 @@ import {
   type TransferResolution,
 } from "./inter-account-matcher.js";
 import { bankConfirmationPartial } from "../confirmation-outcome.js";
-import { mayBeStateTreasuryPayment, stateTreasuryClientIds } from "../state-treasury.js";
+import { stateTreasuryClientIds } from "../state-treasury.js";
 import { computeExactMatchProjection, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, verifiedCamtDirection } from "./duplicate-policy.js";
 import {
   checkReceiptLedger,
@@ -1196,17 +1196,11 @@ async function loadExactMatchProjection(
 }
 
 /**
- * The state treasury's clients. An unreadable client list proves none; when a waiting row may be the treasury's, the run
- * then fails like on any other unreadable list, because without its own holds a cut text could be confirmed by reference.
+ * The state treasury's clients. An unreadable client list fails the run like an unreadable invoice list: without the
+ * treasury's own holds a cut text could be confirmed by reference.
  */
 async function loadStateTreasuryClientIds(api: ApiContext, pending: readonly Transaction[]): Promise<ReadonlySet<number>> {
-  if (!pending.some(tx => tx.clients_id != null)) return new Set();
-  try {
-    return stateTreasuryClientIds(await api.clients.listAllCached(120));
-  } catch (error) {
-    if (pending.some(mayBeStateTreasuryPayment)) throw error;
-    return new Set();
-  }
+  return pending.some(tx => tx.clients_id != null) ? stateTreasuryClientIds(await api.clients.listAllCached(120)) : new Set();
 }
 
 /**

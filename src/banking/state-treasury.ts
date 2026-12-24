@@ -40,8 +40,3 @@ export function isStateTreasuryPayment(
   const iban = normalizeIban(storedBankAccountNo(tx));
   return iban !== undefined && STATE_TREASURY_IBANS.includes(iban);
 }
-
-/** The row's name or account points to the treasury. This proves nothing: it only says that the client list must be read. */
-export function mayBeStateTreasuryPayment(tx: Transaction): boolean {
-  return STATE_TREASURY_IBANS.includes(normalizeIban(storedBankAccountNo(tx)) ?? "") || /rahandusminist/iu.test(tx.bank_account_name ?? "");
-}

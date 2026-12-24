@@ -58,7 +58,7 @@ export function wholeNumberAt(read: PaymentText, number: string): [number, numbe
 
 // A date as people write it ("2.03.2026", "24.12.26", "2/3/2026", "2026-12-24"), not glued to a number before or after it.
 const [DAY, MONTH, YEAR] = ["(?:0?[1-9]|[12]\\d|3[01])", "(?:0?[1-9]|1[0-2])", "(?:19|20)\\d{2}"];
-const ORDINARY_DATE = new RegExp(`(?<![\\p{L}\\d./_-])(?:${DAY}\\.${MONTH}\\.${YEAR}|(?:0[1-9]|[12]\\d|3[01])\\.(?:0[1-9]|1[0-2])\\.\\d{2}`
+const ORDINARY_DATE = new RegExp(`(?<![\\p{L}\\d./_-])(?:${DAY}\\.${MONTH}\\.${YEAR}|${DAY}\\.(?:0[1-9]|1[0-2])\\.\\d{2}`
   + `|${DAY}/${MONTH}/${YEAR}|${YEAR}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01]))(?![\\p{L}\\d]|[./_-][\\p{L}\\d])`, "gu");
 
 /**

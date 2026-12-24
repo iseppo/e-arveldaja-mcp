@@ -90,7 +90,7 @@ function setupReconciliationTool(options: {
       getInvoiceInfo: vi.fn().mockResolvedValue({ invoice_company_name: "Test OÜ" }),
     },
     journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn().mockResolvedValue([]) },
-    clients: { findByName: vi.fn().mockResolvedValue([]) },
+    clients: { findByName: vi.fn().mockResolvedValue([]), listAllCached: vi.fn(async () => []) },
   } as any;
   for (const resource of [api.transactions, api.saleInvoices, api.purchaseInvoices]) resource.get = vi.fn(async (id: number) => (await resource.listAll()).find((row: any) => row.id === id));
   registerBankReconciliationTools(server, api, createTestRuntimeSafetyContext(), EXPOSE_GRANULAR);
@@ -115,7 +115,7 @@ function getReconciliationToolOptions(toolName: string): { description?: string;
       getInvoiceInfo: vi.fn(),
     },
     journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn() },
-    clients: { findByName: vi.fn() },
+    clients: { findByName: vi.fn(), listAllCached: vi.fn(async () => []) },
   } as any;
 
   registerBankReconciliationTools(server, api, createTestRuntimeSafetyContext(), EXPOSE_GRANULAR);
@@ -172,6 +172,7 @@ function setupInterAccountTool(options: {
     },
     clients: {
       findByName: vi.fn().mockResolvedValue([{ id: 99, name: options.companyName ?? "Test OÜ" }]),
+      listAllCached: vi.fn(async () => []),
     },
     readonly: {
       getBankAccounts: vi.fn().mockResolvedValue(options.bankAccounts ?? []),
@@ -786,7 +787,7 @@ function createAutoConfirmApi(rawOptions: {
       getInvoiceInfo: vi.fn().mockResolvedValue({ invoice_company_name: "Test OÜ" }),
     },
     journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn().mockResolvedValue([]) },
-    clients: { findByName: vi.fn().mockResolvedValue([]) },
+    clients: { findByName: vi.fn().mockResolvedValue([]), listAllCached: vi.fn(async () => []) },
   } as any;
   for (const resource of [api.saleInvoices, api.purchaseInvoices]) resource.get = vi.fn(async (id: number) => (await resource.listAll()).find((row: any) => row.id === id));
   const clientUpdates = new Map<number, number>();
@@ -1385,12 +1386,6 @@ describe("bank_reconciliation plan binding", () => {
       api.clients.listAllCached.mockRejectedValue(new Error("client list unavailable"));
       await expect(handler({})).rejects.toThrow("client list unavailable");
     });
-
-    it("still runs without the client list when no waiting row may be the treasury's", async () => {
-      const { handler, api } = setup({ bank_account_name: "Näidis OÜ" });
-      api.clients.listAllCached.mockRejectedValue(new Error("client list unavailable"));
-      expect(parseToolPayload<ReconExactMatchPayload>((await handler({})).content[0]!.text).results).toEqual([]);
-    });
   });
 
   // Banks and payers write "1024/2" as "1024 2": the text may name the longer number.
@@ -1432,7 +1427,7 @@ describe("bank_reconciliation plan binding", () => {
       });
 
       it.each(["Arve 1024", "Arve 1024 24.12.2026", "Arve 1024 leping 2", "ARVE 1024 viitenumber 2",
-        "Arve 1024, 2.03.2026", "Arve 1024 2.3.2026", "Arve 1024 2/3/2026"])(
+        "Arve 1024, 2.03.2026", "Arve 1024, 2.03.26", "Arve 1024 2.3.2026", "Arve 1024 2/3/2026"])(
         "still confirms %s while 1024/2 is open", async description => {
           expect((await dryRun(kind, description, [inv(10, "1024"), inv(11, "1024/2")])).confirmed).toEqual([[10, "payment_text_invoice_number"]]);
         });

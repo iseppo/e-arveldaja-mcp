@@ -54,7 +54,7 @@ function setup(rows: Transaction[], journals: Journal[] = []) {
       get: vi.fn(async (id: number) => journals.find(journal => journal.id === id)),
       invalidateListCache: vi.fn(),
     },
-    clients: { findByName: vi.fn().mockResolvedValue([]) },
+    clients: { findByName: vi.fn().mockResolvedValue([]), listAllCached: vi.fn(async () => []) },
     readonly: {
       getBankAccounts: vi.fn(async () => [
         { id: 1, account_name_est: "LHV", account_no: LHV_IBAN, iban_code: LHV_IBAN, accounts_dimensions_id: LHV },
