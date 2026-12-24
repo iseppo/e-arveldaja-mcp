@@ -88,8 +88,8 @@ export interface ExactConfirmDescriptor {
    * "set_missing": the transaction carries no client, so the invoice's is
    * copied onto it before registering. "unchanged": it already carries the
    * invoice's client. "reassign": the proven state treasury paid (or was paid)
-   * for another state body, so the confirm moves the transaction to the
-   * invoice's client. Any other DIFFERING payer is never auto-confirmed — it
+   * for another state body, so the confirm itself moves the transaction (with
+   * or without a client) to the invoice's client and undoes it on a refusal. Any other DIFFERING payer is never auto-confirmed — it
    * leaves `confirms` entirely and becomes a ThirdPartyPayerReview, because
    * journal.clients_id is copied from the transaction and would file the
    * receivable/payable leg in the payer's sub-ledger. */

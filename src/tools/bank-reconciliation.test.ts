@@ -11,6 +11,7 @@ import type {
 } from "../banking/reconciliation/presenter.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { LinkedInvoiceClientsAmbiguousError, TransactionsApi } from "../api/transactions.api.js";
+import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { toolMetadataText } from "../__fixtures__/tool-metadata.js";
 import { buildCamtDescriptionWithMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { getComparableBaseInvoiceAmount } from "../banking/reconciliation/invoice-index.js";
@@ -1301,9 +1302,9 @@ describe("bank_reconciliation plan binding", () => {
   });
 
   describe("a state treasury payment for another body's invoice", () => {
-    const setup = () => {
+    const setup = (row: Partial<Transaction> = {}) => {
       let tx: Transaction = { id: 1, status: "PROJECT", is_deleted: false, type: "D", amount: 610, date: "2026-03-10", clients_id: 700, cl_currencies_id: "EUR",
-        accounts_dimensions_id: 9, bank_account_name: "RAHANDUSMINISTEERIUM", description: "RKID:12345678901234567890 NÄIDISMIN 2026 15 02.03.2026" };
+        accounts_dimensions_id: 9, bank_account_name: "RAHANDUSMINISTEERIUM", description: "RKID:12345678901234567890 NÄIDISMIN 2026 15 02.03.2026", ...row };
       const invoice = { id: 501, status: "CONFIRMED", payment_status: "NOT_PAID", number: "2026_15", create_date: "2026-03-02", clients_id: 801, client_name: "Näidisamet", gross_price: 610, cl_currencies_id: "EUR" };
       const { handler, api } = setupAutoConfirmTool({ transactions: [tx], sales: [invoice] });
       api.clients.listAllCached = vi.fn().mockResolvedValue([{ id: 700, code: "70000272", name: "Rahandusministeerium" }, { id: 801, code: "70009999", name: "Näidisamet" }]);
@@ -1354,6 +1355,20 @@ describe("bank_reconciliation plan binding", () => {
       expect(res.results[0]!.status).toBe("failed");
       expect(patches.map(([path]) => path)).toEqual(["/transactions/1", "/transactions/1/register", "/transactions/1"]);
       expect(current()).toMatchObject({ status: "PROJECT", clients_id: 700 });
+    });
+
+    // An LHV MCP row has no client; the treasury's IBAN is in its signed marker.
+    it.each([["confirmed", false], ["failed", true]] as const)("a row without a client ends %s and keeps no new client after a refusal", async (status, refuse) => {
+      const signed = withSignedCamtMarker({ type: "D", amount: 610, date: "2026-03-10", cl_currencies_id: "EUR", clients_id: null,
+        bank_account_name: "RAHANDUSMINISTEERIUM", bank_account_no: "EE932200221023778606", description: "RKID NÄIDISMIN 2026 15 02.03.2026" }, "CRDT");
+      const { handler, http, patches, current } = setup({ ...signed, bank_account_no: null } as Partial<Transaction>);
+      const handle = await issueAutoConfirmPlanHandle(handler, {});
+      http.refuse = refuse;
+      const res = parseToolPayload<ReconExactMatchPayload>((await handler({ execute: true, plan_handle: handle })).content[0]!.text);
+      expect(res.results[0]!.status).toBe(status);
+      expect(patches[0]).toEqual(["/transactions/1", { clients_id: 801 }]);
+      expect(patches).toHaveLength(refuse ? 3 : 2);
+      expect(current()).toMatchObject(refuse ? { status: "PROJECT", clients_id: null } : { status: "CONFIRMED", clients_id: 801 });
     });
 
     it("refuses the approved plan when the payer is no longer the proven treasury", async () => {

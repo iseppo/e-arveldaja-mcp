@@ -836,7 +836,8 @@ export function computeExactMatchProjection(
 
     const voidedNote = voidedNamedInvoiceNote(match, namedNumbers, readingPool);
     if (voidedNote !== undefined) paymentTextNotes.push({ transaction_id: tx.id!, message: voidedNote });
-    const clientResolution: ExactConfirmClientResolution = reassign ? "reassign" : clientsId == null ? "set_missing" : "unchanged";
+    // A treasury row without a client goes the same way, so a refused registration takes the client off again.
+    const clientResolution: ExactConfirmClientResolution = reassign || (treasuryInvoice !== undefined && clientsId == null) ? "reassign" : clientsId == null ? "set_missing" : "unchanged";
     confirms.push({
       transactionMaterial: snapshotBankTransaction(tx),
       invoiceMaterial: invoice ? snapshotLinkedInvoice(match.type === "sale_invoice" ? "sale_invoices" : "purchase_invoices", invoice) : undefined,

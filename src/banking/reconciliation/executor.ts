@@ -974,9 +974,9 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
           await api.transactions.confirm(
             descriptor.transactionId,
             distributions,
-            { autoFixClientsId: false,
+            { autoFixClientsId: descriptor.clientResolution === "reassign" && descriptor.clientsId === null,
               // The proven state treasury: moved to the invoice's client by the confirm itself, which restores it when RIK refuses.
-              ...(descriptor.clientResolution === "reassign" && descriptor.clientsId !== null && descriptor.invoiceClientsId !== null
+              ...(descriptor.clientResolution === "reassign" && descriptor.invoiceClientsId !== null
                 ? { reassignClientToInvoice: true, approvedClientTransition: { from: descriptor.clientsId, to: descriptor.invoiceClientsId } } : {}),
               ...(fx ? { fxDifferenceAccountsId: fx.accountsId } : {}),
               expectedTransaction: descriptor.transactionMaterial && {...descriptor.transactionMaterial, clients_id: clientWritten ? descriptor.invoiceClientsId : descriptor.clientsId},

@@ -1,7 +1,9 @@
 import type { PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
-import { stripCamtDescriptionMetadata } from "../../camt/duplicate-identity.js";
+import { storedBankAccountNo, stripCamtDescriptionMetadata } from "../../camt/duplicate-identity.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { textCarriesStrongReference } from "../../journal-reference-scan.js";
+import { journalReferenceKey, journalReferenceStrength, textCarriesStrongReference } from "../../journal-reference-scan.js";
+import { normalizeIban } from "../../resolution/bank-account-resolution.js";
+import { STATE_TREASURY_IBANS } from "../state-treasury.js";
 import {
   describeInvoiceState, invoiceLabel, isSaleCreditNoteOrUnknownType, namedInvoicePoolEntries, saleInvoiceNumber, splitPaymentOf, stateOf,
   type NamedInvoicePoolEntry,
@@ -87,6 +89,15 @@ function isWrittenWhole(read: PaymentText, [first, last]: [number, number], numb
 
 const eur = (amount: number | null | undefined) => `${(amount ?? 0).toFixed(2)} EUR`;
 const cents = (amount: number | null | undefined) => Math.round((amount ?? Number.NaN) * 100);
+const withoutSpaces = (reference: string | null | undefined) => (reference ?? "").replace(/\s+/g, "");
+
+/** The invoice asks to be paid to an account that is not the treasury's and with another reference than the payment carries. */
+function accountAndReferenceDiffer(tx: Transaction, inv: PurchaseInvoice): boolean {
+  const account = normalizeIban(inv.bank_account_no);
+  const [paid, asked] = [withoutSpaces(tx.ref_number), withoutSpaces(inv.bank_ref_number)];
+  return account !== undefined && !STATE_TREASURY_IBANS.includes(account) && account !== normalizeIban(storedBankAccountNo(tx))
+    && paid !== "" && asked !== "" && paid !== asked;
+}
 const printedDate = (date: string | null | undefined) => date ? date.slice(0, 10).split("-").reverse().join(".") : undefined;
 
 /**
@@ -147,6 +158,9 @@ export function readStateTreasuryPayment(
     if (!labelled && !ownForm) return hold(`the payment text has the number of ${label(hit)}, but neither the treasury's RKID code nor the word „arve” shows that it is an invoice number`, false);
   } else if (!labelled && !ownForm && !textCarriesStrongReference(read.visible, number)) {
     return hold(`the payment text has the number of ${label(hit)}, but nothing shows that it is an invoice number`, false);
+  } else if (journalReferenceStrength(journalReferenceKey(number)) !== "strong" && accountAndReferenceDiffer(tx, inv as PurchaseInvoice)) {
+    // Many suppliers have an invoice 15; a long number identifies it although the treasury uses its own account and reference.
+    return hold(`the number of ${label(hit)} is too short to identify it when both the bank account and the reference on the invoice differ from the payment's; check who was paid`);
   }
 
   const entry = (type === "sale_invoice" ? namedInvoicePoolEntries([inv as SaleInvoice], []) : namedInvoicePoolEntries([], [inv as PurchaseInvoice]))[0]!;

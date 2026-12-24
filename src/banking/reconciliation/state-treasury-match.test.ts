@@ -100,7 +100,7 @@ describe("a state treasury payment naming one invoice", () => {
     const stored = { ...row({ clients_id: null, bank_account_no: IBAN } as Partial<Transaction>), bank_account_no: null } as Transaction;
     const projection = project([stored], [sale()], [], { ids: new Set() });
     expect(projection.confirms).toEqual([expect.objectContaining({
-      clientResolution: "set_missing", needsClientUpdate: true, autoConfirmRule: "state_treasury_invoice_number",
+      clientResolution: "reassign", needsClientUpdate: false, autoConfirmRule: "state_treasury_invoice_number",
       clientReassignment: expect.objectContaining({ from: null, to: BODY }),
     })]);
     // The same IBAN in a marker that does not verify proves nothing.
@@ -196,6 +196,19 @@ describe("a state treasury payment kept in review", () => {
 
   it("when an outgoing text gives another date than the invoice", () => {
     expectHeld(project([outgoing({ description: "Arve nr. 90400222, 02.03.2024" })], [], [purchase()]), /02\.03\.2024.*02\.03\.2026/);
+  });
+
+  // Review 2026-12-24, 5: every supplier has an invoice 15.
+  it("when a short number is carried by an invoice with another account and another reference", () => {
+    const short = (tx: Partial<Transaction> = {}, inv: Partial<PurchaseInvoice> = {}) =>
+      project([outgoing({ description: "Arve 15", ...tx })], [], [purchase({ number: "15", bank_ref_number: "77", ...inv })]);
+    expectHeld(short(), /short.*bank account.*reference/);
+    expect(short({}, { bank_account_no: IBAN }).confirms).toHaveLength(1);
+    expect(short({}, { bank_account_no: null }).confirms).toHaveLength(1);
+    expect(short({}, { bank_ref_number: "28 0000 0001" }).confirms).toHaveLength(1);
+    expect(short({ ref_number: null }).confirms).toHaveLength(1);
+    expect(short({ description: "Arve 90015" }, { number: "90015" }).confirms).toEqual([]);
+    expect(short({ description: "Arve 900015" }, { number: "900015" }).confirms).toHaveLength(1);
   });
 
   // Review 2026-12-24, 3.
