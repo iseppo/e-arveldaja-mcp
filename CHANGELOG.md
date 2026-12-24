@@ -10,6 +10,10 @@ Details: https://ec.europa.eu/taxation_customs/sme-verification in the `limited_
 
 Details: `small_business_abroad_rules` in `earveldaja://tax_rules` (KMS § 19¹).
 
+**Error messages now name the right place in the e-arveldaja menu.** When access is refused, the message leads you to the page where you can allow your IP address, and mentions `0.0.0.0/0` for an address that changes often, with a security note. Messages about an inactive account name the right page too.
+
+Details: Seadistused → Üldised seadistused → e-arveldaja API juurdepääsuload; Seadistused → Kontoplaani seadistamine (menu checked 2026-12-24).
+
 ## [0.63.0] - 2026-12-24
 
 The Christmas edition. Häid jõule!

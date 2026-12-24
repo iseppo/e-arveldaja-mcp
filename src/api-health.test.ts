@@ -58,7 +58,8 @@ describe("failure advice comes from the failing request alone", () => {
 
     expect(error.status).toBe(401);
     expect(error.message).toContain("Troubleshooting 401 Unauthorized");
-    expect(error.message).toContain("Lubatud IP-aadressid");
+    expect(error.message).toContain("Seadistused → Üldised seadistused → e-arveldaja API juurdepääsuload → Muuda → Lubatud IP aadressid");
+    expect(error.message).toContain("0.0.0.0/0");
     expect(error.message).toContain("Is this computer's clock correct?");
     expect(error.message).toContain(BLOCK_ADVICE);
     expect(error.message).not.toMatch(/server is responding|health check/);

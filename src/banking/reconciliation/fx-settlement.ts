@@ -123,8 +123,8 @@ export function fxLineDistributionAmount(plan: { difference: number; direction: 
  */
 export function fxAccountProblem(accounts: readonly Account[], accountId: number): string | undefined {
   const account = accounts.find(candidate => candidate.id === accountId);
-  if (!account) return `FX account ${accountId} is not in the chart of accounts. Activate "Kasum/kahjum valuutakursi muutustest" (8500) in e-arveldaja: Seaded → Kontoplaan.`;
-  if (account.is_valid === false || account.is_disabled === true) return `FX account ${accountId} (${account.name_est}) is inactive. Activate it in e-arveldaja: Seaded → Kontoplaan.`;
+  if (!account) return `FX account ${accountId} is not in the chart of accounts. Activate "Kasum/kahjum valuutakursi muutustest" (8500) in e-arveldaja: Seadistused → Kontoplaani seadistamine.`;
+  if (account.is_valid === false || account.is_disabled === true) return `FX account ${accountId} (${account.name_est}) is inactive. Activate it in e-arveldaja: Seadistused → Kontoplaani seadistamine.`;
   if (account.account_type_est === "Omakapital") return `FX account ${accountId} (${account.name_est}) is an equity account; an exchange difference is never booked there.`;
   if (account.allows_dimensions === true) return `FX account ${accountId} (${account.name_est}) has dimensions (sub-accounts); none is chosen automatically.`;
   const bindable = account.transaction_out_bindable === true ||

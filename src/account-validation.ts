@@ -34,7 +34,7 @@ export function validateAccounts(
     if (!account) {
       errors.push(
         `${target.label} ${target.id} not found in chart of accounts. ` +
-        `Activate it in e-arveldaja: Seaded → Kontoplaan → find account ${target.id} and enable it.`
+        `Activate it in e-arveldaja: Seadistused → Kontoplaani seadistamine → find account ${target.id} and enable it.`
       );
       continue;
     }
@@ -42,7 +42,7 @@ export function validateAccounts(
     if (account.is_valid === false) {
       errors.push(
         `${target.label} ${target.id} (${account.name_est}) is inactive. ` +
-        `Activate it in e-arveldaja: Seaded → Kontoplaan → ${account.name_est} → mark as active.`
+        `Activate it in e-arveldaja: Seadistused → Kontoplaani seadistamine → ${account.name_est} → mark as active.`
       );
     }
     if (target.rejectEquity === true && account.account_type_est === "Omakapital") {

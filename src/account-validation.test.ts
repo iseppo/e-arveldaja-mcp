@@ -46,7 +46,7 @@ describe("validateAccounts", () => {
 
   it("error message for missing account contains activation guidance", () => {
     const errors = validateAccounts([], [{ id: 1234, label: "Kulu konto" }]);
-    expect(errors[0]).toMatch(/Seaded.*Kontoplaan/);
+    expect(errors[0]).toMatch(/Seadistused → Kontoplaani seadistamine/);
     expect(errors[0]).toMatch(/1234/);
   });
 

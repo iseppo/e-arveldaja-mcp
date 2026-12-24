@@ -158,8 +158,9 @@ const UNAUTHORIZED_TROUBLESHOOTING =
   `a key that has expired, was replaced by a new one, or belongs to another company is refused.\n` +
   `  2. Is this machine's public IP address allowed in e-arveldaja API settings?\n` +
   `     Find the current public IP locally (for example, open https://api.ipify.org in your browser) ` +
-  `and add it to: e-arveldaja → Seaded → API võtmed → Lubatud IP-aadressid\n` +
+  `and add it to: e-arveldaja → Seadistused → Üldised seadistused → e-arveldaja API juurdepääsuload → Muuda → Lubatud IP aadressid\n` +
   `     Multiple IP addresses can be added, separated by ;\n` +
+  `     If the address changes often, 0.0.0.0/0 allows any address. This is less secure: the API key alone then gives access.\n` +
   `  3. Is this computer's clock correct? Requests are signed with the current time, so a wrong clock is refused.`;
 
 /** Added to every 401: the failing request alone cannot tell a stale key from a server- or IP-side block. */
