@@ -163,7 +163,7 @@ describe("non-calendar financial year helpers (B2.1)", () => {
     expect(ids([closed, native(2, "2024-06-30", "Lõpetamine")])).toEqual([]);
     expect(ids([closed, native(2, "2026-06-30", "Lõpetamine")])).toEqual([2]);
     expect(ids([titled("Tulemus (periood: 2025)")])).toEqual([2]);
-    for (const title of ["Tulemus (periood 01.07.2024-30.06.2025)", "Tulemus (periood : 01.07.2024-30.06.2025)"]) expect(ids([titled(title)])).toEqual([2]);
+    for (const title of ["Tulemus (periood 01.07.2024-30.06.2025)", "Tulemus (periood : 01.07.2024-30.06.2025)", "Tulemus (aruandeperiood: 1.07.2024-30.06.2025)"]) expect(ids([titled(title)])).toEqual([2]);
     expect(ids([titled("Aruandeaasta 2025 tulemuse kandmine eelmiste perioodide jaotamata kasumisse")])).toEqual([]);
     expect(ids([titled("Tulemus"), { ...native(3, "2025-06-30", "Lõpetamine"), registered: false }])).toEqual([]);
   });

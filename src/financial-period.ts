@@ -167,7 +167,7 @@ export function unreadableCloses(journals: Journal[], accounts: FinancialPeriodA
   const readable = nativeClosePeriods(journals, accounts);
   const last = readable.map((period) => period.to).sort().at(-1) ?? "";
   return journals.filter((journal) => isPostedClose(journal, accounts) && !readable.some((period) => period.journal_id === journal.id) &&
-    (journal.operation_type === "YEAR_CLOSING" || /\bperiood\b/iu.test(journal.title ?? "")) && (journal.effective_date ?? "") > last);
+    (journal.operation_type === "YEAR_CLOSING" || /periood\b/iu.test(journal.title ?? "")) && (journal.effective_date ?? "") > last);
 }
 
 /**
