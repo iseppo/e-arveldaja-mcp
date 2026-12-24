@@ -1,3 +1,4 @@
+import { stopBeforeNextItem } from "../invocation-stop.js";
 import { WISE_LANE_B_GAP_DAYS, WISE_MANUAL_LOOKALIKE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import {
   firstSpaceToken,
@@ -1895,7 +1896,16 @@ async function runWiseImport(
           ? { currency_rate: command.fx.rate, currency_rate_date: command.fx.rate_date, eur_amount: command.fx.eur_amount }
           : {}),
       });
-      for (const command of commands) {
+      let stopped = false;
+      for (const [commandIndex, command] of commands.entries()) {
+      // Only new Wise rows are held back: the steps of a row already created are still finished.
+      if (!command.depends_on) {
+        stopped ||= stopBeforeNextItem(commands.slice(commandIndex).filter(rest => !rest.depends_on).length, "Wise rows");
+        if (stopped) {
+          skipped.push({ wise_id: command.wise_id, reason: "Not attempted: the call was stopped", kind: "error" });
+          continue;
+        }
+      }
       if (command.depends_on && !successfulCommands.has(command.depends_on)) {
         skipped.push({
           wise_id: command.wise_id,

@@ -69,6 +69,8 @@ export const AUDIT_ACTIONS = [
   "SENT",
   "DELETE_FAILED",
   "CONNECTION_SWITCH_INTERRUPTED",
+  // A cancelled call, or one cut short by the server closing, that had written something
+  "STOPPED",
   "MUTATION_INDETERMINATE",
   // Tombstone written by clear_session_log
   "LOG_CLEARED",
@@ -465,8 +467,8 @@ function getLang(): Lang {
 }
 
 const ACTION_LABELS: Record<Lang, Record<string, string>> = {
-  et: { EXPORTED: "Eksporditud", RECOVERY_ADOPTED: "Taastamisel seostatud", RECOVERY_RELEASED: "Taastamise ootel olek lõpetatud", CREATED: "Loodud", UPDATED: "Muudetud", DELETED: "Kustutatud", DEACTIVATED: "Deaktiveeritud", REACTIVATED: "Taasaktiveeritud", CONFIRMED: "Kinnitatud", INVALIDATED: "Tühistatud", UPLOADED: "Üles laetud", IMPORTED: "Imporditud", SENT: "Saadetud", DELETE_FAILED: "Kustutamine ebaõnnestus", CONNECTION_SWITCH_INTERRUPTED: "Ühenduse vahetus katkestatud", MUTATION_INDETERMINATE: "Mutatsiooni tulemus määramatu", LOG_CLEARED: "Logi tühjendatud" },
-  en: { EXPORTED: "Exported", RECOVERY_ADOPTED: "Recovery adopted", RECOVERY_RELEASED: "Recovery released", CREATED: "Created", UPDATED: "Updated", DELETED: "Deleted", DEACTIVATED: "Deactivated", REACTIVATED: "Reactivated", CONFIRMED: "Confirmed", INVALIDATED: "Invalidated", UPLOADED: "Uploaded", IMPORTED: "Imported", SENT: "Sent", DELETE_FAILED: "Delete failed", CONNECTION_SWITCH_INTERRUPTED: "Connection switch interrupted", MUTATION_INDETERMINATE: "Mutation outcome indeterminate", LOG_CLEARED: "Log cleared" },
+  et: { EXPORTED: "Eksporditud", RECOVERY_ADOPTED: "Taastamisel seostatud", RECOVERY_RELEASED: "Taastamise ootel olek lõpetatud", CREATED: "Loodud", UPDATED: "Muudetud", DELETED: "Kustutatud", DEACTIVATED: "Deaktiveeritud", REACTIVATED: "Taasaktiveeritud", CONFIRMED: "Kinnitatud", INVALIDATED: "Tühistatud", UPLOADED: "Üles laetud", IMPORTED: "Imporditud", SENT: "Saadetud", DELETE_FAILED: "Kustutamine ebaõnnestus", CONNECTION_SWITCH_INTERRUPTED: "Ühenduse vahetus katkestatud", STOPPED: "Katkestatud", MUTATION_INDETERMINATE: "Mutatsiooni tulemus määramatu", LOG_CLEARED: "Logi tühjendatud" },
+  en: { EXPORTED: "Exported", RECOVERY_ADOPTED: "Recovery adopted", RECOVERY_RELEASED: "Recovery released", CREATED: "Created", UPDATED: "Updated", DELETED: "Deleted", DEACTIVATED: "Deactivated", REACTIVATED: "Reactivated", CONFIRMED: "Confirmed", INVALIDATED: "Invalidated", UPLOADED: "Uploaded", IMPORTED: "Imported", SENT: "Sent", DELETE_FAILED: "Delete failed", CONNECTION_SWITCH_INTERRUPTED: "Connection switch interrupted", STOPPED: "Stopped", MUTATION_INDETERMINATE: "Mutation outcome indeterminate", LOG_CLEARED: "Log cleared" },
 };
 
 const ENTITY_LABELS: Record<Lang, Record<string, string>> = {

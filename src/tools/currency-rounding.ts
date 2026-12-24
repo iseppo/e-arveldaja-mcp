@@ -1,3 +1,4 @@
+import { stopBeforeNextItem } from "../invocation-stop.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -1001,7 +1002,8 @@ export function registerCurrencyRoundingTools(
       }> = [];
 
       if (!dryRun) {
-        for (const c of candidates) {
+        for (const [index, c] of candidates.entries()) {
+          if (stopBeforeNextItem(candidates.length - index, "invoices")) break;
           if (c.category === "review") continue;
           if (c.diff_eur === null || c.paid_eur === null || c.liability_account_id === null) continue;
           // Idempotency guard: an FX journal already exists for this invoice.

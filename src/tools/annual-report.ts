@@ -1,3 +1,4 @@
+import { stopBeforeNextItem } from "../invocation-stop.js";
 import { eurosWithinTolerance } from "../money-cents.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -2282,6 +2283,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         // generic error that hides the committed drafts.
         const created = [];
         for (const [proposalIndex, proposal] of executableProposals.entries()) {
+          if (stopBeforeNextItem(executableProposals.length - proposalIndex, "closing journals")) break;
           let result;
           try {
             result = await api.journals.create({

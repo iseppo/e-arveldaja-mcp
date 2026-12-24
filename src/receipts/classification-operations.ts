@@ -1,3 +1,4 @@
+import { stopBeforeNextItem } from "../invocation-stop.js";
 import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import { retainedEarningsAccounts, shareCapitalAccountsTouched } from "../equity-journal-guard.js";
 import { AccountingRulesInvalidError } from "../accounting-rules.js";
@@ -1051,7 +1052,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     const reviewReasons: NonNullable<ApplyClassificationGroupResult["review_reasons"]> = [];
     const failures: NonNullable<ApplyClassificationGroupResult["direct_partials"]> = [];
     let previewCount = 0;
-    for (const transaction of freshTransactions) {
+    for (const [position, transaction] of freshTransactions.entries()) {
+      if (!dryRun && stopBeforeNextItem(freshTransactions.length - position, "payments of the current group")) break;
       const id = transaction.id!;
       const approvedSnapshot = snapshotBankTransaction(transaction);
       const direction = approvedSnapshot.trusted_direction;
@@ -1657,6 +1659,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     for (let index = 0; index < groups.length; index++) {
       const group = groups[index]!;
       await reportProgress(index, groups.length);
+      if (!dryRun && stopBeforeNextItem(groups.length - index, "groups")) break;
       const notes: string[] = [];
       const transactionIds = group.transactions.map(transaction => transaction.id).filter((id): id is number => id !== undefined);
       const createdInvoiceIds: number[] = [];
@@ -1745,7 +1748,8 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           continue;
         }
 
-        for (const transaction of freshTransactions) {
+        for (const [position, transaction] of freshTransactions.entries()) {
+          if (!dryRun && stopBeforeNextItem(freshTransactions.length - position, "payments of the current group")) break;
           // A classification group may still carry an incoming row (refund,
           // chargeback) — never book it as a purchase invoice and confirm it.
           // Only a checksum-verified marker proves the direction (a flipped dir=).

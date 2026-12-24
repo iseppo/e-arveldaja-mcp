@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+**Stopping the assistant now really stops the work.** Before, if you cancelled a large import or confirmation, it went on in the background and booked everything that was left. Now the item in progress is finished and no new one is started. If nothing had been written yet, nothing is written. The audit log says what was done and what was not started. Finished bookings are not undone.
+
+Details: a cancelled MCP request is honoured before the first write and between the items of `batch_confirm_journals`, receipt batches, classifications, CAMT, LHV, Wise and Lightyear imports, reconciliation, recurring invoices, currency rounding and the year-end close. The new audit action `STOPPED` lists `writes_sent`, `writes_without_answer` and `not_started`. `switch_connection` is possible as soon as the item in progress is finished.
+
+**Closing the program in the middle of a booking no longer leaves you guessing.** The server now waits for the write in progress. If e-arveldaja has not answered by then, the audit log says which write is uncertain, so that you can check it before repeating anything. A forced kill or a power cut still leaves no entry.
+
+Details: on a closed stdin, SIGTERM, SIGINT or SIGHUP no new item is started. An unanswered write is recorded after 1 s, or at once on a signal; a signal ends the process within 10 s, a second one immediately. A closed output pipe no longer ends the process in the middle of a write. A single write sent to a server whose stdin is already closed is refused.
+
 ## [0.62.0] - 2026-12-24
 
 **You can check the year’s books before you close them.** You get up to ten questions at a time, a list of what could not be checked and a count of the questions left. The check changes nothing. Review each correction separately.

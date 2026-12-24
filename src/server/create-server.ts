@@ -1,3 +1,5 @@
+import { assertInvocationMayWrite, runInvocation, stopCauseOf, type InvocationRun } from "../invocation-stop.js";
+import { installShutdownHandlers } from "../shutdown.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -342,6 +344,7 @@ export async function createMcpServer(
       assertSnapshotCurrent(connectionState, snapshot);
     }
     assertWriteAllowedAfterSwitch(connectionState, snapshot, method);
+    assertInvocationMayWrite(method);
   };
   const onWriteSucceeded = (method: string, status: number | undefined) =>
     recordWriteSucceededAfterSwitch(connectionState, invocationStorage.getStore(), method, status);
@@ -525,7 +528,8 @@ export async function createMcpServer(
       // Do not issue a new review while the edit waits for hidden identity reads.
       const finishEdit = isSaleEdit(toolName, args[0]) ? beginSaleEdit() : undefined;
       try {
-        return await invocationStorage.run(snapshot, async () => {
+        return await runInvocation({ toolName, mayWrite: trackMutation, signal: extra?.signal }, run => invocationStorage.run(snapshot, async () => {
+          run.record = () => recordStoppedCall(run, snapshot);
           // A year check must neither migrate audit files nor persist an
           // identity mapping or issue a KMKR POST. It reads /invoice_info itself.
           const yearCheck = toolName === "run_accounting_report" && isRecord(args[0]) && args[0].report === "year_check";
@@ -550,7 +554,10 @@ export async function createMcpServer(
           const runInExtra = extra
             ? () => runWithExtra(extra, () => handler(...args))
             : () => handler(...args);
-          const result = await runInExtra();
+          const result = await runInExtra().finally(() => {
+            // The client gets no answer to a stopped call.
+            if (stopCauseOf(run) && run.writesSent > 0) run.record?.();
+          });
           // A handler that records per-row errors still gets the stop. The
           // refused call sent no write: its own unconfirmed pending switch
           // refused its first write (or plan consumption) and every request
@@ -560,7 +567,7 @@ export async function createMcpServer(
           return snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
             ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0], snapshot.issuedPlanHandle === true)
             : result;
-        });
+        }));
       } catch (error) {
         if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
         // When a mutation is interrupted by a connection switch, leave a
@@ -617,6 +624,29 @@ export async function createMcpServer(
         }
       }
     }) as unknown as T;
+  }
+
+  /** What a stopped call wrote and left undone, for the owner to find in the audit log. */
+  function recordStoppedCall(run: InvocationRun, snapshot: ConnectionSnapshot): void {
+    const connectionName = connectionNames[snapshot.index];
+    const unanswered = [...run.openWrites].map(write => `${write.method} ${write.path}`);
+    logAudit({
+      tool: run.toolName,
+      action: "STOPPED",
+      entity_type: "tool_execution",
+      summary: `"${run.toolName}" was stopped because ${stopCauseOf(run) === "cancelled" ? "the call was cancelled" : "the server was closing"}. ` +
+        (unanswered.length > 0
+          ? "e-arveldaja had not answered the last write yet, so it may or may not have been applied."
+          : "The item in progress was finished."),
+      details: {
+        writes_sent: run.writesSent,
+        ...(unanswered.length > 0 ? { writes_without_answer: unanswered.join("; ") } : {}),
+        ...(run.notStarted.length > 0 ? { not_started: run.notStarted.join("; ") } : {}),
+        next_action: unanswered.length > 0
+          ? "Check in e-arveldaja whether the unanswered write was applied before repeating anything."
+          : "The entries above show what was written. Make a new preview for the rest.",
+      },
+    }, connectionName ? { connectionName } : undefined);
   }
 
   function companySwitchPayload({ fromIndex, toIndex }: { fromIndex: number; toIndex: number }) {
@@ -713,6 +743,7 @@ export async function createMcpServer(
   }
 
   // Start server
+  installShutdownHandlers();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 
