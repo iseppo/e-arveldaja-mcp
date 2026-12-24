@@ -334,7 +334,8 @@ function ruleCandidate(
 
 /**
  * The invoice a state treasury payment settles, or why it stays in review. A hold does not block the other rules when
- * the treasury has an unpaid invoice of its own for the same amount: that one is matched like any other client's.
+ * the treasury has an unpaid invoice of its own for the same amount: that one is matched like any other client's. A
+ * text that may have lost its end blocks them always.
  */
 function stateTreasuryReading(
   tx: Transaction, sales: readonly SaleInvoice[], purchases: readonly PurchaseInvoice[],
@@ -344,9 +345,9 @@ function stateTreasuryReading(
     && !isInvalidatedPurchaseInvoice(inv) && inv.payment_status !== "PAID" && sameAmountToTheCent(tx.amount, inv.gross_price ?? Number.NaN);
   const blocks = !(sales.some(isOwnUnpaid) || purchases.some(isOwnUnpaid));
   const reading = readStateTreasuryPayment(tx, sales, purchases, pending);
-  if (reading.kind === "hold") return { ...reading, blocks: reading.blocks && blocks };
+  if (reading.kind === "hold") return { ...reading, blocks: reading.endMayBeLost || (reading.blocks && blocks) };
   const { type, inv, number } = reading;
-  const hold = (reason: string): StateTreasuryReading => ({ kind: "hold", blocks, reason: `the payment text names ${invoiceLabel(type, inv.id!, number)}, but ${reason}` });
+  const hold = (reason: string): StateTreasuryReading => ({ kind: "hold", blocks, endMayBeLost: false, reason: `the payment text names ${invoiceLabel(type, inv.id!, number)}, but ${reason}` });
   if (consumedInvoiceKeys.has(`${type === "sale_invoice" ? "sale" : "purchase"}:${inv.id!}`)) return hold("that invoice is already matched to another payment in this plan");
   // Owner rule 2026-11-29: a reference that still identifies another unpaid invoice leaves the choice to the owner.
   const referenced = unpaidReferenceTargets(tx, sales, purchases).filter(other => other.type !== type || other.inv.id !== inv.id);
@@ -502,8 +503,9 @@ export function computeExactMatchProjection(
     const splitWithoutMatch = () => paymentTextSplitWithoutMatch(tx, payment, namedNumbers, readingPool,
       { sale: eligibility.allowSaleInvoices, purchase: eligibility.allowPurchaseInvoices }, consumedInvoiceKeys);
     // The state treasury pays and is paid for other state bodies: its payment settles the one invoice its text names.
-    const treasury = documentRuleApplies && isStateTreasuryPayment(tx, treasuryClientIds)
+    const treasuryRead = isStateTreasuryPayment(tx, treasuryClientIds)
       ? stateTreasuryReading(tx, referenceSales, referencePurchases, unconfirmed, consumedInvoiceKeys) : undefined;
+    const treasury = documentRuleApplies || (treasuryRead?.kind === "hold" && treasuryRead.endMayBeLost) ? treasuryRead : undefined;
     const treasuryHold = treasury?.kind === "hold"
       ? { transaction_id: tx.id, reason: `${STATE_TREASURY_REVIEW}: this is a payment of the state treasury (Rahandusministeerium), but ${treasury.reason}. Nothing is confirmed automatically.` }
       : undefined;
