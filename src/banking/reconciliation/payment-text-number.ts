@@ -1,0 +1,64 @@
+import type { Transaction } from "../../types/api.js";
+import { stripCamtDescriptionMetadata } from "../../camt/duplicate-identity.js";
+import { afterShortenedName, COMPLETE_DATE_SOURCE, foldText as fold, textWords as words } from "../../camt/state-treasury-text.js";
+
+// Where a payment text spells an invoice number, whatever its separators: banks and payers write "1024/2" as "1024 2".
+// PURE. Shared by the state treasury rule and the check that a matched number is not a part of another invoice's.
+
+// The treasury's own payment text: "RKID:<20 digits> <paying body> <invoice number> <invoice date>", where the
+// number's separators have become spaces ("2026_15" → "2026 15"). The import may have dropped the digits, the token, or the end
+// of the body's name ("RKID NÄID.. 2026 15 02.03.2026").
+const RKID_START = /^\s*rkid\b/u;
+const RKID_TOKEN = /^\s*rkid(?::\s*\d{20}(?!\d))?(?=\s)/u;
+const COMPLETE_DATE = new RegExp(COMPLETE_DATE_SOURCE, "gu");
+
+type TextWord = { word: string; start: number; end: number; date: boolean };
+
+/** The words of the payment text without the RKID token; a complete date is one word of its own. */
+export function readPaymentText(tx: Pick<Transaction, "description">) {
+  const visible = stripCamtDescriptionMetadata(tx.description ?? undefined) ?? "";
+  const plain = fold(visible);
+  // Nothing before the mark of a shortened name counts as text: "MA.. 15" is not MA-15.
+  const shortened = afterShortenedName(plain);
+  const body = shortened ?? plain.replace(RKID_TOKEN, "");
+  const dates = [...body.matchAll(COMPLETE_DATE)].map(match => ({ word: match[0], start: match.index, end: match.index + match[0].length, date: true }));
+  const inDate = (start: number) => dates.some(date => start >= date.start && start < date.end);
+  const textWords: TextWord[] = [
+    ...dates,
+    ...[...body.matchAll(/[\p{L}\d]+/gu)].filter(match => !inDate(match.index))
+      .map(match => ({ word: match[0], start: match.index, end: match.index + match[0].length, date: false })),
+  ].sort((a, b) => a.start - b.start);
+  return { visible, plain, body, words: textWords, dates: dates.map(date => date.word), rkid: RKID_START.test(plain), shortened };
+}
+export type PaymentText = ReturnType<typeof readPaymentText>;
+
+/** Every run of words, dates apart, that read together spells the number whatever its separators, as [first, last] word positions. */
+function spellings(read: PaymentText, number: string): Array<[number, number]> {
+  const joined = words(number).join("");
+  if (!/\d/u.test(joined)) return [];
+  return read.words.flatMap((_, first): Array<[number, number]> => {
+    let text = "";
+    for (let last = first; last < read.words.length && !read.words[last]!.date; last++) {
+      text += read.words[last]!.word;
+      if (text === joined) return [[first, last]];
+      if (!joined.startsWith(text)) break;
+    }
+    return [];
+  });
+}
+
+/**
+ * The words that hold every digit of the text outside its dates and spell the number ("1024 2" for 1024/2). A number
+ * that leaves another digit out is only a part of what is named.
+ */
+export function wholeNumberAt(read: PaymentText, number: string): [number, number] | undefined {
+  const digits = read.words.flatMap((word, index) => !word.date && /\d/u.test(word.word) ? [index] : []);
+  return spellings(read, number).find(([first, last]) => first <= digits[0]! && last >= digits.at(-1)!);
+}
+
+/** The text spells `number` inside the longer number `other`: "1024 2" may mean 1024 or 1024/2. */
+export function mayNameLongerNumber(read: PaymentText, number: string, other: string): boolean {
+  const own = spellings(read, number);
+  return own.length > 0 && spellings(read, other).some(([first, last]) =>
+    own.some(([from, to]) => first <= from && to <= last && last - first > to - from));
+}

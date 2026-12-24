@@ -1388,6 +1388,69 @@ describe("bank_reconciliation plan binding", () => {
     });
   });
 
+  // Banks and payers write "1024/2" as "1024 2": the text may name the longer number.
+  describe("a payment text whose number may be part of another invoice's longer number", () => {
+    type Kind = "sale" | "purchase";
+    const party = { clients_id: 20, client_name: "Näidis OÜ" };
+    const inv = (id: number, number: string, extra: Record<string, unknown> = {}) => ({
+      id, number, ...party, status: "CONFIRMED", payment_status: "NOT_PAID", gross_price: 240, cl_currencies_id: "EUR", ...extra });
+    const dryRun = async (kind: Kind, description: string, invoices: Array<ReturnType<typeof inv>>, row: Partial<Transaction> = {}) => {
+      const tx = withSignedCamtMarker({ id: 1, status: "PROJECT", is_deleted: false, type: kind === "sale" ? "D" : "C", amount: 240, date: "2026-12-24",
+        cl_currencies_id: "EUR", clients_id: 20, bank_account_name: "Näidis OÜ", accounts_dimensions_id: 9, description, ...row }, kind === "sale" ? "CRDT" : "DBIT");
+      const { handler } = setupAutoConfirmTool({ transactions: [tx], ...(kind === "sale" ? { sales: invoices } : { purchases: invoices }) });
+      const payload = parseToolPayload<ReconExactMatchPayload>((await handler({})).content[0]!.text);
+      return { confirmed: (payload.results as ReconExactMatchConfirmRow[]).map(result => [result.match.id, result.match.auto_confirm_rule]), text: JSON.stringify(payload) };
+    };
+
+    describe.each(["sale", "purchase"] as const)("%s", kind => {
+      it.each([
+        ["digits after it", "Arve 1024 2", "1024/2", {}],
+        ["digits after it, with a date", "Arve 1024 2 24.12.2026", "1024-2", {}],
+        ["digits before it", "2026 INV 1024", "2026-INV-1024", {}],
+        ["digits on both sides", "2026 INV 1024 2", "2026/INV/1024.2", {}],
+        ["a paid longer number", "Arve 1024 2", "1024/2", { payment_status: "PAID" }],
+        ["a draft longer number", "Arve 1024 2", "1024/2", { status: "PROJECT" }],
+        ["a longer number of another amount", "Arve 1024 2", "1024/2", { gross_price: 99 }],
+      ])("holds %s", async (_name, description, longer, extra) => {
+        const { confirmed, text } = await dryRun(kind, description, [inv(10, "1024"), inv(11, longer, extra)]);
+        expect(confirmed).toEqual([]);
+        expect(text).toContain("payment_text_names_other_invoice");
+        expect(text).toContain(`${kind}_invoice #10`);
+        expect(text).toContain(`${kind}_invoice #11 (nr ${longer})`);
+      });
+
+      it.each([
+        "Arve 1024", "Arve 1024 24.12.2026", "Arve 1024 2", "Arve 1024 2 tk", "ARVE 1024 viitenumber 12345", "Arve 1024 leping 2",
+      ])("still confirms %s when no other invoice fits the longer reading", async description => {
+        const others = [inv(11, "1024/3"), inv(12, "1025"), inv(13, "24"), inv(14, "1024/2", { status: "VOID" })];
+        expect((await dryRun(kind, description, [inv(10, "1024"), ...others])).confirmed).toEqual([[10, "payment_text_invoice_number"]]);
+      });
+
+      it.each(["Arve 1024", "Arve 1024 24.12.2026", "Arve 1024 leping 2", "ARVE 1024 viitenumber 2"])(
+        "still confirms %s while 1024/2 is open", async description => {
+          expect((await dryRun(kind, description, [inv(10, "1024"), inv(11, "1024/2")])).confirmed).toEqual([[10, "payment_text_invoice_number"]]);
+        });
+    });
+
+    it("holds the bank reference's invoice too: the text may name the other one", async () => {
+      const { confirmed } = await dryRun("sale", "Arve 1024 2", [inv(10, "1024", { bank_ref_number: "77" }), inv(11, "1024/2", { bank_ref_number: "77" })], { ref_number: "77" });
+      expect(confirmed).toEqual([]);
+    });
+
+    it("counts another customer's sale invoice, but not another supplier's when the payee is known", async () => {
+      const foreign = inv(11, "1024/2", { clients_id: 30, client_name: "Teine OÜ" });
+      expect((await dryRun("sale", "Arve 1024 2", [inv(10, "1024"), foreign])).confirmed).toEqual([]);
+      expect((await dryRun("purchase", "Arve 1024 2", [inv(10, "1024"), foreign])).confirmed).toEqual([[10, "payment_text_invoice_number"]]);
+    });
+
+    it("holds a long document number whose longer reading looks like a date", async () => {
+      const row = { clients_id: null, bank_account_name: null } as unknown as Partial<Transaction>;
+      const [short, longer] = [inv(10, "102026"), inv(11, "24-102026", { clients_id: 30, client_name: "Teine OÜ" })];
+      expect((await dryRun("purchase", "24 102026", [short], row)).confirmed).toEqual([[10, "document_reference_exact"]]);
+      expect((await dryRun("purchase", "24 102026", [short, longer], row)).confirmed).toEqual([]);
+    });
+  });
+
   it("stops with plan_drift in the execution report when a bound transaction is no longer PROJECT before its mutate", async () => {
     const context = createTestRuntimeSafetyContext();
     const tx = { id: 1, status: "PROJECT", is_deleted: false, type: "D", amount: 100, date: "2026-03-20", clients_id: 20, ref_number: "RF1" };
