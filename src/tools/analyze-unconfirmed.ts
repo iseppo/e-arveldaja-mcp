@@ -12,11 +12,17 @@ import { getInvoiceMatchEligibility, matchScore, buildInvoiceIndex, getIndexedCa
 import { normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
 import {
   counterpartyIbanOf,
+  evaluateTransferPair,
   hasMirrorOwnOriginEvidence,
   mirrorIbanConflict,
   hasUnverifiableCamtMarker,
   inferOneSidedTransfer,
   sourceIbanConflicts,
+  feeDifferingJournalReason,
+  feeDifferingTransferJournals,
+  journalNamesAnotherRowOf,
+  journalRegistersRowOn,
+  nearbyTransferJournals,
   possibleFeePair,
   isCamtCounterpartyIbanOmitted,
   journalEurNetCents,
@@ -33,7 +39,7 @@ import { isSaleCreditNoteOrUnknownType } from "../banking/reconciliation/documen
 import { legacyTruncatedCamtMarkerHint } from "../camt/duplicate-identity.js";
 import { buildBankAccountLookups } from "./inter-account-utils.js";
 import { toUtcDay } from "../date-utils.js";
-import { bankTransactionDirection, storedTypeContradictsMarker } from "../bank-transaction-direction.js";
+import { bankTransactionDirection, storedTypeContradictsMarker, signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, saleCreditNoteNextAction } from "../banking/transaction-material-snapshot.js";
 import { decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
 import { BookingGuard } from "../booking-guard.js";
@@ -230,6 +236,28 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         selfConflicts.set(tx.id!, tx.id!);
         for (const { other } of mirrors) selfConflicts.set(other.id!, tx.id!);
       }
+      // Journals whose other leg is shown to be a waiting row, as reconcile's
+      // exact check settles it: each row takes at most one journal, and a row
+      // that another waiting row pairs with proves none.
+      let bookedForAnotherRowIds: Set<string> | undefined;
+      const bookedForAnotherRow = (): ReadonlySet<string> => {
+        if (bookedForAnotherRowIds) return bookedForAnotherRowIds;
+        bookedForAnotherRowIds = new Set();
+        const legGuard = BookingGuard.fromSnapshot(api, [...guard.journals], ownDimensionIds);
+        for (const leg of allProject) {
+          const { targetDimension } = inferOneSidedTransfer(leg, inferenceLookups, inferenceCache);
+          if (!targetDimension || signedBankTransactionDirection(leg) === undefined) continue;
+          if (allProject.some(other => other.accounts_dimensions_id === targetDimension &&
+            [evaluateTransferPair(leg, other, inferenceLookups, UNCONFIRMED_DUPLICATE_WINDOW_DAYS),
+              evaluateTransferPair(other, leg, inferenceLookups, UNCONFIRMED_DUPLICATE_WINDOW_DAYS)].some(pair => pair.kind !== "rejected"))) continue;
+          const resolution = resolveWithReferences(transferReferencesOf(leg, guard.journals), (reference, consume) => resolveTransfer(legGuard, {
+            sourceDim: leg.accounts_dimensions_id, targetDim: targetDimension, amount: Math.abs(comparableTransactionAmount(leg)),
+            date: leg.date, maxGapDays: UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reference,
+          }, leg, consume), true);
+          if (resolution.status === "matched" && !conflictingMirror(leg, resolution.journal_id)) bookedForAnotherRowIds.add(`${leg.accounts_dimensions_id}|${resolution.journal_id}`);
+        }
+        return bookedForAnotherRowIds;
+      };
       const reconcileReviewReason = (tx: Transaction, targetDim: number): string | undefined => {
         const txDirection = bankTransactionDirection(tx);
         for (const other of allProject) {
@@ -252,9 +280,26 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           }
           const reciprocalIbans = otherTarget.reasons.includes("counterparty_iban_is_own_account") &&
             inferOneSidedTransfer(tx, inferenceLookups, inferenceCache).reasons.includes("counterparty_iban_is_own_account");
-          if (possibleFeePair(tx, other, UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reciprocalIbans)) {
+          if (possibleFeePair(tx, other, UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reciprocalIbans, UNCONFIRMED_DUPLICATE_WINDOW_DAYS)) {
             return `Possible fee-deducted transfer with transaction ${other.id} (${tx.amount} vs ${other.amount}); reconcile holds the pair for review. If they are the same transfer, book it once with the fee split; otherwise confirm each separately.`;
           }
+        }
+        const registersOwnRow = journalRegistersRowOn(tx.accounts_dimensions_id, allTx);
+        const booksOther = (journal: Journal): boolean => registersOwnRow(journal) ||
+          bookedForAnotherRow().has(`${tx.accounts_dimensions_id}|${journal.id}`);
+        const namesAnotherRow = journalNamesAnotherRowOf(tx, allTx);
+        const nearby = nearbyTransferJournals(allJournals, tx, targetDim, comparableTransactionAmount(tx),
+          journal => booksOther(journal) || namesAnotherRow(journal));
+        if (nearby.length > 0) {
+          return `Journal(s) ${nearby.map(id => `#${id}`).join(", ")} already move ${comparableTransactionAmount(tx)} EUR on this account in this direction, with the other own account opposite, within 7 days, so this transfer may already be booked. Compare both bank statements. If it is, book nothing and delete this row after the owner approves (importing the statement again may bring it back); only a separate transfer is confirmed, after the owner approves.`;
+        }
+        const feeJournalIds = feeDifferingTransferJournals(allJournals, {
+          dimensionId: tx.accounts_dimensions_id, targetDim, amountsEur: [comparableTransactionAmount(tx)], date: tx.date,
+          direction: signedBankTransactionDirection(tx), maxGap: UNCONFIRMED_DUPLICATE_WINDOW_DAYS,
+        }, booksOther);
+        if (feeJournalIds.length > 0) {
+          const title = (dim: number) => dimensionToTitle.get(dim) ?? `dim:${dim}`;
+          return feeDifferingJournalReason(tx, comparableTransactionAmount(tx), title(tx.accounts_dimensions_id), title(targetDim), feeJournalIds, allJournals);
         }
         return undefined;
       };

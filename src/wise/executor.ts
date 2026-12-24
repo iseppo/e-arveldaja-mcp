@@ -126,6 +126,7 @@ import {
   wiseFeeHandBookingEvidence,
   wiseLegEvidence,
   wiseStoredReference,
+  wiseTransferFeeDiffering,
   wiseTransferPostedNearby,
   WISE_APPROVAL_DOMAIN,
   WISE_COMMAND_VERSION,
@@ -1703,7 +1704,8 @@ async function runWiseImport(
           : `Stale counterpart precondition: the transfer's counterpart bank account is no longer ${command.counterpart_dimension_id} (${resolution !== undefined && "hold" in resolution ? resolution.hold.code : "changed"})`;
       };
       // G1, as in the plan: journals on the Wise account that may already book
-      // this own transfer more than one day away. Exempt: this run's own
+      // this own transfer more than one day away, or from the other bank at an
+      // amount a fee explains. Exempt: this run's own
       // registrations, journals the plan found other rows own, acknowledged
       // journals unchanged since the reviewed snapshot, another Wise ID's
       // label and another stored Wise row's registration.
@@ -1715,17 +1717,25 @@ async function runWiseImport(
         const createdHere = new Set(runtimeIds.values());
         const journals = freshJournals.filter(journal =>
           !(journal.operation_type === "TRANSACTION" && journal.operations_id !== undefined && createdHere.has(journal.operations_id)));
-        return wiseTransferPostedNearby(findDuplicatePostingsInJournals, journals, {
+        const amounts = row === undefined ? [transfer.booked_amount] : wiseRowAmounts(row);
+        const skip = (journal: Journal): boolean => journal.id !== undefined && (claimed.has(journal.id) ||
+          (acknowledged.has(journal.id) && exactStateMatches(journal, snapshotJournals.get(journal.id))) ||
+          (row !== undefined && (labelledWithOtherWiseId(journal, row, wiseLabels) ||
+            otherWiseRegistration(journal, row, transfer.wise_dimension_id, freshTransactions, freshJournals))));
+        return [...new Set([...wiseTransferPostedNearby(findDuplicatePostingsInJournals, journals, {
           accountId: accountDimensionsSnapshot.find(dimension =>
             dimension.id === transfer.wise_dimension_id && dimension.is_deleted !== true)?.accounts_id,
           dimensionId: transfer.wise_dimension_id,
-          amounts: row === undefined ? [transfer.booked_amount] : wiseRowAmounts(row),
+          amounts,
           date: transfer.date,
           direction: transfer.source_direction,
-        }, (journal: Journal) => journal.id !== undefined && (claimed.has(journal.id) ||
-          (acknowledged.has(journal.id) && exactStateMatches(journal, snapshotJournals.get(journal.id))) ||
-          (row !== undefined && (labelledWithOtherWiseId(journal, row, wiseLabels) ||
-            otherWiseRegistration(journal, row, transfer.wise_dimension_id, freshTransactions, freshJournals)))));
+        }, skip), ...wiseTransferFeeDiffering(journals, freshTransactions, {
+          dimensionId: transfer.wise_dimension_id,
+          targetDimensionId: transfer.counterpart_dimension_id,
+          amounts,
+          date: transfer.date,
+          direction: transfer.source_direction,
+        }, skip)])];
       };
       // Reads the journals and runs the guard for one leg; a failed read skips
       // the row. Before the main create of a row the plan confirms against
