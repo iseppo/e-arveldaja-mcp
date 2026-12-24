@@ -25,8 +25,7 @@ import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "../payroll-remainder-route.js";
 import { salaryPaymentEvidence } from "../salary-payment.js";
 import { isStateTreasuryPayment } from "../state-treasury.js";
 import { readStateTreasuryPayment, treasuryTextNamesWholeNumber, type StateTreasuryReading } from "./state-treasury-match.js";
-import { longerNumberInvoices, longerNumberText } from "./payment-text-number.js";
-import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceDirectionConflictSkip, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNoteOrUnknownType, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, storedTypeReversesInvoice } from "./document-reference.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceDirectionConflictSkip, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNoteOrUnknownType, longerNumberInvoices, longerNumberText, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, storedTypeReversesInvoice } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,

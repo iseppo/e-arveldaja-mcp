@@ -60,8 +60,7 @@ import {
 import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { countedNamedNumbers, describeInvoiceState, invoiceLabel, isSaleCreditNoteOrUnknownType, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow, storedTypeReversesInvoice } from "./document-reference.js";
-import { longerNumberInvoices, longerNumberText } from "./payment-text-number.js";
+import { countedNamedNumbers, describeInvoiceState, invoiceLabel, isSaleCreditNoteOrUnknownType, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, longerNumberInvoices, longerNumberText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow, storedTypeReversesInvoice } from "./document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, foreignSettlementOf, EXACT_FOREIGN_AMOUNT, type MatchCandidate } from "./match-score.js";
 import { fxAccountProblem, fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement, PURCHASE_PREPAYMENT_DAYS } from "./fx-settlement.js";
@@ -571,7 +570,7 @@ export async function runSuggestMatches(
         matched_document_reference: bestMatch.type === "purchase_invoice" ? documentReferenceByInvoiceId.get(bestMatch.id)?.matchedReference : undefined }, readingPool);
       // The bank reference's invoices all being paid already leaves the invoice the text names as the payment's
       // likely target: its distribution is offered, the row still needs review.
-      const referencedAllPaid = referencedOthers.length > 0 && referencedOthers.every(invoice => invoice.payment_status === "PAID");
+      const referencedAllPaid = referencedOthers.length > 0 && longer.length === 0 && referencedOthers.every(invoice => invoice.payment_status === "PAID");
       // The payment's reviewed foreign amount settles this foreign invoice in
       // full: its row is the invoice's EUR base, the difference an FX row.
       let invoiceAmount = tx.amount;
@@ -675,17 +674,19 @@ export async function runSuggestMatches(
       }
       let splitDistribution: SplitDistributionRow[] | undefined;
       if (splitOnly !== undefined) {
-        splitDistribution = splitOnly.split;
+        splitDistribution = splitOnly.doubt === undefined ? splitOnly.split : undefined;
         manualReviewNotes.push(`No single invoice matches the payment, but its text names ${describeNamedNumbers(splitOnly.readings)}. `
-          + `These invoices add up exactly to the payment: ${describeSplit(splitOnly.split)}. If that is right, confirm the transaction `
-          + `with this split (split_distribution: ${JSON.stringify(splitOnly.split)}).`);
+          + (splitOnly.doubt ?? `These invoices add up exactly to the payment: ${describeSplit(splitOnly.split)}. If that is right, confirm the transaction `
+          + `with this split (split_distribution: ${JSON.stringify(splitOnly.split)}).`));
       } else if (namedOther !== undefined || namesMultiple || namesUnknown) {
         const { note, split } = paymentTextSuggestionNote(splitPaymentOf(tx), bestMatch, namedNumberKeys, readingPool);
         splitDistribution = split;
         manualReviewNotes.push(note.replace(/\(distributions (\[.*?\])\)/u, "(split_distribution: $1)"));
       }
-      if (longer.length > 0) {
-        manualReviewNotes.push(`The payment text gives the number of ${invoiceLabel(bestMatch.type, bestMatch.id, bestMatch.number)}, ${longerNumberText(longer)} `
+      // A ready split may hold both the shorter and the longer number; a doubted one has said this already.
+      const longerNote = longer.some(inv => !splitDistribution?.some(row => row.related_id === inv.id)) ? longerNumberText(longer) : undefined;
+      if (longerNote !== undefined && !manualReviewNotes.some(text => text.includes(longerNote))) {
+        manualReviewNotes.push(`The payment text gives the number of ${invoiceLabel(bestMatch.type, bestMatch.id, bestMatch.number)}, ${longerNote} `
           + "Ask which invoice this payment settles; no distribution is proposed until then.");
       }
       const voidedNote = namedOther === undefined && !namesMultiple && referencedOthers.length === 0

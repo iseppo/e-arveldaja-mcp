@@ -14,5 +14,7 @@ describe("dates beside an invoice number", () => {
     expect(mayNameLongerNumber(read("Arve 1024 2.03.2026"), "1024", "1024/2.03.2026")).toBe(true);
     expect(mayNameLongerNumber(read("Arve 1024 2 2.03.2026"), "1024", "1024/2")).toBe(true);
     expect(mayNameLongerNumber(read("2.03.2026 1024"), "1024", "2026/1024")).toBe(false);
+    for (const amount of ["2.00 EUR", "2,00€", "EUR 2.00", "€ 2,00"]) expect(mayNameLongerNumber(read(`Arve 1024, ${amount}`), "1024", "1024/2")).toBe(false);
+    for (const text of ["Arve 1024 2 EUR", "Arve 1024 2.00", "Arve 1024 2 2.00 EUR"]) expect(mayNameLongerNumber(read(text), "1024", "1024/2")).toBe(true);
   });
 });

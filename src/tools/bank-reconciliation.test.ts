@@ -285,6 +285,67 @@ describe("reconcile_transactions", () => {
       else expect(row.manual_review_required ?? "").not.toContain("#11");
     });
 
+    describe("a longer number behind a split, an order reference or a bank reference", () => {
+      const inv = (id: number, number: string, extra: Record<string, unknown> = {}) => ({
+        id, number, status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: 20, client_name: "Acme OU", gross_price: 100, cl_currencies_id: "EUR", ...extra });
+      const run = async (mode: "suggest" | "dry_run_auto_confirm", purchases: Array<ReturnType<typeof inv>>, description: string, row: Record<string, unknown> = {}) => {
+        const handler = setupReconciliationTool({
+          toolName: "reconcile_bank_transactions",
+          transactions: [withSignedCamtMarker({ id: 1, status: "PROJECT", is_deleted: false, type: "C", amount: 100, cl_currencies_id: "EUR",
+            date: "2026-03-20", clients_id: 20, bank_account_name: "Acme OU", description, ...row }, "DBIT")],
+          purchases,
+        });
+        return parseToolPayload<ReconcileBankTransactionsPayload<ReconSuggestPayload>>((await handler(mode === "suggest" ? { mode, min_confidence: 50 } : { mode })).content[0]!.text).result;
+      };
+      const parts = [inv(10, "1024", { gross_price: 60 }), inv(12, "1025", { gross_price: 40 })];
+      const longer = inv(11, "1024/2", { gross_price: 60 });
+
+      it.each(["suggest", "dry_run_auto_confirm"] as const)("proposes no split in %s when a row's number may be longer", async mode => {
+        const plain = JSON.stringify(await run(mode, parts, "Arve 1024 2; Arve 1025"));
+        expect(plain).toContain("add up exactly to the payment");
+        const held = JSON.stringify(await run(mode, [...parts, longer], "Arve 1024 2; Arve 1025"));
+        expect(held).toContain("purchase_invoice #11 (nr 1024/2)");
+        expect(held).toContain("no split is proposed until then");
+        expect(held).not.toContain("add up exactly");
+        expect(held).not.toContain("split_distribution");
+      });
+
+      it("proposes no split beside a matched invoice either", async () => {
+        const matched = inv(13, "999");
+        const plain = (await run("suggest", [...parts, matched], "Arve 1024 2; Arve 1025")).matches[0]!;
+        expect(plain.best_match.id).toBe(13);
+        expect(plain.split_distribution).toHaveLength(2);
+        const held = (await run("suggest", [...parts, matched, longer], "Arve 1024 2; Arve 1025")).matches[0]!;
+        expect(held.split_distribution).toBeUndefined();
+        expect(held.manual_review_required).toContain("no split is proposed until then");
+        expect(held.manual_review_required).not.toContain("add up exactly");
+      });
+
+      it("still proposes a split that holds both numbers", async () => {
+        const row = (await run("suggest", [parts[0]!, inv(11, "1024/2", { gross_price: 40 })], "Arve 1024, 1024/2")).matches[0]!;
+        expect(row.split_distribution).toHaveLength(2);
+        expect(row.manual_review_required).not.toContain("until then");
+      });
+
+      it.each(["suggest", "dry_run_auto_confirm"] as const)("reads the invoice number also when an order reference led to the invoice in %s", async mode => {
+        const ordered = inv(10, "1024", { notes: "Tellimus: ORD92816" });
+        const text = "Arve 1024 2, tellimus ORD92816";
+        expect(JSON.stringify(await run(mode, [ordered], text))).not.toContain("nr 1024/2");
+        const held = await run(mode, [ordered, inv(11, "1024/2", { gross_price: 70 })], text);
+        expect(JSON.stringify(held)).toContain("purchase_invoice #11 (nr 1024/2)");
+        if (mode === "suggest") expect(held.matches[0]!.distribution).toBeUndefined();
+      });
+
+      it("does not advise confirming beside a paid bank reference invoice", async () => {
+        const row = (await run("suggest", [inv(10, "1024"), inv(9, "999", { payment_status: "PAID", bank_ref_number: "12344" }), inv(11, "1024/2", { gross_price: 70 })],
+          "Arve 1024 2", { ref_number: "12344" })).matches[0]!;
+        expect(row.best_match.id).toBe(10);
+        expect(row.distribution).toBeUndefined();
+        expect(row.manual_review_required).toContain("(nr 1024/2)");
+        expect(row.manual_review_required).not.toContain("the distribution is proposed");
+      });
+    });
+
     it("dry-runs exact-match confirmation without mutating", async () => {
       const handler = setupReconciliationTool({
         toolName: "reconcile_bank_transactions",

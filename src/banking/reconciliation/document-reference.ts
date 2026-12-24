@@ -6,6 +6,7 @@ import { isSaleCreditNote, saleInvoiceTypeKey } from "../../money.js";
 import { orderReferencesFromNotes } from "../../order-reference-note.js";
 import { stripCamtDescriptionMetadata } from "../../camt/duplicate-identity.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
+import { mayNameLongerNumber, readPaymentText } from "./payment-text-number.js";
 
 export const PAYMENT_TEXT_NAMES_OTHER_INVOICE = "payment_text_names_other_invoice";
 /** Informational: the text also names a voided invoice; the row is still matched. */
@@ -440,17 +441,69 @@ interface PaymentTextPayment {
   currency: string;
   /** The payer's client, to warn when the split invoices belong to another client. */
   clientsId?: number | null;
+  /** The payment's text and payee, to tell whether a number in it may be a part of a longer one. */
+  text?: PaymentTextSource;
+}
+
+type PaymentTextSource = Pick<Transaction, "description" | "clients_id" | "bank_account_name">;
+
+interface NumberedMatch {
+  type: NamedInvoicePoolEntry["type"];
+  /** Absent for a receipt whose invoice is not created yet. */
+  id?: number;
+  number?: string | null;
+  matched_document_reference?: string;
+  clients_id?: number | null;
+  client_name?: string | null;
+}
+
+/**
+ * Live invoices, paid and draft ones too, whose longer number the text may name instead of the matched one: "Arve 1024 2"
+ * is 1024/2 as well as 1024. Another supplier's invoice does not count when the payee is known to be the matched one's;
+ * the state treasury is paid for other bodies, so there the payee settles nothing.
+ */
+export function longerNumberInvoices(
+  tx: Pick<Transaction, "description" | "clients_id" | "bank_account_name">, match: NumberedMatch, pool: readonly NamedInvoicePoolEntry[], treasury = false,
+): NamedInvoicePoolEntry[] {
+  // Also when no label names the number: a bank reference may point to 2026-120 while the text says "2026-120/2".
+  // An order reference that led to the invoice does not settle which number the text gives, so both are read.
+  const numbers = [...new Set([match.number, match.matched_document_reference])].filter((number): number is string => !!number);
+  const read = readPaymentText(tx);
+  const knownPayee = !treasury && match.type === "purchase_invoice" && match.clients_id != null
+    && (tx.clients_id != null ? tx.clients_id === match.clients_id : sameFullCounterpartyName(tx.bank_account_name, match.client_name));
+  return pool.filter(inv => inv.type === match.type && inv.id !== match.id && !isInvalidatedPurchaseInvoice(inv)
+    && !(knownPayee && inv.clients_id != null && inv.clients_id !== match.clients_id)
+    && numbers.some(number => mayNameLongerNumber(read, number, inv.number))).sort((a, b) => a.id - b.id);
+}
+
+/** The rest of a sentence that began with the number the text gives. */
+export function longerNumberText(longer: readonly NamedInvoicePoolEntry[]): string {
+  return "but read with what stands beside it, it may name "
+    + `${longer.map(inv => `${invoiceLabel(inv.type, inv.id, inv.number)}, ${describeInvoiceState(inv)}`).join("; ")}.`;
+}
+
+/** Why an exact split is not proposed: a number of the split may be a part of the number of an invoice outside it. */
+function splitDoubt(payment: PaymentTextPayment, split: readonly SplitDistributionRow[], pool: readonly NamedInvoicePoolEntry[]): string | undefined {
+  const text = payment.text;
+  if (text === undefined) return undefined;
+  const members = pool.filter(inv => split.some(row => row.related_id === inv.id
+    && row.related_table === (inv.type === "sale_invoice" ? "sale_invoices" : "purchase_invoices")));
+  const doubts = members.flatMap(member => {
+    const longer = longerNumberInvoices(text, member, pool).filter(inv => !members.includes(inv));
+    return longer.length === 0 ? [] : [`The payment text gives the number of ${invoiceLabel(member.type, member.id, member.number)}, ${longerNumberText(longer)}`];
+  });
+  return doubts.length === 0 ? undefined : `${doubts.join(" ")} Ask which invoices this payment settles; no split is proposed until then.`;
 }
 
 /**
  * The payment as a split may use it: its currency only when stated explicitly, and only when a stated EUR base
  * amount agrees with the amount to the cent (otherwise "", which never splits).
  */
-export function splitPaymentOf(tx: Pick<Transaction, "amount" | "base_amount" | "clients_id">): PaymentTextPayment {
+export function splitPaymentOf(tx: Pick<Transaction, "amount" | "base_amount"> & PaymentTextSource): PaymentTextPayment {
   const raw = (tx as { cl_currencies_id?: unknown }).cl_currencies_id;
   const code = typeof raw === "string" ? raw.trim().toUpperCase() : "";
   const baseAgrees = tx.base_amount == null || Math.round(tx.base_amount * 100) === Math.round(tx.amount * 100);
-  return { amount: tx.amount, currency: /^[A-Z]{3}$/u.test(code) && baseAgrees ? code : "", clientsId: tx.clients_id ?? null };
+  return { amount: tx.amount, currency: /^[A-Z]{3}$/u.test(code) && baseAgrees ? code : "", clientsId: tx.clients_id ?? null, text: tx };
 }
 
 /** "bank reference and amount", "bank reference" or "amount": only what actually matched. */
@@ -494,6 +547,8 @@ export function paymentTextHoldReason(
     + `but the payment text names ${readings.length > 1 ? "several invoice numbers" : "another invoice"}: ${describeNamedNumbers(readings)}.`;
   const split = exactSplitDistribution(readings, payment.amount, payment.currency);
   if (split !== undefined) {
+    const doubt = splitDoubt(payment, split, pool);
+    if (doubt !== undefined) return `${head} ${doubt}`;
     const payer = payment.clientsId != null && payment.clientsId !== match.clients_id
       ? " The payer is another client than the invoices': confirm with client reassignment only if the owner approves that too."
       : "";
@@ -525,6 +580,8 @@ export interface PaymentTextSplit {
   clientsId: number;
   readings: NamedNumberReading[];
   split: SplitDistributionRow[];
+  /** Set when the split must not be proposed: the text may name another invoice than one of its rows. */
+  doubt?: string;
 }
 
 /**
@@ -555,7 +612,8 @@ export function findSplitWithoutMatch(
   const split = exactSplitDistribution(readings, payment.amount, payment.currency);
   if (split === undefined) return undefined;
   if (split.some(row => consumed.has(`${row.related_table === "sale_invoices" ? "sale" : "purchase"}:${row.related_id}`))) return undefined;
-  return { type, clientsId, readings, split };
+  const doubt = splitDoubt(payment, split, pool);
+  return { type, clientsId, readings, split, ...(doubt !== undefined ? { doubt } : {}) };
 }
 
 /**
@@ -607,7 +665,7 @@ export function paymentTextSplitWithoutMatch(
   // The rows of an exact split are open invoices with a positive amount; an incoming row never reaches a purchase split.
   if (found.type === "sale_invoice" && tx.type === "C") return invoiceDirectionConflictSkip("sale_invoice", found.split.map(row => row.related_id));
   return `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: no single invoice matches the payment, but its text names ${describeNamedNumbers(found.readings)}. `
-    + splitInstruction(found.split);
+    + (found.doubt ?? splitInstruction(found.split));
 }
 
 /** What the owner is told about the numbers of a matched suggestion whose text names another invoice or several. */
@@ -621,7 +679,7 @@ export function paymentTextSuggestionNote(
   const readings = readNamedNumbers(namedNumbers, match.clients_id, match.type, pool);
   const split = exactSplitDistribution(readings, payment.amount, payment.currency);
   const text = reason.slice(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: `.length);
-  return { note: text.charAt(0).toUpperCase() + text.slice(1), ...(split ? { split } : {}) };
+  return { note: text.charAt(0).toUpperCase() + text.slice(1), ...(split && splitDoubt(payment, split, pool) === undefined ? { split } : {}) };
 }
 
 /** A note (never a hold) when the payment text also names a voided invoice of the matched invoice's client. */
