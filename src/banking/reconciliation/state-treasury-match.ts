@@ -1,5 +1,5 @@
 import type { PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
-import { storedBankAccountNo } from "../../camt/duplicate-identity.js";
+import { storedBankAccountNo, storedTextEnd } from "../../camt/duplicate-identity.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { journalReferenceKey, journalReferenceStrength, textCarriesStrongReference } from "../../journal-reference-scan.js";
 import { OTHER_NUMBER_WORD, REFUND, STATE_FEE, textWords as words } from "../../camt/state-treasury-text.js";
@@ -26,8 +26,11 @@ export type StateTreasuryReading =
 /** An invoice label that ends right before the number. */
 const INVOICE_LABEL = /(?<![\p{L}\d])(?:arve|invoice|inv|arv)(?:[\s.]*(?:nr|no|number))?[\s.:#]*$/u;
 
+/** The import leaves out only the digits of the RKID token when all the rest fits. */
+const RKID_WITHOUT_DIGITS = /^\s*rkid\s/u;
 /** From this length a stored description may have been cut (the API keeps 150 characters; a space at the cut is trimmed). */
 const CUT_LENGTH = 149;
+const atStorageLimit = (tx: Transaction) => (tx.description?.length ?? 0) >= CUT_LENGTH;
 
 /** Where the number's words stand one after another in the text, as [first, last] word positions. */
 function occurrences(read: PaymentText, number: string): Array<[number, number]> {
@@ -54,14 +57,24 @@ function isWrittenWhole(read: PaymentText, [first, last]: [number, number], numb
  * at the storage limit may have lost a part of the number.
  */
 function numberMayBeCut(tx: Transaction, read: PaymentText): boolean {
-  return read.shortened === null || (read.dates.length === 0 && (read.rkid || (tx.description?.length ?? 0) >= CUT_LENGTH));
+  return read.shortened === null || (read.dates.length === 0 && (read.rkid || atStorageLimit(tx)));
+}
+
+/**
+ * The lost end may name another invoice, a contract or a refund. A text the import shortened before the number still
+ * has its end.
+ */
+function textEndMayBeLost(tx: Transaction, read: PaymentText): boolean {
+  if (read.shortened !== undefined || RKID_WITHOUT_DIGITS.test(read.plain)) return false;
+  const end = storedTextEnd(tx.description);
+  return end === "lost" || (end === "unknown" && atStorageLimit(tx));
 }
 
 /** The treasury's text is complete and the document number (an invoice's or an order's) is the only number in it, written whole. */
 export function treasuryTextNamesWholeNumber(tx: Transaction, number: string): boolean {
   const read = readPaymentText(tx);
   const at = wholeNumberAt(read, number);
-  return !numberMayBeCut(tx, read) && at !== undefined && isWrittenWhole(read, at, number);
+  return !numberMayBeCut(tx, read) && !textEndMayBeLost(tx, read) && at !== undefined && isWrittenWhole(read, at, number);
 }
 
 const eur = (amount: number | null | undefined) => `${(amount ?? 0).toFixed(2)} EUR`;
@@ -94,6 +107,8 @@ export function readStateTreasuryPayment(
   if (REFUND.test(read.plain)) return hold("the payment text says it is a refund (tagastamine) or a repeated payment; ask what it returns");
   const mayBeCut = numberMayBeCut(tx, read);
   const cut = "the payment text is cut short, so the invoice number may not be complete; read it from the bank statement";
+  const endMayBeLost = textEndMayBeLost(tx, read);
+  const endLost = "the end of the payment text may be missing (e-arveldaja keeps 150 characters), and it could name another invoice, a refund or a part payment; read the whole text from the bank statement";
 
   const live = <T extends SaleInvoice | PurchaseInvoice>(rows: readonly T[]) => rows.filter(inv => inv.id !== undefined && !isInvalidatedPurchaseInvoice(inv));
   const pool: NamedInvoice[] = [
@@ -109,11 +124,12 @@ export function readStateTreasuryPayment(
     const parts = pool.filter(candidate => occurrences(read, candidate.number).length > 0);
     return parts.length > 0
       ? hold(`the payment text gives several numbers or a longer one, of which ${list(parts)} is only a part; ask what the payment covers`)
-      : hold("the payment text names no invoice of yours by its full number", false);
+      : hold(endMayBeLost ? endLost : "the payment text names no invoice of yours by its full number", false);
   }
   const hit = hits[0]!;
   const { type, inv, number } = hit;
   if (mayBeCut) return hold(`${cut} (it may be ${label(hit)})`);
+  if (endMayBeLost) return hold(`${endLost} (what is left names ${label(hit)})`);
   const at = wholeNumberAt(read, number);
   if (!at || !isWrittenWhole(read, at, number)) return hold(`the payment text may name ${label(hit)}, but the number is written differently; check it`);
 

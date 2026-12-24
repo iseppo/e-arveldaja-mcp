@@ -87,7 +87,9 @@ describe("a state treasury text that does not fit gives up its RKID digits first
   });
 
   it("drops trailing text parts before it cuts", () => {
-    expect(trimCamtDescriptionToBudget(`${TOKEN}${REST} | lisa`, 40)).toBe(REST);
+    expect(trimCamtDescriptionToBudget(`${REST} | lisa`, 40)).toBe(REST);
+    // A treasury text is cut at the limit instead: the length then shows that its end is gone.
+    expect(trimCamtDescriptionToBudget(`${TOKEN}${REST} | lisa`, 40)).toBe(`${REST} |`);
   });
 });
 
@@ -104,6 +106,8 @@ describe.each([
   ["CAMT", entry()],
   ["CAMT with several text parts", entry({ description: `${TOKEN}NÄIDISMIN 2026 15 | 02.03.2026 | selgitus` })],
   ["CAMT with a long name", entry({ description: `${TOKEN}NÄIDIS- JA KOMMUNIKATSIOONIMINISTEERIUM 2026 15 02.03.2026` })],
+  ["CAMT that just fits whole", entry({ description: `${TOKEN}NÄIDISMIN 1024 2 02.03.2026` })],
+  ["CAMT that just fits whole beside the long marker", entry({ description: `${TOKEN}NÄIDISMI 2 02.03.2026`, counterparty_iban: undefined, bank_reference: "C8A32C96CA5FF1118B0F000000000001C8A32C96CA5FF1" })],
   ["LHV MCP", lhv()],
   ["LHV MCP with a short name", lhv({ description: `${TOKEN}NÄIDISAMET 1024 02.03.2026` })],
   ["LHV MCP that says it is a refund", lhv({ description: `${TOKEN}NÄIDISMINISTEERIUM TAGASTUS 15 02.03.2026` })],
@@ -187,13 +191,15 @@ describe("an imported state treasury receipt is matched only by its whole invoic
     cl_currencies_id: "EUR", sale_invoice_type: "INVOICE", create_date: "2026-03-02",
   } as SaleInvoice);
   const sales = [sale(501, "1024"), sale(502, "1024/2")];
-  const matched = async (source: "camt" | "lhv", description: string) => {
-    const e = (source === "lhv" ? lhv : entry)({ amount: 610, currency: "EUR", date: "2026-03-10", description });
-    const [created] = (await project([e], [])).descriptors;
-    const row = { ...created!.payload, id: 1, status: "PROJECT", is_deleted: false, bank_ref_number: null, bank_account_no: null } as unknown as Transaction;
+  const received = (source: "camt" | "lhv", description: string) =>
+    (source === "lhv" ? lhv : entry)({ amount: 610, currency: "EUR", date: "2026-03-10", description });
+  const match = (payload: object) => {
+    const row = { ...payload, id: 1, status: "PROJECT", is_deleted: false, bank_ref_number: null, bank_account_no: null } as unknown as Transaction;
     const projection = computeExactMatchProjection([row], sales, [], 90, [], sales, undefined, new Set());
     return projection.confirms[0]?.invoiceId ?? projection.skipped[0]?.reason;
   };
+  const created = async (e: ParsedCamtEntry) => (await project([e], [])).descriptors[0]!.payload;
+  const matched = async (source: "camt" | "lhv", description: string) => match(await created(received(source, description)));
 
   it.each([
     ["lhv", "TERVISEAMET ARVE 1024 2 02.03.2026"], ["lhv", "KAITSEMINISTEERIUM ARVE 1024 2 02.03.2026"], ["lhv", "NÄIDIS- JA TEADUSMINIST 1024 2 02.03.2026"],
@@ -211,5 +217,52 @@ describe("an imported state treasury receipt is matched only by its whole invoic
     ["camt", "NÄIDIS- JA KOMMUNIKATSIOONIMINISTEERIUM ARVE 1024 2 02.03.2026 lisa"],
   ] as const)("%s, holds a text whose number and date cannot both be kept: %s", async (source, body) => {
     expect(await matched(source, TOKEN + body)).toMatch(/^state_treasury_review: /);
+  });
+
+  // What followed the invoice's date is gone from the stored text, which reads like a whole one.
+  const LOST = "TAGASTAMINE, osaline makse lepingu 77 alusel";
+  it.each([
+    ["lhv", "cut at the space after the date", `${TOKEN}NÄIDISAME ARVE 1024 02.03.2026 ${LOST}`, "NÄIDISAME ARVE 1024 02.03.2026"],
+    ["camt", "cut at the space after the date", `${TOKEN}NÄIDIS- JA KOMMUNIKATSIOONIAMET. ARVE 1024 02.03.2026 ${LOST}`, "NÄIDIS- JA KOMMUNIKATSIOONIAMET. ARVE 1024 02.03.2026"],
+    ["camt", "cut one character before the limit", `${TOKEN}NÄIDIS- JA KOMMUNIKATSIOONIAMET ARVE 1024 02.03.2026 ${LOST}`, "NÄIDIS- JA KOMMUNIKATSIOONIAMET ARVE 1024 02.03.2026"],
+    ["camt", "cut inside the lost text", `${TOKEN}NÄIDISAMET ARVE 1024 02.03.2026 selgitus: ${LOST}`, "NÄIDISAMET ARVE 1024 02.03.2026 selgitus: TAGASTAMINE"],
+    ["lhv", "without the token", `NÄIDISAME ARVE 1024 02.03.2026 ${LOST}`, "NÄIDISAME ARVE 1024 02.03.2026"],
+    ["camt", "whole text parts dropped, without the token", `NÄIDISAMET ARVE 1024 02.03.2026 | ${LOST}`, "NÄIDISAMET ARVE 1024 02.03.2026"],
+  ] as const)("%s, holds a text that lost its end: %s", async (source, _name, description, kept) => {
+    const payload = await created(received(source, description));
+    expect(text(payload.description as string)).toBe(kept);
+    expect(match(payload)).toMatch(kept.includes("TAGAST") ? /refund/ : /^state_treasury_review: .*bank statement/);
+  });
+
+  it("keeps the start of dropped text parts, so the loss shows by the length", async () => {
+    const e = received("camt", `${TOKEN}NÄIDIS- JA TEADUSMINISTEER ARVE 1024 02.03.2026 | ${LOST}`);
+    const payload = await created(e);
+    expect(text(payload.description as string)).toBe("NÄIDIS- JA TEADUSMINISTEER ARVE 1024 02.03.2026 | TAG");
+    expect(match(payload)).toMatch(/^state_treasury_review: .*bank statement/);
+  });
+
+  it("holds a row that an earlier version stored without its end", async () => {
+    const holds = async (source: "camt" | "lhv", description: string, form: number, kept: string) => {
+      const e = received(source, description);
+      const earlier = renderEarlierStateTreasuryDescriptions(description, e)[form];
+      expect(text(earlier)).toBe(kept);
+      expect(match({ ...await created(e), description: earlier })).toMatch(/^state_treasury_review: .*bank statement/);
+    };
+    await holds("camt", `${TOKEN}NÄIDISAMET 1024 02.03.2026 ${LOST}`, 0, `${TOKEN}NÄIDISAMET 1024 02.03.2026`);
+    await holds("camt", `${TOKEN}NÄIDISAMETI 1024 02.03.2026 ${LOST}`, 0, `${TOKEN}NÄIDISAMETI 1024 02.03.2026`);
+    await holds("camt", `${TOKEN}NÄIDISAMET ARVE 1024 02.03.2026 | ${LOST}`, 1, "NÄIDISAMET ARVE 1024 02.03.2026");
+  });
+
+  it("still confirms a whole text, also at the storage limit when the marker or the shortened token shows that it is whole", async () => {
+    for (const [source, description, length] of [
+      ["camt", "ARVE 1024 02.03.2026", 135], ["camt", "NÄIDISAMETI KANTSELEI ARVE 1024 02.03.2026", 150], ["camt", "NÄIDISAMETI KANTSELEID ARVE 1024 02.03.2026", 140],
+      ["camt", `${TOKEN}NÄIDISAME 1024 02.03.2026`, 148], ["camt", `${TOKEN}AMET JA MUUD NÄIDISED 1024 02.03.2026`, 139], ["lhv", "ARVE 1024 02.03.2026", 149],
+      ["lhv", "ARVE 1024, 02.03.2026", 150], ["camt", `${TOKEN}NÄIDISAMET 1024 02.03.2026`, 146],
+      ["camt", `${TOKEN}NÄIDISAMETI 1024 02.03.2026`, 147], ["camt", `${TOKEN}1024 02.03.2026`, 149], ["lhv", `${TOKEN}AMET 1024 02.03.2026`, 145], ["lhv", `${TOKEN}NÄIDISAA 1024 02.03.2026`, 149],
+      ["lhv", `${TOKEN}NÄIDISAMET 1024 02.03.2026`, 150],
+    ] as const) {
+      const payload = await created(received(source, description));
+      expect.soft([(payload.description as string).length, match(payload)], payload.description as string).toEqual([length, 501]);
+    }
   });
 });
