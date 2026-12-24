@@ -123,8 +123,8 @@ export function checkVat(data: YearLedger): CheckResult {
   const clients = new Map(data.clients?.filter(c => !c.is_deleted).map(c => [c.id, c]));
   const sales = new Map(data.sales?.filter(i => !i.is_deleted && i.status === "CONFIRMED").map(i => [i.id, i]));
   const incompleteMonths = new Set<string>();
-  /** Months with an undecided EX supplier: more VAT than the certain amount may be due. */
-  const exMonths = new Set<string>();
+  /** Per month, how far undecided EX suppliers may move the VAT due from the certain amount. */
+  const exRange = new Map<string, { low: number; high: number }>();
   const timing = purchaseTiming(data, incompleteMonths);
   const journals = data.journals.filter(j => j.registered && !j.is_deleted && j.effective_date >= start &&
     j.effective_date <= data.asOf && !["INITIAL","YEAR_CLOSING","EMTA_VAT_DECLARATION","EMTA_PREPAYMENT"].includes(j.operation_type ?? ""))
@@ -269,7 +269,13 @@ export function checkVat(data: YearLedger): CheckResult {
       const supplier = classifySupplier(client, undefined);
       // Exempt only if the supplier applies the scheme in Estonia: neither due nor cleared here.
       if (supplier.decision === "ex_unconfirmed" && noReverse && serviceInPeriod) {
-        if (status === "limited") exMonths.add(taxDate.slice(0,7));
+        if (status === "limited") {
+          const month = taxDate.slice(0,7), range = exRange.get(month) ?? { low: 0, high: 0 };
+          // An amount that cannot be computed may explain any extra VAT, never a shortfall.
+          const cents = asCents(computeLimitedVatMonth(month, [{ invoice, client, payments: time.payments }],
+            new Map([[invoice.clients_id, "counts"]]), {}).included[0]?.vat) ?? Infinity;
+          exRange.set(month, { low: range.low + Math.min(cents, 0), high: range.high + Math.max(cents, 0) });
+        }
         gaps.add("Tarnija number lõpeb \"EX\": kontrolli, kas väikeettevõtja maksuvabastus kehtib Eestis.");
       }
       if (checkUntaxed && (supplier.decision === "not_foreign" || supplier.decision === "estonian_registration") &&
@@ -350,8 +356,8 @@ export function checkVat(data: YearLedger): CheckResult {
     }
     const expected = expectedRows.reduce((s,r) => s+r.cents,0);
     const actual = actualRows.reduce((s,r) => s+r.cents,0);
-    // VAT booked above the certain amount may belong to an EX supplier; a shortfall may not.
-    if (actual > expected && exMonths.has(month)) continue;
+    const ex = exRange.get(month);
+    if (ex && actual >= expected + ex.low - 1 && actual <= expected + ex.high + 1) continue;
     if (Math.abs(actual - expected) > 1) findings.push({
       ...evidence([...expectedRows,...actualRows]), code: "reverse_vat_review", level: "question",
       amounts: { amount: actual/100, expected: expected/100, difference: (actual-expected)/100 },

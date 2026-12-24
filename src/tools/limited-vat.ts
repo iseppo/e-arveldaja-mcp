@@ -1,3 +1,4 @@
+import { EX_SUPPLIER_TEXTS } from "../estonian-tax-rules-limited-vat.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -141,6 +142,8 @@ export interface LimitedVatStatusPayload {
   /** Only for status `none`: foreign service candidates already in the books (read-only estimate). */
   registration_check?: {
     candidate_invoice_count: number;
+    ex_supplier_invoice_count?: number;
+    ex_supplier_note?: string;
     first_service_date: string | null;
     months: LimitedVatCandidateMonth[];
     note: string;
@@ -315,12 +318,12 @@ async function buildStatus(api: ApiContext): Promise<LimitedVatStatusPayload> {
       candidate_invoice_count: count,
       ...(exCount > 0 ? {
         ex_supplier_invoice_count: exCount,
-        ex_supplier_note: "Not in the estimate: these suppliers have a number ending with EX. Registration is not required because of them only if their exemption applies in Estonia; have the owner ask them.",
+        ex_supplier_note: EX_SUPPLIER_TEXTS.registration,
       } : {}),
       first_service_date: first,
       months: [...months.values()].sort((a, b) => a.month.localeCompare(b.month)),
       note: count === 0
-        ? "No confirmed foreign-supplier invoices that could be KMS § 10 lg 5 services were found."
+        ? `No confirmed foreign-supplier invoices that could be KMS § 10 lg 5 services were found${exCount > 0 ? " apart from the EX suppliers above" : ""}.`
         : `Registration may be required since ${first} (invoice date; a prepayment may make it earlier). Monthly sums are read-only estimates of the VAT a limited taxpayer would owe (invoice date, e-arveldaja's own EUR amounts, date-gated standard rate); nothing is booked. Financial-service suppliers and suppliers with an undecided EX number are left out; unclassified foreign suppliers are counted.`,
     },
   };
@@ -570,7 +573,7 @@ async function buildMonth(
   if (unknown.length > 0) {
     return { error: refuse("limited_vat_supplier_unknown", `supplier_classifications name unknown clients: ${unknown.map(entry => entry.clients_id).join(", ")}.`) };
   }
-  const classifications = storedSupplierClassifications(records, loaded.clients);
+  const classifications = storedSupplierClassifications(records, loaded.clients, month);
   for (const entry of proposed) classifications.set(entry.clients_id, entry.classification);
   const fx = options.fx === "resolve" ? await resolveFrozenFxOutcomes(fxKeysFor(loaded.inputs, month), options.ecb) : options.fx;
   const equityAccountIds = new Set(accounts.filter(account => account.account_type_est === "Omakapital").map(account => account.id));
@@ -784,8 +787,8 @@ async function handleMonth(api: ApiContext, ctx: RuntimeSafetyContext, args: Mon
   }
   const now = new Date().toISOString();
   const supplierRecords: LimitedVatStoreRecord[] = build.proposed.map(entry => ({
-    kind: "supplier", key: supplierRecordKey(entry.clients_id), clients_id: entry.clients_id, classification: entry.classification,
-    ...(entry.ex_number ? { ex_number: entry.ex_number } : {}), set_at: now,
+    kind: "supplier", key: supplierRecordKey(entry.clients_id) + (entry.ex_number ? `:${build.month}` : ""), clients_id: entry.clients_id, classification: entry.classification,
+    ...(entry.ex_number ? { ex_number: entry.ex_number, month: build.month } : {}), set_at: now,
   }));
   if (build.postings.length === 0 || (build.state.kind !== "new" && build.state.kind !== "delta")) {
     const adopt = build.state.kind === "already_booked" ? build.state.adopt : undefined;

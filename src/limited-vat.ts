@@ -99,20 +99,22 @@ export function classifySupplier(
 }
 
 /**
- * Stored owner classifications by client id. One made before the supplier had
- * its present EX number (or for another one) does not answer whether that
- * exemption applies, so it is left out and the owner is asked again.
+ * Stored owner classifications by client id. For a supplier with an EX number
+ * only a decision about this number and this month applies; otherwise the owner
+ * is asked again.
  */
 export function storedSupplierClassifications(
   records: readonly LimitedVatStoreRecord[],
   clients: ReadonlyArray<SupplierFacts & { id?: number }>,
+  month?: string,
 ): Map<number, SupplierClassification> {
   const exNumbers = new Map(clients.map(client => [client.id, exNumberOf(client.invoice_vat_no)]));
   const map = new Map<number, SupplierClassification>();
   for (const record of records) {
     if (record.kind !== "supplier") continue;
-    const { clients_id, classification, ex_number } = record as LimitedVatSupplierRecord;
-    if (ex_number === exNumbers.get(clients_id)) map.set(clients_id, classification);
+    const { clients_id, classification, ex_number, month: decidedFor } = record as LimitedVatSupplierRecord;
+    const current = exNumbers.get(clients_id);
+    if (ex_number === current && (current === undefined || (month !== undefined && decidedFor === month))) map.set(clients_id, classification);
   }
   return map;
 }
@@ -689,7 +691,7 @@ export function kmdSteps(month: string, figures: Omit<LimitedVatKmdFigures, "not
     steps.push({ action: "enter_amount", row: "1", amount: figures.row_1_taxable_value, text: `Rida 1 (maksustatav väärtus): ${eur(figures.row_1_taxable_value)} EUR.` });
     steps.push({ action: "enter_amount", row: "4", amount: figures.row_4_vat, text: `Rida 4 (käibemaks): ${eur(figures.row_4_vat)} EUR.` });
     if (figures.row_6_eu_services_value !== 0) {
-      steps.push({ action: "enter_amount", row: "6", amount: figures.row_6_eu_services_value, text: `Rida 6 (ELi tarnijate teenuste väärtus): ${eur(figures.row_6_eu_services_value)} EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, kanna tema summa ritta 7.` });
+      steps.push({ action: "enter_amount", row: "6", amount: figures.row_6_eu_services_value, text: `Rida 6 (ELi tarnijate teenuste väärtus): ${eur(figures.row_6_eu_services_value)} EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra.` });
     }
     if (figures.row_7_non_eu_services_value !== 0) {
       steps.push({ action: "enter_amount", row: "7", amount: figures.row_7_non_eu_services_value, text: `Rida 7 (muude tarnijate teenuste väärtus): ${eur(figures.row_7_non_eu_services_value)} EUR.` });
@@ -711,7 +713,7 @@ export function kmdFigures(month: string, invoices: readonly LimitedVatIncludedI
   };
   return {
     ...figures,
-    note: "Rida 6 = teise liikmesriigi maksukohustuslasest tarnija, rida 7 = muu tarnija. Summad on jaotatud tarnija riigi järgi: kui ELi tarnija ei ole maksukohustuslane, kanna tema summa ritta 7. e-arveldaja KMD-s: kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5 (sisendkäibemaksu maha ei arvata); kui küsitakse, täida rida 12 käsitsi. Täpsed sammud ja summad: kmd_steps. See server KMD-d ei esita.",
+    note: "Rida 6 = teise liikmesriigi maksukohustuslasest tarnija, rida 7 = muu tarnija. Summad on jaotatud tarnija riigi järgi: kui ELi tarnija ei ole maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra. e-arveldaja KMD-s: kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5 (sisendkäibemaksu maha ei arvata); kui küsitakse, täida rida 12 käsitsi. Täpsed sammud ja summad: kmd_steps. See server KMD-d ei esita.",
     kmd_steps: kmdSteps(month, figures, invoices.length, reviewCount),
   };
 }

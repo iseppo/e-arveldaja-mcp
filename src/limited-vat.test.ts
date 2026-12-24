@@ -166,14 +166,19 @@ describe("limited VAT month computation", () => {
       .toMatchObject({ excluded: [], reviews: [{ code: "limited_vat_supplier_ex_number" }] });
   });
 
-  it("drops a saved decision once the supplier has another EX number", () => {
-    const record = (ex_number?: string) => ({ kind: "supplier" as const, key: "supplier:20", clients_id: 20, classification: "counts" as const, set_at: "2026-01-01", ...(ex_number ? { ex_number } : {}) });
-    const stored = (saved: string | undefined, now: string) => storedSupplierClassifications([record(saved)], [client(20, "Small Studio", "DEU", now)]).size;
-    expect(stored(undefined, "DE123456789")).toBe(1);
-    expect(stored(undefined, "DE123456789EX")).toBe(0);
-    expect(stored("DE123456789EX", "de 123456789 ex")).toBe(1);
-    expect(stored("DE123456789EX", "DE999EX")).toBe(0);
-    expect(stored("DE123456789EX", "DE123456789")).toBe(0);
+  it("uses a saved decision on an EX supplier only for the same number and month", () => {
+    const record = (ex?: { ex_number: string; month: string }) => ({ kind: "supplier" as const, key: "supplier:20", clients_id: 20, classification: "counts" as const, set_at: "2026-01-01", ...ex });
+    const applies = (saved: { ex_number: string; month: string } | undefined, now: string, month?: string) =>
+      storedSupplierClassifications([record(saved)], [client(20, "Small Studio", "DEU", now)], month).size === 1;
+    const march = { ex_number: "DE123456789EX", month: "2026-03" };
+    expect(applies(undefined, "DE123456789", "2026-03")).toBe(true);
+    expect(applies(undefined, "DE123456789EX", "2026-03")).toBe(false);
+    expect(applies(march, "de 123456789 ex", "2026-03")).toBe(true);
+    // The supplier may have extended the exemption to Estonia since.
+    expect(applies(march, "DE123456789EX", "2026-04")).toBe(false);
+    expect(applies(march, "DE123456789EX")).toBe(false);
+    expect(applies(march, "DE999EX", "2026-03")).toBe(false);
+    expect(applies(march, "DE123456789", "2026-03")).toBe(false);
   });
 
   it("excludes financial-service suppliers by default; the owner can override", () => {
@@ -354,7 +359,7 @@ describe("limited VAT month computation", () => {
       const result = computeLimitedVatMonth("2026-03", [input(invoice(2, aws.id!, "2026-03-05", [item(50)]), aws)], counts(aws.id!), {});
       expect(kmdFigures("2026-03", result.included).kmd_steps).toEqual([
         ...common(50, 12),
-        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, kanna tema summa ritta 7." },
+        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra." },
         ...tail(6, 12),
       ]);
     });
@@ -378,7 +383,7 @@ describe("limited VAT month computation", () => {
       const figures = kmdFigures("2026-03", result.included);
       expect(figures.kmd_steps).toEqual([
         ...common(142.59, 34.22),
-        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, kanna tema summa ritta 7." },
+        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra." },
         { step: 6, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (muude tarnijate teenuste väärtus): 92.59 EUR." },
         ...tail(7, 34.22),
       ]);

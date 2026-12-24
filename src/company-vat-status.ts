@@ -142,8 +142,13 @@ export interface LimitedVatSupplierRecord {
   key: string;
   clients_id: number;
   classification: "counts" | "excluded";
-  /** The EX number (EU small-business scheme) the owner decided about. The decision ends when the number changes. */
+  /**
+   * Set for a supplier with an EX number (EU small-business scheme): the decision
+   * covers this number and this month only, because the supplier can extend the
+   * same number's exemption to Estonia later.
+   */
   ex_number?: string;
+  month?: string;
   set_at: string;
 }
 

@@ -81,16 +81,23 @@ describe("dated VAT evidence", () => {
     invoice.items = undefined;
     expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
   });
-  it("still finds the missing VAT of an ordinary supplier in a month with an EX purchase", () => {
-    const d = books("limited");
-    purchase(d, 100, day, true);
-    const { invoice } = purchase(d, 1, day, true);
-    const ex = { ...client, id: 9001, invoice_vat_no: "FI102EX" };
-    invoice.clients_id = ex.id;
-    d.clients = [client, ex];
-    const result = inspect(d);
-    expect(result.issues).toMatchObject([{ code: "reverse_vat_review", amounts: { amount: 0, expected: 24 } }]);
-    expect(JSON.stringify(result)).toContain("EX");
+  it("allows an EX purchase to explain only its own VAT in the monthly comparison", () => {
+    const difference = (booked: number) => {
+      const d = books("limited");
+      purchase(d, 100, day, true);
+      const { invoice } = purchase(d, 1, day, true);
+      const ex = { ...client, id: 9001, invoice_vat_no: "FI102EX" };
+      invoice.clients_id = ex.id;
+      d.clients = [client, ex];
+      if (booked) d.journals.push({ ...row(900, 410, 404, booked, "2032-03-31"), document_number: "PKM-2032-03" });
+      const result = inspect(d);
+      expect(JSON.stringify(result.gaps)).toContain("EX");
+      return result.issues.map(issue => issue.amounts?.difference);
+    };
+    expect(difference(0)).toEqual([-24]);
+    expect(difference(24)).toEqual([]);
+    expect(difference(24.24)).toEqual([]);
+    expect(difference(240)).toEqual([216]);
   });
   it("does not clear an untaxed purchase from a name alone or conflicting supplier countries", () => {
     const d = books("full");
