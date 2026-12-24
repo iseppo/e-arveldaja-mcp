@@ -184,6 +184,9 @@ const COMPANY_OVERVIEW_VARIANTS: readonly PromptVariant[] = [
   { name: "sales", advertisedTools: ["compute_receivables_aging"] },
 ];
 const LIMITED_VAT_VARIANT: PromptVariant = { name: "limited-vat", advertisedTools: ["limited_vat"] };
+const LIGHTYEAR_VARIANTS: readonly PromptVariant[] = [
+  { name: "foreign-tax-credit", advertisedTools: ["check_foreign_tax_credit"] },
+];
 const MONTH_END_VARIANTS: readonly PromptVariant[] = [
   ...surfaceVariants("month_end_close_checklist", "run_accounting_report"),
   LIMITED_VAT_VARIANT,
@@ -491,7 +494,7 @@ const PROMPT_DEFINITIONS = [
     },
     featurePredicate: lightyearEnabled,
     requiredTools: ["book_lightyear_trades"],
-    variants: NO_VARIANTS,
+    variants: LIGHTYEAR_VARIANTS,
   },
 ] as const satisfies readonly PromptDefinition[];
 

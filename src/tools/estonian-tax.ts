@@ -28,6 +28,7 @@ import {
   VAT_REGISTRATION_THRESHOLD_DISPLAY,
   vatSourceById,
 } from "../estonian-tax-rules.js";
+import { DIVIDEND_FOREIGN_TAX_NOTE } from "../estonian-tax-rules-foreign-credit.js";
 import { logAudit } from "../audit-log.js";
 import { desandboxText } from "../external-text-renderer.js";
 import { validateAccounts } from "../account-validation.js";
@@ -864,7 +865,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       const complianceNotes = [
         "ÄS § 157 lg 1: väljamakse eeldab KINNITATUD majandusaasta aruannet ja kasumi jaotamise otsust. Kontrolli, et mõlemad on olemas, ja lisa osanike otsus kandele (attach_document, entity_type='journal'). " +
           DIVIDEND_RESTRICTIONS.map(rule => rule.code + " " + rule.summary).join(" "),
-        `TuMS § 50: dividendi tulumaks (${citRate.formatted}) deklareeritakse TSD lisal 7 ja tasutakse väljamakse kuule järgneva kuu 10. kuupäevaks.`,
+        `TuMS § 50: dividendi tulumaks (${citRate.formatted}) deklareeritakse TSD lisal 7 ja tasutakse väljamakse kuule järgneva kuu 10. kuupäevaks. ${DIVIDEND_FOREIGN_TAX_NOTE}`,
       ];
       // Reject non-positive dividends up front — a zero or negative net
       // would otherwise compute gross=0 and book an empty journal with

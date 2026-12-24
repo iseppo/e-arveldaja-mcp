@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+**The assistant can now sum up income tax withheld abroad, so you can deduct it from the tax on your own dividends.** If your company owns less than 10% of a foreign company and tax was withheld from its dividend, or from interest, that tax can reduce the income tax you pay when you distribute profit. For that it must be declared on TSD lisa 7 part Ib. The assistant prepares the lines by month and payer, with totals by country, and shows what can be deducted and what must be claimed back from the other country. It says what is still missing, which documents you need and where to get them, and writes a request in Estonian and English that you can send to your broker. It files and books nothing.
+
+Details: new read-only tool `check_foreign_tax_credit` (Lightyear account statement and/or `rows` from other brokers, `payer_facts`, `certificate_amounts`). Payer country, name, registry code, holding, maximum rate and certificate come from you and are never guessed from the ISIN. Amounts use the ECB rate of the day received. Dividends without visible tax are listed separately, because tax on an ADR is taken before the broker receives the money. Holdings of 10% or more and funds are not calculated. Credit used in earlier returns is not known to the assistant. EMTA guidance checked 2026-12-24.
+
+**When you prepare a dividend, the assistant reminds you to check for unused foreign tax.** The calculated tax and the entry do not change.
+
+Details: one sentence in `compliance_notes` of `prepare_dividend_package`.
+
 ## [0.64.0] - 2026-12-24
 
 Christmas Edition 2. Häid jõule, teist korda!

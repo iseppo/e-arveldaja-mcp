@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/e-arveldaja-mcp)](https://www.npmjs.com/package/e-arveldaja-mcp)
 
-MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 132 tools on the standard profile, 17 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
+MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 133 tools on the standard profile, 17 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
 
 > **Fewer double bookings, duplicate decisions in the chat, cleaner receipt re-checks (0.53.0).** A Wise fee or own transfer booked by hand, a payment that may pay an open invoice, and an invoice entered while you approved it from a PDF are held instead of booked twice; a stopped PDF invoice can be compared and finished right in the chat; re-checking a folder of booked receipts no longer holds files just because it is large. See the [changelog](CHANGELOG.md).
 >
@@ -168,13 +168,13 @@ Existing exposure flags remain compatible. If any legacy exposure flag is explic
 The tool list is sent into the model's context on every session, so it is a fixed per-session token cost. Several feature groups are opt-out — they are registered by default but can be dropped when a deployment does not use them:
 
 - `EARVELDAJA_DISABLE_LIGHTYEAR=1` — drops the Lightyear investment tools (`book_lightyear_*`, `parse_lightyear_*`, `lightyear_portfolio_summary`, `save_lightyear_booking_frequency`) and the `lightyear-booking` prompt. Use it when the company does not track investments.
-- `EARVELDAJA_DISABLE_TAX_TOOLS=1` — drops the Estonian tax helpers (`check_vat_registration_threshold`, `prepare_dividend_package`, `create_owner_expense_reimbursement`, `check_tax_free_limits`, `limited_vat`) and the VAT-threshold prompt. The statutory tax-rules advice behind `suggest_booking` is unaffected. Use it when you never run VAT-threshold/dividend/reimbursement/tax-free-limit workflows.
+- `EARVELDAJA_DISABLE_TAX_TOOLS=1` — drops the Estonian tax helpers (`check_vat_registration_threshold`, `prepare_dividend_package`, `create_owner_expense_reimbursement`, `check_tax_free_limits`, `limited_vat`, `check_foreign_tax_credit`) and the VAT-threshold prompt. The statutory tax-rules advice behind `suggest_booking` is unaffected. Use it when you never run VAT-threshold/dividend/reimbursement/tax-free-limit workflows.
 - `EARVELDAJA_DISABLE_REFERENCE_ADMIN=1` — drops the reference-data admin tools that create/update/delete bank accounts and invoice series and update invoice settings (plus the single-record `get_bank_account`/`get_invoice_series` reads). The `list_*`/`get_invoice_info`/`get_vat_info` reads stay. Use it when the chart of accounts, bank accounts, and invoice series are already set up and managed in the e-arveldaja UI.
 - `EARVELDAJA_DISABLE_ANNUAL_REPORT=1` — drops the year-end tools (`prepare_year_end_close`, `generate_annual_report_data`, `execute_year_end_close`, `save_annual_report_account_rule`). Use it for the bulk of the year; re-enable at closing time.
 - `EARVELDAJA_DISABLE_SALES=1` — drops the sales-invoicing side: the 11 sale-invoice tools, `create_recurring_sale_invoices`, and receivables aging (`compute_receivables_aging`). Payables aging and all purchase-invoice tools stay. Use it for purchase-side-only bookkeeping.
 - `EARVELDAJA_DISABLE_PRODUCTS=1` — drops the product-catalog tools (`list/get/create/update/deactivate/reactivate/delete_product`). Products are chiefly the sale-invoice line-item catalog (purchase items key on `cl_purchase_articles_id`, though they can also carry an optional `products_id`), so a `DISABLE_SALES` deployment usually sets this too. It only removes catalog management — creating either invoice type still works — so the flags stay independent.
 
-A lean purchase-side-only custom deployment with every disable flag set (incl. Lightyear) has 86 tools instead of the standard 132. Conversely, `EARVELDAJA_PROFILE=full` exposes the complete 151-tool catalog.
+A lean purchase-side-only custom deployment with every disable flag set (incl. Lightyear) has 86 tools instead of the standard 133. Conversely, `EARVELDAJA_PROFILE=full` exposes the complete 152-tool catalog.
 
 `EARVELDAJA_DOCUMENT_READING=1` (opt-in, off by default) lets your assistant read a single invoice itself: `process_accounting_document` gains `mode='read'` and `mode='verify'`, every value is checked against the printed text, and only the questions the server cannot settle are put to you before the draft is created. It adds no tool, so the tool counts above do not change.
 

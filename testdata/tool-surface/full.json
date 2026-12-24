@@ -1,10 +1,10 @@
 {
   "profile": "full",
   "measurement": {
-    "toolCount": 151,
-    "toolsListBytes": 246438,
-    "descriptionsBytes": 37128,
-    "inputSchemasBytes": 172806,
+    "toolCount": 152,
+    "toolsListBytes": 250331,
+    "descriptionsBytes": 37475,
+    "inputSchemasBytes": 176106,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 11291
@@ -5086,6 +5086,218 @@
       },
       "name": "limited_vat",
       "title": "Limited VAT Taxpayer"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "description": "Tax withheld abroad on a company's dividends (holding below 10%) and interest: ready lines for TSD lisa 7 part Ib, totals by country, what is still missing, documents to get and a request text for the broker. Read-only: files and books nothing. Run first without payer_facts, ask the owner for what needs lists, then run again. Never guess a fact.",
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "certificate_amounts": {
+            "description": "Gross and tax from a certificate when they differ from the statement, e.g. an ADR dividend shown with no tax. Used for part Ib only.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "currency": {
+                  "pattern": "^[A-Za-z]{3}$",
+                  "type": "string"
+                },
+                "gross": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "reference": {
+                  "maxLength": 80,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "withheld_tax": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "reference",
+                "gross",
+                "withheld_tax"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "date_from": {
+            "description": "First day received",
+            "type": "string"
+          },
+          "date_to": {
+            "description": "Last day received",
+            "type": "string"
+          },
+          "file_path": {
+            "description": "Lightyear AccountStatement CSV path/base64",
+            "type": "string"
+          },
+          "file_ref": {
+            "description": "Lightyear AccountStatement file reference",
+            "type": "string"
+          },
+          "payer_facts": {
+            "description": "Only facts the owner confirmed or a document shows. Entries for one payment add up.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "applies_to": {
+                  "description": "ISINs or payment references these facts cover",
+                  "items": {
+                    "maxLength": 80,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 200,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "certificate": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "acceptance_confirmed": {
+                      "description": "investment_firm only: EMTA or the accountant accepted this proof",
+                      "type": "boolean"
+                    },
+                    "confirms_each_payment": {
+                      "description": "true only when it shows each payment and agrees with the amounts used",
+                      "type": "boolean"
+                    },
+                    "issuer": {
+                      "description": "bank_transfer = the transfer itself shows income and tax",
+                      "enum": [
+                        "tax_authority",
+                        "withholding_agent",
+                        "bank",
+                        "bank_transfer",
+                        "investment_firm"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "confirms_each_payment"
+                  ],
+                  "type": "object"
+                },
+                "holding_at_least_10_percent": {
+                  "type": "boolean"
+                },
+                "is_fund": {
+                  "description": "true when the payer is a fund or ETF, not a company",
+                  "type": "boolean"
+                },
+                "max_rate_percent": {
+                  "description": "Highest rate that country could withhold: treaty rate, or its own law without a treaty",
+                  "maximum": 100,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "payer_country": {
+                  "description": "Country of the paying company, never read from the ISIN",
+                  "pattern": "^[A-Za-z]{2}$",
+                  "type": "string"
+                },
+                "payer_name": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "payer_registry_code": {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "applies_to"
+              ],
+              "type": "object"
+            },
+            "maxItems": 300,
+            "type": "array"
+          },
+          "rows": {
+            "description": "Payments from other brokers, one per payment. Not those already in the file.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "currency": {
+                  "pattern": "^[A-Za-z]{3}$",
+                  "type": "string"
+                },
+                "gross": {
+                  "description": "Before foreign tax",
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "instrument": {
+                  "maxLength": 80,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "isin": {
+                  "maxLength": 12,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "dividend",
+                    "interest",
+                    "fund_distribution"
+                  ],
+                  "type": "string"
+                },
+                "received_on": {
+                  "description": "Day the money arrived",
+                  "type": "string"
+                },
+                "reference": {
+                  "description": "Unique ID of the payment",
+                  "maxLength": 80,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "withheld_tax": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "reference",
+                "kind",
+                "received_on",
+                "currency",
+                "gross",
+                "withheld_tax"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "check_foreign_tax_credit",
+      "title": "Check Foreign Tax Credit"
     },
     {
       "annotations": {
