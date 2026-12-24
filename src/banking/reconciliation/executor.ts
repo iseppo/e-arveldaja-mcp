@@ -152,6 +152,12 @@ import type {
   SuggestMatchesInput,
 } from "./types.js";
 
+/** Its own entry: the confirmation that follows may still be refused. */
+function logClientUpdate(tool: string, transactionId: number, clientsId: number | null | undefined): void {
+  logAudit({ tool, action: "UPDATED", entity_type: "transaction", entity_id: transactionId,
+    summary: `Set the client of transaction ${transactionId} before confirming it`, details: { clients_id: clientsId } });
+}
+
 /**
  * Error code for a non-indeterminate confirm failure. The api's pre-mutation
  * refusals (payer/invoice client mismatch, ambiguous linked-invoice clients)
@@ -949,6 +955,7 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
         mutate: async () => {
           try {
             await api.transactions.update(descriptor.transactionId, { clients_id: descriptor.invoiceClientsId ?? undefined });
+            logClientUpdate("auto_confirm_exact_matches", descriptor.transactionId, descriptor.invoiceClientsId);
             clientWritten = true;
             return { outcome: "completed", known_objects: [{ entity_type: "transaction", entity_id: descriptor.transactionId, outcome: "updated" }] };
           } catch (err) {
@@ -961,6 +968,7 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
     commands.push({
       id: reconInvoiceConfirmCommandId(descriptor.transactionId),
       category: RECON_CONFIRM_INVOICE_CATEGORY,
+      ...(descriptor.needsClientUpdate ? { continues_previous: true } : {}),
       prepare: async () => {
         api.transactions.invalidateListCache(); // uncached: gates the mutation below
         const fresh = await api.transactions.get(descriptor.transactionId);
@@ -2943,6 +2951,7 @@ export async function executeInterAccount(
         mutate: async () => {
           try {
             await api.transactions.update(action.confirmedTxId, { clients_id: companyClientsId ?? undefined });
+            logClientUpdate("reconcile_inter_account_transfers", action.confirmedTxId, companyClientsId);
             clientWritten = true;
             return { outcome: "completed", known_objects: [{ entity_type: "transaction", entity_id: action.confirmedTxId, outcome: "updated" }] };
           } catch (err) {
@@ -2955,6 +2964,7 @@ export async function executeInterAccount(
     commands.push({
       id: reconTransferConfirmCommandId(action.confirmedTxId),
       category: RECON_CONFIRM_TRANSFER_CATEGORY,
+      ...(needsClientUpdate ? { continues_previous: true } : {}),
       prepare: async () => {
         api.transactions.invalidateListCache(); // uncached: gates the mutation below
         const fresh = await api.transactions.get(action.confirmedTxId);
@@ -3007,6 +3017,7 @@ export async function executeInterAccount(
       commands.push({
         id: reconDeleteDuplicateCommandId(deleteTxId),
         category: RECON_DELETE_DUPLICATE_CATEGORY,
+        continues_previous: true,
         prepare: async () => {
           api.transactions.invalidateListCache(); // uncached: gates the mutation below
           let fresh = await api.transactions.get(deleteTxId);

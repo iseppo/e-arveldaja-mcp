@@ -1,3 +1,5 @@
+import { assertInvocationMayWrite, hasWritten, runInvocation, stopCauseOf, type InvocationRun } from "../invocation-stop.js";
+import { installShutdownHandlers } from "../shutdown.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -342,6 +344,7 @@ export async function createMcpServer(
       assertSnapshotCurrent(connectionState, snapshot);
     }
     assertWriteAllowedAfterSwitch(connectionState, snapshot, method);
+    assertInvocationMayWrite(method);
   };
   const onWriteSucceeded = (method: string, status: number | undefined) =>
     recordWriteSucceededAfterSwitch(connectionState, invocationStorage.getStore(), method, status);
@@ -525,7 +528,8 @@ export async function createMcpServer(
       // Do not issue a new review while the edit waits for hidden identity reads.
       const finishEdit = isSaleEdit(toolName, args[0]) ? beginSaleEdit() : undefined;
       try {
-        return await invocationStorage.run(snapshot, async () => {
+        return await runInvocation({ toolName, mayWrite: !isReadOnly, signal: extra?.signal }, run => invocationStorage.run(snapshot, async () => {
+          run.record = () => recordStoppedCall(run, snapshot);
           // A year check must neither migrate audit files nor persist an
           // identity mapping or issue a KMKR POST. It reads /invoice_info itself.
           const yearCheck = toolName === "run_accounting_report" && isRecord(args[0]) && args[0].report === "year_check";
@@ -550,7 +554,7 @@ export async function createMcpServer(
           const runInExtra = extra
             ? () => runWithExtra(extra, () => handler(...args))
             : () => handler(...args);
-          const result = await runInExtra();
+          const result = await runInExtra().finally(() => recordStopAtEnd(run));
           // A handler that records per-row errors still gets the stop. The
           // refused call sent no write: its own unconfirmed pending switch
           // refused its first write (or plan consumption) and every request
@@ -560,7 +564,7 @@ export async function createMcpServer(
           return snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
             ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0], snapshot.issuedPlanHandle === true)
             : result;
-        });
+        }));
       } catch (error) {
         if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
         // When a mutation is interrupted by a connection switch, leave a
@@ -617,6 +621,43 @@ export async function createMcpServer(
         }
       }
     }) as unknown as T;
+  }
+
+  /** What a stopped call wrote and left undone, for the owner to find in the audit log. False: not recorded. */
+  function recordStoppedCall(run: InvocationRun, snapshot: ConnectionSnapshot): boolean {
+    const connectionName = connectionNames[snapshot.index];
+    const cause = stopCauseOf(run);
+    const name = (write: { method: string; path: string }) => `${write.method} ${write.path}`;
+    const uncertain = [...run.uncertainWrites, ...run.openWrites].map(name);
+    return logAudit({
+      tool: run.toolName,
+      action: "STOPPED",
+      entity_type: "tool_execution",
+      summary: `"${run.toolName}" was stopped because ${cause === "cancelled" ? "the call was cancelled" : "the server was closing"}. ` +
+        (uncertain.length > 0
+          ? "It is not known whether e-arveldaja applied every write."
+          : "e-arveldaja answered every write that was sent."),
+      details: {
+        writes_sent: run.writesSent,
+        ...(run.localChanges > 0 ? { local_changes: run.localChanges } : {}),
+        ...(uncertain.length > 0 ? { writes_without_answer: uncertain.join("; ") } : {}),
+        ...(run.lastWrite ? { last_write: name(run.lastWrite) } : {}),
+        ...(run.notStarted.length > 0 ? { not_started: run.notStarted.join("; ") } : {}),
+        next_action: uncertain.length > 0
+          ? "Check in e-arveldaja whether the unanswered write was applied before repeating anything."
+          : "Check the last write in e-arveldaja if no entry above describes it. Make a new preview for the rest.",
+      },
+    // A long wait would block the signal handling: the caller tries again instead.
+    }, { ...(connectionName ? { connectionName } : {}), lockTimeoutMs: 300 });
+  }
+
+  /** The client gets no answer to a stopped call. The call stays listed as running until this is written. */
+  async function recordStopAtEnd(run: InvocationRun): Promise<void> {
+    if (!stopCauseOf(run) || !hasWritten(run)) return;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      if (run.record?.() !== false) return;
+      await new Promise(resolve => setTimeout(resolve, 700));
+    }
   }
 
   function companySwitchPayload({ fromIndex, toIndex }: { fromIndex: number; toIndex: number }) {
@@ -713,6 +754,7 @@ export async function createMcpServer(
   }
 
   // Start server
+  installShutdownHandlers();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 

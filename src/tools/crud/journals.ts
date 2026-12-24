@@ -40,6 +40,7 @@ import {
   validateUpdateFields,
 } from "./shared.js";
 import { isMutationIndeterminate } from "../../mutation-outcome.js";
+import { stopBeforeNextItem } from "../../invocation-stop.js";
 import { CompanySwitchConfirmationRequiredError } from "../../connection-safety.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../../api/journals.api.js";
 import { salaryJournalCheck } from "../../banking/salary-payment-guard.js";
@@ -739,6 +740,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       let accounts: Account[] | undefined;
       let stoppedEarly: RateLimitBatchStop | undefined;
       for (const [index, id] of unique.entries()) {
+        if (stopBeforeNextItem(unique.length - index, "journals")) break;
         // Equity guards with no flags: an exception is confirmed alone with confirm_journal.
         // A guarded draft holds the connection's equity lock from its check through its confirm (Astra rr1 A1).
         let releaseEquityLock: () => void = () => {};

@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 244032,
+    "toolsListBytes": 244042,
     "descriptionsBytes": 37031,
-    "inputSchemasBytes": 170497,
+    "inputSchemasBytes": 170507,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -297,6 +297,7 @@
               "SENT",
               "DELETE_FAILED",
               "CONNECTION_SWITCH_INTERRUPTED",
+              "STOPPED",
               "MUTATION_INDETERMINATE",
               "LOG_CLEARED"
             ],

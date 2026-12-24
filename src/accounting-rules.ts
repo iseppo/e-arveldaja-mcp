@@ -1,4 +1,5 @@
-import { closeSync, constants as fsConstants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "fs";
+import { assertLocalChangeAllowed, asUpkeep, noteLocalChange } from "./invocation-stop.js";
+import { closeSync, constants as fsConstants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync as writeFileSyncRaw, writeSync } from "fs";
 import { createHash, randomUUID } from "crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "path";
 import { z } from "zod";
@@ -8,6 +9,13 @@ import { getGlobalConfigDir, writePrivateFile } from "./config.js";
 import { normalizeCompanyName } from "./company-name.js";
 import { canonicalBusinessText } from "./mcp-json.js";
 import { MAX_JSON_INPUT_SIZE, safeJsonParse } from "./tools/crud/shared.js";
+
+/** A call stopped before its first change leaves the files as they are. */
+const writeFileSync: typeof writeFileSyncRaw = (...args) => {
+  assertLocalChangeAllowed();
+  writeFileSyncRaw(...args);
+  noteLocalChange();
+};
 
 const liabilityClassificationSchema = z.enum(["current", "non_current"]);
 const cashFlowCategorySchema = z.enum(["operating", "investing", "financing"]);
@@ -523,7 +531,7 @@ function ensureCompanyBundleMigrated(globalConfigDir: string, company: Accountin
   const companyDir = companyBundleDir(globalConfigDir, company.key);
   const companyLegacy = resolve(globalConfigDir, companyScopeName(company.key), LEGACY_FILE_NAME);
   try {
-    withBundleLock(companyDir, () => {
+    asUpkeep(() => withBundleLock(companyDir, () => {
       const candidates = connectionStoreCandidates(globalConfigDir, company);
       if (existsSync(companyDir)) {
         finishStagedLegacyFile(companyDir, companyLegacy);
@@ -568,7 +576,7 @@ function ensureCompanyBundleMigrated(globalConfigDir: string, company: Accountin
       renameSync(staging, companyDir);
       finishStagedLegacyFile(companyDir, companyLegacy);
       if (candidates.length > 1) companyStorageNotices.set(key, unmergedNotice(candidates.slice(1).map(c => c.scope), globalConfigDir));
-    });
+    }));
   } catch (error) {
     failedCompanyMigrations.add(key);
     process.stderr.write(`[accounting-rules] Could not prepare the company rules store ${companyDir} (${(error as Error).message}); this process keeps the per-key store.\n`);

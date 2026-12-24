@@ -1,3 +1,4 @@
+import { stopBeforeNextItem } from "../invocation-stop.js";
 import { saleCreateRecoveryFor, saleCreateRecoveryRoute, saleLedgerScope, saleCreateIntent, heldSaleCreate, postSaleWithRecovery, type SaleCreateRecoverySession } from "../sales/create-recovery.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { withSaleInvoiceLock } from "../sales/invoice-lock.js";
@@ -390,7 +391,8 @@ async function runRecurringClone(
       // A number that a failed copy left free: later copies stop, so invoice numbers get no gap.
       let unusedNumber: string | undefined;
 
-      for (const source of sourceInvoices) {
+      for (const [sourceIndex, source] of sourceInvoices.entries()) {
+        if (!isDryRun && stopBeforeNextItem(sourceInvoices.length - sourceIndex, "invoices")) break;
         if (!source.id) {
           results.push({
             source_number: source.number,

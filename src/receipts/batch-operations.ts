@@ -1,3 +1,4 @@
+import { stopBeforeNextItem } from "../invocation-stop.js";
 import { ownerReceiptHold, ownerReceiptKey } from "./owner-booking.js";
 import { crossCheckSupplierWithRegistry } from "./registry-supplier-check.js";
 import { plainFailureOutcome as fail, plainSuccessOutcome as ok, type OperationOutcome } from "../operation-outcome.js";
@@ -1295,6 +1296,7 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         const createdSupplierClientIds = new Map<string, number>();
         const results: ReceiptBatchFileResult[] = [];
         const attachmentBudget = newAttachmentCheckBudget();
+        let stopped = false;
         const findAttached = (fileSnapshot: ReceiptFileSnapshot, invoiceNumber: string | undefined, gross?: number, date?: string) =>
           findAttachedInvoice(this.api, context.purchaseInvoices, fileSnapshot.sha256, invoiceNumber, {
             backfill: loopOptions.backfill, budget: attachmentBudget,
@@ -1303,6 +1305,16 @@ class ReceiptBatchOperationsImpl implements ReceiptBatchOperations {
         for (let index = 0; index < snapshot.files.length; index++) {
           const fileSnapshot = snapshot.files[index]!;
           await reportProgress(index, snapshot.files.length);
+          if (!dryRun && !stopped) stopped = stopBeforeNextItem(snapshot.files.length - index, "files");
+          if (stopped) {
+            results.push({
+              file: fileSnapshot.file,
+              classification: "unclassifiable",
+              status: "needs_review",
+              notes: ["Not started: the call was stopped. Nothing was created for this file."],
+            });
+            continue;
+          }
           const keptIndex = fileCopies[index]!.duplicate_of;
           if (keptIndex !== undefined) {
             // A byte-identical copy: never extracted or booked. Its

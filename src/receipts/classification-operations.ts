@@ -1,3 +1,4 @@
+import { stopBeforeNextItem } from "../invocation-stop.js";
 import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import { retainedEarningsAccounts, shareCapitalAccountsTouched } from "../equity-journal-guard.js";
 import { AccountingRulesInvalidError } from "../accounting-rules.js";
@@ -99,6 +100,8 @@ import {
   shouldProcessExpenseAsPurchaseInvoice,
   transactionClassificationStatus,
 } from "./classification-policy.js";
+
+const STOPPED_NOTE = "The call was stopped: the remaining payments were not started.";
 
 // Typed classification operations. The interface references NO MCP types — inputs
 // and results are plain typed data and the operation returns UNWRAPPED domain
@@ -1051,7 +1054,13 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     const reviewReasons: NonNullable<ApplyClassificationGroupResult["review_reasons"]> = [];
     const failures: NonNullable<ApplyClassificationGroupResult["direct_partials"]> = [];
     let previewCount = 0;
-    for (const transaction of freshTransactions) {
+    let stopped = false;
+    for (const [position, transaction] of freshTransactions.entries()) {
+      if (!dryRun && stopBeforeNextItem(freshTransactions.length - position, "payments of the current group")) {
+        stopped = true;
+        notes.push(STOPPED_NOTE);
+        break;
+      }
       const id = transaction.id!;
       const approvedSnapshot = snapshotBankTransaction(transaction);
       const direction = approvedSnapshot.trusted_direction;
@@ -1170,7 +1179,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     }
     const status: ApplyClassificationGroupResult["status"] = dryRun
       ? (previewCount > 0 ? "dry_run_preview" : "skipped")
-      : failures.length > 0 ? "failed" : linkedTransactionIds.length > 0 ? "applied" : "skipped";
+      : stopped || failures.length > 0 ? "failed" : linkedTransactionIds.length > 0 ? "applied" : "skipped";
     // A definitive refusal can precede a success in the same group. Keep
     // every affected ID once we know the group cannot safely be replayed.
     const directPartials = linkedTransactionIds.length || failures.some(row => row.client_update || row.confirmation === "unknown")
@@ -1657,6 +1666,18 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     for (let index = 0; index < groups.length; index++) {
       const group = groups[index]!;
       await reportProgress(index, groups.length);
+      if (!dryRun && stopBeforeNextItem(groups.length - index, "groups")) {
+        for (const rest of groups.slice(index)) {
+          results.push({
+            category: rest.category,
+            counterparty: rest.display_counterparty,
+            status: "failed",
+            notes: [STOPPED_NOTE],
+            transactions: rest.transactions.map(transaction => transaction.id).filter((id): id is number => id !== undefined),
+          });
+        }
+        break;
+      }
       const notes: string[] = [];
       const transactionIds = group.transactions.map(transaction => transaction.id).filter((id): id is number => id !== undefined);
       const createdInvoiceIds: number[] = [];
@@ -1745,7 +1766,13 @@ class ClassificationOperationsImpl implements ClassificationOperations {
           continue;
         }
 
-        for (const transaction of freshTransactions) {
+        let stopped = false;
+        for (const [position, transaction] of freshTransactions.entries()) {
+          if (!dryRun && stopBeforeNextItem(freshTransactions.length - position, "payments of the current group")) {
+            stopped = true;
+            notes.push(STOPPED_NOTE);
+            break;
+          }
           // A classification group may still carry an incoming row (refund,
           // chargeback) — never book it as a purchase invoice and confirm it.
           // Only a checksum-verified marker proves the direction (a flipped dir=).
@@ -2105,7 +2132,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
 
         const status = dryRun
           ? (wouldCreateCount > 0 ? "dry_run_preview" : "skipped")
-          : partialMutations.length > 0
+          : stopped || partialMutations.length > 0
             ? "failed"
             : attemptedCreateCount > 0 && linkedTransactionIds.length === attemptedCreateCount
               ? "applied"

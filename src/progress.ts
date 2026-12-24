@@ -1,3 +1,4 @@
+import { isShuttingDown } from "./invocation-stop.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export interface ToolExtra {
@@ -62,7 +63,8 @@ function progressDisabled(): boolean {
  * No-op if the client didn't supply a progress token.
  */
 export async function reportProgress(progress: number, total?: number): Promise<void> {
-  if (progressDisabled()) return;
+  // Nobody reads it any more, and an unread pipe would hold the call up.
+  if (progressDisabled() || isShuttingDown()) return;
   const extra = toolExtraStorage.getStore();
   if (!extra) return;
   const progressToken = extra?._meta?.progressToken;

@@ -2,9 +2,9 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 43163,
+    "toolsListBytes": 43173,
     "descriptionsBytes": 4625,
-    "inputSchemasBytes": 33906,
+    "inputSchemasBytes": 33916,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -118,6 +118,7 @@
               "SENT",
               "DELETE_FAILED",
               "CONNECTION_SWITCH_INTERRUPTED",
+              "STOPPED",
               "MUTATION_INDETERMINATE",
               "LOG_CLEARED"
             ],
