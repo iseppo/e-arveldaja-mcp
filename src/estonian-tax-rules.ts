@@ -584,6 +584,36 @@ export const LIMITED_TAXPAYER_RULES: readonly TaxRuleReference[] = [
 ];
 
 /**
+ * The EU small-business scheme seen from the seller: an Estonian company that
+ * sells in another member state without that state's VAT. Information only; no
+ * tool applies for it, tracks foreign thresholds or files the quarterly report.
+ */
+export const SMALL_BUSINESS_ABROAD_RULES: readonly TaxRuleReference[] = [
+  {
+    code: "KMS § 19¹",
+    title: "Käibemaksuvabastus teises liikmesriigis (väikeettevõtete erikord, EX-number)",
+    summary:
+      "Vabatahtlik kord Eesti ettevõtjale, kellel tekiks teises liikmesriigis käibemaksukohustus, nt müük sealsetele eraisikutele või seal kohapeal toimuv tasuline üritus. Eestis müümist see ei muuda. Teenuse puhul, mille käibemaksu arvestab teise riigi ettevõtjast ostja ise, pole seda tavaliselt vaja. " +
+      "Tingimused: käive kogu ELis, Eesti kaasa arvatud, on jooksval ja eelmisel aastal kuni 100 000 €, käive selles riigis ei ületa samal ajal sealset piirmäära (mõnes riigis vaadatakse ka üle-eelmist aastat) ja seal ei ole püsivat tegevuskohta. Impordi erikorra (IOSS) kasutajale see ei sobi. Vabastus hõlmab kogu käivet selles riigis.",
+    basis: "KMS § 19¹ lg 1–2¹; püsiva tegevuskoha tingimus: EMTA selgitus",
+  },
+  {
+    code: "KMS § 19¹ lg 6–7",
+    title: "EX-numbri taotlemine e-MTAs",
+    summary:
+      "e-MTA: Registrid ja päringud – Väikeettevõtete erikorra kasutajaks registreerimine (VKE) – Uus avaldus. Vaja on jooksva ja eelmise aasta (mõne riigi puhul ka üle-eelmise aasta) käivet riikide kaupa, vahel kaubad ja teenused eraldi, ning riike, kus vabastust soovitakse. Vastus tuleb üldjuhul 35 tööpäeva jooksul. Kasuta vabastust igas riigis alles päevast, mil maksuhaldur teatas selle riigi jaoks EX-numbri või, kui riik lisati hiljem, kinnitas olemasoleva numbri kehtivuse pärast avalduse muutmist. Enne seda kehtivad selle riigi tavalised käibemaksureeglid.",
+    basis: "KMS § 19¹ lg 1, 4, 6 ja 7; EMTA väikeettevõtete erikorra juhend",
+  },
+  {
+    code: "KMS § 19¹ lg 8–9",
+    title: "Kohustused EX-numbri kasutajale",
+    summary:
+      "Iga kvartali käive Eestis ja teistes liikmesriikides esitatakse e-MTAs kvartalile järgneva kuu lõpuks, ka siis, kui käivet ei olnud (märge „0”). Esimeses aruandes on ka eelmises kvartalis pärast avalduse esitamist tekkinud käive. Kui ELi käive ületab 100 000 €, tuleb sellest 15 tööpäeva jooksul teatada ja esitada käive kvartali algusest kuni ületamiseni; vabastus lõpeb ületamise päeval. Vabastusega teenus on maksuvaba käive, mitte 0% määraga käive. Selle müügiga seotud kulude sisendkäibemaksu ei saa maha arvata ja kui ettevõttel on ka maksustatavat käivet, tuleb üldkulude sisendkäibemaks jaotada. e-arveldajas eraldi müügiartiklit selle korra jaoks ei ole: lähim on „Käibemaksuvaba käive”; enne esimest arvet küsi EMTA-lt või raamatupidajalt, kuidas see käibedeklaratsioonil näidata. Teiste riikide piirmäärasid ega aruande tähtaega see server ei jälgi.",
+    basis: "KMS § 19¹ lg 8, 9, 11 ja 12; KMS § 15 lg 4 p 1; KMS § 29 lg 1; KMS § 32–33",
+  },
+];
+
+/**
  * When the figures in this module were last verified against EMTA /
  * Riigi Teataja. Bump on every verification pass so the pull resource tells
  * the operator how fresh the reference data is.
@@ -602,6 +632,7 @@ export interface TaxRulesReference {
   profit_distribution_rules: readonly TaxRuleReference[];
   accounting_process_rules: readonly TaxRuleReference[];
   limited_taxpayer_rules: readonly TaxRuleReference[];
+  small_business_abroad_rules: readonly TaxRuleReference[];
   limited_taxpayer_guidance: LimitedVatGuidance;
 }
 
@@ -609,7 +640,7 @@ export interface TaxRulesReference {
 export function buildTaxRulesReference(): TaxRulesReference {
   return {
     note:
-      "Estonian VAT / income-tax / accounting reference for booking. The latest EMTA / Riigi Teataja check covers 2027 VAT rates, registration thresholds, KMS § 30, dividend tax, OÜ distribution restrictions, fringe benefits (TuMS § 48), TuMS § 49 limits, the limited-taxpayer rules (KMS § 21) and RPS § 10, 12 and 15. " +
+      "Estonian VAT / income-tax / accounting reference for booking. The latest EMTA / Riigi Teataja check covers 2027 VAT rates, registration thresholds, KMS § 30, dividend tax, OÜ distribution restrictions, fringe benefits (TuMS § 48), TuMS § 49 limits, the limited-taxpayer rules (KMS § 21), the small-business scheme abroad (KMS § 19¹) and RPS § 10, 12 and 15. " +
       "For tax periods from 2027-01-01 the VAT return also holds the partner invoice data (KMD INF) and the intra-Community supply data (VD), so there is no separate VD report; KMD row numbers do not change. " +
       "Other entries retain their earlier verification dates (2026-06 unless specified separately). " +
       "Notes are advisory — confirm with the user before applying a restriction; the cumulative TuMS § 49 limits require the company's year-to-date payroll and, for the 10% limit, the profit of the last financial year ended by 1 January to compute the taxable excess.",
@@ -623,6 +654,7 @@ export function buildTaxRulesReference(): TaxRulesReference {
     profit_distribution_rules: PROFIT_DISTRIBUTION_RULES,
     accounting_process_rules: ACCOUNTING_PROCESS_RULES,
     limited_taxpayer_rules: LIMITED_TAXPAYER_RULES,
+    small_business_abroad_rules: SMALL_BUSINESS_ABROAD_RULES,
     limited_taxpayer_guidance: buildLimitedVatGuidance(),
   };
 }

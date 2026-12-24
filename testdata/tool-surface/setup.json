@@ -11,7 +11,7 @@
     },
     "serverInstructionsBytes": 762,
     "promptMetadataBytes": 13113,
-    "resourceMetadataBytes": 3261
+    "resourceMetadataBytes": 3316
   },
   "serverInstructions": "Setup mode:\n- No API credentials are configured, so e-arveldaja API-dependent tools and resources return setup guidance.\n- Local file-analysis tools such as accounting_inbox, extract_pdf_invoice, validate_invoice_data, parse_lightyear_statement, parse_lightyear_capital_gains, receipt_batch (mode=\"scan\") remain available.\n- Call get_setup_instructions for the exact credential setup steps.\n- list_connections returns the currently configured connections (0 until credentials are added).\n- Workflow prompts remain listed for discovery, but API-backed workflows require credentials and will tell you to run setup first.\n- Audit logs remain human-readable Markdown under logs/, but no audit log file exists until a configured connection performs a mutating action.",
   "tools": [
@@ -7962,7 +7962,7 @@
       "uri": "earveldaja://invoice_info"
     },
     {
-      "description": "Estonian VAT / income-tax / accounting reference: standard VAT-rate and dividend-CIT timelines, reduced rates, input-VAT deduction & tax-free-limit rules (KMS § 30 lg 1–4; TuMS § 48–49), profit-distribution rules (ÄS § 157 and § 520¹; TuMS § 50), and RPS process rules (corrections, inventory, retention)",
+      "description": "Estonian VAT / income-tax / accounting reference: standard VAT-rate and dividend-CIT timelines, reduced rates, input-VAT deduction & tax-free-limit rules (KMS § 30 lg 1–4; TuMS § 48–49), profit-distribution rules (ÄS § 157 and § 520¹; TuMS § 50), RPS process rules (corrections, inventory, retention), and selling in other EU countries without VAT (EX number)",
       "mimeType": "text/plain",
       "name": "tax_rules",
       "title": "Tax Rules",
