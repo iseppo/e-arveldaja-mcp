@@ -18,7 +18,7 @@ function fixture(data: YearLedger = capitalLedger("planted")) {
       getInvoiceInfo: async () => ({ invoice_company_name: "OÜ Kujuteldav Komeet" }) },
     journals: { listAllWithPostings: vi.fn(async () => journals) },
     saleInvoices: { listAll: vi.fn(async () => data.sales!) }, purchaseInvoices: { listAll: async () => data.purchases! },
-    clients: { listAll: async () => [] }, transactions: { listAll: async () => data.transactions! },
+    clients: { listAll: async () => data.clients! }, transactions: { listAll: async () => data.transactions! },
   };
   return { journals, api, read: (sales = true) => loadYearCheck(api as unknown as ApiContext, {
     year: 2032, period: { to: "2032-10-31" },
@@ -27,7 +27,96 @@ function fixture(data: YearLedger = capitalLedger("planted")) {
   }, true, data.asOf) };
 }
 
+function purchaseBatch(count: number) {
+  const d = yearScenario("clean");
+  const source = d.journals.find(j => j.operation_type === "PURCHASE_INVOICE")!;
+  d.journals = d.journals.filter(j => j !== source);
+  d.purchases = Array.from({ length: count }, (_, i) => {
+    const id = 80100 + i, amount = i + 1;
+    d.journals.push({ ...source, id: 88100 + i, operations_id: id,
+      postings: [{ type: "D", amount, accounts_id: 81004 }, { type: "C", amount, accounts_id: 81011 }] });
+    return { ...d.purchases![0], id, number: "T-" + id, net_price: amount, gross_price: amount };
+  });
+  const { api, full } = fixture(d);
+  const get = vi.fn(async (id: number) => ({ ...d.purchases!.find(i => i.id === id)!, items: [{ custom_title: "Paber" }] }));
+  Object.assign(api.purchaseInvoices, { get });
+  return { d, full, get, api };
+}
+
 describe("GET list evidence", () => {
+  it("samples only the 20 largest expenses without policy and summarises the skipped invoices once", async () => {
+    const { d, full, get } = purchaseBatch(130);
+    d.purchases!.reverse();
+    const report = await full();
+    expect(get.mock.calls.flat()).toEqual(d.purchases!.slice(0, 20).map(p => p.id));
+    expect(report.purchase_details_missing).toBe(110);
+    expect(report.checks.find(c => c.id === 12)?.gaps).toEqual([expect.stringContaining("110")]);
+  });
+  it("combines policy, dated VAT and multiple-account suppliers without duplicate reads", async () => {
+    const { d, full, get } = purchaseBatch(6);
+    d.assetThreshold = 6;
+    const rows = d.journals.filter(j => j.operation_type === "PURCHASE_INVOICE");
+    d.clients!.push({ ...d.clients![0], id: 71083, cl_code_country: "DEU" }, { ...d.clients![0], id: 71084 });
+    d.accounts.push(account(81111, "Sisendkäibemaks", "Varad"));
+    d.purchases![0].clients_id = 71083;
+    rows[1].postings[0].accounts_id = 81111;
+    for (const n of [2,3]) d.purchases![n].clients_id = 71084;
+    rows[3].postings[0].accounts_id = 81007;
+    await full();
+    expect(get.mock.calls.flat().sort()).toEqual([80100,80101,80102,80103,80105]);
+    get.mockClear();
+    d.vatHistory = undefined;
+    await full();
+    expect(get.mock.calls.flat().sort()).toEqual([80102,80103,80105]);
+  });
+  it("does not starve two small comparable purchases behind a hundred larger single-account bills", async () => {
+    const { d, full, get } = purchaseBatch(102);
+    const rows = d.journals.filter(j => j.operation_type === "PURCHASE_INVOICE");
+    d.purchases![0].clients_id = d.purchases![1].clients_id = 71084;
+    d.purchases![0].net_price = d.purchases![0].gross_price = 2;
+    rows[0].postings.forEach(p => { p.amount = 2; });
+    rows[0].postings[0].accounts_id = 81007;
+    get.mockImplementation(async id => ({ ...d.purchases!.find(i => i.id === id)!, items: [{ custom_title: "Mobiilside" }] }));
+    expect((await full()).findings.find(f => f.code === "purchase_classification"))
+      .toMatchObject({ purchase_ids: [80100, 80101] });
+    expect(get.mock.calls.flat()).toHaveLength(22);
+    expect(get.mock.calls.flat()).toEqual(expect.arrayContaining([80100, 80101]));
+  });
+  it("prioritises a small foreign supply even when many expense invoices reach the policy limit", async () => {
+    const { d, full, get } = purchaseBatch(101);
+    d.assetThreshold = 2;
+    d.vatHistory![0].status = "none";
+    d.clients!.push({ ...d.clients![0], id: 71083, cl_code_country: "DEU" });
+    d.purchases![0].clients_id = 71083;
+    d.purchases![0].vat_price = 0;
+    get.mockImplementation(async id => ({ ...d.purchases!.find(i => i.id === id)!,
+      items: [{ custom_title: "Pilveteenus", total_net_price: id - 80099 }] }));
+    const result = await full();
+    expect(get.mock.calls[0]).toEqual([80100]);
+    expect(result.findings.some(f => f.code === "foreign_service_review")).toBe(true);
+    expect(result.purchase_details_missing).toBe(1);
+  });
+  it("ages the read-only VAT cache against the supplied observation day", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yc-clock-"));
+    try {
+      vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
+      const d = yearScenario("clean");
+      d.vatHistory = undefined;
+      const { api, full } = fixture(d);
+      const vat_number = "EE000000009";
+      Object.assign(api.readonly, { getVatInfo: async () => ({ vat_number }) });
+      writeFileSync(join(dir, "limited-vat.json"), JSON.stringify([{ kind: "emta_lookup", vat_number,
+        key: "emta_lookup:" + vat_number, looked_up_at: "2033-06-22T00:00:00Z", evidence: { kind: "success",
+          registration: { vat_number, limited: false, registered_on: "2031-02-05", decision_on: "2031-02-01" } } }]));
+      const stale = await full();
+      expect(stale.checks.find(c => c.id === 6)?.status).toBe("could_not_check");
+      expect(stale.answered_count).toBe(0);
+      d.asOf = "2033-06-23";
+      const fresh = await full();
+      expect(fresh.checks.find(c => c.id === 6)?.status).toBe("clean");
+      expect(fresh.answered_count).toBe(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it("uses only dated bound VAT evidence without binding a legacy decision", async () => {
     const dir = mkdtempSync(join(tmpdir(), "yc-vat-"));
     try {
@@ -37,22 +126,62 @@ describe("GET list evidence", () => {
       const { api, full } = fixture(data);
       Object.assign(api.readonly, { getVatInfo: async () => ({ vat_number: "EE000000000" }) });
       const path = join(dir, "limited-vat.json");
-      const status = async () => (await full()).checks.find(c => c.id === 6)?.status;
-      expect(await status()).toBe("could_not_check");
+      expect((await full()).checks.find(c => c.id === 6)?.status).toBe("could_not_check");
       const setting = { kind: "status", key: "company_vat_status", status: "full", effective_from: "2031-01-01" };
       for (const vat_number of [undefined, "EE000000001", "EE000000000"]) {
         const content = JSON.stringify([{ ...setting, vat_number }]);
         writeFileSync(path, content);
-        expect(await status()).toBe(vat_number === "EE000000000" ? "clean" : "could_not_check");
+        const report = await full();
+        expect(report.checks.find(c => c.id === 6)?.status).toBe(vat_number === "EE000000000" ? "clean" : "could_not_check");
+        expect(report.answered_count).toBe(vat_number === "EE000000000" ? 1 : 0);
         expect(readFileSync(path, "utf8")).toBe(content);
       }
       expect(readdirSync(dir)).toEqual(["limited-vat.json"]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  it("counts a saved VAT fact only for overlapping dates, reopens on number change and never hides differences", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yc-fact-"));
+    try {
+      vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
+      const d = yearScenario("planted");
+      const { api, full } = fixture(d);
+      const current = { vat_number: "EE000000007" };
+      Object.assign(api.readonly, { getVatInfo: async () => current });
+      const path = join(dir, "limited-vat.json");
+      const save = (effective_from: string) => writeFileSync(path, JSON.stringify([{ ...current,
+        kind: "status", key: "company_vat_status", status: "full", effective_from }]));
+      save(d.period.from);
+      const explicit = await full();
+      expect(explicit.answered_count).toBe(0);
+      d.vatHistory = undefined;
+      const remembered = await full();
+      expect(remembered.answered_count).toBe(1);
+      expect(remembered.findings).toEqual(explicit.findings);
+      expect(remembered.findings).toContainEqual(expect.objectContaining({ code: "closing_result_mismatch", level: "error" }));
+      const batch = purchaseBatch(1);
+      batch.d.vatHistory = undefined;
+      batch.d.clients![0].cl_code_country = "DEU";
+      batch.d.purchases![0].items = [{ custom_title: "Pilveteenus", total_net_price: 1, reversed_vat_id: 1 }];
+      Object.assign(batch.api.readonly, { getVatInfo: async () => current });
+      const changed = await batch.full();
+      expect(changed.answered_count).toBe(1);
+      expect(changed.findings.find(f => f.code === "reverse_vat_review")).toMatchObject({ amounts: { difference: -0.24 } });
+      current.vat_number = "EE000000008";
+      const reopened = await full();
+      expect(reopened.answered_count).toBe(0);
+      expect(reopened.checks.find(c => c.id === 6)?.status).toBe("could_not_check");
+      save(d.end);
+      expect((await full()).answered_count).toBe(1);
+      save("2033-01-01");
+      expect((await full()).answered_count).toBe(0);
+      d.asOf = "2032-05-04";
+      save("2032-05-05");
+      expect((await full()).answered_count).toBe(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it("bounds purchase reads, ignores mismatched detail and does not mutate list rows", async () => {
-    const data = yearScenario("clean");
-    data.purchases = Array.from({ length: 120 }, (_, i) => ({ ...data.purchases![0], id: 80100+i }));
-    const { api, full } = fixture(data);
+    const { api, full, d: data } = purchaseBatch(120);
+    data.assetThreshold = 1;
     const get = vi.fn(async () => ({ ...data.purchases![0], id: 1, items: [{ custom_title: "ÄRA_KUVA" }] }));
     Object.assign(api.purchaseInvoices, { get });
     const result = await full();
@@ -60,10 +189,11 @@ describe("GET list evidence", () => {
     expect(result.purchase_detail_get_limit).toBeGreaterThan(0);
     expect(result.purchase_detail_get_limit).toBeLessThanOrEqual(100);
     expect(result.purchase_details_missing).toBe(120);
-    expect(data.purchases.every(i => i.items === undefined)).toBe(true);
+    expect(data.purchases!.every(i => i.items === undefined)).toBe(true);
   });
   it("keeps payment references from matching purchase detail for VAT dating", async () => {
     const data = yearScenario("clean");
+    data.clients![0].cl_code_country = "DEU";
     const { api, full } = fixture(data);
     Object.assign(api.purchaseInvoices, { get: async () => ({ ...data.purchases![0], transactions: [78565],
       items: [{ custom_title: "Materjal", purchase_accounts_id: 81012, total_net_price: 27.18, reversed_vat_id: 1 }] }) });
@@ -94,6 +224,7 @@ describe("GET list evidence", () => {
     const result = await full();
     expect(api.journals.listAllWithPostings).toHaveBeenCalledWith(undefined, { maxDetailReads: 100 });
     expect(result.detail_get_limit).toBe(100);
+    expect(result.answered_count).toBe(0);
     expect(result.checks.every(c => c.status === "could_not_check" && c.reason)).toBe(true);
     expect(result.findings).toEqual([]);
   });

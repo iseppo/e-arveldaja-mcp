@@ -143,6 +143,7 @@ describe("recommend_workflow", () => {
       "classify-unmatched",
       "reconcile-bank",
       "month-end-close",
+      "year-end-check",
       "new-supplier",
       "company-overview",
       "lightyear-booking",
@@ -547,6 +548,16 @@ describe("recommend_workflow", () => {
       }
     },
   );
+
+  it.each(["guided", "guided-sales", "standard", "full"] as const)("routes a read-only year check on %s", async profile => {
+    for (const goal of ["aastakontroll", "year-end check", "majandusaasta kontroll"]) {
+      const payload = await callOnProfile(profile, { goal });
+      expect(payload.recommended_workflow).toMatchObject({ id: "year-end-check", prompt: "year-end-check" });
+      expect(payload.next_actions).toEqual([expect.objectContaining({
+        tool: "run_accounting_report", args: { report: "year_check", year: "<YYYY>" },
+      })]);
+    }
+  });
 
   it("routes month-end close on guided to run_accounting_report month_end", async () => {
     const payload = await callOnProfile("guided", { goal: "month end close" });

@@ -138,6 +138,63 @@ describe("year check 10 — loans and advances", () => {
   });
 
   const initial = { ...row(801, 101, 104, 8436, null, "2032-01-01"), operation_type: "INITIAL" };
+  it.each([2032, 2033])("identifies the payment on another maturity that exhausted shared principal in the %i check", year => {
+    const opening = { ...row(883, 101, 104, 500, null, "2032-01-01"), operation_type: "INITIAL" };
+    const own = row(884, 101, 103, 1000, 12, "2032-02-02");
+    const first = row(885, 104, 101, 600, 12, "2032-03-03");
+    const second = row(886, 103, 101, 1000, 12, "2032-04-04");
+    const reversed = row(887, 104, 101, 55, 12, "2032-04-06");
+    const undo = { ...row(888, 101, 104, 55, 12, "2032-04-07"), parent_id: reversed.id };
+    const otherDirection = [row(889, 102, 101, 39, 12, "2032-04-08"), row(890, 101, 102, 39, 12, "2032-04-09")];
+    const run = (payment: Journal) => checkLoans(ledger({ year, accounts, clients,
+      journals: [opening, own, first, payment, reversed, undo, ...otherDirection] })).findings;
+    const result = run(second);
+    expect(result).toMatchObject([{ date: second.effective_date, cause_ids: ["journal:886"],
+      holders: [{ date: second.effective_date, journal_id: 886, repaid_above_own_loans: 600 }],
+      amounts: { opening: 500, peak_reversed: 100 } }]);
+    expect(result[0].journal_ids).toEqual([886, 885, 883]);
+    const tied = run({ ...second, effective_date: first.effective_date });
+    expect(tied[0]?.holders?.[0]).toMatchObject({ date: first.effective_date, journal_id: 885 });
+  });
+
+  it("shows each holder's peak above own principal and the shared opening on the grouped question", () => {
+    const advance = row(850, 101, 104, 213, 12, "2032-02-01");
+    const first = row(851, 104, 101, 7324, 12, "2032-03-19");
+    const second = row(852, 104, 101, 1438, 14, "2032-08-03");
+    const journals = [initial, second, first, advance];
+    const result = runYearCheck(ledger({ accounts, clients, journals }));
+    const holders = [
+      { party: clients[1].name, client_id: 12, repaid_above_own_loans: 7111, date: first.effective_date, journal_id: 851 },
+      { party: clients[3].name, client_id: 14, repaid_above_own_loans: 1438, date: second.effective_date, journal_id: 852 },
+    ];
+    for (const detail of ["compact", "full"] as const) {
+      const page = projectYearCheck(result, detail, 0);
+      expect(page.questions.find(q => q.code === "loan_review"))
+        .toMatchObject({ holders, amounts: { opening: 8436, peak_reversed: 113 } });
+      const finding = page.findings.find(f => f.code === "loan_review");
+      expect(finding?.holders).toEqual(holders);
+      expect(finding?.journal_ids?.slice(0, 2)).toEqual([851, 852]);
+    }
+  });
+  it("keeps the largest ten repayments ahead of newer journals when evidence is capped", () => {
+    const cards = Array.from({ length: 12 }, (_, i) => person(41 + i, "Näidislaen " + i));
+    const payments = cards.map((c, i) => row(870 + i, 104, 101, 990 - i, c.id!, `2032-04-${10 + i}`));
+    const report = runYearCheck(ledger({ accounts, clients: cards, journals: [initial, ...payments] }));
+    const page = projectYearCheck(report, "compact", 0);
+    const finding = page.findings.find(f => f.code === "loan_review");
+    expect(finding?.holders?.map(h => h.party)).toEqual(cards.slice(0, 10).map(c => c.name));
+    expect(finding?.journal_ids).toEqual(payments.slice(0, 10).map(j => j.id));
+    expect(finding?.reference_counts?.journal_ids).toBe(13);
+    expect(page.questions.find(q => q.code === "loan_review")).toMatchObject({ count: 12, holders: finding?.holders });
+  });
+  it("keeps the dimension name and date of an earlier payment without attributing it to the journal client", () => {
+    const dim = { id: 33, accounts_id: 104, title_est: "Näidislaen X" };
+    const payment = row(882, 104, 101, 8512, 14, date, dim.id);
+    const data = ledger({ year: 2033, accounts, clients, dimensions: [dim], journals: [initial, payment] });
+    expect(checkLoans(data).findings[0]?.holders).toEqual([
+      { party: dim.title_est, dimension_id: 33, date, journal_id: 882, repaid_above_own_loans: 8512 },
+    ]);
+  });
   const instalments = (year: number, dimension?: number) => Array.from({ length: 12 }, (_, i) =>
     makeJournal(`${year}-${String(i + 1).padStart(2, "0")}-17`, [
       makePosting(104, "D", 407, undefined, { accounts_dimensions_id: dimension }),

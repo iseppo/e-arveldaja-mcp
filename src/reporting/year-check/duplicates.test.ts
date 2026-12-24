@@ -71,10 +71,55 @@ describe("year check 2 – manual and bank postings", () => {
     d.journals[1].clients_id = 89223;
     expect(checkDuplicates(d).findings).toEqual([]);
     d.journals[1] = manual(88911, { effective_date: "2032-12-28" });
+    expect(checkDuplicates(d).findings).toHaveLength(1);
+    d.journals[1].effective_date = "2032-12-30";
     expect(checkDuplicates(d).findings).toEqual([]);
     d.journals[1] = manual(88911, { title: "Pilet", document_number: null });
     d.transactions![0].description = "Pilet";
     expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("checks manual postings up to two business days from the bank date with the same client and no invoice reference", () => {
+    const d = books();
+    pay(d, 88201, { description: "Töövahendid", bank_ref_number: "RX418" }, expense);
+    const entry = manual(88911, { title: "Töövahendid", document_number: null });
+    d.journals.push(entry);
+    // Bank date is a Monday. Sunday → Monday, Thursday → Monday and Monday → Wednesday.
+    for (const date of ["2032-12-26", "2032-12-23", "2032-12-29"]) {
+      entry.effective_date = date;
+      expect(checkDuplicates(d).findings).toMatchObject([{
+        code: "duplicate_bank_row", level: "question", journal_ids: [88601, 88911], transaction_ids: [88201],
+      }]);
+    }
+    entry.effective_date = "2032-12-22";
+    expect(checkDuplicates(d).findings).toEqual([]);
+    entry.effective_date = "2032-12-23";
+    entry.clients_id = supplier + 1;
+    expect(checkDuplicates(d).findings).toEqual([]);
+    entry.clients_id = supplier;
+    d.statements = [{ dimensionId: dimension, date: d.end, closingBalance: -2 * amount,
+      currency: "EUR", source: "camt", recordedAt: "2033-01-03T08:30:00Z" }];
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("requires a reference for a weekend gap with zero business days", () => {
+    const d = books();
+    pay(d, 88201, { date: "2032-12-26", description: "Pilet" }, expense);
+    d.journals.push(manual(88911, { effective_date: "2032-12-24", title: "Pilet", document_number: null }));
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("reports a gap when the manual or registered bank leg has no dimension", () => {
+    const d = books();
+    pay(d, 88201, { description: "Töövahendid" }, expense);
+    const entry = manual(88911, { title: "Töövahendid", clients_id: null, document_number: null });
+    d.journals.push(entry);
+    delete entry.postings[1].accounts_dimensions_id;
+    expect(checkDuplicates(d).findings).toEqual([]);
+    expect(checkDuplicates(d).gaps?.join()).toMatch(/88911.*alamkonto/);
+    entry.postings[1].accounts_dimensions_id = dimension;
+    delete d.journals[0].postings[0].accounts_dimensions_id;
+    expect(checkDuplicates(d).gaps?.join()).toMatch(/88601.*alamkonto/);
   });
 
   it("recognises a bank reference alone, even on an earlier manual booking and split bank leg", () => {

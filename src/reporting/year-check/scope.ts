@@ -39,6 +39,7 @@ export function deferredTopics(data: YearLedger): string[] {
   platform ||= data.transactions?.some(t => !t.is_deleted && t.status === "CONFIRMED" && t.date >= data.period.from &&
     t.date <= data.end && t.type === "D" && processor.test([t.description, t.bank_account_name].join(" "))) ?? false;
   return [
+    ...(data.assetThreshold == null ? ["Põhivara alampiir puudub. Kuludest otsiti ainult tuttavate seadmenimedega oste."] : []),
     ...(has("fx") ? ["Välisvaluuta saldode ümberhindlust ei kontrollitud."] : []),
     ...(platform || has("platform") ? ["Platvormide ja kaardimaksete väljamakseid ei kontrollitud."] : []),
     ...(grants || has("grant") ? ["Toetuste ja sihtotstarbeliste vahendite kasutamist ei kontrollitud."] : []),

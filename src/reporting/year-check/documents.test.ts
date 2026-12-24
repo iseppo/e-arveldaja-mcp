@@ -28,6 +28,46 @@ const direct: Journal = { id: 8019, clients_id: 741, operation_type: "TRANSACTIO
   effective_date: date, postings: [{ type: "D", accounts_id: 5822, amount: tx.amount }, { type: "C", accounts_id: 1624, amount: tx.amount }] };
 
 describe("year check – expense documents", () => {
+  it("recognises dividend tax on its own, in a combined decision, against tax prepayments or paid directly to the tax authority", () => {
+    const d = data([purchase(718)]);
+    d.accounts.push(account(2960, "Eelmiste perioodide jaotamata kasum (kahjum)", "Omakapital"),
+      account(2650, "Dividendivõlad", "Kohustused"), account(2656, "Dividenditulumaksu võlg", "Kohustused"),
+      account(8900, "Dividendi tulumaks", "Kulud"), account(1516, "EMTA ettemaksukonto", "Varad"));
+    const expense = { ...direct.postings[0], accounts_id: 8900 };
+    const liability = { ...direct.postings[1], accounts_id: 2656 };
+    const decision: Journal = { ...direct, id: 8431, operation_type: "ENTRY", operations_id: undefined, title: "Dividendid",
+      postings: [{ ...expense, amount: 164.23, accounts_id: 2960 }, expense,
+        { ...liability, amount: 164.23, accounts_id: 2650 }, liability] };
+    d.journals.push(decision, { ...decision, id: 8432, title: "Maks", postings: [expense, liability] },
+      { ...decision, id: 8433, title: "Tulumaks", postings: [expense, { ...liability, accounts_id: 1516 }] },
+      { ...direct, postings: [expense, direct.postings[1]] });
+    d.transactions = [{ ...tx, accounts_id: 1624, description: "Maksude ettemaks", bank_account_name: "Maksu- ja Tolliamet" }];
+    // Supplier invoices, merchant payments, and a decision with an unrelated expense must stay visible.
+    d.journals[0].postings[0].accounts_id = 8900;
+    d.transactions.push({ ...d.transactions[0], id: 7298, bank_account_name: "Näidistarnija" });
+    d.journals.push({ ...direct, id: 8434, operations_id: 7298, postings: [expense, direct.postings[1]] },
+      { ...decision, id: 8435, postings: [...decision.postings, direct.postings[0], liability] });
+    expect(checkDocuments(d).findings).toMatchObject([{ count: 3, journal_ids: [4718, 8434, 8435] }]);
+  });
+
+  it("recognises holiday accruals, goods released from stock and loan-interest accruals by account role", () => {
+    const d = data();
+    d.accounts.push(account(5811, "Palgakulu", "Kulud"), account(5812, "Sotsiaalmaks", "Kulud"),
+      account(2618, "Puhkusereserv", "Kohustused"), account(4810, "Kaubad, toore, materjal", "Kulud"),
+      account(1683, "Müügiks ostetud kaubad", "Varad"), account(8491, "Intressikulu", "Kulud"),
+      account(2881, "Pikaajalised laenud", "Kohustused"));
+    const entry = (id: number, dr: number, cr: number): Journal => ({
+      ...direct, id, operation_type: "ENTRY", operations_id: undefined,
+      postings: [{ ...direct.postings[0], accounts_id: dr }, { ...direct.postings[1], accounts_id: cr }],
+    });
+    const holiday = entry(8481, 5811, 2618);
+    d.journals.push(holiday, { ...holiday, id: 8482, postings: [...holiday.postings, ...entry(8482, 5812, 2618).postings] },
+      entry(8483, 4810, 1683), entry(8484, 8491, 2881));
+    expect(checkDocuments(d).findings).toEqual([]);
+    d.journals.push(entry(8485, 4810, 2622), entry(8486, 5822, 2618), entry(8487, 5822, 2881));
+    expect(checkDocuments(d).findings).toMatchObject([{ count: 3, journal_ids: [8485, 8486, 8487] }]);
+  });
+
   it("keeps manual payroll, tax accruals and depreciation out of purchase rows without hiding mixed expenses", () => {
     const d = data([purchase(711, { base_document_files_id: null })]);
     d.accounts.push(account(5837, "Palgakulu", "Kulud"), account(5838, "Sotsiaalmaksukulu", "Kulud"),
@@ -84,7 +124,7 @@ describe("year check – expense documents", () => {
   it("counts a file on the invoice, its journal or the linked transaction", () => {
     const d = data([purchase(681, { base_document_files_id: 7611 }), purchase(682), purchase(683), purchase(684, { transactions: [7220] })]);
     d.journals[1].base_document_files_id = 7612;
-    d.transactions = [{ ...tx, uploaded_files_id: 7613, items: [{ relation_table: "purchase_invoices", relation_id: 683, amount: tx.amount }] },
+    d.transactions = [{ ...tx, uploaded_files_id: 7613, items: [{ accounts_id: 2622, relation_table: "purchase_invoices", relation_id: 683, amount: tx.amount }] },
       { ...tx, id: 7220, transactions_files_id: 7614 }];
     expect(checkDocuments(d)).toEqual({ findings: [] });
     expect(documentAccountIds(d)).toEqual(new Set([5822, 2622]));

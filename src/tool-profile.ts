@@ -33,11 +33,11 @@ const FULL_ONLY_TOOL_NAMES = new Set(["get_workflow_page"]);
 // pinned counts.
 const GUIDED_AND_FULL_ONLY_TOOL_NAMES = new Set([
   "process_bank_input", "process_accounting_document",
-  // Task 14 typed-op façades: visible in guided (report/search/inspect) or
+  // Task 14 typed-op façades: visible in guided (search/inspect) or
   // guided-sales (manage_sale_invoice) via the GUIDED/GUIDED_SALES sets checked
   // first, and in the exhaustive `full` surface, but hidden from standard/custom,
-  // which keep the granular compute_*/list_*/get_*/sale-invoice CRUD entry points.
-  "run_accounting_report", "search_accounting_records", "inspect_accounting_record", "manage_sale_invoice",
+  // which keep the granular list_*/get_*/sale-invoice CRUD entry points.
+  "search_accounting_records", "inspect_accounting_record", "manage_sale_invoice",
 ]);
 export const LEGACY_TOOL_EXPOSURE_ENV_KEYS = ["EARVELDAJA_DISABLE_LIGHTYEAR", "EARVELDAJA_EXPOSE_GRANULAR_TOOLS", "EARVELDAJA_EXPOSE_SETUP_TOOLS", "EARVELDAJA_DISABLE_TAX_TOOLS", "EARVELDAJA_DISABLE_REFERENCE_ADMIN", "EARVELDAJA_DISABLE_ANNUAL_REPORT", "EARVELDAJA_DISABLE_SALES", "EARVELDAJA_DISABLE_PRODUCTS"] as const;
 const VALID = new Set<ToolProfile>(["guided", "guided-sales", "standard", "full", "custom"]);
@@ -68,6 +68,8 @@ export function isToolVisibleForProfile(name: string, profile: ToolProfile): boo
   toolMeta(name);
   if (profile === "guided") return GUIDED.has(name);
   if (profile === "guided-sales") return GUIDED_SALES.has(name);
+  // The year-end check uses this report on every named profile.
+  if (name === "run_accounting_report") return profile !== "custom";
   if (FULL_ONLY_TOOL_NAMES.has(name)) return profile === "full";
   if (GUIDED_AND_FULL_ONLY_TOOL_NAMES.has(name)) return profile === "full";
   return true;

@@ -327,6 +327,9 @@ export function currentRepresentationMonthlyLimit(): number {
  * calendar year.
  */
 export const VAT_REGISTRATION_THRESHOLD_EUR = ESTONIAN_VAT_METADATA.registration.threshold.amount;
+export const VAT_REGISTRATION_SCOPE_BASIS = "KMS § 19 ja § 19¹ lg 3";
+export const VAT_ACQUISITION_BASIS = "KMS § 21 lg 2";
+export const OU_LOAN_RESTRICTIONS_BASIS = "ÄS § 159";
 /** VAT-only verification date; intentionally independent from unrelated tax-rule verification. */
 export const VAT_RULES_VERIFIED_AT = ESTONIAN_VAT_METADATA.verified_at;
 export const VAT_REGISTRATION_THRESHOLD_DISPLAY = `${VAT_REGISTRATION_THRESHOLD_EUR.toLocaleString("en-US").replace(/,/g, " ")} ${ESTONIAN_VAT_METADATA.registration.threshold.currency}`;
@@ -396,7 +399,8 @@ function carDeduction(invoiceDate?: string | null) {
     "100% mahaarvamiseks peab kehtima erand, näiteks tõendatud kasutus ainult ettevõtluses, takso, õppesõit, edasimüük või rent. ";
   const earlier = "Ainult ettevõtluses kasutamist tuleb tõendada koos EMTA teavitusega (KMS § 30 lg 6).";
   const later = "EMTAt eraldi teavitama ei pea. Täielikult ettevõtluses kasutatavad autod ja nende mahaarvatud käibemaks näita KMD lahtris 5.3, osaliselt kasutatavad lahtris 5.4.";
-  if (!invoiceDate || !isStrictDate(invoiceDate)) return rule + "Kuni 31.12.2026 kehtib teavituskohustus. Alates 01.01.2027 " + later;
+  if (!invoiceDate || !isStrictDate(invoiceDate)) return rule +
+    "Kuni 31.12.2026 tuleb ainult ettevõtluses kasutatava auto sisendkäibemaksu 100% mahaarvamiseks EMTAt teavitada. Alates 01.01.2027 " + later;
   return rule + (invoiceDate < "2027-01-01" ? earlier : later);
 }
 

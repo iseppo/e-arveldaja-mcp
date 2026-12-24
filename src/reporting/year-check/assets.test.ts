@@ -3,6 +3,7 @@ import { makeJournal, makePosting } from "../../__fixtures__/accounting.js";
 import { account, ledger } from "../../__fixtures__/year-check.js";
 import type { PurchaseInvoiceItem } from "../../types/api.js";
 import { assetAccountIds, checkAssets } from "./assets.js";
+import { runYearCheck } from "./report.js";
 
 const accounts = [
   account(16701, "Masinad ja seadmed", "Varad"), account(16702, "Masinate kulum", "Varad", "C"),
@@ -24,6 +25,45 @@ function plant(wear = 125) {
   ], { id: 3199, operation_type: "INITIAL" })] });
 }
 describe("year check 12", () => {
+  it("uses the Estonian family before a generic English equipment translation", () => {
+    const d = plant();
+    d.accounts = [...accounts, { ...account(16713, "Muu materiaalne põhivara", "Varad"),
+      name_eng: "Other property, plant and equipment" }, account(16714, "Muu materiaalse põhivara kulum", "Varad", "C")];
+    d.journals.push(makeJournal("2032-03-16", [makePosting(16713, "D", 755), makePosting(16705, "C", 755)], { id: 3301 }),
+      makeJournal(d.end, [makePosting(16703, "D", 109), makePosting(16702, "C", 109)], { id: 3302 }));
+    expect(checkAssets(d).findings).toMatchObject([{ code: "depreciation_missing", account_ids: [16713] }]);
+    d.journals.push(makeJournal(d.end, [makePosting(16703, "D", 38), makePosting(16714, "C", 38)], { id: 3303 }));
+    expect(checkAssets(d).findings).toEqual([]);
+  });
+  it("uses the policy on goods at the unit boundary, not just known devices", () => {
+    for (const custom_title of ["Haagis Näidis", "iPhone mudel X", "Terrassimööbli komplekt", "Keraamikapress"]) {
+      const d = expense([{ custom_title, amount: 2 }], 1340);
+      expect(checkAssets(d).findings).toMatchObject([{ code: "asset_expensed", amounts: { amount: 670 } }]);
+      d.assetThreshold = 670.01;
+      expect(checkAssets(d).findings).toEqual([]);
+    }
+    const pair = expense([{ custom_title: "iPhone", total_net_price: 931 },
+      { custom_title: "Terrassimööbel", total_net_price: 988 }], 1919);
+    expect(checkAssets(pair).findings).toMatchObject([{ amounts: { amount: 988 } }]);
+  });
+  it("discloses a device-only search without policy and excludes consumables, services and resale", () => {
+    const d = expense([{ custom_title: "Haagis" }]);
+    delete d.assetThreshold;
+    expect(checkAssets(d).findings).toEqual([]);
+    expect(runYearCheck(d).outside_scope.join()).toMatch(/alampiir.*seadme/i);
+    for (const custom_title of ["Arvutihiir ja klaviatuur", "Laser printer paper A4", "Printeripaber", "Kohvimasina kapslid",
+      "Monitoring teenus", "Serveri majutus", "Computer mouse", "Keyboard for laptop", "Haagise rent",
+      "Konsultatsioon", "Reklaamikampaania", "Veoteenus", "Haagis edasimüügiks", "Arvuti hooldus",
+      "SaaS software", "Cloud computing", "Legal advice", "Veokulu", "Kaubiku rent"]) {
+      const row = expense([{ custom_title }]);
+      expect(checkAssets(row).findings, custom_title).toEqual([]);
+      delete row.assetThreshold;
+      expect(checkAssets(row).findings, custom_title).toEqual([]);
+    }
+    expect(checkAssets(expense([{ custom_title: "Arve 543" }]))).toMatchObject({
+      findings: [], gaps: [expect.stringMatching(/kirjeldus/i)],
+    });
+  });
   it("reports missing line evidence even when the heading names equipment or the charge is split", () => {
     const d = expense([]);
     delete d.purchases![0].items;

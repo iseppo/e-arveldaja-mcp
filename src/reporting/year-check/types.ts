@@ -30,6 +30,8 @@ export interface YearLedger {
   legalForm: LegalForm;
   approved?: ApprovedFigures;
   vatHistory?: VatPeriod[];
+  /** Only the dated setting bound to the current VAT number, never a lookup or caller input. */
+  vatFromOwnerSetting?: boolean;
   assetThreshold?: number;
   accounts: Account[];
   journals: Journal[];
@@ -43,7 +45,13 @@ export interface YearLedger {
   bankAccounts?: BankAccount[] | null;
 }
 
-export interface Finding {
+/** Wrap party at the MCP boundary, including every row of a grouped loan. */
+export interface YearCheckParty {
+  party?: string;
+  party_truncated?: boolean;
+}
+
+export interface Finding extends YearCheckParty {
   check_id?: number;
   code: string;
   level: "error" | "question" | "info";
@@ -58,6 +66,13 @@ export interface Finding {
   exceptions?: { journal_id?: number; purchase_id?: number; sale_id?: number; date: string; amount: number; reason: string }[];
   balances?: { account_id: number; dimension_id?: number; balance: number; statement?: number; difference?: number }[];
   largest?: { dimension_id?: number; client_id?: number; debit_minus_credit: number }[];
+  holders?: (YearCheckParty & {
+    client_id?: number;
+    dimension_id?: number;
+    repaid_above_own_loans: number;
+    date: string;
+    journal_id?: number;
+  })[];
   /** Namespaced direct causes only. Display evidence can include unrelated history. */
   cause_ids?: string[];
   journal_ids?: number[];
@@ -69,9 +84,6 @@ export interface Finding {
   dimension_ids?: number[];
   client_id?: number;
   client_ids?: number[];
-  /** The only free-text field from outside the application. Wrapped at the MCP boundary. */
-  party?: string;
-  party_truncated?: boolean;
   date?: string;
 }
 

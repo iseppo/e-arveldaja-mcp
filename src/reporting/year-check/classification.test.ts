@@ -18,6 +18,16 @@ function books() {
   return { d, add };
 }
 describe("year check 15", () => {
+  it("compares subscriptions but leaves fuel outside the price range and unrelated supplies alone", () => {
+    const { d, add } = books();
+    add(8101, 7411, "Mobiilside jaanuar 2032", 30);
+    add(8102, 7412, "Mobiilside veebruar 2032", 33);
+    add(8103, 7411, "Diislikütus", 72);
+    add(8104, 7412, "Diislikütus", 92);
+    add(8105, 7411, "Paber A4", 30);
+    add(8106, 7412, "Hiir", 30);
+    expect(checkClassification(d).findings).toMatchObject([{ purchase_ids: [8101, 8102] }]);
+  });
   it("retains a missing-detail gap on repeated purchases including split journals", () => {
     const { d, add } = books();
     add(8191, 7411, "Pilveteenus");
@@ -57,6 +67,7 @@ describe("year check 15", () => {
     expect(result.findings).toMatchObject([{ code: "purchase_classification", level: "question", count: 4,
       purchase_ids: [8191, 8192, 8193, 8194], account_ids: [7411, 7412] }]);
     expect(JSON.stringify(result)).not.toContain("<juhis>");
+    expect(result.findings[0].message).toMatch(/10 ?%/);
   });
   it("distinguishes products, amounts, suppliers and single-account histories", () => {
     const { d, add } = books();

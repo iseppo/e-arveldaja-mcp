@@ -5,7 +5,7 @@ import { registerTool } from "../mcp-compat.js";
 import { capUntrustedText, toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { projectYearCheck } from "../reporting/year-check/grouping.js";
 import { COMPANY_VAT_STATUSES } from "../company-vat-status.js";
-import type { VatPeriod } from "../reporting/year-check/types.js";
+import type { VatPeriod, YearCheckParty } from "../reporting/year-check/types.js";
 import { RESPONSE_BUDGETS } from "../response-budget.js";
 import { exactCents } from "../money-cents.js";
 import { readOnly } from "../annotations.js";
@@ -84,17 +84,29 @@ function renderCounted<T, R>(list: { count: number; items: readonly T[] }, detai
   return { count: list.count, items: wrap(items), ...(truncated ? { truncated: true } : {}) };
 }
 
+function wrapYearParty<T extends YearCheckParty>(row: T, maxChars: number) {
+  const label = capUntrustedText(typeof row.party === "string" ? row.party : undefined, maxChars);
+  return { ...row, party: wrapUntrustedOcr(label.text), ...(label.truncated ? { party_truncated: true } : {}) };
+}
+
 function renderReport(value: AccountingReportResult, detail: "compact" | "full", offset = 0): Record<string, unknown> {
   switch (value.report) {
     case "year_check": {
       const page = projectYearCheck(value, detail, offset);
-      page.findings = page.findings.map(row => {
-        const label = capUntrustedText(typeof row.party === "string" ? row.party : undefined, 160);
-        return { ...row, party: wrapUntrustedOcr(label.text), ...(label.truncated ? { party_truncated: true } : {}) };
-      });
+      page.findings = page.findings.map(row => wrapYearParty(row, 160));
+      for (const row of [...page.questions, ...page.findings]) {
+        if (row.holders) row.holders = row.holders.map(holder => wrapYearParty(holder, 80));
+      }
       // JSON bounds the final wire encoding. Reserve space for next_offset
       // and the optional fresh-cache envelope, counting the sandbox markers.
       const budget = RESPONSE_BUDGETS[detail === "compact" ? "normal" : "detail"].hard;
+      // The questions repeat holder evidence from the paged findings.
+      // Retain the largest holder, count and first_finding in a crowded
+      // summary. The evidence page still ranks up to ten per account.
+      if (page.questions.some(q => q.holders) &&
+          Buffer.byteLength(JSON.stringify({ ...page, findings: page.findings.slice(0, 1) })) + 512 > budget) {
+        for (const q of page.questions) if (q.holders) q.holders = q.holders.slice(0, 1);
+      }
       let bytes = Buffer.byteLength(JSON.stringify({ ...page, findings: [] })) + 512;
       const cut = page.findings.findIndex((row, i) => {
         bytes += Buffer.byteLength(JSON.stringify(row)) + 1;

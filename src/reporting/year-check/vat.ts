@@ -1,4 +1,7 @@
-import { ESTONIAN_VAT_METADATA, standardVatRateOn, VAT_REGISTRATION_THRESHOLD_EUR } from "../../estonian-tax-rules.js";
+import {
+  ESTONIAN_VAT_METADATA, standardVatRateOn, vatRatesInForceOn,
+  VAT_ACQUISITION_BASIS, VAT_REGISTRATION_SCOPE_BASIS, VAT_REGISTRATION_THRESHOLD_EUR,
+} from "../../estonian-tax-rules.js";
 import { LIMITED_GOODS_THRESHOLD_EUR } from "../../limited-vat-guidance.js";
 import { classifySupplier, computeLimitedVatMonth, EU_COUNTRIES_EXCEPT_EST, limitedVatDocumentNumber, supplierChargedVat } from "../../limited-vat.js";
 import { asCents, creditRefersTo, purchaseTiming, reversedPurchase } from "./vat-evidence.js";
@@ -8,13 +11,18 @@ import { exactCents } from "../../money-cents.js";
 import { verifiedPurchaseNets } from "../../purchase-invoice-readback-numbers.js";
 import { normalizeInvoiceNumberForComparison } from "../../purchase-invoice-status.js";
 import { isStrictDate } from "../../strict-date.js";
-import type { Account, Journal, PurchaseInvoice } from "../../types/api.js";
+import type { Account, Client, Journal, PurchaseInvoice } from "../../types/api.js";
 import { debit } from "./holders.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
 const serviceText = /pilveteenus|saas|software|cloud|reklaam|advertising|consulting|konsultatsioon|andmetöötlus/iu;
+const goodsText = /kau[pb]|goods|merchandise|tooraine|materjal|seadmed|\braamat(?:ud)?\b|\bbooks?\b/iu;
 
-function role(a: Account) {
+export function hasForeignVatNumber(client: Client | undefined) {
+  return /^(?!EE)[A-Z]{2}/iu.test(client?.invoice_vat_no?.trim() ?? "");
+}
+
+export function vatRole(a: Account) {
   const name = a.name_est + " " + a.name_eng;
   if (a.account_type_est === "Tulud") {
     if (/dividend|investeering|väärtpaber|põhivara müü|investment|securities|fixed asset|deposit interest|hoiuseintress|kursivahe|maksuvaba (?:tervishoid|õpe)/iu.test(name)) return;
@@ -29,7 +37,7 @@ function role(a: Account) {
 }
 
 export function vatAccountIds(data: YearLedger) {
-  return new Set(data.accounts.filter(role).map(a => a.id));
+  return new Set(data.accounts.filter(vatRole).map(a => a.id));
 }
 
 interface Item { j: Journal; cents: number; invoice?: PurchaseInvoice }
@@ -67,20 +75,28 @@ function checkLimit(rows: Item[], goods: boolean, data: YearLedger, findings: Fi
         : "Kalendriaasta käive võib ületada käibemaksukohustuslasena registreerimise piiri.",
       question: goods ? "Millised kaubad saabusid teisest ELi riigist Eestisse?"
         : "Millised tehingud kuuluvad Eestis arvestatava käibe hulka?",
-      action: goods ? "Kontrolli kaupade liikumist ja registreerimise kuupäeva (KMS § 21)."
-        : "Kontrolli käibe tekkimise kohta ning kinnisvara-, kindlustus- ja finantstehingute sisu (KMS § 19 ja § 19¹ lg 3).",
+      action: goods ? `Kontrolli kaupade liikumist ja registreerimise kuupäeva (${VAT_ACQUISITION_BASIS}).`
+        : `Kontrolli käibe tekkimise kohta ning kinnisvara-, kindlustus- ja finantstehingute sisu (${VAT_REGISTRATION_SCOPE_BASIS}).`,
     });
   }
 }
 
+// RIK's zero-rate dropdown does not encode the self-assessed rate. These
+// option pairs are the same ones used by applyPurchaseVatDefaults.
+function reverseRate(option: number, date: string) {
+  if (option === 1 || option === 7) return standardVatRateOn(date);
+  if (option === 2 || option === 8) return vatRatesInForceOn(date).find(rate => rate === 9);
+}
+
 function reverseDue(invoice: PurchaseInvoice, date: string) {
-  const rate = standardVatRateOn(date);
   const items = invoice.items ?? [];
   const prices = verifiedPurchaseNets(items, invoice.net_price, { allowDerivedUnit: true });
-  if (rate == null || !prices || !items.some(i => i.reversed_vat_id != null)) return;
+  if (!prices || !items.some(i => i.reversed_vat_id != null)) return;
   let due = 0;
   for (const [i, line] of items.entries()) {
     if (line.reversed_vat_id == null) continue;
+    const rate = reverseRate(line.reversed_vat_id, date);
+    if (rate == null) return;
     const base = line.base_total_net_price ?? (invoice.cl_currencies_id === "EUR" ? prices.nets[i] : undefined);
     if (base == null || asCents(base) == null) return;
     due += exactCents(roundMoneyExact([base, rate], [100]));
@@ -102,7 +118,7 @@ export function checkVat(data: YearLedger): CheckResult {
   };
   if (!data.purchases) gaps.add("Ostuarveid ei saanud kontrollida.");
   if (!data.sales) gaps.add(data.salesDisabled ? "Müügiarveid selles seadistuses ei kontrollitud." : "Müügiarveid ei saanud kontrollida.");
-  const roles = new Map(data.accounts.map(a => [a.id, role(a)]));
+  const roles = new Map(data.accounts.map(a => [a.id, vatRole(a)]));
   const invoices = new Map(data.purchases?.filter(i => !i.is_deleted && i.status === "CONFIRMED").map(i => [i.id, i]));
   const clients = new Map(data.clients?.filter(c => !c.is_deleted).map(c => [c.id, c]));
   const sales = new Map(data.sales?.filter(i => !i.is_deleted && i.status === "CONFIRMED").map(i => [i.id, i]));
@@ -165,6 +181,7 @@ export function checkVat(data: YearLedger): CheckResult {
     linked.add(j);
   }
   const turnover: Item[] = [], goods: Item[] = [], services: Item[] = [], input: Item[] = [];
+  const untaxed: Item[] = [];
   const monthly = new Map<string, Item[]>();
   const booked = new Map<string, Item[]>();
   let active = false;
@@ -241,13 +258,17 @@ export function checkVat(data: YearLedger): CheckResult {
       if (statusAt(taxDate) !== status) { markIncomplete(); gaps.add("Arve ja kande käibemaksustaatust tuleb võrrelda."); continue; }
       const client = clients.get(invoice.clients_id);
       const items = invoice.items ?? [];
-      if (status !== "full" && !client?.cl_code_country) {
+      const noReverse = !items.some(i => i.reversed_vat_id != null) && !reverse && !output;
+      const checkUntaxed = status === "full" && serviceInPeriod && noReverse;
+      if ((status !== "full" || checkUntaxed) && !client?.cl_code_country?.trim()) {
         markIncomplete();
         gaps.add("Tarnija riiki ei saanud kontrollida.");
       }
       const supplier = classifySupplier(client, undefined);
-      if (serviceInPeriod && status === "limited" && supplier.decision === "unclassified" &&
-        !items.some(i => i.reversed_vat_id != null) && !reverse && !output) {
+      if (checkUntaxed && (supplier.decision === "not_foreign" || supplier.decision === "estonian_registration") &&
+        hasForeignVatNumber(client) && supplierChargedVat(invoice) !== true)
+        gaps.add("Tarnija riik ja käibemaksunumber vajavad võrdlemist.");
+      if (serviceInPeriod && status === "limited" && supplier.decision === "unclassified" && noReverse) {
         const month = taxDate.slice(0,7);
         const service = items.length && items.every(i => serviceText.test(i.custom_title));
         const result = service && computeLimitedVatMonth(month, [{ invoice, client, payments: time.payments }],
@@ -256,22 +277,32 @@ export function checkVat(data: YearLedger): CheckResult {
         if (due == null) incompleteMonths.add(month);
         else monthly.set(month, [...(monthly.get(month) ?? []), { j, invoice, cents: due }]);
       }
-      if (status === "none" && supplier.decision === "unclassified") {
+      // Limited VAT's name-based financial-service default is not evidence
+      // that a full taxpayer purchased an exempt service.
+      const foreign = supplier.decision === "unclassified" ||
+        (checkUntaxed && supplier.decision === "excluded" && supplier.source === "financial_service");
+      if ((status === "none" || checkUntaxed) && foreign) {
         const eu = EU_COUNTRIES_EXCEPT_EST.has(client!.cl_code_country.toUpperCase());
         const charged = supplierChargedVat(invoice);
+        if (checkUntaxed && charged) continue;
         const nets = verifiedPurchaseNets(items, invoice.net_price);
+        let recognized = 0;
         if (!nets || charged !== false) gaps.add("Välisostu maksustamist või kauba ja teenuse jaotust ei saanud kinnitada.");
         else for (const [i, item] of items.entries()) {
           const value = item.base_total_net_price ?? (invoice.cl_currencies_id === "EUR" ? nets.nets[i] : undefined);
           const cents = asCents(value);
           if (cents == null) { gaps.add("Välisostu eurosumma puudub."); continue; }
           const text = item.custom_title ?? "";
-          if (serviceText.test(text)) {
+          const service = serviceText.test(text);
+          const product = item.products_id || goodsText.test(text);
+          if (!service && !product) gaps.add("Välisostu liiki ei saanud kinnitada.");
+          else if (checkUntaxed) recognized += cents;
+          else if (service) {
             if (serviceInPeriod) services.push({ j, invoice, cents });
-          } else if (item.products_id || /kau[pb]|goods|merchandise|tooraine|materjal|seadmed/iu.test(text)) {
-            if (eu && date <= data.end) goods.push({ j, invoice, cents });
-          } else gaps.add("Välisostu liiki ei saanud kinnitada.");
+          } else if (eu && date <= data.end) goods.push({ j, invoice, cents });
         }
+        if (recognized > 0) untaxed.push({ j, invoice, cents: recognized });
+        if (recognized < 0) gaps.add("Välisostu kreeditarve pöördmaksustamist ei saanud kinnitada.");
       }
       if (status !== "full" && items.some(item => deductedInputVatOn(item.purchase_accounts_id, items) ||
         pastInputVat(item, items) === "partly_deducted") && !deducted) {
@@ -280,14 +311,14 @@ export function checkVat(data: YearLedger): CheckResult {
     }
     if (!current) continue;
     if (status !== "full" && deducted > 0) input.push({ j, invoice, cents: deducted });
-    if (reverse || invoice?.items?.some(item => item.reversed_vat_id != null) || (invoice && output > 0)) {
+    if (reverse || invoice?.items?.some(item => item.reversed_vat_id != null) || (invoice && output !== 0)) {
       const expected = invoice && reverseDue(invoice, taxDate);
-      if (expected == null) gaps.add("Pöördmaksustamise alust ei saanud arveridade järgi kinnitada.");
+      if (expected == null) gaps.add("Pöördmaksustamise alust või määra ei saanud arveridade järgi kinnitada.");
       else if (Math.abs(output - expected) > 1) findings.push({
         ...evidence([{ j, cents: output, invoice }]), code: "reverse_vat_review", level: "question",
         amounts: { amount: output / 100, expected: expected / 100, difference: (output-expected) / 100 },
         message: "Pöördmaksustamise summa erineb arveridade järgi arvutatud summast.",
-        question: "Kas kõigile märgitud ridadele kehtis sama määr?",
+        question: "Kas igal arvereal kasutati õiget pöördmaksustamise määra?",
         action: "Võrdle arve ridu, tehingu aega ja käibemaksukannet.",
       });
     }
@@ -323,6 +354,11 @@ export function checkVat(data: YearLedger): CheckResult {
   const dated = (row: Item) => !undatedYears.has(row.j.effective_date.slice(0,4));
   checkLimit(turnover.filter(dated), false, data, findings);
   checkLimit(goods.filter(dated), true, data, findings);
+  if (untaxed.length) findings.push({ ...evidence(untaxed), code: "reverse_vat_review", level: "question",
+    amounts: { amount: untaxed.reduce((s,r) => s+r.cents,0)/100 },
+    message: "Välisostudel ei nähtu tarnija lisatud käibemaksu ega pöördmaksustamist.",
+    question: "Kas need ostud tuli pöördmaksustada ja kus maks kirjendati?",
+    action: "Kontrolli teenuse osutamise kohta, kauba liikumist ja tarnija registreeringut." });
   if (input.length) findings.push({ ...evidence(input), code: "input_vat_review", level: "question",
     amounts: { amount: input.reduce((s,r) => s+r.cents,0)/100 },
     message: "Sisendkäibemaks on kirjendatud ajal, mil ettevõte polnud täieõiguslik käibemaksukohustuslane.",

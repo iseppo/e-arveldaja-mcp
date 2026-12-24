@@ -2,9 +2,10 @@ import { verifiedPostingEurAmount } from "../../account-postings.js";
 import { findDuplicatePostingsInJournals, journalSourceReferenceIdentity, transactionSourceReferenceIdentity } from "../../bank-posting-duplicate-guard.js";
 import { documentReferenceOnTransaction, invoiceNumbersNamedInText } from "../../banking/reconciliation/document-reference.js";
 import { journalDocumentReferenceKeys } from "../../camt/duplicate-identity.js";
-import { daysPastDue } from "../../date-utils.js";
+import { businessDaysApart, daysPastDue, WIDE_PAIR_MAX_BUSINESS_DAYS } from "../../date-utils.js";
 import { detectDuplicatePurchaseInvoice } from "../../documents/duplicate-evidence.js";
 import { journalReferenceKey, textCarriesStrongReference } from "../../journal-reference-scan.js";
+import { TRANSFER_LEG_WINDOW_CALENDAR_DAYS } from "../../ledger-evidence/windows.js";
 import { eurGross, signedByInvoiceType } from "../../money.js";
 import { exactCents } from "../../money-cents.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../../purchase-invoice-status.js";
@@ -28,7 +29,7 @@ function groups<T>(rows: T[], key: (row: T) => string) {
   return index;
 }
 
-function cents(value?: number): number | undefined {
+function verifiedCents(value?: number): number | undefined {
   if (value == null) return;
   try { return exactCents(value); } catch { return; }
 }
@@ -117,7 +118,7 @@ function readSources(data: YearLedger, gaps: string[]) {
     const sale = "sale_invoice_type" in invoice;
     const number = sale ? invoice.number || (invoice.number_prefix ?? "") + invoice.number_suffix : invoice.number;
     const date = invoice.journal_date;
-    const value = cents(invoice.gross_price == null ? undefined : eurGross(invoice));
+    const value = verifiedCents(invoice.gross_price == null ? undefined : eurGross(invoice));
     if (invoice.status !== "CONFIRMED" || !invoice.clients_id || !isStrictDate(date) || value == null) {
       if (!isStrictDate(date) || period(date)) gaps.push(`Arve ${invoice.id} olek, partner, kuupäev või eurosumma puudub.`);
       continue;
@@ -137,9 +138,14 @@ function readSources(data: YearLedger, gaps: string[]) {
     }
     const journal = posted("TRANSACTION", tx.id!, tx.date);
     if (!journal) continue;
+    if (!tx.accounts_dimensions_id || journal.postings.some(p => !p.is_deleted &&
+      p.accounts_id === tx.accounts_id && !p.accounts_dimensions_id)) {
+      if (period(tx.date)) gaps.push(`Kande ${journal.id} pangareal puudub alamkonto. Topeltkirjendust ei saanud kontrollida.`);
+      continue;
+    }
     // The booked bank leg establishes direction even for old unsigned rows.
     const bank = net(journal, tx.accounts_id, tx.accounts_dimensions_id);
-    const value = cents(tx.base_amount ?? (tx.cl_currencies_id === "EUR" ? tx.amount : undefined));
+    const value = verifiedCents(tx.base_amount ?? (tx.cl_currencies_id === "EUR" ? tx.amount : undefined));
     if (!value || Math.abs(bank) !== value) {
       if (period(tx.date)) gaps.push(`Pangatehingu ${tx.id} ja kande ${journal.id} summat ei saanud võrrelda.`);
       continue;
@@ -150,6 +156,11 @@ function readSources(data: YearLedger, gaps: string[]) {
   const manual = live.filter(j => (!j.operation_type || j.operation_type === "ENTRY") && !j.parent_id &&
     j.postings.some(p => !p.is_deleted && banks.has(p.accounts_id)) &&
     !used.has(j) && !reversed(j, j.document_number)).filter(j => !used.has(j));
+  for (const j of manual) {
+    if (period(j.effective_date) && j.postings.some(p => !p.is_deleted && banks.has(p.accounts_id) && !p.accounts_dimensions_id)) {
+      gaps.push(`Kande ${j.id} pangareal puudub alamkonto. Topeltkirjendust ei saanud kontrollida.`);
+    }
+  }
   return { bills, movements, manual, banks, period };
 }
 
@@ -199,18 +210,26 @@ function bankKey(m: Movement) {
   return JSON.stringify([t.accounts_id, t.accounts_dimensions_id, t.cl_currencies_id, m.incoming, m.cents, identity]);
 }
 
-// A bank reference survives a date change. Without it, require both the
-// counterparty and a whole invoice number on the very same day.
+// Exact bank references survive date changes. A short settlement delay
+// can also explain two different dates for the same client's payment.
 function namesPayment(j: Journal, m: Movement) {
   const ref = transactionSourceReferenceIdentity(m.tx);
   if (ref?.camt && journalDocumentReferenceKeys(j.document_number).includes(ref.camt)) return true;
   const wise = journalSourceReferenceIdentity(j.document_number, m.tx.accounts_dimensions_id)?.wise;
   if (wise && ref?.wise) return wise.id === ref.wise.id && wise.leg === ref.wise.leg;
-  if (!j.clients_id || j.clients_id !== m.tx.clients_id || j.effective_date !== m.tx.date) return false;
+  if (!j.clients_id || j.clients_id !== m.tx.clients_id) return false;
+  const days = Math.abs(daysPastDue(j.effective_date, m.tx.date));
+  if (days > TRANSFER_LEG_WINDOW_CALENDAR_DAYS) return false;
+  const weekdays = businessDaysApart(j.effective_date, m.tx.date);
+  if (weekdays > WIDE_PAIR_MAX_BUSINESS_DAYS) return false;
   const named = invoiceNumbersNamedInText(m.tx.description);
   const number = j.document_number?.trim();
-  return (number && (named.has(journalReferenceKey(number)) || !!documentReferenceOnTransaction(m.tx.description, { number }))) ||
-    [...invoiceNumbersNamedInText(j.title)].some(key => named.has(key));
+  if (ref?.camt && number?.startsWith("BANK:")) return false;
+  const manual = invoiceNumbersNamedInText(j.title);
+  if ((number && (named.has(journalReferenceKey(number)) || documentReferenceOnTransaction(m.tx.description, { number }))) ||
+    [...manual].some(key => named.has(key))) return true;
+  // With no intervening business day, require a matching reference.
+  return weekdays > 0 && (!named.size || (!number && !manual.size));
 }
 
 function manualDuplicates(data: YearLedger, entries: Journal[], payments: Movement[], banks: Set<number>, period: (date: string) => boolean) {
@@ -252,8 +271,7 @@ function manualDuplicates(data: YearLedger, entries: Journal[], payments: Moveme
     if (!pool || paired(m.journal)) continue;
     const matches = pool.filter(({ j }) => !used.has(j) && namesPayment(j, m));
     if (!matches.length) continue;
-    // The reference test already narrowed every non-same-day hit to an
-    // exact source identity. Include those even outside the proximity window.
+    // Include exact source identities even beyond the settlement window.
     const windowDays = matches.reduce((max, c) => Math.max(max, Math.abs(daysPastDue(c.j.effective_date, tx.date))), 0);
     const hits = findDuplicatePostingsInJournals(matches.map(c => c.j), {
       accountId: tx.accounts_id!, dimensionId: tx.accounts_dimensions_id, date: tx.date,

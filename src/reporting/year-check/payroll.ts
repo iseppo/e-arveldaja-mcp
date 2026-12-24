@@ -46,8 +46,10 @@ function movements(data: YearLedger): Row[] | string {
   for (const j of journals) {
     for (const p of j.postings) {
       const account = p.accounts_id;
-      const role = accounts.get(account);
+      let role = accounts.get(account);
       if (!role || p.is_deleted) continue;
+      if (role === "salary" && /\bjuhatuse\s+liikme\s+tasu\b/i.test(j.title ?? "") &&
+        !/\b(?:palk|palga|töötasu)/i.test(j.title ?? "")) role = "board";
       if (p.type !== "D" && p.type !== "C") return `Kande ${j.id} konto ${account} deebet või kreedit ei selgunud.`;
       const cents = (cost(role) || role === "prepaid" ? 1 : -1) * debit(p, j);
       if (!cents) continue;
@@ -66,16 +68,20 @@ function movements(data: YearLedger): Row[] | string {
   return rows.filter(r => !cancelled.has(r));
 }
 
-// Match settlements to the oldest balance on the same account. New charges
-// after the cut-off cannot recreate the old debt. A deposit only clears tax
-// when the ledger also shows its allocation to the liability.
-function aged(data: YearLedger, rows: Row[]) {
-  let old = 0, recent = 0;
-  for (const r of rows) {
-    if (r.j.effective_date <= data.end && month(r.j.effective_date) < month(data.asOf)) old += r.cents;
-    else if (r.cents < 0) recent += r.cents;
+// Track the lowest balance since closing. Payments against new charges
+// cannot erase an amount that never cleared. Net each journal as a unit.
+function aged(data: YearLedger, rows: Row[], balance: number) {
+  let lowest = balance;
+  for (const [i, r] of rows.entries()) {
+    if (r.j.effective_date <= data.end) {
+      // The open month's charges are not due for this review yet.
+      if (r.cents > 0 && month(r.j.effective_date) === month(data.asOf)) lowest -= r.cents;
+      continue;
+    }
+    balance += r.cents;
+    if (rows[i + 1]?.j !== r.j) lowest = Math.min(lowest, balance);
   }
-  return Math.max(0, old + recent);
+  return Math.max(0, lowest);
 }
 
 function evidence(rows: Row[]) {
@@ -106,14 +112,14 @@ export function checkPayroll(data: YearLedger): CheckResult {
     const balance = entries.reduce((s, r) => s + (r.j.effective_date <= data.end ? r.cents : 0), 0);
     if (!balance) continue;
     activity = true;
-    const remainder = aged(data, entries);
+    const remainder = aged(data, entries, balance);
     if (role === "holiday") holiday += balance;
     else if (role === "payable") salary += remainder;
     else if (remainder) {
       if (role === "prepaid") prepaid += remainder;
       else tax += remainder;
       balances.push({ account_id: id, balance: remainder / 100 });
-      for (const r of entries) if (r.j.effective_date <= data.end || r.cents < 0) taxRows.push(r);
+      for (const r of entries) taxRows.push(r);
     }
   }
   if (!activity) return { findings, notApplicable: "Töötasu ega maksude kandeid või jääke ei leitud." };
@@ -157,8 +163,10 @@ export function checkPayroll(data: YearLedger): CheckResult {
   if (issues.size) findings.push({
     code: "payroll_review", level: "question", date: data.end, ...evidence(payroll),
     amounts: { salary_payable: salary / 100 }, message: [...issues].join(" "),
-    question: "Kas palgaarvestus ja kasutamata puhkuse arvestus on täielikud?",
-    action: "Võrdle palgalehti väljamaksete ning töötasu, puhkusetasu ja maksude saldodega.",
+    question: wages.size ? "Kas palgaarvestus ja kasutamata puhkuse arvestus on täielikud?"
+      : "Kas tasud ja tööjõumaksud on täielikult kirjendatud?",
+    action: wages.size ? "Võrdle palgalehti väljamaksete ning töötasu, puhkusetasu ja maksude saldodega."
+      : "Võrdle tasude arvestust väljamaksete ja maksude saldodega.",
   });
   if (taxRows.length) findings.push({
     code: "tax_balance_review", level: "question", date: data.end, ...evidence(taxRows), balances,

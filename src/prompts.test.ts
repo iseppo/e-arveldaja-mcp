@@ -106,6 +106,17 @@ function extractAuthenticatedRunData(text: string): {
 }
 
 describe("registerPrompts", () => {
+  it.each(["guided", "guided-sales", "standard", "full"] as const)("keeps the year check read-only on %s", async toolProfile => {
+    const text = await getPromptText(setupPromptServer({ toolProfile }), "year-end-check", { year: 2032 });
+    expect(extractAuthenticatedRunData(text).data).toMatchObject({ arguments: { year: 2032 } });
+    for (const phrase of ['run_accounting_report', 'report="year_check"', 'vat_history', 'asset_threshold_eur',
+      'approved_report', 'at most 10', 'one question at a time', 'preview', 'approval', 'kirjendama',
+      'not an audit or legal opinion', 'answered_count', 'next_offset', 'ledger_fingerprint']) expect(text).toContain(phrase);
+    expect(text.indexOf("at most 10")).toBeLessThan(text.indexOf("Mida ei saanud kontrollida"));
+    expect(text).not.toContain("broneerima");
+    expect(text.includes("limited_vat")).toBe(!toolProfile.startsWith("guided"));
+  });
+
   it("processes limited VAT before reading the statements used in the month-end summary (F6)", async () => {
     const text = await getPromptText(setupPromptServer(), "month-end-close", { month: "2026-03" });
     const vat = text.indexOf('Call `limited_vat` with `mode: "status"`');
@@ -722,7 +733,7 @@ describe("registerPrompts", () => {
     expect(monthEndText).toContain('"date_from":"2026-03-01"');
     expect(monthEndText).toContain('"date_to":"2026-03-31"');
     // Guided renders the unified façade only; standard renders the granular
-    // compute_* tools only (run_accounting_report is not registered there).
+    // compute_* tools preferentially for month-end and overview.
     expect(monthEndText).toContain('Call `run_accounting_report` with report="balance_sheet"');
     expect(monthEndText).not.toContain("compute_balance_sheet");
     const standard = setupPromptServer();

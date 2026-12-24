@@ -25,6 +25,50 @@ const deposit = row(75, "2033-01-09", 107, 101, 84);
 const cleared = row(76, "2033-01-10", 106, 107, 84);
 
 describe("year check 13 — payroll and tax balances", () => {
+  it.each([
+    ["VAT", 108, 6, 240, "tax_balance_review", "tax_payable"],
+    ["social tax", 106, 3, 84, "tax_balance_review", "tax_payable"],
+    ["net salary", 103, 3, 317, "payroll_review", "salary_payable"],
+  ] as const)("retains one missing %s settlement after later months are paid", (_, accountId, missed, amount, code, field) => {
+    const journals: Journal[] = accountId === 108 ? [] : [leave];
+    const period = (i: number) => `${2032 + Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, "0")}`;
+    for (let i = 0; i < 14; i++) {
+      const charge = period(i) + "-28";
+      const payment = period(i + 1) + "-09";
+      const id = 200 + 4 * i;
+      if (accountId === 108) {
+        journals.push(row(id, charge, 101, 108, amount), row(id + 1, payment, 108, 101, amount));
+      } else {
+        journals.push(row(id, charge, 102, 103), row(id + 1, payment, 103, 101),
+          row(id + 2, charge, 105, 106, 84), row(id + 3, payment, 106, 101, 84));
+      }
+    }
+    const missing = (missed - 1) * 4 + 200 + (accountId === 106 ? 3 : 1);
+    const unpaid = journals.filter(j => j.id !== missing);
+    for (const asOf of ["2033-01-25", "2033-03-31"]) {
+      expect(checkPayroll(ledger({ accounts, journals, asOf })).findings).toEqual([]);
+      expect(checkPayroll(ledger({ accounts, journals: unpaid, asOf })).findings)
+        .toMatchObject([{ code, amounts: { [field]: amount } }]);
+    }
+  });
+  it("uses the lowest subsequent balance even if a fresh liability is open by the review date", () => {
+    const old = row(301, date, 101, 108, 543);
+    const newTax = row(302, "2033-01-26", 101, 108, 389);
+    const settled = row(303, "2033-02-13", 108, 101, 832);
+    const latest = row(304, "2033-02-27", 101, 108, 169);
+    expect(run(latest, old, settled, newTax).findings[0]?.amounts?.tax_payable).toBe(100);
+    expect(run(old, newTax, settled, latest, row(305, "2033-02-19", 108, 101, 100)).findings).toEqual([]);
+  });
+  it("recognises a board fee on the ordinary wage account without hiding employee pay", () => {
+    const wages = account(6010, "Palgakulu", "Kulud");
+    const fee = row(306, date, 6010, 103, 317, { title: "Juhatuse liikme tasu" });
+    const review = (...journals: Journal[]) => checkPayroll(ledger({ accounts: [...accounts, wages], journals }));
+    expect(review(fee, paid, tax, cleared).findings).toEqual([]);
+    const uncovered = review(fee, paid).findings[0];
+    expect(uncovered.message).toMatch(/maks/i);
+    expect(uncovered.question).not.toMatch(/puhkus/i);
+    expect(review(fee, paid, tax, cleared, salary, { ...paid, id: 307 }).findings[0].message).toMatch(/puhkus/i);
+  });
   it("keeps an unknown posting side and an unfinished payroll year visible as evidence gaps", () => {
     const unknown = row(96, date, 101, 108);
     delete unknown.postings[1].type;

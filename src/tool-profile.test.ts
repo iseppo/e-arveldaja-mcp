@@ -69,6 +69,13 @@ describe("tool profiles", () => {
     expect(TOOL_CATALOG.filter(entry => isToolVisibleForProfile(entry.name, "full"))).toEqual(TOOL_CATALOG);
   });
 
+  it("adds only the report tool to standard while preserving the legacy custom profile", () => {
+    const difference = TOOL_CATALOG.filter(({ name }) =>
+      isToolVisibleForProfile(name, "standard") !== isToolVisibleForProfile(name, "custom"));
+    expect(difference.map(tool => tool.name)).toEqual(["run_accounting_report"]);
+    expect(isToolVisibleForProfile("run_accounting_report", "custom")).toBe(false);
+  });
+
   it("equals the complete PR0 full surface and matches destructive annotations", async () => {
     const snapshot = JSON.parse(await readFile(new URL("../testdata/tool-surface/full.json", import.meta.url), "utf8"));
     const tools = snapshot.tools as Array<{ name: string; annotations?: { destructiveHint?: boolean; readOnlyHint?: boolean } }>;

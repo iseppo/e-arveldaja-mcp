@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { makeJournal, makePosting, makeTransaction } from "../../__fixtures__/accounting.js";
+import { assertConstantBoundary, type ConstantProbe } from "../../__fixtures__/boundary-mutation.js";
 import { account, ledger, yearScenario } from "../../__fixtures__/year-check.js";
 import type { Client, PurchaseInvoice } from "../../types/api.js";
 import { runYearCheck } from "./report.js";
@@ -35,9 +36,114 @@ function purchase(d: YearLedger, value: number, date = day, service = false) {
 }
 function inspect(d: YearLedger) {
   const result = runYearCheck(d);
-  return { ...result.checks.find(c => c.id === 6), issues: result.findings.filter(f => f.check_id === 6) };
+  const check = result.checks.find(c => c.id === 6);
+  if (!check) throw new Error("Missing VAT check");
+  return { ...check, issues: result.findings.filter(f => f.check_id === 6) };
 }
 describe("dated VAT evidence", () => {
+  it("groups untaxed foreign services and goods for full VAT even when unrelated output tax is booked", () => {
+    const d = books("full");
+    d.clients = [{ ...client, cl_code_country: "IRL", invoice_vat_no: "IE0000001A" },
+      { ...client, id: 128, cl_code_country: "DEU", invoice_vat_no: "DE000000002" }];
+    const cloud = purchase(d, 80, day, true);
+    Object.assign(cloud.invoice.items![0], { custom_title: "Cloud subscription", vat_rate_dropdown: "-" });
+    const software = purchase(d, 37, day, true);
+    software.invoice.clients_id = software.j.clients_id = 128;
+    Object.assign(software.invoice.items![0], { custom_title: "SaaS software", vat_rate_dropdown: "0" });
+    const goods = purchase(d, 51);
+    goods.invoice.clients_id = goods.j.clients_id = 128;
+    d.journals.push(row(980, 402, 404, 39));
+    expect(inspect(d)).toMatchObject({ status: "found", issues: [{
+      code: "reverse_vat_review", level: "question", count: 3, purchase_ids: [710, 711, 712],
+      journal_ids: [810, 811, 812], amounts: { amount: 168 },
+    }] });
+    const credit = purchase(d, -80, "2033-02-02", true);
+    credit.invoice.notes = cloud.invoice.number;
+    d.journals.push({ ...row(981, 406, 405, 51, "2033-02-03"), parent_id: goods.j.id });
+    expect(inspect(d).issues).toMatchObject([{ purchase_ids: [711], amounts: { amount: 37 } }]);
+    d.journals.push({ ...row(982, 403, 404, 8.88, "2033-02-04"), parent_id: software.j.id });
+    expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
+  });
+  it("gaps an unidentified foreign purchase and excludes domestic, EX and supplier-taxed purchases", () => {
+    const d = books("full");
+    const { invoice } = purchase(d, 60);
+    invoice.items![0].custom_title = "Lepingu lisa";
+    expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
+    invoice.items![0].custom_title = "Pilveteenus";
+    for (const supplier of [{ ...client, cl_code_country: "EST" }, { ...client, invoice_vat_no: "FI102EX" }])
+      expect(inspect({ ...d, clients: [supplier] })).toMatchObject({ status: "clean", issues: [] });
+    invoice.vat_price = 12;
+    invoice.gross_price = 72;
+    expect(inspect(d)).toMatchObject({ status: "clean", issues: [] });
+    invoice.vat_price = 0;
+    invoice.gross_price = 60;
+    invoice.items = undefined;
+    expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
+  });
+  it("does not clear an untaxed purchase from a name alone or conflicting supplier countries", () => {
+    const d = books("full");
+    const { invoice } = purchase(d, 90, day, true);
+    const supplier = { ...client, name: "Synthetic Bank", cl_code_country: "DEU", invoice_vat_no: "DE000000003" };
+    d.clients = [supplier];
+    expect(inspect(d).issues).toMatchObject([{ code: "reverse_vat_review" }]);
+    invoice.items![0].custom_title = "Lepingu lisa";
+    expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
+    for (const country of ["", "EST"]) {
+      d.clients = [{ ...supplier, name: "Näidis", cl_code_country: country }];
+      expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
+    }
+    d.clients = [{ ...client, cl_code_country: "IRL", cl_invoice_country: "EST", invoice_vat_no: "IE0000004M" }];
+    expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
+    for (const clients of [null, []])
+      expect(inspect({ ...d, clients })).toMatchObject({ status: "could_not_check", issues: [] });
+  });
+  it("gaps an unknown reverse option even if the posting matches the standard rate", () => {
+    const d = books("full");
+    const { invoice, j } = purchase(d, 150);
+    invoice.items![0].reversed_vat_id = 3;
+    j.postings.push(makePosting(403, "D", 36), makePosting(404, "C", 36));
+    expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
+  });
+  it.each([1, 2, 7, 8])("uses reverse option %i on an ordinary zero-rate row", option => {
+    const d = books("full");
+    d.accounts = [...accounts, account(413, "Pöördmaksustamisel arvestatud käibemaks", "Varad"),
+      account(414, "Käibemaks EL (vähendatud määr)", "Kohustused")];
+    const { invoice, j } = purchase(d, 100);
+    const reduced = option === 2 || option === 8;
+    const due = reduced ? 9 : 24;
+    Object.assign(invoice.items![0], { custom_title: reduced ? "Raamatud" : "Pilveteenus",
+      reversed_vat_id: option, vat_rate_dropdown: "0" });
+    j.postings.push(makePosting(413, "D", due), makePosting(reduced ? 414 : 404, "C", due));
+    expect(inspect(d).status).toBe("clean");
+    for (const p of j.postings.slice(-2)) p.amount = 20;
+    expect(inspect(d).issues).toMatchObject([{ code: "reverse_vat_review", amounts: { expected: due, difference: 20 - due } }]);
+  });
+  it("sums mixed reverse rates per line and gaps unknown options even if the standard rate fits", () => {
+    const d = books("full");
+    const { invoice, j } = purchase(d, 100);
+    invoice.items = [{ ...invoice.items![0], total_net_price: 40, reversed_vat_id: 7 },
+      { ...invoice.items![0], total_net_price: 60, reversed_vat_id: 2 }];
+    j.postings.push(makePosting(403, "D", 15), makePosting(404, "C", 15));
+    expect(inspect(d).status).toBe("clean");
+    invoice.items[1].reversed_vat_id = 3;
+    for (const p of j.postings.slice(-2)) p.amount = 24;
+    expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
+  });
+  it("probes the EU acquisition threshold at the cent for one or several invoices", async () => {
+    const probes: ConstantProbe<typeof import("./vat.js")>[] = [];
+    for (const group of ["single", "multi"] as const) {
+      for (const offset of [10000, 10000.01]) probes.push({
+        id: group + " " + offset, group, offset, expected: offset > 10000,
+        run({ checkVat }) {
+          const d = books();
+          if (group === "multi") purchase(d, 3200);
+          purchase(d, group === "multi" ? offset - 3200 : offset);
+          return checkVat(d).findings.some(f => f.code === "vat_acquisition_threshold");
+        },
+      });
+    }
+    await assertConstantBoundary("vat_eu_acquisition", probes);
+  });
   it("uses the service month across the year boundary and never compares a partial base with a whole PKM", () => {
     const d = books("limited");
     const early = purchase(d,100,"2032-01-03",true);
@@ -103,7 +209,7 @@ describe("dated VAT evidence", () => {
     d.clients!.push({ ...client, id: 127 });
     credit.invoice.clients_id = credit.j.clients_id = 127;
     expect(inspect(d).issues).toMatchObject([{ code: "foreign_service_review" }]);
-    credit.invoice.clients_id = credit.j.clients_id = client.id;
+    credit.invoice.clients_id = credit.j.clients_id = client.id!;
     credit.invoice.notes = original.invoice.number;
     expect(inspect(d).status).toBe("clean");
   });
@@ -214,7 +320,8 @@ describe("dated VAT evidence", () => {
     purchase(d, 4);
     expect(inspect(d).issues).toMatchObject([{ code: "vat_acquisition_threshold", amounts: { amount: 10004 } }]);
     expect(inspect({ ...d, clients: [{ ...client, cl_code_country: "USA" }] }).issues).toEqual([]);
-    expect(inspect({ ...d, vatHistory: [history("full")] }).issues).toEqual([]);
+    // Full registration rules out a registration question, but these untaxed goods lack reverse-charge evidence.
+    expect(inspect({ ...d, vatHistory: [history("full")] }).issues).toMatchObject([{ code: "reverse_vat_review" }]);
     purchase(d, -4, "2032-04-04");
     expect(inspect(d).status).toBe("clean");
     purchase(d, 2, day, true);

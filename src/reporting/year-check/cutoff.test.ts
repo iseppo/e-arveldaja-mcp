@@ -13,6 +13,12 @@ function bill(id: number, patch: Partial<PurchaseInvoice> = {}): PurchaseInvoice
   return { id, clients_id: 723, client_name: "Näidisvedaja", status: "CONFIRMED", number: "T-" + id,
     create_date: period.to, journal_date: period.to, term_days: 18, cl_currencies_id: "EUR", gross_price: 38.67, ...patch };
 }
+function sale(id: number, date: string, number: string): SaleInvoice {
+  return { id, clients_id: 723, client_name: "Näidisvedaja", status: "CONFIRMED", number,
+    create_date: date, journal_date: date, term_days: 18, cl_currencies_id: "EUR", gross_price: 38.67,
+    number_suffix: number, cl_templates_id: 7, cl_countries_id: "EST",
+    show_client_balance: false, sale_invoice_type: "INVOICE" };
+}
 function posting(inv: PurchaseInvoice | SaleInvoice): Journal {
   const sale = "sale_invoice_type" in inv;
   return { id: inv.id! + 2200, registered: true, clients_id: inv.clients_id, effective_date: inv.journal_date,
@@ -40,9 +46,7 @@ describe("year check – period of expense and revenue", () => {
   it("does not interpret invoice serial numbers as months on either side of a June year-end", () => {
     const sales = ["2032-08", "2032-05"].map((number, i): SaleInvoice => {
       const date = i ? "2032-07-14" : "2032-06-22";
-      return { ...bill(800 + i, { create_date: date, journal_date: date, number }),
-        number_suffix: number, cl_templates_id: 7, cl_countries_id: "EST",
-        show_client_balance: false, sale_invoice_type: "INVOICE" };
+      return sale(800 + i, date, number);
     });
     const journals = sales.map(inv => ({ ...posting(inv), title: inv.number }));
     for (const year of [2032, 2033]) {
@@ -55,9 +59,7 @@ describe("year check – period of expense and revenue", () => {
     const sales = Array.from({ length: 13 }, (_, i): SaleInvoice => {
       const date = new Date(Date.UTC(2031, 11 + i, 26)).toISOString().slice(0, 10);
       const month = new Date(Date.UTC(2032, i, 1)).toISOString().slice(0, 7);
-      return { ...bill(810 + i, { create_date: date, journal_date: date, number: month }),
-        number_suffix: month, cl_templates_id: 7, cl_countries_id: "EST",
-        show_client_balance: false, sale_invoice_type: "INVOICE",
+      return { ...sale(810 + i, date, month),
         period_start_date: month + "-01", period_end_date: month + "-28" };
     });
     expect(checkCutoff(ledger({ accounts, sales, journals: sales.map(posting) })).findings)
@@ -113,9 +115,8 @@ describe("year check – period of expense and revenue", () => {
   });
 
   it("uses structured sales dates and distinguishes the fiscal year from a preliminary cutoff", () => {
-    const sale: SaleInvoice = { ...bill(520), number_suffix: "520", cl_templates_id: 7, cl_countries_id: "EST",
-      show_client_balance: false, sale_invoice_type: "INVOICE", period_start_date: period.to, period_end_date: "2037-05-04" };
-    expect(checkCutoff(data([], [sale])).findings).toMatchObject([{ sale_ids: [520] }]);
+    const invoice = { ...sale(520, period.to, "T-520"), period_start_date: period.to, period_end_date: "2037-05-04" };
+    expect(checkCutoff(data([], [invoice])).findings).toMatchObject([{ sale_ids: [520] }]);
     const partial = data([bill(521, { create_date: "2036-12-19", journal_date: "2036-12-19",
       notes: "Service period 2036-12-15 - 2037-01-15" })]);
     expect(checkCutoff({ ...partial, asOf: "2036-12-22", end: "2036-12-22" }).findings).toEqual([]);
@@ -129,7 +130,7 @@ describe("year check – period of expense and revenue", () => {
         { type: "D", accounts_id: 1682, amount: 13.45 }, { type: "C", accounts_id: 6618, amount: 13.45 }] };
     expect(checkCutoff({ ...d, journals: [...d.journals, shift] }).findings).toEqual([]);
     expect(checkCutoff({ ...d, journals: [...d.journals, { ...shift, clients_id: 724 }] }).findings).toHaveLength(1);
-    const reverse = { ...shift, parent_id: 2722, document_number: null, postings: [
+    const reverse: Journal = { ...shift, parent_id: 2722, document_number: null, postings: [
       { type: "D", accounts_id: 2681, amount: 38.67 }, { type: "C", accounts_id: 6618, amount: 38.67 }] };
     expect(checkCutoff({ ...d, journals: [...d.journals, reverse] }).findings).toEqual([]);
     d.journals[0].postings.push({ type: "D", accounts_id: 1682, amount: 13.45 });

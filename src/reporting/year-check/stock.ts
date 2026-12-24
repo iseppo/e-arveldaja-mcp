@@ -74,8 +74,10 @@ export function checkStock(data: YearLedger): CheckResult {
     for (const r of booked) evidence.add(r.j);
   }
   if (!active) return { findings: [], notApplicable: "Varude jääki ega liikumist ei leitud." };
-  const pending = data.end < data.period.to ? { gaps: ["Aastalõpu inventuuri saab kontrollida majandusaasta lõpus."] } : {};
+  const limit = "Inventuurileht ei ole e-arveldajas nähtav. Kontrollisin ainult lõppsaldot.";
+  const pending = data.end < data.period.to ? { gaps: ["Majandusaasta ei ole lõppenud. " + limit] } : {};
   if (!balances.length) return { findings: [], ...pending };
+  reasons.add(limit);
   balances.sort((a, b) => a.account_id - b.account_id);
   const journal_ids = [...evidence].sort((a, b) => b.effective_date.localeCompare(a.effective_date))
     .flatMap(j => j.id == null ? [] : [j.id]);

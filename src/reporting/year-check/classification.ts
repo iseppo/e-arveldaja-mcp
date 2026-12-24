@@ -59,7 +59,7 @@ export function checkClassification(data: YearLedger): CheckResult {
     result.findings.push({
       ...exceptionEvidence(rows), code: "purchase_classification", level: "question",
       account_ids: [...new Set(lines.map(l => l.account))], client_ids: [...new Set(lines.map(l => l.supplier!))],
-      message: "Samalt tarnijalt tehtud sarnase kirjelduse ja hinnaga ostud on kirjendatud eri kulukontodele.",
+      message: "Sama tarnija sarnase kirjeldusega ostud on kirjendatud eri kulukontodele. Ühikuhinnad erinevad kuni 10 %.",
       question: "Kas nende ostude otstarve oli erinev?",
       action: "Võrdle arveridu ja ümberliigitusi. Sama otstarbega ostude puhul kontrolli konto valikut.",
     });

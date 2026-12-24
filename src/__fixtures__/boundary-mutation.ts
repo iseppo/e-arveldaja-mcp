@@ -291,6 +291,14 @@ export interface ConstantBoundary {
 }
 
 export const CONSTANT_BOUNDARIES = {
+  vat_eu_acquisition: {
+    module: "reporting/year-check/vat.ts", constant: "LIMITED_GOODS_THRESHOLD_EUR", definedIn: "limited-vat-guidance.ts",
+    value: 10_000, unit: "eur", site: "goods ? LIMITED_GOODS_THRESHOLD_EUR : VAT_REGISTRATION_THRESHOLD_EUR",
+    decision: "year check: ask about registration only above the calendar-year EU goods acquisition limit",
+    sides: ["positive"], groups: ["single", "multi"],
+    scope: "the annual acquisition total must exceed a positive ceiling, credits reduce that total",
+    harness: "reporting/year-check/vat.test.ts",
+  },
   lightyear_statement_pairing: {
     module: "lightyear/trade-extraction.ts", constant: "FUNDING_WINDOW_SECONDS", value: 60, unit: "seconds",
     site: "Math.abs(ts - convTs) <= FUNDING_WINDOW_SECONDS",

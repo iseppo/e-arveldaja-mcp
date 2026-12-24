@@ -315,7 +315,7 @@ describe("year check – invoices and control accounts", () => {
     const bill = purchase(958, { payment_status: "PAID", ...(mode === "backlink" ? { transactions: [965, 966] } : {}) });
     const transactions = [35.34, 35.85].map((amount, i) => ({
       ...receipt(965 + i, recent, amount), clients_id: 814, type: "C",
-      ...(mode === "items" ? { items: [{ relation_table: "purchase_invoices", relation_id: 958, amount }] } : {}),
+      ...(mode === "items" ? { items: [{ accounts_id: ap, relation_table: "purchase_invoices", relation_id: 958, amount }] } : {}),
     }));
     const journals = [issued(bill), ...transactions.map(tx => entry(7000 + tx.id!, ap, cash, tx.amount,
       { operation_type: "TRANSACTION", operations_id: tx.id, clients_id: 814 }))];

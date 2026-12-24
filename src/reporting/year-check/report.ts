@@ -39,6 +39,8 @@ function fingerprint(data: YearLedger) {
 
 export interface YearCheckResult {
   report: "year_check";
+  /** Saved company facts used for this period. Findings remain visible. */
+  answered_count: number;
   detail_get_limit: number;
   purchase_detail_get_limit: number;
   purchase_details_missing: number | null;
@@ -59,7 +61,7 @@ export interface YearCheckResult {
 export function unavailable(year: number, asOf: string, reason: string): YearCheckResult {
   return {
     report: "year_check", detail_get_limit: detailGetLimit, year, as_of: asOf, checked_through: null, preliminary: true, period: null,
-    purchase_detail_get_limit: purchaseDetailLimit, purchase_details_missing: null,
+    answered_count: 0, purchase_detail_get_limit: purchaseDetailLimit, purchase_details_missing: null,
     legal_form: "unknown", assets_eur: null, drafts: null, ledger_fingerprint: null, findings: [], outside_scope: outsideScope,
     checks: yearChecks.map(check => summarize(check, { findings: [], gaps: [reason] })),
   };
@@ -93,6 +95,7 @@ export function runYearCheck(data: YearLedger): YearCheckResult {
   });
   return {
     report: "year_check", detail_get_limit: detailGetLimit, year: data.year, period: data.period, as_of: data.asOf, checked_through: data.end,
+    answered_count: data.vatFromOwnerSetting && data.vatHistory?.some(p => p.from <= data.end && p.to >= data.period.from) ? 1 : 0,
     preliminary: data.end < data.period.to, legal_form: data.legalForm, drafts: coverage.drafts,
     ledger_fingerprint: fingerprint(data),
     purchase_detail_get_limit: purchaseDetailLimit,

@@ -121,6 +121,7 @@ describe("detectVatDeductionNotes", () => {
     expect(notes[0].detail).toContain("50%");
     expect(notes[0].detail).toContain("2027");
     expect(notes[0].detail).toContain("2026");
+    expect(notes[0].detail).toMatch(/Kuni 31\.12\.2026[^.]*ainult ettevõtluses[^.]*100%[^.]*teavita/iu);
   });
 
   it("uses the invoice date for the car notification change and retains KMD reporting", () => {

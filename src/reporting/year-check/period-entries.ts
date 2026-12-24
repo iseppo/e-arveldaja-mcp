@@ -1,10 +1,12 @@
 import { verifiedPostingEurAmount } from "../../account-postings.js";
+import { RETAINED_EARNINGS_NAME } from "../../account-resolution.js";
 import { payrollLiabilityCandidates, resolvePayrollLiability } from "../../banking/salary-payment.js";
 import { addUtcDays } from "../../date-utils.js";
 import { exactCents } from "../../money-cents.js";
 import { normalizeInvoiceNumberForComparison } from "../../purchase-invoice-status.js";
 import type { Account, Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
 import { loanRole } from "./loans.js";
+import { isStockAccount } from "./stock.js";
 import type { Finding, YearLedger } from "./types.js";
 
 export interface PeriodEntry {
@@ -19,6 +21,9 @@ export interface PeriodEntry {
 const wages = /palga|töötasu|puhkusetasu|tööjõukulu|salar(?:y|ies)|wages|payroll/iu;
 const taxes = /tulumaks|sotsiaalmaks|töötuskindlustus|kogumispension|maksuvõl|maksukohust|\btax(?:es)?\b/iu;
 const wear = /amortisatsioon|kulum|depreciation|amorti[sz]ation/iu;
+const goodsCost = /kauba|kaubad|toore|materjal|müüdud tood|cost of (?:goods|sales)|materials|merchandise/iu;
+const taxPrepayment = /(?:maksu(?:de)?|e?mta|tolliamet)[ -]?ettemaks|ettemaksukonto|tax prepayment|prepaid tax|etcb.*prepayment/iu;
+const taxAuthority = /^(?:maksu[\s-]*(?:ja\s*)?tolliamet|e?mta|(?:estonian )?tax and customs board)$/iu;
 
 /** Require both sides of the accrual. An ordinary purchase or a mixed
  * journal still needs a source even if the title mentions payroll. */
@@ -26,21 +31,35 @@ function internalExpense(j: Journal, chart: Map<number, Account>, payroll: reado
   const active = j.postings.filter(p => !p.is_deleted);
   const debits = active.filter(p => p.type === "D").map(p => chart.get(p.accounts_id));
   const credits = active.filter(p => p.type === "C").map(p => chart.get(p.accounts_id));
-  if (!debits.length || !credits.length) return false;
+  const expenses = debits.filter((a): a is Account => a?.account_type_est === "Kulud");
+  if (!expenses.length || !credits.length) return false;
   const name = (a: Account) => a.name_est + " " + a.name_eng;
+  const taxOnly = expenses.every(a => taxes.test(name(a)));
+  const interestOnly = expenses.every(a => loanRole(a) === "expense");
   if (tx) {
+    if (!credits.every(a => a && a.id === tx.accounts_id)) return false;
+    if (taxOnly && tx.type === "C" && taxAuthority.test(tx.bank_account_name?.trim() ?? "")) return true;
     const principal = (a?: Account) => a && loanRole(a) === "borrowed";
-    const interest = (a?: Account) => a?.account_type_est === "Kulud" && loanRole(a) === "expense";
-    return debits.some(interest) && debits.every(a => interest(a) || principal(a)) &&
-      credits.every(a => a && a.id === tx.accounts_id) &&
+    return interestOnly && debits.every(a => a?.account_type_est === "Kulud" || principal(a)) &&
       (debits.some(principal) || /laenu\s*intress|loan interest/iu.test(tx.description ?? ""));
   }
-  if (debits.every(a => a?.account_type_est === "Kulud" && wear.test(name(a)))) {
+  // A combined distribution also debits retained earnings and credits
+  // dividends payable. Require a tax counterpart for the expense itself.
+  if (taxOnly && credits.some(a => a?.account_type_est === "Kohustused" && taxes.test(name(a))) &&
+    debits.every(a => a?.account_type_est === "Kulud" ||
+      (a?.account_type_est === "Omakapital" && RETAINED_EARNINGS_NAME.test(a.name_est))) &&
+    credits.every(a => a?.account_type_est === "Kohustused" && (taxes.test(name(a)) || /dividend/iu.test(name(a))))) return true;
+  if (debits.length !== expenses.length) return false;
+  if (taxOnly && credits.every(a => a?.account_type_est === "Varad" && taxPrepayment.test(name(a)))) return true;
+  if (interestOnly && credits.every(a => a?.account_type_est === "Kohustused" &&
+    (loanRole(a) === "borrowed" || loanRole(a) === "expense"))) return true;
+  if (expenses.every(a => goodsCost.test(name(a))) && credits.every(a => a && isStockAccount(a))) return true;
+  if (expenses.every(a => wear.test(name(a)))) {
     return credits.every(a => a?.account_type_est === "Varad" && wear.test(name(a)));
   }
-  return debits.every(a => a?.account_type_est === "Kulud" && (wages.test(name(a)) || taxes.test(name(a)))) &&
+  return expenses.every(a => wages.test(name(a)) || taxes.test(name(a))) &&
     credits.every(a => a?.account_type_est === "Kohustused" &&
-      (payroll.includes(a.id) || wages.test(name(a)) || taxes.test(name(a))));
+      (payroll.includes(a.id) || wages.test(name(a)) || taxes.test(name(a)) || /puhkus|holiday|vacation|annual leave/iu.test(name(a))));
 }
 
 /** Source entries only. Settlement legs, payroll, opening and closing entries
@@ -158,8 +177,8 @@ export function periodEntries(data: YearLedger, gaps: Set<string>, deferrals?: S
   }
   return entries.filter(row => {
     if (row.journal.effective_date <= last) for (const key of keys(row, false)) {
-      const gap = laterGaps.get(key);
-      if (gap) gaps.add(gap);
+      const laterReason = laterGaps.get(key);
+      if (laterReason) gaps.add(laterReason);
     }
     const related = new Set(keys(row, false).filter(k => uses.get(k) === 1).flatMap(k => adjustments.get(k) ?? []));
     for (const change of related) {

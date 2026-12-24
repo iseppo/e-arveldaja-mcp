@@ -1,3 +1,4 @@
+import { OU_LOAN_RESTRICTIONS_BASIS } from "../../estonian-tax-rules.js";
 import type { Account, Journal } from "../../types/api.js";
 import { debit, holderLookup, principal, type Holder } from "./holders.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
@@ -27,7 +28,7 @@ interface Movement {
 
 interface Opening {
   cents: number;
-  claims: { cents: number; day: string; cause?: Journal }[];
+  claims: { cents: number; day: string; holder?: Holder; payment?: Movement }[];
   rows: Movement[];
 }
 
@@ -39,15 +40,25 @@ function checkOpening(account: number, opening: Opening, gapClients: Set<number>
   for (const id of clients) gapClients.add(id);
   const excess = opening.claims.reduce((sum, claim) => sum + claim.cents, -opening.cents);
   if (excess <= 0) return;
-  const { day, cause } = opening.claims.sort((a, b) => b.day.localeCompare(a.day))[0];
-  const ids = opening.rows.map(r => r.j).sort((a, b) => b.effective_date.localeCompare(a.effective_date))
-    .flatMap(j => j.id == null ? [] : [j.id]);
-  if (cause?.id != null) ids.unshift(cause.id);
+  const latest = opening.claims.reduce((a, b) => a.day >= b.day ? a : b);
+  const cause = latest.payment?.j;
+  const holders = opening.claims.sort((a, b) => b.cents - a.cents || b.day.localeCompare(a.day) ||
+    (a.payment?.j.id ?? 0) - (b.payment?.j.id ?? 0)).slice(0, 10).map(({ holder, cents, day, payment }) => ({
+    party: holder?.name, client_id: holder?.client?.id ?? payment?.client, dimension_id: payment?.dimension,
+    repaid_above_own_loans: cents / 100, date: day, journal_id: payment?.j.id,
+  }));
+  // Keep the displayed peak payments ahead of newer, unrelated history
+  // when the report limits journal references.
+  const ids = new Set(holders.flatMap(h => h.journal_id == null ? [] : [h.journal_id]));
+  for (const { j } of opening.rows.sort((a, b) => b.j.effective_date.localeCompare(a.j.effective_date))) {
+    if (j.id != null) ids.add(j.id);
+  }
   return {
-    code: "loan_review", level: "question", date: day, account_ids: [account], journal_ids: [...new Set(ids)],
+    code: "loan_review", level: "question", date: latest.day, account_ids: [account], holders, count: opening.claims.length,
+    journal_ids: [...ids].slice(0, 10), ...(ids.size > 10 ? { journal_count: ids.size } : {}),
     ...(clients.length === 1 ? { client_id: clients[0] } : clients.length ? { client_ids: clients } : {}),
     ...(cause?.id != null ? { cause_ids: ["journal:" + cause.id] } : {}),
-    amounts: { peak_reversed: excess / 100 },
+    amounts: { opening: opening.cents / 100, peak_reversed: excess / 100 },
     message: "Laenude tagasimaksed ületasid põhiosa ka pärast kliendita algsaldo arvestamist.",
     question: "Kuidas jagunes algsaldo laenude vahel?",
     action: "Võrdle algsaldot, tagasimakseid ja tasaarvestusi laenulepingutega.",
@@ -76,8 +87,9 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
     }
   }
   const shared = new Map<number, {
-    balance: number; role: "lent" | "borrowed"; peak: number; day: string; cause?: Journal; lastPayment?: Journal;
+    balance: number; role: "lent" | "borrowed"; peak: number; day: string; payment?: Movement; lastPayment?: Movement;
   }>();
+  const lastByDirection: { lent?: Movement; borrowed?: Movement } = {};
   let lent = 0, borrowed = 0;
   const inspect = (day: string) => {
     // Net maturities for this holder first. Only the account with an
@@ -89,8 +101,12 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
       net[state.role] += need;
       if (need > state.peak) {
         state.peak = need;
-        state.day = day;
-        state.cause = state.lastPayment?.effective_date === day ? state.lastPayment : undefined;
+        // A repayment at another maturity can exhaust this holder's own
+        // principal. Prefer this account when both were paid on the same day.
+        const latest = lastByDirection[state.role];
+        const payment = state.lastPayment?.j.effective_date === latest?.j.effective_date ? state.lastPayment : latest;
+        state.payment = payment?.j.effective_date === day || day === data.period.from ? payment : undefined;
+        state.day = state.payment?.j.effective_date ?? day;
       }
     }
     ({ lent, borrowed } = net);
@@ -111,10 +127,13 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
       day = r.j.effective_date;
     }
     if (current || (r.role !== "earned" && r.role !== "expense")) balances[r.role] += r.cents;
-    if ((r.role === "lent" || r.role === "borrowed") && evidence.openings.has(r.account)) {
+    if (r.role === "lent" || r.role === "borrowed") {
+      const repayment = r.cents < 0 && r.j.operation_type !== "INITIAL";
+      if (repayment) lastByDirection[r.role] = r;
+      if (!evidence.openings.has(r.account)) continue;
       const state = shared.get(r.account) ?? { balance: 0, role: r.role, peak: 0, day };
       state.balance += r.cents;
-      if (current && r.cents < 0) state.lastPayment = r.j;
+      if (repayment) state.lastPayment = r;
       shared.set(r.account, state);
     }
   }
@@ -122,7 +141,7 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
   for (const [id, state] of shared) {
     if (!state.peak) continue;
     const opening = evidence.openings.get(id)!;
-    opening.claims.push({ cents: state.peak, day: state.day, cause: state.cause });
+    opening.claims.push({ cents: state.peak, day: state.day, holder, payment: state.payment });
     for (const r of before) if (r.account === id && !corrections.has(r)) opening.rows.push(r);
   }
   if (!holder) return;
@@ -175,7 +194,7 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
       : "Kas saldod ja intressid vastavad kokkulepetele?",
     action: [peak || lent || borrowed ? "Võrdle põhiosa, intressi ja tasaarvestusi lepinguga. Laen võib olla intressita." : "",
       related && data.legalForm === "OU" && (lent > 0 || borrowed < 0) ?
-        "Kontrolli osalust, juhatuse liikme rolli ja ÄS § 159 erandeid." : "",
+        `Kontrolli osalust, juhatuse liikme rolli ja ${OU_LOAN_RESTRICTIONS_BASIS} erandeid.` : "",
       openAdvance ? "Võrdle ettemakset kuluaruannete ja tagastustega." : ""].filter(Boolean).join(" "),
   };
 }

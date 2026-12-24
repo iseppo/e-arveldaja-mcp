@@ -70,6 +70,8 @@ export function yearScenario(variant: "clean" | "planted" | "look-alike"): YearL
     post("2032-04-09", 81006, 81005, 163.52, { ...source, operations_id: 73381 });
   } else {
     if (variant === "clean") {
+      data.clients = [{ id: 71082, name: "Näidistarnija", is_client: false, is_supplier: true, is_member: false,
+        cl_code_country: "EST", send_invoice_to_email: false, send_invoice_to_accounting_email: false }];
       data.accounts.push(account(81011, "Võlad tarnijatele", "Kohustused"), account(81012, "Materjal", "Varad"));
       data.purchases = [{
         id: 73382, clients_id: 71082, client_name: "Näidistarnija", number: "M442",

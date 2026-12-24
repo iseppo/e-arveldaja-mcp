@@ -9,10 +9,12 @@ import type { CheckResult, Finding, YearLedger } from "./types.js";
 const wear = /kulum|amortisatsioon|depreciation|amorti[sz]ation/iu;
 const resale = /müügiks|edasimüü|müügikaup|kaubavaru|laovaru|\b(?:inventory|merchandise|resale|for sale)\b/iu;
 const excluded = /(?:^|\s)(?:maa|land)(?!\p{L})|maatükk|lõpetamata|pooleliolev|ehitusjärgus|under construction|in progress|ettemaks|prepayment|investeering|investment|väikevahend|väheväärtus/iu;
-const equipment = /(?:süle|laua|tahvel)?arvuti|printer|server|monitor|nutitelefon|kaamera|tööpink|traktor|sõiduauto|kaubik|tõstuk|ekskavaator|laptop|computer|camera|forklift|machine|equipment|seadme ost|masina ost/iu;
-const incidental = /remont|hooldus|rent|üür|liising|laadija|kaabel|varuosa|tarvik|teenus|majutus|tarkvara|litsents|tooner|tindikassett|kindlustus|väikevahend|väheväärtus|kott|ümbris|repair|maintenance|rental|lease|service|subscription|accessor|hosting|insurance|charger|cable|case|bag/iu;
+const equipment = /(?<!\p{L})(?:(?:süle|laua|tahvel)?arvuti|printer|server|monitor|nutitelefon|kaamera|tööpink|traktor|sõiduauto|kaubik|tõstuk|ekskavaator|laptop|computer|camera|forklift|machine|equipment|seadme ost|masina ost)(?!\p{L})/iu;
+const incidental = /laadija|kaabel|varuosa|tarvik|tooner|tindikassett|kott|ümbris|hiir|klaviatuur|paber|kapslid|kütus|elekter|\b(?:accessor|charger|cable|case|bag|mouse|keyboard|paper|fuel)/iu;
+const services = /remont|hooldus|\brent|üür|liising|teenus|majutus|tarkvara|litsents|kindlustus|reklaam|konsultatsioon|koolitus|tellimus|sidekulu|mobiilside|veokulu|kuutasu|raamatupidamine|töötasu|palgakulu|\b(?:repair|maintenance|rental|lease|service|subscription|hosting|insurance|consulting|advertising|training|saas|software|cloud computing|legal advice|delivery|shipping)/iu;
 
 function family(name: string) {
+  if (/muu(?:d)? materiaal|other property,? plant and equipment/iu.test(name)) return "other";
   if (/masin|seadm|seade|machiner|equipment/iu.test(name)) return "machinery";
   if (/ehitis|hoone|building|rajatis/iu.test(name)) return "buildings";
   if (/sõiduk|transpordivahend|vehicle/iu.test(name)) return "vehicles";
@@ -25,7 +27,7 @@ function assetRole(a: Account) {
   const name = a.name_est + " " + a.name_eng;
   if (a.account_type_est !== "Varad" || isStockAccount(a) || excluded.test(name)) return;
   const accumulated = a.balance_type === "C" && wear.test(name);
-  const category = family(name);
+  const category = family(a.name_est) ?? family(a.name_eng);
   if (accumulated || (a.balance_type === "D" && (a.is_fixed_asset || category || /põhivara|fixed asset/iu.test(name)))) {
     return { accumulated, category };
   }
@@ -114,14 +116,22 @@ export function checkAssets(data: YearLedger): CheckResult {
     } catch { gaps.add("Ettevõtte põhivara alampiiri ei saanud eurodes kontrollida."); }
   }
   let applicable = active;
+  const missing = new Set<number>();
   const resaleAccounts = new Set(data.accounts.filter(a => resale.test(a.name_est + " " + a.name_eng)).map(a => a.id));
   for (const line of purchaseLines(data, gaps)) {
     if (resaleAccounts.has(line.account)) continue;
     if (line.missingDetail) {
-      gaps.add("Ostuarve " + line.entry.invoice?.id + " ridu ei saanud põhivara hindamiseks kulukannetega siduda.");
+      if (line.entry.invoice?.id != null) missing.add(line.entry.invoice.id);
       continue;
     }
-    if (!equipment.test(line.title) || incidental.test(line.title) || resale.test(line.title)) continue;
+    if (incidental.test(line.title) || services.test(line.title) || resale.test(line.title)) continue;
+    if (!equipment.test(line.title)) {
+      if (threshold == null) continue;
+      if (!/\p{L}/u.test(line.title.replace(/^(?:ostu)?arve\b|^(?:invoice|makse|ost|purchase|payment)\b/iu, ""))) {
+        if (!line.unit || line.unit >= threshold) gaps.add("Kirjelduseta osturidade sisu ei saanud põhivara hindamiseks kontrollida.");
+        continue;
+      }
+    }
     applicable = true;
     if (!line.unit) {
       gaps.add("Kande " + line.entry.journal.id + " võimaliku põhivara ühikuhinda ei saanud määrata.");
@@ -129,17 +139,19 @@ export function checkAssets(data: YearLedger): CheckResult {
     }
     const id = line.entry.journal.id!;
     if ((threshold != null && line.unit < threshold) || (largest.get(id)?.cents ?? 0) >= line.unit) continue;
-    largest.set(id, { ...line.entry, cents: line.unit, reason: "Seadme ost on kirjendatud kuluna." });
+    largest.set(id, { ...line.entry, cents: line.unit, reason: "Ost on kirjendatud kuluna." });
   }
+  if (missing.size) gaps.add((missing.size === 1 ? "Ostuarve " + [...missing][0] : missing.size + " ostuarve") +
+    " read jäid põhivara hindamisel kontrollimata.");
   const candidates = [...largest.values()];
   if (candidates.length) findings.unshift({
     ...exceptionEvidence(candidates), code: "asset_expensed", level: "question",
     amounts: { amount: candidates.reduce((max, r) => Math.max(max, r.cents), 0) / 100,
       ...(threshold != null && { threshold: threshold / 100 }) },
-    message: "Seadmete ostud on kirjendatud kuluna. Näidatud on suurim ühikuhind.",
+    message: "Võimalik põhivara on kirjendatud kuluna. Näidatud on suurim ühikuhind.",
     question: threshold == null ? "Mis on ettevõtte põhivara alampiir ja kas need ostud tuleks põhivarana arvele võtta?"
-      : "Kas nende seadmete kasutusiga ja hind eeldavad ettevõtte reeglite järgi põhivarana arvelevõtmist?",
-    action: "Võrdle üksikute seadmete maksumust ja kasutusiga ettevõtte arvestuspõhimõtetega.",
+      : "Kas nende ostude hind ja kasutusiga eeldavad ettevõtte reeglite järgi põhivarana arvelevõtmist?",
+    action: "Võrdle iga eseme maksumust ja kasutusiga ettevõtte arvestuspõhimõtetega.",
   });
   return { findings, ...(gaps.size ? { gaps: [...gaps] } : !applicable ? { notApplicable: "Põhivara ega võimalikke seadmeoste ei leidnud." } : {}) };
 }

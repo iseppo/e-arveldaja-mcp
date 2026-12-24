@@ -34,6 +34,7 @@ export function groupFindings(findings: Finding[]): Finding[][] {
 
 function amount(f: Finding) {
   const a = f.amounts ?? {};
+  if (f.holders) return a.peak_reversed ?? 0;
   return Math.abs(a.excess ?? a.difference ?? a.outstanding ?? a.amount ?? a.total_absolute ??
     Math.max(0, ...Object.values(a).map(Math.abs)));
 }
@@ -91,10 +92,13 @@ export function projectYearCheck(result: YearCheckResult, detail: "compact" | "f
   const questions = (offset === 0 ? groups.slice(0, questionBudget) : []).map((group, i) => {
     const primary = group[0];
     const confirmation = group.find(f => f.balances);
+    const loan = group.find(f => f.holders);
     const question = { group: i + 1, first_finding: first, symptoms: group.length,
       code: primary.code, message: primary.message, question: [...new Set(group.map(f => f.question ?? f.action))].join(" "),
-      amounts: primary.amounts, client_id: primary.client_id, client_ids: primary.client_ids?.slice(0, 10),
-      count: primary.count ?? confirmation?.count, largest: primary.largest, balances: confirmation?.balances,
+      amounts: loan ? { ...primary.amounts, ...loan.amounts } : primary.amounts,
+      client_id: primary.client_id, client_ids: primary.client_ids?.slice(0, 10),
+      count: primary.count ?? loan?.count ?? confirmation?.count, largest: primary.largest, balances: confirmation?.balances,
+      holders: loan?.holders,
       exceptions: primary.exceptions,
       invoice_count: primary.invoice_count, oldest_invoice_date: primary.oldest_invoice_date,
       percent_of_assets: primary.percent_of_assets };

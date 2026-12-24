@@ -54,8 +54,11 @@ describe("year check 14 — stock", () => {
     expect(result.findings[0].message).toMatch(/negatiiv/i);
     expect(result.findings[0].message).toMatch(/muutum|liikum/i);
     expect(result.findings[0].message).toMatch(/inventuur/i);
+    expect(result.findings[0].message).toMatch(/inventuurileht.*e-arveldaja.*ainult.*lõppsaldo/iu);
   });
   it("accepts a year-end count and corrected entries but not unrelated later purchases or draft counts", () => {
+    expect(run(entry(920, "2032-03-19", -89), purchase, { ...count,
+      postings: entry(921, count.effective_date, -1).postings }).findings).toEqual([]);
     expect(run(opening, purchase, sale, count).findings).toEqual([]);
     expect(run(purchase, { ...count, registered: false }).findings).toHaveLength(1);
     expect(run(purchase, { ...count, title: "Inventuur tegemata" }).findings).toHaveLength(1);

@@ -27,6 +27,19 @@ const tx = makeTransaction({ id: 75510, date: end, amount: 8.3, type: "D", accou
   accounts_dimensions_id: dim, clients_id: 85220 });
 
 describe("year check – bank and cash", () => {
+  it("distinguishes sustained or still open overdrafts from repeated one-day dips back to zero", () => {
+    const data = sample();
+    const lows = () => checkBank(data).findings.filter(f => f.code === "negative_cash");
+    data.journals = Array.from({ length: 6 }, (_, i) => [
+      row(4900 + i * 2, "2032-05-" + (10 + 2 * i), -68),
+      row(4901 + i * 2, "2032-05-" + (11 + 2 * i), 68),
+    ]).flat();
+    expect(lows()).toEqual([]);
+    data.journals = [row(4921, "2032-06-11", -68), row(4922, "2032-06-25", 68)];
+    expect(lows()).toMatchObject([{ amounts: { amount: 68 } }]);
+    data.journals = [row(4923, "2032-12-30", -61)];
+    expect(lows()).toMatchObject([{ amounts: { amount: 61 } }]);
+  });
   it("uses explicit bank evidence when the dimension mapping is missing and reports an unknown role", () => {
     const data = sample();
     data.dimensions = [];
