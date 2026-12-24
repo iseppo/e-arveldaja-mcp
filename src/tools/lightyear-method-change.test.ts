@@ -380,14 +380,106 @@ describe("read-only comparison of the cost methods", () => {
   };
   const history = [order("2025-02-10", "Buy", 2, 100), order("2025-03-10", "Buy", 2, 200), order("2025-06-10", "Sell", 1, 300), order("2026-02-10", "Sell", 1, 300)];
   const options = { to: "weighted_average", through: "2026-12-31", reporting_method: "efs_micro_abridged_cost",
-    complete_history_confirmed: true, no_valuation_adjustments_confirmed: true };
-  const run = async (rows: string[][], extra: object = {}, name = file("2025-01-01", "2026-12-31")) => {
+    complete_history_confirmed: true, no_valuation_adjustments_confirmed: true, no_split_isins: [isin] };
+  const run = async (rows: string[][], extra: object = {}, name = file("2025-01-01", "2026-12-31"), fetch = rateFetch("1.25")) => {
     load(rows);
-    const tool = setupPoolTool<Awaited<ReturnType<typeof compareCostMethods>>>("lightyear_portfolio_summary", {});
+    const tool = setupPoolTool<Awaited<ReturnType<typeof compareCostMethods>>>("lightyear_portfolio_summary", {}, { fetch });
     const result = await tool.run({ file_path: name, compare_cost_methods: { ...options, ...extra } });
     expect(tool.create).not.toHaveBeenCalled();
+    expect(tool.store.read()).toEqual([]);
     return result;
   };
+  const cash = (when: string, ref: string, type: string, usd: string, security = false) =>
+    [when, ref, security ? "AMD" : "", security ? isin : "", type, "", "USD", "", usd, "0", "0", usd, "0"];
+  const conversion = (when: string, ref: string, eur: string, usd: string, rate = "1.25", inverse = "0.8") => [
+    [when, ref, "", "", "Conversion", "", "EUR", "", eur, rate, "0", eur, "0"], [when, ref, "", "", "Conversion", "", "USD", "", usd, inverse, "0", usd, "0"]];
+  const usdPurchase = (when: string, ref = "OR-USD") => [when, ref, "AMD", isin, "Buy", "1", "USD", "100", "101", "0", "1", "100", "0"];
+
+  it("values kept USD as booking does, once for both methods", async () => {
+    // Pool: income 12.50 + 1.25 USD at 1.25 = 11.00 EUR, bought 100 USD for 80.00. The purchase takes 101 USD:
+    // ECB value at 1.01 = 100.00, average carrying amount 101/113.75 of 91.00 = 80.80, exchange gain 19.20.
+    // The sale brings 249 USD (gross 200.00 EUR). The last purchase uses a 40 EUR conversion and 51 USD at 0.80.
+    const rows = [cash("10/01/2025 09:00:00", "DD-1", "Dividend", "12.50", true), cash("11/01/2025 09:00:00", "IN-1", "Interest", "1.25"),
+      ...conversion("15/01/2025 09:00:00", "CN-1", "-80", "100"), usdPurchase("10/02/2025 10:00:00"),
+      order("2025-03-10", "Buy", 1, 200), order("2025-04-10", "Sell", 1, 250, "USD"),
+      ...conversion("12/05/2025 10:00:00", "CN-2", "-40", "50"), usdPurchase("12/05/2025 10:00:00", "OR-PART")];
+    const fetch = rateFetch("1.25", { "2025-02-10": "1.01" });
+    const { payload } = await run(rows, {}, undefined, fetch);
+    expect(payload.total_carrying_amount, JSON.stringify(payload)).toEqual({ fifo_eur: 281.8, weighted_average_eur: 231.3, difference_eur: -50.5 });
+    expect(payload.realised_gain_by_financial_year).toEqual([{ from: "2025-01-01", to: "2025-12-31", fifo_eur: 100, weighted_average_eur: 49.5, difference_eur: -50.5 }]);
+    expect(payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 210.75, closing_carrying_eur: 168.6, exchange_result_eur: 19.2 });
+    expect(payload.usd_kept_at_lightyear!.note).toMatch(/ECB rates.*average carrying amount.*differ from the books/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    // Fees expensed: 99.01 + 200.00 bought before the sale, 80.00 after it.
+    const fair = (await run(rows, { reporting_method: "efs_fair_value" }, undefined, rateFetch("1.25", { "2025-02-10": "1.01" }))).payload;
+    expect(fair.total_carrying_amount).toEqual({ fifo_eur: 280, weighted_average_eur: 229.5, difference_eur: -50.5 });
+    expect(fair.realised_gain_by_financial_year[0]).toMatchObject({ fifo_eur: 100.99, weighted_average_eur: 50.49 });
+    expect(fair.usd_kept_at_lightyear).toEqual(payload.usd_kept_at_lightyear);
+  });
+
+  it("buys with the dollars of an earlier sale", async () => {
+    const { payload } = await run([order("2025-02-10", "Buy", 1, 100), order("2025-03-10", "Sell", 1, 250, "USD"), usdPurchase("10/04/2025 10:00:00")]);
+    // 101 USD at 1.25 = 80.80 EUR, and 148 of the 249 USD stay.
+    expect(payload.total_carrying_amount, JSON.stringify(payload)).toEqual({ fifo_eur: 80.8, weighted_average_eur: 80.8, difference_eur: 0 });
+    expect(payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 148, closing_carrying_eur: 118.4, exchange_result_eur: 0 });
+  });
+
+  it("names the day whose ECB rate is missing and says it can be tried again", async () => {
+    const rows = [order("2025-02-10", "Buy", 1, 100), order("2025-03-10", "Sell", 1, 250, "USD")];
+    const down = rateFetch();
+    down.mockRejectedValue(new Error("offline"));
+    const { result, payload } = await run(rows, {}, undefined, down);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(payload)).toMatch(/ECB rate for 2025-03-10.*[Tt]ry again later/);
+    expect(down).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes USD arriving and leaving in one second only when the order is certain", async () => {
+    const sameSecond = [...conversion("10/02/2025 10:00:00", "CN-1", "-100", "125"), usdPurchase("10/02/2025 10:00:00")];
+    const certain = (await run(sameSecond)).payload;
+    expect(certain.usd_kept_at_lightyear, JSON.stringify(certain)).toMatchObject({ closing_usd: 24, closing_carrying_eur: 19.2 });
+    const { payload } = await run([...conversion("09/02/2025 10:00:00", "CN-0", "-160", "200"), ...sameSecond]);
+    expect(JSON.stringify(payload)).toMatch(/same second on 2025-02-10/);
+  });
+
+  it("accepts a printed conversion rate only within its own rounding", async () => {
+    const paid = (inverse: string) => run([...conversion("10/02/2025 09:59:00", "CN-1", "-2850.63", "3109.03", "1.09065", inverse),
+      ["10/02/2025 10:00:00", "OR-USD", "AMD", isin, "Buy", "1", "USD", "3108.03", "3109.03", "0", "1", "3108.03", "0"]]);
+    const { payload } = await paid("0.91688");
+    expect(payload.total_carrying_amount, JSON.stringify(payload)).toMatchObject({ fifo_eur: 2850.63 });
+    expect(payload.conversions_with_rounded_rate).toBe(1);
+    expect(JSON.stringify((await paid("0.91700")).payload)).toMatch(/2025-02-10.*rates contradict/);
+  });
+
+  it("restates orders before a split the owner lists", async () => {
+    const { payload } = await run([order("2025-02-10", "Buy", 1.5, 100), order("2025-06-10", "Sell", 5, 12)],
+      { no_split_isins: undefined, splits: [{ isin, first_day: "2025-06-10", new_shares: 10, old_shares: 1 }] });
+    // 151.00 EUR for 15 shares, 5 sold.
+    expect(payload.closing_lots?.fifo, JSON.stringify(payload)).toEqual([{ isin, reference: "OR-2025-02-10", acquired_on: "2025-02-10", quantity: "10", carrying_cents: 10067 }]);
+    expect(payload.closing_lots.weighted_average).toMatchObject([{ quantity: "10", carrying_cents: 10067 }]);
+    expect(payload.splits_applied).toHaveLength(1);
+    const reverse = (await run([order("2025-02-10", "Buy", 20, 10), order("2025-06-10", "Sell", 1, 100)],
+      { no_split_isins: undefined, splits: [{ isin, first_day: "2025-06-10", new_shares: 1, old_shares: 10 }] })).payload;
+    expect(reverse.closing_lots?.fifo, JSON.stringify(reverse)).toMatchObject([{ quantity: "1", carrying_cents: 10050 }]);
+  });
+
+  it.each([
+    ["more was sold than held", [order("2025-02-10", "Buy", 1, 100), order("2025-06-10", "Sell", 5, 90)]],
+    ["the price fell while shares were held", [order("2025-02-10", "Buy", 4, 100), order("2025-06-10", "Sell", 1, 50)]],
+    ["the price rose while shares were held", [order("2025-02-10", "Buy", 4, 50), order("2025-06-10", "Buy", 1, 100)]],
+  ])("asks about a split when %s", async (_name, rows) => {
+    const { result, payload } = await run(rows, { no_split_isins: undefined });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(payload)).toMatch(/AMD \(US0079031078\).*2025-02-10.*2025-06-10.*splits/);
+  });
+
+  it("accepts a real price change the owner confirms, or one while nothing was held", async () => {
+    const rows = [order("2025-02-10", "Buy", 4, 100), order("2025-06-10", "Sell", 4, 50), order("2025-07-10", "Buy", 1, 200)];
+    const { payload } = await run(rows);
+    expect(payload.total_carrying_amount, JSON.stringify(payload)).toMatchObject({ fifo_eur: 201 });
+    expect(payload.no_split_isins).toEqual([isin]);
+    expect((await run([rows[0]!, order("2025-06-10", "Sell", 4, 90), rows[2]!], { no_split_isins: undefined })).payload.total_carrying_amount).toMatchObject({ fifo_eur: 201 });
+  });
 
   it("matches figures calculated by hand", async () => {
     // Fees included: 201 + 401 = 602 for 4 shares, average 150.50. FIFO sells 100.50 twice and keeps 401.
@@ -427,7 +519,7 @@ describe("read-only comparison of the cost methods", () => {
       ["10/02/2025 10:00:00", "OR-USD", "AMD", isin, "Buy", "1", "USD", "100", "100", "0", "0", "100", "0"],
       order("2025-03-10", "Buy", 1, 120), order("2025-06-10", "Sell", 1, 150)]);
     expect(result.isError, JSON.stringify(payload)).toBe(true);
-    expect(JSON.stringify(payload)).toMatch(/2025-02-10.*conversion/);
+    expect(JSON.stringify(payload)).toMatch(/USD movement on 2025-02-09 \(Deposit\)/);
   });
 
   it("does not divide results into years past a closing entry it cannot read", async () => {
@@ -471,9 +563,9 @@ describe("read-only comparison of the cost methods", () => {
 
   it.each([
     ["starts with a sale", [history[2]!], {}, undefined, /starts with a sale/],
-    ["sells more than it bought", [history[0]!, order("2025-06-10", "Sell", 3, 300)], {}, undefined, /Insufficient/],
+    ["sells more than it bought", [history[0]!, order("2025-06-10", "Sell", 3, 150)], {}, undefined, /Insufficient/],
     ["has a split", [history[0]!, [...history[1]!.slice(0, 4), "Split", ...history[1]!.slice(5)]], {}, undefined, /unrecognised/],
-    ["was paid from kept dollars", [order("2025-02-10", "Buy", 1, 100, "USD")], {}, undefined, /EUR amount/],
+    ["was paid from kept dollars", [order("2025-02-10", "Buy", 1, 100, "USD")], {}, undefined, /does not start with an empty USD balance/],
     ["ends too early", history, { through: "2027-01-31" }, undefined, /covers/],
     ["has no period in its name", history, {}, "/tmp/statement.csv", /file name/],
     ["is not confirmed complete", history, { complete_history_confirmed: false }, undefined, /first purchase/],

@@ -6,6 +6,7 @@ import {
   replayFrozenFx,
   resolveEcbRate,
   resolveFrozenFxOutcomes,
+  resolveFrozenFxRange,
   type EcbFetch,
   type EcbFetchResponse,
 } from "./ecb-rates.js";
@@ -38,6 +39,24 @@ function fakeFetch(...bodies: Array<EcbFetchResponse | Error>): ReturnType<typeo
 const deps = (fetch: EcbFetch, today = "2026-10-31") => ({ fetch, today: () => today, now: () => new Date("2026-10-31T08:00:00Z"), cache: new Map() });
 
 describe("ECB reference rates", () => {
+  it("fetches the days of a long statement by the year, keeps final rates and stops asking an ECB that does not answer", async () => {
+    const fetch = fakeFetch(response(csv([["2024-01-05", "1.10"], ["2024-06-03", "1.20"], ["2024-06-04", "1.21"]])), new Error("offline"));
+    const options = deps(fetch);
+    const days = ["2024-06-03", "2024-01-07", "2024-02-01", "2025-02-03", "2026-02-02", "2026-10-31"];
+    const outcomes = await resolveFrozenFxRange("USD", days, options);
+    expect(outcomes["USD:2024-01-07"]).toMatchObject({ ok: true, rate: { rate: "1.10", rate_date: "2024-01-05" } });
+    expect(outcomes["USD:2024-06-03"]).toMatchObject({ ok: true, rate: { rate: "1.20" } });
+    // No observation within the lookback is never filled from an older one.
+    expect(outcomes["USD:2024-02-01"]).toEqual({ ok: false, code: "ecb_rate_unavailable" });
+    expect(outcomes["USD:2025-02-03"]).toEqual({ ok: false, code: "ecb_rate_unavailable" });
+    expect(outcomes["USD:2026-02-02"]).toEqual({ ok: false, code: "ecb_rate_unavailable" });
+    expect(outcomes["USD:2026-10-31"]).toEqual({ ok: false, code: "ecb_rate_not_final" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0]![0]).toContain("startPeriod=2023-12-31&endPeriod=2024-12-30");
+    expect(await resolveFrozenFxRange("USD", ["2024-01-07"], options)).toEqual({ "USD:2024-01-07": outcomes["USD:2024-01-07"] });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("builds the documented data-API URL", () => {
     expect(ecbObservationsUrl("USD", "2026-09-25", "2026-10-05")).toBe(
       "https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A?startPeriod=2026-09-25&endPeriod=2026-10-05&format=csvdata",

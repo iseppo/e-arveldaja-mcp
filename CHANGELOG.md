@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+**You can now compare FIFO and weighted average even if you buy US shares with dollars kept at Lightyear.** Before, the comparison refused as soon as one purchase or sale used dollars from the account, which is the ordinary case for US shares. Now the dollars are valued as in booking: with European Central Bank rates and their average carrying amount. The result says so, and shows the exchange gain or loss separately from the gains on securities. The figures may differ from your books if the past was booked differently.
+
+Details: `compare_cost_methods` runs the booking engine over an in-memory USD balance that starts empty, and stores nothing. ECB rates are requested by the year, not by the day. EUR to USD conversions without a purchase count at their actual euro amount. When a conversion's printed rate differs from its amounts only by rounding, the amounts are used (`conversions_with_rounded_rate`). It still refuses a USD movement without a euro amount, an unclear order within one second, a statement that does not start with an empty USD balance and a missing rate, and names the day where it can. Booking has not changed.
+
+**The comparison can take share splits into account.** Lightyear's account statement does not show splits, so the comparison could not follow shares bought before one. Tell the assistant the day and the ratio. If a price changes to about half or double between two trades while you hold the shares, or more is sold than held, the assistant names the security and asks. It never assumes a split.
+
+Details: `compare_cost_methods.splits` with `isin`, `first_day`, `new_shares` and `old_shares`. A price change that was not a split is confirmed with `no_split_isins`. Both are shown in the result.
+
 ## [0.64.0] - 2026-12-24
 
 Christmas Edition 2. Häid jõule, teist korda!

@@ -178,6 +178,7 @@ export async function valuePoolTrades(params: {
   /** Unbooked conversion_out conversions (plan Q4); held ones carry their code in `heldConversions`. */
   conversions: PoolConversion[];
   heldConversions: ReadonlyMap<string, FxReviewCode>;
+  conversionsIn?: ReadonlySet<string>;
 }): Promise<void> {
   const { pool } = params;
   let conversions = params.conversions;
@@ -190,7 +191,7 @@ export async function valuePoolTrades(params: {
   if (params.key === null) return reviewAll("usd_pool_account_unknown");
   const key = params.key;
   const distributions = extractDistributions(params.rows, tradeReservedConversionRefsWithFunding(params.rows, params.fundingTickers));
-  const statement = statementPoolEvents(params.rows, params.extraction, distributions, params.fundingTickers);
+  const statement = statementPoolEvents(params.rows, params.extraction, distributions, params.fundingTickers, params.conversionsIn);
   const loaded = await loadPoolRecords(params.api, params.store, key, params.inLock, statement.rows);
   if (!loaded.ok) return reviewAll(loaded.code, loaded.eventJournalIssue || loaded.deletedCheckpointId !== undefined ? loaded.detail : undefined);
   const view = poolRecordsFor(loaded.records, key);

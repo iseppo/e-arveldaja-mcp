@@ -34,6 +34,7 @@ export function statementPoolEvents(
   trades: TradeExtractionResult,
   distributions: DistributionExtractionResult,
   fundingTickers: ReadonlySet<string>,
+  conversionsIn?: ReadonlySet<string>,
 ): { events: StatementPoolEvent[]; rows: PoolStatementRow[] } {
   const poolRows = toPoolStatementRows(rows);
   const convertedDistributionRows = new Set(distributions.distributions
@@ -44,6 +45,7 @@ export function statementPoolEvents(
     distributionConversions: distributions.consumedConversionRefs,
     retainedDistributionRows: distributions.unconvertedRowIndexes,
     convertedDistributionRows,
+    conversionsIn,
   });
   // USD rows plus both legs of every conversion (journal-free evidence compares the EUR leg too).
   return { events, rows: poolRows.filter(row => normalizedCurrency(row.ccy) === "USD" || row.type === "Conversion") };

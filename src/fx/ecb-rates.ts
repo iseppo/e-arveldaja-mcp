@@ -28,6 +28,10 @@ const ECB_LOOKBACK_DAYS = 7;
 /** Days past the requested date fetched so a later observation can prove the rate final. */
 const ECB_LOOKAHEAD_DAYS = 7;
 const ECB_CACHE_MAX_ENTRIES = 512;
+/** Longest window asked for at once: a year of observations stays under the body cap. */
+const ECB_MAX_WINDOW_DAYS = 365;
+/** A few long windows may wait longer than one booking rate. */
+const ECB_WINDOW_TIMEOUT_MS = 30_000;
 const CURRENCY_RE = /^[A-Z]{3}$/;
 const RATE_RE = /^\d+(?:\.\d+)?$/;
 
@@ -175,6 +179,7 @@ export async function fetchEcbObservations(
   startDate: string,
   endDate: string,
   deps: EcbRateDeps = {},
+  timeoutMs = ECB_TIMEOUT_MS,
 ): Promise<EcbObservationsResult> {
   if (!CURRENCY_RE.test(currency) || currency === "EUR" || !isStrictDate(startDate) || !isStrictDate(endDate)) {
     return { ok: false, code: "ecb_response_invalid" };
@@ -182,7 +187,7 @@ export async function fetchEcbObservations(
   const url = ecbObservationsUrl(currency, startDate, endDate);
   const fetchImpl: EcbFetch = deps.fetch ?? ((target, init) => fetch(target, { ...init, credentials: "omit", redirect: "error" }));
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ECB_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetchImpl(url, { signal: controller.signal });
     // The ECB answers 404 "No results found" for an empty window.
@@ -214,6 +219,25 @@ function rememberFinal(cache: Map<string, CachedResolution>, key: string, record
     if (oldest === undefined) break;
     cache.delete(oldest);
   }
+}
+
+/** The rate for `date` among fetched observations: that day's, else the latest within the lookback. */
+function selectObservation(
+  currency: string, date: string, fetched: { observations: readonly EcbObservation[]; url: string }, deps: EcbRateDeps,
+): EcbRateRecord | undefined {
+  const earliest = addDays(date, -ECB_LOOKBACK_DAYS);
+  const selected = fetched.observations.filter(observation => observation.date >= earliest && observation.date <= date).at(-1);
+  return selected && {
+    source: "ecb",
+    series: ecbSeries(currency),
+    currency,
+    rate: selected.value,
+    orientation: "foreign_per_eur",
+    rate_date: selected.date,
+    requested_date: date,
+    fetched_at: (deps.now ?? (() => new Date()))().toISOString(),
+    url: fetched.url,
+  };
 }
 
 /**
@@ -256,21 +280,9 @@ async function resolveEcbRateTracked(
   const end = lookahead < today ? lookahead : addDays(today, -1);
   const fetched = await fetchEcbObservations(normalized, start, end, deps);
   if (!fetched.ok) return outcome({ ok: false, code: fetched.code }, fetched.unreachable === true);
-  const onOrBefore = fetched.observations.filter(observation => observation.date <= date);
-  const selected = onOrBefore[onOrBefore.length - 1];
-  if (!selected) return outcome({ ok: false, code: "ecb_rate_unavailable" });
-  const record: EcbRateRecord = {
-    source: "ecb",
-    series: ecbSeries(normalized),
-    currency: normalized,
-    rate: selected.value,
-    orientation: "foreign_per_eur",
-    rate_date: selected.date,
-    requested_date: date,
-    fetched_at: (deps.now ?? (() => new Date()))().toISOString(),
-    url: fetched.url,
-  };
-  if (fetched.observations.some(observation => observation.date > selected.date)) rememberFinal(cache, key, record);
+  const record = selectObservation(normalized, date, fetched, deps);
+  if (!record) return outcome({ ok: false, code: "ecb_rate_unavailable" });
+  if (fetched.observations.some(observation => observation.date > record.rate_date)) rememberFinal(cache, key, record);
   return outcome({ ok: true, rate: record });
 }
 
@@ -287,6 +299,33 @@ export async function resolveFrozenFxOutcomes(keys: Iterable<string>, deps: EcbR
     const resolved = await resolveEcbRateTracked(currency, date, deps, unreachableCurrencies.has(normalized));
     if (resolved.unreachable) unreachableCurrencies.add(normalized);
     outcomes[key] = resolved.outcome;
+  }
+  return outcomes;
+}
+
+/** The same outcomes for the days of a whole statement, with one request per year instead of one per day. */
+export async function resolveFrozenFxRange(currency: string, dates: Iterable<string>, deps: EcbRateDeps = {}): Promise<FrozenFxOutcomes> {
+  const today = (deps.today ?? (() => todayInTallinn()))();
+  const cache = deps.cache ?? moduleCache;
+  const outcomes: FrozenFxOutcomes = {};
+  let window: { through: string; fetched: EcbObservationsResult } | undefined;
+  for (const date of [...new Set(dates)].sort()) {
+    const key = fxOutcomeKey(currency, date);
+    if (date >= today) { outcomes[key] = { ok: false, code: "ecb_rate_not_final" }; continue; }
+    const hit = cache.get(key);
+    if (hit) { outcomes[key] = { ok: true, rate: hit.record }; continue; }
+    if (!window || date > window.through) {
+      const start = addDays(date, -ECB_LOOKBACK_DAYS);
+      const end = addDays(start, ECB_MAX_WINDOW_DAYS);
+      const through = end < today ? end : addDays(today, -1);
+      window = { through, fetched: await fetchEcbObservations(currency, start, through, deps, ECB_WINDOW_TIMEOUT_MS) };
+      // An ECB that does not answer is not asked again for the later years.
+      if (!window.fetched.ok) window.through = "9999-12-31";
+    }
+    const { fetched } = window;
+    const rate = fetched.ok ? selectObservation(currency, date, fetched, deps) : undefined;
+    if (rate && fetched.ok && fetched.observations.some(observation => observation.date > rate.rate_date)) rememberFinal(cache, key, rate);
+    outcomes[key] = rate ? { ok: true, rate } : { ok: false, code: fetched.ok ? "ecb_rate_unavailable" : fetched.code };
   }
   return outcomes;
 }

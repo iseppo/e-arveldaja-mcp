@@ -41,6 +41,8 @@ export interface LightyearTradesPlanInput {
   frozen?: FrozenFxOutcomes;
   ecb?: EcbRateDeps;
   inLock: boolean;
+  /** Read-only cost comparison only: EUR→USD conversions already in the simulated pool. */
+  conversionsIn?: ReadonlySet<string>;
   accounts: {
     investment_account: number; investment_dimension_id?: number; broker_account: number; broker_dimension_id?: number;
     gainAccount: number; lossAccount: number; feeAccount: number; fxAccount: number;
@@ -135,7 +137,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   await valuePoolTrades({
     verifyMixedHistory: input.verifyMixedHistory,
     api, store: input.store, key: input.poolKey, rows, extraction, pool: poolTrades, fundingTickers, fxOutcomes, inLock: input.inLock, held: readiness.held,
-    period: input.period, conversions, heldConversions,
+    period: input.period, conversions, heldConversions, conversionsIn: input.conversionsIn,
   });
   // Rows waiting for the pool opening get one aggregated decision; their per-row text points to it (code kept).
   const isWaiting = (reason: FxReviewReason | null) => reason?.code === "usd_pool_checkpoint_missing";

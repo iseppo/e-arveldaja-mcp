@@ -16,6 +16,8 @@ export type PoolRole =
   | "sell_in"
   | "buy_relief"
   | "conversion_out"
+  /** Read-only cost comparison only; booking leaves this row unsupported. */
+  | "conversion_in"
   | "unsupported"
   | "pairing_ambiguous"
   | "unplaceable";
@@ -58,6 +60,8 @@ export interface ClassifyStatementPoolInput {
   retainedDistributionRows: ReadonlySet<number>;
   /** Distribution rows converted by a statement conversion. */
   convertedDistributionRows: ReadonlySet<number>;
+  /** EUR→USD conversions into the pool that the read-only cost comparison values; booking never passes any. */
+  conversionsIn?: ReadonlySet<string>;
 }
 
 export interface StatementPoolEvent {
@@ -97,6 +101,7 @@ function roleOf(row: PoolStatementRow, input: ClassifyStatementPoolInput): PoolR
     if (pairing === "paired") return "pass_through";
     if (pairing === "ambiguous") return "pairing_ambiguous";
     if (input.pairing.fundedConversions.has(row.reference) || input.distributionConversions.has(row.reference)) return "pass_through";
+    if (input.conversionsIn?.has(row.reference)) return "conversion_in";
     // USD leaving (USD→EUR) drains the pool; USD arriving with no trade is not supported (OQ3).
     return row.net_amount < 0 || row.gross_amount < 0 ? "conversion_out" : "unsupported";
   }

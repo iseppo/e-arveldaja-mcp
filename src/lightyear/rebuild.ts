@@ -14,7 +14,7 @@ import type { Config } from "../config.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Account, AccountDimension, Journal, Posting } from "../types/api.js";
 import { validatePostingDimensions } from "../account-validation.js";
-import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps } from "../fx/ecb-rates.js";
+import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { endOfDaySeconds } from "./pool-order.js";
 import {
   canonicalPoolPostings,
@@ -31,10 +31,14 @@ import {
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
 import { extractLightyearDistributions } from "./distribution-extraction.js";
 import { lightyearFundingTickers } from "./trade-extraction.js";
-import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow } from "./csv.js";
+import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
 import { planLightyearDistributions } from "./distribution-planner.js";
 import { planLightyearTrades } from "./trade-planner.js";
+import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import type { PendingPoolEvent } from "./projection-types.js";
+import type { TradesProjection } from "./trade-projection.js";
+import type { CostBasisInput } from "./cost-basis.js";
+import type { MonthlySummary } from "./monthly-buys.js";
 
 /** HTTP client that refuses every non-GET request before it is sent. */
 export class GetOnlyHttpClient extends HttpClient {
@@ -182,17 +186,29 @@ function memoryApi(ledger: Map<number, Journal>): ApiContext {
   return { journals, readonly: { getAccounts: refuse, getAccountDimensions: refuse } } as unknown as ApiContext;
 }
 
-/** Simulate one period of Lightyear bookings; see the module comment. */
-export async function simulateLightyearYear(params: SimulateParams): Promise<SimulationResult> {
-  const { accounts, opening } = params;
-  // Every movement after the opening is replayed, also those between the opening and --from (astra review
-  // 2026-11-04 #6); only the output is limited to --from..--to.
-  const rows = parseAccountStatement(params.statementCsv).filter(row => {
-    const day = rowDay(row);
-    // Rows without a valid timestamp stay in: the production checks refuse them (unplaceable).
-    return day === null || (day > opening.as_of && day <= params.to);
-  });
-  const gainsRows = params.gainsCsv === null ? null : parseCapitalGains(params.gainsCsv);
+export interface SimulateBookingsParams {
+  rows: AccountStatementRow[];
+  gainsRows: CapitalGainsRow[] | null;
+  lightyearAccount: string;
+  opening: RebuildOpening;
+  accounts: RebuildAccounts;
+  period: { from: string; to: string };
+  ecb?: EcbRateDeps;
+  /** Rates already resolved for every day the pool needs: nothing is fetched. */
+  frozen?: FrozenFxOutcomes;
+  chart?: SimulateParams["chart"];
+  /** Own position ledger instead of broker gains, as in book_lightyear_trades. */
+  cost_basis?: CostBasisInput;
+  reporting_method?: MonthlySummary["reporting_method"];
+  /** EUR→USD conversions no trade claims, at their dealt EUR amount. Booking does not support them. */
+  conversionsIn?: Array<{ reference: string; date: string; ts: number; usd_cents: number; eur_cents: number }>;
+}
+
+/** Run the booking planners over `rows` from an in-memory pool opening; nothing is persisted. */
+export async function simulateLightyearBookings(params: SimulateBookingsParams): Promise<{
+  journals: ProposedJournal[]; reviews: RebuildReview[]; warnings: string[]; events: UsdPoolEvent[]; trades: TradesProjection;
+}> {
+  const { accounts, opening, rows } = params;
   const key: PoolKey = {
     connection_fingerprint: CONNECTION, lightyear_account: params.lightyearAccount.toUpperCase(),
     broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id ?? null, currency: "USD",
@@ -208,19 +224,6 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
   const journals: ProposedJournal[] = [];
   const reviews: RebuildReview[] = [];
   const warnings: string[] = [];
-  const replayFrom = new Date(Date.parse(`${opening.as_of}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
-  // The export's own coverage, never the replay/report bounds (rr-lightyear #1): the declared period, else
-  // what its rows prove — a row at or before the opening (as book_lightyear_trades without a file-name
-  // period), otherwise coverage starts at its first row. The production gap check reads this period.
-  const allDays = parseAccountStatement(params.statementCsv).map(rowDay).filter((day): day is string => day !== null).sort();
-  const coverageFrom = params.statementPeriod
-    ? params.statementPeriod.from
-    : allDays.length > 0 && allDays[0]! <= opening.as_of ? replayFrom : allDays.find(day => day > opening.as_of) ?? "9999-12-31";
-  const coverageTo = params.statementPeriod && params.statementPeriod.to < params.to ? params.statementPeriod.to : params.to;
-  const period = { from: coverageFrom, to: coverageTo };
-  // Rows never prove where the export ends: without a declared period the end is unknown, so a gap.
-  const coversReplay = Boolean(params.statementPeriod) && coverageFrom <= replayFrom && coverageTo >= params.to;
-
   type Command = { reference: string; date: string; postings: Array<{ accounts_id: number; accounts_dimensions_id?: number; type: "D" | "C"; amount: number }>; poolEvent?: PendingPoolEvent };
   // As the booking tools: every posting of the projection is validated against
   // the chart first (a unique dimension is auto-filled); any error refuses the
@@ -261,7 +264,7 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
   };
 
   // 1. Distributions (retained USD at the ECB rate), as book_lightyear_distributions fx_source "ecb".
-  const extracted = await extractLightyearDistributions(rows, "ecb", params.ecb);
+  const extracted = await extractLightyearDistributions(rows, "ecb", params.ecb, params.frozen);
   const { projection: distributions } = await planLightyearDistributions({
     api, store, poolKey: key, rows, distributions: extracted.distributions, warnings: extracted.warnings, inLock: true, chart: [],
     accounts: {
@@ -276,10 +279,20 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
   }
   warnings.push(...distributions.warnings);
 
+  const poolRows = toPoolStatementRows(rows);
+  for (const { reference, date, ts, usd_cents, eur_cents } of params.conversionsIn ?? []) {
+    apply("trade", { reference, date, postings: [
+      { accounts_id: accounts.broker_account, accounts_dimensions_id: accounts.broker_dimension_id, type: "D", amount: eur_cents / 100 },
+      { accounts_id: accounts.broker_account, accounts_dimensions_id: accounts.broker_dimension_id, type: "C", amount: eur_cents / 100 },
+    ], poolEvent: withPoolSource({ record: "event", pool_key: key, ref: reference, ts, kind: "conversion_in", usd_cents, eur_cents,
+      document_number: `LY:${reference}`, journal_broker_net_cents: 0 }, poolRows) });
+  }
+
   // 2. Trades and conversions, as book_lightyear_trades with the default skip list.
   const skipSet = KNOWN_CASH_EQUIVALENT_TICKERS;
   const { projection: trades } = await planLightyearTrades({
-    api, store, rows, gainsRows, skipSet, fundingTickers: lightyearFundingTickers(skipSet), poolKey: key, period, ecb: params.ecb, inLock: true,
+    api, store, rows, gainsRows: params.gainsRows, cost_basis: params.cost_basis, reporting_method: params.reporting_method, skipSet, fundingTickers: lightyearFundingTickers(skipSet), poolKey: key, period: params.period, ecb: params.ecb, frozen: params.frozen, inLock: true,
+    conversionsIn: new Set(params.conversionsIn?.map(conversion => conversion.reference)),
     accounts: {
       investment_account: accounts.investment_account, investment_dimension_id: accounts.investment_dimension_id,
       broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id,
@@ -295,6 +308,38 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
   }
   warnings.push(...trades.warnings);
 
+  const events = store.records().filter((record): record is UsdPoolEvent => record.record === "event" && record.state === "committed");
+  return { journals, reviews, warnings, events, trades };
+}
+
+/** Simulate one period of Lightyear bookings; see the module comment. */
+export async function simulateLightyearYear(params: SimulateParams): Promise<SimulationResult> {
+  const { accounts, opening } = params;
+  // Every movement after the opening is replayed, also those between the opening and --from (astra review
+  // 2026-11-04 #6); only the output is limited to --from..--to.
+  const rows = parseAccountStatement(params.statementCsv).filter(row => {
+    const day = rowDay(row);
+    // Rows without a valid timestamp stay in: the production checks refuse them (unplaceable).
+    return day === null || (day > opening.as_of && day <= params.to);
+  });
+  const gainsRows = params.gainsCsv === null ? null : parseCapitalGains(params.gainsCsv);
+  const replayFrom = new Date(Date.parse(`${opening.as_of}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  // The export's own coverage, never the replay/report bounds (rr-lightyear #1): the declared period, else
+  // what its rows prove — a row at or before the opening (as book_lightyear_trades without a file-name
+  // period), otherwise coverage starts at its first row. The production gap check reads this period.
+  const allDays = parseAccountStatement(params.statementCsv).map(rowDay).filter((day): day is string => day !== null).sort();
+  const coverageFrom = params.statementPeriod
+    ? params.statementPeriod.from
+    : allDays.length > 0 && allDays[0]! <= opening.as_of ? replayFrom : allDays.find(day => day > opening.as_of) ?? "9999-12-31";
+  const coverageTo = params.statementPeriod && params.statementPeriod.to < params.to ? params.statementPeriod.to : params.to;
+  const period = { from: coverageFrom, to: coverageTo };
+  // Rows never prove where the export ends: without a declared period the end is unknown, so a gap.
+  const coversReplay = Boolean(params.statementPeriod) && coverageFrom <= replayFrom && coverageTo >= params.to;
+
+  const { journals, reviews, warnings, events } = await simulateLightyearBookings({
+    rows, gainsRows, lightyearAccount: params.lightyearAccount, opening, accounts, period, ecb: params.ecb, chart: params.chart,
+  });
+
   // 3. Month ends: the replayed pool and its ECB value.
   const monthEndDays: string[] = [];
   for (let month = params.from.slice(0, 7); month <= params.to.slice(0, 7);) {
@@ -304,7 +349,6 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
     month = new Date(Date.UTC(year, mon, 1)).toISOString().slice(0, 7);
   }
   const rates = await resolveFrozenFxOutcomes(monthEndDays.map(day => fxOutcomeKey("USD", day)), params.ecb);
-  const events = store.records().filter((record): record is UsdPoolEvent => record.record === "event" && record.state === "committed");
   if (!coversReplay) {
     warnings.push(`USD pool [usd_pool_statement_gap]: the statement covers ${params.statementPeriod ? `${coverageFrom}..${coverageTo}` : `${coverageFrom}.. with no declared end`}, not every day from ${replayFrom} through ${params.to}; no month-end USD holding is reported.`);
   }

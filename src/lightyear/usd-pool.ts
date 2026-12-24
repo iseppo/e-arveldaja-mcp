@@ -45,7 +45,7 @@ export interface PoolKey {
   currency: "USD";
 }
 
-export type UsdPoolEventKind = "distribution_in" | "sell_in" | "buy_relief" | "conversion_out" | "revaluation";
+export type UsdPoolEventKind = "distribution_in" | "sell_in" | "buy_relief" | "conversion_out" | "conversion_in" | "revaluation";
 
 export interface UsdPoolCheckpoint {
   record: "checkpoint";
@@ -412,7 +412,7 @@ function orderOf(record: UsdPoolRecord): PoolOrder {
 export function poolFrontier(records: readonly UsdPoolRecord[]): { order: PoolOrder; record: UsdPoolRecord } | null {
   let best: { order: PoolOrder; record: UsdPoolRecord } | null = null;
   for (const record of records) {
-    if (record.record === "event" && (record.state !== "committed" || record.kind === "distribution_in" || record.kind === "sell_in")) continue;
+    if (record.record === "event" && (record.state !== "committed" || record.kind === "distribution_in" || record.kind === "sell_in" || record.kind === "conversion_in")) continue;
     const order = orderOf(record);
     if (best === null || compareOrder(order, best.order) > 0) best = { order, record };
   }

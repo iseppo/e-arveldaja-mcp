@@ -69,14 +69,14 @@ function holdingsDigest(positions: Map<string, Lot[]>): string {
 export class CostBasisError extends Error {}
 
 const scale = 1_000_000_000n;
-function units(text: string): bigint {
+export function units(text: string): bigint {
   if (!quantityPattern.test(text)) throw new CostBasisError("Use exact share quantities with at most nine decimal places.");
   const [whole, fraction = ""] = text.split(".");
   const result = BigInt(whole!) * scale + BigInt(fraction.padEnd(9, "0"));
   if (result <= 0n) throw new CostBasisError("Every opening lot and order needs a positive quantity.");
   return result;
 }
-function decimal(value: bigint): string {
+export function decimal(value: bigint): string {
   const result = String(value / scale) + "." + String(value % scale).padStart(9, "0");
   if (!quantityPattern.test(result)) throw new CostBasisError("Position quantity exceeds the supported range.");
   return result.replace(/\.?0+$/, "");

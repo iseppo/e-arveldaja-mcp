@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 246438,
+    "toolsListBytes": 247304,
     "descriptionsBytes": 37128,
-    "inputSchemasBytes": 172806,
+    "inputSchemasBytes": 173672,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 11291
@@ -6672,16 +6672,25 @@
         "properties": {
           "compare_cost_methods": {
             "additionalProperties": false,
-            "description": "Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Needs the original file with the dates in its name, not base64. Returns only this comparison and refuses incomplete history.",
+            "description": "Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Needs the original file with the dates in its name, not base64. Kept USD is valued with ECB rates. Returns only this comparison and refuses incomplete history.",
             "properties": {
               "complete_history_confirmed": {
                 "const": true,
                 "description": "The statement starts before the account's first purchase and nothing is missing.",
                 "type": "boolean"
               },
+              "no_split_isins": {
+                "description": "Securities whose large price change the owner confirms was not a split.",
+                "items": {
+                  "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                  "type": "string"
+                },
+                "maxItems": 50,
+                "type": "array"
+              },
               "no_valuation_adjustments_confirmed": {
                 "const": true,
-                "description": "No split, transfer of securities, impairment, revaluation or other carrying amount change is booked outside this statement.",
+                "description": "Apart from the splits listed here, no split, transfer of securities, impairment, revaluation or other carrying amount change is missing from this statement.",
                 "type": "boolean"
               },
               "reporting_method": {
@@ -6691,6 +6700,42 @@
                   "efs_fair_value"
                 ],
                 "type": "string"
+              },
+              "splits": {
+                "description": "Share splits confirmed by the owner, which the statement does not show. 10:1 is new_shares 10, old_shares 1.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "first_day": {
+                      "description": "First day traded at the new share count.",
+                      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                      "type": "string"
+                    },
+                    "isin": {
+                      "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                      "type": "string"
+                    },
+                    "new_shares": {
+                      "maximum": 1000,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "old_shares": {
+                      "maximum": 1000,
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "isin",
+                    "first_day",
+                    "new_shares",
+                    "old_shares"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 50,
+                "type": "array"
               },
               "through": {
                 "description": "Compare holdings at the end of this day, normally the last day of a financial year.",

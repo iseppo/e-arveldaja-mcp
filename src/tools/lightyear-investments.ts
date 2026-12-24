@@ -3470,7 +3470,7 @@ export function registerLightyearTools(
     {
       file_path: z.string().optional().describe("AccountStatement path/base64 input. Provide exactly one of file_path or file_ref."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
-      compare_cost_methods: costComparisonSchema.optional().describe("Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Needs the original file with the dates in its name, not base64. Returns only this comparison and refuses incomplete history."),
+      compare_cost_methods: costComparisonSchema.optional().describe("Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Needs the original file with the dates in its name, not base64. Kept USD is valued with ECB rates. Returns only this comparison and refuses incomplete history."),
     },
     { ...readOnly, openWorldHint: true, title: "Lightyear Portfolio Summary" },
     async ({ file_path, file_ref, compare_cost_methods }) => {
@@ -3485,7 +3485,7 @@ export function registerLightyearTools(
             compare_cost_methods, async date => {
               const year = await resolveFinancialYearContaining(api, date);
               return year?.unreadable_close ? undefined : year?.period;
-            });
+            }, deps.ecb);
           return { content: [{ type: "text", text: toMcpJson(comparison) }] };
         } catch (error) {
           if (error instanceof CostBasisError) return planErrorResult("lightyear_cost_comparison_refused", error.message);
