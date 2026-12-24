@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildLimitedVatPostings,
   classifySupplier,
-  computeLimitedVatMonth,
+  computeLimitedVatMonth, storedSupplierClassifications,
   fxKeysFor,
   isMonthCandidate,
   kmdFigures,
@@ -151,11 +151,34 @@ describe("limited VAT month computation", () => {
     ]);
   });
 
-  it("excludes EX small-business suppliers even when classified as counts", () => {
+  it("asks about an EX supplier, because its exemption may not apply in Estonia, and follows the owner", () => {
     const ex = client(20, "Small Studio", "DEU", "DE123456789EX");
-    const result = computeLimitedVatMonth("2026-03", [input(invoice(3, 20, "2026-03-02", [item(40)]), ex)], counts(20), {});
-    expect(result.included).toEqual([]);
-    expect(result.excluded).toEqual([expect.objectContaining({ invoice_id: 3, reason: "ex_small_business" })]);
+    const run = (classification?: "counts" | "excluded") => computeLimitedVatMonth("2026-03",
+      [input(invoice(3, 20, "2026-03-02", [item(40)]), ex)], new Map(classification ? [[20, classification]] : []), {});
+    expect(run()).toMatchObject({ included: [], excluded: [], reviews: [{ code: "limited_vat_supplier_ex_number" }] });
+    expect(run("counts").included).toEqual([expect.objectContaining({ base_eur: 40, vat: 9.6 })]);
+    expect(run("excluded").excluded).toEqual([expect.objectContaining({ invoice_id: 3, reason: "owner" })]);
+  });
+
+  it("asks about an EX number even when the supplier's name looks like a bank", () => {
+    const ex = client(20, "Data Bank Oy", "FIN", "FI123EX");
+    expect(computeLimitedVatMonth("2026-03", [input(invoice(3, 20, "2026-03-02", [item(40)]), ex)], new Map(), {}))
+      .toMatchObject({ excluded: [], reviews: [{ code: "limited_vat_supplier_ex_number" }] });
+  });
+
+  it("uses a saved decision on an EX supplier only for the same number and month", () => {
+    const record = (ex?: { ex_number: string; month: string }) => ({ kind: "supplier" as const, key: "supplier:20", clients_id: 20, classification: "counts" as const, set_at: "2026-01-01", ...ex });
+    const applies = (saved: { ex_number: string; month: string } | undefined, now: string, month?: string) =>
+      storedSupplierClassifications([record(saved)], [client(20, "Small Studio", "DEU", now)], month).size === 1;
+    const march = { ex_number: "DE123456789EX", month: "2026-03" };
+    expect(applies(undefined, "DE123456789", "2026-03")).toBe(true);
+    expect(applies(undefined, "DE123456789EX", "2026-03")).toBe(false);
+    expect(applies(march, "de 123456789 ex", "2026-03")).toBe(true);
+    // The supplier may have extended the exemption to Estonia since.
+    expect(applies(march, "DE123456789EX", "2026-04")).toBe(false);
+    expect(applies(march, "DE123456789EX")).toBe(false);
+    expect(applies(march, "DE999EX", "2026-03")).toBe(false);
+    expect(applies(march, "DE123456789", "2026-03")).toBe(false);
   });
 
   it("excludes financial-service suppliers by default; the owner can override", () => {
@@ -336,7 +359,7 @@ describe("limited VAT month computation", () => {
       const result = computeLimitedVatMonth("2026-03", [input(invoice(2, aws.id!, "2026-03-05", [item(50)]), aws)], counts(aws.id!), {});
       expect(kmdFigures("2026-03", result.included).kmd_steps).toEqual([
         ...common(50, 12),
-        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR." },
+        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra." },
         ...tail(6, 12),
       ]);
     });
@@ -347,7 +370,7 @@ describe("limited VAT month computation", () => {
       const steps = kmdFigures("2026-03", result.included).kmd_steps;
       expect(steps).toEqual([
         ...common(92.59, 22.22),
-        { step: 5, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (ELi-väliste tarnijate teenuste väärtus): 92.59 EUR." },
+        { step: 5, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (muude tarnijate teenuste väärtus): 92.59 EUR." },
         ...tail(6, 22.22),
       ]);
       expect(steps.some(step => step.row === "6")).toBe(false);
@@ -360,8 +383,8 @@ describe("limited VAT month computation", () => {
       const figures = kmdFigures("2026-03", result.included);
       expect(figures.kmd_steps).toEqual([
         ...common(142.59, 34.22),
-        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR." },
-        { step: 6, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (ELi-väliste tarnijate teenuste väärtus): 92.59 EUR." },
+        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra." },
+        { step: 6, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (muude tarnijate teenuste väärtus): 92.59 EUR, millele liida realt 6 ümber tõstetud summad." },
         ...tail(7, 34.22),
       ]);
       expect(figures.kmd_steps.find(step => step.row === "12")!.amount).toBe(figures.row_4_vat);

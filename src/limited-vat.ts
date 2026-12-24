@@ -10,6 +10,7 @@ import { roundMoney, roundMoneyExact } from "./money.js";
 import { numericPurchaseDraft, purchaseItemNet, samePurchaseCents, verifiedPurchaseNets } from "./purchase-invoice-readback-numbers.js";
 import { replayFrozenFx, fxOutcomeKey, type FrozenFxOutcomes, type EcbRateRecord } from "./fx/ecb-rates.js";
 import { standardVatRateOn } from "./estonian-tax-rules.js";
+import { EX_SUPPLIER_TEXTS } from "./estonian-tax-rules-limited-vat.js";
 import { invoiceDeletionClear } from "./purchase-invoice-status.js";
 import type { Client, Journal, PurchaseInvoice, Transaction } from "./types/api.js";
 import type { LimitedVatBookingRecord, LimitedVatStoreRecord, LimitedVatSupplierRecord } from "./company-vat-status.js";
@@ -39,8 +40,10 @@ export interface SupplierFacts {
 export type SupplierDecision =
   | { decision: "not_foreign" }
   | { decision: "counts"; source: "owner" }
-  | { decision: "excluded"; source: "owner" | "ex_small_business" | "financial_service" }
+  | { decision: "excluded"; source: "owner" | "financial_service" }
   | { decision: "estonian_registration" }
+  /** An EX number (EU small-business scheme) that the owner has not decided about. */
+  | { decision: "ex_unconfirmed" }
   | { decision: "unclassified" };
 
 export function isForeignSupplier(client: SupplierFacts | null | undefined): boolean {
@@ -48,9 +51,19 @@ export function isForeignSupplier(client: SupplierFacts | null | undefined): boo
   return !!country && country !== "EST";
 }
 
-/** EU small-business special scheme: registration number ends with "EX". */
+/**
+ * EU small-business scheme: the registration number ends with "EX". It exempts
+ * the buyer only when the supplier applies the exemption in Estonia (KMS § 21
+ * lg 1, § 19 lg 1¹); the number alone may be valid in another country only.
+ */
 export function hasExSuffix(vatNumber: string | null | undefined): boolean {
-  return /EX$/i.test((vatNumber ?? "").replace(/\s+/g, ""));
+  return exNumberOf(vatNumber) !== undefined;
+}
+
+/** The normalised EX number, or undefined for any other number. */
+export function exNumberOf(vatNumber: string | null | undefined): string | undefined {
+  const number = (vatNumber ?? "").replace(/\s+/g, "").toUpperCase();
+  return number.endsWith("EX") ? number : undefined;
 }
 
 /**
@@ -68,8 +81,7 @@ export function isFinancialServiceSupplier(name: string | null | undefined): boo
 }
 
 /**
- * The supplier decision for the monthly run. EX suppliers are always excluded
- * (statutory exception); then the owner classification (proposed in this run,
+ * The supplier decision for the monthly run. The owner classification (proposed in this run,
  * else stored) wins; financial-service suppliers default to excluded; anything
  * else is unclassified (a review item, never silently included or dropped).
  */
@@ -78,19 +90,31 @@ export function classifySupplier(
   ownerClassification: SupplierClassification | undefined,
 ): SupplierDecision {
   if (!isForeignSupplier(client)) return { decision: "not_foreign" };
-  if (hasExSuffix(client?.invoice_vat_no)) return { decision: "excluded", source: "ex_small_business" };
   if (hasEstonianRegistrationEvidence(client)) return { decision: "estonian_registration" };
   if (ownerClassification === "counts") return { decision: "counts", source: "owner" };
   if (ownerClassification === "excluded") return { decision: "excluded", source: "owner" };
+  if (hasExSuffix(client?.invoice_vat_no)) return { decision: "ex_unconfirmed" };
   if (isFinancialServiceSupplier(client?.name)) return { decision: "excluded", source: "financial_service" };
   return { decision: "unclassified" };
 }
 
-/** Stored owner classifications by client id. */
-export function storedSupplierClassifications(records: readonly LimitedVatStoreRecord[]): Map<number, SupplierClassification> {
+/**
+ * Stored owner classifications by client id. For a supplier with an EX number
+ * only a decision about this number and this month applies; otherwise the owner
+ * is asked again.
+ */
+export function storedSupplierClassifications(
+  records: readonly LimitedVatStoreRecord[],
+  clients: ReadonlyArray<SupplierFacts & { id?: number }>,
+  month?: string,
+): Map<number, SupplierClassification> {
+  const exNumbers = new Map(clients.map(client => [client.id, exNumberOf(client.invoice_vat_no)]));
   const map = new Map<number, SupplierClassification>();
   for (const record of records) {
-    if (record.kind === "supplier") map.set((record as LimitedVatSupplierRecord).clients_id, record.classification);
+    if (record.kind !== "supplier") continue;
+    const { clients_id, classification, ex_number, month: decidedFor } = record as LimitedVatSupplierRecord;
+    const current = exNumbers.get(clients_id);
+    if (ex_number === current && (current === undefined || (month !== undefined && decidedFor === month))) map.set(clients_id, classification);
   }
   return map;
 }
@@ -230,6 +254,7 @@ export interface LimitedVatIncludedInvoice {
 
 export type LimitedVatReviewCode =
   | "limited_vat_supplier_unclassified"
+  | "limited_vat_supplier_ex_number"
   | "limited_vat_supplier_charged_vat"
   | "limited_vat_amount_unreadable"
   | "limited_vat_native_reverse_charge"
@@ -257,7 +282,7 @@ export interface LimitedVatExclusion {
   number: string;
   clients_id: number;
   supplier: string;
-  reason: "owner" | "ex_small_business" | "financial_service";
+  reason: "owner" | "financial_service";
 }
 
 export interface LimitedVatMonthComputation {
@@ -347,6 +372,10 @@ export function computeLimitedVatMonth(
       review("limited_vat_supplier_estonian_registration", "The supplier has an Estonian VAT number or Estonian invoice country, so it may be registered in Estonia (KMS § 21 lg 1 covers only businesses not registered here). Not included, even when classified: check the supplier's registration and correct the client data.");
       continue;
     }
+    if (decision.decision === "ex_unconfirmed") {
+      review("limited_vat_supplier_ex_number", EX_SUPPLIER_TEXTS.review);
+      continue;
+    }
     if (decision.decision === "unclassified") {
       review("limited_vat_supplier_unclassified", "Is this a KMS § 10 lg 5 service (e.g. cloud/SaaS/API, consulting, advertising)? Ask the owner: supplier_classifications [{clients_id, classification: \"counts\" | \"excluded\"}]; the choice is saved for later months on approval.");
       continue;
@@ -361,7 +390,7 @@ export function computeLimitedVatMonth(
       continue;
     }
     if (charged) {
-      review("limited_vat_supplier_charged_vat", "The foreign supplier already charged VAT (OSS / B2C treatment). Not included: whether to self-assess as well and how to recover the charged VAT is an open point — ask EMTA in writing, and give the supplier the limited-taxpayer number.");
+      review("limited_vat_supplier_charged_vat", "The foreign supplier already charged VAT (OSS / B2C treatment). Not included: whether to self-assess as well and how to recover the charged VAT is an open point — ask EMTA in writing, and give the supplier the limited-taxpayer number for services (for goods see mode \"guide\": using it can end the goods exemption).");
       continue;
     }
     const rate = standardVatRateOn(serviceDate);
@@ -662,10 +691,10 @@ export function kmdSteps(month: string, figures: Omit<LimitedVatKmdFigures, "not
     steps.push({ action: "enter_amount", row: "1", amount: figures.row_1_taxable_value, text: `Rida 1 (maksustatav väärtus): ${eur(figures.row_1_taxable_value)} EUR.` });
     steps.push({ action: "enter_amount", row: "4", amount: figures.row_4_vat, text: `Rida 4 (käibemaks): ${eur(figures.row_4_vat)} EUR.` });
     if (figures.row_6_eu_services_value !== 0) {
-      steps.push({ action: "enter_amount", row: "6", amount: figures.row_6_eu_services_value, text: `Rida 6 (ELi tarnijate teenuste väärtus): ${eur(figures.row_6_eu_services_value)} EUR.` });
+      steps.push({ action: "enter_amount", row: "6", amount: figures.row_6_eu_services_value, text: `Rida 6 (ELi tarnijate teenuste väärtus): ${eur(figures.row_6_eu_services_value)} EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra.` });
     }
     if (figures.row_7_non_eu_services_value !== 0) {
-      steps.push({ action: "enter_amount", row: "7", amount: figures.row_7_non_eu_services_value, text: `Rida 7 (ELi-väliste tarnijate teenuste väärtus): ${eur(figures.row_7_non_eu_services_value)} EUR.` });
+      steps.push({ action: "enter_amount", row: "7", amount: figures.row_7_non_eu_services_value, text: `Rida 7 (muude tarnijate teenuste väärtus): ${eur(figures.row_7_non_eu_services_value)} EUR${figures.row_6_eu_services_value !== 0 ? ", millele liida realt 6 ümber tõstetud summad" : ""}.` });
     }
     steps.push({ action: "enter_amount", row: "12", amount: figures.row_4_vat, text: `Rida 12 (tasumisele kuuluv käibemaks), kui e-arveldaja seda salvestamisel küsib, täida käsitsi: ${eur(figures.row_4_vat)} EUR (= rida 4, sest sisendkäibemaksu maha ei arvata).` });
     steps.push(reminder(`Esita KMD ja tasu käibemaks hiljemalt ${deadline}. See server KMD-d ei esita.`));
@@ -684,7 +713,7 @@ export function kmdFigures(month: string, invoices: readonly LimitedVatIncludedI
   };
   return {
     ...figures,
-    note: "Rida 6 = ELi tarnija, rida 7 = ELi-väline tarnija. e-arveldaja KMD-s: kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5 (sisendkäibemaksu maha ei arvata); kui küsitakse, täida rida 12 käsitsi. Täpsed sammud ja summad: kmd_steps. See server KMD-d ei esita.",
+    note: "Rida 6 = teise liikmesriigi maksukohustuslasest tarnija, rida 7 = muu tarnija. Summad on jaotatud tarnija riigi järgi: kui ELi tarnija ei ole maksukohustuslane, vähenda rida 6 ja suurenda rida 7 tema summa võrra. e-arveldaja KMD-s: kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5 (sisendkäibemaksu maha ei arvata); kui küsitakse, täida rida 12 käsitsi. Täpsed sammud ja summad: kmd_steps. See server KMD-d ei esita.",
     kmd_steps: kmdSteps(month, figures, invoices.length, reviewCount),
   };
 }
@@ -701,7 +730,9 @@ export function limitedVatPointOfUseNote(
   if (status === "unknown") {
     return "Ettevõtte käibemaksustaatus ei ole teada (limited-vat.json ei ole loetav või EMTA KMKR päring ei andnud KMKR numbri kohta vastust), seega ei saa otsustada, kas sisendkäibemaks või pöördmaksustamine kehtib. Käibemaksust sõltuvat kirjendamist ei tehta, kuni staatus on teada; vaata limited_vat mode \"status\".";
   }
-  if (hasExSuffix(supplier.invoice_vat_no) || hasEstonianRegistrationEvidence(supplier) || isFinancialServiceSupplier(supplier.name)) return undefined;
+  if (hasEstonianRegistrationEvidence(supplier)) return undefined;
+  if (hasExSuffix(supplier.invoice_vat_no)) return EX_SUPPLIER_TEXTS.note;
+  if (isFinancialServiceSupplier(supplier.name)) return undefined;
   return status === "limited"
     ? "Piiratud maksukohustuslane: kui see on KMS § 10 lg 5 teenus (nt pilv/SaaS/API), arvestab selle käibemaksu igakuine limited_vat mode \"month\" (standard-profiil). Arvel ise sisendkäibemaksu ega pöördmaksustamist ei ole."
     : "Välismaa teenus: kui see on KMS § 10 lg 5 teenus (nt pilv/SaaS/API) ja ettevõte ei ole käibemaksukohustuslane, tekib kohustus registreerida end piiratud maksukohustuslaseks alates teenuse saamise päevast (KMS § 21 lg 1, piirmäära ei ole). Vaata limited_vat mode \"guide\" (standard-profiil). Kirjendamist see ei peata.";

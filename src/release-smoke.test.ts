@@ -84,15 +84,23 @@ describe("validatePackedFileList stale dist outputs", () => {
   const base = ["package/package.json", "package/workflows/a.md", "package/.claude/commands/a.md"];
 
   it("accepts dist outputs that all come from current src modules", () => {
-    const files = [...base, "package/dist/index.js", "package/dist/index.d.ts.map", "package/dist/api/clients.api.js.map"];
+    const files = [...base, "package/dist/index.js", "package/dist/api/clients.api.js"];
     expect(validatePackedFileList(files, validPackage, ["a"], ["index", "api/clients.api"])).toEqual([]);
   });
 
   it("rejects a stale output of a deleted module (e.g. the removed company resolver)", () => {
-    const files = [...base, "package/dist/index.js", "package/dist/resolution/company-resolution.js", "package/dist/resolution/company-resolution.d.ts"];
+    const files = [...base, "package/dist/index.js", "package/dist/resolution/company-resolution.js"];
     expect(validatePackedFileList(files, validPackage, ["a"], ["index", "resolution/bank-account-resolution"])).toEqual([
       "packed payload contains stale dist/resolution/company-resolution.js with no src/resolution/company-resolution.ts",
-      "packed payload contains stale dist/resolution/company-resolution.d.ts with no src/resolution/company-resolution.ts",
+    ]);
+  });
+
+  it("rejects source maps and type files, which nothing reads at runtime", () => {
+    const files = [...base, "package/dist/index.js", "package/dist/index.js.map", "package/dist/index.d.ts", "package/dist/index.d.ts.map"];
+    expect(validatePackedFileList(files, validPackage, ["a"], ["index"])).toEqual([
+      "packed payload must not include dist/index.js.map (source maps and type files are not shipped)",
+      "packed payload must not include dist/index.d.ts (source maps and type files are not shipped)",
+      "packed payload must not include dist/index.d.ts.map (source maps and type files are not shipped)",
     ]);
   });
 });

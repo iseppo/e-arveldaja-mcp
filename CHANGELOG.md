@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+**The tax rules were compared with the law that applies from 1 January 2027.** The rates and limits the assistant applies stay the same: VAT 24, 13, 9 and 0%, the 40,000 euro registration threshold, 22/78 on dividends, and the limits for hosting guests, donations and company cars. What changes for the assistant: the report on sales to other EU countries (VD) is no longer filed separately, but as part of the VAT return. The assistant now knows this. A bill to lower VAT on natural gas to 13% from January to April 2027 is not law, so gas stays at 24%.
+
+Details: the 2026 and 2027 texts of KMS, TuMS and RPS were compared; the note in `earveldaja://tax_rules` names what was checked and that KMD INF and VD belong to one return for tax periods from 2027-01-01 (KMS § 27 lg 1² and 1⁵, § 28 repealed). KMD row numbers do not change.
+
+**Companies with limited VAT liability (piiratud maksukohustuslane): two pieces of advice are corrected.** A foreign supplier whose VAT number ends with "EX" was always left out of the VAT calculation. That is right only if the supplier's small-business exemption applies in Estonia, so the assistant now asks you, and your answer counts for that month. And before you give your limited VAT number to a foreign supplier, the assistant warns you: if you do not pay VAT on goods from other EU countries because they stay within 10,000 euros a year, using the number for goods ends that exemption. If you have suppliers with an EX number, check their earlier invoices.
+
+Details: KMS § 21 lg 1 with § 19 lg 1¹, and § 25 lg 2–3. `limited_vat` returns such a supplier as the review item `limited_vat_supplier_ex_number`; the exclusion reason `ex_small_business` is gone. The year check reports it as something it could not verify and still compares the VAT of the other suppliers. The texts on KMD rows 6 and 7, KMD box 5.3, the services in KMS § 10 lg 5, RPS § 10 and the TuMS § 49 profit limit are more exact.
+
+**The package is about half the size.** There is less to download and unpack. Nothing changes in how it works.
+
+Details: `dist` no longer has source maps, type files or code comments; the package check refuses maps and type files. Stack traces name the compiled files, now also under `node --enable-source-maps`.
+
 **Stopping the assistant now really stops the work.** Before, if you cancelled a large import or confirmation, it went on in the background and booked everything that was left. Now the item in progress is finished and no new one is started. If nothing had been written yet, nothing is written. The audit log says what was done and what was not started. Finished bookings are not undone. The same goes for changes on your own computer, such as importing rules, changing settings or clearing the audit log.
 
 Details: a cancelled MCP request is honoured before the first write and between the items of `batch_confirm_journals`, `batch_delete_transactions`, receipt batches, classifications, CAMT, LHV, Wise and Lightyear imports, reconciliation, recurring invoices, currency rounding and the year-end close. The new audit action `STOPPED` lists `writes_sent`, `writes_without_answer`, `last_write` and `not_started`. Steps that belong together, such as confirming a transfer and deleting its duplicate, are finished together. Setting the missing client on a bank transaction before its confirmation now has its own audit entry. `switch_connection` is possible as soon as the item in progress is finished.
