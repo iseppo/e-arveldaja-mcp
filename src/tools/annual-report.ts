@@ -45,7 +45,7 @@ import {
   yearEndResultDocumentNumber,
   yearEndTransferDocumentNumber,
 } from "../year-end-closing-journal.js";
-import { dayAfter, dayBefore, FinancialPeriodError, isPostedLegacyClose, movesPostedResult, nativeClosePeriods, resolveFinancialPeriod, shiftMonths, type FinancialPeriod } from "../financial-period.js";
+import { dayAfter, dayBefore, FinancialPeriodError, isPostedLegacyClose, movesPostedResult, nativeClosePeriods, resolveFinancialPeriod, shiftMonths, unreadableClose, type FinancialPeriod } from "../financial-period.js";
 
 type PostingType = "D" | "C";
 type LiabilityClass = "current" | "non_current" | "manual_review";
@@ -514,16 +514,18 @@ export function openBooksStart(accounts: Account[], journals: Journal[], monthSt
 /**
  * The resolved financial year containing `date` (the year it ends in, as the
  * year-end tools name it), or undefined when no year can be resolved without
- * the owner (a FinancialPeriodError). Read errors propagate.
+ * the owner (a FinancialPeriodError). `unreadable_close` is a closing entry the
+ * period could not take into account. Read errors propagate.
  */
-export async function resolveFinancialYearContaining(api: ApiContext, date: string, read: { fresh?: boolean; reportOnly?: boolean } = { reportOnly: true }): Promise<{ year: number; period: FinancialPeriod } | undefined> {
+export async function resolveFinancialYearContaining(api: ApiContext, date: string, read: { fresh?: boolean; reportOnly?: boolean } = { reportOnly: true }): Promise<{ year: number; period: FinancialPeriod; unreadable_close?: Journal } | undefined> {
   const [accounts, { journals }] = await Promise.all([api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, read)]);
   const ids = resolveCloseAccounts(accounts);
+  const unreadable = unreadableClose(journals, ids);
   const calendarYear = Number(date.slice(0, 4));
   for (const year of [calendarYear, calendarYear + 1]) {
     try {
       const period = resolveFinancialPeriod({ year, journals, accounts: ids });
-      if (period.from <= date && date <= period.to) return { year, period };
+      if (period.from <= date && date <= period.to) return { year, period, ...(unreadable ? { unreadable_close: unreadable } : {}) };
     } catch (error) {
       if (error instanceof FinancialPeriodError) continue;
       throw error;

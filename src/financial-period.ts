@@ -51,7 +51,7 @@ export class FinancialPeriodError extends Error {
 }
 
 const MAX_PERIOD_MONTHS = 18;
-const NATIVE_PERIOD = /periood:\s*(\d{2})\.(\d{2})\.(\d{4})\s*-\s*(\d{2})\.(\d{2})\.(\d{4})/giu;
+const NATIVE_PERIOD = /periood:\s*(\d{2})\.(\d{2})\.(\d{4})\s*[-\u2010-\u2015\u2212]\s*(\d{2})\.(\d{2})\.(\d{4})/giu;
 
 function isoDate(day: string, month: string, year: string): string | null {
   const iso = `${year}-${month}-${day}`;
@@ -140,14 +140,8 @@ interface NativePeriodEvidence {
 export function nativeClosePeriods(journals: Journal[], accounts: FinancialPeriodAccounts): NativePeriodEvidence[] {
   const evidence: NativePeriodEvidence[] = [];
   for (const journal of journals) {
-    if (journal.is_deleted || journal.registered !== true || typeof journal.title !== "string" || isOpeningBalanceJournal(journal)) continue;
-    // Only the native operation is authoritative by itself. A manual number
-    // or title still needs a balanced, non-zero movement of the result.
-    if (journal.operation_type !== "YEAR_CLOSING" &&
-        !(isResultEntryShape(journal, accounts) && movesPostedResult(journal, accounts)) &&
-        !isPostedResultTransfer(journal, accounts) &&
-        !isPostedLegacyClose(journal, Number(journal.effective_date?.slice(0, 4)), accounts)) continue;
-    for (const match of journal.title.matchAll(NATIVE_PERIOD)) {
+    if (!isPostedClose(journal, accounts)) continue;
+    for (const match of (journal.title ?? "").matchAll(NATIVE_PERIOD)) {
       const from = isoDate(match[1]!, match[2]!, match[3]!);
       const to = isoDate(match[4]!, match[5]!, match[6]!);
       if (from === null || to === null) continue;
@@ -156,6 +150,24 @@ export function nativeClosePeriods(journals: Journal[], accounts: FinancialPerio
     }
   }
   return evidence;
+}
+
+function isPostedClose(journal: Journal, accounts: FinancialPeriodAccounts): boolean {
+  if (journal.is_deleted || journal.registered !== true || isOpeningBalanceJournal(journal)) return false;
+  // Only the native operation is authoritative by itself. A manual number
+  // or title still needs a balanced, non-zero movement of the result.
+  return journal.operation_type === "YEAR_CLOSING" ||
+    (isResultEntryShape(journal, accounts) && movesPostedResult(journal, accounts)) ||
+    isPostedResultTransfer(journal, accounts) ||
+    isPostedLegacyClose(journal, Number(journal.effective_date?.slice(0, 4)), accounts);
+}
+
+/** A native close, or one whose title mentions a period, later than every readable period: its financial year is unknown. */
+export function unreadableClose(journals: Journal[], accounts: FinancialPeriodAccounts): Journal | undefined {
+  const readable = nativeClosePeriods(journals, accounts);
+  const last = readable.map((period) => period.to).sort().at(-1) ?? "";
+  return journals.find((journal) => isPostedClose(journal, accounts) && !readable.some((period) => period.journal_id === journal.id) &&
+    (journal.operation_type === "YEAR_CLOSING" || /periood/iu.test(journal.title ?? "")) && (journal.effective_date ?? "").slice(0, 10) > last);
 }
 
 /**

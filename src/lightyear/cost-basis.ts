@@ -48,6 +48,8 @@ export type CostMethodChangeReview = MethodChange & {
   financial_year: { from: string; to: string; source: string };
   other_lightyear_accounts?: string[];
   owner_note: string;
+  /** Execute only. */
+  status?: "recorded" | "not_recorded" | "indeterminate";
 };
 export type PositionCheckpoint = Omit<CostBasisSummary, "closing_lots"> & {
   lightyear_account?: string;

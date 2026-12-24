@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 135,
-    "toolsListBytes": 205339,
+    "toolsListBytes": 205403,
     "descriptionsBytes": 32138,
-    "inputSchemasBytes": 140627,
+    "inputSchemasBytes": 140691,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 11291
@@ -6320,7 +6320,7 @@
         "properties": {
           "compare_cost_methods": {
             "additionalProperties": false,
-            "description": "Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Returns only this comparison and refuses incomplete history.",
+            "description": "Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Needs the original file with the dates in its name, not base64. Returns only this comparison and refuses incomplete history.",
             "properties": {
               "complete_history_confirmed": {
                 "const": true,

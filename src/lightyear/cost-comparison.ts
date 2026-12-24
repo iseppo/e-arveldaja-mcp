@@ -3,7 +3,7 @@ import { dayBefore } from "../financial-period.js";
 import { isStrictDate } from "../strict-date.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { CostBasisError, CostBasisLedger, COST_METHOD_NAMES, costBasisSchema, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency } from "./fx.js";
 import { extractTrades, lightyearFundingTickers } from "./trade-extraction.js";
 import { computeTradesProjection } from "./trade-projection.js";
 
@@ -16,6 +16,7 @@ export const costComparisonSchema = z.object({
 }).strict();
 type Options = z.infer<typeof costComparisonSchema>;
 type Year = { from: string; to: string };
+type FinancialYear = Year & { source: string };
 
 /** Integer cents per method, and new minus current. */
 function compared(cents: Record<CostMethod, number>, to: CostMethod) {
@@ -26,7 +27,7 @@ function compared(cents: Record<CostMethod, number>, to: CostMethod) {
 /** Run the booking engine over the whole statement with both methods. Anything it would hold refuses the comparison. */
 export async function compareCostMethods(
   rows: AccountStatementRow[], period: Year | null, options: Options,
-  financialYear: (date: string) => Promise<Year | undefined>,
+  financialYear: (date: string) => Promise<FinancialYear | undefined>,
 ) {
   const { to, through, reporting_method } = options;
   if (!period) throw new CostBasisError("Use the original account statement with its dates in the file name.");
@@ -50,6 +51,13 @@ export async function compareCostMethods(
       throw new CostBasisError(`The statement alone does not give the EUR amount of the ${held.type === "Buy" ? "purchase" : "sale"} on ${held.date}. ` +
         (held.pool ? "It was settled with foreign currency kept at Lightyear. Compare the methods from the booked amounts instead." : held.fx_review_reason!.message));
     }
+    // The extractor pairs a purchase with the conversion's gross amount. Here every cent must have come from it.
+    const uncovered = trades.find(t => t.type === "Buy" && normalizedCurrency(t.ccy) !== "EUR" && !selected.some(row => row.reference === t.conversion_ref &&
+      normalizedCurrency(row.ccy) === normalizedCurrency(t.ccy) && moneyToSafeCents(row.net_amount) === moneyToSafeCents(t.gross_amount_ccy)));
+    if (uncovered) {
+      throw new CostBasisError(`The statement alone does not give the EUR amount of the purchase on ${uncovered.date}. Its currency conversion after the fee does not equal the amount paid, ` +
+        "so foreign currency kept at Lightyear was also used or left over. Compare the methods from the booked amounts instead.");
+    }
     return computeTradesProjection({
       trades, ledger, reporting_method, gainsMap: new Map(), existingRefs: new Set(), seedWarnings: [], gainsRows: null,
       // Postings are discarded. Only carrying amounts and results are read.
@@ -62,7 +70,7 @@ export async function compareCostMethods(
   const carrying = new Map<string, Record<CostMethod, number>>();
   const total = { fifo: 0, weighted_average: 0 };
   const lots = {} as Record<CostMethod, CostBasisSummary["closing_lots"]>;
-  const years: Array<Year & { gains: Record<CostMethod, number> }> = [];
+  const years: Array<FinancialYear & { gains: Record<CostMethod, number> }> = [];
   for (const method of methods) {
     lots[method] = result[method].cost_basis!.closing_lots;
     for (const lot of lots[method]) {
@@ -98,6 +106,8 @@ export async function compareCostMethods(
     total_carrying_amount: compared(total, to),
     realised_gain_by_financial_year: years.map(({ from, to: end, gains }) => ({ from, to: end, ...compared(gains, to) })),
     closing_lots: lots,
+    /** The financial year containing `through`, null when the books do not show it. */
+    financial_year: last ?? null,
     ...(atYearEnd && !fairValue && difference ? { suggested_adjusting_entry: {
       information_only: true as const,
       lines: [
@@ -108,7 +118,9 @@ export async function compareCostMethods(
       of_which_earlier_years_eur: (difference - comparatives) / 100,
     } } : {}),
     note: "Read-only comparison. Nothing was created and booked sales stay as they are. For equities measured at fair value the total carrying amount at year end does not depend on the method: only the split between realised gains and value changes differs. " +
-      (atYearEnd ? "" : `${through} is not the last day of a financial year in the books, so no adjusting entry is suggested. The method can change only at the start of a financial year. `) +
+      (!last ? `The books do not show which financial year ${through} belongs to, so no adjusting entry is suggested. Close the previous financial year with e-arveldaja's annual report first. `
+        : atYearEnd ? "" : `${through} is not the last day of a financial year in the books, so no adjusting entry is suggested. The method can change only at the start of a financial year. `) +
+      ([last, ...years].some(y => y?.source === "calendar") ? "The books name no other financial year, so the calendar year is assumed. Confirm it with the owner. " : "") +
       "Any correction, the comparative figures and the notes are for the owner and the accountant to decide (RTJ 1 p 69-73).",
   };
 }

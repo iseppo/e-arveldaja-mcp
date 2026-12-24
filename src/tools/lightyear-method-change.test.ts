@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileCapped } from "../bounded-read.js";
+import { HttpError } from "../http-client.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
-import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { POOL_KEY, poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { compareCostMethods } from "../lightyear/cost-comparison.js";
 import { tradeHistory, tradeHistoryHold, validateTradeHistory, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import type { Journal } from "../types/api.js";
@@ -120,6 +121,88 @@ describe("one cost method within a financial year", () => {
   });
 });
 
+/** A registered broker sale of 100 with a cost of 100, known only from its journal. */
+const saleJournal = (day: string, extra: object = {}) => ({ id: 5, document_number: "LY:OR-OLD", title: "Lightyear Sell: 1.000000 AMD kasum/kahjum +0 EUR", effective_date: day,
+  registered: true, is_deleted: false, postings: [{ type: "D", accounts_id: 1120, amount: 100 }, { type: "C", accounts_id: 1550, amount: 100 }], ...extra }) as Journal;
+
+describe("contradicting or incomplete evidence of the method", () => {
+  it.each(["2026-01-12", "2026-03-10"])("holds a switch after a broker sale of %s contradicts the last checkpoint, and continues the checkpoint's method", async day => {
+    const tool = env();
+    load([trade("2026-01-12", "Sell")]);
+    const january = await ok(tool.book({ file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("4", 20000)]) }));
+    register(tool);
+    const [booked] = [...tool.ledger.values()];
+    load([trade("2026-04-10", "Sell")]);
+    const april = (method: string, extra: object) => tool.run({ file_path: file("2026-04-01", "2026-04-30"),
+      cost_basis: basis(method, "2026-03-31", method === "fifo" ? [lot("3", 15000)] : january.cost_basis!.closing_lots, extra) });
+    for (const journals of [[booked!, saleJournal(day)], [saleJournal(day), booked!]]) {
+      tool.ledger.clear();
+      for (const j of journals) tool.ledger.set(j.id!, j);
+      refusedNamingBoth(await april("fifo", reopened));
+      const unexplained = await april("weighted_average", {});
+      expect(unexplained.payload.plan_handle).toBeUndefined();
+      expect(text(unexplained)).toMatch(new RegExp(`${day}.*FIFO.*adjustment_id`));
+      const corrected = await april("weighted_average", reopened);
+      expect(corrected.payload.plan_handle, text(corrected)).toBeDefined();
+    }
+    const paid = await ok(tool.book({ file_path: file("2026-04-01", "2026-04-30"), cost_basis: basis("weighted_average", "2026-03-31", january.cost_basis!.closing_lots, reopened) }));
+    register(tool);
+    load([trade("2026-05-11", "Sell")]);
+    const may = await tool.run({ file_path: file("2026-05-01", "2026-05-31"), cost_basis: basis("weighted_average", "2026-04-30", paid.cost_basis!.closing_lots) });
+    expect(may.payload.plan_handle, text(may)).toBeDefined();
+  });
+
+  it("lets a company switched mid-year by an earlier version continue with weighted average", async () => {
+    const tool = env();
+    load([trade("2026-04-10", "Sell")]);
+    const april = await ok(tool.book({ file_path: file("2026-04-01", "2026-04-30"), cost_basis: basis("weighted_average", "2026-03-31", [lot("4", 20000)]) }));
+    register(tool);
+    const old = saleJournal("2026-03-10");
+    tool.ledger.set(5, old);
+    tradeHistory.upsert([{ reference: "OR-OLD", date: "2026-03-10", journal_id: 5, kind: "Sell", ticker: "AMD", isin, reporting_method: "efs_fair_value",
+      postings: [{ accounts_id: 1120, accounts_dimensions_id: null, type: "D", amount_cents: 10000 }, { accounts_id: 1550, accounts_dimensions_id: null, type: "C", amount_cents: 10000 }] }]);
+    load([trade("2026-05-11", "Sell")]);
+    const may = (method: string) => tool.run({ file_path: file("2026-05-01", "2026-05-31"), cost_basis: basis(method, "2026-04-30", method === "fifo" ? [lot("3", 15000)] : april.cost_basis!.closing_lots) });
+    const next = await may("weighted_average");
+    expect(next.payload.plan_handle, text(next)).toBeDefined();
+    refusedNamingBoth(await may("fifo"));
+  });
+
+  it("does not count a cash fund sold at par as FIFO, but does count one sold with the broker's cost", async () => {
+    const fund = trade("2026-03-10", "Sell").map((v, i) => i === 2 ? "BRICEKSP" : i === 3 ? "IE00BCRY6557" : v);
+    for (const report of [undefined, gains("2026-03-10").replace(",AMD,AMD," + isin, ",BRICEKSP,BRICEKSP,IE00BCRY6557")]) {
+      const tool = env();
+      tradeHistory.remove((tradeHistory.read() ?? []).map(r => r.reference));
+      load([fund], report);
+      await ok(tool.book({ file_path: file("2026-03-01", "2026-03-31"), skip_tickers: "none", ...(report ? { capital_gains_file: "/tmp/gains.csv" } : {}) }));
+      register(tool);
+      load([trade("2026-04-10", "Buy")]);
+      const first = await tool.run({ file_path: file("2026-04-01", "2026-04-30"), cost_basis: basis("weighted_average", "2026-03-31", []) });
+      if (report) refusedNamingBoth(first);
+      else expect(first.payload.plan_handle, text(first)).toBeDefined();
+    }
+  });
+
+  it.each([
+    ["another reference", saleJournal("2026-03-10", { document_number: "LY:SALE-1" }), false],
+    ["an unrelated bracketed ending", saleJournal("2026-03-10", { title: "Lightyear Sell: 1.000000 AMD kasum/kahjum +0 EUR [kontrollitud]" }), false],
+    ["only its USD pool record", saleJournal("2026-03-10", { document_number: "LY:SALE-1", title: "Müük" }), true],
+  ])("recognises a broker FIFO sale by %s", async (_name, journal, pooled) => {
+    const tool = env([journal]);
+    if (pooled) {
+      const event = { record: "event" as const, pool_key: POOL_KEY, ref: "SALE-1", ts: Date.parse("2026-03-10T10:00:00Z") / 1000, kind: "sell_in" as const, usd_cents: 12500, eur_cents: 10000,
+        document_number: "LY:SALE-1", journal_id: 5, journal_broker_net_cents: 10000, effective_date: "2026-03-10", source_digest: "d", recorded_at: "t",
+        postings: [{ accounts_id: 1120, accounts_dimensions_id: null, type: "D" as const, amount_cents: 10000 }, { accounts_id: 1550, accounts_dimensions_id: null, type: "C" as const, amount_cents: 10000 }] };
+      tool.store.upsert([{ ...event, state: "committed" }]);
+    }
+    load([trade("2026-04-10", "Sell")]);
+    const plan = (method: string) => tool.run({ file_path: file("2026-04-01", "2026-04-30"), cost_basis: basis(method, "2026-03-31", [lot("2", 10000)]) });
+    refusedNamingBoth(await plan("weighted_average"));
+    const same = await plan("fifo");
+    expect(same.payload.plan_handle, text(same)).toBeDefined();
+  });
+});
+
 describe("change of cost method at the start of a financial year", () => {
   it("needs the confirmation, saves it, continues without it and changes back only under the same rules", async () => {
     const tool = env();
@@ -173,10 +256,68 @@ describe("change of cost method at the start of a financial year", () => {
       tradeHistory.remove((tradeHistory.read() ?? []).map(r => r.reference));
       await brokerFifo(tool, "2025-09-10", "2025-09-01", "2025-09-30");
       load([trade(day, "Sell")]);
-      const dry = await tool.run({ file_path: file(from, to), cost_basis: basis("weighted_average", as_of, [lot("2", 10000)], { method_change: change }) });
-      if (allowed) expect(dry.payload.method_change?.financial_year, text(dry)).toEqual({ from: "2026-07-01", to: "2027-06-30", source: "native_pattern" });
-      else refusedNamingBoth(dry);
+      const { dry, exec } = await tool.book({ file_path: file(from, to), cost_basis: basis("weighted_average", as_of, [lot("2", 10000)], { method_change: change }) });
+      if (allowed) {
+        expect(dry.payload.method_change?.financial_year, text(dry)).toEqual({ from: "2026-07-01", to: "2027-06-30", source: "native_pattern" });
+        expect(exec.payload.method_change?.status, text(exec)).toBe("recorded");
+      } else refusedNamingBoth(dry);
     }
+  });
+
+  const januaryChange = (extra: object = {}) => ({ file_path: file("2026-01-01", "2026-01-31"),
+    cost_basis: basis("weighted_average", "2025-12-31", [lot("2", 10000)], { method_change: change, ...extra }) });
+  const juneClose = (period: string) => ({ id: 1, operation_type: "YEAR_CLOSING", title: `Aruandeperioodi tulemuse kinnitamine (periood: ${period})`,
+    effective_date: "2025-06-30", registered: true, postings: [] }) as unknown as Journal;
+
+  it.each([["01.07.2024\u201330.06.2025", "2025-07-01"], ["01.07.2024 kuni 30.06.2025", "cannot be read"]])("refuses the change, not ordinary booking, after a closing entry for %s", async (period, reason) => {
+    const tool = env([juneClose(period)]);
+    load([trade("2026-01-12", "Sell")]);
+    const dry = await tool.run(januaryChange());
+    refusedNamingBoth(dry);
+    expect(text(dry)).toContain(reason);
+    const ordinary = await tool.run(januaryChange({ method: "fifo", method_change: undefined }));
+    expect(ordinary.payload.plan_handle, text(ordinary)).toBeDefined();
+  });
+
+  it("writes nothing when a closing entry appears after the last review", async () => {
+    const tool = env();
+    load([trade("2026-01-12", "Sell")]);
+    const dry = await tool.run(januaryChange());
+    // The execute call reads postings last while it reviews the financial year.
+    tool.api.journals.listAllWithPostings.mockImplementation(async () => {
+      const reviewed = [...tool.ledger.values()];
+      tool.ledger.set(1, juneClose("01.07.2024-30.06.2025"));
+      return reviewed;
+    });
+    const exec = await tool.run({ ...januaryChange(), dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(text(exec)).toContain("lightyear_trade_history_changed");
+    expect(tool.create).not.toHaveBeenCalled();
+  });
+
+  it("needs the adjustment also when the last checkpoint was empty", async () => {
+    const tool = env();
+    load([trade("2025-03-10", "Sell")]);
+    await ok(tool.book({ file_path: file("2025-01-01", "2025-12-31"), cost_basis: basis("fifo", "2024-12-31", [lot("1", 5000, "2024-11-30")]) }));
+    register(tool);
+    load([trade("2026-01-12", "Buy")]);
+    expect(text(await tool.run(januaryChange({ lots: [] })))).toContain("adjustment_id");
+    const dry = await tool.run(januaryChange({ lots: [], ...reopened }));
+    expect(dry.payload.plan_handle, text(dry)).toBeDefined();
+  });
+
+  it.each([
+    ["not_recorded", 1, new HttpError("rejected", 400, "POST", "/journals")], ["indeterminate", 1, new Error("socket closed")],
+    ["recorded", 2, new HttpError("rejected", 400, "POST", "/journals")],
+  ] as const)("reports the executed change as %s when journal %d fails", async (status, failing, failure) => {
+    const tool = env();
+    load([trade("2026-01-12", "Sell"), trade("2026-01-20", "Sell")]);
+    const create = tool.create.getMockImplementation()!;
+    let call = 0;
+    tool.create.mockImplementation(async payload => { if (++call === failing) throw failure; return create(payload); });
+    const { dry, exec } = await tool.book(januaryChange());
+    expect(dry.payload.method_change, text(dry)).not.toHaveProperty("status");
+    expect(exec.payload.method_change?.status, text(exec)).toBe(status);
+    expect((tradeHistory.read() ?? []).some(r => r.method_change)).toBe(status !== "not_recorded");
   });
 
   it("refuses when the books cannot show the year start", async () => {
@@ -249,6 +390,35 @@ describe("read-only comparison of the cost methods", () => {
     });
     expect(payload.suggested_adjusting_entry).toMatchObject({ information_only: true, lines: [{ side: "C", amount_eur: 100 }, { side: "D", amount_eur: 100 }],
       of_which_comparative_year_result_eur: -50, of_which_earlier_years_eur: -50 });
+  });
+
+  it("refuses a foreign purchase that its conversion does not cover after the fee", async () => {
+    const usd = (fee: number) => [
+      ["10/02/2025 09:59:00", "CN-1", "", "", "Conversion", "", "EUR", "", "-79.20", fee ? "1.25" : "1.262626", "0", "-79.20", "0"],
+      ["10/02/2025 09:59:00", "CN-1", "", "", "Conversion", "", "USD", "", "100", fee ? "0.8" : "0.792", String(fee), String(100 - fee), "0"],
+      ["10/02/2025 10:00:00", "OR-USD", "AMD", isin, "Buy", "1", "USD", "100", "100", "0", "0", "100", "0"],
+      order("2025-03-10", "Buy", 1, 120), order("2025-06-10", "Sell", 1, 150)];
+    const covered = await run(usd(0));
+    expect(covered.payload.total_carrying_amount, JSON.stringify(covered.payload)).toBeDefined();
+    const partly = await run(usd(1));
+    expect(partly.result.isError, JSON.stringify(partly.payload)).toBe(true);
+    expect(JSON.stringify(partly.payload)).toMatch(/2025-02-10.*conversion/);
+  });
+
+  it("tells an unknown financial year from a day inside one, and names an assumed calendar year", async () => {
+    const bought = [history[0]!];
+    const known = (await run(bought)).payload;
+    expect(known.financial_year).toEqual({ from: "2026-01-01", to: "2026-12-31", source: "calendar" });
+    expect(known.note).toContain("calendar year is assumed");
+    load(bought);
+    const tool = setupPoolTool<Awaited<ReturnType<typeof compareCostMethods>>>("lightyear_portfolio_summary", {}, { journals: [{ id: 1, document_number: "ARVE-1", title: "Tulu",
+      effective_date: "2025-10-05", registered: true, postings: [{ type: "D", accounts_id: 1120, amount: 10 }, { type: "C", accounts_id: 8400, amount: 10 }] } as Journal] });
+    const accounts = await tool.api.readonly.getAccounts();
+    accounts.find((a: { id: number }) => a.id === 8400).account_type_est = "Tulud";
+    const { payload } = await tool.run({ file_path: file("2025-01-01", "2026-12-31"), compare_cost_methods: options });
+    expect(payload.financial_year, JSON.stringify(payload)).toBeNull();
+    expect(payload.note).toContain("do not show which financial year");
+    expect(payload.note).not.toContain("is not the last day");
   });
 
   it("suggests no entry at fair value or inside a year, and reverses the sign for the other direction", async () => {

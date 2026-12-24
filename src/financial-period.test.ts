@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { makeJournal, makePosting } from "./__fixtures__/accounting.js";
 import {
   FinancialPeriodError, anniversary, dayAfter, dayBefore, defaultStartFor, earliestStartFor, isMonthEnd, nativeClosePeriods,
-  nativePeriodEvidence, nonCalendarPeriods, resolveFinancialPeriod, shiftMonths,
+  nativePeriodEvidence, nonCalendarPeriods, resolveFinancialPeriod, shiftMonths, unreadableClose,
 } from "./financial-period.js";
 import type { Journal } from "./types/api.js";
 
@@ -139,6 +139,19 @@ describe("non-calendar financial year helpers (B2.1)", () => {
     expect(nativeClosePeriods([close("Majandusaasta lõpetamine (periood: 01.06.2024-30.11.2025)")], accounts)).toHaveLength(1);
     expect(nonCalendarPeriods([close("Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)")], accounts)).toHaveLength(1);
     expect(nativePeriodEvidence([close("Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)")], accounts)).toEqual([]);
+  });
+
+  it("reads other dashes and names a close whose period it cannot read, unless a later close is readable", () => {
+    const native = (id: number, day: string, title: string) => makeJournal(day, [], { id, title, operation_type: "YEAR_CLOSING" });
+    for (const dash of ["-", " \u2013 ", "\u2014", "\u2011", "\u2212"]) {
+      const closed = native(1, "2025-06-30", `Lõpetamine (periood: 01.07.2024${dash}30.06.2025)`);
+      expect(nativeClosePeriods([closed], accounts)).toEqual([{ journal_id: 1, from: "2024-07-01", to: "2025-06-30" }]);
+      expect(unreadableClose([closed], accounts)).toBeUndefined();
+      expect(unreadableClose([closed, native(2, "2024-06-30", "Lõpetamine")], accounts)).toBeUndefined();
+      expect(unreadableClose([closed, native(2, "2026-06-30", "Lõpetamine")], accounts)?.id).toBe(2);
+    }
+    expect(unreadableClose([titled("Tulemus (periood: 2025)")], accounts)?.id).toBe(2);
+    expect(unreadableClose([titled("Tulemus"), dec2024Expense, { ...native(3, "2025-06-30", "Lõpetamine"), registered: false }], accounts)).toBeUndefined();
   });
 
   it("counts e-arveldaja's own YEAR_CLOSING journal whatever its postings, never an accrual with the same title", () => {

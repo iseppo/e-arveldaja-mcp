@@ -1217,6 +1217,9 @@ async function reviewMethodChange(api: ApiContext, basis: CostBasisInput, change
   const start = dayAfter(as_of);
   const year = await resolveFinancialYearContaining(api, start, { fresh });
   if (!year) return refused + `the books do not show which financial year ${start} belongs to. Close the previous financial year with e-arveldaja's annual report first (its closing entries name the period), then repeat the preview.`;
+  const unread = year.unreadable_close;
+  if (unread) return refused + `the period in the title of closing entry ${unread.id} (${unread.effective_date}) cannot be read, so the start of the financial year is not certain. ` +
+    "Check the entry in e-arveldaja: its title must name the period as DD.MM.YYYY-DD.MM.YYYY.";
   const { from, to: end, source } = year.period;
   if (from !== start) return refused + `${as_of} is not the last day of a financial year. The books show the financial year ${from} to ${end}. ` +
     `Continue with ${COST_METHOD_NAMES[change.from]} until it ends.` +
@@ -1230,6 +1233,13 @@ async function reviewMethodChange(api: ApiContext, basis: CostBasisInput, change
       `The new method then applies to every Lightyear account of the company${others.length ? ` (also ${others.join(", ")})` : ""}, so first book all their trades through ${as_of} with the old method.` +
       (source === "calendar" ? " The books name no other financial year, so the calendar year is assumed. Confirm it with the owner." : ""),
   };
+}
+
+/** The change is saved with its first journal, so that journal's outcome decides. */
+function methodChangeStatus({ projection, createdByIndex, executionReport }: TradesRenderInput): CostMethodChangeReview["status"] {
+  const index = projection.commands.findIndex(command => command.method_change);
+  if (createdByIndex?.get(index)?.status === "created") return "recorded";
+  return executionReport?.command_partitions.indeterminate.some(item => item.command_id === lightyearTradeCommandId(index)) ? "indeterminate" : "not_recorded";
 }
 
 function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
@@ -1283,7 +1293,7 @@ function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
     ...(input.register ? { monthly_register: renderMonthlyRegister(input.register, results) } : {}),
     ...(projection.cost_basis && (dryRun || results.every(r =>
       (r.status === "created" || r.status === "recorded") && !("confirmation_blocked" in r && r.confirmation_blocked))) ? { cost_basis: projection.cost_basis } : {}),
-    ...(projection.methodChange ? { method_change: projection.methodChange } : {}),
+    ...(projection.methodChange ? { method_change: { ...projection.methodChange, ...(dryRun ? {} : { status: methodChangeStatus(input) }) } } : {}),
     ...(input.reportingMethod ? { reporting_method: input.reportingMethod } : {}),
     fee_policy: input.reportingMethod === "efs_micro_abridged_cost"
       ? { trade_fee: "capitalized", fx_conversion_fee: "expensed", fx_fee_account: projection.accounts.fee, account: projection.accounts.investment, cost_basis: "fee_inclusive" }
@@ -3453,7 +3463,7 @@ export function registerLightyearTools(
     {
       file_path: z.string().optional().describe("AccountStatement path/base64 input. Provide exactly one of file_path or file_ref."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
-      compare_cost_methods: costComparisonSchema.optional().describe("Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Returns only this comparison and refuses incomplete history."),
+      compare_cost_methods: costComparisonSchema.optional().describe("Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Needs the original file with the dates in its name, not base64. Returns only this comparison and refuses incomplete history."),
     },
     { ...readOnly, openWorldHint: true, title: "Lightyear Portfolio Summary" },
     async ({ file_path, file_ref, compare_cost_methods }) => {

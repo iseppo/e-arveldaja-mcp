@@ -252,7 +252,7 @@ const LIGHTYEAR_EXECUTE_ONLY = ["execution_report", "unconfirmed_journal_ids", "
  * confirmation_blocked only by the execute branch (no projection row carries it), so renderMonthlyRegister
  * cannot copy one in a dry run.
  */
-const LIGHTYEAR_TRADES_EXECUTE_ONLY = [...LIGHTYEAR_EXECUTE_ONLY, "mixed_summary.journal_id", "monthly_summary.journal_id",
+const LIGHTYEAR_TRADES_EXECUTE_ONLY = [...LIGHTYEAR_EXECUTE_ONLY, "mixed_summary.journal_id", "monthly_summary.journal_id", "method_change.status",
   "monthly_register.months[].events[].confirmation_blocked"];
 /**
  * src/workflow-response.ts remapHiddenGranularWorkflowEnvelope adds these only for an action
