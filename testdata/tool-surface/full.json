@@ -2,8 +2,8 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 244100,
-    "descriptionsBytes": 37031,
+    "toolsListBytes": 244092,
+    "descriptionsBytes": 37023,
     "inputSchemasBytes": 170565,
     "largestTool": {
       "name": "process_bank_input",
@@ -6051,7 +6051,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average by ISIN. Without reconciled lots, use capital_gains_file for the FIFO cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD buys can use existing dollars plus a conversion. The USD pool uses average carrying value and ECB rates independently of security lots. Resolve a missing USD opening with book_lightyear_fx_revaluation. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
+      "description": "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average. Without reconciled lots, use capital_gains_file for the FIFO cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD buys can use existing dollars plus a conversion. The USD pool uses average carrying value and ECB rates independently of security lots. Resolve a missing USD opening with book_lightyear_fx_revaluation. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
       "execution": {
         "taskSupport": "forbidden"
       },
