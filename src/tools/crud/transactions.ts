@@ -22,7 +22,7 @@ import {
   TransactionClientChangedError,
 } from "../../api/transactions.api.js";
 import { BookingGuard } from "../../booking-guard.js";
-import { feeDifferingTransferJournals, journalRegistersRowOn } from "../../banking/reconciliation/inter-account-matcher.js";
+import { feeDifferingTransferJournals, journalRegistersRowOn, nearbyTransferJournals } from "../../banking/reconciliation/inter-account-matcher.js";
 import { comparableTransactionAmount } from "../../banking/reconciliation/match-score.js";
 import { snapshotBankTransaction, TransactionMaterialDriftError } from "../../banking/transaction-material-snapshot.js";
 import { isStrictDate } from "../../strict-date.js";
@@ -787,6 +787,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         }
         const existingJournalIds: number[] = [];
         const suspects: DuplicatePostingSuspect[] = [];
+        let nearbyJournalIds: number[] = [];
         try {
           // Inside the try: a failed read degrades this advisory to a warning
           // (the confirm below does its own required transaction read).
@@ -848,19 +849,26 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             }
           }
           // The transfer's other side may be booked at its own amount (a fee was taken on the way).
+          // A journal that carries the fee moves another amount on the target account, so the scan
+          // above misses it: look for this row's own amount on its own account too.
+          const ownAmountCandidates = (registersOwnRow: (journal: Journal) => boolean) => transferRows.flatMap(row =>
+            nearbyTransferJournals(guard.journals, tx, row.related_sub_id!, comparableTransactionAmount(tx), registersOwnRow));
           const feeCandidates = (registersOwnRow: (journal: Journal) => boolean) => transferRows.flatMap(row => feeDifferingTransferJournals(guard.journals, {
             dimensionId: tx.accounts_dimensions_id, targetDim: row.related_sub_id!, amountsEur: [comparableTransactionAmount(tx), row.amount],
             date: tx.date, direction: signedBankTransactionDirection(tx), maxGap: CONFIRM_TRANSACTION_LANE_B_GAP_DAYS,
           }, registersOwnRow));
           // The bank rows are read only when a journal is in question.
-          if (feeCandidates(() => false).length > 0) {
-            feeJournalIds = [...new Set(feeCandidates(journalRegistersRowOn(tx.accounts_dimensions_id, await api.transactions.listAll())))].sort((a, b) => a - b);
+          if (feeCandidates(() => false).length + ownAmountCandidates(() => false).length > 0) {
+            const registersOwnRow = journalRegistersRowOn(tx.accounts_dimensions_id, await api.transactions.listAll());
+            feeJournalIds = [...new Set(feeCandidates(registersOwnRow))].sort((a, b) => a - b);
+            const listed = new Set([...existingJournalIds, ...suspects.map(s => s.journal_id)]);
+            nearbyJournalIds = [...new Set(ownAmountCandidates(registersOwnRow))].filter(id => !listed.has(id));
           }
         } catch {
           incomplete = true;
           interAccountWarnings.push("Inter-account duplicate check unavailable: the transaction or journal snapshot could not be read.");
         }
-        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...(block_on_duplicate === true ? feeJournalIds : [])])];
+        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...nearbyJournalIds, ...(block_on_duplicate === true ? feeJournalIds : [])])];
         if ((block_on_duplicate === true || camt_review_digest) && conflictingJournalIds.length > 0) {
           return toolError({
             error: "Possible duplicate inter-account booking",
@@ -878,6 +886,12 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           interAccountWarnings.push(
             `POSSIBLE duplicate: an inter-account journal between these bank accounts for this amount already exists ` +
             `(journal(s) ${existingJournalIds.join(", ")}, ±1 day). Confirming may book the transfer twice.`,
+          );
+        }
+        if (nearbyJournalIds.length > 0) {
+          interAccountWarnings.push(
+            `POSSIBLE duplicate: journal(s) ${nearbyJournalIds.join(", ")} already move this row's amount on this bank account, with the other bank account opposite, within 7 days. ` +
+            "If this is the same transfer, confirming books it twice.",
           );
         }
         if (feeJournalIds.length > 0) {
@@ -1016,13 +1030,13 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         if (error instanceof CamtReviewRequired) return toolError({
           error: error.message, ...error, ...interAccountExtra,
           ...(interAccountWarnings.length ? { warnings: interAccountWarnings } : {}),
-          ...(repeatedTarget ? { camt_review_digest: undefined, next_action: consolidate } : {}),
           ...(incomplete ? { camt_review_digest: undefined, next_action: "The duplicate scan was incomplete. Check the linked bank accounts, both statements and registration journals before a fresh review." } : {}),
           ...(conflictingJournalIds.length ? {
             camt_review_digest: undefined,
             conflicting_journal_ids: conflictingJournalIds,
             next_action: manualDuplicateAdvice,
           } : {}),
+          ...(repeatedTarget ? { camt_review_digest: undefined, next_action: consolidate } : {}),
         });
         if (error instanceof TransactionMaterialDriftError) return toolError(error);
         // Another writer changed the client after ours: nothing was registered, and the

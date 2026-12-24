@@ -6,6 +6,7 @@ import { normalizeCompanyName, sameCompanyIdentity } from "../../company-name.js
 import { businessDaysApart, toUtcDay, WIDE_PAIR_MAX_BUSINESS_DAYS } from "../../date-utils.js";
 import { DUPLICATE_SCAN_WINDOW_DAYS } from "../../ledger-evidence/windows.js";
 import { toCents } from "../../money-cents.js";
+import { isNonVoidTransaction } from "../../transaction-status.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { REF_NUMBER_MAX_LENGTH } from "../../ref-number.js";
 import { normalizeReference } from "../../tools/inter-account-utils.js";
@@ -517,6 +518,26 @@ export function journalRegistersRowOn(dimensionId: number, transactions: readonl
     transactions.some(tx => tx.id === journal.operations_id && !tx.is_deleted && tx.accounts_dimensions_id === dimensionId);
 }
 
+/** Whether a journal's document number is the bank reference of another live row of the same account: that row's booking. */
+export function journalNamesAnotherRowOf(tx: Transaction, transactions: readonly Transaction[]): (journal: Journal) => boolean {
+  return journal => transactions.some(row => row.id !== tx.id && row.accounts_dimensions_id === tx.accounts_dimensions_id &&
+    isNonVoidTransaction(row) && journalsClaimingTransferReference([row], [journal]).length > 0);
+}
+
+/**
+ * The live registered journals within the duplicate scan's 7 days that already
+ * move this row's own amount on its own account, with the other own account
+ * opposite (at another amount when the journal carries a fee), whatever their
+ * label. `booksOther`: journals known to book another movement. Review only.
+ */
+export function nearbyTransferJournals(
+  journals: readonly Journal[], tx: Transaction, targetDim: number, amountEur: number, booksOther: (journal: Journal) => boolean,
+): number[] {
+  return journals.filter(journal => journal.id != null && !journal.is_deleted && journal.registered === true &&
+    journalMovesTransfer(journal, tx, targetDim, amountEur) &&
+    Math.abs(toUtcDay(journal.effective_date) - toUtcDay(tx.date)) / 86_400_000 <= DUPLICATE_SCAN_WINDOW_DAYS && !booksOther(journal)).map(journal => journal.id!);
+}
+
 /** One side of an own transfer, as {@link feeDifferingTransferJournals} looks for its booking. */
 export interface FeeDifferingTransferQuery {
   dimensionId: number;
@@ -582,7 +603,7 @@ export function feeDifferingJournalReason(
     const [outRow, incRow] = booked > amountEur ? [registered, tx.id] : [tx.id, registered];
     return `journal #${journal.id} registers bank row ${registered}: invalidate_transaction ${registered}, confirm outgoing row ${outRow} with ${inc} to the other bank account and ${fee} to the fee account, then delete incoming row ${incRow}`;
   });
-  return `Journal(s) ${journalIds.map(id => `#${id}`).join(", ")} already move a slightly different amount between ${account} and ${otherAccount} in this direction, so transaction ${tx.id} (${amountEur} EUR) may be the other side of that transfer after a fee was taken on the way. Compare both bank statements. If it is the same transfer, never confirm this row beside that booking. After the owner approves and names the fee account, book it once: ${steps.join("; or ")}. Only if the statements show a separate transfer, confirm it inline after the owner approves.`;
+  return `Journal(s) ${journalIds.map(id => `#${id}`).join(", ")} already move a slightly different amount between ${account} and ${otherAccount} in this direction, so transaction ${tx.id} (${amountEur} EUR) may be the other side of that transfer after a fee was taken on the way. Compare both bank statements. If it is the same transfer, never confirm this row beside that booking. After the owner approves and names the fee account, book it once: ${steps.join("; or ")}. Importing a statement again later may bring a deleted row back for review: then book nothing and delete it again. Only if the statements show a separate transfer, confirm it inline after the owner approves.`;
 }
 
 /** Review-only evidence shared by early conflict reservation, the one-sided

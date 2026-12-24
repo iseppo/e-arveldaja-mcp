@@ -20,7 +20,9 @@ import {
   sourceIbanConflicts,
   feeDifferingJournalReason,
   feeDifferingTransferJournals,
+  journalNamesAnotherRowOf,
   journalRegistersRowOn,
+  nearbyTransferJournals,
   possibleFeePair,
   isCamtCounterpartyIbanOmitted,
   journalEurNetCents,
@@ -283,10 +285,18 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           }
         }
         const registersOwnRow = journalRegistersRowOn(tx.accounts_dimensions_id, allTx);
+        const booksOther = (journal: Journal): boolean => registersOwnRow(journal) ||
+          bookedForAnotherRow().has(`${tx.accounts_dimensions_id}|${journal.id}`);
+        const namesAnotherRow = journalNamesAnotherRowOf(tx, allTx);
+        const nearby = nearbyTransferJournals(allJournals, tx, targetDim, comparableTransactionAmount(tx),
+          journal => booksOther(journal) || namesAnotherRow(journal));
+        if (nearby.length > 0) {
+          return `Journal(s) ${nearby.map(id => `#${id}`).join(", ")} already move ${comparableTransactionAmount(tx)} EUR on this account in this direction, with the other own account opposite, within 7 days, so this transfer may already be booked. Compare both bank statements. If it is, book nothing and delete this row after the owner approves (importing the statement again may bring it back); only a separate transfer is confirmed, after the owner approves.`;
+        }
         const feeJournalIds = feeDifferingTransferJournals(allJournals, {
           dimensionId: tx.accounts_dimensions_id, targetDim, amountsEur: [comparableTransactionAmount(tx)], date: tx.date,
           direction: signedBankTransactionDirection(tx), maxGap: UNCONFIRMED_DUPLICATE_WINDOW_DAYS,
-        }, journal => registersOwnRow(journal) || bookedForAnotherRow().has(`${tx.accounts_dimensions_id}|${journal.id}`));
+        }, booksOther);
         if (feeJournalIds.length > 0) {
           const title = (dim: number) => dimensionToTitle.get(dim) ?? `dim:${dim}`;
           return feeDifferingJournalReason(tx, comparableTransactionAmount(tx), title(tx.accounts_dimensions_id), title(targetDim), feeJournalIds, allJournals);

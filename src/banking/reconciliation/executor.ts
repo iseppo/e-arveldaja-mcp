@@ -92,6 +92,8 @@ import {
   sourceIbanConflicts,
   feeDifferingJournalReason,
   feeDifferingTransferJournals,
+  journalNamesAnotherRowOf,
+  nearbyTransferJournals,
   possibleFeePair,
   hasMirrorPostingEvidence,
   journalMovesTransfer,
@@ -2634,18 +2636,33 @@ export async function runInterAccountMatching(
       continue;
     }
 
+    const booksOther = (journal: Journal): boolean => registersRowOn(journal.id!, [tx.accounts_dimensions_id]) ||
+      bookedForAnotherRowOn(tx.accounts_dimensions_id)(journal);
+    // A journal under another label (e.g. a Wise ID) beyond max_date_gap that
+    // already moves this amount: the wide search above skips labelled journals.
+    const namesAnotherRow = journalNamesAnotherRowOf(tx, listedTx);
+    const labelledJournalIds = nearbyTransferJournals(guard.journals, tx, targetDimension, amountEur, journal =>
+      normalizeReference(journal.document_number) === "" || booksOther(journal) || namesAnotherRow(journal));
     // The other leg may already be booked at its own amount (a fee was taken
     // on the way): booking this one too would count the transfer twice.
     const feeJournalIds = feeDifferingTransferJournals(guard.journals, {
       dimensionId: tx.accounts_dimensions_id, targetDim: targetDimension, amountsEur: [amountEur], date: tx.date,
       direction: signedBankTransactionDirection(tx), maxGap,
-    }, journal => registersRowOn(journal.id!, [tx.accounts_dimensions_id]) || bookedForAnotherRowOn(tx.accounts_dimensions_id)(journal));
-    if (feeJournalIds.length > 0 && !secondTurn.has(tx.id)) {
+    }, booksOther);
+    if (labelledJournalIds.length + feeJournalIds.length > 0 && !secondTurn.has(tx.id)) {
       secondTurn.add(tx.id);
       oneSidedQueue.push(tx);
       continue;
     }
     consumedTxIds.add(tx.id);
+    if (labelledJournalIds.length > 0) {
+      ambiguousRefless.push({
+        transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
+        source_account: sourceTitle, target_account: targetTitle, code: "transfer_leg_outside_date_gap",
+        reason: `${uncoveredReason({ status: "uncovered", kind: "moves_transfer_other_label", journal_ids: labelledJournalIds }, amountEur, sourceTitle, targetTitle)} The journal is dated within ${DUPLICATE_SCAN_WINDOW_DAYS} days of the row. Importing the statement again may bring a deleted row back: then book nothing and delete it again.`,
+      });
+      continue;
+    }
     if (feeJournalIds.length > 0) {
       ambiguousRefless.push({
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,

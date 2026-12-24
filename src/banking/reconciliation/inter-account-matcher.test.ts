@@ -10,7 +10,9 @@ import {
   inferOneSidedTransfer,
   sourceIbanConflicts,
   journalEurNetCents,
+  journalNamesAnotherRowOf,
   journalRegistersRowOn,
+  nearbyTransferJournals,
   unverifiedMarkerTransferClaim,
   type InterAccountMatchLookups,
 } from "./inter-account-matcher.js";
@@ -321,5 +323,37 @@ describe("feeDifferingTransferJournals", () => {
     const row = (dim: number) => [{ id: 7, accounts_dimensions_id: dim, is_deleted: false } as unknown as Transaction];
     expect(find([registration], 97, {}, row(300))).toEqual([]);
     expect(find([registration], 97, {}, row(100))).toEqual([900]);
+  });
+});
+
+describe("nearbyTransferJournals", () => {
+  const row = { id: 8, amount: 97, date: "2026-09-10", accounts_dimensions_id: 300, status: "PROJECT", type: "D",
+    description: "WISE:TRANSFER-1 [source_direction=IN]" } as unknown as Transaction;
+  const journal = (effective_date: string, extra: Record<string, unknown> = {}, inc: "D" | "C" = "D") => ({
+    id: 900, registered: true, effective_date, document_number: null, postings: [
+      { accounts_dimensions_id: 100, type: inc === "D" ? "C" : "D", amount: 100 }, { accounts_dimensions_id: 300, type: inc, amount: 97 },
+      { accounts_dimensions_id: 500, type: "D", amount: 3 },
+    ], ...extra,
+  }) as unknown as Journal;
+  const find = (candidate: Journal, booksOther: (journal: Journal) => boolean = () => false) => nearbyTransferJournals([candidate], row, 100, 97, booksOther);
+
+  it.each([["2026-09-03", [900]], ["2026-09-17", [900]], ["2026-09-02", []], ["2026-09-18", []]])("a fee-carrying journal dated %s", (date, ids) => {
+    expect(find(journal(date))).toEqual(ids);
+  });
+
+  it("leaves out the other direction, drafts, deleted journals and another movement's booking", () => {
+    expect(find(journal(row.date, {}, "C"))).toEqual([]);
+    expect(find(journal(row.date, { registered: false }))).toEqual([]);
+    expect(find(journal(row.date, { is_deleted: true }))).toEqual([]);
+    expect(find(journal(row.date), () => true)).toEqual([]);
+  });
+
+  it("a document number naming another live row of the account is that row's booking", () => {
+    const other = { ...row, id: 9, bank_ref_number: "REF-9" } as Transaction;
+    const labelled = journal(row.date, { document_number: "REF-9" });
+    expect(journalNamesAnotherRowOf(row, [row, other])(labelled)).toBe(true);
+    expect(journalNamesAnotherRowOf(row, [row, { ...other, status: "VOID" }])(labelled)).toBe(false);
+    expect(journalNamesAnotherRowOf(row, [row, { ...other, accounts_dimensions_id: 100 }])(labelled)).toBe(false);
+    expect(journalNamesAnotherRowOf(other, [row, other])(labelled)).toBe(false);
   });
 });

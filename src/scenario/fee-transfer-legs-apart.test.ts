@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createMockToolServer, getRegisteredToolHandler } from "../__fixtures__/accounting-workflow.js";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
-import { addDays, COMPANY, createWorld, FEE_ACCOUNT, FEE_DIMENSION, LHV_A, LHV_B, WISE, wiseId, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
+import { addDays, camtRef, COMPANY, createWorld, FEE_ACCOUNT, FEE_DIMENSION, LHV_A, LHV_B, WISE, wiseId, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { restoreAllowedPathsAfterEach } from "../__fixtures__/bank-transfer-scenarios.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { MovementGolden } from "../__fixtures__/scenario-movements.js";
@@ -184,71 +184,139 @@ describe("a fee-reduced own transfer whose legs arrive apart", { timeout: 60_000
     const feePosting = { accounts_id: FEE_ACCOUNT, accounts_dimensions_id: FEE_DIMENSION, type: "D" as const, amount: 3 };
     const live = (run: ScenarioRun, amount: number) => run.world.ledger.liveTransactions().find(tx => tx.amount === amount)!.id!;
 
-    /** Nothing waits, both statements import again without a new row, and the totals are the statements'. */
-    async function expectSettled(run: ScenarioRun, setup: Setup): Promise<void> {
-      await run.reconcile();
-      expect(run.lastReconDry!.ambiguous_refless).toEqual([]);
+    /**
+     * Imports every statement again. A deleted row may come back, but then no
+     * tool offers or accepts to book it, and the totals stay the statements'.
+     */
+    async function expectSettled(run: ScenarioRun, setup: Setup, totals = [-100, 97]): Promise<void> {
+      expect(booked(run, setup)).toEqual(totals);
       for (const source of [...run.sources]) await run.reimport(source);
-      expect(run.world.ledger.liveTransactions().filter(tx => tx.status === "PROJECT")).toEqual([]);
-      expect(run.importHeld.size).toBe(0);
-      expect(booked(run, setup)).toEqual([-100, 97]);
-      expect(run.violations).toEqual([]);
+      const waiting = run.world.ledger.liveTransactions().filter(tx => tx.status === "PROJECT");
+      const { suggestions } = await call(run, "analyze_unconfirmed_transactions", {});
+      for (const row of waiting) {
+        expect(suggestions!.find(s => s.transaction_id === row.id)!.suggested_action).toMatch(/^(manual_review|likely_duplicate)$/);
+        const other = row.accounts_dimensions_id === setup.from.dimensionId ? setup.to : setup.from;
+        const refused = await call(run, "confirm_transaction", { id: row.id, block_on_duplicate: true, distributions: [
+          { related_table: "accounts", related_id: 1020, related_sub_id: other.dimensionId, amount: row.amount },
+        ] });
+        expect(refused.category).toBe("possible_duplicate_posting");
+      }
+      await run.reconcile();
+      expect(run.lastReconDry!.one_sided).toEqual([]);
+      expect(booked(run, setup)).toEqual(totals);
     }
 
-    it.each(["out", "in"])("bank rows, the %s leg booked first: the outgoing row carries the fee split", async first => {
-      const run = world(LHV);
-      const legs = [leg(LHV, LHV_A, -100), leg(LHV, LHV_B, 97)];
-      if (first === "in") legs.reverse();
-      await bring(run, legs[0]!);
-      await run.reconcile();
-      await bring(run, legs[1]!);
-      const { api } = run.world.ledger;
-      const [outRow, inRow] = [live(run, 100), live(run, 97)];
-      await api.transactions.invalidate(first === "out" ? outRow : inRow);
-      await api.transactions.update(outRow, { clients_id: run.world.ledger.companyClientId } as never);
-      await call(run, "confirm_transaction", { id: outRow, block_on_duplicate: true, distributions: [
-        { related_table: "accounts", related_id: 1020, related_sub_id: LHV_B.dimensionId, amount: 97 }, FEE,
-      ] });
-      await api.transactions.delete(inRow);
-      await expectSettled(run, LHV);
-    });
-
-    it.each([["out", 100], ["in", 97]] as const)("a hand journal from the %s statement is corrected", async (first, amount) => {
-      const run = world(LHV);
-      bookByHand(run, LHV, amount);
-      await bring(run, first === "out" ? leg(LHV, LHV_B, 97) : leg(LHV, LHV_A, -100));
-      await run.reconcile();
-      const { api } = run.world.ledger;
-      const [journal] = await api.journals.listAllWithPostings();
-      await api.journals.invalidate(journal!.id!);
-      await api.journals.update(journal!.id!, { postings: [posting(LHV_A, "C", 100), posting(LHV_B, "D", 97), feePosting] } as never);
-      await api.journals.confirm(journal!.id!);
-      await api.transactions.delete(live(run, first === "out" ? 97 : 100));
-      await expectSettled(run, LHV);
-    });
-
-    it.each([["into Wise", { from: LHV_A, to: WISE }], ["out of Wise", { from: WISE, to: LHV_A }]] as Array<[string, Setup]>)(
-      "a held Wise row %s: one journal labelled with the Wise ID", async (_way, setup) => {
-        for (const gap of [0, 3]) {
-          const run = world(setup);
-          const bankIsOut = setup.from === LHV_A;
-          await bring(run, bankIsOut ? leg(setup, LHV_A, -100) : leg(setup, LHV_A, 97, gap));
-          await run.reconcile();
-          const wiseLeg = bankIsOut ? leg(setup, WISE, 97, gap) : leg(setup, WISE, -100);
-          await bring(run, wiseLeg);
-          const { api } = run.world.ledger;
-          const bankRow = live(run, bankIsOut ? 100 : 97);
-          await api.transactions.invalidate(bankRow);
-          run.world.ledger.seedManualJournal({ date: DAY, document_number: wiseId(wiseLeg), postings: [
-            posting(setup.from, "C", 100), posting(setup.to, "D", 97), feePosting,
-          ] });
-          api.journals.invalidateListCache();
-          await api.transactions.delete(bankRow);
-          await run.reimport(run.sources.at(-1)!);
-          expect(run.importHeld.size).toBe(0);
-          expect(booked(run, setup)).toEqual([-100, 97]);
-        }
+    describe.each([0, 1, 2, 3, 6])("legs %i days apart", gap => {
+      it.each(["out", "in"])("bank rows, the %s leg booked first: the outgoing row carries the fee split", async first => {
+        const run = world(LHV);
+        const legs = [leg(LHV, LHV_A, -100), leg(LHV, LHV_B, 97, gap)];
+        if (first === "in") legs.reverse();
+        await bring(run, legs[0]!);
+        await run.reconcile();
+        await bring(run, legs[1]!);
+        const { api } = run.world.ledger;
+        const [outRow, inRow] = [live(run, 100), live(run, 97)];
+        await api.transactions.invalidate(first === "out" ? outRow : inRow);
+        await api.transactions.update(outRow, { clients_id: run.world.ledger.companyClientId } as never);
+        await call(run, "confirm_transaction", { id: outRow, block_on_duplicate: true, distributions: [
+          { related_table: "accounts", related_id: 1020, related_sub_id: LHV_B.dimensionId, amount: 97 }, FEE,
+        ] });
+        await api.transactions.delete(inRow);
+        await expectSettled(run, LHV);
       });
+
+      it.each([["out", 100], ["in", 97]] as const)("a hand journal from the %s statement is corrected", async (first, amount) => {
+        const run = world(LHV);
+        bookByHand(run, LHV, amount, first === "out" ? DAY : addDays(DAY, gap));
+        await bring(run, leg(LHV, LHV_A, -100));
+        await bring(run, leg(LHV, LHV_B, 97, gap));
+        await run.reconcile();
+        const { api } = run.world.ledger;
+        const [journal] = await api.journals.listAllWithPostings();
+        await api.journals.invalidate(journal!.id!);
+        await api.journals.update(journal!.id!, { postings: [posting(LHV_A, "C", 100), posting(LHV_B, "D", 97), feePosting] } as never);
+        await api.journals.confirm(journal!.id!);
+        for (const row of run.world.ledger.liveTransactions()) await api.transactions.delete(row.id!);
+        await expectSettled(run, LHV);
+      });
+
+      const WISE_WAYS = [["into Wise", { from: LHV_A, to: WISE }], ["out of Wise", { from: WISE, to: LHV_A }]] as Array<[string, Setup]>;
+      it.each(WISE_WAYS)("a held Wise row %s: one journal labelled with the Wise ID", async (_way, setup) => {
+        const run = world(setup);
+        const legs = [leg(setup, setup.from, -100), leg(setup, setup.to, 97, gap)];
+        const [bankLeg, wiseLeg] = setup.from === WISE ? [legs[1]!, legs[0]!] : [legs[0]!, legs[1]!];
+        await bring(run, bankLeg);
+        await run.reconcile();
+        await bring(run, wiseLeg);
+        const { api } = run.world.ledger;
+        const bankRow = live(run, Math.abs(bankLeg.amount));
+        await api.transactions.invalidate(bankRow);
+        run.world.ledger.seedManualJournal({ date: wiseLeg.date, document_number: wiseId(wiseLeg), postings: [
+          posting(setup.from, "C", 100), posting(setup.to, "D", 97), feePosting,
+        ] });
+        api.journals.invalidateListCache();
+        await api.transactions.delete(bankRow);
+        await expectSettled(run, setup);
+      });
+
+      it.each(WISE_WAYS)("a transfer %s without a fee, one journal labelled with the Wise ID", async (_way, setup) => {
+        const run = world(setup);
+        const legs = [leg(setup, setup.from, -100), leg(setup, setup.to, 100, gap)];
+        const [bankLeg, wiseLeg] = setup.from === WISE ? [legs[1]!, legs[0]!] : [legs[0]!, legs[1]!];
+        run.world.ledger.seedManualJournal({ date: wiseLeg.date, document_number: wiseId(wiseLeg), postings: [
+          posting(setup.from, "C", 100), posting(setup.to, "D", 100),
+        ] });
+        await bring(run, bankLeg);
+        await expectSettled(run, setup, [-100, 100]);
+      });
+    });
+  });
+
+  describe("ordinary repeated transfers with labelled journals stay automatic", () => {
+    const labelled = (run: ScenarioRun, label: string, date: string) => {
+      run.world.ledger.seedManualJournal({ date, document_number: label, postings: [
+        { accounts_id: 1020, accounts_dimensions_id: LHV_A.dimensionId, type: "C", amount: 100 },
+        { accounts_id: 1020, accounts_dimensions_id: LHV_B.dimensionId, type: "D", amount: 100 },
+      ] });
+      run.world.ledger.api.journals.invalidateListCache();
+    };
+
+    it.each([3, 6])("when the earlier journal carries the reference of an earlier row, %i days before", async days => {
+      const run = world(LHV);
+      const earlier = leg(LHV, LHV_B, 100);
+      await bring(run, earlier, leg(LHV, LHV_B, 100, days));
+      labelled(run, camtRef(earlier), DAY);
+      await run.reconcile();
+      expect(run.lastReconDry!.ambiguous_refless).toEqual([]);
+      expectBooked(run, LHV, [-200, 200]);
+    });
+
+    it.each([3, 6])("when both legs of the new transfer are there, %i days after a journal with another label", async days => {
+      const run = world(LHV);
+      await bring(run, leg(LHV, LHV_A, -100, days));
+      await bring(run, leg(LHV, LHV_B, 100, days));
+      labelled(run, "ULEKANNE-1", DAY);
+      await run.reconcile();
+      expect(run.lastReconDry!.ambiguous_refless).toEqual([]);
+      expectBooked(run, LHV, [-200, 200]);
+    });
+
+    it("when the journal is more than a week away", async () => {
+      const run = world(LHV);
+      await bring(run, leg(LHV, LHV_B, 100, 8));
+      labelled(run, "ULEKANNE-1", DAY);
+      await run.reconcile();
+      expectBooked(run, LHV, [-200, 200]);
+    });
+
+    it("but one new leg alone, within a week of a journal nobody accounts for, waits", async () => {
+      const run = world(LHV);
+      await bring(run, leg(LHV, LHV_B, 100, 6));
+      labelled(run, "ULEKANNE-1", DAY);
+      await run.reconcile();
+      expect(reflessCodes(run)).toEqual(["transfer_leg_outside_date_gap"]);
+      expectBooked(run, LHV, [-100, 100]);
+    });
   });
 
   describe("a waiting row of the journal's amount releases only the journal it is the other leg of", () => {

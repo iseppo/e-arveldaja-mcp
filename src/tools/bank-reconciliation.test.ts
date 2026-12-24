@@ -147,7 +147,7 @@ function setupInterAccountTool(options: {
         const tx = rows.find((row: any) => row.id === id)!;
         confirmed.set(id, distributions.map(row => ({accounts_id:row.related_id, accounts_dimensions_id:row.related_sub_id, amount:row.amount, base_amount:row.amount, cl_currencies_id:"EUR"})));
         const incoming = /(?:dir|d)=CRDT/.test(String(tx.description));
-        actualJournals.push({id:900000+id,operation_type:"TRANSACTION",operations_id:id,registered:true,is_deleted:false,postings:[
+        actualJournals.push({id:900000+id,operation_type:"TRANSACTION",operations_id:id,registered:true,is_deleted:false,effective_date:tx.date,postings:[
           {accounts_id:tx.accounts_id,accounts_dimensions_id:tx.accounts_dimensions_id,type:incoming?"D":"C",amount:distributions[0]!.amount},
           {accounts_id:distributions[0]!.related_id,accounts_dimensions_id:distributions[0]!.related_sub_id,type:incoming?"C":"D",amount:distributions[0]!.amount},
         ]});

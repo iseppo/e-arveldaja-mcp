@@ -4300,6 +4300,7 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     return getCrudToolHarness("confirm_transaction", {
       transactions: {
         get: vi.fn().mockResolvedValue({ id: 31, clients_id: 5, type: "C", amount: 500, date: "2026-03-21", accounts_dimensions_id: 100, ...txOverrides }),
+        listAll: vi.fn().mockResolvedValue([]),
         update: vi.fn().mockResolvedValue({}),
         confirm: vi.fn().mockResolvedValue({ code: 200, messages: [] }),
       },
@@ -4392,7 +4393,6 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
       { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount }, { accounts_id: 1020, accounts_dimensions_id: 200, type: "D", amount },
     ] });
     const { api, call, patch } = camtHarness();
-    Object.assign(api.transactions, { listAll: vi.fn().mockResolvedValue([]) });
     api.journals.listAllWithPostings.mockResolvedValue([transfer(9, 490)]);
     const first = await call() as { camt_review_digest?: string; warnings?: string[]; fee_differing_journal_ids?: number[] };
     expect(first.fee_differing_journal_ids).toEqual([9]);
