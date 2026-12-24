@@ -19,7 +19,7 @@ describe("static workflow availability", () => {
     ["vat-registration-threshold", "check_vat_registration_threshold"],
   ])("gates unavailable %s before the business flow", (slug, tool) => {
     expect(promptToolAvailability({ toolProfile: "guided" })(tool!)).toBe(false);
-    const command = generatedClaudeCommandText(slug!, "BUSINESS FLOW");
+    const command = generatedClaudeCommandText(slug!, "BUSINESS FLOW", []);
     expect(command).toContain(`at least one of these tools is advertised: \`${tool}\``);
     expect(command).toContain("If none is advertised, stop this workflow");
     expect(command).toContain("Never call a missing tool to probe capability");
@@ -49,7 +49,7 @@ describe("static workflow availability", () => {
     for (const slug of ["lightyear-booking", "vat-registration-threshold"]) {
       const definition = PROMPT_REGISTRY.find(entry => entry.slug === slug)!;
       expect(definition.requiredTools.some(hasTool)).toBe(false);
-      expect(generatedClaudeCommandText(slug, "body")).toContain("If none is advertised, stop this workflow");
+      expect(generatedClaudeCommandText(slug, "body", [])).toContain("If none is advertised, stop this workflow");
     }
   });
 

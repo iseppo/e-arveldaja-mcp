@@ -192,6 +192,28 @@ describe("ECB reference rates", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("returns an earlier rate over an unexplained gap, but never remembers or reuses it as final", async () => {
+    const gap = csv([["2026-03-10", "1.10"], ["2026-03-12", "1.20"]]);
+    const fetch = fakeFetch(response(gap), response(csv([["2026-03-10", "1.10"], ["2026-03-11", "1.25"], ["2026-03-12", "1.20"]])));
+    const shared = deps(fetch);
+    const first = await resolveEcbRate("USD", "2026-03-11", shared);
+    expect(first.ok && first.rate).toMatchObject({ rate: "1.10", rate_date: "2026-03-10" });
+    const second = await resolveEcbRate("USD", "2026-03-11", shared);
+    expect(second.ok && second.rate).toMatchObject({ rate: "1.25", rate_date: "2026-03-11" });
+    // An entry that is already in the cache is not trusted either.
+    if (first.ok) shared.cache.set("USD:2026-03-11", { record: first.rate });
+    fetch.mockResolvedValueOnce(response(csv([["2026-03-11", "1.26"], ["2026-03-12", "1.20"]])));
+    const third = await resolveEcbRate("USD", "2026-03-11", shared);
+    expect(third.ok && third.rate.rate).toBe("1.26");
+  });
+
+  it("remembers a rate carried over a weekend or a TARGET closing day", async () => {
+    const fetch = fakeFetch(response(csv([["2026-04-02", "1.10"], ["2026-04-07", "1.20"]])));
+    const shared = deps(fetch);
+    for (let i = 0; i < 2; i++) await resolveEcbRate("USD", "2026-04-06", shared);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("a corrected previous-day observation replaces the provisional one and is then cached final", async () => {
     const fetch = fakeFetch(
       response(csv([["2026-10-29", "1.1172"]])),

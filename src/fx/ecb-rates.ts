@@ -1,6 +1,7 @@
 import { parseCSV } from "../csv.js";
 import { todayInTallinn } from "../local-date.js";
 import { isStrictDate } from "../strict-date.js";
+import { isRateDayFor } from "./target-days.js";
 
 /**
  * ECB euro foreign-exchange reference rates (Lightyear FX, plan WP-C C1).
@@ -221,6 +222,10 @@ function rememberFinal(cache: Map<string, CachedResolution>, key: string, record
   }
 }
 
+/** A later rate is out, and no publication day lies between the rate and the day asked for. */
+const isFinalRate = (record: EcbRateRecord, observations: readonly EcbObservation[]): boolean =>
+  isRateDayFor(record.rate_date, record.requested_date) && observations.some(observation => observation.date > record.rate_date);
+
 /** The rate for `date` among fetched observations: that day's, else the latest within the lookback. */
 function selectObservation(
   currency: string, date: string, fetched: { observations: readonly EcbObservation[]; url: string }, deps: EcbRateDeps,
@@ -244,7 +249,9 @@ function selectObservation(
  * The ECB reference rate for `date`. An observation is cached (as final) only
  * when the same response also holds a later day's observation: the ECB may
  * correct a rate until the next business day's rate is published, so a
- * provisional rate is refetched on the next resolve.
+ * provisional rate is refetched on the next resolve. An earlier day's rate is
+ * final only over weekends and TARGET closing days: on a publication day the
+ * day's own rate is missing from the answer and may still appear.
  */
 export async function resolveEcbRate(currency: string, date: string, deps: EcbRateDeps = {}): Promise<FxOutcome> {
   return (await resolveEcbRateTracked(currency, date, deps, false)).outcome;
@@ -272,7 +279,7 @@ async function resolveEcbRateTracked(
   const cache = deps.cache ?? moduleCache;
   const key = fxOutcomeKey(normalized, date);
   const hit = cache.get(key);
-  if (hit) return outcome({ ok: true, rate: hit.record });
+  if (hit && isRateDayFor(hit.record.rate_date, date)) return outcome({ ok: true, rate: hit.record });
   if (unreachable) return outcome({ ok: false, code: "ecb_rate_unavailable" }, true);
 
   const start = addDays(date, -ECB_LOOKBACK_DAYS);
@@ -282,7 +289,7 @@ async function resolveEcbRateTracked(
   if (!fetched.ok) return outcome({ ok: false, code: fetched.code }, fetched.unreachable === true);
   const record = selectObservation(normalized, date, fetched, deps);
   if (!record) return outcome({ ok: false, code: "ecb_rate_unavailable" });
-  if (fetched.observations.some(observation => observation.date > record.rate_date)) rememberFinal(cache, key, record);
+  if (isFinalRate(record, fetched.observations)) rememberFinal(cache, key, record);
   return outcome({ ok: true, rate: record });
 }
 
@@ -313,7 +320,7 @@ export async function resolveFrozenFxRange(currency: string, dates: Iterable<str
     const key = fxOutcomeKey(currency, date);
     if (date >= today) { outcomes[key] = { ok: false, code: "ecb_rate_not_final" }; continue; }
     const hit = cache.get(key);
-    if (hit) { outcomes[key] = { ok: true, rate: hit.record }; continue; }
+    if (hit && isRateDayFor(hit.record.rate_date, date)) { outcomes[key] = { ok: true, rate: hit.record }; continue; }
     if (!window || date > window.through) {
       const start = addDays(date, -ECB_LOOKBACK_DAYS);
       const end = addDays(start, ECB_MAX_WINDOW_DAYS);
@@ -324,7 +331,7 @@ export async function resolveFrozenFxRange(currency: string, dates: Iterable<str
     }
     const { fetched } = window;
     const rate = fetched.ok ? selectObservation(currency, date, fetched, deps) : undefined;
-    if (rate && fetched.ok && fetched.observations.some(observation => observation.date > rate.rate_date)) rememberFinal(cache, key, rate);
+    if (rate && fetched.ok && isFinalRate(rate, fetched.observations)) rememberFinal(cache, key, rate);
     outcomes[key] = rate ? { ok: true, rate } : { ok: false, code: fetched.ok ? "ecb_rate_unavailable" : fetched.code };
   }
   return outcomes;

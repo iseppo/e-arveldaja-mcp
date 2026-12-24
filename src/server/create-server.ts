@@ -487,12 +487,13 @@ export async function createMcpServer(
 
   function wrapToolHandler<T extends (...args: any[]) => any>(toolName: string, isReadOnly: boolean, guardConnection: boolean, handler: T): T {
     // The audit-label lookup sends a hidden GET /invoice_info. Tools that never
-    // call the API — get_server_status and the catalog's setup/connection
-    // groups (list_connections, switch_connection, clear_cache, credential
-    // tools) — must not send one.
+    // call the API — get_server_status, check_foreign_tax_credit and the
+    // catalog's setup/connection groups (list_connections, switch_connection,
+    // clear_cache, credential tools) — must not send one.
     const feature = TOOL_CATALOG.find((entry) => entry.name === toolName)?.feature;
     const resolvesAuditLabel = !setupMode
       && toolName !== "get_server_status"
+      && toolName !== "check_foreign_tax_credit"
       && feature !== "setup"
       && feature !== "connection";
     // Credential and connection tools never write company data: the switch stop does not apply.

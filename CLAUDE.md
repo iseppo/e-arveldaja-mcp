@@ -1,7 +1,7 @@
 # e-arveldaja MCP Server
 
 TypeScript MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API.
-132 tools by default on the `standard` profile; opt-in `guided` / `guided-sales` expose 19 / 20 tools, and `full` exposes all 151. The prompt registry holds 17 workflow prompts (guided profiles register fewer — a prompt whose required tools are all absent is not registered) and there are 15 resources across 12 modules. Supports multiple companies/accounts.
+133 tools by default on the `standard` profile; opt-in `guided` / `guided-sales` expose 19 / 20 tools, and `full` exposes all 152. The prompt registry holds 17 workflow prompts (guided profiles register fewer — a prompt whose required tools are all absent is not registered) and there are 15 resources across 12 modules. Supports multiple companies/accounts.
 
 ## Quick Start
 
@@ -349,9 +349,9 @@ without changing the default:
 
 - **`EARVELDAJA_DISABLE_TAX_TOOLS=1`** — do not register the Estonian tax
   helpers (`check_vat_registration_threshold`, `prepare_dividend_package`,
-  `create_owner_expense_reimbursement`, `check_tax_free_limits`, `limited_vat`) and the
+  `create_owner_expense_reimbursement`, `check_tax_free_limits`, `limited_vat`, `check_foreign_tax_credit`) and the
   VAT-threshold prompt. The statutory tax-rules advisory layer used by
-  `suggest_booking` is unaffected — only these five tools are unregistered.
+  `suggest_booking` is unaffected — only these six tools are unregistered.
   Use when the deployment never runs VAT-threshold/dividend/reimbursement/
   tax-free-limit workflows. Saves ≈1.5k tokens.
 - **`EARVELDAJA_DISABLE_REFERENCE_ADMIN=1`** — do not register the reference-data
@@ -380,10 +380,10 @@ without changing the default:
   `DISABLE_SALES` deployment usually sets this too — but the flags are
   independent. Saves ≈1.3k tokens (7 tools).
 
-Standard exposes 132 tools including `run_accounting_report`. The legacy custom profile starts at 131 without this report tool and drops to 124 with `DISABLE_LIGHTYEAR`.
+Standard exposes 133 tools including `run_accounting_report`. The legacy custom profile starts at 132 without this report tool and drops to 125 with `DISABLE_LIGHTYEAR`.
 `EXPOSE_GRANULAR_TOOLS` adds the 10 granular tools, `EXPOSE_SETUP_TOOLS` the 3
-credential tools; enabling both (with `full`'s `get_workflow_page`) raises it to the full 151. The five opt-out
-group flags trim the default further — `DISABLE_TAX_TOOLS` (−5),
+credential tools; enabling both (with `full`'s `get_workflow_page`) raises it to the full 152. The five opt-out
+group flags trim the default further — `DISABLE_TAX_TOOLS` (−6),
 `DISABLE_REFERENCE_ADMIN` (−9), `DISABLE_ANNUAL_REPORT` (−4), `DISABLE_SALES`
 (−13), `DISABLE_PRODUCTS` (−7) — so a lean purchase-side-only deployment with
 every disable flag set (incl. Lightyear) lands at 86 tools. (The former
@@ -896,7 +896,8 @@ Journal postings (`src/api/journal-postings-cache.ts`): the `/journals` list omi
 published string). Rule: the observation dated on the requested day, else the most recent
 earlier one within 7 calendar days (weekends, TARGET holidays); today or later (Europe/Tallinn)
 is `ecb_rate_not_final`; no observation / network / HTTP error is `ecb_rate_unavailable`; a
-malformed answer is `ecb_response_invalid`. A rate is cached as final only when the same
+malformed answer is `ecb_response_invalid`. A rate is cached as final only when it is the day's own rate or the
+last one before closing days (`isRateDayFor`; a cached entry that is neither is refetched), and the same
 response holds a later day's observation (the ECB may correct a rate until the next one is
 published); otherwise the next resolve refetches. The cache is public data and survives
 `switch_connection`. Dry runs freeze every outcome they used — successes and failures — in the
@@ -1117,6 +1118,7 @@ add a new import-origin field to `EXTERNAL_TEXT_POLICY`.
 - **Year-end preview approval**: `prepare_year_end_close` returns a connection-scoped single-use `plan_handle` binding year, `period_start`/`period_end`, reserve options, `allow_additional_transfer`, `annual_report_outside_e_arveldaja` and the proposed journals (including resolved subaccounts). `execute_year_end_close` requires that handle and `confirm=true`; a fresh analysis must match or return `plan_drift` before writing. A failed or partial execution needs a new preview, which detects existing drafts. Reserve targets must be active `Omakapital` accounts independently identified as reserves and distinct from 9000/2970/2960 roles.
 - **Verified EUR reporting amounts**: `verifiedPostingEurAmount` uses posting currency or inherited journal currency and the existing `eurGross` resolver. A foreign posting without finite `base_amount` holds financial calculations and existing-close comparisons as `posting_eur_amount_unverified`; EUR or absent currency can use `amount`. API types make `base_amount` optional and do not guarantee valuation.
 - **Historical purchase VAT**: a purchase dated before full registration's `effective_from` holds as `purchase_vat_historical_review_required`; present-day full status never automatically authorizes its deduction. After owner review, granular purchase create/confirm and totals-correction preview accept `pre_registration_vat_deduction_approved:false` for the existing non-deductible route or `true` only for a statutory exception. Correction preview and confirmation check the fresh invoice date and require the same reviewed decision. Automated document paths hold before applying input-VAT defaults; correct deductible rows before non-deductible confirmation.
+- **Foreign tax credit (TSD lisa 7 part Ib)**: `check_foreign_tax_credit` (`src/tools/foreign-tax-credit.ts`, pure core `src/foreign-tax-credit.ts`, law texts `src/estonian-tax-rules-foreign-credit.ts`) is read-only and works on neutral income rows, from the Lightyear CSV or `rows`. Payer country, name, registry code, holding, maximum rate and proof come only from `payer_facts`; a missing one makes the row `not_ready`, never a guess. 7150 = lowest of tax, gross × `max_rate_percent`, gross × Estonian rate (22% of GROSS, not 22/78). Every row is valued at the ECB rate of the day received, also one Lightyear converted; gross and tax are converted directly from the original decimals and rounded once, not with the booking helpers' net + tax, and an earlier rate day must pass `isRateDayFor` (`src/fx/target-days.ts`). A Dividend row with zero tax is listed apart (ADR tax is taken before the broker) and gets amounts only from `certificate_amounts`. Those replace anything only with an accepted, conflict-free per-payment certificate. Repeated references and a key that is one payment's reference and another's ISIN are refused; look-alike payments (same day, currency and cents, any kind, source or certificate figures; only two different ISINs with valid check digits, `src/isin.ts`, prove separate payments) are held as `possible_duplicate` until listed in `separate_payments`. The tool is exempt from the hidden audit-label and identity lookups in `create-server.ts`: it sends no RIK request. `prepare_dividend_package` always carries one general sentence about unused credit: withheld tax and fees can share account 8610, so the books give no reliable sign
 - **Dividend statutory prerequisites** are echoed as `compliance_notes` on every path: ÄS § 157 lg 1 requires an APPROVED annual report + profit-distribution decision (attach the decision via `attach_document`), ÄS § 157 lg 3 uses the last approved report for the statutory floor, and the CIT is declared on TSD annex 7 by the 10th of the month after payout (TuMS § 54). The gross ledger test is an additional prudential check. Confirm the capitalised development costs and unpaid founding contributions restrictions separately.
 - **Capital gains (company)**: securities gains are ordinary income in the P&L (Lightyear sells: gain balancing to 8330/8335); there is no tax at realisation — Estonian CIT is deferred until profit is distributed (dividend / TuMS § 50)
 - **Third-party payer / receipt client alignment**: e-arveldaja copies a registration journal's `clients_id` from the bank transaction (payer), not from the linked invoice, and postings carry no client — so a payer that differs from the invoice client books the receivable credit into the wrong client sub-ledger (verified live 2026-09). `TransactionsApi.confirm` refuses such a confirm (`linked_invoice_client_mismatch`) unless `reassignClientToInvoice` (tool param `reassign_client_to_invoice`, an explicit approval) is set; a distribution linking invoices of several clients is always refused (`linked_invoice_clients_ambiguous`, no reassignment can fix one journal/one client — split the payment); the registration journal is located by `operation_type = "TRANSACTION"` + `operations_id = tx id` (the register call returns no journal id) and checked after every invoice-linked confirm (`src/banking/receipt-ledger-check.ts`); exact-match reconciliation routes these to `third_party_payer_reviews`; `run_accounting_report` `receipt_client_alignment` audits existing books. Repair is invalidate → reassign → re-confirm; a one-journal reclassification between two clients is not expressible.
@@ -1185,5 +1187,5 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const transport = new StdioClientTransport({ command: "node", args: ["dist/index.js"] });
 const client = new Client({ name: "test", version: "1.0.0" });
 await client.connect(transport);
-const { tools } = await client.listTools(); // 132 tools (standard profile)
+const { tools } = await client.listTools(); // 133 tools (standard profile)
 ```

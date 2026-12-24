@@ -899,6 +899,7 @@ describe("prepare_dividend_package", () => {
     expect(previewNotes.join(" ")).toContain("§ 520¹ lg 3");
     expect(previewNotes.some(n => n.includes("attach_document"))).toBe(true);
     expect(previewNotes.some(n => n.includes("TSD lisal 7"))).toBe(true);
+    expect(previewNotes.join(" ")).toMatch(/osas Ib on kasutamata välisriigi tulumaksu.*§ 54 lg 5.*maks seda ei arvesta/);
 
     const executed = parseResult(await cb({
       net_dividend: 100,

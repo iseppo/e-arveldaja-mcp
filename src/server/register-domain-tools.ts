@@ -12,6 +12,7 @@ import { registerBankReconciliationTools } from "../tools/bank-reconciliation.js
 import { registerFinancialStatementTools } from "../tools/financial-statements.js";
 import { registerAgingTools } from "../tools/aging-analysis.js";
 import { registerRecurringInvoiceTools } from "../tools/recurring-invoices.js";
+import { registerForeignTaxCreditTool } from "../tools/foreign-tax-credit.js";
 import { registerEstonianTaxTools } from "../tools/estonian-tax.js";
 import { registerLimitedVatTool } from "../tools/limited-vat.js";
 import { registerAnnualReportTools } from "../tools/annual-report.js";
@@ -78,6 +79,7 @@ export function registerDomainTools(ctx: RegisterDomainToolsContext): void {
   if (toolExposure.enableSales) registerRecurringInvoiceTools(publicServer, api, runtimeSafetyContext);
   if (toolExposure.enableTaxTools) registerEstonianTaxTools(publicServer, api, runtimeSafetyContext);
   if (toolExposure.enableTaxTools) registerLimitedVatTool(publicServer, api, runtimeSafetyContext);
+  if (toolExposure.enableTaxTools) registerForeignTaxCreditTool(publicServer, runtimeSafetyContext);
   if (toolExposure.enableAnnualReport) registerAnnualReportTools(publicServer, api, runtimeSafetyContext);
   registerDocumentAuditTools(publicServer, api);
   registerReceiptInboxTools(publicServer, api, runtimeSafetyContext, toolExposure);
