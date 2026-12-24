@@ -18,7 +18,7 @@ import { isStrictDate } from "../strict-date.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import { statementDay } from "./conversion-reservations.js";
 import type { MonthlySummary } from "./monthly-buys.js";
-import { CostBasisError, type CostMethodChangeReview, type CostBasisLedger, type CostBasisSummary, type OrderCostBasis } from "./cost-basis.js";
+import { AVERAGE_COST_TITLE, CostBasisError, type CostMethod, type CostMethodChangeReview, type CostBasisLedger, type CostBasisSummary, type OrderCostBasis } from "./cost-basis.js";
 
 /**
  * Match sell trades to capital gains entries by date + ticker + quantity + proceeds.
@@ -130,7 +130,7 @@ export function matchSellsToCapitalGains(
       consumedGains.add(identity[0]!);
     } else if (identity.length > 1 || owners > 1) {
       warn(sell,
-        `Ambiguous FIFO match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}): ` +
+        `Ambiguous gains report match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}): ` +
         (identity.length > 1
           ? `${identity.length} gains rows match date and time+ticker+qty. `
           : `another sell of that day, ticker and quantity could claim its gains row. `) +
@@ -139,7 +139,7 @@ export function matchSellsToCapitalGains(
     } else if (gains.some(gain => gain.date.trim() === sell.datetime.trim() && gain.ticker === sell.ticker &&
       Math.abs(gain.quantity - sell.quantity) < 0.000001 && conflictingIsin(gain, sell))) {
       warn(sell,
-        `FIFO candidate for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}) names another ISIN. ` +
+        `Gains report candidate for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}) names another ISIN. ` +
         `Skipping — verify cost basis manually and book the journal by hand.`
       );
     }
@@ -202,13 +202,13 @@ export function matchSellsToCapitalGains(
     const eligibleMatches = [...exactMatches, ...tolerantMatches];
 
     if (eligibleMatches.length === 1 && ownersByGain[eligibleMatches[0]!]!.count !== 1) {
-      warn(sell, `Ambiguous FIFO match for sell ${sell.reference}: another sale could claim the same cost basis. Review manually.`);
+      warn(sell, `Ambiguous gains report match for sell ${sell.reference}: another sale could claim the same cost basis. Review manually.`);
     } else if (eligibleMatches.length === 1) {
       const idx = eligibleMatches[0]!;
       const gain = gains[idx]!;
       if (tolerantMatches.length === 1) {
         warn(sell,
-          `Inexact FIFO match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}): ` +
+          `Inexact gains report match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}): ` +
           `proceeds differ (sell ${roundMoney(consideration)} EUR vs gains ${gain.proceeds_eur} EUR, likely FX rounding). ` +
           `Using date+ticker+qty match; verify cost basis.`
         );
@@ -217,7 +217,7 @@ export function matchSellsToCapitalGains(
       consumedGains.add(idx);
     } else if (eligibleMatches.length > 1) {
       warn(sell,
-        `Ambiguous FIFO match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}): ` +
+        `Ambiguous gains report match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}): ` +
         `${eligibleMatches.length} gains rows match date+ticker+qty within proceeds tolerance. ` +
         `Skipping — verify cost basis manually and book the journal by hand.`
       );
@@ -226,9 +226,9 @@ export function matchSellsToCapitalGains(
       // Decided after every stronger match has claimed its row (see below).
       outsideTolerance.push({ sell, consideration });
     } else if (timeConflict) {
-      warn(sell, `FIFO execution time differs for sell ${sell.reference} at ${sell.datetime}. Check the statement and capital gains file.`);
+      warn(sell, `Gains report execution time differs for sell ${sell.reference} at ${sell.datetime}. Check the statement and capital gains file.`);
     } else if (isinConflict) {
-      warn(sell, `FIFO candidate for sell ${sell.reference} names another ISIN. Review the security and cost basis manually.`);
+      warn(sell, `Gains report candidate for sell ${sell.reference} names another ISIN. Review the security and cost basis manually.`);
     }
   }
 
@@ -247,7 +247,7 @@ export function matchSellsToCapitalGains(
     if (idx !== null && withinProceedsTolerance(consideration, gains[idx]!.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND)) {
       const gain = gains[idx]!;
       warn(sell,
-        `FIFO match by exact identity for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}): ` +
+        `Gains report match by exact identity for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}): ` +
         `proceeds differ beyond rounding (sell ${roundMoney(consideration)} EUR vs gains ${roundMoney(gain.proceeds_eur)} EUR — ` +
         `Lightyear's gains rate vs the conversion's dealt rate). Cost basis taken from that row; the gain uses the EUR received.`
       );
@@ -256,7 +256,7 @@ export function matchSellsToCapitalGains(
       continue;
     }
     warn(sell,
-      `FIFO candidates for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}, ` +
+      `Gains report candidates for sell ${sell.reference} (${sell.ticker} x${sell.quantity} on ${sell.date}, ` +
       `sell proceeds ${roundMoney(consideration)} EUR) are outside proceeds tolerance. ` +
       `Skipping — manual review is required before booking.`
     );
@@ -309,6 +309,8 @@ export interface TradeCommand {
   conversion_reference?: string;
   position_checkpoint?: import("./cost-basis.js").PositionCheckpoint;
   method_change?: import("./cost-basis.js").MethodChange;
+  gains_method?: CostMethod;
+  earlier_gains_method?: import("./cost-basis.js").EarlierGainsMethod;
   prior_orders_sha256?: string;
   mixed?: import("./monthly-mixed.js").MixedMonth;
   cost_basis?: OrderCostBasis;
@@ -358,6 +360,8 @@ export interface TradesProjection {
 }
 
 interface TradesProjectionParams {
+  /** Cost method of the broker gains report the sales use. */
+  gains_method?: CostMethod;
   ledger?: CostBasisLedger;
   reporting_method?: MonthlySummary["reporting_method"];
   trades: InvestmentTrade[];
@@ -831,7 +835,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         planned.push({ kind: "result", row: {
           reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
           eur_amount: trade.eur_amount, status: "skipped",
-          skip_reason: "Conflicting or ambiguous FIFO evidence for this cash-equivalent sale. Review the capital gains file before booking.",
+          skip_reason: "Conflicting or ambiguous gains report evidence for this cash-equivalent sale. Review the capital gains file before booking.",
         } });
         continue;
       }
@@ -870,8 +874,8 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       planned.push({ kind: "result", row: {
         reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
         eur_amount: trade.eur_amount, status: "skipped",
-        skip_reason: gainEntry ? "Unsafe FIFO cost basis. Review the capital gains file before booking."
-          : "Sale needs a cost basis. Supply reconciled opening holdings in cost_basis for calculated FIFO or weighted_average, or capital_gains_file for broker FIFO only.",
+        skip_reason: gainEntry ? "Unsafe broker cost basis. Review the capital gains file before booking."
+          : "Sale needs a cost basis. Supply reconciled opening holdings in cost_basis for calculated FIFO or weighted_average, or capital_gains_file for the broker's cost.",
       } });
       continue;
     }
@@ -879,7 +883,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     // The broker account receives the cash the statement shows: a EUR sell's
     // net (gross − trade fee), an FX sell's EUR conversion leg (already net of
     // both fees). The fees are expensed, the investment account is relieved at
-    // its reconciled carrying value or broker FIFO basis, and the realised gain/loss is the balancing
+    // its reconciled carrying value or broker basis, and the realised gain/loss is the balancing
     // figure — so any FX-rate gap to Lightyear's own `Capital Gains (EUR)` lands
     // in the gain rather than overstating or shorting the broker balance.
     const costBasis = disposal ? disposal.carrying_cents / 100 : roundMoney(gainEntry!.cost_basis_eur);
@@ -949,10 +953,17 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     command.reviewProjection = { ...command.reviewProjection, reporting_method: params.reporting_method };
     command.auditDetails.reporting_method = params.reporting_method;
   }
+  if (params.gains_method) for (const command of commands) {
+    if (command.tradeType !== "Sell") continue;
+    command.gains_method = params.gains_method;
+    command.auditDetails.gains_method = params.gains_method;
+    command.reviewProjection = { ...command.reviewProjection, gains_method: params.gains_method };
+    if (params.gains_method === "weighted_average" && command.title.startsWith("Lightyear Sell: ")) command.title += AVERAGE_COST_TITLE;
+  }
   const skippedSells = planned.filter(p => p.kind === "result" && p.row.status === "skipped" && p.row.type === "Sell");
   if (!capitalize && skippedSells.length > 0 && params.gainsRows === null) {
     warnings.push(
-      `${skippedSells.length} sell trade(s) skipped — use reconciled cost_basis for calculated FIFO or weighted_average. For broker FIFO only, provide capital_gains_file for the same account and period.`,
+      `${skippedSells.length} sell trade(s) skipped — use reconciled cost_basis for calculated FIFO or weighted_average. For the broker's cost, provide capital_gains_file for the same account and period.`,
     );
   }
 

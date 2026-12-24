@@ -1,6 +1,6 @@
 import type { ValidateUsdPoolParams } from "./usd-pool.js";
 import type { MonthlySummary } from "./monthly-buys.js";
-import { CostBasisLedger, CostBasisError, type CostBasisInput } from "./cost-basis.js";
+import { CostBasisLedger, CostBasisError, type CostBasisInput, type CostMethod } from "./cost-basis.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, statementReferences, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
@@ -33,6 +33,7 @@ export interface LightyearTradesPlanInput {
   rows: AccountStatementRow[];
   /** Parsed capital-gains rows; null without a gains file. */
   gainsRows: CapitalGainsRow[] | null;
+  gains_method?: CostMethod;
   skipSet: ReadonlySet<string>;
   fundingTickers: ReadonlySet<string>;
   poolKey: PoolKey | null;
@@ -191,7 +192,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     }
   }
   const projection = computeTradesProjection({
-    trades, gainsMap, existingRefs, ownRefCandidates, loggedIds, reporting_method: input.reporting_method, ledger,
+    trades, gainsMap, existingRefs, ownRefCandidates, loggedIds, reporting_method: input.reporting_method, gains_method: input.gains_method, ledger,
     seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings],
     gainsRows,
     ...input.accounts, poolKey: input.poolKey, conversions,

@@ -424,7 +424,7 @@ const WORKFLOWS: WorkflowGuide[] = [
     title: "Lightyear Booking",
     summary: "Use connected Lightyear activity for eligible monthly trades or CSV exports for trades and income after dry-run review.",
     when_to_use: ["Lightyear account statement", "investment trades", "dividends", "capital gains", "broker CSV"],
-    required_inputs: ["Connected Lightyear MCP activity or Lightyear AccountStatement CSV (one complete calendar month for a monthly journal)", "investment account", "broker cash account", "reconciled opening holdings for MCP and calculated FIFO or weighted average, or Capital Gains CSV for broker FIFO sales", "booking accounts"],
+    required_inputs: ["Connected Lightyear MCP activity or Lightyear AccountStatement CSV (one complete calendar month for a monthly journal)", "investment account", "broker cash account", "reconciled opening holdings for MCP and calculated FIFO or weighted average, or Capital Gains CSV exported with the company's method", "booking accounts"],
     primary_tools: ["parse_lightyear_statement", "parse_lightyear_capital_gains", "lightyear_portfolio_summary", "book_lightyear_trades", "book_lightyear_distributions", "book_lightyear_fx_revaluation"],
     risk_policy: {
       default_mode: "dry_run",

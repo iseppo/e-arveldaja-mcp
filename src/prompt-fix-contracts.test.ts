@@ -133,10 +133,10 @@ describe("P01/P03-P08 rendered business instructions", () => {
     }
   });
 
-  it("asks only for missing Lightyear reports and distinguishes the two FIFO paths", () => {
+  it("asks only for missing Lightyear reports and distinguishes calculated from broker costs", () => {
     const body = render("lightyear-booking", "standard");
     for (const phrase of ["listAccounts", "listActivity", "bookedTime", "mcp_activity", "eligible_for_mixed_draft", "adjustment_id", "No download", "AccountStatement-LY-", "LightyearCapitalGainsStatement-",
-      "broker FIFO only", "USD opening exception", "weighted_average", "closing_lots", "Do not trim", "superseded"]) {
+      "only for sales at the broker's cost", "AVERAGE_COST", "earlier_gains_method", "USD opening exception", "weighted_average", "closing_lots", "Do not trim", "superseded"]) {
       expect(body).toContain(phrase);
     }
   });

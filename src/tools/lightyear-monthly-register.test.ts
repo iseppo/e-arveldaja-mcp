@@ -19,7 +19,7 @@ const first = ["10/02/2026 11:15:16", "OR-ETF", "VWCE", "IE00BK5BQT80", "Buy", "
 const second = ["18/03/2026 12:15:16", "OR-USD", "AMD", "US0079031078", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"];
 const sale = ["20/02/2026 12:00:00", "OR-SALE", "AMD", "US0079031078", "Sell", "1", "EUR", "40", "40", "", "0", "40", "0"];
 function load(...rows: string[][]) {
-  vi.mocked(readFileCapped).mockImplementation(async path => Buffer.from(path === "/tmp/gains.csv"
+  vi.mocked(readFileCapped).mockImplementation(async path => Buffer.from(path === "/tmp/CapitalGainsStatement-gains,FIFO.csv"
     ? "Date,Ticker,Name,ISIN,Country,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n20/02/2026 12:00:00,AMD,AMD,US0079031078,US,0,1,30,40,10\n"
     : lightyearStatementCsv(rows)));
 }
@@ -35,7 +35,7 @@ describe("Lightyear mixed monthly register", () => {
       ["11/02/2026 09:00:00", "DD-1", "AMD", "US0079031078", "Dividend", "", "EUR", "", "3", "", "", "3", ""],
       ["11/02/2026 10:00:00", "OR-CASH", "BRICEKSP", "", "Buy", "1", "EUR", "1", "1", "", "", "1", ""]);
     const tool = env(true);
-    const args = { ...options, capital_gains_file: "/tmp/gains.csv" };
+    const args = { ...options, capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" };
     const dry = (await tool.run(args)).payload;
     const months = dry.monthly_register!.months;
     expect(months).toHaveLength(2);

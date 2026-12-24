@@ -21,6 +21,14 @@ export const methodChangeSchema = z.object({
   comparatives_considered: z.literal(true).describe("Owner considered the prior-year comparatives and opening retained earnings (RTJ 1 p 69-73)."),
 }).strict();
 
+/** Once, for sales booked before the server saved the method of Lightyear's gains report and took it for FIFO. */
+export const earlierGainsMethodSchema = z.object({
+  method: z.literal("weighted_average"),
+  through: date.describe("Date of the last earlier sale this covers."),
+  owner_confirmed: z.literal(true).describe("Owner confirmed that every such sale through this day used a gains report exported with average cost."),
+}).strict();
+export type EarlierGainsMethod = z.infer<typeof earlierGainsMethodSchema>;
+
 export const costBasisSchema = z.object({
   method: method.describe("One method for all the company's securities and Lightyear accounts, kept from year to year."),
   as_of: date,
@@ -35,6 +43,8 @@ export const costBasisSchema = z.object({
 export type CostBasisInput = z.infer<typeof costBasisSchema>;
 export type CostMethod = CostBasisInput["method"];
 export type MethodChange = z.infer<typeof methodChangeSchema>;
+/** Marks sales booked from Lightyear's average cost report. Sales without it, from before or from the FIFO report, keep their title. */
+export const AVERAGE_COST_TITLE = " (kaalutud keskmine)";
 export const COST_METHOD_NAMES: Record<CostMethod, string> = { fifo: "FIFO", weighted_average: "weighted average" };
 type Lot = CostBasisInput["lots"][number];
 type Source = Pick<CostBasisInput, "method" | "as_of" | "reconciliation_id">;
@@ -89,7 +99,7 @@ function checked(cents: number): number {
 const nonTrades = new Set(["Deposit", "Withdrawal", "Distribution", "Dividend", "Reward", "Interest", "Conversion"]);
 
 /** Identical order checks apply before a month is aggregated, including
- * purchases without an opening ledger and sales using broker FIFO. */
+ * purchases without an opening ledger and sales at the broker's cost. */
 export function validOrderAmounts(row: AccountStatementRow): boolean {
   const quantity = row.quantity_text ?? String(row.quantity);
   const consideration = row.type === "Buy" ? row.net_amount : row.gross_amount;

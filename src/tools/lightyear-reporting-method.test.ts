@@ -23,7 +23,7 @@ const conversion = (day: string, usd: number) => [
   [day + "/03/2026 10:00:00", "CN-" + day, "", "", "Conversion", "0", "USD", "0", String(usd), "0.8", "0", String(usd), "0"],
 ];
 function load(...rows: string[][]) {
-  vi.mocked(readFileCapped).mockImplementation(async path => Buffer.from(path === "/tmp/gains.csv"
+  vi.mocked(readFileCapped).mockImplementation(async path => Buffer.from(path === "/tmp/CapitalGainsStatement-gains,FIFO.csv"
     ? "Date,Ticker,Name,ISIN,Country,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n20/03/2026 10:00:00,AMD,AMD,US0079031078,US,1,1,80,100,20\n"
     : lightyearStatementCsv(rows)));
 }
@@ -76,7 +76,7 @@ describe("Lightyear explicit purchase fee policy", () => {
     for (const args of [{}, { reporting_method: fair }]) expect((await env.run(args)).result.isError).toBe(true);
     expect((await env.run({ reporting_method: micro })).payload.created).toBe(1);
     load(trade("20", "OR-SALE", "EUR", "Sell"));
-    const gains = { capital_gains_file: "/tmp/gains.csv" };
+    const gains = { capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" };
     expect((await env.run(gains)).result.content[0]!.text).toContain("carrying value");
     const held = await env.run({ ...gains, reporting_method: micro });
     expect(held.payload.results[0]).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/carrying value/) });
@@ -106,7 +106,7 @@ describe("Lightyear explicit purchase fee policy", () => {
   it("does not simulate proceeds of an unsupported USD disposal", async () => {
     load(trade("20", "OR-SALE", "USD", "Sell"), trade("21", "OR-LATER", "USD"));
     const env = tool();
-    const preview = await env.run({ reporting_method: micro, capital_gains_file: "/tmp/gains.csv" });
+    const preview = await env.run({ reporting_method: micro, capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" });
     expect(preview.payload.created).toBe(0);
     expect(preview.payload.skipped).toBe(2);
     expect(preview.payload.results[0]?.skip_reason).toMatch(/carrying value/);

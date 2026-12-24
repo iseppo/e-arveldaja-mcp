@@ -114,7 +114,7 @@ describe("bank and inbox amount tolerances in integer cents", () => {
           fees_eur: 0, quantity: 1, cost_basis_eur: 1, proceeds_eur: eur(cents + d), capital_gains_eur: eur(cents + d) - 1,
         }], warnings);
         if (!matched.has("OR-EURSELL01")) throw new Error(`no match at ${cents} ${d}`);
-        return !warnings.some(warning => warning.startsWith("Inexact FIFO match"));
+        return !warnings.some(warning => warning.startsWith("Inexact gains report match"));
       },
     });
   });

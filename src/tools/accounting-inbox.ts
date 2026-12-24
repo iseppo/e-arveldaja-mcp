@@ -1211,7 +1211,7 @@ function lightyearSummarySentence(files: LightyearFileCandidate[], toolsVisible:
     (copies > 0 ? `, of which ${copies} identical cop${copies === 1 ? "y" : "ies"} of another export (use the kept file only)` : "") +
     (superseded > 0 ? `${copies > 0 ? " and" : ", of which"} ${superseded} account statement(s) whose every row is in a larger statement (coverage=superseded, use the exact original month for a monthly journal)` : "");
   return toolsVisible
-    ? `${found}; book them with the lightyear-booking workflow (parse_lightyear_statement, then book_lightyear_trades / book_lightyear_distributions dry run). Use one original Account Statement CSV per period. For a monthly journal, select the exact full month separately if its file_ref is missing. Request a Capital Gains CSV only for sales using broker FIFO. Calculated FIFO and weighted average use reconciled opening holdings.`
+    ? `${found}; book them with the lightyear-booking workflow (parse_lightyear_statement, then book_lightyear_trades / book_lightyear_distributions dry run). Use one original Account Statement CSV per period. For a monthly journal, select the exact full month separately if its file_ref is missing. Request a Capital Gains CSV only for sales at the broker's cost, exported with the company's method. Calculated FIFO and weighted average use reconciled opening holdings.`
     : `${found}. Lightyear tools are not enabled in this profile (EARVELDAJA_DISABLE_LIGHTYEAR or a guided profile).`;
 }
 

@@ -88,7 +88,7 @@ describe("Lightyear monthly EUR buys", () => {
   it.each([
     { file_path: "/tmp/statement.csv" }, { lightyear_account: undefined }, { lightyear_account: "OTHER" },
     { file_path: path.replace("02-29", "02-28") }, { file_path: path.replace("02-01_2024-02-29", "01-01_2024-12-31") },
-    { skip_tickers: "AMD" }, { capital_gains_file: "/tmp/gains.csv" },
+    { skip_tickers: "AMD" }, { capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" },
     { monthly_eur_buys: { ...monthly, month: "2024" } },
     { monthly_eur_buys: { ...monthly, month: "2099-02" }, file_path: path.replaceAll("2024", "2099").replace("02-29", "02-28") },
     { monthly_eur_buys: { ...monthly, listed_equities_confirmed: false } },
@@ -150,7 +150,7 @@ describe("Lightyear monthly EUR buys", () => {
     march[7] = march[8]!;
     vi.mocked(readFileCapped).mockImplementation(async p => Buffer.from(p === marchPath ? lightyearStatementCsv([march]) :
       "Date,Ticker,Name,ISIN,Country,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n01/03/2024 10:00:00,AMD,AMD,US0079031078,US,0.5,1,25,25.5,0.5\n"));
-    const sale = await env.run({ file_path: marchPath, capital_gains_file: "/tmp/gains.csv" });
+    const sale = await env.run({ file_path: marchPath, capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" });
     expect(sale.result.isError).toBe(true);
     expect(sale.result.content[0]!.text).toContain("carrying value");
   });
@@ -165,7 +165,7 @@ describe("Lightyear monthly EUR buys", () => {
     vi.mocked(readFileCapped).mockImplementation(async p => Buffer.from(p === path
       ? lightyearStatementCsv(isin.trim() ? [sale, skipped] : [sale])
       : "Date,Ticker,Name,ISIN,Country,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n01/03/2024 10:00:00,NEW,AMD,US0079031078,US,0.5,1,25,25.5,0.5\n"));
-    const response = await env.run({ skip_tickers: "SKIP", capital_gains_file: "/tmp/gains.csv" });
+    const response = await env.run({ skip_tickers: "SKIP", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" });
     expect(response.result.content[0]!.text).toContain("carrying value");
   });
 

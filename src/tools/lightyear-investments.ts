@@ -63,6 +63,7 @@ import {
   insertPoolEvent,
   lightyearAccountFromFileName,
   gainsAccountConflict,
+  gainsMethodFromFileName,
   poolCandidateGuidance,
   poolConnectionIdentity,
   poolKeyId,
@@ -165,7 +166,7 @@ import {
 import { planLightyearTrades } from "../lightyear/trade-planner.js";
 import { buildMonthlyRegister, registerDigest, renderMonthlyRegister, type MonthlyRegister } from "../lightyear/monthly-register.js";
 import { monthlyMixedSchema, groupMonthlyMixed, type MixedMonth } from "../lightyear/monthly-mixed.js";
-import { costBasisSchema, CostBasisError, COST_METHOD_NAMES, type CostBasisInput, type CostMethodChangeReview, type MethodChange } from "../lightyear/cost-basis.js";
+import { costBasisSchema, CostBasisError, COST_METHOD_NAMES, earlierGainsMethodSchema, methodChangeSchema, type CostMethod, type CostBasisInput, type CostMethodChangeReview, type MethodChange } from "../lightyear/cost-basis.js";
 import { compareCostMethods, costComparisonSchema } from "../lightyear/cost-comparison.js";
 import { dayAfter } from "../financial-period.js";
 import { resolveFinancialYearContaining } from "./annual-report.js";
@@ -805,7 +806,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
       // The approved effective date is bound too: a journal moved to another day no longer matches (review 2026-11-01 #4).
       const effectiveDate = pending?.source_evidence ? {} : { effective_date: command.date };
       const methodPoolBuy = (pending?.kind === "buy_relief" && command.reporting_method !== undefined) ||
-        (!!pending && (!!command.cost_basis || !!command.conversion_reference));
+        (!!pending && (!!command.cost_basis || !!command.conversion_reference || command.gains_method === "weighted_average"));
       const poolEvent = pending && {
         ...pending, postings, ...effectiveDate,
         ...(methodPoolBuy ? { trade_title: command.title } : {}),
@@ -1213,7 +1214,7 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
 };
 
 /** The owner's change of cost method holds only from the first day of the company's own financial year. */
-async function reviewMethodChange(api: ApiContext, basis: CostBasisInput, change: MethodChange, account: string | undefined, fresh: boolean): Promise<CostMethodChangeReview | string> {
+async function reviewMethodChange(api: ApiContext, basis: Pick<CostBasisInput, "method" | "as_of">, change: MethodChange, account: string | undefined, fresh: boolean): Promise<CostMethodChangeReview | string> {
   const { method: to, as_of } = basis;
   const refused = `The cost method cannot change from ${COST_METHOD_NAMES[change.from]} to ${COST_METHOD_NAMES[to]} here: `;
   const start = dayAfter(as_of);
@@ -2006,7 +2007,7 @@ export function registerLightyearTools(
   );
 
   registerTool(server, "parse_lightyear_capital_gains",
-    "Parse a Lightyear Capital Gains Statement CSV (FIFO method). " +
+    "Parse a Lightyear Capital Gains Statement CSV, exported with FIFO or average cost. " +
     "Shows cost basis, proceeds, and realized capital gains per sale.",
     {
       file_path: z.string().optional().describe("CapitalGainsStatement path/base64 input. Provide exactly one of file_path or file_ref."),
@@ -2014,8 +2015,9 @@ export function registerLightyearTools(
     },
     { ...readOnly, openWorldHint: true, title: "Parse Lightyear Capital Gains" },
     async ({ file_path, file_ref }) => {
-      const csv = await readCsvFile(fileInputSource(file_path, file_ref), FILE_REFERENCE_OPERATIONS.lightyearGains, runtimeSafetyContext);
-      const gains = parseCapitalGains(csv);
+      const snapshot = await readCsvSnapshot(fileInputSource(file_path, file_ref), FILE_REFERENCE_OPERATIONS.lightyearGains, runtimeSafetyContext);
+      const gains = parseCapitalGains(snapshot.text());
+      const method = gainsMethodFromFileName(snapshot.canonicalPath() ?? file_path);
 
       const totalGains = gains.reduce((s, g) => s + g.capital_gains_eur, 0);
       const totalProceeds = gains.reduce((s, g) => s + g.proceeds_eur, 0);
@@ -2046,7 +2048,9 @@ export function registerLightyearTools(
               capital_gains_eur: roundMoney(totalGains),
               fees_eur: roundMoney(gains.reduce((s, g) => s + g.fees_eur, 0)),
             },
-            note: "Capital gains calculated using FIFO method.",
+            method,
+            note: method ? `Capital gains calculated by Lightyear with ${COST_METHOD_NAMES[method]}.`
+              : "The file name does not show the cost method (FIFO or AVERAGE_COST), and neither does the content. Ask the user which one was chosen when exporting. Book with capital_gains_method.",
           }),
         }],
       };
@@ -2054,13 +2058,16 @@ export function registerLightyearTools(
   );
 
   registerTool(server, "book_lightyear_trades",
-    "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average. Without reconciled lots, use capital_gains_file for the FIFO cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD buys can use existing dollars plus a conversion. The USD pool uses average carrying value and ECB rates independently of security lots. Resolve a missing USD opening with book_lightyear_fx_revaluation." + bundleRequirement,
+    "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD buys can use existing dollars plus a conversion. The USD pool uses average carrying value and ECB rates independently of security lots. Resolve a missing USD opening with book_lightyear_fx_revaluation." + bundleRequirement,
     {
       file_path: z.string().optional().describe("CSV only. Provide file_path or file_ref. Omit both with mcp_activity."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
       mcp_activity: activitySchema.optional().describe("Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window ending yesterday UTC, without monthly_mixed. Monthly: a monthly_mixed draft with explicit cost_basis, verified account mapping and no USD pool movements. Pass freshly checked pages on both calls. No CSV or gains file."),
-      capital_gains_file: z.string().optional().describe("Lightyear FIFO gains CSV for legacy sales. Omit when using reconciled cost_basis."),
+      capital_gains_file: z.string().optional().describe("Lightyear gains CSV for sales, exported with the company's cost method (FIFO or average cost). Omit when using reconciled cost_basis."),
       capital_gains_file_ref: z.string().optional().describe("Opaque Lightyear capital-gains file reference; exclusive with capital_gains_file."),
+      capital_gains_method: z.enum(["fifo", "weighted_average"]).optional().describe("Only when the gains file's name does not end with FIFO or AVERAGE_COST: the method the user confirms choosing at export."),
+      capital_gains_method_change: methodChangeSchema.optional().describe("As cost_basis.method_change, for sales from a gains file. The statement starts on the first day of the financial year."),
+      earlier_gains_method: earlierGainsMethodSchema.optional().describe("Once, if earlier sales were booked from an average cost report but count as FIFO. Saved with the next trade."),
       investment_account: z.number().describe("Investment/securities account (e.g. 1550 Finantsinvesteeringud)"),
       investment_dimension_id: z.number().optional().describe("Dimension ID for investment account (accounts_dimensions_id)"),
       broker_account: z.number().describe("Broker cash account (e.g. 1120 Lightyear konto)"),
@@ -2082,7 +2089,7 @@ export function registerLightyearTools(
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
     },
     { ...batch, openWorldHint: true, title: "Book Lightyear Trades" },
-    async ({ file_path, file_ref, capital_gains_file, capital_gains_file_ref, investment_account, investment_dimension_id, broker_account, broker_dimension_id, gain_loss_account, loss_account, fee_account, skip_tickers, fx_account, lightyear_account, monthly_eur_buys, reporting_method, monthly_register, cost_basis, monthly_mixed, mcp_activity, source_switch_boundary_confirmed, rebind_mcp_account_id, dry_run, plan_handle }) => {
+    async ({ file_path, file_ref, capital_gains_file, capital_gains_file_ref, capital_gains_method, capital_gains_method_change, earlier_gains_method, investment_account, investment_dimension_id, broker_account, broker_dimension_id, gain_loss_account, loss_account, fee_account, skip_tickers, fx_account, lightyear_account, monthly_eur_buys, reporting_method, monthly_register, cost_basis, monthly_mixed, mcp_activity, source_switch_boundary_confirmed, rebind_mcp_account_id, dry_run, plan_handle }) => {
       const isDryRun = dry_run !== false;
       const skipInput = skip_tickers?.trim() || [...KNOWN_CASH_EQUIVALENT_TICKERS].join(",");
       const skipSet = skipInput.toLowerCase() === "none"
@@ -2109,6 +2116,12 @@ export function registerLightyearTools(
       const gainsSource = hasGainsFile ? fileInputSource(capital_gains_file, capital_gains_file_ref) : null;
       if (cost_basis !== undefined && (!reporting_method || hasGainsFile || skip_tickers !== undefined || !costBasisSchema.safeParse(cost_basis).success)) {
         return planErrorResult("lightyear_cost_basis_review", "Use reconciled opening lots, a complete statement and an explicit reporting method. Omit the broker gains file and ticker filters.");
+      }
+      if ((!hasGainsFile && (capital_gains_method !== undefined || capital_gains_method_change !== undefined)) ||
+          (capital_gains_method !== undefined && capital_gains_method !== "fifo" && capital_gains_method !== "weighted_average") ||
+          (capital_gains_method_change !== undefined && !methodChangeSchema.safeParse(capital_gains_method_change).success) ||
+          (earlier_gains_method !== undefined && !earlierGainsMethodSchema.safeParse(earlier_gains_method).success)) {
+        return planErrorResult("lightyear_cost_method_review", "capital_gains_method and capital_gains_method_change need a gains file. earlier_gains_method needs the last day it covers and the owner's confirmation.");
       }
       if (monthly_mixed !== undefined && (!reporting_method || monthly_register !== undefined || skip_tickers !== undefined ||
           !monthlyMixedSchema.safeParse(monthly_mixed).success || (cost_basis && cost_basis.reconciliation_id !== monthly_mixed.reconciliation_id))) {
@@ -2138,6 +2151,9 @@ export function registerLightyearTools(
         fee_account,
         skip_tickers: [...skipSet].sort().join(","),
         has_capital_gains_file: hasGainsFile,
+        capital_gains_method,
+        capital_gains_method_change,
+        earlier_gains_method,
         fx_account,
         lightyear_account: lightyear_account?.toUpperCase(),
         source_switch_boundary_confirmed,
@@ -2389,10 +2405,20 @@ export function registerLightyearTools(
           return { error: toolError({ error: keyResolution.error, category: "invalid_arguments", retry: "never", mutation_occurred: false }) };
         }
         let gainsRows: CapitalGainsRow[] | null = null;
+        let gainsMethod: CostMethod | undefined;
         if (gainsSource) {
           const gainsSnapshot = await readCsvSnapshot(gainsSource, FILE_REFERENCE_OPERATIONS.lightyearGains, runtimeSafetyContext, bindings[1]);
           if (gainsAccountConflict(gainsSnapshot.canonicalPath() ?? capital_gains_file, keyResolution.key?.lightyear_account)) {
             return { error: toolError({ error: "The capital gains file names another Lightyear account. Select the matching export.", category: "invalid_arguments", retry: "never", mutation_occurred: false }) };
+          }
+          const named = gainsMethodFromFileName(gainsSnapshot.canonicalPath() ?? capital_gains_file);
+          gainsMethod = capital_gains_method ?? named ?? undefined;
+          if (!gainsMethod) {
+            return { error: planErrorResult("lightyear_cost_method_review", "The gains file's name does not show its cost method (Lightyear ends it with FIFO or AVERAGE_COST), and neither does its content. " +
+              "Ask the user which method was chosen when exporting it, and pass the answer in capital_gains_method. Never guess it.") };
+          }
+          if (named && named !== gainsMethod) {
+            return { error: planErrorResult("lightyear_cost_method_review", `The gains file's name says ${COST_METHOD_NAMES[named]}, but capital_gains_method says ${COST_METHOD_NAMES[gainsMethod]}. Check which report it is.`) };
           }
           sourcePaths.push(planBoundFileReference(gainsSource, gainsSnapshot, FILE_REFERENCE_OPERATIONS.lightyearGains));
           gainsRows = parseCapitalGains(gainsSnapshot.text());
@@ -2400,7 +2426,7 @@ export function registerLightyearTools(
         }
         const unknownTypes = activity ? undefined : unknownTypesWarning(rows);
         const { projection, fxOutcomes, guard } = await planLightyearTrades({
-          api, store: usdPoolStore, verifyMixedHistory, rows, gainsRows, reporting_method, cost_basis, skipSet, fundingTickers, poolKey: keyResolution.key,
+          api, store: usdPoolStore, verifyMixedHistory, rows, gainsRows, gains_method: gainsMethod, reporting_method, cost_basis, skipSet, fundingTickers, poolKey: keyResolution.key,
           period, frozen, ecb: deps.ecb, inLock,
           accounts: { investment_account, investment_dimension_id, broker_account, broker_dimension_id, gainAccount, lossAccount, feeAccount, fxAccount },
         });
@@ -2450,7 +2476,15 @@ export function registerLightyearTools(
         const investment = projection.commands.flatMap(command => command.postings)
           .find(posting => posting.accounts_id === investment_account);
         bindPriorHistory(projection.commands, evidence, projection.cost_basis, keyResolution.key?.lightyear_account,
-          investment_account, investment?.accounts_dimensions_id ?? investment_dimension_id, cost_basis?.method_change);
+          investment_account, investment?.accounts_dimensions_id ?? investment_dimension_id, cost_basis?.method_change ?? capital_gains_method_change);
+        if (earlier_gains_method) {
+          const carrier = projection.commands.find(command => command.tradeType !== "Conversion");
+          if (!carrier) return { error: planErrorResult("lightyear_cost_method_review", "earlier_gains_method is saved with the next trade booked, and this statement has none to book.") };
+          carrier.earlier_gains_method = earlier_gains_method;
+          carrier.reviewProjection = { ...carrier.reviewProjection, earlier_gains_method };
+          carrier.auditDetails.earlier_gains_method = earlier_gains_method;
+          projection.warnings.push(`The owner's statement is saved with ${carrier.reference}: sales without a recorded cost method through ${earlier_gains_method.through} used Lightyear's average cost report. They then count as weighted average. No journal changes.`);
+        }
         // A duplicate-only preview skips pool valuation. Resolve a pending trade
         // before the method check would reject its as-yet unbound journal.
         const key = keyResolution.key;
@@ -2488,13 +2522,16 @@ export function registerLightyearTools(
         projection.warnings.push(...await releaseDeletedTradeClaims(projection.commands, usdPoolStore, id => api.journals.get(id)));
         const hold = tradeHistoryHold(projection.commands, evidence, usdPoolStore, { duplicates: projection.duplicates, reporting_method });
         if (hold) return { error: planErrorResult("lightyear_trade_history_review", hold) };
-        if (cost_basis?.method_change) {
-          const review = await reviewMethodChange(api, cost_basis, cost_basis.method_change, keyResolution.key?.lightyear_account ?? lightyear_account?.toUpperCase(), !isDryRun);
+        const change = cost_basis?.method_change ?? capital_gains_method_change;
+        if (change) {
+          const basis = cost_basis ?? (gainsMethod && period ? { method: gainsMethod, as_of: dayBefore(period.from) } : undefined);
+          if (!basis) return { error: planErrorResult("lightyear_cost_method_review", "Use the original account statement with its dates in the file name, starting on the first day of the financial year.") };
+          const review = await reviewMethodChange(api, basis, change, keyResolution.key?.lightyear_account ?? lightyear_account?.toUpperCase(), !isDryRun);
           if (typeof review === "string") return { error: planErrorResult("lightyear_cost_method_review", review) };
           const first = projection.commands.find(command => command.method_change);
           if (!first) return { error: planErrorResult("lightyear_cost_method_review", "A method change is saved with the first trade booked under the new method, and this statement has none to book. Use a statement from the start of the financial year through its first trade.") };
-          first.reviewProjection = { ...first.reviewProjection, method_change: cost_basis.method_change };
-          first.auditDetails.method_change = cost_basis.method_change;
+          first.reviewProjection = { ...first.reviewProjection, method_change: change };
+          first.auditDetails.method_change = change;
           projection.methodChange = review;
         }
         if (!monthlyMode) {
@@ -2504,7 +2541,7 @@ export function registerLightyearTools(
         if (mcpPerTrade) {
           projection.mcpHeld = activity!.perTradeHeld;
           if (projection.planned.some(row => row.kind === "result" && row.row.type === "Sell" && row.row.status === "skipped") && !cost_basis) {
-            projection.warnings.push("Lightyear MCP activity has no broker FIFO report. To book sales from MCP, reconcile the opening holdings once (cost_basis as of the day before the window) or use the Account Statement CSV route with its capital gains file.");
+            projection.warnings.push("Lightyear MCP activity has no capital gains report. To book sales from MCP, reconcile the opening holdings once (cost_basis as of the day before the window) or use the Account Statement CSV route with its capital gains file.");
           }
         }
         const register = monthly_register && reporting_method ? buildMonthlyRegister(
@@ -2627,7 +2664,7 @@ export function registerLightyearTools(
 
       const guard = await BookingGuard.load(api);
       const poolNotes: string[] = [];
-      const methodChange = cost_basis?.method_change;
+      const methodChange = cost_basis?.method_change ?? capital_gains_method_change;
       const execution = await executeLightyearJournalCommands<TradeCommand>({
         api, guard, history: usdPoolStore, commands: projection.commands,
         commandId: lightyearTradeCommandId,
@@ -2635,7 +2672,8 @@ export function registerLightyearTools(
         tool: "book_lightyear_trades",
         auditDetails: command => command.auditDetails,
         ...(methodChange ? { stillAllowed: async () => {
-          const review = await reviewMethodChange(api, cost_basis, methodChange, undefined, false);
+          const { to: method, as_of } = projection.methodChange!;
+          const review = await reviewMethodChange(api, { method, as_of }, methodChange, undefined, false);
           return typeof review !== "string" && canonicalPlanJson(review.financial_year) === canonicalPlanJson(projection.methodChange?.financial_year);
         } } : {}),
         ...(storedPoolKey !== null ? { pool: { key: storedPoolKey, store: usdPoolStore, eventOf: command => command.poolEvent, notes: poolNotes } } : {}),
@@ -3466,7 +3504,7 @@ export function registerLightyearTools(
   );
 
   registerTool(server, "lightyear_portfolio_summary",
-    "Analytical weighted-average-cost (WAC) estimate of current Lightyear holdings from an account statement. This estimate cannot verify booked values. For sales use book_lightyear_trades with reconciled fifo or weighted_average holdings, or the broker FIFO CSV if applicable. compare_cost_methods instead calculates exact holdings and results under both FIFO and weighted average.",
+    "Analytical weighted-average-cost (WAC) estimate of current Lightyear holdings from an account statement. This estimate cannot verify booked values. For sales use book_lightyear_trades with reconciled fifo or weighted_average holdings, or the broker's gains CSV if applicable. compare_cost_methods instead calculates exact holdings and results under both FIFO and weighted average.",
     {
       file_path: z.string().optional().describe("AccountStatement path/base64 input. Provide exactly one of file_path or file_ref."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
@@ -3702,7 +3740,7 @@ export function registerLightyearTools(
               "Purchase costs here exclude separately identified trade fees. For monthly cost-method purchases use the archived monthly summary and ledger instead. " +
               "Run book_lightyear_trades as a dry run for authoritative booking readiness. " +
               "For sales, book_lightyear_trades can calculate FIFO or moving weighted average from reconciled holdings. " +
-              "Only broker FIFO sales require the separate Capital Gains CSV.",
+              "Only sales at the broker's cost require the separate Capital Gains CSV, exported with the company's method (FIFO or average cost).",
           }),
         }],
       };

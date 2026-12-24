@@ -399,7 +399,7 @@ function unwrapBookingRefsInResult(result: { content: Array<{ text: string }>; i
 
 describe("lightyear investments tools", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
   });
 
@@ -848,7 +848,7 @@ describe("lightyear investments tools", () => {
     const { handler } = setupLightyearTool("book_lightyear_trades");
     const payload = parseMcpResponse((await handler({
       file_path: "/tmp/lightyear.csv",
-      capital_gains_file: "/tmp/gains.csv",
+      capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv",
       investment_account: 1550,
       broker_account: 1120,
       dry_run: true,
@@ -864,7 +864,7 @@ describe("lightyear investments tools", () => {
     // Cost from Lightyear's FIFO row; the gain balances against the EUR received.
     expect(brk).toEqual(expect.objectContaining({ eur_amount: 1810.9, cost_basis: 1722.57, gain_loss: 88.33 }));
     const warnings = (payload.warnings ?? []).join("\n");
-    expect(warnings).toContain("FIFO match by exact identity for sell OR-FA2LM3FYJQ");
+    expect(warnings).toContain("Gains report match by exact identity for sell OR-FA2LM3FYJQ");
     expect(warnings).not.toContain("outside proceeds tolerance");
     expect(warnings).not.toContain("invalid_conversion_pair");
   });
@@ -929,7 +929,7 @@ describe("lightyear investments tools", () => {
       for (const ref of ["OR-OVLPA", "OR-OVLPB"]) {
         expect(payload.results.find(r => r.reference?.includes(ref))?.status).toBe("skipped");
       }
-      expect((payload.warnings ?? []).join("\n")).not.toContain("FIFO match by exact identity");
+      expect((payload.warnings ?? []).join("\n")).not.toContain("Gains report match by exact identity");
     }
   });
 
@@ -958,7 +958,7 @@ describe("lightyear investments tools", () => {
     for (const rows of [[...convs, c, b, a], [...convs, b, c, a]]) {
       const payload = await bookRows(rows, gainsRows);
       expect(payload.results.find(r => r.reference?.includes("OR-GRDA"))?.status).toBe("skipped");
-      expect((payload.warnings ?? []).join("\n")).not.toContain("FIFO match by exact identity");
+      expect((payload.warnings ?? []).join("\n")).not.toContain("Gains report match by exact identity");
     }
   });
 
@@ -983,7 +983,7 @@ describe("lightyear investments tools", () => {
     mockedReadFile.mockImplementation(async () => (reads++ === 0 ? statement : gains) as unknown as Awaited<ReturnType<typeof readFile>>);
     const { handler } = setupLightyearTool("book_lightyear_trades");
     return parseMcpResponse((await handler({
-      file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/gains.csv",
+      file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv",
       investment_account: 1550, broker_account: 1120, dry_run: true,
     })).content[0]!.text) as SameSecondPayload;
   }
@@ -995,7 +995,7 @@ describe("lightyear investments tools", () => {
     expect(a?.status).toBe("skipped");
     expect(b?.status).not.toBe("skipped");
     expect(b?.cost_basis).toBe(900);
-    expect((payload.warnings ?? []).join("\n")).not.toContain("FIFO match by exact identity");
+    expect((payload.warnings ?? []).join("\n")).not.toContain("Gains report match by exact identity");
   }
 
   it("drops the FIFO tolerance warning for a sell that is already booked", async () => {
@@ -1015,7 +1015,7 @@ describe("lightyear investments tools", () => {
     });
     const payload = parseMcpResponse((await handler({
       file_path: "/tmp/lightyear.csv",
-      capital_gains_file: "/tmp/gains.csv",
+      capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv",
       investment_account: 1550,
       broker_account: 1120,
       dry_run: true,
@@ -1341,7 +1341,7 @@ describe("lightyear investments tools", () => {
 
 describe("H17 distribution currency and EUR provenance", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -3786,7 +3786,7 @@ describe("H16 FX orientation and fee conversion", () => {
 
 describe("H16 Lightyear handler provenance", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -4113,7 +4113,7 @@ describe("H16 Lightyear handler provenance", () => {
 
     const result = await handler({
       file_path: "/tmp/lightyear.csv",
-      capital_gains_file: "/tmp/gains.csv",
+      capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv",
       investment_account: 1550,
       broker_account: 1120,
       gain_loss_account: 8320,
@@ -4385,7 +4385,7 @@ describe("H16 Lightyear handler provenance", () => {
 
 describe("H18 bounded proceeds tolerance", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -4454,7 +4454,7 @@ describe("H18 bounded proceeds tolerance", () => {
     const run = setupLightyearTool("book_lightyear_trades");
     const response = await run.handler({
       file_path: "/tmp/lightyear.csv",
-      capital_gains_file: "/tmp/gains.csv",
+      capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv",
       investment_account: 1550,
       broker_account: 1120,
       gain_loss_account: 8320,
@@ -4589,7 +4589,7 @@ describe("H18 bounded proceeds tolerance", () => {
       row[6] = ccy;
       const { payload, run } = await h18Book([row], [h18GainsRow("10050", "Apple currency spelling", "US0378331005")]);
       expect(payload.created).toBe(0);
-      expect(payload.warnings.join("\n")).not.toContain("FIFO match by exact identity");
+      expect(payload.warnings.join("\n")).not.toContain("Gains report match by exact identity");
       expect(run.api.journals.create).not.toHaveBeenCalled();
     }
   });
@@ -4624,7 +4624,7 @@ describe("H18 bounded proceeds tolerance", () => {
     expect(payload.results).toEqual([
       expect.objectContaining({ reference: "OR-H18-UNION", status: "skipped" }),
     ]);
-    expect(payload.warnings).toContainEqual(expect.stringMatching(/Ambiguous FIFO match/));
+    expect(payload.warnings).toContainEqual(expect.stringMatching(/Ambiguous gains report match/));
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
   });
@@ -4662,7 +4662,7 @@ describe("H18 bounded proceeds tolerance", () => {
       expect.objectContaining({ reference: "OR-H18-FIRST", status: "skipped" }),
       expect.objectContaining({ reference: "OR-H18-SECOND", status: "skipped" }),
     ]);
-    expect(eligibleFirst.warnings).toContainEqual(expect.stringMatching(/Ambiguous FIFO match/));
+    expect(eligibleFirst.warnings).toContainEqual(expect.stringMatching(/Ambiguous gains report match/));
   });
 
   it.each(["NaN", "Infinity", "-Infinity"])(
@@ -4678,7 +4678,7 @@ describe("H18 bounded proceeds tolerance", () => {
 
       await expect(run.handler({
         file_path: "/tmp/lightyear.csv",
-        capital_gains_file: "/tmp/gains.csv",
+        capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv",
         investment_account: 1550,
         broker_account: 1120,
         gain_loss_account: 8320,
@@ -4692,7 +4692,7 @@ describe("H18 bounded proceeds tolerance", () => {
 
 describe("M26 intrinsic portfolio outcomes", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -4805,7 +4805,7 @@ describe("M26 intrinsic portfolio outcomes", () => {
     const run = setupLightyearTool("book_lightyear_trades");
     const response = await run.handler({
       file_path: "/tmp/lightyear.csv",
-      ...(gainsRows && { capital_gains_file: "/tmp/gains.csv" }),
+      ...(gainsRows && { capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" }),
       investment_account: 1550,
       broker_account: 1120,
       gain_loss_account: 8320,
@@ -5069,7 +5069,7 @@ describe("M26 intrinsic portfolio outcomes", () => {
     ]);
     expect(ambiguous).toMatchObject({ created: 0, skipped: 1 });
     expect(ambiguous.results[0]).toMatchObject({ status: "skipped" });
-    expect(ambiguous.warnings).toContainEqual(expect.stringMatching(/Ambiguous FIFO match/));
+    expect(ambiguous.warnings).toContainEqual(expect.stringMatching(/Ambiguous gains report match/));
   });
 
   it("M26 emits exact deliberate DTO allowlists for all trade outcomes", async () => {
@@ -5382,7 +5382,7 @@ async function issueTradesHandle(handler: (a: Record<string, unknown>) => Promis
 
 describe("Lightyear plan-bound booking (Task 13)", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
   });
 
@@ -5442,7 +5442,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const context = createTestRuntimeSafetyContext();
     const api = planApi();
     const handler = registerBookingHandler(context, api, "book_lightyear_trades");
-    const baseArgs = { file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/gains.csv", investment_account: 1550, broker_account: 1120, gain_loss_account: 8320 };
+    const baseArgs = { file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv", investment_account: 1550, broker_account: 1120, gain_loss_account: 8320 };
     const plan_handle = await issueTradesHandle(handler, baseArgs);
 
     // Swap the capital-gains bytes only (statement unchanged); execute must drift.
@@ -5503,11 +5503,11 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const context = createTestRuntimeSafetyContext();
     const api = planApi();
     const handler = registerBookingHandler(context, api, "book_lightyear_trades");
-    const baseArgs = { file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/gains.csv", investment_account: 1550, broker_account: 1120, gain_loss_account: 8320 };
+    const baseArgs = { file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv", investment_account: 1550, broker_account: 1120, gain_loss_account: 8320 };
     const plan_handle = await issueTradesHandle(handler, baseArgs);
 
     mockedResolveFileInput.mockImplementation(async (input: string) => ({
-      path: input === "/tmp/gains.csv" ? "/tmp/moved-gains.csv" : input,
+      path: input === "/tmp/CapitalGainsStatement-gains,FIFO.csv" ? "/tmp/CapitalGainsStatement-moved,FIFO.csv" : input,
     }));
     const result = await handler({ ...baseArgs, dry_run: false, plan_handle });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
@@ -5824,7 +5824,7 @@ describe("lightyear external-text display matrix (P07)", () => {
   const nonceOf = (s: string): string => s.match(/^<<UNTRUSTED_OCR_START:([0-9a-f]+)>>/)![1]!;
 
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
   });
 
@@ -5912,7 +5912,7 @@ describe("lightyear external-text display matrix (P07)", () => {
 
 describe("Lightyear review remediation", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -5931,7 +5931,7 @@ describe("Lightyear review remediation", () => {
     mockedReadFile.mockImplementation(async () => (readIdx++ % 2 === 0 ? statement : gains) as any);
     const { api, handler } = setupLightyearTool("book_lightyear_trades");
     const payload = parseMcpResponse((await handler({
-      file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/gains.csv",
+      file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv",
       investment_account: 1550, broker_account: 1120, dry_run: false,
     })).content[0]!.text) as any;
 
@@ -6161,7 +6161,7 @@ describe("Lightyear review remediation", () => {
     mockedReadFile.mockImplementation(async () => (readIdx++ % 2 === 0 ? statement : gains) as any);
     const context = createTestRuntimeSafetyContext();
     const capital_gains_file_ref = context.fileReferenceStore.issue({
-      canonicalPath: "/tmp/lightyear.csv", kind: "file", operation: "lightyear_gains_input",
+      canonicalPath: "/tmp/CapitalGainsStatement-gains,FIFO.csv", kind: "file", operation: "lightyear_gains_input",
     });
     const handler = registerBookingHandler(context, planApi(), "book_lightyear_trades");
     const payload = parseMcpResponse((await handler({
@@ -6299,7 +6299,7 @@ describe("loadPendingDuplicateJournals", () => {
 
 describe("Lightyear CSV text with planted sandbox delimiters (F-IMPORT-SOURCE-MARKER-CANONICAL)", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
     mockedReadFile.mockReset();
   });
 
@@ -6364,7 +6364,7 @@ describe("Lightyear execute after the inbox file_ref expired (#13)", () => {
   type ExecutePayload = { mode?: string; new_entries?: number; created?: number; category?: string; reason?: string; error?: string };
   const MINUTE = 60_000;
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
   });
   const issueRef = (context: ReturnType<typeof createTestRuntimeSafetyContext>) => context.fileReferenceStore.issue({
     canonicalPath: "/tmp/lightyear.csv", kind: "file", operation: "lightyear_statement_input",
@@ -6456,7 +6456,7 @@ describe("Lightyear execute after the inbox file_ref expired (#13)", () => {
 
 describe("Lightyear trade warnings for rows that still matter (#7)", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
   });
 
   it("drops FX warnings for already-booked references and skipped tickers and counts them", async () => {
@@ -6505,7 +6505,7 @@ describe("Lightyear trade warnings for rows that still matter (#7)", () => {
 describe("Lightyear account overrides never book into equity (A6)", () => {
   const equityAccounts = [...PLAN_ACCOUNTS, { id: 2960, is_deleted: false, is_valid: true, code: "2960", title_est: "Jaotamata kasum", name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital" }];
   beforeEach(() => {
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/lightyear.csv" });
+    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
   });
 
   it("refuses a trades dry run with loss_account on retained earnings", async () => {

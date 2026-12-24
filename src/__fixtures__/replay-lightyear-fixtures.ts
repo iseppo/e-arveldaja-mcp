@@ -222,7 +222,7 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     trades("monthly journal inspection, fair value after a transition", decodeAnswer((await fairValue.run({ ...fairValueArgs, dry_run: true })).result));
 
     // A USD sale kept in the pool, matched to its capital-gains row (Lightyear's own gain beside the ECB-valued one).
-    const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026.csv");
+    const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026,FIFO.csv");
     writeFileSync(gainsFile, ["Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)",
       ["17/04/2026 14:10:12", "AMD", "AMD", "US0079031078", "United States", "equity", "0", "1", "61.65", "85.00", "23.35"].map(value => `"${value}"`).join(",")].join("\n") + "\n");
     const poolSellFile = statementFile(folder, "2026-04-01_2026-04-30", [
@@ -286,7 +286,7 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       // src/lightyear/cross-source.ts applyCrossSourceOutcome).
       const saleFile = statementFile(folder, "2026-03-01_2026-03-19", [
         row("11/03/2026 10:00:00", "OR-CSVSALE", "SAP", EUR_ASSET.isin, "Sell", "1", "EUR", "120", "120", "0", "1", "119", "0")]);
-      const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026.csv");
+      const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026,FIFO.csv");
       writeFileSync(gainsFile, "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n"
         + ["11/03/2026 10:00:00", "SAP", "SAP", EUR_ASSET.isin, "Germany", "equity", "1", "1", "90", "120", "29.99"].map(value => `"${value}"`).join(",") + "\n");
       const otherSourceSale = (id: number, amount: number): Journal => ({ id, document_number: `LY:OR-MCP-SALE${id}`, effective_date: "2026-03-11",

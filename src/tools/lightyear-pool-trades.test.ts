@@ -53,7 +53,7 @@ vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 const mockedReadFileCapped = vi.mocked(readFileCapped);
 const mockedResolveFileInput = vi.mocked(resolveFileInput);
 
-const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026.csv";
+const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026,FIFO.csv";
 const GAINS_HEADER = "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)";
 /** Synthetic accounts: 1120 broker (plan 1020), 1550 investment (plan 1100). */
 const ACCOUNTS = { investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
@@ -719,7 +719,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     load([S, B], [S_GAIN, gain("10/04/2026 10:00:00", "60.00", "80.08")]);
     const env = fcTool();
     const dry = await env.run({ ...withGains, dry_run: true });
-    expect((dry.payload.warnings ?? []).some(warning => warning.includes("Ambiguous FIFO match") && warning.includes("OR-TESTFCS"))).toBe(true);
+    expect((dry.payload.warnings ?? []).some(warning => warning.includes("Ambiguous gains report match") && warning.includes("OR-TESTFCS"))).toBe(true);
     expect(resultFor(dry.payload, "OR-TESTFCS")).toMatchObject({ status: "skipped" });
     expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_failed");
   });
@@ -973,7 +973,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     const env = tradesTool();
     const { dry } = await env.book(withGains);
     expect(env.create).toHaveBeenCalledOnce();
-    expect(dry.payload.warnings?.join(" ") ?? "").not.toMatch(/Ambiguous FIFO/);
+    expect(dry.payload.warnings?.join(" ") ?? "").not.toMatch(/Ambiguous gains report/);
   });
 
   it("omits ambiguous FIFO warnings for already booked sales", async () => {
@@ -982,7 +982,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
       id: i + 1, document_number: `LY:${ref}`, effective_date: "2026-07-10", registered: true, postings: [],
     })) });
     const dry = await env.run({ ...withGains, dry_run: true });
-    expect(dry.payload.warnings?.join(" ") ?? "").not.toMatch(/Ambiguous FIFO/);
+    expect(dry.payload.warnings?.join(" ") ?? "").not.toMatch(/Ambiguous gains report/);
   });
 
   it.each(["wrong ISIN", "two candidates", "wrong proceeds", "different quantity", "unrelated", "matched", "unpadded"])(
@@ -1003,7 +1003,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
         expect(resultFor(dry.payload, "OR-FUND")?.cost_basis).toBe(scenario === "unrelated" ? 1000 : 950);
       } else {
         expect(env.create).not.toHaveBeenCalled();
-        expect(resultFor(dry.payload, "OR-FUND")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/FIFO/) });
+        expect(resultFor(dry.payload, "OR-FUND")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/gains report/) });
       }
     },
   );
@@ -1033,7 +1033,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     const env = tradesTool({ journals: [{ id: 7, document_number: "LY:OR-B", effective_date: "2026-07-10", registered: true } as Journal] });
     const { dry } = await env.book(withGains);
     expect(resultFor(dry.payload, "OR-A")?.status).toBe("skipped");
-    expect(dry.payload.warnings?.join(" ")).toMatch(/Ambiguous FIFO/);
+    expect(dry.payload.warnings?.join(" ")).toMatch(/Ambiguous gains report/);
     expect(env.create).not.toHaveBeenCalled();
   });
 
@@ -1357,7 +1357,8 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it("T-FC2: a commit failure after the sell's journal is recovered on the next run without a second journal", async () => {
+  it.each(["FIFO", "AVERAGE_COST"])("T-FC2: a commit failure after the sell's journal is recovered on the next run without a second journal (%s report)", async report => {
+    const withGains = { capital_gains_file: GAINS_PATH.replace("FIFO", report) };
     load([S, B], [S_GAIN]);
     const env = fcTool();
     const dry = await env.run({ ...withGains, dry_run: true });
@@ -1377,6 +1378,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
       { ref: "OR-TESTFCB", state: "committed", journal_id: 9002 },
     ]);
     expect(env.created.map(journal => journal.document_number)).toEqual(["LY:OR-TESTFCS", "LY:OR-TESTFCB"]);
+    expect(env.ledger.get(9001)!.title!.endsWith(" (kaalutud keskmine)")).toBe(report === "AVERAGE_COST");
   });
 
   it("persists the returned ID on the unresolved intent across bundle reads", () => {

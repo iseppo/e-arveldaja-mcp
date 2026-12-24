@@ -367,6 +367,13 @@ export function gainsAccountConflict(name: string | undefined, account: string |
   return !!match && match[1]!.toUpperCase() !== account.toUpperCase();
 }
 
+/** The cost method Lightyear writes at the end of the gains report's name. The content does not show it. */
+export function gainsMethodFromFileName(name: string | undefined): "fifo" | "weighted_average" | null {
+  const base = name?.split(/[\\/]/).pop() ?? "";
+  const match = /^(?:Lightyear)?CapitalGainsStatement-.*,(FIFO|AVERAGE_COST)(?: \(\d+\))?\.csv$/i.exec(base);
+  return match ? match[1]!.toUpperCase() === "FIFO" ? "fifo" : "weighted_average" : null;
+}
+
 /** Statement period from the file name (`…-YYYY-MM-DD_YYYY-MM-DD_…`). */
 export function statementPeriodFromFileName(name: string | undefined): { from: string; to: string } | null {
   if (!name) return null;

@@ -128,7 +128,7 @@ describe("Lightyear gains proceeds are compared as spelled (Astra EV4 B4 P5)", (
     expect(decide([gain(120_000.00000002, 100_000)]).basis).toBeUndefined();
     const boundary = decide([gain(120_000, 100_000)]);
     expect(boundary.basis).toBe(100_000);
-    expect(boundary.warnings.some(warning => warning.startsWith("Inexact FIFO match"))).toBe(true);
+    expect(boundary.warnings.some(warning => warning.startsWith("Inexact gains report match"))).toBe(true);
   });
 
   it("with a second exact row the out-of-bound row is not a competitor: the exact row matches uniquely", () => {

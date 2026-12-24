@@ -10,6 +10,14 @@ Details: `compare_cost_methods` runs the booking engine over an in-memory USD ba
 
 Details: `compare_cost_methods.splits` with `isin`, `first_day`, `new_shares` and `old_shares`. A price change that was not a split is confirmed with `no_split_isins`. Both are shown in the result.
 
+**Lightyear's gains report no longer has to be FIFO.** When you export it, you can choose FIFO or weighted average. Before, the assistant took every such report for FIFO, so a company using weighted average could later be refused for changing its method. Now it reads the method from the file name, saves it with each sale and checks that the company keeps one method. Pick your company's method in Lightyear and keep the file name. If the file was renamed, the assistant asks which method you chose.
+
+Details: the name ends with `FIFO` or `AVERAGE_COST`; otherwise `book_lightyear_trades` needs `capital_gains_method`, and it refuses a value that contradicts the name. The method is part of the approved plan. New sales from a weighted average report have `(kaalutud keskmine)` at the end of the journal title. FIFO titles have not changed. `capital_gains_method_change` changes the method at the start of a financial year when sales come from the report.
+
+**If you booked earlier sales from a weighted average report, you can say so once.** The old records do not show the method and still count as FIFO. When this matters, the assistant explains it and asks. Your answer is saved, and existing entries do not change.
+
+Details: `earlier_gains_method` with `method: "weighted_average"`, `through` and `owner_confirmed: true`, saved with the next trade booked. It covers only sales without a recorded method up to that day.
+
 ## [0.64.0] - 2026-12-24
 
 Christmas Edition 2. Häid jõule, teist korda!

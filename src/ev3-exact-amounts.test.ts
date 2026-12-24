@@ -113,7 +113,7 @@ describe("exact Lightyear FIFO proceeds bounds (Astra EV3 P5)", () => {
     const warnings: string[] = [];
     const matched = matchSellsToCapitalGains(extractTrades(sale(cents)).trades, [gain(boundary, 0.5), gain(exact, 0.25)], warnings);
     expect(matched.has("OR-EURSELL01")).toBe(false);
-    expect(warnings.some(warning => warning.startsWith("Ambiguous FIFO match"))).toBe(true);
+    expect(warnings.some(warning => warning.startsWith("Ambiguous gains report match"))).toBe(true);
   });
 
   it("the same sale with only the exact row matches it", () => {

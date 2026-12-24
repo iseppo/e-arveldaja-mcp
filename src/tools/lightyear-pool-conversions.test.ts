@@ -28,7 +28,7 @@ vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 const mockedReadFileCapped = vi.mocked(readFileCapped);
 const mockedResolveFileInput = vi.mocked(resolveFileInput);
 
-const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026.csv";
+const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026,FIFO.csv";
 const GAINS_HEADER = "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)";
 /** Synthetic accounts: 1120 broker (plan 1020), 1550 investment (plan 1100). */
 const ACCOUNTS = { investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };

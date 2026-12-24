@@ -473,7 +473,7 @@ const PROMPT_DEFINITIONS = [
       month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional().describe("Closed calendar month YYYY-MM for the Lightyear import."),
       file_path: optionalAbsolutePath("Absolute path to Lightyear AccountStatement CSV file"),
       file_ref: optionalFileReference("Statement file reference from the accounting inbox"),
-      capital_gains_path: optionalAbsolutePath("Absolute path to Lightyear CapitalGainsStatement CSV for broker FIFO sales only"),
+      capital_gains_path: optionalAbsolutePath("Absolute path to Lightyear CapitalGainsStatement CSV for sales at the broker's cost (exported with FIFO or average cost)"),
       capital_gains_file_ref: optionalFileReference("Capital gains file reference from the accounting inbox"),
       investment_account: optionalPositiveId("Investment account required for trade drafts (e.g. 1550)"),
       broker_account: optionalPositiveId("Broker cash account required for booking (e.g. 1120)"),

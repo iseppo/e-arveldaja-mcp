@@ -22,7 +22,7 @@ const ACCOUNTS = { investment_account: 1550, broker_account: 1120, gain_loss_acc
 
 let statementRows: string[][] = [];
 let gainsRows: string[][] = [];
-const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026.csv";
+const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026,FIFO.csv";
 const GAINS_HEADER = "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)";
 
 function tradesTool(options: Parameters<typeof setupPoolTool>[2] = {}) {

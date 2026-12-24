@@ -11,9 +11,9 @@
 | Ost varasema USD jäägi eest, müügist dollarite kontole jätmine, eraldi või ebaselge valuutavahetus | Kuu konto väljavõte. Varasemaid dollareid võib ostuks kasutada. |
 | Dividendid, intressid, fondide väljamaksed või üksikkanded | Konto väljavõte |
 | Ühendus või osa andmeid puudub, tehinguliiki ei saa automaatselt töödelda | Konto väljavõte. Kui ka see tehingut ei selgita, jääb kanne kontrolli. |
-| Müügid, mille soetusmaksumus võetakse otse Lightyeari FIFO-aruandest | Konto väljavõte ja sama konto ning perioodi kapitalitulu aruanne, meetod FIFO |
+| Müügid, mille soetusmaksumus võetakse otse Lightyeari aruandest | Konto väljavõte ja sama konto ning perioodi kapitalitulu aruanne ettevõtte meetodiga (FIFO või kaalutud keskmine) |
 
-**Esimesel korral** kontrolli ettevõtte arvestusmeetodit ja perioodile eelneva päeva positsioone. Programmis arvutamiseks on vaja allesjäänud koguseid ja bilansilisi väärtusi eurodes. FIFO puhul on tarvis eraldi ostupartiisid, kaalutud keskmise puhul piisab koondseisust ISIN-i kohta. Puuduvad algandmed taasta varasematest väljavõtetest ja raamatupidamisest. Maakleri FIFO-aruandest üksi ei piisa, kui ostutasud on soetusmaksumuses või väärtus on hiljem muutunud.
+**Esimesel korral** kontrolli ettevõtte arvestusmeetodit ja perioodile eelneva päeva positsioone. Programmis arvutamiseks on vaja allesjäänud koguseid ja bilansilisi väärtusi eurodes. FIFO puhul on tarvis eraldi ostupartiisid, kaalutud keskmise puhul piisab koondseisust ISIN-i kohta. Puuduvad algandmed taasta varasematest väljavõtetest ja raamatupidamisest. Maakleri aruandest üksi ei piisa, kui ostutasud on soetusmaksumuses või väärtus on hiljem muutunud.
 
 **Kui kontol on varasemaid dollareid**, vajab programm USD algseisu esmakordseks seadmiseks konto väljavõtet konto avamisest kuni algseisu kuupäevani. Näiteks novembri arvestuse alustamisel võib see tähendada väljavõtet konto avamisest 31. oktoobrini ja eraldi novembrikuu faili. Hiljem piisab USD ümberhindluseks väljavõttest alates eelmisest kontrollitud seisust. Kui varem lahendamata jäänud USD müügi tõttu tuleb algseis uuesti seada, võib programm küsida erandina ka kapitalitulu aruannet.
 
@@ -24,7 +24,7 @@ Kui oled alustanud FIFO või kaalutud keskmisega partiiarvestust, jätka seda ka
 [Lightyeari aruannete juhend](https://lightyear.com/et-ee/help/trading-and-investments/tax-and-statement) aitab leida õige konto aruanded. Veebis vali profiiliikoon → Seaded → Konto, mobiilis Tehingud → Aruanded. Kirjendamiseks vali CSV-vorming. Jäta alles algne failinimi.
 
 - **Konto väljavõte** algab nimega `AccountStatement-LY-`.
-- **Kapitalitulu aruanne** algab nimega `LightyearCapitalGainsStatement-`. Kontrolli, et meetod oleks FIFO. Kasumiaruanne ja kulude aruanne on teised dokumendid.
+- **Kapitalitulu aruanne** algab nimega `LightyearCapitalGainsStatement-`. Aruannet alla laadides saad valida FIFO või kaalutud keskmise. Vali ettevõtte meetod ja ära muuda faili nime: selle lõpus on `FIFO` või `AVERAGE_COST` ja ainult sealt on meetod näha. Kasumiaruanne ja kulude aruanne on teised dokumendid.
 
 **Enne kinnitamist** kontrolli ettevõtet, kontot, tehinguid, valuutavahetusi ja saldosid. MCP konto pikk tunnus erineb väljavõtte lühikoodist. Esimesel korral kinnita nende vastavus. Säilita koos kandega tehingute loend, koondkande arvutus ja algseisu kontroll. MCP põhjal loodud viited on kohalikud. Assistent küsib andmed enne salvestamist uuesti. Muudatuse korral vaata uus eelvaade üle. Kui eelmise kuu lõppseis muutus näiteks aktsiate jagunemise tõttu, lisa paranduse alusdokumendi viide (`adjustment_id`) ja uue võrdluse viide (`reconciliation_id`).
 
@@ -65,7 +65,7 @@ Programm ei vähenda dividendimakse maksusummat automaatselt. Enne oma väljamak
 
 ## Kui kontol on ka dollareid, müüke või dividende
 
-> Kontrolli Lightyeari väljavõtet. Kui kasutame maakleri FIFO meetodit, võrdle ka kapitalitulu aruannet. Näita kuude kaupa ostud, müügid, tasud, dollarisaldo kasutus ja kontrollimist vajavad read. Ära veel midagi kirjenda.
+> Kontrolli Lightyeari väljavõtet. Kui võtame soetusmaksumuse maakleri aruandest, võrdle ka kapitalitulu aruannet. Näita kuude kaupa ostud, müügid, tasud, dollarisaldo kasutus ja kontrollimist vajavad read. Ära veel midagi kirjenda.
 
 Anna kaasa algne väljavõte. Vali tööriistas `book_lightyear_trades` kinnitatud `reporting_method` ja `monthly_register: true`. Jäta `monthly_eur_buys` välja. Register näitab plaanitud üksikkannete deebetit ja kreeditit kontode ning dimensioonide kaupa. Kui osa toiminguid ebaõnnestub, vaata iga rea tulemust. Registri summasid uuesti ei kirjendata.
 
@@ -146,5 +146,5 @@ Esimesel üleminekul lisa tööriista `book_lightyear_trades` tavapärastele kon
 
 - Valik `monthly_eur_buys` sobib kuule, mille kogu väljavõte sisaldab ainult otse eurodes tehtud börsiaktsiate oste. Segakuu korral kasuta `monthly_mixed`. Ära lõika neid ridu algfailist välja.
 - Kui kogu ostunimekiri ei mahu eelvaatesse, ära kinnita valimit. Varasem USD positsioon, lõpetamata kanne, muudetud väljavõte või vastuoluline arvestusmeetod võib samuti vajada käsitsi kontrolli.
-- Müügi eel kontrolli tegelikku bilansilist väärtust koos võimalike ostutasude ja ümberhindlustega. Maakleri FIFO-raport üksi ei pruugi seda näidata.
+- Müügi eel kontrolli tegelikku bilansilist väärtust koos võimalike ostutasude ja ümberhindlustega. Maakleri aruanne üksi ei pruugi seda näidata.
 - Teise arvutisse kolimisel lõpeta pooleliolevad toimingud. Ettevõtte andmeeksport sisaldab tehinguajalugu. Impordi see tühja ajalukku ja säilita ka algdokumendid. Ära kustuta varasemat ajalugu blokeeringu eemaldamiseks.

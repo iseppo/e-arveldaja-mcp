@@ -52,7 +52,7 @@ function openings(records: readonly unknown[]): string[] {
     .map(record => record.as_of);
 }
 
-const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026.csv";
+const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026,FIFO.csv";
 const GAINS_HEADER = "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)";
 /** A USD sale kept in USD (`sell_in`): 100.00 USD. */
 const SELL = ["10/02/2026 10:00:00", "OR-TESTSELL1", "AMD", "US0079031078", "Sell", "1", "USD", "100", "100.00", "0", "0", "100.00", "0"];

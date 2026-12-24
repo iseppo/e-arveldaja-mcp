@@ -203,11 +203,13 @@ export function groupMonthlyMixed(
   };
   if (JSON.stringify({ review, postings }).length + 512 > MAX_UNTRUSTED_TEXT_CHARS) return "The complete breakdown is too large for one approval. Review individual entries instead.";
   const title = mixedTitle(summary);
+  const gains_method = projection.commands.find(c => c.gains_method)?.gains_method;
   const command: TradeCommand = {
+    ...(gains_method ? { gains_method } : {}),
     reference, date, title, postings, ticker: "", tradeType: "Mixed", mixed: { summary, events },
     resultRow: { reference, ticker: "", date, type: "Mixed", eur_amount: postings.filter(p => p.type === "D").reduce((n,p) => n + Math.round(p.amount * 100), 0) / 100, status: "would_create" },
-    reviewProjection: stripUndefinedDeep({ reference, date, mixed_summary: review }) as PlanRecord,
-    auditSummary: title, auditDetails: { effective_date: date, mixed_summary: summary, postings },
+    reviewProjection: stripUndefinedDeep({ reference, date, gains_method, mixed_summary: review }) as PlanRecord,
+    auditSummary: title, auditDetails: { effective_date: date, ...(gains_method ? { gains_method } : {}), mixed_summary: summary, postings },
   };
   projection.commands = [command];
   projection.planned = [{ kind: "command", command }];
