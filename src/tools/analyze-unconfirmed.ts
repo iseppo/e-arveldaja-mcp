@@ -1,4 +1,4 @@
-import { UNCONFIRMED_DUPLICATE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import { DUPLICATE_SCAN_WINDOW_DAYS, UNCONFIRMED_DUPLICATE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
@@ -32,8 +32,8 @@ import {
   unverifiedMarkerTransferClaim,
   type OneSidedInference,
 } from "../banking/reconciliation/inter-account-matcher.js";
-import { runSuggestMatches } from "../banking/reconciliation/executor.js";
-import type { SuggestMatchRow } from "../banking/reconciliation/types.js";
+import { runInterAccountMatching, runSuggestMatches } from "../banking/reconciliation/executor.js";
+import type { InterAccountMatchResult, PairResult, SuggestMatchRow } from "../banking/reconciliation/types.js";
 import { comparableTransactionAmount, isAmbiguousForeignInvoiceBase, sameAmountToTheCent } from "../banking/reconciliation/match-score.js";
 import { isSaleCreditNoteOrUnknownType } from "../banking/reconciliation/document-reference.js";
 import { legacyTruncatedCamtMarkerHint } from "../camt/duplicate-identity.js";
@@ -43,6 +43,9 @@ import { bankTransactionDirection, storedTypeContradictsMarker, signedBankTransa
 import { DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, saleCreditNoteNextAction } from "../banking/transaction-material-snapshot.js";
 import { decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
 import { BookingGuard } from "../booking-guard.js";
+import { ConnectionSwitchInterruptedError } from "../connection-safety.js";
+import { HttpError } from "../http-client.js";
+import { isSetupModeError } from "../server/setup-mode.js";
 import { payrollRemainderRoutes, type PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
 
 /** Known fee/charge patterns for expense detection */
@@ -258,10 +261,19 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         }
         return bookedForAnotherRowIds;
       };
+      // Two waiting rows can be one transfer. Reconcile's own dry matching says whether it books them as a pair or holds
+      // them; it runs at most once, and only when another own account has a waiting own-transfer row within its search radius.
+      // "failed": a read of that run failed, so no own-transfer row may be offered for booking on its own.
+      let interAccountMatch: InterAccountMatchResult | "failed" | undefined;
+      const pairOf = (tx: Transaction): PairResult | undefined =>
+        interAccountMatch === "failed" ? undefined
+          : interAccountMatch?.matchedPairs.find(row => row.outgoing_transaction_id === tx.id || row.incoming_transaction_id === tx.id);
       const reconcileReviewReason = (tx: Transaction, targetDim: number): string | undefined => {
         const txDirection = bankTransactionDirection(tx);
         for (const other of allProject) {
           if (other.id === tx.id || other.accounts_dimensions_id !== targetDim) continue;
+          // A row reconcile books with its own other side is no candidate for this one.
+          if (pairOf(other)) continue;
           if (Math.abs(toUtcDay(tx.date) - toUtcDay(other.date)) / MS_PER_DAY > UNCONFIRMED_DUPLICATE_WINDOW_DAYS) continue;
           const otherTarget = inferOneSidedTransfer(other, inferenceLookups, inferenceCache);
           if (otherTarget.targetDimension !== tx.accounts_dimensions_id) continue;
@@ -302,6 +314,40 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           return feeDifferingJournalReason(tx, comparableTransactionAmount(tx), title(tx.accounts_dimensions_id), title(targetDim), feeJournalIds, allJournals);
         }
         return undefined;
+      };
+
+      // The evidence any own-transfer advice below starts from. Wider than reconcile's inference, which ignores company
+      // names shorter than four letters.
+      const claimsOwnTransfer = (row: Transaction): boolean => {
+        if (isCamtCounterpartyIbanOmitted(row)) return false;
+        const iban = counterpartyIbanOf(row);
+        return ownIbanToDimension.has(iban) || ownIbansWithoutDimension.has(iban) || sameCompanyIdentity(row.bank_account_name, companyLegalName);
+      };
+      const reconcileOutcome = async (tx: Transaction): Promise<{ pair?: PairResult; heldReason?: string }> => {
+        if (!claimsOwnTransfer(tx) || !allProject.some(other => other.accounts_dimensions_id !== tx.accounts_dimensions_id &&
+          Math.abs(toUtcDay(tx.date) - toUtcDay(other.date)) / MS_PER_DAY <= DUPLICATE_SCAN_WINDOW_DAYS && claimsOwnTransfer(other))) return {};
+        try {
+          interAccountMatch ??= await runInterAccountMatching(api, { maxDateGap: undefined, targetAccountsDimensionsId: undefined });
+        } catch (error) {
+          if (error instanceof ConnectionSwitchInterruptedError || isSetupModeError(error) || (error instanceof HttpError && error.status === 401)) throw error;
+          process.stderr.write(`analyze_unconfirmed_transactions: transfer pair check failed: ${error instanceof Error ? error.message : String(error)}\n`);
+          interAccountMatch = "failed";
+        }
+        if (interAccountMatch === "failed") {
+          return { heldReason: "Looks like an own-account transfer, but a read failed, so it could not be checked whether another waiting row is its other side. Do not confirm it yet: run the analysis again, or compare both bank statements." };
+        }
+        const match = interAccountMatch;
+        const id = tx.id!;
+        const pair = pairOf(tx);
+        if (pair) return { pair };
+        if (match.matchedOneSided.some(row => row.transaction_id === id)) return {};
+        const handled = match.skippedAlreadyHandled.find(row => row.transaction_id === id);
+        return {
+          heldReason: match.ambiguousPairs.find(row => row.outgoing_transaction_id === id || row.candidate_incoming_transaction_ids.includes(id))?.reason
+            ?? [...match.ambiguousRefless, ...match.crossCurrencyPairs, ...match.errors].find(row => row.transaction_ids.includes(id))?.reason
+            ?? (handled ? `Journal #${handled.existing_journal_id} already books this own-account transfer. Do not confirm the row; check the bank statements.`
+              : "Looks like an own-account transfer, but reconcile does not book it by itself, and another own account has a waiting transfer row that may be its other side. Compare both bank statements; if they are one transfer, confirm only one of the rows."),
+        };
       };
 
       // Build a broader index: journals with any posting touching a bank account dimension.
@@ -384,6 +430,26 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           suggested_action: "manual_review", code: "mirror_iban_conflict",
           reason: `Journal #${id} matches the amount but the counterparty account evidence conflicts. Check both statements before booking or deleting the row.`,
         });
+
+        // Reconcile books the pair once and deletes the other row: confirming each leg would book the transfer twice, so
+        // neither gets a distribution. Checked before the duplicate detection: reconcile has already ruled out the journals
+        // that book the pair, so an unrelated journal of the same amount must not split the advice.
+        const reconciled = hasUnverifiableCamtMarker(tx) ? {} : await reconcileOutcome(tx);
+        if (reconciled.pair) {
+          const { outgoing_transaction_id: outId, incoming_transaction_id: inId, confidence } = reconciled.pair;
+          suggestions.push({
+            transaction_id: tx.id!,
+            date: tx.date,
+            amount: tx.amount,
+            currency: tx.cl_currencies_id,
+            description: tx.description,
+            bank_account_name: tx.bank_account_name,
+            suggested_action: "confirm_inter_account",
+            reason: `Transactions ${outId} and ${inId} are the two sides of one own-account transfer. Run reconcile_bank_transactions mode "inter_account_dry_run"; its plan, executed after the owner approves, books the pair once (confirms ${outId}, deletes the duplicate row ${inId}). Do not confirm either row on its own.`,
+            match_confidence: confidence,
+          });
+          continue;
+        }
 
         // --- 1. Duplicate detection: journal already exists for this amount/bank account within the date window ---
         let dupMatches: JournalMatch[] | undefined;
@@ -617,7 +683,10 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         const ibanTargets = !markerUnverified && counterpartyIban && ownIbanToDimension.has(counterpartyIban)
           ? [...ownIbanToDimension.get(counterpartyIban)!].filter(d => d !== txDim)
           : [];
-        if (ibanTargets.length > 1) {
+        if (ibanTargets.length > 1 && reconciled.heldReason) {
+          suggestions.push(heldForReview(reconciled.heldReason));
+          isInterAccount = true;
+        } else if (ibanTargets.length > 1) {
           suggestions.push({
             transaction_id: tx.id!,
             date: tx.date,
@@ -633,7 +702,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         } else if (ibanTargets.length === 1) {
           const targetDim = ibanTargets[0]!;
           const booked = alreadyBookedTransfer(targetDim);
-          const heldReason = booked ? undefined : reconcileReviewReason(tx, targetDim);
+          const heldReason = booked ? undefined : reconcileReviewReason(tx, targetDim) ?? reconciled.heldReason;
           if (booked) {
             suggestions.push(booked);
             isInterAccount = true;
@@ -697,6 +766,9 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
                 ...heldForReview(`Counterparty name matches the company, but its counterparty IBAN is not a registered own bank account; reconcile_inter_account_transfers books it only once the other account's mirror row proves the transfer. Register the account in e-arveldaja or check the statements before confirming.`),
                 code: "unregistered_iban_needs_mirror",
               });
+              isInterAccount = true;
+            } else if (otherDimensions.length > 0 && reconciled.heldReason) {
+              suggestions.push(heldForReview(reconciled.heldReason));
               isInterAccount = true;
             } else if (otherDimensions.length === 1) {
               const targetDim = otherDimensions[0]!;

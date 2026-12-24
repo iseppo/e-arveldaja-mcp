@@ -49,6 +49,7 @@ const receipt = (fields: Partial<Transaction> = {}) => withSignedCamtMarker({ id
 const reconciliationApi = (transactions: Transaction[]) => {
   const resolved = (value: unknown) => vi.fn().mockResolvedValue(value);
   return { transactions: { listAll: resolved(transactions), get: vi.fn(async (id: number) => transactions.find(tx => tx.id === id)), invalidateListCache: vi.fn() },
+    clients: { listAllCached: resolved([]) },
     saleInvoices: { listAll: resolved([sale]), get: resolved(sale), invalidateListCache: vi.fn() },
     purchaseInvoices: { listAll: resolved([]), invalidateListCache: vi.fn() },
     journals: { listAll: resolved([]), listAllWithPostings: resolved([]), invalidateListCache: vi.fn() },

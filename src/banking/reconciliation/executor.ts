@@ -1195,14 +1195,12 @@ async function loadExactMatchProjection(
   return { projection, threshold, purchases: allPurchases };
 }
 
-/** The state treasury's clients; an unreadable client list proves none, so their rows stay in review as any other payer's. */
+/**
+ * The state treasury's clients. An unreadable client list fails the run like an unreadable invoice list: without the
+ * treasury's own holds a cut text could be confirmed by reference.
+ */
 async function loadStateTreasuryClientIds(api: ApiContext, pending: readonly Transaction[]): Promise<ReadonlySet<number>> {
-  if (!pending.some(tx => tx.clients_id != null)) return new Set();
-  try {
-    return stateTreasuryClientIds(await api.clients.listAllCached(120));
-  } catch {
-    return new Set();
-  }
+  return pending.some(tx => tx.clients_id != null) ? stateTreasuryClientIds(await api.clients.listAllCached(120)) : new Set();
 }
 
 /**

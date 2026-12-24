@@ -38,6 +38,7 @@ function exactApi() {
       get: vi.fn(async () => ({ ...current, status: registered ? "CONFIRMED" : "PROJECT",
         ...(registered ? { items: [{ relation_table: "sale_invoices", relation_id: 501, amount: 100, base_amount: 100 }] } : {}) })),
       confirm: vi.fn(async () => { registered = true; return {}; }) },
+    clients: { listAllCached: vi.fn(async () => []) },
     saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn(async () => [currentSale]), get: vi.fn(async () => currentSale) },
     purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn(async () => []) },
     journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn(async () => registered ? [journal] : []) },

@@ -46,7 +46,7 @@ function setup(overrides: Record<string, unknown> = {}) {
     saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([matchingSale()]) },
     purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },
     journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn().mockResolvedValue([]) },
-    clients: { findByName: vi.fn().mockResolvedValue([]) },
+    clients: { findByName: vi.fn().mockResolvedValue([]), listAllCached: vi.fn(async () => []) },
     readonly: {
       getBankAccounts: vi.fn().mockResolvedValue([]),
       getAccountDimensions: vi.fn().mockResolvedValue([]),

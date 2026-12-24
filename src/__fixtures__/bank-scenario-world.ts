@@ -146,9 +146,9 @@ export interface World {
 
 let fileCounter = 0;
 
-export function createWorld(banks: WorldBank[]): World {
+export function createWorld(banks: WorldBank[], companyName = COMPANY): World {
   const ledger = new FakeRikLedger({
-    companyName: COMPANY,
+    companyName,
     bankAccounts: banks.map(bank => ({ dimensionId: bank.dimensionId, accountsId: 1020, iban: bank.iban, name: bank.name })),
     accounts: [{ id: FEE_ACCOUNT, name: "Muud finantskulud", dimensions: [{ id: FEE_DIMENSION, title: "Wise tasud" }] }],
     clients: [{ id: 77, name: "Wise" }],

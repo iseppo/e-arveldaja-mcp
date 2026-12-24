@@ -24,8 +24,9 @@ import { bankReferenceClipped } from "../../bank-transaction-create.js";
 import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "../payroll-remainder-route.js";
 import { salaryPaymentEvidence } from "../salary-payment.js";
 import { isStateTreasuryPayment } from "../state-treasury.js";
-import { readStateTreasuryPayment, type StateTreasuryReading } from "./state-treasury-match.js";
-import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceDirectionConflictSkip, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNoteOrUnknownType, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, storedTypeReversesInvoice } from "./document-reference.js";
+import { readStateTreasuryPayment, treasuryTextNamesWholeNumber, type StateTreasuryReading } from "./state-treasury-match.js";
+import { mayNameLongerNumber, readPaymentText } from "./payment-text-number.js";
+import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeInvoiceState, describeNamedNumbers, documentReferenceOnTransaction, invoiceDirectionConflictSkip, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNoteOrUnknownType, readNamedNumbers, sameFullCounterpartyName, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, storedTypeReversesInvoice, type NamedInvoicePoolEntry } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
   ExactConfirmDescriptor,
@@ -298,6 +299,25 @@ function payeeContradiction(tx: Transaction, type: MatchCandidate["type"], inv: 
   return bothRegistered ? "the payee's registered name is not the invoice's client" : undefined;
 }
 
+/**
+ * Live invoices, paid and draft ones too, whose longer number the text may name instead of the matched one: "Arve 1024 2"
+ * is 1024/2 as well as 1024. Another supplier's invoice does not count when the payee is known to be the matched one's;
+ * the state treasury is paid for other bodies, so there the payee settles nothing.
+ */
+function longerNumberInvoices(
+  tx: Transaction, match: MatchCandidate, pool: readonly NamedInvoicePoolEntry[], treasury: boolean,
+): NamedInvoicePoolEntry[] {
+  // Also when no label names the number: a bank reference may point to 2026-120 while the text says "2026-120/2".
+  const number = match.matched_document_reference ?? match.number;
+  if (!number) return [];
+  const read = readPaymentText(tx);
+  const knownPayee = !treasury && match.type === "purchase_invoice" && match.clients_id != null
+    && (tx.clients_id != null ? tx.clients_id === match.clients_id : sameFullCounterpartyName(tx.bank_account_name, match.client_name));
+  return pool.filter(inv => inv.type === match.type && inv.id !== match.id && !isInvalidatedPurchaseInvoice(inv)
+    && !(knownPayee && inv.clients_id != null && inv.clients_id !== match.clients_id)
+    && mayNameLongerNumber(read, number, inv.number)).sort((a, b) => a.id - b.id);
+}
+
 /** The candidate a guarded rule selected; the confidence stays the score. */
 function ruleCandidate(
   tx: Transaction, type: MatchCandidate["type"], inv: SaleInvoice | PurchaseInvoice, number: string, rule: NonNullable<MatchCandidate["auto_confirm_rule"]>,
@@ -314,7 +334,8 @@ function ruleCandidate(
 
 /**
  * The invoice a state treasury payment settles, or why it stays in review. A hold does not block the other rules when
- * the treasury has an unpaid invoice of its own for the same amount: that one is matched like any other client's.
+ * the treasury has an unpaid invoice of its own for the same amount: that one is matched like any other client's. A
+ * text that may have lost its end blocks them always.
  */
 function stateTreasuryReading(
   tx: Transaction, sales: readonly SaleInvoice[], purchases: readonly PurchaseInvoice[],
@@ -324,9 +345,9 @@ function stateTreasuryReading(
     && !isInvalidatedPurchaseInvoice(inv) && inv.payment_status !== "PAID" && sameAmountToTheCent(tx.amount, inv.gross_price ?? Number.NaN);
   const blocks = !(sales.some(isOwnUnpaid) || purchases.some(isOwnUnpaid));
   const reading = readStateTreasuryPayment(tx, sales, purchases, pending);
-  if (reading.kind === "hold") return { ...reading, blocks: reading.blocks && blocks };
+  if (reading.kind === "hold") return { ...reading, blocks: reading.endMayBeLost || (reading.blocks && blocks) };
   const { type, inv, number } = reading;
-  const hold = (reason: string): StateTreasuryReading => ({ kind: "hold", blocks, reason: `the payment text names ${invoiceLabel(type, inv.id!, number)}, but ${reason}` });
+  const hold = (reason: string): StateTreasuryReading => ({ kind: "hold", blocks, endMayBeLost: false, reason: `the payment text names ${invoiceLabel(type, inv.id!, number)}, but ${reason}` });
   if (consumedInvoiceKeys.has(`${type === "sale_invoice" ? "sale" : "purchase"}:${inv.id!}`)) return hold("that invoice is already matched to another payment in this plan");
   // Owner rule 2026-11-29: a reference that still identifies another unpaid invoice leaves the choice to the owner.
   const referenced = unpaidReferenceTargets(tx, sales, purchases).filter(other => other.type !== type || other.inv.id !== inv.id);
@@ -482,8 +503,9 @@ export function computeExactMatchProjection(
     const splitWithoutMatch = () => paymentTextSplitWithoutMatch(tx, payment, namedNumbers, readingPool,
       { sale: eligibility.allowSaleInvoices, purchase: eligibility.allowPurchaseInvoices }, consumedInvoiceKeys);
     // The state treasury pays and is paid for other state bodies: its payment settles the one invoice its text names.
-    const treasury = documentRuleApplies && isStateTreasuryPayment(tx, treasuryClientIds)
+    const treasuryRead = isStateTreasuryPayment(tx, treasuryClientIds)
       ? stateTreasuryReading(tx, referenceSales, referencePurchases, unconfirmed, consumedInvoiceKeys) : undefined;
+    const treasury = documentRuleApplies || (treasuryRead?.kind === "hold" && treasuryRead.endMayBeLost) ? treasuryRead : undefined;
     const treasuryHold = treasury?.kind === "hold"
       ? { transaction_id: tx.id, reason: `${STATE_TREASURY_REVIEW}: this is a payment of the state treasury (Rahandusministeerium), but ${treasury.reason}. Nothing is confirmed automatically.` }
       : undefined;
@@ -710,6 +732,18 @@ export function computeExactMatchProjection(
       }
     }
 
+    // The same whole-number rule holds for a treasury row without a client, which the text rules would otherwise match like any payer's.
+    if (treasuryHold !== undefined && tx.clients_id == null
+      && (match.auto_confirm_rule === "document_reference_exact" || match.auto_confirm_rule === "payment_text_invoice_number")
+      && !treasuryTextNamesWholeNumber(tx, match.matched_document_reference ?? match.number)) {
+      skipped.push({
+        transaction_id: tx.id,
+        reason: `${STATE_TREASURY_REVIEW}: this is a payment of the state treasury (Rahandusministeerium), but its text gives the number of ${invoiceLabel(match.type, match.id, match.number)} `
+          + "only beside other digits, or the text may be cut short; ask what the payment covers. Nothing is confirmed automatically.",
+      });
+      continue;
+    }
+
     // A known reference conflict or explicit list needs review before allocating the whole payment.
     // The treasury rule has read the whole number already: a label reads only "2025" of "ARVE 2025 7".
     const namedOther = treasuryInvoice !== undefined ? undefined : otherNamedInvoice(namedNumbers, match, namedInvoicePool);
@@ -717,6 +751,18 @@ export function computeExactMatchProjection(
       // Astra D1: one named number, not the match's own, that no invoice of the client carries yet.
       || unknownNamedNumber(namedNumbers, match.clients_id, match.type, readingPool, match.number, tx.ref_number) !== undefined)) {
       skipped.push({ transaction_id: tx.id, reason: paymentTextHoldReason(payment, match, namedNumbers, readingPool) });
+      continue;
+    }
+
+    // The number read may be only a part: "Arve 1024 2" is 1024/2 when such an invoice exists.
+    const longer = treasuryInvoice !== undefined ? [] : longerNumberInvoices(tx, match, readingPool, treasuryHold !== undefined);
+    if (longer.length > 0) {
+      skipped.push({
+        transaction_id: tx.id,
+        reason: `${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: the payment text gives the number of ${invoiceLabel(match.type, match.id, match.number)}, but read with what stands beside it, `
+          + `it may name ${longer.map(inv => `${invoiceLabel(inv.type, inv.id, inv.number)}, ${describeInvoiceState(inv)}`).join("; ")}. `
+          + "Ask which invoice this payment settles; nothing is confirmed until then.",
+      });
       continue;
     }
 

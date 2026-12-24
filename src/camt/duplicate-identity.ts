@@ -6,7 +6,7 @@ import { isProjectTransaction } from "../transaction-status.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { buildCamtDescriptionWithMetadataV1, renderCamtDescriptionV1 } from "./marker-render-v1.js";
-import { completeStateTreasuryText, earlierStateTreasuryTrims, withoutStateTreasuryToken } from "./state-treasury-text.js";
+import { completeStateTreasuryText, earlierStateTreasuryTrims, withoutStateTreasuryDigits, withoutStateTreasuryToken } from "./state-treasury-text.js";
 import type {
   CamtPossibleDuplicateMatch,
   CamtRenderEntry,
@@ -315,7 +315,18 @@ export function renderCamtDescriptionDetailed(
   entry: CamtRenderEntry,
   options: { readonly omitCounterpartyIban?: boolean } = {},
 ): CamtDescriptionRendering {
-  return renderCamtDescriptionWithCut(description, entry, options, trimCamtDescriptionToBudget);
+  const rendering = renderCamtDescriptionWithCut(description, entry, options, trimCamtDescriptionToBudget);
+  const cleanDescription = markerSafeDescription(description);
+  const withoutDigits = withoutStateTreasuryDigits(cleanDescription);
+  if (withoutDigits === undefined || (!rendering.truncated && !storedTextMayBeCut(rendering.description))) return rendering;
+  // A whole state treasury text in a form that a cut one has too: without the digits, beside the first marker form that
+  // fits, it is known to be whole. `t=` and `instr=` go only beside a full text.
+  const evidenceless = { ...entry, settlement_time: undefined, instruction_id: undefined };
+  const whole = renderCamtDescriptionWithCut(withoutDigits, evidenceless, {}, trimCamtDescriptionToBudget);
+  if (!whole.held && !whole.truncated) return withTruncationReport(whole.description, cleanDescription);
+  // An entry without a bank reference is cut as V1 did it, so the bare word RKID would stay beside a text without its end.
+  if (normalizeOptionalReference(entry.bank_reference) || !/^RKID\s/i.test(cleanDescription!)) return rendering;
+  return withTruncationReport(renderCamtDescriptionWithCut(withoutStateTreasuryToken(cleanDescription), entry, {}, trimCamtDescriptionToBudget).description, cleanDescription);
 }
 
 /**
@@ -405,6 +416,36 @@ function renderCamtDescriptionWithCut(
   const budget = TRANSACTION_DESCRIPTION_MAX_LENGTH - markerLength - 1;
   const storedText = budget > 0 && cleanDescription ? cut(cleanDescription, budget) || undefined : undefined;
   return withTruncationReport(renderCamtMarkerForm(entry, shortest, storedText, undefined, withoutTime), cleanDescription);
+}
+
+/**
+ * What the marker shows about the end of the stored text. A full text takes
+ * the first form that fits, a cut one always the shortest, without `t=`,
+ * `r=p`, `x=i` or `instr=`. "lost": an earlier form had room for this text, so
+ * the full one was longer. "ambiguous": the shortest form, which a full text
+ * of this length needs too. "unknown": no such marker, only the length tells
+ * (V1 markers, `sig=`, were cut in any form).
+ */
+export function storedTextEnd(description: string | null | undefined): "kept" | "lost" | "ambiguous" | "unknown" {
+  const metadata = extractCamtDescriptionMetadata(description);
+  if (metadata.time !== undefined || metadata.paymentReference || metadata.iban_omitted || metadata.instruction_id !== undefined) return "kept";
+  const marker = camtMarkerLine(description, CAMT_LINE_EXACT_DECODED)?.marker;
+  if (!description || !marker || !/ s=/.test(marker) || !metadata.source_direction) return "unknown";
+  // Only the hash of a long reference is stored: the earlier forms cannot be measured.
+  if (!metadata.bank_ref_number) return "ambiguous";
+  const entry = { direction: metadata.source_direction, counterparty_iban: metadata.bank_account_no } as CamtRenderEntry;
+  const lengths = camtMarkerForms(entry, metadata.bank_ref_number).complete
+    .map((form) => camtMarkerFormLength(form, entry, undefined, { source: metadata.source, leg: metadata.leg }));
+  if (lengths.some((length) => length < marker.length)) return "kept";
+  const room = TRANSACTION_DESCRIPTION_MAX_LENGTH - description.length + marker.length;
+  const own = lengths.indexOf(marker.length);
+  return own > 0 && lengths.slice(0, own).some((length) => length <= room) ? "lost" : "ambiguous";
+}
+
+/** Without a telling marker, a text up to 3 characters below the cap may be cut: spaces at the cut are trimmed. */
+function storedTextMayBeCut(description: string | undefined): boolean {
+  const end = storedTextEnd(description);
+  return end === "lost" || end === "ambiguous" || (end === "unknown" && (description?.length ?? 0) >= TRANSACTION_DESCRIPTION_MAX_LENGTH - 3);
 }
 
 /** The full-text C3 (`x=i`) rendering of this entry, whether or not it is eligible today. */
@@ -684,7 +725,7 @@ function storedTextIsRenderedDescription(stored: string | null | undefined, clea
   if (!marker) return false;
   const text = stripCamtDescriptionMetadata(stored);
   if (!cleanDescription) return text === undefined;
-  if (text === cleanDescription) return true;
+  if (text === cleanDescription || text === withoutStateTreasuryDigits(cleanDescription)) return true;
   const budget = TRANSACTION_DESCRIPTION_MAX_LENGTH - marker.length - 1;
   if (budget <= 0 || cleanDescription.length <= budget) return false;
   // Today's trim, an earlier one of a state treasury text or the plain cut of releases before #9, nothing broader.
@@ -1326,10 +1367,15 @@ export function findPossibleDuplicateMatches(
     )) ?? [])
     .filter((transaction, index, all) => all.findIndex((candidate) => candidate.id === transaction.id) === index);
   const entryCounterparty = normalizedCounterpartyName(entry.counterparty_name);
-  const entryDescription = normalizeBatchDuplicateKeyPart(entry.description);
   // The text this import stores for an over-long unmarked entry is cut to the
   // cap: a row stored from it must still match on its description.
-  const entryStoredDescription = normalizeBatchDuplicateKeyPart(capUnmarkedCamtDescription(markerSafeDescription(entry.description)));
+  // So must every form of a state treasury text that this or an earlier version stores.
+  const cleanDescription = markerSafeDescription(entry.description);
+  const entryDescriptions = [
+    entry.description, capUnmarkedCamtDescription(cleanDescription),
+    ...(withoutStateTreasuryToken(cleanDescription) === undefined ? []
+      : [renderCamtDescriptionDetailed(entry.description, entry).description, ...renderEarlierStateTreasuryDescriptions(entry.description, entry)]),
+  ].map(normalizeBatchDuplicateKeyPart);
   // Compare/enrich against the canonical (cap-enforced) reference the write
   // boundary actually persists, so an over-cap reference still matches its
   // stored truncated counterpart instead of silently missing.
@@ -1360,7 +1406,7 @@ export function findPossibleDuplicateMatches(
         matchReasons.push("counterparty_name");
       }
       const storedDescription = normalizeBatchDuplicateKeyPart(transaction.description ?? undefined);
-      if (entryDescription && (entryDescription === storedDescription || entryStoredDescription === storedDescription)) {
+      if (storedDescription && entryDescriptions.includes(storedDescription)) {
         matchReasons.push("description");
       }
       // Earlier imports could discard both fee narratives. The lookup already

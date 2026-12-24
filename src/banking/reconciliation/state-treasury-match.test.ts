@@ -261,6 +261,43 @@ describe("a state treasury payment kept in review", () => {
     expect(project([words], [own]).confirms).toEqual([expect.objectContaining({ invoiceId: 501, confidence: 95 })]);
   });
 
+  // A row without a client is matched by the document-number rule too: there as well only the whole number counts.
+  it.each([
+    ["the number is written together and goes on", "Arve KO900222 7", { number: "KO-900222" }],
+    ["the number is written apart and goes on", "900 222 7", { number: "900222" }],
+    ["the text is cut", "RKID NÄIDISMIN 900222 7", { number: "900222" }],
+    ["an order number goes on", "Tellimus 4500012345 7", { number: "MA-88", notes: "Ostukorvi/tellimuse nr: 4500012345" }],
+    ["an order number stands beside another number", "MA-2026-0099 tellimus 4500012345", { number: "MA-88", notes: "Ostukorvi/tellimuse nr: 4500012345" }],
+  ])("does not confirm a row without a client by a part of a number: %s", (_name, description, invoice) => {
+    const tx = outgoing({ clients_id: null, bank_account_no: IBAN, ref_number: null, description });
+    expectHeld(project([tx], [], [purchase({ bank_account_no: null, ...invoice })]), /./);
+  });
+
+  it("does not confirm the ministry's own invoice when the text may name another body's longer number", () => {
+    const own = purchase({ number: "1024", clients_id: TREASURY, client_name: "Rahandusministeerium" });
+    const pay = outgoing({ description: "Arve 1024 2", ref_number: null });
+    expect(project([pay], [], [own]).confirms).toEqual([expect.objectContaining({ invoiceId: 601 })]);
+    const projection = project([pay], [], [own, purchase({ id: 602, number: "1024/2", gross_price: 99 })]);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([expect.objectContaining({ reason: expect.stringMatching(/#601 .*#602/) })]);
+  });
+
+  it("confirms a row without a client by a whole order number", () => {
+    const tx = outgoing({ clients_id: null, bank_account_no: IBAN, ref_number: null, description: "Tellimus 4500012345" });
+    expect(project([tx], [], [purchase({ bank_account_no: null, number: "MA-88", notes: "Ostukorvi/tellimuse nr: 4500012345" })]).confirms)
+      .toEqual([expect.objectContaining({ invoiceId: 601, autoConfirmRule: "document_reference_exact" })]);
+  });
+
+  it("does not confirm a row without a client by an order number when the end of the text may be lost", () => {
+    const text = (length: number) => "Tellimus 4500012345 02.03.2026 eest ".padEnd(length, "x");
+    const pay = (length: number) => project(
+      [outgoing({ clients_id: null, bank_account_no: IBAN, ref_number: null, description: text(length) })],
+      [], [purchase({ bank_account_no: null, number: "MA-88", notes: "Ostukorvi/tellimuse nr: 4500012345" })],
+    );
+    expect(pay(40).confirms).toEqual([expect.objectContaining({ invoiceId: 601, autoConfirmRule: "document_reference_exact" })]);
+    expectHeld(pay(150), /bank statement/);
+  });
+
   it("does not confirm a held treasury row by another rule", () => {
     // No client yet, so the reference match alone would set the invoice's client and confirm.
     const refund = row({ clients_id: null, bank_account_no: IBAN, ref_number: "77", description: "Tagastamine" });

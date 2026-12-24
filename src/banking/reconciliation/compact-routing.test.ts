@@ -50,7 +50,7 @@ function setup() {
       getInvoiceInfo: vi.fn().mockResolvedValue({ invoice_company_name: "Test OÜ" }),
     },
     journals: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]), listAllWithPostings: vi.fn().mockResolvedValue([]) },
-    clients: { findByName: vi.fn().mockResolvedValue([]) },
+    clients: { findByName: vi.fn().mockResolvedValue([]), listAllCached: vi.fn(async () => []) },
   } as any;
   api.saleInvoices.get = vi.fn(async (id: number) => (await api.saleInvoices.listAll()).find((row: any) => row.id === id));
   api.purchaseInvoices.get = vi.fn(async (id: number) => (await api.purchaseInvoices.listAll()).find((row: any) => row.id === id));

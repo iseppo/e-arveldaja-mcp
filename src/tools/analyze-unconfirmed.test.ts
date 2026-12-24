@@ -41,6 +41,7 @@ function setupTool(options: {
   const api = {
     transactions: {
       listAll: vi.fn().mockResolvedValue(options.transactions ?? []),
+      get: vi.fn(async (id: number) => (options.transactions as Array<{ id: number }>).find(row => row.id === id)),
       invalidateListCache: vi.fn(),
     },
     saleInvoices: {

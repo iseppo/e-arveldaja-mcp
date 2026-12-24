@@ -11,8 +11,12 @@ export const OTHER_NUMBER_WORD = /^(?:leping|tellimu|hange|hanke|viite)/u;
 export const COMPLETE_DATE_SOURCE = String.raw`(?<![\p{L}\d.])(?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.(?:19|20)\d{2}(?![\p{L}\d])`;
 const ENDS_WITH_DATE = new RegExp(`${COMPLETE_DATE_SOURCE}$`, "u");
 
-const TOKEN_RE = /^RKID:\s*\d{20}(?!\d)\s*/i;
-/** What stays of the token while there is room: it still shows that the treasury wrote the text. */
+/** The token, or the bare word when the statement itself gives no digits. */
+const TOKEN_RE = /^RKID(?::\s*\d{20}(?!\d)\s*|\s+)/i;
+/**
+ * What stays of the token while there is room: it still shows that the treasury wrote the text. The import keeps it
+ * only when nothing is cut from the end.
+ */
 const MARK = "RKID ";
 /** Stands for the dropped end of the body's name: "RKID NÄID.. 2026 15 02.03.2026". */
 const NAME_CUT = ".. ";
@@ -20,6 +24,12 @@ const NAME_CUT = ".. ";
 /** The statement text without a leading RKID token, or undefined when it has none (or nothing else). */
 export function withoutStateTreasuryToken(text: string | undefined): string | undefined {
   return text !== undefined && TOKEN_RE.test(text) ? text.replace(TOKEN_RE, "") || undefined : undefined;
+}
+
+/** The whole text without only the digits of its RKID token, or undefined when it has none. */
+export function withoutStateTreasuryDigits(text: string | undefined): string | undefined {
+  const rest = withoutStateTreasuryToken(text);
+  return rest === undefined ? undefined : MARK + rest;
 }
 
 /** [name, tail] of a text that ends with a complete date; the tail starts at the first word with a digit. */
