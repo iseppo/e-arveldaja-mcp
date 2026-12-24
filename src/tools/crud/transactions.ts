@@ -725,6 +725,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     let repeatedTarget = false;
     const consolidate = "Prepare one consolidated distribution per bank dimension and review the full amount against the journals and both statements before requesting a new CAMT digest.";
     let conflictingJournalIds: number[] = [];
+    // Journals that differ only as a fee can: a warning that a CAMT digest acknowledges (it is bound to them).
+    let feeJournalIds: number[] = [];
     const manualDuplicateAdvice = "Check the listed journals against both statements. Resolve any overlap manually in e-arveldaja. The CAMT review digest cannot override a duplicate.";
     const scanUnavailable = () => toolError({
       category: "duplicate_scan_unavailable", error: "Cannot rule out an existing inter-account booking.",
@@ -784,7 +786,6 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           });
         }
         const existingJournalIds: number[] = [];
-        let feeJournalIds: number[] = [];
         const suspects: DuplicatePostingSuspect[] = [];
         try {
           // Inside the try: a failed read degrades this advisory to a warning
@@ -853,13 +854,13 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           }, registersOwnRow));
           // The bank rows are read only when a journal is in question.
           if (feeCandidates(() => false).length > 0) {
-            feeJournalIds = feeCandidates(journalRegistersRowOn(tx.accounts_dimensions_id, await api.transactions.listAll()));
+            feeJournalIds = [...new Set(feeCandidates(journalRegistersRowOn(tx.accounts_dimensions_id, await api.transactions.listAll())))].sort((a, b) => a - b);
           }
         } catch {
           incomplete = true;
           interAccountWarnings.push("Inter-account duplicate check unavailable: the transaction or journal snapshot could not be read.");
         }
-        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...feeJournalIds])];
+        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...(block_on_duplicate === true ? feeJournalIds : [])])];
         if ((block_on_duplicate === true || camt_review_digest) && conflictingJournalIds.length > 0) {
           return toolError({
             error: "Possible duplicate inter-account booking",
@@ -880,6 +881,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           );
         }
         if (feeJournalIds.length > 0) {
+          interAccountExtra.fee_differing_journal_ids = feeJournalIds;
           interAccountWarnings.push(
             `POSSIBLE duplicate: journal(s) ${feeJournalIds.join(", ")} already move a slightly different amount between these bank accounts, ` +
             "as when a fee is taken on the way. If this is the same transfer, confirming books it twice.",
@@ -989,6 +991,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             ...(camt_review_digest ? { camtReviewDigest: camt_review_digest } : {}),
             ...(camtScanSnapshot ? { camtScanSnapshot } : {}),
             ...(camtBankMap ? { camtBankMap } : {}),
+            ...(feeJournalIds.length > 0 ? { camtReviewedJournalIds: feeJournalIds } : {}),
             ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
             ...(requestedInvoiceClient ? { requestedInvoiceClient, reassignClientToInvoice: replace_client === true } : {}),
             // A replaced client is bound: register only while the approved client is still on the row.

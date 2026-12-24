@@ -3,6 +3,7 @@ import type { Journal, Transaction } from "../../types/api.js";
 import { buildCamtDescriptionWithMetadata } from "../../camt/duplicate-identity.js";
 import {
   counterpartyIbanOf,
+  feeDifferingJournalReason,
   feeDifferingTransferJournals,
   hasMirrorPostingEvidence,
   hasUnverifiableCamtMarker,
@@ -235,6 +236,28 @@ describe("hasMirrorPostingEvidence", () => {
   });
 });
 
+describe("feeDifferingJournalReason", () => {
+  const waiting = (amount: number) => ({ id: 8, amount, date: "2026-09-07", accounts_dimensions_id: 300 }) as unknown as Transaction;
+  const moved = (amount: number, side: "D" | "C", extra: Record<string, unknown> = {}) => ({
+    id: 900, registered: true, operation_type: "ENTRY", postings: [
+      { accounts_dimensions_id: 300, type: side, amount }, { accounts_dimensions_id: 100, type: side === "D" ? "C" : "D", amount },
+    ], ...extra,
+  }) as unknown as Journal;
+  const reason = (row: number, journal: Journal) => feeDifferingJournalReason(waiting(row), row, "B", "A", [900], [journal]);
+  const registers = { operation_type: "TRANSACTION", operations_id: 7 };
+
+  it("names the outgoing row to confirm with the fee split, whichever side was booked first", () => {
+    expect(reason(97, moved(100, "D", registers))).toContain(
+      "invalidate_transaction 7, confirm outgoing row 7 with 97.00 to the other bank account and 3.00 to the fee account, then delete incoming row 8");
+    expect(reason(100, moved(97, "C", registers))).toContain(
+      "invalidate_transaction 7, confirm outgoing row 8 with 97.00 to the other bank account and 3.00 to the fee account, then delete incoming row 7");
+  });
+
+  it("corrects a journal made by hand", () => {
+    expect(reason(97, moved(100, "D"))).toContain("invalidate_journal, change its postings to 100.00 out, 97.00 in and 3.00 to the fee account, confirm_journal, then delete draft row 8");
+  });
+});
+
 describe("feeDifferingTransferJournals", () => {
   const DAY = "2026-09-07";
   type Leg = [dim: number, type: "D" | "C", amount: number, extra?: Record<string, unknown>];
@@ -298,12 +321,5 @@ describe("feeDifferingTransferJournals", () => {
     const row = (dim: number) => [{ id: 7, accounts_dimensions_id: dim, is_deleted: false } as unknown as Transaction];
     expect(find([registration], 97, {}, row(300))).toEqual([]);
     expect(find([registration], 97, {}, row(100))).toEqual([900]);
-  });
-
-  it("another waiting row with the journal's exact amount is that journal's other leg, one row per journal", () => {
-    const leg = { id: 8, amount: 100, cl_currencies_id: "EUR", date: DAY, type: "D", accounts_dimensions_id: 300 } as unknown as Transaction;
-    expect(find([moved(100)], 97, { otherLegs: [leg] })).toEqual([]);
-    expect(find([moved(100), moved(100, { id: 901 })], 97, { otherLegs: [leg] })).toEqual([900, 901]);
-    expect(find([moved(100)], 97, { otherLegs: [{ ...leg, amount: 99 }] })).toEqual([900]);
   });
 });

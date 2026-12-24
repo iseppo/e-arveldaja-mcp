@@ -527,9 +527,6 @@ export interface FeeDifferingTransferQuery {
   /** Undefined: the row's direction is unproven, so either way counts. */
   direction: "incoming" | "outgoing" | undefined;
   maxGap: number;
-  /** Other unconfirmed rows on `dimensionId` for a transfer with `targetDim`:
-   * such a row with a journal's exact amount is that journal's other leg. */
-  otherLegs?: readonly Transaction[];
 }
 
 /**
@@ -541,16 +538,17 @@ export interface FeeDifferingTransferQuery {
  * direction, the same amount on both (a journal that already carries the fee
  * matches each leg at its own amount), and the row differs as a fee can make
  * it: less than the journal arrives, more than the journal leaves, by at least
- * 10 cents (less is another amount, not a fee) and within {@link transferFeeLimitCents}. Left out: a journal registering a row of the
- * row's own account (`registersOwnRow`: another movement there) and one whose
- * other leg is an unconfirmed row in `otherLegs`. Review only.
+ * 10 cents (less is another amount, not a fee) and within {@link transferFeeLimitCents}. Left out: journals the caller
+ * knows to book another movement (`booksOther`): one registering a row of the
+ * row's own account, or one whose leg on that account is shown to be another
+ * waiting row. Review only.
  */
 export function feeDifferingTransferJournals(
-  journals: readonly Journal[], query: FeeDifferingTransferQuery, registersOwnRow: (journal: Journal) => boolean,
+  journals: readonly Journal[], query: FeeDifferingTransferQuery, booksOther: (journal: Journal) => boolean,
 ): number[] {
   if (query.dimensionId === query.targetDim) return [];
   const rowCents = query.amountsEur.map(amount => Math.abs(toCents(amount)));
-  const candidates = journals.flatMap(journal => {
+  return journals.flatMap(journal => {
     if (journal.id == null || journal.is_deleted || journal.registered !== true) return [];
     const own = journalEurNetCents(journal, query.dimensionId);
     if (!own || journalEurNetCents(journal, query.targetDim) !== -own) return [];
@@ -559,20 +557,32 @@ export function feeDifferingTransferJournals(
     if ((query.direction !== undefined && query.direction !== direction) || rowCents.includes(cents)) return [];
     const feeExplains = rowCents.some(row => (direction === "incoming" ? row < cents : row > cents) &&
       Math.abs(row - cents) >= 10 && Math.abs(row - cents) <= transferFeeLimitCents(Math.max(row, cents), query.date, journal.effective_date, query.maxGap));
-    return feeExplains && !registersOwnRow(journal) ? [{ id: journal.id, date: journal.effective_date, direction, cents }] : [];
+    return feeExplains && !booksOther(journal) ? [journal.id] : [];
   });
-  return candidates.filter(({ date, direction, cents }) => {
-    const legs = (query.otherLegs ?? []).filter(leg => Math.abs(toCents(comparableTransactionAmount(leg))) === cents &&
-      (signedBankTransactionDirection(leg) ?? direction) === direction &&
-      transferFeeLimitCents(cents, leg.date, date, query.maxGap) >= 0);
-    return legs.length < candidates.filter(other => other.cents === cents && other.direction === direction).length;
-  }).map(candidate => candidate.id);
 }
 
-/** Why a row is held on {@link feeDifferingTransferJournals}, and how each answer is settled. */
-export function feeDifferingJournalReason(transactionId: number, amountEur: number, account: string, otherAccount: string, journalIds: readonly number[]): string {
-  const ids = journalIds.map(id => `#${id}`).join(", ");
-  return `Journal(s) ${ids} already move a slightly different amount between ${account} and ${otherAccount} in this direction, so transaction ${transactionId} (${amountEur} EUR) may be the other side of that transfer after a fee was taken on the way. Compare both bank statements. If it is the same transfer, never confirm this row: after the owner approves and names the fee account, correct the existing booking so that each account moves its own statement amount and the difference is the fee, then delete this draft row. Only if the statements show a separate transfer, confirm it inline after the owner approves.`;
+/**
+ * Why a row is held on {@link feeDifferingTransferJournals}, and the steps that
+ * settle each answer. A bank row's registration journal cannot be edited, so
+ * the one confirmed row is the outgoing one, with the fee split: its journal
+ * then moves each account's own statement amount and covers both rows.
+ */
+export function feeDifferingJournalReason(
+  tx: Transaction, amountEur: number, account: string, otherAccount: string, journalIds: readonly number[], journals: readonly Journal[],
+): string {
+  const found = journals.filter(journal => journal.id != null && journalIds.includes(journal.id));
+  const steps = found.map(journal => {
+    const booked = Math.abs(journalEurNetCents(journal, tx.accounts_dimensions_id) ?? 0) / 100;
+    const [out, inc] = [Math.max(booked, amountEur), Math.min(booked, amountEur)].map(amount => amount.toFixed(2));
+    const fee = (Math.abs(toCents(booked) - toCents(amountEur)) / 100).toFixed(2);
+    if (journal.operation_type !== "TRANSACTION" || journal.operations_id == null) {
+      return `journal #${journal.id} was made by hand: invalidate_journal, change its postings to ${out} out, ${inc} in and ${fee} to the fee account, confirm_journal, then delete draft row ${tx.id}`;
+    }
+    const registered = journal.operations_id;
+    const [outRow, incRow] = booked > amountEur ? [registered, tx.id] : [tx.id, registered];
+    return `journal #${journal.id} registers bank row ${registered}: invalidate_transaction ${registered}, confirm outgoing row ${outRow} with ${inc} to the other bank account and ${fee} to the fee account, then delete incoming row ${incRow}`;
+  });
+  return `Journal(s) ${journalIds.map(id => `#${id}`).join(", ")} already move a slightly different amount between ${account} and ${otherAccount} in this direction, so transaction ${tx.id} (${amountEur} EUR) may be the other side of that transfer after a fee was taken on the way. Compare both bank statements. If it is the same transfer, never confirm this row beside that booking. After the owner approves and names the fee account, book it once: ${steps.join("; or ")}. Only if the statements show a separate transfer, confirm it inline after the owner approves.`;
 }
 
 /** Review-only evidence shared by early conflict reservation, the one-sided

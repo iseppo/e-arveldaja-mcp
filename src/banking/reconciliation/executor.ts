@@ -2402,7 +2402,16 @@ export async function runInterAccountMatching(
   // The journal of a row held although it matched one, by transaction id.
   const heldRowJournals = new Map<number, number>();
 
-  for (const tx of remaining) {
+  // A journal is another row's booking only once that row was matched to it:
+  // a row that depends on it waits until every other row was settled (its
+  // second turn), so the order of the rows does not matter.
+  const oneSidedQueue = [...remaining];
+  const secondTurn = new Set<number>();
+  const bookedForAnotherRowOn = (dimensionId: number) => (journal: Journal): boolean => skippedAlreadyHandled.some(row =>
+    row.existing_journal_id === journal.id && allTx.get(row.transaction_id)?.accounts_dimensions_id === dimensionId &&
+    // A handled pair (no target dimension) does not prove it for a journal that registers a third row.
+    (row.target_dimension_id !== undefined || !registersRowOn(row.existing_journal_id, [...ownDimensionIds])));
+  for (const tx of oneSidedQueue) {
     if (!tx.id || blockedOneSidedTxIds.has(tx.id) || consumedTxIds.has(tx.id)) continue;
     const { targetDimension, confidence, reasons, ambiguousTargetDimensions, unbookableOwnIban } =
       inferOneSidedTransfer(tx, lookups, oneSidedInferenceCache);
@@ -2615,9 +2624,8 @@ export async function runInterAccountMatching(
       continue;
     }
 
-    consumedTxIds.add(tx.id);
-
     if (reasons.includes(COUNTERPARTY_IBAN_NOT_REGISTERED)) {
+      consumedTxIds.add(tx.id);
       ambiguousRefless.push({
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
         source_account: sourceTitle, target_account: targetTitle, code: "unregistered_iban_needs_mirror",
@@ -2631,14 +2639,18 @@ export async function runInterAccountMatching(
     const feeJournalIds = feeDifferingTransferJournals(guard.journals, {
       dimensionId: tx.accounts_dimensions_id, targetDim: targetDimension, amountsEur: [amountEur], date: tx.date,
       direction: signedBankTransactionDirection(tx), maxGap,
-      otherLegs: unconfirmed.filter(other => other.id !== tx.id && other.accounts_dimensions_id === tx.accounts_dimensions_id &&
-        inferOneSidedTransfer(other, lookups, oneSidedInferenceCache).targetDimension === targetDimension),
-    }, journal => registersRowOn(journal.id!, [tx.accounts_dimensions_id]));
+    }, journal => registersRowOn(journal.id!, [tx.accounts_dimensions_id]) || bookedForAnotherRowOn(tx.accounts_dimensions_id)(journal));
+    if (feeJournalIds.length > 0 && !secondTurn.has(tx.id)) {
+      secondTurn.add(tx.id);
+      oneSidedQueue.push(tx);
+      continue;
+    }
+    consumedTxIds.add(tx.id);
     if (feeJournalIds.length > 0) {
       ambiguousRefless.push({
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
         source_account: sourceTitle, target_account: targetTitle, code: "possible_fee_deducted_transfer",
-        reason: feeDifferingJournalReason(tx.id, amountEur, sourceTitle, targetTitle, feeJournalIds),
+        reason: feeDifferingJournalReason(tx, amountEur, sourceTitle, targetTitle, feeJournalIds, guard.journals),
       });
       continue;
     }

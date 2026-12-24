@@ -12,6 +12,7 @@ import { getInvoiceMatchEligibility, matchScore, buildInvoiceIndex, getIndexedCa
 import { normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
 import {
   counterpartyIbanOf,
+  evaluateTransferPair,
   hasMirrorOwnOriginEvidence,
   mirrorIbanConflict,
   hasUnverifiableCamtMarker,
@@ -233,6 +234,28 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         selfConflicts.set(tx.id!, tx.id!);
         for (const { other } of mirrors) selfConflicts.set(other.id!, tx.id!);
       }
+      // Journals whose other leg is shown to be a waiting row, as reconcile's
+      // exact check settles it: each row takes at most one journal, and a row
+      // that another waiting row pairs with proves none.
+      let bookedForAnotherRowIds: Set<string> | undefined;
+      const bookedForAnotherRow = (): ReadonlySet<string> => {
+        if (bookedForAnotherRowIds) return bookedForAnotherRowIds;
+        bookedForAnotherRowIds = new Set();
+        const legGuard = BookingGuard.fromSnapshot(api, [...guard.journals], ownDimensionIds);
+        for (const leg of allProject) {
+          const { targetDimension } = inferOneSidedTransfer(leg, inferenceLookups, inferenceCache);
+          if (!targetDimension || signedBankTransactionDirection(leg) === undefined) continue;
+          if (allProject.some(other => other.accounts_dimensions_id === targetDimension &&
+            [evaluateTransferPair(leg, other, inferenceLookups, UNCONFIRMED_DUPLICATE_WINDOW_DAYS),
+              evaluateTransferPair(other, leg, inferenceLookups, UNCONFIRMED_DUPLICATE_WINDOW_DAYS)].some(pair => pair.kind !== "rejected"))) continue;
+          const resolution = resolveWithReferences(transferReferencesOf(leg, guard.journals), (reference, consume) => resolveTransfer(legGuard, {
+            sourceDim: leg.accounts_dimensions_id, targetDim: targetDimension, amount: Math.abs(comparableTransactionAmount(leg)),
+            date: leg.date, maxGapDays: UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reference,
+          }, leg, consume), true);
+          if (resolution.status === "matched" && !conflictingMirror(leg, resolution.journal_id)) bookedForAnotherRowIds.add(`${leg.accounts_dimensions_id}|${resolution.journal_id}`);
+        }
+        return bookedForAnotherRowIds;
+      };
       const reconcileReviewReason = (tx: Transaction, targetDim: number): string | undefined => {
         const txDirection = bankTransactionDirection(tx);
         for (const other of allProject) {
@@ -259,15 +282,14 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
             return `Possible fee-deducted transfer with transaction ${other.id} (${tx.amount} vs ${other.amount}); reconcile holds the pair for review. If they are the same transfer, book it once with the fee split; otherwise confirm each separately.`;
           }
         }
+        const registersOwnRow = journalRegistersRowOn(tx.accounts_dimensions_id, allTx);
         const feeJournalIds = feeDifferingTransferJournals(allJournals, {
           dimensionId: tx.accounts_dimensions_id, targetDim, amountsEur: [comparableTransactionAmount(tx)], date: tx.date,
           direction: signedBankTransactionDirection(tx), maxGap: UNCONFIRMED_DUPLICATE_WINDOW_DAYS,
-          otherLegs: allProject.filter(other => other.id !== tx.id && other.accounts_dimensions_id === tx.accounts_dimensions_id &&
-            inferOneSidedTransfer(other, inferenceLookups, inferenceCache).targetDimension === targetDim),
-        }, journalRegistersRowOn(tx.accounts_dimensions_id, allTx));
+        }, journal => registersOwnRow(journal) || bookedForAnotherRow().has(`${tx.accounts_dimensions_id}|${journal.id}`));
         if (feeJournalIds.length > 0) {
           const title = (dim: number) => dimensionToTitle.get(dim) ?? `dim:${dim}`;
-          return feeDifferingJournalReason(tx.id!, comparableTransactionAmount(tx), title(tx.accounts_dimensions_id), title(targetDim), feeJournalIds);
+          return feeDifferingJournalReason(tx, comparableTransactionAmount(tx), title(tx.accounts_dimensions_id), title(targetDim), feeJournalIds, allJournals);
         }
         return undefined;
       };

@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createMockToolServer, getRegisteredToolHandler } from "../__fixtures__/accounting-workflow.js";
 import { ScenarioRun } from "../__fixtures__/bank-scenario-runner.js";
-import { addDays, COMPANY, createWorld, FEE_ACCOUNT, FEE_DIMENSION, LHV_A, LHV_B, WISE, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
+import { addDays, COMPANY, createWorld, FEE_ACCOUNT, FEE_DIMENSION, LHV_A, LHV_B, WISE, wiseId, type Leg, type WorldBank } from "../__fixtures__/bank-scenario-world.js";
 import { restoreAllowedPathsAfterEach } from "../__fixtures__/bank-transfer-scenarios.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { MovementGolden } from "../__fixtures__/scenario-movements.js";
@@ -65,7 +65,7 @@ const reflessCodes = (run: ScenarioRun) => run.lastReconDry!.ambiguous_refless.m
 interface ToolAnswer {
   category?: string;
   conflicting_journal_ids?: number[];
-  suggestions?: Array<{ suggested_action: string; reason: string; distribution?: unknown }>;
+  suggestions?: Array<{ transaction_id: number; suggested_action: string; reason: string; distribution?: unknown }>;
 }
 
 async function call(run: ScenarioRun, name: string, args: Record<string, unknown>): Promise<ToolAnswer> {
@@ -178,6 +178,151 @@ describe("a fee-reduced own transfer whose legs arrive apart", { timeout: 60_000
     expectBooked(run, LHV, [-100, 97]);
   });
 
+  describe("the steps the hold names settle it for good", () => {
+    const FEE = { related_table: "accounts", related_id: FEE_ACCOUNT, related_sub_id: FEE_DIMENSION, amount: 3 };
+    const posting = (bank: WorldBank, type: "D" | "C", amount: number) => ({ accounts_id: 1020, accounts_dimensions_id: bank.dimensionId, type, amount });
+    const feePosting = { accounts_id: FEE_ACCOUNT, accounts_dimensions_id: FEE_DIMENSION, type: "D" as const, amount: 3 };
+    const live = (run: ScenarioRun, amount: number) => run.world.ledger.liveTransactions().find(tx => tx.amount === amount)!.id!;
+
+    /** Nothing waits, both statements import again without a new row, and the totals are the statements'. */
+    async function expectSettled(run: ScenarioRun, setup: Setup): Promise<void> {
+      await run.reconcile();
+      expect(run.lastReconDry!.ambiguous_refless).toEqual([]);
+      for (const source of [...run.sources]) await run.reimport(source);
+      expect(run.world.ledger.liveTransactions().filter(tx => tx.status === "PROJECT")).toEqual([]);
+      expect(run.importHeld.size).toBe(0);
+      expect(booked(run, setup)).toEqual([-100, 97]);
+      expect(run.violations).toEqual([]);
+    }
+
+    it.each(["out", "in"])("bank rows, the %s leg booked first: the outgoing row carries the fee split", async first => {
+      const run = world(LHV);
+      const legs = [leg(LHV, LHV_A, -100), leg(LHV, LHV_B, 97)];
+      if (first === "in") legs.reverse();
+      await bring(run, legs[0]!);
+      await run.reconcile();
+      await bring(run, legs[1]!);
+      const { api } = run.world.ledger;
+      const [outRow, inRow] = [live(run, 100), live(run, 97)];
+      await api.transactions.invalidate(first === "out" ? outRow : inRow);
+      await api.transactions.update(outRow, { clients_id: run.world.ledger.companyClientId } as never);
+      await call(run, "confirm_transaction", { id: outRow, block_on_duplicate: true, distributions: [
+        { related_table: "accounts", related_id: 1020, related_sub_id: LHV_B.dimensionId, amount: 97 }, FEE,
+      ] });
+      await api.transactions.delete(inRow);
+      await expectSettled(run, LHV);
+    });
+
+    it.each([["out", 100], ["in", 97]] as const)("a hand journal from the %s statement is corrected", async (first, amount) => {
+      const run = world(LHV);
+      bookByHand(run, LHV, amount);
+      await bring(run, first === "out" ? leg(LHV, LHV_B, 97) : leg(LHV, LHV_A, -100));
+      await run.reconcile();
+      const { api } = run.world.ledger;
+      const [journal] = await api.journals.listAllWithPostings();
+      await api.journals.invalidate(journal!.id!);
+      await api.journals.update(journal!.id!, { postings: [posting(LHV_A, "C", 100), posting(LHV_B, "D", 97), feePosting] } as never);
+      await api.journals.confirm(journal!.id!);
+      await api.transactions.delete(live(run, first === "out" ? 97 : 100));
+      await expectSettled(run, LHV);
+    });
+
+    it.each([["into Wise", { from: LHV_A, to: WISE }], ["out of Wise", { from: WISE, to: LHV_A }]] as Array<[string, Setup]>)(
+      "a held Wise row %s: one journal labelled with the Wise ID", async (_way, setup) => {
+        for (const gap of [0, 3]) {
+          const run = world(setup);
+          const bankIsOut = setup.from === LHV_A;
+          await bring(run, bankIsOut ? leg(setup, LHV_A, -100) : leg(setup, LHV_A, 97, gap));
+          await run.reconcile();
+          const wiseLeg = bankIsOut ? leg(setup, WISE, 97, gap) : leg(setup, WISE, -100);
+          await bring(run, wiseLeg);
+          const { api } = run.world.ledger;
+          const bankRow = live(run, bankIsOut ? 100 : 97);
+          await api.transactions.invalidate(bankRow);
+          run.world.ledger.seedManualJournal({ date: DAY, document_number: wiseId(wiseLeg), postings: [
+            posting(setup.from, "C", 100), posting(setup.to, "D", 97), feePosting,
+          ] });
+          api.journals.invalidateListCache();
+          await api.transactions.delete(bankRow);
+          await run.reimport(run.sources.at(-1)!);
+          expect(run.importHeld.size).toBe(0);
+          expect(booked(run, setup)).toEqual([-100, 97]);
+        }
+      });
+  });
+
+  describe("a waiting row of the journal's amount releases only the journal it is the other leg of", () => {
+    /** The analyze answer for the waiting 97.00 row. */
+    const analyzed97 = async (run: ScenarioRun) => {
+      const row = run.world.ledger.liveTransactions().find(tx => tx.status === "PROJECT" && tx.amount === 97)!;
+      return (await call(run, "analyze_unconfirmed_transactions", {})).suggestions!.find(s => s.transaction_id === row.id)!;
+    };
+    const inOrder = (legs: Leg[], order: string) => order === "the 97 first" ? [...legs].reverse() : legs;
+
+    describe.each(["the 100 first", "the 97 first"])("%s", order => {
+      it.each([3, 6, 7])("A: a second transfer of 100, %i days later, does not hide the first one's journal", async days => {
+        const run = world(LHV);
+        await bring(run, leg(LHV, LHV_A, -100));
+        await run.reconcile();
+        await bring(run, leg(LHV, LHV_A, -100, days));
+        await bring(run, ...inOrder([leg(LHV, LHV_B, 100, days), leg(LHV, LHV_B, 97, 1)], order));
+        expect((await analyzed97(run)).suggested_action).toBe("manual_review");
+        await run.reconcile();
+        expect(run.world.ledger.liveTransactions().find(tx => tx.amount === 97)!.status).toBe("PROJECT");
+        expectBooked(run, LHV, [-200, 200]);
+      });
+
+      it("B: a 100 row that is the other leg of one journal is not the other leg of the next", async () => {
+        const run = world(LHV);
+        await bring(run, ...inOrder([leg(LHV, LHV_B, 100, 1), leg(LHV, LHV_B, 97, 8)], order));
+        bookByHand(run, LHV, 100);
+        bookByHand(run, LHV, 100, addDays(DAY, 7));
+        expect((await analyzed97(run)).suggested_action).toBe("manual_review");
+        await run.reconcile();
+        expect(run.lastReconDry!.already_handled).toHaveLength(1);
+        expectBooked(run, LHV, [-200, 200]);
+      });
+
+      it("the journal's own other leg waiting beside it releases the row", async () => {
+        const run = world(LHV);
+        await bring(run, ...inOrder([leg(LHV, LHV_B, 100), leg(LHV, LHV_B, 97, 1)], order));
+        bookByHand(run, LHV, 100);
+        expect((await analyzed97(run)).suggested_action).toBe("confirm_inter_account");
+        await run.reconcile();
+        expectBooked(run, LHV, [-197, 197]);
+      });
+
+      it("two journals and two waiting legs release it too", async () => {
+        const run = world(LHV);
+        await bring(run, ...inOrder([leg(LHV, LHV_B, 100), leg(LHV, LHV_B, 100, 3), leg(LHV, LHV_B, 97, 4)], order));
+        bookByHand(run, LHV, 100);
+        bookByHand(run, LHV, 100, addDays(DAY, 3));
+        await run.reconcile();
+        expectBooked(run, LHV, [-297, 297]);
+      });
+    });
+
+    it.each(["out first", "in first"])("three close transfers of 100, 98 and 102 with exact legs are not held (%s)", async order => {
+      const run = world(LHV);
+      const outs = [leg(LHV, LHV_A, -100), leg(LHV, LHV_A, -98, 2), leg(LHV, LHV_A, -102, 4)];
+      const ins = [leg(LHV, LHV_B, 100), leg(LHV, LHV_B, 98, 2), leg(LHV, LHV_B, 102, 4)];
+      for (const legs of order === "out first" ? [outs, ins] : [ins, outs]) await bring(run, ...legs);
+      await run.reconcile();
+      expect(run.lastReconDry!.ambiguous_refless).toEqual([]);
+      expectBooked(run, LHV, [-300, 300]);
+    });
+
+    it("the same three, one account reconciled before the other's statement comes", async () => {
+      const run = world(LHV);
+      await bring(run, leg(LHV, LHV_A, -100), leg(LHV, LHV_A, -98, 2), leg(LHV, LHV_A, -102, 4));
+      await run.reconcile();
+      await bring(run, leg(LHV, LHV_B, 100), leg(LHV, LHV_B, 98, 2), leg(LHV, LHV_B, 102, 4));
+      await run.reconcile();
+      expect(run.lastReconDry!.ambiguous_refless).toEqual([]);
+      expectBooked(run, LHV, [-300, 300]);
+    });
+  });
+
   describe("a separate transfer is still booked", () => {
     it.each([
       ["the difference is larger than a fee", 100, 90, 0],
@@ -198,14 +343,6 @@ describe("a fee-reduced own transfer whose legs arrive apart", { timeout: 60_000
       await bring(run, leg(LHV, LHV_A, -103, 1));
       await run.reconcile();
       expectBooked(run, LHV, [-203, 203]);
-    });
-
-    it("when the journal's own other leg is waiting beside it", async () => {
-      const run = world(LHV);
-      await bring(run, leg(LHV, LHV_B, 100), leg(LHV, LHV_B, 97, 1));
-      bookByHand(run, LHV, 100);
-      await run.reconcile();
-      expectBooked(run, LHV, [-197, 197]);
     });
 
     it("and a customer's receipt is not taken for a transfer", async () => {

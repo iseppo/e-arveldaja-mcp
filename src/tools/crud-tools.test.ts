@@ -4387,6 +4387,32 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     expect(patch).not.toHaveBeenCalled();
   });
 
+  it("a journal that differs only as a fee can is a warning the CAMT digest acknowledges", async () => {
+    const transfer = (id: number, amount: number) => ({ ...bookedTransfer, id, postings: [
+      { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount }, { accounts_id: 1020, accounts_dimensions_id: 200, type: "D", amount },
+    ] });
+    const { api, call, patch } = camtHarness();
+    Object.assign(api.transactions, { listAll: vi.fn().mockResolvedValue([]) });
+    api.journals.listAllWithPostings.mockResolvedValue([transfer(9, 490)]);
+    const first = await call() as { camt_review_digest?: string; warnings?: string[]; fee_differing_journal_ids?: number[] };
+    expect(first.fee_differing_journal_ids).toEqual([9]);
+    expect(first.warnings?.join(" ")).toContain("journal(s) 9 already move a slightly different amount");
+    expect(first.camt_review_digest).toBeDefined();
+    // Another such journal appeared after the review: the owner has not seen it.
+    api.journals.listAllWithPostings.mockResolvedValue([transfer(9, 490), transfer(10, 495)]);
+    const second = await call(first.camt_review_digest);
+    expect(patch).not.toHaveBeenCalled();
+    expect(second.camt_review_digest).toBeDefined();
+    expect(second.camt_review_digest).not.toBe(first.camt_review_digest);
+    // An exact duplicate still refuses.
+    api.journals.listAllWithPostings.mockResolvedValue([transfer(9, 490), transfer(10, 495), bookedTransfer]);
+    expect((await call(second.camt_review_digest)).category).toBe("possible_duplicate_posting");
+    expect(patch).not.toHaveBeenCalled();
+    api.journals.listAllWithPostings.mockResolvedValue([transfer(9, 490), transfer(10, 495)]);
+    await call(second.camt_review_digest);
+    expect(patch).toHaveBeenCalledTimes(1);
+  });
+
   it("binds a CAMT digest to the bank map when the other bank uses a different GL", async () => {
     const { api, call, patch } = camtHarness([{ ...args.distributions[0]!, related_id: 1030 }]);
     api.journals.listAllWithPostings.mockResolvedValue([]);
