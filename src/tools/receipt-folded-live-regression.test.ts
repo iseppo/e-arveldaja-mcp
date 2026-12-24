@@ -159,6 +159,32 @@ describe("receipt bank-link invoice number conflict", () => {
     expect(fake.api.transactions.confirm).not.toHaveBeenCalled();
   });
 
+  it("leaves the payment unlinked when its text may name an invoice with a longer number", async () => {
+    const numberedReceipt = { ...receipt, invoice_number: "1024" };
+    const longer = { ...otherInvoice, id: 324, number: "1024/2" };
+    const run = async (existing: unknown[], mode: "dry_run" | "create_and_confirm", fresh?: unknown[], description = "Arve 1024 2") => {
+      const fake = transport(gross);
+      const tx = bank(fake, gross, undefined, description);
+      if (fresh) vi.spyOn(fake.purchaseInvoices, "listAll").mockResolvedValue(fresh as never);
+      const result = await createAndMaybeMatchPurchaseInvoice(fake.api, { ...context, purchaseInvoices: existing as never[] }, snapshot, numberedReceipt, supplier, suggestion, tx, mode, false, new Set());
+      return { fake, result, notes: result.notes.join("\n") };
+    };
+    const preview = await run([longer], "dry_run");
+    expect(preview.result).toMatchObject({ bank_match: { linked: false, candidate: { confidence: 85, reasons: expect.arrayContaining(["payment_text_names_other_invoice"]) } } });
+    expect(preview.notes).toContain("purchase_invoice #324 (nr 1024/2), already paid");
+    const booked = await run([longer], "create_and_confirm");
+    expect(booked.result).toMatchObject({ created_invoice: { confirmed: true }, bank_match: { linked: false } });
+    expect(booked.fake.api.transactions.confirm).not.toHaveBeenCalled();
+    // The longer number entered after the preview is seen on the fresh list.
+    const late = await run([], "create_and_confirm", [longer]);
+    expect(late.notes).toContain("payment_text_names_other_invoice");
+    expect(late.fake.api.transactions.confirm).not.toHaveBeenCalled();
+    // Neither a voided invoice, another number nor a date after the number holds the link.
+    for (const [existing, text] of [[[{ ...longer, status: "VOID" }], "Arve 1024 2"], [[{ ...longer, number: "1024/3" }], "Arve 1024 2"], [[longer], "Arve 1024 2.03.2026"]] as const) {
+      expect((await run([...existing], "dry_run", undefined, text)).notes).not.toContain("payment_text_names_other_invoice");
+    }
+  });
+
   it("lists what the named numbers are, and does not hold for a voided invoice", async () => {
     const numberedReceipt = { ...receipt, invoice_number: "127" };
     const run = async (description: string, existing: unknown[]) => {

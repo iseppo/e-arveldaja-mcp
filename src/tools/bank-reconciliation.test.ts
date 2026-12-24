@@ -263,6 +263,28 @@ describe("reconcile_transactions", () => {
       expect(payload.result.matches[0]!.best_match.id).toBe(10);
     });
 
+    it.each([
+      ["sale", "Arve 1024 2", "1024/2", "PAID", true],
+      ["purchase", "Arve 1024 2", "1024/2", "NOT_PAID", true],
+      ["purchase", "Arve 1024 2.03.2026", "1024/2", "NOT_PAID", false],
+      ["purchase", "Arve 1024 2", "1024/3", "NOT_PAID", false],
+    ] as const)("suggests no distribution for a %s when '%s' may name %s (%s)", async (kind, description, number, payment_status, held) => {
+      const inv = { status: "CONFIRMED", payment_status: "NOT_PAID", clients_id: 20, client_name: "Acme OU", gross_price: 100, cl_currencies_id: "EUR" };
+      const invoices = [{ ...inv, id: 10, number: "1024" }, { ...inv, id: 11, number, payment_status, gross_price: 70 }];
+      const handler = setupReconciliationTool({
+        toolName: "reconcile_bank_transactions",
+        transactions: [{ id: 1, status: "PROJECT", is_deleted: false, type: kind === "sale" ? "D" : "C", amount: 100, cl_currencies_id: "EUR",
+          date: "2026-03-20", clients_id: 20, bank_account_name: "Acme OU", description }],
+        ...(kind === "sale" ? { sales: invoices } : { purchases: invoices }),
+      });
+      const payload = parseToolPayload<ReconcileBankTransactionsPayload<ReconSuggestPayload>>((await handler({ mode: "suggest", min_confidence: 50 })).content[0]!.text);
+      const row = payload.result.matches[0]!;
+      expect(row.best_match.id).toBe(10);
+      expect("distribution" in row).toBe(!held);
+      if (held) expect(row.manual_review_required).toContain(`${kind}_invoice #11 (nr 1024/2)`);
+      else expect(row.manual_review_required ?? "").not.toContain("#11");
+    });
+
     it("dry-runs exact-match confirmation without mutating", async () => {
       const handler = setupReconciliationTool({
         toolName: "reconcile_bank_transactions",

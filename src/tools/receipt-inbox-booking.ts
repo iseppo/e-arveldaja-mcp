@@ -11,6 +11,7 @@ import { PurchaseVatHistoricalReviewError } from "../company-vat-status.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice } from "../banking/transaction-material-snapshot.js";
 import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, unknownNamedNumber, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
+import { longerNumberInvoices, longerNumberText, spellsNumber } from "../banking/reconciliation/payment-text-number.js";
 import { journalReferenceKey } from "../journal-reference-scan.js";
 import { scanPurchaseIntakeDuplicates } from "../documents/purchase-invoice-lock.js";
 import { einvoiceSupplierInvoiceIds, einvoiceSupplierSignal } from "../documents/einvoice-supplier.js";
@@ -544,7 +545,11 @@ export async function createAndMaybeMatchPurchaseInvoice(
   // Astra D1: one named number, not this receipt's own, that no invoice of this supplier carries yet.
   const namedUnknown = unknownNamedNumber(namedNumbers, supplierId, "purchase_invoice",
     namedInvoicePoolEntries([], context.purchaseInvoices), invoiceNumber, approvedTransaction?.ref_number);
-  const candidate = rawCandidate !== undefined && (namedOther !== undefined || multipleInvoices || namedUnknown !== undefined)
+  // The number read may be only a part: "Arve 1024 2" is 1024/2 when such an invoice exists.
+  const receiptNumber = { type: "purchase_invoice" as const, number: invoiceNumber, clients_id: supplierId, client_name: supplier?.name };
+  const longer = approvedTransaction === undefined ? []
+    : longerNumberInvoices(approvedTransaction, receiptNumber, namedInvoicePoolEntries([], context.purchaseInvoices));
+  const candidate = rawCandidate !== undefined && (namedOther !== undefined || multipleInvoices || namedUnknown !== undefined || longer.length > 0)
     ? { ...rawCandidate, confidence: Math.min(rawCandidate.confidence, PAYMENT_TEXT_CONFLICT_CONFIDENCE),
       reasons: [...rawCandidate.reasons, PAYMENT_TEXT_NAMES_OTHER_INVOICE] }
     : rawCandidate;
@@ -564,6 +569,9 @@ export async function createAndMaybeMatchPurchaseInvoice(
   } else if (approvedTransaction !== undefined && namedUnknown !== undefined) {
     notes.push(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: payment text for transaction ${approvedTransaction.id} names invoice number ${readingText}, not this receipt's number. `
       + "The payment is not linked; enter that invoice first, or link this payment by hand if it does pay this receipt.");
+  } else if (approvedTransaction !== undefined && longer.length > 0) {
+    notes.push(`${PAYMENT_TEXT_NAMES_OTHER_INVOICE}: payment text for transaction ${approvedTransaction.id} gives this receipt's number, ${longerNumberText(longer)} `
+      + "The payment is not linked; ask which invoice it settles.");
   } else if (approvedTransaction !== undefined && otherReadings.some(reading => reading.state === "voided")) {
     notes.push(`Payment text for transaction ${approvedTransaction.id} also names ${describeNamedNumbers(otherReadings.filter(reading => reading.state === "voided"))}; `
       + "a voided invoice does not hold the link.");
@@ -830,9 +838,11 @@ export async function createAndMaybeMatchPurchaseInvoice(
     if (!isProjectTransaction(fresh) || comparison.snapshot.trusted_direction !== "outgoing") return ["status", "trusted_direction"];
     if (!score.candidate || score.ambiguous || score.candidate.confidence < EXACT_MATCH_THRESHOLD ||
       (score.candidate.reasons.includes("exact_base_amount") && !score.candidate.reasons.includes("exact_amount"))) return ["match_score"];
-    if (namedNumbers.size > 0) {
+    const spelled = spellsNumber(fresh, invoiceNumber);
+    if (namedNumbers.size > 0 || spelled) {
       api.purchaseInvoices.invalidateListCache();
       const invoices = supplierId === undefined ? [] : await api.purchaseInvoices.listAll();
+      if (spelled && longerNumberInvoices(fresh, { ...receiptNumber, id: createdInvoice.id }, namedInvoicePoolEntries([], invoices)).length > 0) return [PAYMENT_TEXT_NAMES_OTHER_INVOICE];
       const freshNumbers = withLedgerNumbers(namedNumbers, invoices);
       if (countedNamedNumbers(freshNumbers, supplierId, "purchase_invoice", namedInvoicePoolEntries([], invoices), invoiceNumber).size > 1) return [PAYMENT_TEXT_NAMES_OTHER_INVOICE];
       if (supplierId !== undefined && purchaseInvoiceNamedInPayment(freshNumbers, supplierId, invoices, invoiceNumber, createdInvoice.id) !== undefined) return [PAYMENT_TEXT_NAMES_OTHER_INVOICE];

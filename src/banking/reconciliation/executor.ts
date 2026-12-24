@@ -61,6 +61,7 @@ import { buildInvoiceIndex, getIndexedCandidates } from "./invoice-index.js";
 import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { countedNamedNumbers, describeInvoiceState, invoiceLabel, isSaleCreditNoteOrUnknownType, describeNamedNumbers, describeSplit, documentReferenceOnTransaction, splitPaymentOf, withLedgerNumbers, findSplitWithoutMatch, invoiceNumbersNamedInText, labelledNumberOnInvoice, namedInvoicePoolEntries, otherNamedInvoice, paymentTextSuggestionNote, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, type PaymentTextSplit, type SplitDistributionRow, storedTypeReversesInvoice } from "./document-reference.js";
+import { longerNumberInvoices, longerNumberText } from "./payment-text-number.js";
 import { legacyTruncatedCamtMarkerHint } from "../../camt/duplicate-identity.js";
 import { matchScore, getInvoiceMatchEligibility, buildSuggestedDistribution, comparableTransactionAmount, sameAmountToTheCent, isAmbiguousForeignInvoiceBase, foreignSettlementOf, EXACT_FOREIGN_AMOUNT, type MatchCandidate } from "./match-score.js";
 import { fxAccountProblem, fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement, PURCHASE_PREPAYMENT_DAYS } from "./fx-settlement.js";
@@ -565,6 +566,9 @@ export async function runSuggestMatches(
       const namesMultiple = countedNamedNumbers(namedNumberKeys, bestMatch.clients_id, bestMatch.type, readingPool, bestMatch.number).size > 1;
       // Astra D1: one named number, not the match's own, that no invoice of the client carries yet.
       const namesUnknown = unknownNamedNumber(namedNumberKeys, bestMatch.clients_id, bestMatch.type, readingPool, bestMatch.number, tx.ref_number) !== undefined;
+      // The number read may be only a part: "Arve 1024 2" is 1024/2 when such an invoice exists.
+      const longer = splitOnly !== undefined ? [] : longerNumberInvoices(tx, { ...bestMatch,
+        matched_document_reference: bestMatch.type === "purchase_invoice" ? documentReferenceByInvoiceId.get(bestMatch.id)?.matchedReference : undefined }, readingPool);
       // The bank reference's invoices all being paid already leaves the invoice the text names as the payment's
       // likely target: its distribution is offered, the row still needs review.
       const referencedAllPaid = referencedOthers.length > 0 && referencedOthers.every(invoice => invoice.payment_status === "PAID");
@@ -602,7 +606,7 @@ export async function runSuggestMatches(
       }
       const creditNote = bestMatch.type === "sale_invoice" && openSales.some(inv => inv.id === bestMatch.id && isSaleCreditNoteOrUnknownType(inv));
       const bestReversed = reversed(bestMatch);
-      const distribution = bestReversed || creditNote || crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
+      const distribution = bestReversed || creditNote || crossCurrency || ambiguousForeignBase || namedOther || namesMultiple || namesUnknown || longer.length > 0 || fxHold !== undefined || (referencedOthers.length > 0 && !referencedAllPaid)
         ? undefined
         : buildSuggestedDistribution(
             bestMatch.type,
@@ -679,6 +683,10 @@ export async function runSuggestMatches(
         const { note, split } = paymentTextSuggestionNote(splitPaymentOf(tx), bestMatch, namedNumberKeys, readingPool);
         splitDistribution = split;
         manualReviewNotes.push(note.replace(/\(distributions (\[.*?\])\)/u, "(split_distribution: $1)"));
+      }
+      if (longer.length > 0) {
+        manualReviewNotes.push(`The payment text gives the number of ${invoiceLabel(bestMatch.type, bestMatch.id, bestMatch.number)}, ${longerNumberText(longer)} `
+          + "Ask which invoice this payment settles; no distribution is proposed until then.");
       }
       const voidedNote = namedOther === undefined && !namesMultiple && referencedOthers.length === 0
         ? voidedNamedInvoiceNote(bestMatch, namedNumberKeys, readingPool) : undefined;
