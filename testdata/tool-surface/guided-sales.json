@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 45850,
-    "descriptionsBytes": 4990,
-    "inputSchemasBytes": 35990,
+    "toolsListBytes": 46822,
+    "descriptionsBytes": 5057,
+    "inputSchemasBytes": 36895,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -1081,7 +1081,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Accounting reports. Use month_end for open drafts, possible payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
+      "description": "Accounting reports. year_check reviews unpaid invoices, closing, dividends and equity. Use month_end for open drafts, possible payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1089,6 +1089,41 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "approved_report": {
+            "additionalProperties": false,
+            "description": "year_check only. Prior approved annual report figures in EUR supplied by the owner. Never infer from the ledger.",
+            "properties": {
+              "net_assets": {
+                "type": "number"
+              },
+              "profit_for_year": {
+                "type": "number"
+              },
+              "report_end": {
+                "type": "string"
+              },
+              "restricted_reserves": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "retained_earnings": {
+                "type": "number"
+              },
+              "share_capital": {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "report_end",
+              "retained_earnings",
+              "profit_for_year",
+              "net_assets",
+              "share_capital",
+              "restricted_reserves"
+            ],
+            "type": "object"
+          },
           "as_of_date": {
             "description": "aging only: cutoff date (YYYY-MM-DD, default today).",
             "type": "string"
@@ -1102,7 +1137,7 @@
             "type": "string"
           },
           "detail": {
-            "description": "compact (default) caps long line lists; full returns every line.",
+            "description": "compact caps lists, full returns every line. year_check pages both modes.",
             "enum": [
               "compact",
               "full"
@@ -1117,6 +1152,12 @@
             "description": "month_end only: month (YYYY-MM).",
             "type": "string"
           },
+          "offset": {
+            "description": "year_check findings: pass next_offset to continue.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
           "report": {
             "description": "Which report to run.",
             "enum": [
@@ -1126,9 +1167,16 @@
               "aging",
               "month_end",
               "missing_documents",
-              "receipt_client_alignment"
+              "receipt_client_alignment",
+              "year_check"
             ],
             "type": "string"
+          },
+          "year": {
+            "description": "Required for year_check. Year the financial year ends in. Optional date_from/date_to override its boundaries.",
+            "maximum": 2200,
+            "minimum": 2000,
+            "type": "integer"
           }
         },
         "required": [

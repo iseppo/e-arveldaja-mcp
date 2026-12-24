@@ -8,7 +8,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
 import { logAudit } from "../audit-log.js";
 import type { Account, Client, Journal, Posting, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
-import { computeAllBalances, verifiedPostingEurAmount, type AccountBalance } from "./financial-statements.js";
+import { computeAllBalances, type AccountBalance } from "./financial-statements.js";
 import { roundMoney, effectiveGross, signedByInvoiceType } from "../money.js";
 import { readOnly, batch, mutate } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
@@ -21,13 +21,7 @@ import {
   saveAnnualReportAccountRule, describeAccountingRuleScope,
   type AccountingRuleScope, type AnnualReportAccountRuleType, type SaveAnnualReportAccountRuleResult,
 } from "../accounting-rules.js";
-import {
-  resolveCalculatedResultAccount,
-  resolveCurrentYearProfitAccount,
-  resolveReserveCapitalAccount,
-  resolveRestrictedReserveAccounts,
-  resolveRetainedEarningsAccount,
-} from "../account-resolution.js";
+import { resolveRestrictedReserveAccounts } from "../account-resolution.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts, type EmtaCitDoubleExpenseFinding } from "../emta-cit-double-expense.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
@@ -37,13 +31,16 @@ import { isOpeningBalanceJournal, loadJournalsWithOpeningBalance } from "../open
 import { calculateAnnualCashFlow, isAdditionalOperatingBalance, isCashFlowCashAccount, isLiabilityWorkingCapitalAccount } from "../reporting/annual-cash-flow.js";
 import { loadCashFlowEvidence } from "../reporting/cash-flow-evidence.js";
 import {
-  closingProfitAndLossAccountIds,
+  findExistingCloseJournals,
+  isCloseResultEntry,
+  netCredit,
+  resolveCloseAccounts as resolveChartCloseAccounts,
+  resolveResultEntries,
+  type CloseAccounts,
   isYearEndClosingJournal,
   isNumberedForOtherYear,
   isResultEntryShape,
   isRetainedTransferShape,
-  isYearEndResultEntry,
-  isYearEndTransferEntry,
   yearEndResultDocumentNumber,
   yearEndTransferDocumentNumber,
 } from "../year-end-closing-journal.js";
@@ -483,30 +480,8 @@ function buildBalanceLine(balance: AccountBalance): StatementLine {
   };
 }
 
-interface CloseAccounts {
-  calculatedResult: number;
-  currentYearProfit: number;
-  retainedEarnings: number;
-  reserve: number;
-  reserves: number[];
-  /** Tulud/Kulud accounts except 9000: what a legacy title-only close zeroes. */
-  profitAndLoss: ReadonlySet<number>;
-}
-
-// Chart accounts of the RIK close, name-resolved against the company chart with
-// the standard numbers (9000 / 2970 / 2960 / 2940) as fallback. The
-// accounting-rules "current year profit account" stays an explicit override.
 function resolveCloseAccounts(accounts: Account[], reserveOverride?: number): CloseAccounts {
-  const reserve = resolveReserveCapitalAccount(accounts, reserveOverride);
-  const calculatedResult = resolveCalculatedResultAccount(accounts);
-  return {
-    calculatedResult,
-    currentYearProfit: resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule()),
-    retainedEarnings: resolveRetainedEarningsAccount(accounts),
-    reserve,
-    reserves: [...new Set([reserve, ...resolveRestrictedReserveAccounts(accounts, false)])],
-    profitAndLoss: closingProfitAndLossAccountIds(accounts, calculatedResult),
-  };
+  return resolveChartCloseAccounts(accounts, reserveOverride, getCurrentYearProfitAccountRule());
 }
 
 /** First open date for the month-end EMTA check. Carry earlier findings until
@@ -565,84 +540,6 @@ export async function nativeCloseJournalId(api: ApiContext, journals: Journal[],
 
 type ExistingCloseKind = "legacy_yecl" | "result_entry" | "retained_transfer";
 
-// The close analysis never claims a journal numbered for another year's close
-// (the shared predicate keeps it, for the dividend lg 1 calculation).
-function isCloseResultEntry(journal: Journal, year: number, ids: CloseAccounts, periodEnd: string): boolean {
-  return !isNumberedForOtherYear(journal, year) && isYearEndResultEntry(journal, year, ids, periodEnd);
-}
-
-interface ExistingCloseJournals {
-  legacy: Journal[];
-  result: Journal[];
-  transfer: Journal[];
-  /** YEC-RESULT-YYYY journals dated on another day than the year's last day. */
-  misdatedResult: Journal[];
-}
-
-// Live (not deleted; registered OR draft) closing journals for `year`: entry 1
-// on the financial year's last day, entry 2 on the next day. The API INITIAL
-// opening journals are never closing entries.
-function findExistingCloseJournals(allJournals: Journal[], year: number, ids: CloseAccounts, period: FinancialPeriod): ExistingCloseJournals {
-  const live = allJournals.filter((journal) => !journal.is_deleted && !isOpeningBalanceJournal(journal));
-  // A legacy close zeroed P&L INTO 2970 — a YECL-numbered journal that never
-  // touches 2970 is not a close (it stays excluded from the P&L, though).
-  const legacy = live.filter((journal) => isYearEndClosingJournal(journal, year, ids.currentYearProfit, ids.profitAndLoss) &&
-    (journal.postings ?? []).some((posting) => !posting.is_deleted && posting.accounts_id === ids.currentYearProfit));
-  return {
-    legacy,
-    result: live.filter((journal) => !legacy.includes(journal) && isCloseResultEntry(journal, year, ids, period.to)),
-    transfer: live.filter((journal) => !isNumberedForOtherYear(journal, year) && isYearEndTransferEntry(journal, year, {
-      currentYearProfit: ids.currentYearProfit,
-      retainedEarnings: ids.retainedEarnings,
-      reserves: ids.reserves,
-    }, dayAfter(period.to))),
-    misdatedResult: live.filter((journal) =>
-      journal.document_number === yearEndResultDocumentNumber(year) && journal.effective_date !== period.to),
-  };
-}
-
-/**
- * Entry 1 as a set. Usually the journals on the year's last day (result
- * entries and legacy YECL). When they do not move the year's result, the
- * 9000 ↔ 2970 journals booked earlier inside the financial year are added if
- * the whole set then does: e-arveldaja's own close books the result as a
- * correction ("parandamine") of what is already on 9000 in the period. Only
- * ever turns a mismatch into a match; no on-date entry means no set.
- */
-function resolveResultEntries(
-  allJournals: Journal[],
-  year: number,
-  period: FinancialPeriod,
-  ids: CloseAccounts,
-  netProfit: number,
-  existing: ExistingCloseJournals,
-): Journal[] {
-  const onDate = [...existing.result, ...existing.legacy];
-  if (onDate.length === 0) return [];
-  if (eurosWithinTolerance(netCredit(onDate, ids.currentYearProfit), netProfit, 0)) return onDate;
-  const inPeriod = allJournals.filter((journal) => !journal.is_deleted && !isOpeningBalanceJournal(journal) &&
-    !onDate.includes(journal) && journal.effective_date >= period.from && journal.effective_date < period.to &&
-    !isNumberedForOtherYear(journal, year) && isResultEntryShape(journal, ids));
-  if (inPeriod.length > 0 && eurosWithinTolerance(netCredit([...onDate, ...inPeriod], ids.currentYearProfit), netProfit, 0)) {
-    return [...onDate, ...inPeriod];
-  }
-  return onDate;
-}
-
-// Net credit − debit on one account across the given journals' live postings.
-function netCredit(journals: Journal[], accountId: number): number {
-  let total = 0;
-  for (const journal of journals) {
-    for (const posting of journal.postings ?? []) {
-      if (posting.is_deleted || posting.accounts_id !== accountId) continue;
-      const amount = verifiedPostingEurAmount(posting, journal);
-      if (posting.type === "C") total += amount;
-      else if (posting.type === "D") total -= amount;
-    }
-  }
-  return roundMoney(total);
-}
-
 // Net debit − credit on one account (a profit transfer debits 2970).
 function netDebit(journals: Journal[], accountId: number): number {
   return roundMoney(-netCredit(journals, accountId));
@@ -662,7 +559,7 @@ function buildCalculatedResultWarnings(
 ): string[] {
   const { from, to } = period;
   const warnings: string[] = [];
-  const resultEntries = resolveResultEntries(allJournals, year, period, ids, netProfit, findExistingCloseJournals(allJournals, year, ids, period));
+  const resultEntries = resolveResultEntries(allJournals, year, period, ids, netProfit, findExistingCloseJournals(allJournals, year, ids, period, dayAfter(to)));
   const outside = allJournals.filter((journal) =>
     !journal.is_deleted && journal.registered &&
     journal.effective_date >= from && journal.effective_date <= to &&
@@ -890,7 +787,7 @@ async function analyzeYearEndClose(
 
   const accountsById = new Map(accounts.map((account) => [account.id, account]));
   const unresolvedItems = buildUnresolvedItems(from, to, allJournals, allTransactions, allSales, allPurchases);
-  const existing = findExistingCloseJournals(allJournals, year, ids, period);
+  const existing = findExistingCloseJournals(allJournals, year, ids, period, transferDate);
 
   const isIncomeStatementAccount = (balance: AccountBalance) => balance.account_id !== ids.calculatedResult;
   const assets = sumStatementBalances(yearEndBalances, (balance) => balance.account_type_est === "Varad");

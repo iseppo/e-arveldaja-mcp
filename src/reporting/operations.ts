@@ -15,6 +15,7 @@ import { computeMissingDocuments } from "../tools/document-audit.js";
 import { computeReceiptClientAlignment } from "./receipt-client-alignment.js";
 import { todayInTallinn } from "../local-date.js";
 import { parseStrictMonth } from "../strict-date.js";
+import { loadYearCheck } from "./year-check/loader.js";
 import type {
   AccountingReportResult,
   AgingSide,
@@ -60,6 +61,13 @@ class ReportingOperationsImpl implements ReportingOperations {
 
   async run(input: RunAccountingReportInput): Promise<OperationOutcome<AccountingReportResult>> {
     switch (input.report) {
+      case "year_check": {
+        const { year, period, approved } = input;
+        if (!year || !Number.isInteger(year) || year < 2000 || year > 2200) {
+          return fail("year_required", "year_check requires the year in which the financial year ends.");
+        }
+        return ok(await loadYearCheck(this.api, { year, period, approved }, this.enableSales));
+      }
       case "trial_balance": return this.trialBalance(input);
       case "balance_sheet": return this.balanceSheet(input);
       case "profit_and_loss": return this.profitAndLoss(input);

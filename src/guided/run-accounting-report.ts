@@ -2,7 +2,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js";
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
-import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
+import { capUntrustedText, toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
+import { projectYearCheck } from "../reporting/year-check/grouping.js";
+import { RESPONSE_BUDGETS } from "../response-budget.js";
+import { exactCents } from "../money-cents.js";
 import { readOnly } from "../annotations.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { ToolExposureConfig } from "../config.js";
@@ -24,8 +27,8 @@ import type {
 // the SOLE wrapUntrustedOcr site: it wraps the SAME import-origin fields the
 // granular reporters wrap (month-end journal title / tx description / invoice
 // client_name; aging client/supplier names). Chart-of-accounts balances are
-// trusted reference data and stay raw. Compact is the default; detail='full'
-// returns every line inline (read-only, bounded — no plan handle, no mutation).
+// trusted reference data and stay raw. Compact is the default. The year check
+// pages both modes, without a stored cursor, plan handle or mutation.
 
 const COMPACT_ITEM_CAP = 25;
 
@@ -79,8 +82,28 @@ function renderCounted<T, R>(list: { count: number; items: readonly T[] }, detai
   return { count: list.count, items: wrap(items), ...(truncated ? { truncated: true } : {}) };
 }
 
-function renderReport(value: AccountingReportResult, detail: "compact" | "full"): Record<string, unknown> {
+function renderReport(value: AccountingReportResult, detail: "compact" | "full", offset = 0): Record<string, unknown> {
   switch (value.report) {
+    case "year_check": {
+      const page = projectYearCheck(value, detail, offset);
+      page.findings = page.findings.map(row => {
+        const label = capUntrustedText(typeof row.party === "string" ? row.party : undefined, 160);
+        return { ...row, party: wrapUntrustedOcr(label.text), ...(label.truncated ? { party_truncated: true } : {}) };
+      });
+      // JSON bounds the final wire encoding. Reserve space for next_offset
+      // and the optional fresh-cache envelope, counting the sandbox markers.
+      const budget = RESPONSE_BUDGETS[detail === "compact" ? "normal" : "detail"].hard;
+      let bytes = Buffer.byteLength(JSON.stringify({ ...page, findings: [] })) + 512;
+      const cut = page.findings.findIndex((row, i) => {
+        bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
+        return i > 0 && bytes > budget;
+      });
+      if (cut > 0) {
+        page.findings.length = cut;
+        page.next_offset = offset + cut;
+      }
+      return page;
+    }
     case "trial_balance": {
       const { items, truncated } = cap(value.accounts, detail);
       return {
@@ -184,8 +207,16 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full")
   }
 }
 
+const approvedReport = z.object({
+  report_end: z.string(), retained_earnings: z.number(), profit_for_year: z.number(),
+  net_assets: z.number(), share_capital: z.number().positive(), restricted_reserves: z.number().nonnegative(),
+}).strict();
+
 interface ReportArgs {
   report?: string;
+  year?: number;
+  offset?: number;
+  approved_report?: z.infer<typeof approvedReport>;
   date_from?: string;
   date_to?: string;
   as_of_date?: string;
@@ -205,19 +236,31 @@ export function registerRunAccountingReportTool(
 
   registerTool(server,
     "run_accounting_report",
-    "Accounting reports. Use month_end for open drafts, possible payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
+    "Accounting reports. year_check reviews unpaid invoices, closing, dividends and equity. Use month_end for open drafts, possible payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
     {
-      report: z.enum(["trial_balance", "balance_sheet", "profit_and_loss", "aging", "month_end", "missing_documents", "receipt_client_alignment"]).describe("Which report to run."),
+      report: z.enum(["trial_balance", "balance_sheet", "profit_and_loss", "aging", "month_end", "missing_documents", "receipt_client_alignment", "year_check"]).describe("Which report to run."),
+      year: z.number().int().min(2000).max(2200).optional().describe("Required for year_check. Year the financial year ends in. Optional date_from/date_to override its boundaries."),
+      offset: z.number().int().nonnegative().optional().describe("year_check findings: pass next_offset to continue."),
+      approved_report: approvedReport.optional().describe("year_check only. Prior approved annual report figures in EUR supplied by the owner. Never infer from the ledger."),
       date_from: z.string().optional().describe("Period start (YYYY-MM-DD). Required for profit_and_loss; optional for trial_balance."),
       date_to: z.string().optional().describe("Period end / balance date (YYYY-MM-DD). balance_sheet defaults to today; trial_balance without it counts every posting (period.to=\"unbounded\")."),
       as_of_date: z.string().optional().describe("aging only: cutoff date (YYYY-MM-DD, default today)."),
       month: z.string().optional().describe("month_end only: month (YYYY-MM)."),
-      detail: z.enum(["compact", "full"]).optional().describe("compact (default) caps long line lists; full returns every line."),
+      detail: z.enum(["compact", "full"]).optional().describe("compact caps lists, full returns every line. year_check pages both modes."),
       fresh: z.boolean().optional().describe("Clear the active connection's cached API/reference data before computing (use after web UI changes)."),
     },
     { ...readOnly, title: "Run Accounting Report" },
     async (args: ReportArgs) => {
       const detail = args.detail ?? "compact";
+      const approved = args.approved_report;
+      if (approved) {
+        try {
+          if (!isStrictDate(approved.report_end)) throw new Error();
+          for (const [key, amount] of Object.entries(approved)) if (key !== "report_end") exactCents(Number(amount));
+        } catch {
+          return textResult({ error: "Use a real report_end and whole cents.", category: "invalid_approved_report" }, true);
+        }
+      }
       for (const [key, value] of [["date_from", args.date_from], ["date_to", args.date_to], ["as_of_date", args.as_of_date]] as const) {
         if (value !== undefined && !isStrictDate(value)) {
           return textResult({ error: `${key} must be a real calendar date in canonical YYYY-MM-DD form`, category: "invalid_date" }, true);
@@ -237,12 +280,18 @@ export function registerRunAccountingReportTool(
         : undefined;
       const outcome = await operations.run({
         report: args.report as AccountingReportResult["report"],
+        year: args.year,
+        ...(approved ? { approved: {
+          reportYear: Number(approved.report_end.slice(0, 4)), reportEnd: approved.report_end,
+          retainedEarnings: approved.retained_earnings, profitForYear: approved.profit_for_year,
+          netAssets: approved.net_assets, shareCapital: approved.share_capital, restrictedReserves: approved.restricted_reserves,
+        } } : {}),
         period: { ...(args.date_from !== undefined ? { from: args.date_from } : {}), ...(args.date_to !== undefined ? { to: args.date_to } : {}) },
         ...(args.as_of_date !== undefined ? { asOfDate: args.as_of_date } : {}),
         ...(args.month !== undefined ? { month: args.month } : {}),
       });
       if (!outcome.ok) return textResult({ error: outcome.error.message, category: outcome.error.code }, true);
-      return textResult({ ...renderReport(outcome.value, detail), ...cacheClearMetadata(cacheClear) });
+      return textResult({ ...renderReport(outcome.value, detail, args.offset), ...cacheClearMetadata(cacheClear) });
     },
   );
 }

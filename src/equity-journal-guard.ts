@@ -21,7 +21,7 @@ import { CURRENT_YEAR_PROFIT_NAME, RETAINED_EARNINGS_NAME, SHARE_CAPITAL_NAME } 
 import { CURRENT_YEAR_PROFIT_ACCOUNT, RETAINED_EARNINGS_ACCOUNT, SHARE_CAPITAL_ACCOUNT } from "./accounting-defaults.js";
 
 export const UNPAID_SHARE_CAPITAL_ACCOUNT = 2950;
-const UNPAID_SHARE_CAPITAL_NAME = /^sissemaksmata (osa|aktsia)kapital/i;
+export const UNPAID_SHARE_CAPITAL_NAME = /^sissemaksmata (osa|aktsia)kapital/i;
 
 const toCents = (amount: number): number => Math.round(roundMoney(amount) * 100);
 const fromCents = (cents: number): number => roundMoney(cents / 100);

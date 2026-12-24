@@ -1,0 +1,234 @@
+import { describe, expect, it } from "vitest";
+import type { Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
+import { account, ledger } from "../../__fixtures__/year-check.js";
+import { checkInvoices } from "./invoices.js";
+import type { YearLedger } from "./types.js";
+
+const end = "2035-09-30";
+const later = "2035-10-12";
+const early = "2034-05-04";
+const recent = "2035-09-09";
+const ar = 1791, ap = 2791, cash = 1087, loss = 5491, allowance = 1792;
+const accounts = [
+  account(ar, "Ostjate arved", "Varad"), account(ap, "Võlad tarnijatele", "Kohustused"),
+  account(cash, "Kassa", "Varad"), account(3587, "Tulu", "Tulud"),
+  account(5871, "Kaup", "Kulud"), account(loss, "Lootusetute nõuete kulu", "Kulud"),
+  account(allowance, "Ebatõenäoliselt laekuvad arved", "Varad", "C"),
+];
+
+function sale(id: number, patch: Partial<SaleInvoice> = {}): SaleInvoice {
+  return {
+    id, clients_id: 813, client_name: "Näidisostja", status: "CONFIRMED", payment_status: "NOT_PAID",
+    create_date: early, journal_date: early, term_days: 16, gross_price: 63.18,
+    receivable_accounts_id: ar, cl_currencies_id: "EUR", sale_invoice_type: "INVOICE",
+    number_suffix: String(id), number: "T-" + id, cl_templates_id: 4, cl_countries_id: "EST",
+    show_client_balance: false, ...patch,
+  };
+}
+
+function purchase(id: number, patch: Partial<PurchaseInvoice> = {}): PurchaseInvoice {
+  return {
+    id, clients_id: 813, client_name: "Näidistarnija", number: "O-" + id, status: "CONFIRMED",
+    payment_status: "NOT_PAID", create_date: recent, journal_date: recent, term_days: 15,
+    gross_price: 71.19, liability_accounts_id: ap, cl_currencies_id: "EUR", ...patch,
+  };
+}
+
+function entry(id: number, debit: number, credit: number, amount: number, patch: Partial<Journal> = {}): Journal {
+  return {
+    id, clients_id: 813, registered: true, operation_type: "ENTRY", effective_date: recent,
+    postings: [{ type: "D", accounts_id: debit, amount }, { type: "C", accounts_id: credit, amount }],
+    ...patch,
+  };
+}
+
+function issued(inv: SaleInvoice | PurchaseInvoice): Journal {
+  const [debit, credit] = "sale_invoice_type" in inv ? [ar, 3587] : [5871, ap];
+  const amount = inv.gross_price!;
+  return entry(inv.id! + 8000, amount < 0 ? credit : debit, amount < 0 ? debit : credit, Math.abs(amount), {
+    clients_id: inv.clients_id, operations_id: inv.id, effective_date: inv.journal_date,
+    operation_type: "sale_invoice_type" in inv ? "SALE_INVOICE" : "PURCHASE_INVOICE",
+  });
+}
+
+function receipt(id: number, date: string, amount: number): Transaction {
+  return { id, date, clients_id: 813, status: "CONFIRMED", type: "D", accounts_dimensions_id: 98, amount, cl_currencies_id: "EUR" };
+}
+
+function received(tx: Transaction): Journal {
+  return entry(tx.id! + 7000, cash, ar, tx.amount, {
+    operation_type: "TRANSACTION", operations_id: tx.id, effective_date: tx.date,
+  });
+}
+
+function run(sales: SaleInvoice[], extra: Partial<YearLedger> = {}) {
+  return checkInvoices(ledger({
+    year: 2035, period: { from: "2034-10-01", to: end, source: "period_end" },
+    end, asOf: "2035-11-06", accounts, sales, transactions: [], purchases: [],
+    journals: sales.map(issued), ...extra,
+  }));
+}
+
+describe("year check – invoices and control accounts", () => {
+  it("distinguishes no activity from recent sales, purchases and purchase credits", () => {
+    expect(run([]).notApplicable).toBeTruthy();
+    const sales = [sale(951, { create_date: recent, journal_date: recent })];
+    const purchases = [purchase(951), purchase(952, { gross_price: -11.27 })];
+    const result = run(sales, { purchases, journals: [...sales, ...purchases].map(issued) });
+    expect(result.findings).toEqual([]);
+    expect(result.gaps?.length ?? 0).toBe(0);
+    expect(result.notApplicable).toBeFalsy();
+  });
+
+  it("compares payables per supplier even when the total agrees, including cent differences", () => {
+    const purchases = [purchase(958), purchase(959, { clients_id: 814 })];
+    const journals = [...purchases.map(issued), entry(9511, ap, cash, 0.01), entry(9512, cash, ap, 0.01, { clients_id: 814 })];
+    const result = run([], { purchases, journals });
+    expect(result.findings).toHaveLength(2);
+    expect(result.findings).toContainEqual(expect.objectContaining({
+      code: "invoice_balance_mismatch", level: "question", client_id: 813, purchase_ids: [958],
+      amounts: expect.objectContaining({ invoices: 71.19, ledger: 71.18 }),
+    }));
+    expect(run([], { purchases, journals: [...journals, entry(9513, cash, ap, 0.01),
+      entry(9514, ap, cash, 0.01, { clients_id: 814 })] }).findings).toEqual([]);
+  });
+
+  it("groups old debt by customer using the actual cutoff, excludes exactly 90 days overdue and derives renamed roles", () => {
+    const sales = [sale(953), sale(954, { receivable_accounts_id: undefined }),
+      sale(955, { create_date: "2035-07-02", term_days: 0 })];
+    const result = run(sales, { accounts: [account(ar, "Kohalikud lepingud", "Varad"), ...accounts.slice(1)] });
+    expect(result.findings).toMatchObject([{
+      code: "aged_receivable", level: "question", sale_ids: [953, 954], client_id: 813,
+      journal_ids: [8953, 8954], party: "Näidisostja", amounts: { outstanding: 126.36 },
+    }]);
+  });
+
+  it("uses dated payment links, credits once, and receipts after closing without rewriting the closing position", () => {
+    const sales = [sale(951, { payment_status: "PARTIALLY_PAID", transactions: [964, 965] }),
+      sale(952, { sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: 951,
+        payment_status: "PAID", gross_price: -13.07, journal_date: recent })];
+    const transactions = [receipt(964, recent, 17.11), receipt(965, later, 12.57)];
+    const result = run(sales, { transactions, journals: [...sales.map(issued), ...transactions.map(received)] });
+    expect(result.findings).toMatchObject([{
+      code: "aged_receivable", amounts: { outstanding: 20.43, at_cutoff: 33 },
+      transaction_ids: [964, 965],
+    }]);
+    expect(result.gaps?.length ?? 0).toBe(0);
+  });
+
+  it("a complete linked later receipt or credit refutes an old debt, a draft credit does not", () => {
+    const sales = [sale(956, { payment_status: "PAID", transactions: [966] })];
+    const tx = receipt(966, later, 63.18);
+    expect(run(sales, { transactions: [tx], journals: [...sales.map(issued), received(tx)] }).findings).toEqual([]);
+    const credit = sale(957, { credit_sale_invoices_id: 956, sale_invoice_type: "CREDIT-INVOICE",
+      journal_date: later, gross_price: -63.18, payment_status: "PAID" });
+    expect(run([sale(956, { payment_status: "PAID" }), credit]).findings).toEqual([]);
+    expect(run([sale(956), { ...credit, status: "PROJECT" }], { journals: [issued(sale(956))] }).findings).toHaveLength(1);
+  });
+
+  it("uses dated allocation items when a bank row covers two sales", () => {
+    const sales = [sale(951, { payment_status: "PAID" }), sale(952, { payment_status: "PARTIALLY_PAID" })];
+    const tx = receipt(964, recent, 68.71);
+    tx.items = sales.map((inv, i) => ({ relation_table: "sale_invoices", relation_id: inv.id,
+      accounts_id: ar, amount: i ? 5.53 : 63.18 }));
+    expect(run(sales, { transactions: [tx], journals: [...sales.map(issued), received(tx)] }).findings)
+      .toMatchObject([{ sale_ids: [952], amounts: { outstanding: 57.65 } }]);
+  });
+
+  it("excludes impaired or written-off debts, net of reversals, without using a title as proof", () => {
+    const sales = [sale(961), sale(962)];
+    const written = entry(9565, loss, ar, 63.18, { document_number: "T-961" });
+    const journals = [...sales.map(issued), written];
+    expect(run(sales, { journals }).findings).toMatchObject([{ sale_ids: [962], amounts: { outstanding: 63.18 } }]);
+    expect(run(sales, { journals: [...journals, entry(9566, loss, allowance, 63.18)] }).findings).toEqual([]);
+    expect(run(sales, { journals: [...journals, entry(9567, ar, loss, 63.18, { document_number: "T-961" })] }).findings)
+      .toMatchObject([{ amounts: { outstanding: 126.36 } }]);
+    expect(run([sale(961)], { journals: [journals[0], { ...written, registered: false }] }).findings).toHaveLength(1);
+  });
+
+  it("does not claim a historical balance from today's paid flag or from incomplete evidence", () => {
+    for (const result of [
+      run([sale(961, { payment_status: "PAID" })]),
+      run([sale(961, { payment_status: "PARTIALLY_PAID" })]),
+      run([sale(961, { settlements: [819] })]),
+      run([sale(961, { cl_currencies_id: "JPY" })]),
+      run([sale(961, { create_date: "bad" })]),
+      run([sale(961)], { transactions: null }),
+      run([sale(961)], { journals: [issued(sale(961)), entry(9574, cash, ar, 63.18, { effective_date: later })] }),
+      run([sale(961)], { journals: [issued(sale(961)), entry(9574, cash, ar, 63.18, { operation_type: "TRANSACTION", operations_id: 974 })] }),
+      run([sale(961)], { journals: [] }),
+      run([], { journals: [entry(9568, ar, cash, 17.56, { operation_type: "INITIAL" })] }),
+      run([], { sales: null }),
+    ]) {
+      expect(result.findings).toEqual([]);
+      expect(result.gaps?.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("uses the invoice's journal id if the journal omits its operation id", () => {
+    const invoice = sale(967, { journals: [9621] });
+    expect(run([invoice], { journals: [{ ...issued(invoice), id: 9621, operations_id: undefined }] })
+      .findings).toMatchObject([{ code: "aged_receivable", sale_ids: [967] }]);
+  });
+
+  it("does not certify invoices with a missing type, unknown currency or unsupported sale type", () => {
+    for (const patch of [{ sale_invoice_type: "" }, { sale_invoice_type: "UNKNOWN" }, { cl_currencies_id: "" }]) {
+      const inv = sale(991, patch);
+      const result = run([inv]);
+      expect(result.findings).toEqual([]);
+      expect(result.gaps?.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("does not lose an independently open invoice when another payment has no item history", () => {
+    const invoices = [sale(951, { payment_status: "PAID" }), sale(953)];
+    const tx = receipt(987, recent, 63.18);
+    const result = run(invoices, { transactions: [tx], journals: [...invoices.map(issued), received(tx)] });
+    expect(result.gaps?.length).toBeGreaterThan(0);
+    expect(result.findings).toMatchObject([{ code: "aged_receivable", sale_ids: [953], amounts: { outstanding: 63.18 } }]);
+  });
+
+  it("deducts a proven write-off from the customer balance without guessing the invoice", () => {
+    const invoices = [sale(961), sale(962)];
+    const result = run(invoices, { journals: [...invoices.map(issued), entry(9565, loss, ar, 63.18)] });
+    expect(result.findings).toMatchObject([{ code: "aged_receivable", amounts: { outstanding: 63.18 } }]);
+    expect(result.gaps?.length).toBeGreaterThan(0);
+  });
+
+  it("does not claim a later receipt when the allocation exceeds the journal amount", () => {
+    const inv = sale(953, { payment_status: "PAID" });
+    const tx = receipt(974, later, 12.63);
+    tx.items = [{ accounts_id: ar, relation_table: "sale_invoices", relation_id: 953, amount: 63.18 }];
+    const result = run([inv], { transactions: [tx], journals: [issued(inv), received(tx)] });
+    expect(result.gaps?.length).toBeGreaterThan(0);
+    expect(result.findings).toEqual([]);
+  });
+
+  it("does not use a status flag as evidence that impairment was booked", () => {
+    const sales = [sale(958, { is_hopeless: true })];
+    expect(run(sales).gaps?.length).toBeGreaterThan(0);
+    const result = run(sales, { journals: [...sales.map(issued), entry(9654, loss, allowance, 63.18)] });
+    expect(result.gaps?.length ?? 0).toBe(0);
+    expect(result.findings).toEqual([]);
+  });
+
+  it("keeps the same evidence when pages are reordered and applies only confirmed credits", () => {
+    const invoices = [sale(969), sale(968)];
+    expect(run(invoices)).toEqual(run([...invoices].reverse()));
+    const orphan = sale(962, { gross_price: -63.18, credit_sale_invoices_id: 963, sale_invoice_type: "CREDIT-INVOICE" });
+    expect(run([...invoices, orphan]).gaps?.length).toBeGreaterThan(0);
+  });
+
+  it("does not silently clear the balance based on a later payment posted to another party", () => {
+    const sales = [sale(966, { payment_status: "PAID", transactions: [968] })];
+    const tx = receipt(968, later, 63.18);
+    const journals = [...sales.map(issued), { ...received(tx), clients_id: 819 }];
+    expect(run(sales, { transactions: [tx], journals }).gaps?.length).toBeGreaterThan(0);
+  });
+
+  it("uses a customer write-off only once when an invoice is also marked hopeless", () => {
+    const sales = [sale(951, { is_hopeless: true }), sale(953)];
+    const result = run(sales, { journals: [...sales.map(issued), entry(9624, loss, ar, 63.18)] });
+    expect(result.findings).toMatchObject([{ code: "aged_receivable", sale_ids: [953], amounts: { outstanding: 63.18 } }]);
+  });
+});
