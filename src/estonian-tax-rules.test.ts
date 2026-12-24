@@ -114,11 +114,27 @@ describe("detectVatDeductionNotes", () => {
     });
   });
 
-  it("flags passenger-car costs with the 50% restriction (KMS § 30 lg 4)", () => {
+  it("flags passenger-car costs with the 50% restriction (KMS § 30 lg 3)", () => {
     const notes = detectVatDeductionNotes({ descriptions: ["Sõiduauto kütus, tankla"] });
     expect(notes).toHaveLength(1);
-    expect(notes[0].code).toBe("KMS § 30 lg 4");
+    expect(notes[0].code).toBe("KMS § 30 lg 3");
     expect(notes[0].detail).toContain("50%");
+    expect(notes[0].detail).toContain("2027");
+    expect(notes[0].detail).toContain("2026");
+    expect(notes[0].detail).toMatch(/Kuni 31\.12\.2026[^.]*ainult ettevõtluses[^.]*100%[^.]*teavita/iu);
+  });
+
+  it("uses the invoice date for the car notification change and retains KMD reporting", () => {
+    const note = (invoiceDate: string) => detectVatDeductionNotes({ descriptions: ["Kütus"], invoiceDate })[0];
+    expect(note("2026-12-31").detail).toContain("EMTA teavitus");
+    const after = note("2027-01-01");
+    expect(after.detail).not.toContain("koos EMTA teavitusega");
+    expect(after.detail).toMatch(/teavitama ei pea|ei pea .*teavitama/i);
+    expect(after.detail).toMatch(/KMD.*5\.3.*5\.4/);
+    expect(after.basis).toMatch(/lg 3.*lg 4/);
+    expect(note("2027-02-29").detail).toContain("2026");
+    expect(buildTaxRulesReference().deduction_and_limit_rules.find(r => r.code === after.code)?.summary)
+      .toMatch(/2026.*2027/);
   });
 
   it("can raise both notes when both signals are present", () => {
@@ -127,7 +143,7 @@ describe("detectVatDeductionNotes", () => {
       descriptions: ["esinduskulu lõuna", "leasing"],
     });
     const codes = notes.map(n => n.code).sort();
-    expect(codes).toEqual(["KMS § 30", "KMS § 30 lg 4"]);
+    expect(codes).toEqual(["KMS § 30", "KMS § 30 lg 3"]);
   });
 
   it("flags accommodation but states the business-trip exception in the note", () => {
@@ -135,6 +151,9 @@ describe("detectVatDeductionNotes", () => {
     expect(notes).toHaveLength(1);
     expect(notes[0].code).toBe("KMS § 30");
     expect(notes[0].detail).toContain("töölähetuse majutuse sisendkäibemaks on mahaarvatav");
+    expect(notes[0].detail).toMatch(/töötajate .*sisendkäibemaksu .*maha ei arvata/i);
+    expect(notes[0].basis).toContain("lg 1");
+    expect(notes[0].basis).toContain("lg 2");
   });
 
   it("flags a hotel/hostel/motel supplier even without the word 'majutus'", () => {
@@ -184,7 +203,7 @@ describe("buildTaxRulesReference", () => {
         current: [24, 13, 9, 0],
         standard: { rate: 24, effective_from: "2025-07-01" },
       },
-      verified_at: "2026-07-19",
+      verified_at: "2026-12-24",
     });
     expect(ref.vat_metadata.sources.map(source => source.url)).toEqual([
       "https://www.emta.ee/en/business-client/taxes-and-payment/value-added-tax/registration-vat-payer/threshold-calculation-1-january-2025",
@@ -242,7 +261,7 @@ describe("buildTaxRulesReference", () => {
     const rendered = renderVatMetadataTokens(template);
 
     expect(rendered).toContain("40 000 EUR\n40000\n2025-01-01\n24%, 13%, 9%, 0%");
-    expect(rendered).toContain("24%\n24\n2025-07-01\n2026-07-19");
+    expect(rendered).toContain("24%\n24\n2025-07-01\n2026-12-24");
     for (const source of ESTONIAN_VAT_METADATA.sources) expect(rendered).toContain(source.url);
     expect(rendered).not.toContain("E_ARVELDAJA_VAT");
 
@@ -269,7 +288,7 @@ describe("buildTaxRulesReference", () => {
 
     const codes = ref.deduction_and_limit_rules.map(r => r.code);
     expect(codes).toEqual(
-      expect.arrayContaining(["KMS § 30", "KMS § 30 lg 4", "TuMS § 49 lg 4", "TuMS § 49 lg 2"]),
+      expect.arrayContaining(["KMS § 30", "KMS § 30 lg 3", "TuMS § 49 lg 4", "TuMS § 49 lg 2"]),
     );
   });
 
@@ -282,6 +301,7 @@ describe("buildTaxRulesReference", () => {
     const donations = ref.deduction_and_limit_rules.find(r => r.code === "TuMS § 49 lg 2");
     expect(donations?.summary).toContain("3%");
     expect(donations?.summary).toContain("10%");
+    expect(donations?.summary).not.toContain("31.12.2027");
   });
 
   it("bundles the CIT timeline, VAT threshold, profit-distribution and RPS process rules", () => {
@@ -289,11 +309,17 @@ describe("buildTaxRulesReference", () => {
     expect(ref.cit_rate_timeline).toBe(CIT_RATE_TIMELINE);
     expect(ref.vat_registration_threshold_eur).toBe(VAT_REGISTRATION_THRESHOLD_EUR);
     expect(ref.verified_at).toBe(TAX_RULES_VERIFIED_AT);
+    expect(ref.verified_at).toBe("2026-12-24");
+    expect(ref.note).toContain("2026-06");
 
     const distributionCodes = ref.profit_distribution_rules.map(r => r.code);
     expect(distributionCodes).toEqual(
-      expect.arrayContaining(["ÄS § 157 lg 1", "ÄS § 157 lg 3", "TuMS § 50"]),
+      expect.arrayContaining(["ÄS § 157 lg 1", "ÄS § 157 lg 3", "ÄS § 157 lg 3¹", "ÄS § 520¹ lg 3", "TuMS § 50"]),
     );
+    const rule = (code: string) => ref.profit_distribution_rules.find(r => r.code === code)?.summary;
+    expect(rule("ÄS § 157 lg 3")).toMatch(/kinnitatud.*netovara.*ettevaatus/i);
+    expect(rule("ÄS § 157 lg 3¹")).toMatch(/arenguväljaminek|arenduskulu/i);
+    expect(rule("ÄS § 520¹ lg 3")).toMatch(/sissemaks.*töötasu/i);
     // The core answer the agent must be able to give: the whole retained-
     // earnings balance is distributable as NET dividend; the tax comes on top.
     const lg1 = ref.profit_distribution_rules.find(r => r.code === "ÄS § 157 lg 1");

@@ -3,13 +3,17 @@ import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
-import type { SaleInvoice, PurchaseInvoice } from "../types/api.js";
+import type { SaleInvoice, PurchaseInvoice, Transaction } from "../types/api.js";
 import { readOnly } from "../annotations.js";
 import { detectDuplicatePurchaseInvoice } from "../documents/duplicate-evidence.js";
 
 export interface MissingDocumentsFilters {
   date_from?: string;
   date_to?: string;
+}
+
+export function hasTransactionDocument(tx: Transaction) {
+  return !!(tx.uploaded_files_id || tx.transactions_files_id);
 }
 
 /** UNWRAPPED core rows — `title` / `description` / `client` are wrapped at output. */
@@ -68,7 +72,7 @@ export async function computeMissingDocuments(
     if (tx.is_deleted) return false;
     if (date_from && tx.date < date_from) return false;
     if (date_to && tx.date > date_to) return false;
-    return !tx.uploaded_files_id && !tx.transactions_files_id;
+    return !hasTransactionDocument(tx);
   });
 
   // Purchase invoices without documents

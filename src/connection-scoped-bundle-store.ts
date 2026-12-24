@@ -33,6 +33,8 @@ export interface ConnectionScopedBundleStore<T> {
 
 /** The file-backed store, which can also write conditionally under the bundle lock. */
 export interface ConditionalConnectionScopedBundleStore<T> extends ConnectionScopedBundleStore<T> {
+  /** Fresh view without migration, cache mutation or identity binding. */
+  readOnly(): T[] | null;
   /**
    * `upsert`, but only when `precondition` holds for this connection's
    * records as read under the bundle lock; returns whether it wrote.
@@ -69,12 +71,12 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
 }): ConditionalConnectionScopedBundleStore<T> {
   let cache: { key: string; value: T[] } | undefined;
 
-  function readPersisted(path: string): Array<Persisted<T>> {
+  function readPersisted(path: string, accept = ownRecord): Array<Persisted<T>> {
     const parsed = readBoundedBundleJson(path, options.fileName);
     if (!Array.isArray(parsed)) throw new Error(`${options.fileName} is not a JSON array.`);
     const records = parsed as Array<Persisted<T>>;
     if (!options.normalizeOwn) return records;
-    const own = records.filter(ownRecord);
+    const own = records.filter(accept);
     const normalized = options.normalizeOwn(own);
     if (normalized.length !== own.length) throw new Error("Record normalization changed the record count.");
     const byRecord = new Map(own.map((record, i) => [record, normalized[i]!]));
@@ -118,11 +120,17 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     return merged.filter(record => !dropped.has(record));
   }
 
-  function strip(existing: Array<Persisted<T>>): T[] {
-    return existing.filter(ownRecord).map(({ connectionIdentity: _identity, ...record }) => record as T);
+  function strip(existing: Array<Persisted<T>>, accept = ownRecord): T[] {
+    return existing.filter(accept).map(({ connectionIdentity: _identity, ...record }) => record as T);
   }
 
   return {
+    readOnly() {
+      const path = resolveBundleStorePath(options.fileName, "readOnly");
+      if (!path) return null;
+      const accept = (r: Persisted<T>) => checkBundleRecordIdentity(r.connectionIdentity, options.label, "readOnly").accept;
+      return storeFileExists(path) ? strip(readPersisted(path, accept), accept) : [];
+    },
     read() {
       const path = resolveBundleStorePath(options.fileName);
       if (!path) return null;

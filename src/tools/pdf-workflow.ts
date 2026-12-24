@@ -591,11 +591,12 @@ export function registerPdfWorkflowTools(server: McpServer, api: ApiContext, run
     {
       clients_id: coerceId.describe("Supplier client ID"),
       description: z.string().optional().describe("Invoice item description to match"),
+      invoice_date: z.string().refine(isStrictDate).optional().describe("Date of the new invoice (YYYY-MM-DD) for input-VAT guidance"),
       limit: z.number().optional().describe("Max past invoices to return (default 3)"),
     },
     { ...readOnly, title: "Suggest Purchase Booking" },
-    async ({ clients_id, description, limit }) => {
-      const core = await computeBookingSuggestion(api, { clients_id, description, limit });
+    async ({ clients_id, description, limit, invoice_date }) => {
+      const core = await computeBookingSuggestion(api, { clients_id, description, limit, invoiceDate: invoice_date });
       // Past-invoice custom_title is often the OCR description copied forward
       // from the original receipt booking, so wrap at MCP output.
       const sanitizedDetailed = core.past_invoices.map(inv => ({

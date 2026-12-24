@@ -486,10 +486,14 @@ export async function companyVatStatusFromInfo(
  * checks on a hot path (sale-invoice VAT readback); `unknown` when nothing is
  * stored or the store cannot be read. Never use it for a VAT-treatment decision.
  */
-export function cachedCompanyVatStatus(vatInfo: CompanyVatInfo | undefined, now: Date = new Date()): ResolvedCompanyVatStatus {
+export function cachedCompanyVatStatus(vatInfo: CompanyVatInfo | undefined, now: Date = new Date(),
+  mode: "normal" | "readOnly" = "normal"): ResolvedCompanyVatStatus {
   let records: LimitedVatStoreRecord[] | null;
   try {
-    records = readLimitedVatRecords();
+    records = mode === "readOnly" ? limitedVatStore.readOnly() : readLimitedVatRecords();
+    if (mode === "readOnly" && records?.some(r => r.kind === "status" && r.vat_number === undefined)) {
+      return deriveCompanyVatStatus(vatInfo, null, "unbound VAT decision");
+    }
   } catch (error) {
     return deriveCompanyVatStatus(vatInfo, null, (error as Error).message);
   }

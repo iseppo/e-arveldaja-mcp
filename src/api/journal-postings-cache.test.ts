@@ -54,6 +54,15 @@ async function createRows(ledger: FakeRikLedger, count: number): Promise<number[
 }
 
 describe("journal postings cache (item 8)", () => {
+  it("stops a bounded report before partial detail reads without changing the ordinary reader", async () => {
+    const { ledger, gets } = ledgerWithJournals();
+    const api = ledger.api.journals;
+    await expect(api.listAllWithPostings(undefined, { reportOnly: true, maxDetailReads: 12 }))
+      .rejects.toThrow(/12/);
+    expect(gets.journalById).toBe(0);
+    expect(await api.listAllWithPostings()).toHaveLength(SEEDED_JOURNALS);
+    expect(gets.journalById).toBe(SEEDED_JOURNALS);
+  });
   it("a confirm, invalidate and guarded delete sequence re-reads the journal list after each write but each journal's postings once per change", async () => {
     const { ledger, gets } = ledgerWithJournals();
     const ids = await createRows(ledger, 10);

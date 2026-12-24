@@ -330,6 +330,22 @@ const WORKFLOWS: WorkflowGuide[] = [
     keywords: ["month end", "month-end", "close month", "close March", "closing", "checklist", "trial balance", "missing documents", "duplicates", "period close"],
   },
   {
+    id: "year-end-check",
+    prompt: "year-end-check",
+    title: "Year-End Check",
+    summary: "Review the books for a financial year, group questions and explain what could not be checked.",
+    when_to_use: ["year-end check", "review the year's books", "aastakontroll"],
+    required_inputs: ["year the financial year ends in (YYYY)"],
+    primary_tools: ["run_accounting_report"],
+    risk_policy: { default_mode: "read_only", interrupt_when: ["uncertain dates", "missing evidence", "correction requested"] },
+    next_actions: [{
+      tool: "run_accounting_report",
+      args: { report: "year_check", year: "<YYYY>" },
+      why: "Start with a read-only review of the financial year. Ask for extra company facts only where needed.",
+    }],
+    keywords: ["year end check", "year check", "check the financial year", "review the year's books", "aastakontroll", "aasta kontroll", "majandusaasta kontroll"],
+  },
+  {
     // Shares the month-end prompt (its year-end section); listed under month-end-close only.
     id: "year-end-close",
     prompt: "month-end-close",
@@ -349,12 +365,12 @@ const WORKFLOWS: WorkflowGuide[] = [
     }, {
       tool: "month_end_close_checklist",
       args: { month: "<financial-year-end YYYY-MM>" },
-      why: "The year-end tools are not registered here. Ask the owner which month the financial year ends in (December for a calendar year) and check that month. This checks one month only; the full year-end check needs the standard or full profile.",
+      why: "Ask the owner which month the financial year ends in and check that month. This checks one month only. A preview of closing entries needs the annual report tools.",
       unless_tool: "prepare_year_end_close",
     }, {
       tool: "run_accounting_report",
       args: { report: "month_end", month: "<financial-year-end YYYY-MM>" },
-      why: "The year-end tools are not registered here. Ask the owner which month the financial year ends in (December for a calendar year) and check that month. This checks one month only; the full year-end check needs the standard or full profile.",
+      why: "Ask the owner which month the financial year ends in and check that month. This checks one month only. A preview of closing entries needs the annual report tools.",
       unless_tool: "month_end_close_checklist",
     }],
     keywords: ["year end", "year-end", "end of year", "close year", "close the year", "year close", "annual close", "financial year", "aastalõpp", "aasta lõpp", "majandusaasta lõpp", "aasta sulgemine", "aastaaruanne"],

@@ -3,6 +3,8 @@ import type { AccountBalance, MonthEndChecklistExtras } from "../tools/financial
 import type { MissingDocumentsCore } from "../tools/document-audit.js";
 import type { ReceiptClientAlignmentCore } from "./receipt-client-alignment.js";
 import type { PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
+import type { YearCheckResult } from "./year-check/report.js";
+import type { ApprovedFigures, VatPeriod } from "./year-check/types.js";
 
 // Typed accounting-report operations (Task 14, PR 8C). MCP-free: inputs and
 // results are plain typed, UNWRAPPED domain data. The guided façade
@@ -12,9 +14,10 @@ import type { PayrollRemainderRoute } from "../banking/payroll-remainder-route.j
 // balances themselves (chart-of-accounts reference data) are trusted and
 // emitted raw. Ops return EVERY line (no pre-slicing); the façade applies the
 // compact cap. Compact is the default projection; `detail="full"` returns every
-// line inline (reports are read-only and bounded — NO plan handle, NO mutation).
+// line inline except for year_check, which pages findings in both modes.
 
 export type AccountingReportType =
+  | "year_check"
   | "trial_balance"
   | "balance_sheet"
   | "profit_and_loss"
@@ -25,6 +28,10 @@ export type AccountingReportType =
 
 export interface RunAccountingReportInput {
   readonly report: AccountingReportType;
+  readonly year?: number;
+  readonly approved?: ApprovedFigures;
+  readonly vatHistory?: VatPeriod[];
+  readonly assetThreshold?: number;
   readonly period?: { from?: string; to?: string };
   /** aging only — the as-of cutoff date (YYYY-MM-DD, default today). */
   readonly asOfDate?: string;
@@ -180,6 +187,7 @@ export type ReceiptClientAlignmentReportResult = {
 } & ReceiptClientAlignmentCore;
 
 export type AccountingReportResult =
+  | YearCheckResult
   | TrialBalanceResult
   | BalanceSheetResult
   | ProfitAndLossResult

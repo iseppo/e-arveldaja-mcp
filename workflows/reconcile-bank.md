@@ -1,8 +1,6 @@
 # Reconcile Bank Transactions
 
-Match unconfirmed bank transactions to open invoices and confirm the matches.
-
-Start by showing matches. Nothing is confirmed, deleted, or journalized until the user approves the exact action.
+Show matches first. Confirm, delete or journalize only when the user approves the exact action.
 
 **Input:** One of:
 - `auto` or empty — dry run first, then confirm high-confidence matches with user approval

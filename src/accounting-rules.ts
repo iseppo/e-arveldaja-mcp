@@ -150,7 +150,7 @@ function resolveAbsolute(value: string): string {
   return isAbsolute(value) ? value : resolve(process.cwd(), value);
 }
 
-function resolveStorage(): RulesStorage {
+function resolveStorage(mode: "normal" | "readOnly" = "normal"): RulesStorage {
   const configuredFile = process.env.EARVELDAJA_RULES_FILE?.trim();
   if (configuredFile) {
     return { mode: "file", file: resolveAbsolute(configuredFile) };
@@ -172,6 +172,16 @@ function resolveStorage(): RulesStorage {
     : undefined;
   const storage = chooseDefaultBundleStorage(getProjectRoot(), globalConfigDir, connection.name, connection.stableIdentity, company);
   if (company && storage.dir === companyBundleDir(globalConfigDir, company.key)) {
+    if (mode === "readOnly") {
+      // Mirror the migration's source selection without a lock, copy or rename.
+      if (!existsSync(storage.dir)) {
+        const source = connectionStoreCandidates(globalConfigDir, company)[0];
+        if (source) return { mode: "bundle", dir: source.dir, legacyFile: source.legacyFile };
+      } else if (existsSync(resolve(storage.dir, STAGED_LEGACY_FILE))) {
+        throw new Error("Company rules migration is incomplete.");
+      }
+      return storage;
+    }
     if (!ensureCompanyBundleMigrated(globalConfigDir, company)) {
       return chooseDefaultBundleStorage(getProjectRoot(), globalConfigDir, connection.name, connection.stableIdentity);
     }
@@ -236,9 +246,9 @@ export type BundleRecordIdentityVerdict =
  * this connection ever resolves to. `EARVELDAJA_RULES_DIR` and a kept-in-place
  * project/global root bundle are shared by every connection, so they are not.
  */
-function isPerConnectionBundleStorage(): boolean {
+function isPerConnectionBundleStorage(mode: "normal" | "readOnly" = "normal"): boolean {
   if (process.env.EARVELDAJA_RULES_FILE?.trim() || process.env.EARVELDAJA_RULES_DIR?.trim()) return false;
-  const storage = resolveStorage();
+  const storage = resolveStorage(mode);
   if (storage.mode !== "bundle") return false;
   const connection = accountingRulesConnectionGetter();
   if (connection.company && storage.dir === companyBundleDir(getGlobalConfigDir(), connection.company.key)) return true;
@@ -282,7 +292,8 @@ export function describeAccountingRuleScope(): AccountingRuleScope {
  * shared bundle with several connections it cannot be attributed, so it is
  * refused with a warning (re-import it on the right connection to stamp it).
  */
-export function checkBundleRecordIdentity(recordIdentity: unknown, label: string): BundleRecordIdentityVerdict {
+export function checkBundleRecordIdentity(recordIdentity: unknown, label: string,
+  mode: "normal" | "readOnly" = "normal"): BundleRecordIdentityVerdict {
   const current = getBundleRecordIdentity();
   if (typeof recordIdentity === "string" && recordIdentity !== "") {
     if (current.acceptedIdentities.includes(recordIdentity)) return { accept: true };
@@ -293,7 +304,7 @@ export function checkBundleRecordIdentity(recordIdentity: unknown, label: string
         "which changes the connection identity).",
     };
   }
-  if (current.connectionCount <= 1 || isPerConnectionBundleStorage()) return { accept: true };
+  if (current.connectionCount <= 1 || isPerConnectionBundleStorage(mode)) return { accept: true };
   return {
     accept: false,
     warning: `Stored ${label} predate per-connection identity and this server has ${current.connectionCount} connections, ` +
@@ -1218,14 +1229,14 @@ export function readBoundedBundleJson(path: string, label: string): unknown {
 }
 
 /** Path of a JSON store file in the bundle dir; null in single-file legacy mode (no bundle dir). */
-export function resolveBundleStorePath(fileName: string): string | null {
-  const storage = resolveStorage();
+export function resolveBundleStorePath(fileName: string, mode: "normal" | "readOnly" = "normal"): string | null {
+  const storage = resolveStorage(mode);
   if (storage.mode === "file") return null;
   return resolve(storage.dir, fileName);
 }
 
-export function resolveStatementBalanceStorePath(): string | null {
-  return resolveBundleStorePath("statement-balances.json");
+export function resolveStatementBalanceStorePath(mode: "normal" | "readOnly" = "normal"): string | null {
+  return resolveBundleStorePath("statement-balances.json", mode);
 }
 
 function sanitizeMarkdownCell(value: string | number | undefined): string {
@@ -1880,6 +1891,30 @@ export function saveLightyearBookingFrequency(input: LightyearBookingFrequencyEn
 
 export function getCurrentYearProfitAccountRule(): number | undefined {
   return loadAccountingRules().annual_report?.current_year_profit_account;
+}
+
+/** Report reads must not initialise company storage or silently ignore a broken override. */
+export function readCurrentYearProfitAccountRule(): number | undefined {
+  const storage = resolveStorage("readOnly");
+  if (storage.mode === "bundle" && bundleHasConcepts(storage.dir)) {
+    const file = resolve(storage.dir, ...ANNUAL_REPORT_SETTINGS_FILE);
+    if (!existsSync(file)) return;
+    const text = readFileSync(file, "utf8");
+    const { frontmatter, closed, problems } = parseFrontmatter(text);
+    const value = frontmatter.current_year_profit_account;
+    const account = parseOptionalInt(value);
+    if (text.split("\n", 1)[0]?.trim() !== "---" || !closed || problems.length || (value !== undefined && account === undefined)) {
+      throw new Error("Invalid annual report settings.");
+    }
+    return account;
+  }
+  const file = storage.mode === "file" ? storage.file : storage.legacyFile;
+  if (!existsSync(file)) return;
+  const sections = splitMarkdownSections(readFileSync(file, "utf8"));
+  const lines = sections.get("annual_report")?.filter(line => /^current year profit account:/i.test(line.trim()));
+  const account = parseAnnualReportRules(sections)?.current_year_profit_account;
+  if (lines?.length && (lines.length > 1 || account === undefined)) throw new Error("Invalid profit account rule.");
+  return account;
 }
 
 export function getDefaultOwnerExpenseVatDeductionMode(): OwnerExpenseVatDeductionModeRule | undefined {

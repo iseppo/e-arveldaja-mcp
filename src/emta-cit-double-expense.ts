@@ -116,6 +116,8 @@ export interface EmtaCitDoubleExpenseFinding {
 export interface EmtaCitDoubleExpenseInput {
   readonly journals: readonly Journal[];
   readonly accounts: EmtaCitAccounts;
+  /** Chart-proven expense roles, when available instead of the standard range. */
+  readonly incomeTaxExpenses?: ReadonlySet<number>;
   readonly dateFrom: string;
   readonly dateTo: string;
   /** A closed financial year must reflect the correction within that year. */
@@ -206,7 +208,8 @@ export function detectEmtaCitDoubleExpense(input: EmtaCitDoubleExpenseInput): Em
         payouts.push({ id: journal.id ?? null, date: journal.effective_date, net: net.reduce<number>((sum, n) => sum + n!, 0) });
       }
     }
-    if (!isLive(journal) || !postings.some(p => p.type === "D" && isIncomeTaxExpense(p.accounts_id))) continue;
+    if (!isLive(journal) || !postings.some(p => p.type === "D" &&
+      (input.incomeTaxExpenses?.has(p.accounts_id) ?? isIncomeTaxExpense(p.accounts_id)))) continue;
     for (const credit of postings) {
       const amount = cents(credit);
       if (credit.type !== "C" || !isLiability(credit.accounts_id) || amount === undefined) continue;

@@ -110,6 +110,7 @@ export const MAXIMUM_VALID_PROMPT_ARGUMENTS: Readonly<Record<WorkflowPromptName,
     target_accounts_dimensions_id: MAX_ID,
   }),
   "month-end-close": Object.freeze({ month: "9999-12" }),
+  "year-end-check": Object.freeze({ year: "2200" }),
   "new-supplier": Object.freeze({ identifier: "i".repeat(PROMPT_ARGUMENT_LIMITS.identifierCharacters) }),
   "company-overview": Object.freeze({}),
   "lightyear-booking": Object.freeze({

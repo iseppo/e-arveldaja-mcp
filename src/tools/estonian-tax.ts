@@ -17,6 +17,7 @@ import { create, readOnly } from "../annotations.js";
 import {
   computeRepresentationCostLimit,
   computeDonationLimit,
+  DIVIDEND_RESTRICTIONS,
   classifyExpenseForVat,
   getCitRateForDate,
   currentCitRate,
@@ -699,6 +700,7 @@ export interface DividendPackagePayload {
     | "approved_report_period_end_required"
     | "approved_report_period_end_conflicts_native_close"
     | "dividend_target_invalid"
+    | "dividend_prudential_net_assets_shortfall"
     | "dividend_key_conflict"
     | "possible_existing_dividend_journal"
     | "plan_handle_required"
@@ -806,7 +808,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
     "Ask the owner or read them from the approved report; never compute them from the books. " +
     "When the financial year does not end on 31 December, also pass approved_report_period_end (its last day, e.g. 2026-11-30). " +
     "The tool cross-checks them against the ledger at that year end (a difference holds the dividend) and subtracts every equity distribution booked since, drafts and later dates included. " +
-    "Hard-blocks a net dividend above that, or a gross (net + CIT) that would push net assets below share capital + restricted reserves (lg 2, unconfirmed and later journals reserved), unless force=true; force never lifts a hold or a ledger imbalance. Reports max_net_dividend. " +
+    "Check the last approved report for the statutory net-assets floor (ÄS § 157 lg 3). The tool blocks a net dividend above available profit and applies an additional prudential gross test (net + CIT against ledger net assets minus capital, restricted reserves and commitments) unless force=true. Force never lifts a hold or a ledger imbalance. Reports max_net_dividend. " +
     "One journal per shareholder+date: identical retry → duplicate, different amount → dividend_key_conflict. " +
     "A journal booked by hand since the report with the same net for this shareholder refuses possible_existing_dividend_journal (already booked) unless the owner confirms a separate distribution via separate_from_journal_ids. " +
     "Attach the profit-distribution decision to the journal with attach_document. " +
@@ -825,9 +827,9 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       tax_payable_account: z.number().optional().describe("Dividend income-tax payable (liability) account (default: auto-detect 'Dividenditulumaksu võlg', standard 2656)"),
       income_tax_expense_account: z.number().optional().describe("Income-tax expense account debited with the CIT — the P&L 'Tulumaks' line, Kulud 8900–8999 (default: lowest active such account, else 8900)"),
       share_capital_account: z.number().optional().describe("Share capital account for ÄS §157 lg 3 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900"),
-      restricted_reserve_accounts: z.array(z.number().int()).optional().describe("Accounts whose balances ÄS § 157 lg 3 makes non-distributable (net assets must stay above share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed, PLUS share-premium accounts ('Ülekurss' / 'Share premium', equity) and the standard 2920 when it is an equity account (share premium may only cover losses or fund a bonus issue, ÄS § 155 lg 2 / § 225 lg 2); only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK)."),
+      restricted_reserve_accounts: z.array(z.number().int()).optional().describe("Accounts whose balances ÄS § 157 lg 3 makes non-distributable (net assets must stay at least equal to share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed, PLUS share-premium accounts ('Ülekurss' / 'Share premium', equity) and the standard 2920 when it is an equity account (share premium may only cover losses or fund a bonus issue, ÄS § 155 lg 2 / § 225 lg 2); only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK)."),
       separate_from_journal_ids: z.array(z.number().int()).optional().describe("Only after the owner confirmed this is a separate distribution: the journal ids listed by possible_existing_dividend_journal, exactly."),
-      force: z.boolean().optional().describe("Book even if the ÄS § 157 lg 1 or lg 3 amount check fails (only alongside e.g. a capital reduction). Never overrides a hold (approved-report mismatch, unverified amounts, history or draft holds, invalid targets) or a ledger-imbalance block. Default false."),
+      force: z.boolean().optional().describe("Book even if the ÄS § 157 lg 1 or prudential net-assets check fails (only alongside e.g. a capital reduction). Never overrides a hold (approved-report mismatch, unverified amounts, history or draft holds, invalid targets) or a ledger-imbalance block. Default false."),
       dry_run: z.boolean().optional().describe("Preview calculation, legality checks, and postings without creating a journal (default true). Set false only after the user explicitly approves the previewed journal."),
       plan_handle: z.string().optional().describe("Required with dry_run=false: single-use handle from the approved preview, with the same inputs"),
     },
@@ -860,7 +862,8 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // path (refused, held, blocked, dry-run, executed, duplicate) so the
       // operator confirms them.
       const complianceNotes = [
-        "ÄS § 157 lg 1: väljamakse eeldab KINNITATUD majandusaasta aruannet ja kasumi jaotamise otsust. Kontrolli, et mõlemad on olemas, ja lisa osanike otsus kandele (attach_document, entity_type='journal').",
+        "ÄS § 157 lg 1: väljamakse eeldab KINNITATUD majandusaasta aruannet ja kasumi jaotamise otsust. Kontrolli, et mõlemad on olemas, ja lisa osanike otsus kandele (attach_document, entity_type='journal'). " +
+          DIVIDEND_RESTRICTIONS.map(rule => rule.code + " " + rule.summary).join(" "),
         `TuMS § 50: dividendi tulumaks (${citRate.formatted}) deklareeritakse TSD lisal 7 ja tasutakse väljamakse kuule järgneva kuu 10. kuupäevaks.`,
       ];
       // Reject non-positive dividends up front — a zero or negative net
@@ -1034,7 +1037,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // reduction of retained earnings, so it debits the income-tax-expense
       // account. Credits go to dividend payable and the tax liability. Net
       // assets still fall by the full gross (both a dividend payable and a tax
-      // liability arise), which is why the § 157 lg 3 net-assets check below is
+      // liability arise), which is why the prudential net-assets check below is
       // gross-based — while the § 157 lg 1 ceiling is net-based, since the tax
       // is not part of the distribution.
       const postings = [
@@ -1294,7 +1297,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
                 },
                 note:
                   `An identical dividend journal ${existingId} (${documentNumber}) already exists — no new journal ` +
-                  `${dry_run ? "would be" : "was"} created. ÄS § 157 legality checks were not re-run: the ledger already ` +
+                  `${dry_run ? "would be" : "was"} created. Dividend capacity was not recalculated because the ledger already ` +
                   "includes this distribution (or its unconfirmed draft).",
                 compliance_notes: complianceNotes,
               }),
@@ -1457,7 +1460,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           warnings.push(
             `Ledger imbalance: Assets − Liabilities (${assetsMinusLiabilities} EUR) ` +
             `does not equal Equity + current-year P&L (${balanceSheetEquity} EUR). ` +
-            `Retained-earnings and §157 net-assets checks are unreliable on this ledger. ` +
+            `Retained-earnings and prudential net-assets checks are unreliable on this ledger. ` +
             `Investigate unregistered/deleted journals before distributing.`
           );
         }
@@ -1478,8 +1481,8 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           ...maximum,
           ...(maxNetDividendValue === 0 && { no_positive_capacity: true }),
           note:
-            "Largest lawful NET dividend in whole cents: net ≤ lg 1 distributable profit (approved report − distributions since) and " +
-            `net + CIT (${citRate.formatted}, rounded as booked) ≤ net assets − § 157 lg 3 floor − commitments.`,
+            "Largest NET dividend under the tool's checks in whole cents: net ≤ lg 1 distributable profit (approved report − distributions since) and " +
+            `net + CIT (${citRate.formatted}, rounded as booked) ≤ ledger net assets − capital and restricted reserves − commitments (prudential check).`,
         };
         const retainedEarningsCheck = {
           account: retainedAccount,
@@ -1502,7 +1505,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
 
         if (lg2.commitments !== 0) {
           warnings.push(
-            `Unconfirmed or later-dated journals reserve ${lg2.commitments} EUR of the § 157 lg 3 headroom: ` +
+            `Unconfirmed or later-dated journals reserve ${lg2.commitments} EUR in the prudential net-assets check. ` +
             `${lg2.commitment_journals.map(c => `journal ${c.journal_id}${c.document_number ? ` (${c.document_number})` : ""} ${c.reserved} EUR`).join(", ")}.`
           );
         }
@@ -1517,7 +1520,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         // share capital. The floor is keyed on the BOOKED BALANCE.
         if (restricted_reserve_accounts === undefined && restrictedReserveFloor > 0) {
           warnings.push(
-            `ÄS § 157 lg 3 restricted-reserve floor applied: reservkapital ` +
+            `Prudential check with the restricted-reserve floor applied. Reservkapital ` +
             `${lg2.restricted_reserve_accounts.map(r => `${r.account} (${r.balance} EUR)`).join(", ")} ` +
             `raises the minimum net-assets floor to ${legalCapitalFloor} EUR ` +
             `(share capital ${shareCapitalFloor} + reserves ${restrictedReserveFloor}). ` +
@@ -1526,14 +1529,15 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           );
         }
         const violations: string[] = [];
-        if (ledgerImbalance) violations.push("Ledger is imbalanced — legality checks cannot be trusted");
+        if (ledgerImbalance) violations.push("Ledger is imbalanced — dividend capacity cannot be verified");
         if (retainedShortfall) violations.push("Insufficient retained earnings");
-        if (netAssetsBreach) violations.push("ÄS § 157 net assets breach");
+        if (netAssetsBreach) violations.push("Prudential net-assets check failed");
 
-        // force overrides only the numeric § 157 shortfalls, never a ledger imbalance.
+        // force overrides only the numeric shortfalls, never a ledger imbalance.
         if (ledgerImbalance || (violations.length > 0 && !force)) {
           return toolError({
             error: violations.join("; "),
+            ...(netAssetsBreach && violations.length === 1 && { error_code: "dividend_prudential_net_assets_shortfall" }),
             lg1_components: lg1Components,
             ...(retainedShortfall && {
               retained_earnings_check: {
@@ -1557,10 +1561,10 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
               ledgerImbalance
                 ? "The ledger is imbalanced (Assets − Liabilities ≠ Equity + P&L); force=true does not override this. Find and fix the unbalanced or partially-deleted journals, then re-run."
                 : retainedShortfall && netAssetsBreach
-                  ? `Both retained-earnings and § 157 net-assets clauses fail (max lawful net dividend: ${maxNetDividendValue} EUR). Reduce the dividend, register a capital reduction first, or set force=true to override (unlawful absent additional action).`
+                  ? `Both the retained-earnings and prudential net-assets checks fail (calculated maximum net dividend: ${maxNetDividendValue} EUR). Reduce the dividend and check the approved figures before proceeding.`
                   : retainedShortfall
-                    ? `Net dividend exceeds distributable profit (ÄS § 157 lg 1). Max lawful net dividend: ${maxNetDividendValue} EUR. Set force=true to create the journal anyway.`
-                    : `Distribution would push net assets below the ÄS § 157 lg 3 (OÜ) / § 278 (AS) floor (share capital + restricted reserves; the check is gross-based because the CIT liability also reduces net assets). Max lawful net dividend: ${maxNetDividendValue} EUR. Reduce the dividend, register a capital reduction first, or set force=true to override (unlawful absent additional action).`,
+                    ? `Net dividend exceeds distributable profit (ÄS § 157 lg 1). Calculated maximum net dividend: ${maxNetDividendValue} EUR. Set force=true to create the journal anyway.`
+                    : `The additional prudential check would put ledger net assets after dividend and CIT below share capital plus restricted reserves. Check the last approved report for ÄS § 157 lg 3 (OÜ) / § 278 (AS). Calculated maximum net dividend: ${maxNetDividendValue} EUR. Reduce the dividend and check the approved figures before proceeding.`,
           });
         }
 
@@ -1572,7 +1576,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           if (!reviewed ||
             (retainedShortfall && capacity.lg1Cents < reviewed.lg1_cents) ||
             (netAssetsBreach && capacity.headroomCents < reviewed.headroom_cents)) {
-            return refusePlan("plan_drift", "The ÄS § 157 capacity is lower than in the approved force=true preview. Run and approve a new preview.");
+            return refusePlan("plan_drift", "The calculated dividend capacity is lower than in the approved force=true preview. Run and approve a new preview.");
           }
         }
 
@@ -1584,10 +1588,10 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         }
         if (netAssetsBreach) {
           warnings.push(
-            `Net assets after distribution (${netAssetsAfterDistribution} EUR) would fall below the ÄS § 157 floor of ${legalCapitalFloor} EUR ` +
+            `Prudential ledger check. Net assets after distribution (${netAssetsAfterDistribution} EUR) would fall below the calculated floor of ${legalCapitalFloor} EUR ` +
             `(share capital ${shareCapitalFloor} EUR on account ${shareCapitalAccount}` +
             `${restrictedReserveFloor > 0 ? ` + restricted reserves ${restrictedReserveFloor} EUR` : ""}). ` +
-            `Journal ${dry_run ? "would be created" : "created"} because force=true. Verify ÄS § 157 compliance through a separate legal action (e.g. capital reduction).`
+            `Journal ${dry_run ? "would be created" : "created"} because force=true. Check compliance with ÄS § 157 lg 3 against the last approved report.`
           );
         }
 

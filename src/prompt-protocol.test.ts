@@ -76,6 +76,7 @@ const EXPECTED_PROTOCOL_ARGUMENTS: Record<string, Record<string, boolean>> = {
     target_accounts_dimensions_id: false,
   },
   "month-end-close": { month: true },
+  "year-end-check": { year: true },
   "new-supplier": { identifier: true },
   "company-overview": {},
   "lightyear-booking": {
@@ -398,6 +399,7 @@ describe("MCP prompt protocol", () => {
         target_accounts_dimensions_id: "111",
       }],
       ["month-end-close", { month: "2026-05" }],
+      ["year-end-check", { year: "2032" }],
       ["new-supplier", { identifier: "12345678" }],
       ["company-overview", undefined],
       ["lightyear-booking", {
@@ -441,6 +443,9 @@ describe("MCP prompt protocol", () => {
     ["month", "month-end-close", {
       month: "2026-13",
     }, "month", "YYYY-MM"],
+    ["year", "year-end-check", {
+      year: "2201",
+    }, "year", "2000"],
     ["path", "book-invoice", {
       file_path: "relative/invoice.pdf",
     }, "file_path", "absolute path"],

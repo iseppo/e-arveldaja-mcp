@@ -20,6 +20,7 @@ import { HttpClient } from "../http-client.js";
 import { buildConnectionFingerprint } from "../connection-fingerprint.js";
 import { adoptedCompany, ensureCompanyIdentity } from "../company-identity.js";
 import { hasAuthenticatedSuccess } from "../api-health.js";
+import { isRecord } from "../record-utils.js";
 import { ClientsApi } from "../api/clients.api.js";
 import { ProductsApi } from "../api/products.api.js";
 import { JournalsApi } from "../api/journals.api.js";
@@ -525,7 +526,10 @@ export async function createMcpServer(
       const finishEdit = isSaleEdit(toolName, args[0]) ? beginSaleEdit() : undefined;
       try {
         return await invocationStorage.run(snapshot, async () => {
-          if (resolvesAuditLabel) {
+          // A year check must neither migrate audit files nor persist an
+          // identity mapping or issue a KMKR POST. It reads /invoice_info itself.
+          const yearCheck = toolName === "run_accounting_report" && isRecord(args[0]) && args[0].report === "year_check";
+          if (resolvesAuditLabel && !yearCheck) {
             await auditResolver.ensureAuditLogLabelResolved(snapshot.index);
             // Which company's local rules and state this call uses: resolved
             // once per connection from public registers (persisted, so later

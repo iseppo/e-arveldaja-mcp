@@ -2,7 +2,7 @@
 
 Check whether a non-VAT-registered Estonian company may need to register as a VAT payer after crossing the {{E_ARVELDAJA_VAT:THRESHOLD_DISPLAY}} calendar-year threshold.
 
-This workflow is read-only. It presents dated informational facts and an advisory compliance check, not a hard legal decision or a substitute for fact-specific professional advice. The VAT facts below were verified on {{E_ARVELDAJA_VAT:VERIFIED_DATE}}.
+This workflow is read-only. It presents dated informational facts and an advisory compliance check, not a hard legal decision or a substitute for fact-specific professional advice. The VAT rates and registration threshold were verified on {{E_ARVELDAJA_VAT:VERIFIED_DATE}}.
 
 ## Legal scope
 

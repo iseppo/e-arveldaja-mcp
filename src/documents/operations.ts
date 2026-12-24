@@ -580,7 +580,8 @@ class AccountingDocumentOperationsImpl implements AccountingDocumentOperations {
 
       // Proposed booking — ONLY when the supplier resolved uniquely.
       const proposedBooking = resolvedClientId !== undefined
-        ? await computeBookingSuggestion(this.api, { clients_id: resolvedClientId, description: extracted.description, documentVatNo: extracted.supplier_vat_no })
+        ? await computeBookingSuggestion(this.api, { clients_id: resolvedClientId, description: extracted.description,
+          documentVatNo: extracted.supplier_vat_no, invoiceDate: input.booking?.invoiceDate ?? extracted.invoice_date })
         : undefined;
 
       // Blockers / warnings surfaced compactly.

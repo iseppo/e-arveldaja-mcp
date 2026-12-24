@@ -4,11 +4,21 @@ import {
   buildClassificationReviewGuidance,
   buildOwnerExpenseVatReviewGuidance,
   buildReceiptReviewGuidance,
+  inputVatQuestion,
 } from "./estonian-accounting-guidance.js";
 import { reviewInputVatDeduction } from "./receipts/booking-policy.js";
 import type { BookingSuggestion } from "./tools/receipt-extraction.js";
 
 describe("estonian accounting guidance", () => {
+  it("still protects a prior half-deduction hold after correcting the statutory reference", () => {
+    const old = "half deductible (KMS § 30 lg 4, passenger car)";
+    const notes = ["Held (input_vat_deduction_unclear): " + old];
+    const guidance = buildReceiptReviewGuidance({ classification: "purchase_invoice", notes })!;
+    expect(guidance.follow_up_questions.join()).toContain("half deductible (KMS § 30 lg 3, passenger car)");
+    expect(inputVatQuestion(guidance.follow_up_questions)?.ruleAnswers).toBe(false);
+    expect(inputVatQuestion(["Is the VAT on this document " + old + "?"])?.ruleAnswers).toBe(false);
+  });
+
   it("uses a conservative 50% default for owner-paid vehicle costs", () => {
     const guidance = buildOwnerExpenseVatReviewGuidance({
       description: "Fuel and parking for company car",

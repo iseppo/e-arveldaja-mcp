@@ -567,6 +567,15 @@ describe("pdf workflow tools", () => {
     ]);
   });
 
+  it.each(["2026-12-31", "2027-01-01"])("uses the new document date %s for the car note", async invoice_date => {
+    const { handler } = setupPdfWorkflowTool("suggest_booking", {});
+    const result = await handler({ clients_id: 7, description: "Sõiduauto", invoice_date });
+    const payload = parseToolPayload<SuggestBookingPayload>(result.content[0]!.text);
+    const note = payload.tax_notes.find(n => n.code === "KMS § 30 lg 3");
+    expect(note?.detail).toContain(invoice_date.startsWith("2026") ? "koos EMTA teavitusega" : "5.4");
+    expect(note?.detail).not.toContain(invoice_date.startsWith("2026") ? "2027" : "2026");
+  });
+
   it("still returns suggestions when the supplier lookup fails", async () => {
     const { handler } = setupPdfWorkflowTool("suggest_booking", {
       clients: { get: vi.fn().mockRejectedValue(new Error("boom")) },

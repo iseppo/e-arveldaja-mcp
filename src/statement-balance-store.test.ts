@@ -92,6 +92,23 @@ describe("statement-balance store — connection identity in a shared bundle (M3
     initAccountingRulesConnection(() => ({ name: stableIdentity, stableIdentity, connectionCount }));
   afterEach(() => initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" })));
 
+  it("does not change the normal reader's warning or cache during readOnly reads", () => {
+    useConnection("a", 2);
+    appendStatementBalance(RECORD);
+    useConnection("b", 2);
+    expect(readStatementBalances("readOnly")).toEqual([]);
+    expect(getStatementBalanceIdentityWarning()).toBeNull();
+    expect(readStatementBalances()).toEqual([]);
+    const warning = getStatementBalanceIdentityWarning();
+    expect(warning).toMatch(/different connection/);
+    useConnection("a", 2);
+    expect(readStatementBalances("readOnly")).toEqual([RECORD]);
+    expect(getStatementBalanceIdentityWarning()).toBe(warning);
+    process.env.EARVELDAJA_RULES_DIR = join(dir, "absent");
+    expect(readStatementBalances("readOnly")).toEqual([]);
+    expect(getStatementBalanceIdentityWarning()).toBe(warning);
+  });
+
   it("returns only the active connection's records from a shared file and warns about the rest", () => {
     useConnection("fingerprint-company-a", 2);
     appendStatementBalance(RECORD);

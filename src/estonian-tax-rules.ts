@@ -13,7 +13,7 @@ export const LIMITED_REGISTRATION_RULE_CODE = "KMS § 21 lg 1";
 // moment it is relevant — the agent does not have to remember the rules, and the
 // always-loaded tool list stays lean.
 //
-// Figures verified against EMTA / Riigi Teataja (June 2026 state). When the law
+// See buildTaxRulesReference for the scope of each verification. When the law
 // changes, update the values here and keep the effective dates — every consumer
 // reads from this module.
 
@@ -81,10 +81,11 @@ interface VatSource {
  */
 export const ESTONIAN_VAT_METADATA = deepFreeze({
   schema_version: "1.0.0",
-  rules_version: "ee-vat-2026-07-19",
+  rules_version: "ee-vat-2026-12-24",
   jurisdiction: "EE",
   currency: "EUR",
-  verified_at: "2026-07-19",
+  verified_at: "2026-12-24",
+  verification_scope: "Current VAT rates, registration threshold and KMS § 30 restrictions. Scope guidance last checked 2026-07-19.",
   sources: [
     {
       id: "registration-threshold",
@@ -326,6 +327,9 @@ export function currentRepresentationMonthlyLimit(): number {
  * calendar year.
  */
 export const VAT_REGISTRATION_THRESHOLD_EUR = ESTONIAN_VAT_METADATA.registration.threshold.amount;
+export const VAT_REGISTRATION_SCOPE_BASIS = "KMS § 19 ja § 19¹ lg 3";
+export const VAT_ACQUISITION_BASIS = "KMS § 21 lg 2";
+export const OU_LOAN_RESTRICTIONS_BASIS = "ÄS § 159";
 /** VAT-only verification date; intentionally independent from unrelated tax-rule verification. */
 export const VAT_RULES_VERIFIED_AT = ESTONIAN_VAT_METADATA.verified_at;
 export const VAT_REGISTRATION_THRESHOLD_DISPLAY = `${VAT_REGISTRATION_THRESHOLD_EUR.toLocaleString("en-US").replace(/,/g, " ")} ${ESTONIAN_VAT_METADATA.registration.threshold.currency}`;
@@ -386,6 +390,20 @@ export interface TaxRuleReference {
   basis: string;
 }
 
+const employeeVat = "Oma töötajate toitlustuse ja majutuse sisendkäibemaksu üldjuhul maha ei arvata (KMS § 30 lg 1). " +
+  "Töötaja töölähetuse majutuse sisendkäibemaks on mahaarvatav (lg 2). Muul juhul võib tegu olla ka erisoodustusega (TuMS § 48).";
+const carBasis = "KMS § 30 lg 3 (piirang) ja lg 4 (erandid), § 29 lg 1";
+
+function carDeduction(invoiceDate?: string | null) {
+  const rule = "M1-kategooria sõiduauto soetuse ja kasutuse sisendkäibemaksust võib üldjuhul maha arvata kuni 50%. " +
+    "100% mahaarvamiseks peab kehtima erand, näiteks tõendatud kasutus ainult ettevõtluses, takso, õppesõit, edasimüük või rent. ";
+  const earlier = "Ainult ettevõtluses kasutamist tuleb tõendada koos EMTA teavitusega (KMS § 30 lg 6).";
+  const later = "EMTAt eraldi teavitama ei pea. Täielikult ettevõtluses kasutatavad autod ja nende mahaarvatud käibemaks näita KMD lahtris 5.3, osaliselt kasutatavad lahtris 5.4.";
+  if (!invoiceDate || !isStrictDate(invoiceDate)) return rule +
+    "Kuni 31.12.2026 tuleb ainult ettevõtluses kasutatava auto sisendkäibemaksu 100% mahaarvamiseks EMTAt teavitada. Alates 01.01.2027 " + later;
+  return rule + (invoiceDate < "2027-01-01" ? earlier : later);
+}
+
 /**
  * Reference catalogue of the deterministic deduction restrictions and the
  * tax-free limits an Estonian micro-company hits most often. Surfaced read-only
@@ -397,15 +415,14 @@ export const DEDUCTION_AND_LIMIT_RULES: readonly TaxRuleReference[] = [
     code: "KMS § 30",
     title: "Külaliste vastuvõtt / esinduskulu — sisendkäibemaks ei ole mahaarvatav",
     summary:
-      "Külaliste või koostööpartnerite vastuvõtu kulude (toitlustus, meelelahutus) sisendkäibemaksu üldjuhul maha ei arvata. Oma töötajate toitlustus/majutus võib olla erisoodustus (v.a töölähetuse majutus).",
-    basis: "KMS § 30",
+      "Külaliste või koostööpartnerite vastuvõtu kulude sisendkäibemaksu üldjuhul maha ei arvata. " + employeeVat,
+    basis: "KMS § 30 lg 1 ja lg 2",
   },
   {
-    code: "KMS § 30 lg 4",
+    code: "KMS § 30 lg 3",
     title: "Sõiduauto (M1) sisendkäibemaksu 50% piirang",
-    summary:
-      "M1-kategooria sõiduauto soetuse ja kasutuse sisendkäibemaksust võib üldjuhul maha arvata 50%. 100% eeldab erandit (tõendatud 100% ärikasutus EMTA teavitusega, takso, õppesõit, edasimüük/rent).",
-    basis: "KMS § 30 lg 4; KMS § 29 lg 1",
+    summary: carDeduction(),
+    basis: carBasis,
   },
   {
     code: "TuMS § 49 lg 4",
@@ -418,7 +435,7 @@ export const DEDUCTION_AND_LIMIT_RULES: readonly TaxRuleReference[] = [
     code: "TuMS § 49 lg 2",
     title: "Kingituste ja annetuste maksuvaba piirmäär",
     summary:
-      "Tulumaksusoodustusega nimekirja kantud ühingutele tehtud kingitused/annetused on maksuvabad kuni 3% kalendriaasta sotsiaalmaksuga maksustatud väljamaksetest VÕI 10% eelmise majandusaasta kasumist (maksumaksja valib ühe piirmäära). Ületav osa maksustatakse 22/78. Soodustust on pikendatud kuni 31.12.2027.",
+      "Tulumaksusoodustusega nimekirja kantud ühingutele tehtud kingitused/annetused on maksuvabad kuni 3% kalendriaasta sotsiaalmaksuga maksustatud väljamaksetest VÕI 10% eelmise majandusaasta kasumist (maksumaksja valib ühe piirmäära). Ületav osa maksustatakse 22/78.",
     basis: "TuMS § 49 lg 2",
   },
   {
@@ -434,9 +451,31 @@ export const DEDUCTION_AND_LIMIT_RULES: readonly TaxRuleReference[] = [
  * Profit-distribution (dividend) rules. Surfaced read-only via the
  * `earveldaja://tax_rules` resource and enforced/echoed by
  * `prepare_dividend_package`: the retained-earnings ceiling is NET-based
- * (the tax is not part of the distribution), the net-assets floor is
- * gross-based (the tax liability does reduce net assets).
+ * (the tax is not part of the distribution). The tool separately applies
+ * a prudential gross-based ledger check including the tax liability.
  */
+export const DIVIDEND_RESTRICTIONS = [
+  {
+    code: "ÄS § 157 lg 3",
+    title: "Netovara piir kinnitatud aruande järgi",
+    summary: "Viimase majandusaasta kinnitatud aruandes näidatud netovara ei tohi olla ega jääda pärast väljamakset väiksemaks kui osakapital ja seaduse või põhikirja järgi mittejaotatavad reservid kokku. " +
+      "Tööriist teeb lisaks rangema ettevaatuskontrolli, lahutades väljamakse kuupäeva netovarast nii dividendi kui ka tulumaksu.",
+    basis: "ÄS § 157 lg 3, AS-i puhul § 278",
+  },
+  {
+    code: "ÄS § 157 lg 3¹",
+    title: "Kapitaliseeritud arenduskulud",
+    summary: "Kui arenduskulud on osaliselt või täielikult amortiseerimata, võib kasumit jaotada vaid juhul, kui jaotatavad reservid ja eelmiste perioodide jaotamata kasum katavad amortiseerimata osa.",
+    basis: "ÄS § 157 lg 3¹",
+  },
+  {
+    code: "ÄS § 520¹ lg 3",
+    title: "Sissemakseta asutatud OÜ",
+    summary: "Sissemakseta asutatud OÜ ei või teha osanikele väljamakseid enne, kui kõik osanikud on sissemaksed täielikult tasunud. Erandiks on töötasu ja muud tasud.",
+    basis: "ÄS § 520¹ lg 3",
+  },
+] as const satisfies readonly TaxRuleReference[];
+
 export const PROFIT_DISTRIBUTION_RULES: readonly TaxRuleReference[] = [
   {
     code: "ÄS § 157 lg 1",
@@ -445,13 +484,7 @@ export const PROFIT_DISTRIBUTION_RULES: readonly TaxRuleReference[] = [
       "Osanikele võib teha väljamakseid puhaskasumist või eelmiste majandusaastate jaotamata kasumist, millest on maha arvatud eelmiste aastate katmata kahjum, KINNITATUD majandusaasta aruande alusel ja kasumi jaotamise otsusega. Ülempiir kehtib väljamakse (netodividendi) kohta: kogu jaotamata kasumi võib netodividendina välja maksta, sest dividendi tulumaks on ettevõtte enda jooksva perioodi kulu, mitte osa väljamaksest.",
     basis: "ÄS § 157 lg 1",
   },
-  {
-    code: "ÄS § 157 lg 3",
-    title: "Netovara piir — osakapital + mittejaotatavad reservid",
-    summary:
-      "Väljamakset ei tohi teha, kui netovara on või jääks väiksemaks osakapitali ja seaduse/põhikirja järgi mittejaotatavate reservide (nt reservkapital) kogusummast. Kontroll on brutopõhine: väljamaksega tekib ka tulumaksukohustus, seega netovara väheneb neto + maksu võrra.",
-    basis: "ÄS § 157 lg 3; ÄS § 278 (AS)",
-  },
+  ...DIVIDEND_RESTRICTIONS,
   {
     code: "TuMS § 50",
     title: "Dividendi tulumaks — 22/78 netolt, jooksva perioodi kulu",
@@ -555,7 +588,7 @@ export const LIMITED_TAXPAYER_RULES: readonly TaxRuleReference[] = [
  * Riigi Teataja. Bump on every verification pass so the pull resource tells
  * the operator how fresh the reference data is.
  */
-export const TAX_RULES_VERIFIED_AT = "2026-06";
+export const TAX_RULES_VERIFIED_AT = "2026-12-24";
 
 export interface TaxRulesReference {
   note: string;
@@ -576,7 +609,8 @@ export interface TaxRulesReference {
 export function buildTaxRulesReference(): TaxRulesReference {
   return {
     note:
-      "Estonian VAT / income-tax / accounting reference for booking. Figures verified against EMTA / Riigi Teataja. " +
+      "Estonian VAT / income-tax / accounting reference for booking. The latest EMTA / Riigi Teataja check covers 2027 VAT rates, registration thresholds, KMS § 30, dividend tax, OÜ distribution restrictions and TuMS § 49 limits. " +
+      "Other entries retain their earlier verification dates (2026-06 unless specified separately). " +
       "Notes are advisory — confirm with the user before applying a restriction; the cumulative TuMS § 49 limits require the company's year-to-date payroll/profit to compute the taxable excess.",
     verified_at: TAX_RULES_VERIFIED_AT,
     standard_vat_rate_timeline: STANDARD_VAT_RATE_TIMELINE,
@@ -710,7 +744,7 @@ export function computeDonationLimit(input: {
 export type TaxNoteSeverity = "warning" | "info";
 
 export interface EstonianTaxNote {
-  /** Statutory code, e.g. "KMS § 30 lg 4". */
+  /** Statutory code, e.g. "KMS § 30 lg 3". */
   code: string;
   severity: TaxNoteSeverity;
   /** Short headline of the rule that was triggered. */
@@ -758,7 +792,7 @@ export function classifyExpenseForVat(text: string | undefined | null): ExpenseV
 /** The input-VAT treatments the owner chooses between when a document charges VAT but its booking source deducted none. */
 export const INPUT_VAT_TREATMENTS = {
   not_deductible: "not deductible (KMS § 30, for example hosting guests)",
-  half_deductible: "half deductible (KMS § 30 lg 4, passenger car)",
+  half_deductible: "half deductible (KMS § 30 lg 3, passenger car)",
 } as const;
 
 /**
@@ -770,6 +804,7 @@ export const INPUT_VAT_TREATMENTS = {
  * follows their content), so the resulting note text is server-authored and safe.
  */
 export function detectVatDeductionNotes(input: {
+  invoiceDate?: string | null;
   supplierName?: string | null;
   descriptions?: (string | undefined | null)[];
 }): EstonianTaxNote[] {
@@ -794,23 +829,20 @@ export function detectVatDeductionNotes(input: {
       detail:
         "Kui tegu on külaliste või koostööpartnerite vastuvõtu kuluga (toitlustus, meelelahutus), siis sisendkäibemaksu maha ei arvata — kirjenda kulu koos käibemaksuga (bruto) kulukontole. " +
         "Sama kulu kuulub ka tulumaksu vastuvõtukulude piirmäära alla: maksuvaba 50 € kalendrikuus + 2% palgafondist (kasvavalt), ületav osa maksustatakse 22/78. " +
-        "Erand: töötaja töölähetuse majutuse sisendkäibemaks on mahaarvatav (KMS § 30). " +
-        "Kui kulu on tegelikult oma töötajate jaoks (toitlustus/majutus), võib tegu olla erisoodustusega (TuMS § 48). Küsi kasutajalt kulu eesmärki, kui see pole selge.",
-      basis: "KMS § 30; TuMS § 49 lg 4",
+        employeeVat + " Küsi kasutajalt kulu eesmärki, kui see pole selge.",
+      basis: "KMS § 30 lg 1 ja lg 2, TuMS § 49 lg 4",
       ...restrictionMetadata,
     });
   }
 
   if (isPassengerCar) {
     notes.push({
-      code: "KMS § 30 lg 4",
+      code: "KMS § 30 lg 3",
       severity: "warning",
       title: "Sõiduauto kulu — sisendkäibemaksu 50% piirang",
-      detail:
-        "M1-kategooria sõiduauto soetuse ja kasutuse sisendkäibemaksust tohib üldjuhul maha arvata ainult 50%, kui erasõite ei ole välistatud. " +
-        "100% mahaarvamine eeldab erandit (nt tõendatud 100% ärikasutus koos EMTA teavitusega, takso, õppesõit, edasimüük või rent). " +
+      detail: carDeduction(input.invoiceDate) + " " +
         "Kahtluse korral kasuta konservatiivset 50% mahaarvamist ja küsi kasutajalt kinnitust.",
-      basis: "KMS § 30 lg 4; KMS § 29 lg 1",
+      basis: carBasis,
       ...restrictionMetadata,
     });
   }

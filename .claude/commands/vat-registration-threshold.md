@@ -28,7 +28,7 @@ Canonical workflow source: workflows/vat-registration-threshold.md
 
 Check whether a non-VAT-registered Estonian company may need to register as a VAT payer after crossing the 40 000 EUR calendar-year threshold.
 
-This workflow is read-only. It presents dated informational facts and an advisory compliance check, not a hard legal decision or a substitute for fact-specific professional advice. The VAT facts below were verified on 2026-07-19.
+This workflow is read-only. It presents dated informational facts and an advisory compliance check, not a hard legal decision or a substitute for fact-specific professional advice. The VAT rates and registration threshold were verified on 2026-12-24.
 
 ## Legal scope
 

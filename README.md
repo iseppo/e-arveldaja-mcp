@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/e-arveldaja-mcp)](https://www.npmjs.com/package/e-arveldaja-mcp)
 
-MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 131 tools on the standard profile, 16 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
+MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 132 tools on the standard profile, 17 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
 
 > **Fewer double bookings, duplicate decisions in the chat, cleaner receipt re-checks (0.53.0).** A Wise fee or own transfer booked by hand, a payment that may pay an open invoice, and an invoice entered while you approved it from a PDF are held instead of booked twice; a stopped PDF invoice can be compared and finished right in the chat; re-checking a folder of booked receipts no longer holds files just because it is large. See the [changelog](CHANGELOG.md).
 >
@@ -159,7 +159,7 @@ The former `import_opening_balances` tool and local opening-register support hav
 
 ### Trimming the tool surface
 
-Choose one explicit surface with `EARVELDAJA_PROFILE`: `guided` is the opt-in 19-tool daily-bookkeeping surface; `guided-sales` adds the `manage_sale_invoice` sales façade (20 tools) — reads invoices and runs the full sale-invoice lifecycle (create/update/delete/confirm/invalidate/send/recurring, plus inline resolve-or-create customer) behind the two-call prepare/execute approval gate; `standard` is the absent-variable compatibility default (131 tools); and `full` exposes all 151 tools, including granular and configured-mode credential administration. Every non-guided surface also carries `get_server_status`, a compact read-only report of the running version, active profile, and any active point-of-use release notices.
+Choose one explicit surface with `EARVELDAJA_PROFILE`: `guided` is the opt-in 19-tool daily-bookkeeping surface; `guided-sales` adds the `manage_sale_invoice` sales façade (20 tools) — reads invoices and runs the full sale-invoice lifecycle (create/update/delete/confirm/invalidate/send/recurring, plus inline resolve-or-create customer) behind the two-call prepare/execute approval gate; `standard` is the absent-variable compatibility default (132 tools); and `full` exposes all 151 tools, including granular and configured-mode credential administration. Every non-guided surface also carries `get_server_status`, a compact read-only report of the running version, active profile, and any active point-of-use release notices.
 
 The setup choices map exactly: **Daily bookkeeping** → `guided`; **Daily bookkeeping plus sales invoices** → `guided-sales`; **Bookkeeping plus investments** → `standard` with Lightyear enabled; **Full advanced toolset** → `full`. Guided profiles are opt-in in this release, not the recommended/default daily surface. After changing profiles, restart and run fresh previews; an old proposal or plan handle is never approval under the new profile.
 
@@ -174,7 +174,7 @@ The tool list is sent into the model's context on every session, so it is a fixe
 - `EARVELDAJA_DISABLE_SALES=1` — drops the sales-invoicing side: the 11 sale-invoice tools, `create_recurring_sale_invoices`, and receivables aging (`compute_receivables_aging`). Payables aging and all purchase-invoice tools stay. Use it for purchase-side-only bookkeeping.
 - `EARVELDAJA_DISABLE_PRODUCTS=1` — drops the product-catalog tools (`list/get/create/update/deactivate/reactivate/delete_product`). Products are chiefly the sale-invoice line-item catalog (purchase items key on `cl_purchase_articles_id`, though they can also carry an optional `products_id`), so a `DISABLE_SALES` deployment usually sets this too. It only removes catalog management — creating either invoice type still works — so the flags stay independent.
 
-A lean purchase-side-only custom deployment with every disable flag set (incl. Lightyear) has 86 tools instead of the standard 131. Conversely, `EARVELDAJA_PROFILE=full` exposes the complete 151-tool catalog.
+A lean purchase-side-only custom deployment with every disable flag set (incl. Lightyear) has 86 tools instead of the standard 132. Conversely, `EARVELDAJA_PROFILE=full` exposes the complete 151-tool catalog.
 
 `EARVELDAJA_DOCUMENT_READING=1` (opt-in, off by default) lets your assistant read a single invoice itself: `process_accounting_document` gains `mode='read'` and `mode='verify'`, every value is checked against the printed text, and only the questions the server cannot settle are put to you before the draft is created. It adds no tool, so the tool counts above do not change.
 
@@ -217,7 +217,7 @@ npm install && npm run build
 
 ## Workflows (MCP Prompts)
 
-The server includes 16 built-in workflow prompts that any MCP client can discover and use. These guide the AI through multi-step accounting tasks:
+The server includes 17 built-in workflow prompts that any MCP client can discover and use. These guide the AI through multi-step accounting tasks:
 
 | Prompt | Description |
 |---|---|
@@ -232,13 +232,14 @@ The server includes 16 built-in workflow prompts that any MCP client can discove
 | `classify-unmatched` | Group unmatched bank transactions, preview suggested booking actions, then apply after approval |
 | `reconcile-bank` | Match bank transactions through `reconcile_bank_transactions`, then auto-confirm or review manually |
 | `month-end-close` | Blockers, missing docs, duplicates, trial balance, P&L, balance sheet |
+| `year-end-check` | Review a financial year, see up to ten questions and learn what evidence is missing |
 | `new-supplier` | Create supplier with Estonian business registry lookup |
 | `company-overview` | Financial dashboard: balance sheet, P&L, receivables, payables |
 | `lightyear-booking` | Review monthly trades through Lightyear MCP or book trades and distributions from CSV |
 | `setup-credentials` | Verify and import API credentials from `apikey.txt` into `.env` storage |
 | `setup-e-arveldaja` | Explain how to configure API credentials when running in setup mode |
 
-**Claude Code** also has these as slash commands: `/vat-registration-threshold`, `/accounting-inbox`, `/resolve-accounting-review`, `/prepare-accounting-review-action`, `/book-invoice`, `/receipt-batch`, `/import-camt`, `/import-wise`, `/classify-unmatched`, `/reconcile-bank`, `/month-end`, `/new-supplier`, `/company-overview`, `/lightyear-booking`, `/setup-credentials`, `/setup-e-arveldaja`.
+**Claude Code** also has these as slash commands: `/vat-registration-threshold`, `/accounting-inbox`, `/resolve-accounting-review`, `/prepare-accounting-review-action`, `/book-invoice`, `/receipt-batch`, `/import-camt`, `/import-wise`, `/classify-unmatched`, `/reconcile-bank`, `/month-end`, `/year-end-check`, `/new-supplier`, `/company-overview`, `/lightyear-booking`, `/setup-credentials`, `/setup-e-arveldaja`.
 
 ## Usage Examples
 
@@ -352,6 +353,18 @@ Inter-account transfer reconciliation is conservative: if multiple candidate mat
 > "Run the month-end close checklist for February 2026"
 
 For a month that is still open, overdue invoices are evaluated as of today (Estonian date). Invoices still payable by month-end are listed separately under `due_before_month_end_*`. For earlier months, the overdue lists use current payment status. An invoice settled later may be missing from the list, so use the ledger to establish the historical balance.
+
+### Year-end check
+
+> "Check the financial year ending in 2032. What should I look at before closing it?"
+
+Use `year-end-check` on guided, guided-sales, standard or full. It reads the books and shows up to ten grouped questions with amounts, parties and dates where available. It lists proven errors separately, explains gaps and counts the remaining questions by topic. Nothing is saved or posted. Handle any corrections separately with a preview and approval.
+
+The 15 checks cover cash and bank balances, duplicates, payees, cut-off, unpaid invoices, VAT, closing entries, source documents, dividends, loans, equity, fixed assets, payroll and taxes, stock and expense classification. This is not an audit or legal opinion. A partial year is preliminary. Stock checks cover the closing balance only. The report cannot see a physical count sheet. Missing statements, dates or invoice lines can leave checks incomplete.
+
+Call `run_accounting_report` with `{"report":"year_check","year":2032}`. Check the period returned. Use `date_from` and `date_to` for known boundaries. Pass confirmed `vat_history`, `asset_threshold_eur` or prior `approved_report` figures only where needed. A separate `limited_vat` status preview and approval can save the current company VAT status and start date. That setting affects bookkeeping. Never overwrite it for an earlier year. `answered_count` counts its reuse (0 or 1). Explicit VAT history replaces it for this run.
+
+The loader requests up to 100 journal details and 100 purchase details. It targets VAT and classification evidence first. Without a threshold it samples the 20 largest eligible purchases for assets and looks for recognised device names. Review `purchase_details_missing` and the gaps even when a check has findings. Both compact and full results use `next_offset` as the next `offset`. Start again if `ledger_fingerprint` changes.
 
 ### Year-end close
 

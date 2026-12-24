@@ -2912,7 +2912,7 @@ async function readOwnerExpenseAnswers(api: ApiContext | undefined, reviewItem: 
   if (vatLimiting.length > 0 && vatExcluded.length === 0 && vat_deduction_mode === "full") {
     missing.push({
       field: "vat_deduction_mode",
-      question: `vat_deduction_mode 'full' conflicts with the answer to review question(s) ${vatLimiting.map(entry => entry.question_id).join(", ")}, which limit the input-VAT deduction (KMS § 29 lg 4, § 30, § 30 lg 4, § 32). Use 'partial' with deductible_vat_amount (e.g. the 50% passenger-car cap or the business share) or 'none'.`,
+      question: `vat_deduction_mode 'full' conflicts with the answer to review question(s) ${vatLimiting.map(entry => entry.question_id).join(", ")}, which limit the input-VAT deduction (KMS § 29 lg 4, § 30 lg 1–4, § 32). Use 'partial' with deductible_vat_amount (e.g. the 50% passenger-car cap or the business share) or 'none'.`,
     });
   }
   if (followUpQuestions.length > 0 && vat_deduction_mode === undefined) {

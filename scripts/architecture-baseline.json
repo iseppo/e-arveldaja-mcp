@@ -163,7 +163,7 @@
         "tools/crud/purchase-invoices.ts": 1,
         "tools/crud/sale-invoices.ts": 2,
         "tools/crud/transactions.ts": 1,
-        "tools/estonian-tax.ts": 23,
+        "tools/estonian-tax.ts": 15,
         "tools/limited-vat.ts": 7
       },
       "R7": {

@@ -421,6 +421,23 @@ const PROMPT_DEFINITIONS = [
     variants: MONTH_END_VARIANTS,
   },
   {
+    name: "year-end-check",
+    slug: "year-end-check",
+    description: "Review a financial year without changing the books. Show up to ten questions, missing evidence and remaining work.",
+    argsSchema: {
+      year: parsedString(
+        value => parsePositiveInteger(value, { min: 2000, max: 2200 }),
+        "a financial year from 2000 through 2200",
+      ).describe("Year in which the financial year ends (YYYY)"),
+    },
+    setupOptions: {
+      note: "The year-end check needs the company's books. Configure credentials before running it.",
+    },
+    featurePredicate: enabled,
+    requiredTools: ["run_accounting_report"],
+    variants: [LIMITED_VAT_VARIANT],
+  },
+  {
     name: "new-supplier",
     slug: "new-supplier",
     description: "Create a new supplier client record after an existing-client check, Estonian registry lookup (or foreign-identity attestation), and explicit approval.",

@@ -11,6 +11,7 @@ interface BookingSuggestionParams {
   description?: string;
   limit?: number;
   documentVatNo?: string | null;
+  invoiceDate?: string | null;
 }
 
 export interface BookingSuggestionPastInvoiceItem {
@@ -57,7 +58,7 @@ const SUGGEST_BOOKING_MAX_LIMIT = 20;
 
 export async function computeBookingSuggestion(
   api: ApiContext,
-  { clients_id, description, limit, documentVatNo }: BookingSuggestionParams,
+  { clients_id, description, limit, documentVatNo, invoiceDate }: BookingSuggestionParams,
 ): Promise<BookingSuggestionCore> {
       const maxResults = limit !== undefined && Number.isFinite(limit)
         ? Math.min(SUGGEST_BOOKING_MAX_LIMIT, Math.max(1, Math.floor(limit)))
@@ -193,7 +194,7 @@ export async function computeBookingSuggestion(
       ];
 
       // Surface deterministic Estonian input-VAT deduction restrictions
-      // (KMS § 30 entertainment, § 30 lg 4 passenger car) for this supplier.
+      // (KMS § 30 entertainment, § 30 lg 3 passenger car) for this supplier.
       // Detection runs on plain strings (supplier name, the description arg,
       // and past-invoice titles) — the resulting note text is server-authored.
       const supplier = await api.clients.get(clients_id).catch(() => null);
@@ -207,6 +208,7 @@ export async function computeBookingSuggestion(
         }
       }
       const tax_notes = detectVatDeductionNotes({
+        invoiceDate,
         supplierName: supplier?.name,
         descriptions: [
           description,

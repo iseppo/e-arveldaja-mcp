@@ -20,7 +20,7 @@ const ALL_FEATURES = {
 
 describe("canonical prompt registry", () => {
   it("owns the unique prompt names, slugs, schemas, setup options, and variants", () => {
-    expect(PROMPT_REGISTRY).toHaveLength(16);
+    expect(PROMPT_REGISTRY).toHaveLength(17);
     expect(new Set(PROMPT_NAMES).size).toBe(PROMPT_REGISTRY.length);
     expect(new Set(PROMPT_SLUGS).size).toBe(PROMPT_REGISTRY.length);
     expect(PROMPT_NAMES).toEqual(PROMPT_REGISTRY.map(definition => definition.name));

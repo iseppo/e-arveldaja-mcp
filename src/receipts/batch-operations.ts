@@ -826,6 +826,7 @@ async function processSingleReceipt(
         // The KMS § 30 notes the single-document path shows, when there is printed VAT to deduct.
         if ((extracted.total_vat ?? 0) > 0 && (bookingSuggestion.item.reversed_vat_id ?? null) === null) {
           notes.push(...detectVatDeductionNotes({
+            invoiceDate: extracted.invoice_date,
             supplierName: supplierResolution.client?.name ?? supplierResolution.preview_client?.name ?? extracted.supplier_name,
             descriptions: [extracted.description, bookingSuggestion.item.custom_title],
           }).map(note => `${note.code}: ${note.title}. ${note.detail}`));
