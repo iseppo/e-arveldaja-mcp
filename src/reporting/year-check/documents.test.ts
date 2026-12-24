@@ -1,0 +1,142 @@
+import { describe, expect, it } from "vitest";
+import { account, ledger } from "../../__fixtures__/year-check.js";
+import type { Journal, PurchaseInvoice, Transaction } from "../../types/api.js";
+import { checkDocuments, documentAccountIds } from "./documents.js";
+
+const accounts = [
+  account(5822, "Sidekulud", "Kulud"), account(2622, "Võlad tarnijatele", "Kohustused"),
+  account(1622, "Ettemaksed", "Varad"), account(1624, "Arvelduskonto", "Varad"),
+];
+const date = "2038-07-14";
+function purchase(id: number, patch: Partial<PurchaseInvoice> = {}): PurchaseInvoice {
+  return { id, number: "V-" + id, clients_id: 741, client_name: "Näidispartner", create_date: date, journal_date: date,
+    status: "CONFIRMED", gross_price: 46.32, term_days: 23, cl_currencies_id: "EUR", liability_accounts_id: 2622, ...patch };
+}
+function data(purchases: PurchaseInvoice[] = []) {
+  const journals: Journal[] = purchases.map(p => ({
+    id: p.id! + 4000, registered: true, clients_id: p.clients_id, operation_type: "PURCHASE_INVOICE",
+    effective_date: p.journal_date, operations_id: p.id, postings: [
+      { type: "D", accounts_id: 5822, amount: p.gross_price! }, { type: "C", accounts_id: 2622, amount: p.gross_price! },
+    ],
+  }));
+  return ledger({ year: 2038, accounts, purchases, journals });
+}
+const tx: Transaction = { id: 7219, clients_id: 741, status: "CONFIRMED", date, amount: 46.32, accounts_dimensions_id: 735,
+  cl_currencies_id: "EUR", type: "C" };
+const direct: Journal = { id: 8019, clients_id: 741, operation_type: "TRANSACTION", operations_id: tx.id, registered: true,
+  effective_date: date, postings: [{ type: "D", accounts_id: 5822, amount: tx.amount }, { type: "C", accounts_id: 1624, amount: tx.amount }] };
+
+describe("year check – expense documents", () => {
+  it("counts a file on the invoice, its journal or the linked transaction", () => {
+    const d = data([purchase(681, { base_document_files_id: 7611 }), purchase(682), purchase(683), purchase(684, { transactions: [7220] })]);
+    d.journals[1].base_document_files_id = 7612;
+    d.transactions = [{ ...tx, uploaded_files_id: 7613, items: [{ relation_table: "purchase_invoices", relation_id: 683, amount: tx.amount }] },
+      { ...tx, id: 7220, transactions_files_id: 7614 }];
+    expect(checkDocuments(d)).toEqual({ findings: [] });
+    expect(documentAccountIds(d)).toEqual(new Set([5822, 2622]));
+  });
+
+  it("collects directly expensed purchases, manual journals and payments once, regardless of record order", () => {
+    const d = data([purchase(685, { gross_price: 17.39 })]);
+    d.transactions = [tx];
+    d.journals.push(direct, { ...direct, id: 8020, operation_type: "ENTRY", operations_id: undefined });
+    const result = checkDocuments(d);
+    expect(result.gaps).toBeUndefined();
+    expect(result.findings).toMatchObject([{ level: "question", code: "expense_document_review", count: 3,
+      purchase_ids: [685], transaction_ids: [7219], journal_ids: [4685, 8019, 8020], cause_ids: [],
+      amounts: { amount: 110.03, missing_count: 3, provisional_count: 0 } }]);
+    expect(checkDocuments({ ...d, journals: [...d.journals].reverse() })).toEqual(result);
+    expect(checkDocuments({ ...d, journals: [direct], purchases: [], transactions: [{ ...tx, uploaded_files_id: 7618 }] }))
+      .toEqual({ findings: [] });
+  });
+
+  it("asks about an expensed proforma even with an attachment and excludes an explicitly linked later final", () => {
+    const first = purchase(686, { notes: "Pro forma invoice V-686", base_document_files_id: 7615 });
+    const final = purchase(687, { create_date: "2039-01-16", journal_date: "2039-01-16",
+      notes: "Lõpparve ettemaksuarve V-686 alusel", base_document_files_id: 7616 });
+    const result = checkDocuments(data([first]));
+    expect(result.findings).toMatchObject([{ count: 1, amounts: { missing_count: 0, provisional_count: 1 } }]);
+    expect(result.findings[0].cause_ids).toContain("purchase:686");
+    expect(JSON.stringify(result)).not.toContain("V-686");
+    expect(checkDocuments(data([first, final])).findings).toEqual([]);
+    for (const patch of [{ clients_id: 742 }, { status: "PROJECT" }, { notes: "Muu arve" }]) {
+      expect(checkDocuments(data([first, { ...final, ...patch }])).findings).toHaveLength(1);
+    }
+  });
+
+  it("reports an advance expense with no file once and ignores a final invoice that mentions an advance", () => {
+    const result = checkDocuments(data([purchase(689, { notes: "Ettemaksuarve nr V-689" }),
+      purchase(690, { notes: "Lõpparve, millest on ettemaksuarve maha arvatud", base_document_files_id: 7617 })]));
+    expect(result.findings).toMatchObject([{ count: 1, purchase_ids: [689], amounts: { missing_count: 1, provisional_count: 1 } }]);
+  });
+
+  it("does not mistake advances, payroll, reversals or deleted entries for undocumented purchases", () => {
+    const d = data([purchase(691, { notes: "Ettemaksuarve" }), purchase(692)]);
+    d.journals[0].postings[0].accounts_id = 1622;
+    d.journals.push({ ...direct, id: 8320, operation_type: "SALARY_PAYMENT" }, { ...direct, is_deleted: true },
+      { ...direct, id: 8321, operation_type: "ENTRY", parent_id: 4692, effective_date: "2038-08-03",
+        postings: [{ type: "C", accounts_id: 5822, amount: tx.amount }, { type: "D", accounts_id: 2622, amount: tx.amount }] });
+    expect(checkDocuments(d).findings).toEqual([]);
+    expect(checkDocuments(data()).notApplicable).toBeTruthy();
+  });
+
+  it("identifies missing evidence by journal without losing a separate expense", () => {
+    const d = data([purchase(691), purchase(692)]);
+    const result = checkDocuments({ ...d, transactions: null, invalidEur: new Set([4692]) });
+    expect(result.gaps?.join()).toContain("4692");
+    expect(result.gaps?.join()).toMatch(/tehing/i);
+    expect(result.findings).toMatchObject([{ purchase_ids: [691] }]);
+    expect(checkDocuments({ ...d, purchases: null }).gaps?.length).toBeGreaterThan(0);
+  });
+
+  it("requires a registered payment for the same supplier and payable for list-only file links", () => {
+    const d = data([purchase(693, { payment_status: "PAID" })]);
+    const payment = { ...tx, uploaded_files_id: 7698, description: "Arve V-693", accounts_id: 1624 };
+    const registration = { ...direct, postings: [{ ...direct.postings[0], accounts_id: 2622 }, direct.postings[1]] };
+    d.transactions = [payment];
+    d.journals.push(registration);
+    expect(checkDocuments(d)).toEqual({ findings: [] });
+    for (const change of [{ ...registration, clients_id: 768 }, { ...registration, registered: false },
+      { ...registration, postings: [{ ...registration.postings[0], accounts_id: 1622 }, registration.postings[1]] }]) {
+      expect(checkDocuments({ ...d, journals: [d.journals[0], change] }).findings).toHaveLength(1);
+    }
+    expect(checkDocuments({ ...d, transactions: [{ ...payment, description: "Arve V-694" }] }).findings).toHaveLength(1);
+    const ambiguous = data([purchase(693, { payment_status: "PAID" }), purchase(694, { payment_status: "PAID" })]);
+    ambiguous.transactions = [{ ...payment, description: undefined }];
+    ambiguous.journals.push(registration);
+    expect(checkDocuments(ambiguous).findings).toMatchObject([{ count: 2 }]);
+  });
+
+  it("keeps a later unvalued journal local to its year unless it corrects this expense", () => {
+    const d = data([purchase(695, { base_document_files_id: 7891 })]);
+    const later = { ...direct, id: 8752, operation_type: "ENTRY", effective_date: "2039-02-19" };
+    d.invalidEur = new Set([8752]);
+    d.journals.push(later);
+    expect(checkDocuments(d)).toEqual({ findings: [] });
+    d.journals[1].parent_id = 4695;
+    expect(checkDocuments(d).gaps?.join()).toContain("8752");
+  });
+
+  it("distinguishes statement-derived fees, investment results and tax accruals from undocumented purchases", () => {
+    const d = data([purchase(696, { notes: "Panga teenustasu" })]);
+    d.accounts.push(account(5833, "Pangateenuste kulud", "Kulud"), account(5834, "Finantskulud", "Kulud"),
+      account(5835, "Tulumaksukulu", "Kulud"), account(2689, "Tulumaksu kohustus", "Kohustused"));
+    d.transactions = [{ ...tx, description: "Panga teenustasu" }, { ...tx, id: 7220, description: "Kaardimakse" },
+      { ...tx, id: 7221, description: "WISE:ACCRUAL_CHARGE-5718227 Fee" }];
+    const legs = (expense: number, contra: number) => [{ ...direct.postings[0], accounts_id: expense },
+      { ...direct.postings[1], accounts_id: contra }];
+    d.journals.push({ ...direct, postings: legs(5833, 1624) },
+      { ...direct, id: 8621, operations_id: 7220, postings: legs(5833, 1624) },
+      { ...direct, id: 8624, operations_id: 7221, postings: legs(5834, 1624) },
+      { ...direct, id: 8622, operation_type: "ENTRY", operations_id: undefined, document_number: "LY:OR-DEMO-8299",
+        title: "Lightyear Sell: 2.000000 DEMO", clients_id: null, postings: legs(5834, 1624) },
+      { ...direct, id: 8623, operation_type: "ENTRY", operations_id: undefined, title: "Tulumaksu arvestus", postings: legs(5835, 2689) });
+    expect(checkDocuments(d).findings).toMatchObject([{ count: 2, journal_ids: [4696, 8621] }]);
+  });
+
+  it("reports an unavailable posting on a confirmed purchase, even when the file is attached", () => {
+    const d = data([purchase(697, { base_document_files_id: 9118 })]);
+    d.journals = [];
+    expect(checkDocuments(d).gaps?.join()).toContain("697");
+  });
+});

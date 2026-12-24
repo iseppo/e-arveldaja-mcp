@@ -1,30 +1,24 @@
 import { createHash } from "node:crypto";
 import { canonicalPlanJson } from "../../plan-canonicalization.js";
 import { roundMoney } from "../../money.js";
-import { checkClosing } from "./closing.js";
 import { yearCoverage } from "./coverage.js";
-import { checkDividends } from "./dividends.js";
-import { checkEquity } from "./equity.js";
-import { checkInvoices } from "./invoices.js";
+import { outsideScope, yearChecks, type CheckDefinition } from "./registry.js";
 import type { CheckResult, CheckStatus, Finding, YearLedger } from "./types.js";
 
-export const yearChecks = [
-  { id: 5, name: "Tasumata arved", run: checkInvoices },
-  { id: 7, name: "Majandusaasta lõpetamine", run: checkClosing },
-  { id: 9, name: "Dividendid", run: checkDividends },
-  { id: 11, name: "Omakapital", run: checkEquity },
-] as const;
+export { yearChecks };
+export const detailGetLimit = 100;
 
-type CheckSummary = CheckStatus & { id: number; name: string; count: number; gaps: string[] };
+type CheckSummary = CheckStatus & { id: number; name: string; count: number; gaps: string[]; gap_client_ids?: number[] };
 
-function summarize(id: number, name: string, result: CheckResult): CheckSummary {
+function summarize({ id, name, codes }: CheckDefinition, result: CheckResult): CheckSummary {
   const count = result.findings.length;
   const reasons = [...new Set(result.gaps)];
   const gaps = reasons.length <= 8 ? reasons : [...reasons.slice(0, 7), `Veel ${reasons.length - 7} kontrollimata asjaolu.`];
-  const base = { id, name, count, gaps };
-  if (result.findings.some(f => f.level !== "info" || f.code === "equity_below_half" || f.code === "equity_recovered")) {
-    return { ...base, status: "found" };
+  const base = { id, name, count, gaps, ...(result.gapClientIds?.length ? { gap_client_ids: result.gapClientIds } : {}) };
+  for (const f of result.findings) {
+    if (!Object.hasOwn(codes, f.code)) throw new Error(`Undeclared year_check ${id} code: ${f.code}`);
   }
+  if (result.findings.some(f => codes[f.code].found)) return { ...base, status: "found" };
   if (gaps.length) return { ...base, status: "could_not_check", reason: gaps[0] };
   if (result.notApplicable) return { ...base, status: "not_applicable", reason: result.notApplicable };
   return { ...base, status: "clean" };
@@ -43,6 +37,7 @@ function fingerprint(data: YearLedger) {
 
 export interface YearCheckResult {
   report: "year_check";
+  detail_get_limit: number;
   year: number;
   period: YearLedger["period"] | null;
   as_of: string;
@@ -57,19 +52,11 @@ export interface YearCheckResult {
   outside_scope: string[];
 }
 
-// State the scope even on an empty ledger. A clean result covers only the
-// listed checks and cannot establish the value of other material balances.
-const outsideScope = [
-  "Pank ja kassa, topeltkirjendused, makse saaja, kulude ja tulude periood ning alusdokumendid.",
-  "Käibemaks, laenud, põhivara, töötasud, muud maksukohustised, varud ja ostude liigitus.",
-  "Valuutade ja investeeringute ümberhindlus, kaardimaksed, toetused, andmete üleviimine ja arvete numeratsioon.",
-];
-
 export function unavailable(year: number, asOf: string, reason: string): YearCheckResult {
   return {
-    report: "year_check", year, as_of: asOf, checked_through: null, preliminary: true, period: null,
+    report: "year_check", detail_get_limit: detailGetLimit, year, as_of: asOf, checked_through: null, preliminary: true, period: null,
     legal_form: "unknown", assets_eur: null, drafts: null, ledger_fingerprint: null, findings: [], outside_scope: outsideScope,
-    checks: yearChecks.map(({ id, name }) => summarize(id, name, { findings: [], gaps: [reason] })),
+    checks: yearChecks.map(check => summarize(check, { findings: [], gaps: [reason] })),
   };
 }
 
@@ -77,25 +64,26 @@ export function runYearCheck(data: YearLedger): YearCheckResult {
   const findings: Finding[] = [];
   const coverage = yearCoverage(data);
   if (coverage.overflow) return unavailable(data.year, data.asOf, "Kannete summa on täpseks võrdluseks liiga suur.");
-  const closing = coverage.blocked.has(7) ? { findings: [], assets: null }
-    : checkClosing({ ...data, invalidEur: coverage.invalidEur });
+  const results = yearChecks.map((check): CheckResult => coverage.blocked.has(check.id) ? { findings: [] }
+    : check.run({ ...data, invalidEur: coverage.invalid.get(check.id) }));
+  const assets = results.find(r => r.assets != null)?.assets ?? null;
   const initial = new Set(data.journals.filter(j => j.operation_type === "INITIAL").map(j => "journal:" + j.id));
-  const checks = yearChecks.map(({ id, name, run }) => {
-    const result: CheckResult = run === checkClosing ? closing : coverage.blocked.has(id) ? { findings: [] }
-      : run({ ...data, invalidEur: id === 5 ? coverage.invoiceGaps : coverage.invalidEur });
+  const checks = yearChecks.map((check, i) => {
+    const { id } = check;
+    const result = results[i];
     for (const f of result.findings) {
       const a = f.amounts;
       const exposure = a?.outstanding ?? a?.excess ?? a?.difference ?? a?.unpaid ?? a?.debit_minus_credit ?? a?.amount;
       findings.push({ ...f, check_id: id, cause_ids: f.cause_ids?.filter(key => !initial.has(key)),
-        ...(closing.assets && closing.assets > 0 && exposure != null
-        ? { percent_of_assets: roundMoney(100 * Math.abs(exposure) / closing.assets) } : {}) });
+        ...(assets && assets > 0 && exposure != null
+        ? { percent_of_assets: roundMoney(100 * Math.abs(exposure) / assets) } : {}) });
     }
-    return summarize(id, name, { ...result, gaps: [...(coverage.gaps.get(id) ?? []), ...(result.gaps ?? [])] });
+    return summarize(check, { ...result, gaps: [...(coverage.gaps.get(id) ?? []), ...(result.gaps ?? [])] });
   });
   return {
-    report: "year_check", year: data.year, period: data.period, as_of: data.asOf, checked_through: data.end,
+    report: "year_check", detail_get_limit: detailGetLimit, year: data.year, period: data.period, as_of: data.asOf, checked_through: data.end,
     preliminary: data.end < data.period.to, legal_form: data.legalForm, drafts: coverage.drafts,
     ledger_fingerprint: fingerprint(data),
-    assets_eur: closing.assets, checks, findings, outside_scope: outsideScope,
+    assets_eur: assets, checks, findings, outside_scope: outsideScope,
   };
 }

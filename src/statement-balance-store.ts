@@ -52,12 +52,16 @@ function readPersisted(path: string): PersistedStatementBalanceRecord[] {
   return parsed as PersistedStatementBalanceRecord[];
 }
 
-export function readStatementBalances(): StatementBalanceRecord[] | null {
-  const path = resolveStatementBalanceStorePath();
+export function readStatementBalances(mode: "normal" | "readOnly" = "normal"): StatementBalanceRecord[] | null {
+  const path = resolveStatementBalanceStorePath(mode);
   if (!path) { lastIdentityWarning = null; return null; } // single-file mode: persistence unavailable
   const key = `${path}\n${bundleRecordIdentityCacheKey()}`;
-  if (cache && cache.key === key) { lastIdentityWarning = cache.warning; return cache.value; }
-  if (!existsSync(path)) { cache = { key, value: [], warning: null }; lastIdentityWarning = null; return []; }
+  if (mode === "normal" && cache && cache.key === key) { lastIdentityWarning = cache.warning; return cache.value; }
+  if (!existsSync(path)) {
+    if (mode === "normal") cache = { key, value: [], warning: null };
+    lastIdentityWarning = null;
+    return [];
+  }
   let persisted: PersistedStatementBalanceRecord[];
   try {
     persisted = readPersisted(path);
@@ -67,11 +71,11 @@ export function readStatementBalances(): StatementBalanceRecord[] | null {
   let warning: string | null = null;
   const value: StatementBalanceRecord[] = [];
   for (const { connectionIdentity, ...record } of persisted) {
-    const verdict = checkBundleRecordIdentity(connectionIdentity, LABEL);
+    const verdict = checkBundleRecordIdentity(connectionIdentity, LABEL, mode);
     if (verdict.accept) value.push(record);
     else warning ??= verdict.warning;
   }
-  cache = { key, value, warning };
+  if (mode === "normal") cache = { key, value, warning };
   lastIdentityWarning = warning;
   return value;
 }

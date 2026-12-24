@@ -1,7 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { ledger, capitalLedger, yearScenario } from "../../__fixtures__/year-check.js";
 import { groupFindings, projectYearCheck } from "./grouping.js";
-import { runYearCheck } from "./report.js";
+import { runYearCheck, yearChecks } from "./report.js";
 import type { Finding } from "./types.js";
 
 function question(i: number): Finding {
@@ -10,15 +10,26 @@ function question(i: number): Finding {
 }
 
 describe("year check coverage and question budget", () => {
+  it("rejects undeclared codes, including a code belonging to another check", () => {
+    const definition = yearChecks.find(c => c.id === 5)!;
+    for (const code of ["missing_code", "dividend_capacity"]) {
+      const spy = vi.spyOn(definition, "run").mockReturnValue({ findings: [{ ...question(53), code }] });
+      try { expect(() => runYearCheck(yearScenario("clean"))).toThrow(code); }
+      finally { spy.mockRestore(); }
+    }
+    expect(runYearCheck(yearScenario("planted")).findings.every(f => !("group" in f))).toBe(true);
+  });
   it.each(["clean", "look-alike"] as const)("keeps the complete %s ledger free of false alarms", variant => {
     const result = runYearCheck(yearScenario(variant));
     expect(result.findings).toEqual([]);
-    expect(result.checks.map(c => c.status)).toEqual(["clean", "clean", "not_applicable", "clean"]);
+    expect(result.checks.filter(c => [5, 7, 9, 11].includes(c.id)).map(c => c.status))
+      .toEqual(["clean", "clean", "not_applicable", "clean"]);
+    expect(result.checks.every(c => c.status === "clean" || c.status === "not_applicable")).toBe(true);
   });
 
   it("retains each planted problem in the same report and shows assets and exposure", () => {
     const result = runYearCheck(yearScenario("planted"));
-    expect(result.checks.every(c => c.status === "found")).toBe(true);
+    expect(result.checks.filter(c => [5, 7, 9, 11].includes(c.id)).every(c => c.status === "found")).toBe(true);
     expect(result.findings.filter(f => f.level === "error").map(f => f.code)).toEqual(["closing_result_mismatch"]);
     expect(result.findings.map(f => f.code)).toEqual(expect.arrayContaining([
       "aged_receivable", "dividend_capacity", "unpaid_capital", "equity_below_half",
@@ -49,7 +60,7 @@ describe("year check coverage and question budget", () => {
     data.journals = data.journals.slice(0, -2);
     const result = runYearCheck(data);
     expect(result.findings).toMatchObject([{ code: "closing_pending", level: "info" }]);
-    expect(result.checks[1].status).toBe("clean");
+    expect(result.checks.find(c => c.id === 7)!.status).toBe("clean");
   });
 
   it("retains the question text for deferred groups in full evidence without spending another slot", () => {
@@ -109,10 +120,10 @@ describe("year check coverage and question budget", () => {
     const data = capitalLedger("planted");
     const result = runYearCheck({ ...data, asOf: "2032-05-23", end: "2032-05-23", sales: null });
     expect(result.preliminary).toBe(true);
-    expect(result.checks.map(c => c.id)).toEqual([5, 7, 9, 11]);
-    expect(result.checks[0]).toMatchObject({ status: "could_not_check", reason: expect.any(String) });
-    expect(result.checks[3]).toMatchObject({ status: "found" });
-    expect(runYearCheck(capitalLedger("clean")).checks[3]!.status).toBe("clean");
-    expect(runYearCheck({ ...data, legalForm: "nonprofit" }).checks[3]!.status).toBe("not_applicable");
+    expect(result.checks.map(c => c.id)).toEqual([1, 2, 3, 4, 5, 7, 8, 9, 10, 11]);
+    expect(result.checks.find(c => c.id === 5)!).toMatchObject({ status: "could_not_check", reason: expect.any(String) });
+    expect(result.checks.find(c => c.id === 11)!).toMatchObject({ status: "found" });
+    expect(runYearCheck(capitalLedger("clean")).checks.find(c => c.id === 11)!.status).toBe("clean");
+    expect(runYearCheck({ ...data, legalForm: "nonprofit" }).checks.find(c => c.id === 11)!.status).toBe("not_applicable");
   });
 });

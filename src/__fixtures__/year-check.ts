@@ -36,7 +36,7 @@ export function capitalLedger(variant: "clean" | "planted" | "look-alike") {
   });
 }
 
-/** One complete chart shared by the four checks. The look-alike contains
+/** One complete chart shared by the checks. The look-alike contains
  * the same apparent problems, then supplies the correcting evidence. */
 export function yearScenario(variant: "clean" | "planted" | "look-alike"): YearLedger {
   const data = capitalLedger("clean");
@@ -83,5 +83,12 @@ export function yearScenario(variant: "clean" | "planted" | "look-alike"): YearL
     post(data.end, 81007, 81008, variant === "clean" ? 163.52 : 163.51);
     if (variant === "clean") post("2033-01-01", 81008, 81009, 163.52);
   }
+  for (const j of data.journals) {
+    if (j.postings.some(p => p.accounts_id === 81007)) j.operation_type = "YEAR_CLOSING";
+    for (const p of j.postings) if (p.accounts_id === 81001) p.accounts_dimensions_id = 81222;
+  }
+  data.dimensions = [{ id: 81222, accounts_id: 81001, title_est: "Arvelduskonto" }];
+  data.statements = [{ dimensionId: 81222, date: data.end, closingBalance: variant === "clean" ? 609.82 : 637,
+    currency: "EUR", recordedAt: "2033-01-03T11:00:00Z", source: "camt" }];
   return data;
 }

@@ -236,7 +236,7 @@ export function registerRunAccountingReportTool(
 
   registerTool(server,
     "run_accounting_report",
-    "Accounting reports. year_check reviews unpaid invoices, closing, dividends and equity. Use month_end for open drafts, possible payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
+    "Accounting reports. year_check reviews cash, bank balances, duplicates, payees, cut-off, unpaid invoices, closing, documents, dividends, loans and equity. Use month_end for drafts, payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
     {
       report: z.enum(["trial_balance", "balance_sheet", "profit_and_loss", "aging", "month_end", "missing_documents", "receipt_client_alignment", "year_check"]).describe("Which report to run."),
       year: z.number().int().min(2000).max(2200).optional().describe("Required for year_check. Year the financial year ends in. Optional date_from/date_to override its boundaries."),

@@ -75,6 +75,28 @@ describe("year check 9 — distributions", () => {
     expect(result.findings).toMatchObject([{ code: "dividend_decision", amounts: { net_dividends: 234, payouts: 234 } }]);
   });
 
+  it("counts a payment dated before the decision once and retains the actual tax comparison", () => {
+    const journals = [opening, entry(821, "2026-05-30", payable, bank, 780),
+      entry(822, "2026-05-31", profit, payable, 780)];
+    const result = check([...journals, entry(823, "2026-05-31", expense, tax, 220)], { approved });
+    expect(result.gaps).toEqual([]);
+    expect(result.findings.some(f => f.code === "dividend_tax")).toBe(false);
+    expect(check(journals).findings.find(f => f.code === "dividend_tax")?.amounts)
+      .toMatchObject({ expected_tax: 220, booked_tax: 0 });
+  });
+
+  it("nets only the early payment still unmatched after later payouts and partial cancellations", () => {
+    const journals = [opening, entry(824, "2026-05-23", payable, bank, 78),
+      entry(825, "2026-05-24", profit, payable, 156), entry(826, "2026-05-25", profit, payable, 78),
+      entry(827, "2026-05-26", payable, profit, 39), entry(828, "2026-05-27", payable, bank, 39)];
+    expect(check(journals).findings.find(f => f.code === "dividend_tax")?.amounts)
+      .toMatchObject({ expected_tax: 55, booked_tax: 0 });
+    const excess = check([...journals, entry(829, "2026-05-28", payable, bank, 117)], { approved });
+    expect(excess.gaps?.join(" ")).toMatch(/väljamaksest/);
+    expect(excess.findings.find(f => f.code === "dividend_tax")?.amounts)
+      .toMatchObject({ expected_tax: 66, booked_tax: 0 });
+  });
+
   it("accepts tax on the combined base and on split payments, but flags other amounts", () => {
     const split = Array.from({ length: 12 }, (_, i) => entry(550 + i, paid.effective_date, payable, bank, 10.01));
     const withTax = (amount: number) => check([opening, entry(538, decision.effective_date, profit, payable, 120.12),
@@ -155,7 +177,9 @@ describe("year check 9 — distributions", () => {
         code: "dividend_tax", level: "question", action: expect.stringMatching(/maksuvabast/i),
         amounts: expect.objectContaining({ expected_tax: 66, booked_tax: 0 }),
       }));
-      expect(new Set(result.findings.map(f => f.group)).size).toBe(1);
+      const causes = result.findings.find(f => f.code === "dividend_decision")?.cause_ids;
+      expect(causes?.length).toBeGreaterThan(0);
+      expect(result.findings.find(f => f.code === "dividend_tax")?.cause_ids).toEqual(causes);
     }
   });
 
@@ -214,7 +238,7 @@ describe("year check 9 — distributions", () => {
     expect(result.findings.find(f => f.code === "dividend_tax")?.amounts?.booked_tax).toBe(0);
     const unknown = check([opening, decision], { accounts: accounts.map(a =>
       a.id === payable ? account(a.id, "Muud võlad", "Kohustused") : a) });
-    expect(unknown.gaps?.length).toBeTruthy();
+    expect(unknown.gaps?.join(" ")).toContain(String(decision.id));
     expect(unknown.findings).toEqual([]);
     const unrelated = check([opening, decision, accrual], { accounts: accounts.map(a =>
       a.id === expense ? account(a.id, "Kütus", "Kulud") : a) });

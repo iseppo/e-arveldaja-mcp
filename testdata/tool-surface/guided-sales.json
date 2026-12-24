@@ -2,8 +2,8 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 46822,
-    "descriptionsBytes": 5057,
+    "toolsListBytes": 46876,
+    "descriptionsBytes": 5111,
     "inputSchemasBytes": 36895,
     "largestTool": {
       "name": "process_bank_input",
@@ -1081,7 +1081,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Accounting reports. year_check reviews unpaid invoices, closing, dividends and equity. Use month_end for open drafts, possible payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
+      "description": "Accounting reports. year_check reviews cash, bank balances, duplicates, payees, cut-off, unpaid invoices, closing, documents, dividends, loans and equity. Use month_end for drafts, payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
       "execution": {
         "taskSupport": "forbidden"
       },

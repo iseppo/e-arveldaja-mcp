@@ -8,6 +8,12 @@ import { cachedJournalWithPostings, rememberJournalWithPostings } from "./journa
 /** Backend limit: POST/PATCH /journals answers 409 for a longer title. */
 export const JOURNAL_TITLE_MAX_LENGTH = 100;
 
+export class JournalDetailLimitError extends Error {
+  constructor(readonly needed: number, readonly limit: number) {
+    super(`Journal details required: ${needed}, limit: ${limit}.`);
+  }
+}
+
 /** The over-long-title message, or undefined when `title` fits. */
 export function journalTitleLengthMessage(title: unknown): string | undefined {
   if (typeof title !== "string" || title.length <= JOURNAL_TITLE_MAX_LENGTH) return undefined;
@@ -67,7 +73,8 @@ export class JournalsApi extends BaseResource<Journal> {
    * without `range` only, and `fresh` overrides it.
    */
   async listAllWithPostings(
-    range?: { start_date: string; end_date: string }, options: { fresh?: boolean; reportOnly?: boolean } = {},
+    range?: { start_date: string; end_date: string },
+    options: { fresh?: boolean; reportOnly?: boolean; maxDetailReads?: number } = {},
   ): Promise<Journal[]> {
     const fullKey = this.cacheKey(range === undefined
       ? `${this.basePath}:allWithPostings`
@@ -79,11 +86,14 @@ export class JournalsApi extends BaseResource<Journal> {
     if (cached) return cached;
     const cacheKey = reportOnly ? refreshedKey : fullKey;
     // A fresh read has just started a new cache generation, so it joins no older read.
-    return this.shareRead(cacheKey, () => this.readAllWithPostings(cacheKey, range, options.fresh === true, reportOnly));
+    const limit = options.maxDetailReads;
+    return this.shareRead(limit == null ? cacheKey : cacheKey + ":limit:" + limit,
+      () => this.readAllWithPostings(cacheKey, range, options.fresh === true, reportOnly, limit));
   }
 
   private async readAllWithPostings(
     cacheKey: string, range: { start_date: string; end_date: string } | undefined, fresh: boolean, reportOnly: boolean,
+    limit?: number,
   ): Promise<Journal[]> {
     const gen = cache.generation;
     const all = await this.listAll(reportOnly ? { reportOnly } : range);
@@ -101,6 +111,8 @@ export class JournalsApi extends BaseResource<Journal> {
       }
     }
 
+    // A partial ledger must never reach either the caller or the list cache.
+    if (limit != null && fetchIndices.length > limit) throw new JournalDetailLimitError(fetchIndices.length, limit);
     // Fetch in parallel batches of 5 to limit concurrent API calls
     const batchSize = 5;
     for (let i = 0; i < fetchIndices.length; i += batchSize) {

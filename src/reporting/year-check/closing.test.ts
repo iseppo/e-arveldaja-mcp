@@ -69,6 +69,28 @@ describe("year check: closing", () => {
     expect(balances(row(718, end, 93, 81, 21), { ...row(719, "2033-01-03", 83, 93, 21), clients_id: 415 })).toEqual([]);
   });
 
+  it("uses the account total for an opening without a dimension and a dimensioned repayment", () => {
+    const loan = { ...row(831, opening.effective_date, 95, 81, 64), operation_type: "INITIAL", clients_id: 501 };
+    const repayment = holder(row(832, end, 81, 95, 64), 890, 502);
+    expect(balances(loan, repayment)).toEqual([]);
+    const excess = holder(row(833, end, 81, 95, 69), 890, 502);
+    expect(balances(loan, excess)).toMatchObject([{ code: "wrong_side_balance", count: 1,
+      amounts: { debit_minus_credit: -5 }, largest: [{ debit_minus_credit: -5 }] }]);
+  });
+
+  it("checks a net-zero dividend account as a whole even with different holders", () => {
+    const decision = { ...row(834, end, 86, 94, 58), clients_id: 503 };
+    const payments = [{ ...row(835, end, 94, 81, 23), clients_id: 504 }, { ...row(836, end, 94, 81, 35), clients_id: 505 }];
+    expect(balances(decision, ...payments)).toEqual([]);
+    const partial = checkClosing(ledger({ accounts: chart, journals: [{ ...decision, clients_id: undefined }, ...payments, earned] }));
+    expect(partial.findings).toMatchObject([{ code: "closing_pending" }]);
+    expect(partial.gaps).toHaveLength(1);
+    expect(partial.gaps![0]).toMatch(/94.*834.*klient/i);
+    expect(partial.gapClientIds).toEqual([504, 505]);
+    expect(checkClosing(ledger({ accounts: chart, journals: [{ ...decision, clients_id: undefined }, payments[0]] })).gaps)
+      .toEqual([]);
+  });
+
   it("asks once per account with a signed total and largest holders, never grouping on all account history", () => {
     const result = balances(holder(row(721, end, 81, 95, 22), 842, 421), holder(row(722, end, 81, 95, 58), 843, 422),
       holder(row(723, end, 81, 95, 13), 842, 423));
@@ -88,6 +110,27 @@ describe("year check: closing", () => {
     expect(result[0].question).toBeUndefined();
     expect(balances(funds, row(728, date, 81, 95, 367), row(729, end, 81, 88, 1.17)))
       .toMatchObject([{ level: "question" }, { level: "question" }]);
+  });
+
+  it("limits the combined absolute residuals by asset share, with a floor and a cap", () => {
+    const date = "2031-06-11";
+    const residuals = [holder(row(837, date, 81, 95, 6), 891, 511), holder(row(838, date, 81, 95, 6), 892, 512)];
+    expect(balances(row(839, date, 81, 86, 10000), ...residuals))
+      .toMatchObject([{ code: "wrong_side_balance", count: 2, amounts: { total_absolute: 12 } }]);
+    expect(balances(row(840, date, 81, 86, 12000), ...residuals))
+      .toMatchObject([{ code: "unchanged_residuals", count: 2 }]);
+    expect(balances(row(841, date, 81, 86, 11), row(842, date, 81, 95, 2)))
+      .toMatchObject([{ code: "unchanged_residuals" }]);
+    expect(balances(row(843, date, 81, 86, 800000), row(844, date, 81, 95, 50.01)))
+      .toMatchObject([{ code: "wrong_side_balance" }]);
+  });
+
+  it("never downgrades unresolved suspense balances above the small floor, even in aggregate", () => {
+    const date = "2031-07-12";
+    const funds = row(845, date, 81, 86, 760000);
+    expect(balances(funds, row(846, date, 81, 88, 2.01))).toMatchObject([{ code: "suspense_balance" }]);
+    expect(balances(funds, row(847, date, 81, 88, 1.10), row(848, date, 96, 81, 1.10)))
+      .toMatchObject([{ code: "suspense_balance" }, { code: "suspense_balance" }]);
   });
 
   it("recognises an intervening cleared balance even when a new amount is now in transit", () => {
@@ -216,8 +259,16 @@ describe("year check: closing", () => {
     expect(preliminary.gaps?.length).toBeGreaterThan(0);
     expect(checkClosing(ledger({ accounts: accounts.slice(0, 3), journals: [earned] })).gaps?.length).toBeGreaterThan(0);
     const midyear = check({ ...opening, effective_date: today }, close);
-    expect(midyear.gaps?.length).toBeGreaterThan(0);
+    expect(midyear.gaps?.join(" ")).toContain(String(opening.id));
+    expect(check(row(850, end, 81, 999, 13)).gaps?.join(" ")).toContain("850");
     expect(midyear.findings.some(f => f.level === "error")).toBe(false);
+  });
+
+  it("does not report missing holder data on an account used only after the cut-off", () => {
+    const date = "2033-01-21";
+    const later = [row(851, date, 81, 93, 93), { ...row(852, date, 93, 81, 45), clients_id: 515 },
+      { ...row(853, date, 93, 81, 48), clients_id: 516 }];
+    expect(checkClosing(ledger({ accounts: chart, journals: later })).gaps).toEqual([]);
   });
 
   it("does not claim a contradictory close with ambiguous accounts or an intervening correction", () => {
@@ -256,7 +307,10 @@ describe("year check: closing", () => {
     issue.postings[1].accounts_dimensions_id = 711;
     const other = row(433, "2032-01-10", 89, 81, 49.91);
     other.postings[0].accounts_dimensions_id = 712;
-    const journals = [issue, other, row(434, "2032-11-20", 86, 90, 43), row(435, end, 81, 88, 17.45)];
+    expect(checkClosing(ledger({ accounts: chart, journals: [issue, other] })).findings).toEqual([]);
+    const extra = row(849, end, 89, 81, 3);
+    extra.postings[0].accounts_dimensions_id = 712;
+    const journals = [issue, other, extra, row(434, "2032-11-20", 86, 90, 43), row(435, end, 81, 88, 17.45)];
     expect(checkClosing(ledger({ accounts: chart, journals })).findings).toMatchObject([
       { code: "wrong_side_balance", level: "question", account_ids: [89], dimension_ids: [711], journal_ids: [432] },
       { code: "suspense_balance", level: "question", account_ids: [88], journal_ids: [435] },

@@ -246,9 +246,9 @@ export type BundleRecordIdentityVerdict =
  * this connection ever resolves to. `EARVELDAJA_RULES_DIR` and a kept-in-place
  * project/global root bundle are shared by every connection, so they are not.
  */
-function isPerConnectionBundleStorage(): boolean {
+function isPerConnectionBundleStorage(mode: "normal" | "readOnly" = "normal"): boolean {
   if (process.env.EARVELDAJA_RULES_FILE?.trim() || process.env.EARVELDAJA_RULES_DIR?.trim()) return false;
-  const storage = resolveStorage();
+  const storage = resolveStorage(mode);
   if (storage.mode !== "bundle") return false;
   const connection = accountingRulesConnectionGetter();
   if (connection.company && storage.dir === companyBundleDir(getGlobalConfigDir(), connection.company.key)) return true;
@@ -292,7 +292,8 @@ export function describeAccountingRuleScope(): AccountingRuleScope {
  * shared bundle with several connections it cannot be attributed, so it is
  * refused with a warning (re-import it on the right connection to stamp it).
  */
-export function checkBundleRecordIdentity(recordIdentity: unknown, label: string): BundleRecordIdentityVerdict {
+export function checkBundleRecordIdentity(recordIdentity: unknown, label: string,
+  mode: "normal" | "readOnly" = "normal"): BundleRecordIdentityVerdict {
   const current = getBundleRecordIdentity();
   if (typeof recordIdentity === "string" && recordIdentity !== "") {
     if (current.acceptedIdentities.includes(recordIdentity)) return { accept: true };
@@ -303,7 +304,7 @@ export function checkBundleRecordIdentity(recordIdentity: unknown, label: string
         "which changes the connection identity).",
     };
   }
-  if (current.connectionCount <= 1 || isPerConnectionBundleStorage()) return { accept: true };
+  if (current.connectionCount <= 1 || isPerConnectionBundleStorage(mode)) return { accept: true };
   return {
     accept: false,
     warning: `Stored ${label} predate per-connection identity and this server has ${current.connectionCount} connections, ` +
@@ -1228,14 +1229,14 @@ export function readBoundedBundleJson(path: string, label: string): unknown {
 }
 
 /** Path of a JSON store file in the bundle dir; null in single-file legacy mode (no bundle dir). */
-export function resolveBundleStorePath(fileName: string): string | null {
-  const storage = resolveStorage();
+export function resolveBundleStorePath(fileName: string, mode: "normal" | "readOnly" = "normal"): string | null {
+  const storage = resolveStorage(mode);
   if (storage.mode === "file") return null;
   return resolve(storage.dir, fileName);
 }
 
-export function resolveStatementBalanceStorePath(): string | null {
-  return resolveBundleStorePath("statement-balances.json");
+export function resolveStatementBalanceStorePath(mode: "normal" | "readOnly" = "normal"): string | null {
+  return resolveBundleStorePath("statement-balances.json", mode);
 }
 
 function sanitizeMarkdownCell(value: string | number | undefined): string {

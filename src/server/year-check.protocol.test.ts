@@ -39,7 +39,7 @@ describe("year_check over MCP", () => {
         ] }
         : path === "/invoice_info" ? { invoice_company_name: "Täherada MTÜ" }
         : path === "/accounts" ? [account(73613, "Nõuded ostjate vastu", "Varad"), account(73614, "Müügitulu", "Tulud")]
-        : path === "/account_dimensions" ? [] : { current_page: 1, total_pages: 1, items: lists[path] };
+        : path === "/account_dimensions" || path === "/bank_accounts" ? [] : { current_page: 1, total_pages: 1, items: lists[path] };
       return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
     });
     const { server } = await createMcpServer({
@@ -61,6 +61,7 @@ describe("year_check over MCP", () => {
       const text = (result.content as Array<{ text: string }>)[0]!.text;
       const report = parseToolPayload<YearCheckPayload>(text);
       expect(report.report).toBe("year_check");
+      expect(report.checks.map(c => c.id)).toEqual([1, 2, 3, 4, 5, 7, 8, 9, 10, 11]);
       expect(report.legal_form).toBe("nonprofit");
       const row = report.findings.find(f => f.code === "aged_receivable");
       expect(unwrapUntrustedOcr(row!.party!)).toBe(party);
@@ -80,7 +81,7 @@ describe("year_check over MCP", () => {
       expect(relabel).not.toHaveBeenCalled();
       expect(identify).not.toHaveBeenCalled();
       expect(calls.filter(c => c.startsWith("GET /journals/"))).toEqual(toolProfile === "full" ? ["GET /journals/92071"] : []);
-      expect(calls.every(c => /^GET \/(invoice_info|accounts|account_dimensions|journals|journals\/92071|sale_invoices|purchase_invoices|transactions|clients)$/.test(c))).toBe(true);
+      expect(calls.every(c => /^GET \/(invoice_info|accounts|account_dimensions|bank_accounts|journals|journals\/92071|sale_invoices|purchase_invoices|transactions|clients)$/.test(c))).toBe(true);
     } finally {
       await Promise.allSettled([client.close(), server.close()]);
     }

@@ -61,17 +61,48 @@ export function readsLaterClosing(data: YearLedger, journal: Journal, account: A
 
 // Decide granularity before reading balances. The shop on a receipt is not
 // the holder of a dimension. Partial client coverage gives no reliable split.
-function holderAccounts(data: YearLedger, rows: Journal[]) {
+function holderAccounts(data: YearLedger, rows: Journal[], rules: ReadonlyMap<number, ReturnType<typeof balanceRule>>) {
   const dimensions = new Set(data.dimensions?.filter(d => !d.is_deleted).map(d => d.accounts_id));
   const clients = new Set(data.accounts.filter(partyAccount).map(a => a.id));
+  const missingDimension = new Map<number, Journal>();
+  const missingClient = new Map<number, Journal>();
+  const parties = new Map<number, Set<number>>();
+  const active = new Set<number>();
+  const gapClientIds = new Set<number>();
+  const gaps: string[] = [];
   for (const j of rows) {
+    const after = j.effective_date > data.end;
+    if (after && data.invalidEur?.has(j.id!)) continue;
     for (const p of j.postings) {
-      if (p.is_deleted) continue;
-      if (p.accounts_dimensions_id != null) dimensions.add(p.accounts_id);
-      if (j.clients_id == null) clients.delete(p.accounts_id);
+      const id = p.accounts_id;
+      if (p.is_deleted || !rules.get(id) || (after && !active.has(id))) continue;
+      active.add(id);
+      if (p.accounts_dimensions_id != null) dimensions.add(id);
+      else if (!missingDimension.has(id)) missingDimension.set(id, j);
+      if (!clients.has(id)) continue;
+      if (j.clients_id == null) {
+        if (!missingClient.has(id)) missingClient.set(id, j);
+      } else {
+        const holders = parties.get(id) ?? new Set<number>();
+        holders.add(j.clients_id);
+        parties.set(id, holders);
+      }
     }
   }
-  return { dimensions, clients };
+  for (const id of active) {
+    const byDimension = dimensions.has(id);
+    if (byDimension) clients.delete(id);
+    const missing = byDimension ? missingDimension.get(id) : missingClient.get(id);
+    if (!missing) continue;
+    dimensions.delete(id);
+    clients.delete(id);
+    if (byDimension || (parties.get(id)?.size ?? 0) > 1) {
+      const field = byDimension ? "dimensioon" : "klient";
+      gaps.push(`Konto ${id} kandel ${missing.id ?? "(ID puudub)"} puudub ${field}. Kontrolliti ainult konto kogusaldot.`);
+      if (!byDimension) for (const client of parties.get(id) ?? []) gapClientIds.add(client);
+    }
+  }
+  return { dimensions, clients, gaps, gapClientIds: [...gapClientIds].sort((a, b) => a - b) };
 }
 
 interface Position {
@@ -120,17 +151,26 @@ function balanceSummary(group: Position[], date: string): Pick<Finding, "account
   };
 }
 
-function balanceQuestions(positions: Iterable<Position>, date: string, assetsCents: number): Finding[] {
+function balanceQuestions(positions: Position[], date: string, assetsCents: number | null): Finding[] {
   const groups = new Map<number, Position[]>();
   const residuals: Position[] = [];
   const debts = new Map<number, Position[]>();
-  for (const p of positions) {
+  const totals = new Map<number, number>();
+  for (const p of positions) totals.set(p.account.id, (totals.get(p.account.id) ?? 0) + p.debit);
+  const unresolved = positions.filter(p => {
     const abnormal = (n: number) => p.rule === "suspense" ? n !== 0 : p.rule === "debit" ? n < 0 : n > 0;
-    if (!abnormal(p.debit) || p.cleared ||
-        (!abnormal(p.debit + p.later) && (canSettleByTotal(p) || !abnormal(p.debit + p.linked)))) continue;
-    // Triage only, not a materiality rule. Never reduce priority with an
-    // unknown asset base or when the holder had movement during the year.
-    if (!p.changed && Math.abs(p.debit) <= assetsCents / 1000) {
+    return totals.get(p.account.id) !== 0 && abnormal(p.debit) && !p.cleared &&
+      (abnormal(p.debit + p.later) || (!canSettleByTotal(p) && abnormal(p.debit + p.linked)));
+  });
+  // Triage only. The entire group must fit within 0.1% of assets (EUR 2–50),
+  // and unexplained clearing balances together must stay within the floor.
+  const floor = 200;
+  const limit = assetsCents == null ? 0 : Math.min(5000, Math.max(floor, assetsCents / 1000));
+  const unchanged = unresolved.filter(p => !p.changed);
+  const total = unchanged.reduce((sum, p) => sum + Math.abs(p.debit), 0);
+  const suspense = unchanged.reduce((sum, p) => sum + (p.rule === "suspense" ? Math.abs(p.debit) : 0), 0);
+  for (const p of unresolved) {
+    if (!p.changed && total <= limit && (p.rule !== "suspense" || suspense <= floor)) {
       residuals.push(p);
       continue;
     }
@@ -143,8 +183,11 @@ function balanceQuestions(positions: Iterable<Position>, date: string, assetsCen
   for (const group of groups.values()) {
     const { rule } = group[0];
     const suspense = rule === "suspense";
+    const summary = balanceSummary(group, date);
     findings.push({
-      ...balanceSummary(group, date), code: suspense ? "suspense_balance" : "wrong_side_balance", level: "question",
+      ...summary, code: suspense ? "suspense_balance" : "wrong_side_balance", level: "question",
+      ...(group.length === 1 && group[0].changed && summary.journal_ids?.length === 1
+        ? { cause_ids: ["journal:" + summary.journal_ids[0]] } : {}),
       message: suspense ? "Vahekontole jäi saldo." : rule === "debit" ? "Varakontol on kreeditsaldo." : "Kohustise kontol on deebetsaldo.",
       question: suspense ? "Milliste tehingute juurde need summad kuuluvad?" : "Kas summad on õigel kontol?",
       action: suspense ? "Võrdle kandeid alusdokumentidega." : "Kontrolli ettemakseid, tagastusi ja tasaarvestusi.",
@@ -276,17 +319,20 @@ export function checkClosing(data: YearLedger): CheckResult & { assets: number |
   const findings: Finding[] = [];
   const gaps: string[] = [];
   const positions = new Map<string, Position>();
-  const holders = holderAccounts(data, rows);
+  const holders = holderAccounts(data, rows, rules);
   const imbalances: Journal[] = [];
   const totals = { Varad: 0, Kohustused: 0, Omakapital: 0, Tulud: 0, Kulud: 0 };
-  let profit = 0, current = 0, priorOpen = 0, unknown = false;
+  let profit = 0, current = 0, priorOpen = 0;
+  let unknown: Journal | undefined;
   for (const journal of rows) {
     const after = journal.effective_date > end;
     // Coverage has already blocked unvalued later entries that could
     // settle a monitored balance or transfer the result.
     if (after && data.invalidEur?.has(journal.id!)) continue;
     const opening = isOpeningBalanceJournal(journal);
-    if (opening && !after && journal.effective_date > period.from) gaps.push("Algbilanss on hilisem kui aasta algus. Kogu aasta tulemust ei saa võrrelda.");
+    if (opening && !after && journal.effective_date > period.from) {
+      gaps.push(`Algbilansi kanne ${journal.id ?? "(ID puudub)"} on hilisem kui aasta algus. Kogu aasta tulemust ei saa võrrelda.`);
+    }
     const movement = !opening && journal.effective_date >= period.from &&
       !isYearEndClosingJournal(journal, data.year, ids.currentYearProfit, ids.profitAndLoss);
     let debit = 0, credit = 0;
@@ -302,7 +348,7 @@ export function checkClosing(data: YearLedger): CheckResult & { assets: number |
       const signed = p.type === "D" ? cents : -cents;
       const a = chart.get(p.accounts_id);
       if (!a || !Object.hasOwn(totals, a.account_type_est)) {
-        if (!after) unknown = true;
+        if (!after) unknown ??= journal;
         continue;
       }
       if (!after) {
@@ -312,8 +358,8 @@ export function checkClosing(data: YearLedger): CheckResult & { assets: number |
         if ((opening || journal.effective_date < period.from) && income(a)) priorOpen -= signed;
       }
       if (!rule) continue;
-      const dimension = p.accounts_dimensions_id ?? undefined;
-      const client = !holders.dimensions.has(a.id) && holders.clients.has(a.id) ? journal.clients_id ?? undefined : undefined;
+      const dimension = holders.dimensions.has(a.id) ? p.accounts_dimensions_id ?? undefined : undefined;
+      const client = holders.clients.has(a.id) ? journal.clients_id ?? undefined : undefined;
       const key = a.id + "/" + dimension + "/" + client;
       const pos: Position = positions.get(key) ?? { account: a, dimension, client, rule, debit: 0, later: 0, linked: 0,
         changed: false, cleared: false, costDebt: 0, journals: new Set<number>(), reversals: new Set<string>() };
@@ -358,7 +404,7 @@ export function checkClosing(data: YearLedger): CheckResult & { assets: number |
       journal_ids: journalIds([journal]), ...causes([journal]),
     });
   }
-  if (unknown) gaps.push("Kõigi kontode liigid pole teada. Bilanssi ja tulemust ei saa võrrelda.");
+  if (unknown) gaps.push(`Kande ${unknown.id ?? "(ID puudub)"} kõigi kontode liigid pole teada. Bilanssi ja tulemust ei saa võrrelda.`);
   // Revenue and expenses carry forward. The summary debit cancels closed
   // profits in open P&L, so equity includes each year's result exactly once.
   const openProfit = -totals.Tulud - totals.Kulud;
@@ -379,6 +425,8 @@ export function checkClosing(data: YearLedger): CheckResult & { assets: number |
     findings.push(...checkResult(data, ids, rows, profit / 100, current + openProfit - profit, priorOpen));
   }
   const assetsCents = unknown || difference !== 0 ? null : totals.Varad;
-  findings.push(...balanceQuestions(positions.values(), end, assetsCents ?? 0));
-  return { findings, gaps, assets: assetsCents == null ? null : assetsCents / 100 };
+  gaps.push(...holders.gaps);
+  findings.push(...balanceQuestions([...positions.values()], end, assetsCents));
+  return { findings, gaps, assets: assetsCents == null ? null : assetsCents / 100,
+    ...(holders.gapClientIds.length ? { gapClientIds: holders.gapClientIds } : {}) };
 }

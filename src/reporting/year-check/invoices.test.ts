@@ -158,7 +158,7 @@ describe("year check – invoices and control accounts", () => {
         sale(953, { clients_id: 815 })];
       const result = listed(sales, [receipt(964, recent, 43.27)]);
       expect(result.gaps?.length).toBeGreaterThan(0);
-      expect(result.gaps?.join(" ")).toContain("813");
+      expect(result.gapClientIds).toEqual([813]);
       expect(result.gaps?.join(" ")).not.toContain("Näidisostja");
       expect(result.findings).toMatchObject([{ sale_ids: [953] }]);
     });
@@ -190,7 +190,8 @@ describe("year check – invoices and control accounts", () => {
       const result = run([], { purchases: [bill], transactions: [tx], journals: [issued(bill),
         entry(7965, ap, cash, tx.amount, { operation_type: "TRANSACTION", operations_id: tx.id })] });
       expect(result).toEqual({ findings: [] });
-      expect(run([], { purchases: [bill], journals: [issued(bill)] }).gaps?.length).toBeGreaterThan(0);
+      expect(run([], { purchases: [bill], journals: [issued(bill)] }).findings)
+        .toMatchObject([{ code: "invoice_balance_mismatch", purchase_ids: [953] }]);
       const direct = entry(8953, 5871, cash, 71.19, { operation_type: "PURCHASE_INVOICE", operations_id: 953 });
       expect(run([], { purchases: [bill], journals: [direct] }).findings).toEqual([]);
     });
@@ -227,7 +228,7 @@ describe("year check – invoices and control accounts", () => {
       const missing = sale(951);
       delete missing.payment_status;
       const result = run([missing, sale(952, { clients_id: 815, payment_status: "" })]);
-      expect(result.gaps?.join()).toContain("813");
+      expect(result.gapClientIds).toEqual([813]);
       expect(result.findings).toMatchObject([{ sale_ids: [952] }]);
     });
 
@@ -260,15 +261,120 @@ describe("year check – invoices and control accounts", () => {
     expect(result.notApplicable).toBeFalsy();
   });
 
+  it("uses an unattributed opening or manual balance only once and on its own control account", () => {
+    for (const operation_type of ["INITIAL", "ENTRY"]) {
+      const journals = [
+        entry(9711, ar, cash, 43.51, { operation_type, clients_id: null, effective_date: "2030-01-08" }),
+        entry(9712, cash, ar, 17.12, { clients_id: 810, effective_date: "2030-03-19" }),
+        entry(9713, cash, ar, 26.39, { clients_id: 811 }),
+        entry(9714, cash, ar, 14.15, { clients_id: 812 }),
+        entry(9715, ar, cash, 14.16, { clients_id: 813 }),
+        entry(9716, cash, ap, 32.11, { clients_id: null, operation_type }),
+        entry(9717, ap, cash, 18.21, { clients_id: 814 }),
+        entry(9718, ap, cash, 13.90, { clients_id: 815 }),
+      ];
+      const result = run([], { journals });
+      expect(result.gapClientIds).toEqual([810, 811, 814, 815]);
+      expect(result.gaps?.join(" ")).toContain("9711");
+      expect(result.gaps?.join(" ")).toContain("9716");
+      expect(result.findings).toMatchObject([
+        { code: "invoice_balance_mismatch", client_id: 812, amounts: { difference: -14.15 } },
+        { code: "invoice_balance_mismatch", client_id: 813, amounts: { difference: 14.16 } },
+      ]);
+      expect(run([], { journals: [...journals].reverse() }).findings).toEqual(result.findings);
+    }
+  });
+
+  it("does not spend a reversed, future, unrelated or insufficient unassigned balance", () => {
+    const other = 1799;
+    const journals = [
+      entry(9711, ar, cash, 38.13, { clients_id: null }),
+      entry(9712, cash, ar, 19.07, { clients_id: null }),
+      entry(9713, ar, cash, 19.07, { clients_id: null, effective_date: later }),
+      entry(9714, other, cash, 19.07, { clients_id: null }),
+      entry(9715, cash, ar, 19.07),
+    ];
+    const result = run([], { journals, accounts: [...accounts, account(other, "Nõuded ostjate vastu", "Varad")] });
+    expect(result.findings).toMatchObject([{ client_id: 813, amounts: { difference: -19.07 } }]);
+  });
+
+  it("asks about today's proven mismatch without dating a PAID flag back to closing", () => {
+    const paid = sale(961, { payment_status: "PAID" });
+    const result = run([paid]);
+    expect(result.gaps).toBeUndefined();
+    expect(result.findings).toMatchObject([{
+      code: "invoice_balance_mismatch", level: "question", date: "2035-11-06",
+      sale_ids: [961], amounts: { invoices: 0, ledger: 63.18, difference: 63.18 },
+    }]);
+    const fixed = run([paid], { journals: [issued(paid), entry(9713, cash, ar, 63.18, { effective_date: later })] });
+    expect(fixed.findings).toEqual([]);
+    expect(fixed.gapClientIds).toEqual([813]);
+  });
+
+  it.each(["list", "backlink", "items"])("pairs split payments under another supplier using %s evidence", mode => {
+    const bill = purchase(958, { payment_status: "PAID", ...(mode === "backlink" ? { transactions: [965, 966] } : {}) });
+    const transactions = [35.34, 35.85].map((amount, i) => ({
+      ...receipt(965 + i, recent, amount), clients_id: 814, type: "C",
+      ...(mode === "items" ? { items: [{ relation_table: "purchase_invoices", relation_id: 958, amount }] } : {}),
+    }));
+    const journals = [issued(bill), ...transactions.map(tx => entry(7000 + tx.id!, ap, cash, tx.amount,
+      { operation_type: "TRANSACTION", operations_id: tx.id, clients_id: 814 }))];
+    const result = run([], { purchases: [bill], journals, transactions, clients: [{
+      id: 814, name: "Näidismaksesaaja", is_client: false, is_supplier: true, is_member: false,
+      cl_code_country: "EST", send_invoice_to_email: false, send_invoice_to_accounting_email: false,
+    }] });
+    expect(result.gaps).toBeUndefined();
+    expect(result.findings).toMatchObject([{
+      code: "invoice_partner_mismatch", level: "question", client_ids: [813, 814],
+      account_ids: [ap], purchase_ids: [958], transaction_ids: [965, 966],
+      journal_ids: [7965, 7966, 8958], amounts: { amount: 71.19 },
+    }]);
+    expect(result.findings[0].party).toContain("Näidistarnija");
+    expect(result.findings[0].party).toContain("Näidismaksesaaja");
+    expect(result.findings[0].message).toMatch(/kokku|kogusumma/iu);
+    expect(result.findings[0].message).toMatch(/partner/iu);
+  });
+
+  it("does not infer a partner pair across controls or choose between equal candidates", () => {
+    const other = 2799;
+    const journals = [entry(9711, cash, ap, 33.67), entry(9712, other, cash, 33.67, { clients_id: 814 })];
+    const options = { accounts: [...accounts, account(other, "Võlad hankijatele", "Kohustused")] };
+    expect(run([], { ...options, journals }).findings.map(f => f.code))
+      .toEqual(["invoice_balance_mismatch", "invoice_balance_mismatch"]);
+    expect(run([], { journals: [journals[0], entry(9713, ap, cash, 33.67, { clients_id: 815 }),
+      entry(9714, ap, cash, 33.67, { clients_id: 816 })] }).findings.map(f => f.code))
+      .toEqual(["invoice_balance_mismatch", "invoice_balance_mismatch", "invoice_balance_mismatch"]);
+  });
+
+  it("returns all affected parties once even when many have the same coverage gap", () => {
+    const ids = Array.from({ length: 16 }, (_, i) => 840 + i);
+    const sales = ids.map((clients_id, i) => sale(1110 + i, { clients_id, payment_status: "UNKNOWN" }));
+    const result = run([...sales.reverse(), sale(1160, { clients_id: 840, payment_status: "UNKNOWN" })]);
+    expect(result.gapClientIds).toEqual(ids);
+    expect(result.gaps).toHaveLength(1);
+    expect(result.gaps?.join()).not.toContain("840");
+  });
+
+  it("identifies journals with broken source and transaction links and both sides of a party conflict", () => {
+    const inv = sale(962);
+    const result = run([inv], { journals: [
+      { ...issued(inv), clients_id: 817 },
+      entry(9732, cash, ar, 17.12, { clients_id: 819, operation_type: "TRANSACTION", operations_id: 975 }),
+    ] });
+    expect(result.gapClientIds).toEqual([813, 817, 819]);
+    expect(result.gaps?.join()).toContain("8962");
+    expect(result.gaps?.join()).toContain("9732");
+    expect(result.findings).toEqual([]);
+  });
+
   it("compares payables per supplier even when the total agrees, including cent differences", () => {
     const purchases = [purchase(958), purchase(959, { clients_id: 814 })];
     const journals = [...purchases.map(issued), entry(9511, ap, cash, 0.01), entry(9512, cash, ap, 0.01, { clients_id: 814 })];
     const result = run([], { purchases, journals });
-    expect(result.findings).toHaveLength(2);
-    expect(result.findings).toContainEqual(expect.objectContaining({
-      code: "invoice_balance_mismatch", level: "question", client_id: 813, purchase_ids: [958],
-      amounts: expect.objectContaining({ invoices: 71.19, ledger: 71.18 }),
-    }));
+    expect(result.findings).toMatchObject([{
+      code: "invoice_partner_mismatch", level: "question", client_ids: [813, 814], purchase_ids: [958, 959],
+      amounts: { amount: 0.01, first_invoices: 71.19, first_ledger: 71.18 },
+    }]);
     expect(run([], { purchases, journals: [...journals, entry(9513, cash, ap, 0.01),
       entry(9514, ap, cash, 0.01, { clients_id: 814 })] }).findings).toEqual([]);
   });
@@ -328,7 +434,6 @@ describe("year check – invoices and control accounts", () => {
 
   it("does not claim a historical balance from today's paid flag or from incomplete evidence", () => {
     for (const result of [
-      run([sale(961, { payment_status: "PAID" })]),
       run([sale(961, { payment_status: "PARTIALLY_PAID" })]),
       run([sale(961, { settlements: [819] })]),
       run([sale(961, { cl_currencies_id: "JPY" })]),

@@ -1,4 +1,6 @@
 import type { ApprovedReportFigures } from "../../dividend-capacity.js";
+import type { StatementBalanceRecord } from "../../statement-balance-store.js";
+import type { BankAccount } from "../../types/api.js";
 import type { FinancialPeriod, FinancialPeriodAccounts } from "../../financial-period.js";
 import type { Account, AccountDimension, Client, Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
 
@@ -18,6 +20,7 @@ export interface YearLedger {
   profitAccountRule?: number;
   profitRuleGap?: string;
   salesDisabled?: boolean;
+  incompleteOpening?: { journalId: number; accounts: number[] };
   /** Journals whose relevant postings lack a verified valuation for this check. */
   invalidEur?: ReadonlySet<number>;
   asOf: string;
@@ -31,6 +34,9 @@ export interface YearLedger {
   purchases: PurchaseInvoice[] | null;
   transactions: Transaction[] | null;
   clients: Client[] | null;
+  statements?: StatementBalanceRecord[] | null;
+  statementGap?: string;
+  bankAccounts?: BankAccount[] | null;
 }
 
 export interface Finding {
@@ -45,6 +51,8 @@ export interface Finding {
   invoice_count?: number;
   oldest_invoice_date?: string;
   count?: number;
+  exceptions?: { journal_id?: number; purchase_id?: number; sale_id?: number; date: string; amount: number; reason: string }[];
+  balances?: { account_id: number; dimension_id?: number; balance: number; statement?: number; difference?: number }[];
   largest?: { dimension_id?: number; client_id?: number; debit_minus_credit: number }[];
   /** Namespaced direct causes only. Display evidence can include unrelated history. */
   cause_ids?: string[];
@@ -55,15 +63,17 @@ export interface Finding {
   account_ids?: number[];
   dimension_ids?: number[];
   client_id?: number;
+  client_ids?: number[];
   /** The only free-text field from outside the application. Wrapped at the MCP boundary. */
   party?: string;
   party_truncated?: boolean;
   date?: string;
-  group?: string;
 }
 
 export interface CheckResult {
   findings: Finding[];
+  assets?: number | null;
+  gapClientIds?: number[];
   gaps?: string[];
   notApplicable?: string;
 }

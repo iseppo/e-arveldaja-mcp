@@ -46,8 +46,9 @@ export function checkEquity(data: YearLedger): CheckResult {
   const { capital, unpaid } = capitalAccounts(data);
   const nominal = nominalAccount(data, capital.map(a => a.id));
   const gaps: string[] = [];
-  if (data.journals.some(j => j.operation_type === "INITIAL" && j.effective_date > data.period.from)) {
-    gaps.push("Algbilanss on hilisem kui aasta algus. Varasemat netovara ei saanud kontrollida.");
+  const late = data.journals.find(j => j.operation_type === "INITIAL" && j.effective_date > data.period.from);
+  if (late) {
+    gaps.push(`Algbilansi kanne ${late.id} on hilisem kui aasta algus. Varasemat netovara ei saanud kontrollida.`);
   }
   if (nominal == null) gaps.push("Osakapitali kontot ei saanud üheselt määrata.");
   if (!unpaid.size) gaps.push("Sissemaksmata osakapitali kontot ei leidnud.");
@@ -100,7 +101,7 @@ export function checkEquity(data: YearLedger): CheckResult {
       if (p.accounts_id === nominal) issued -= change;
     }
     if (checkBalance && difference) {
-      return { findings: [], gaps: ["Tasakaalust väljas kanne ei võimalda netovara usaldusväärselt hinnata."] };
+      return { findings: [], gaps: [`Tasakaalust väljas kanne ${j.id} ei võimalda netovara usaldusväärselt hinnata.`] };
     }
     if (!after && j.effective_date === day && j.id != null) dayIds.push(j.id);
   }
