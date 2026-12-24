@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 250635,
+    "toolsListBytes": 250642,
     "descriptionsBytes": 37475,
-    "inputSchemasBytes": 176410,
+    "inputSchemasBytes": 176417,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 11291
@@ -5116,7 +5116,7 @@
                   "type": "number"
                 },
                 "reference": {
-                  "maxLength": 80,
+                  "maxLength": 240,
                   "minLength": 1,
                   "type": "string"
                 },
@@ -5159,7 +5159,7 @@
                 "applies_to": {
                   "description": "ISINs or payment references these facts cover",
                   "items": {
-                    "maxLength": 80,
+                    "maxLength": 240,
                     "minLength": 1,
                     "type": "string"
                   },
@@ -5215,12 +5215,12 @@
                   "type": "string"
                 },
                 "payer_name": {
-                  "maxLength": 200,
+                  "maxLength": 360,
                   "minLength": 1,
                   "type": "string"
                 },
                 "payer_registry_code": {
-                  "maxLength": 60,
+                  "maxLength": 220,
                   "minLength": 1,
                   "type": "string"
                 }
@@ -5248,12 +5248,12 @@
                   "type": "number"
                 },
                 "instrument": {
-                  "maxLength": 80,
+                  "maxLength": 240,
                   "minLength": 1,
                   "type": "string"
                 },
                 "isin": {
-                  "maxLength": 12,
+                  "maxLength": 172,
                   "minLength": 1,
                   "type": "string"
                 },
@@ -5271,7 +5271,7 @@
                 },
                 "reference": {
                   "description": "Unique ID of the payment",
-                  "maxLength": 80,
+                  "maxLength": 240,
                   "minLength": 1,
                   "type": "string"
                 },
@@ -5297,7 +5297,7 @@
             "description": "Only when the owner confirmed it: lists of references that look like one payment (possible_duplicate) but are different payments",
             "items": {
               "items": {
-                "maxLength": 80,
+                "maxLength": 240,
                 "minLength": 1,
                 "type": "string"
               },

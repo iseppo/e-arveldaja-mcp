@@ -34,7 +34,10 @@ import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { isStrictDate, validateOptionalStrictDateRange } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
 
-const text = (max: number) => z.string().min(1).max(max).transform(normalizeText).refine(value => value !== "", "must not be blank");
+/** Room for the sandbox wrapper of sandboxExternalText: a value this tool returned can be passed back unchanged. */
+const WRAPPER_CHARS = 160;
+const text = (max: number) => z.string().min(1).max(max + WRAPPER_CHARS).transform(normalizeText)
+  .refine(value => value !== "", "must not be blank").refine(value => value.length <= max, `must be at most ${max} characters`);
 const strictDate = z.string().refine(isStrictDate, "must be a real date, YYYY-MM-DD");
 const currency = z.string().regex(/^[A-Za-z]{3}$/).transform(value => value.toUpperCase());
 const amount = z.number().finite().nonnegative().refine(value => Math.abs(value * 100 - Math.round(value * 100)) < 1e-6, "at most two decimals");
@@ -297,8 +300,8 @@ export function registerForeignTaxCreditTool(server: McpServer, runtimeSafetyCon
         return toolError({ error: "applies_to is one payment's reference and another payment's ISIN. Use the references of the payments you mean.", ambiguous_selectors: ambiguous.map(show) });
       }
       // A date that cannot be read stays in, as not ready, instead of disappearing.
-      const inPeriod = all.filter(row => !isStrictDate(row.date) || ((!date_from || row.date >= date_from) && (!date_to || row.date <= date_to)));
-      const result = await computeForeignTaxCredit({ rows: inPeriod, facts: payer_facts, certificateAmounts: certificate_amounts,
+      const inPeriod = (row: ForeignIncomeRow) => !isStrictDate(row.date) || ((!date_from || row.date >= date_from) && (!date_to || row.date <= date_to));
+      const result = await computeForeignTaxCredit({ rows: all, inPeriod, facts: payer_facts, certificateAmounts: certificate_amounts,
         separatePayments: separate_payments, today: (deps.ecb?.today ?? (() => todayInTallinn()))(), ecb: deps.ecb });
 
       const { lines, notReady, zeroTaxDividends, separateReview, funds } = result;
@@ -352,8 +355,10 @@ export function registerForeignTaxCreditTool(server: McpServer, runtimeSafetyCon
           return request ? { broker_request: request } : {};
         })(),
         ...(result.certificateAmountsNotUsed.length || result.unusedInputs.length || unknownTypes.count ? { warnings: [
-          ...(result.certificateAmountsNotUsed.length ? [`certificate_amounts for ${result.certificateAmountsNotUsed.map(show).join(", ")} were not used: ` +
-            "payer_facts must first give one accepted certificate that shows each payment. The source's figures are kept."] : []),
+          ...groupBy(result.certificateAmountsNotUsed, item => item.conflicting.join(", ")).map(group =>
+            `certificate_amounts for ${group.map(item => show(item.reference)).join(", ")} were not used: ` +
+            (group[0]!.conflicting.length ? `the answers contradict each other on ${group[0]!.conflicting.join(", ")}.` : "payer_facts must first give one accepted certificate that shows each payment.") +
+            " The source's figures are kept."),
           ...(result.unusedInputs.length ? [`No payment in this period matches ${result.unusedInputs.map(show).join(", ")}; those facts or amounts were not used.`] : []),
           ...(unknownTypes.count ? [`${unknownTypes.count} statement row(s) of an unknown type were left out: ${unknownTypes.types.map(show).join(", ")}.`] : []),
         ] } : {}),

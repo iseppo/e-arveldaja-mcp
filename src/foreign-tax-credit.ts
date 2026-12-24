@@ -1,11 +1,11 @@
 import type { AccountStatementRow } from "./lightyear/csv.js";
 import { extractDistributions } from "./lightyear/distribution-extraction.js";
 import { fxReason, isCashEquivalentTicker, moneyToSafeCents, normalizedCurrency } from "./lightyear/fx.js";
-import { usdCentsToEurCents } from "./lightyear/usd-pool.js";
 import { foreignTaxCreditRates } from "./estonian-tax-rules-foreign-credit.js";
 import { desandboxText } from "./external-text-renderer.js";
 import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "./fx/ecb-rates.js";
 import { isRateDayFor } from "./fx/target-days.js";
+import { isValidIsin } from "./isin.js";
 import { roundMoney, roundMoneyExact } from "./money.js";
 import { isStrictDate } from "./strict-date.js";
 
@@ -114,8 +114,8 @@ export interface ForeignTaxCreditResult {
   zeroTaxInterest: number;
   /** Certificate amounts that themselves show no tax. */
   zeroTaxConfirmed: number;
-  /** References whose certificate_amounts were left out, because the certificate is not (yet) accepted proof. */
-  certificateAmountsNotUsed: string[];
+  /** certificate_amounts left out: payer_facts contradict each other (`conflicting`), or give no accepted certificate yet. */
+  certificateAmountsNotUsed: Array<{ reference: string; conflicting: string[] }>;
   unusedInputs: string[];
 }
 
@@ -145,17 +145,18 @@ export function foreignIncomeFromLightyear(rows: readonly AccountStatementRow[])
 export const selects = (key: string, row: ForeignIncomeRow): boolean =>
   key === row.reference || (row.isin !== "" && normalizeIsin(key) === row.isin);
 
+/** Fields with contradictory answers are left out of `facts`, so nothing depends on the order of the entries. */
 function mergeFacts(entries: readonly PayerFacts[]): { facts: PayerFacts; conflicting: string[] } {
-  const facts: Record<string, unknown> = {};
+  const facts = new Map<string, unknown>();
   const conflicting = new Set<string>();
   for (const entry of entries) {
     for (const [key, value] of Object.entries(entry)) {
       if (value === undefined) continue;
-      if (key in facts && JSON.stringify(facts[key]) !== JSON.stringify(value)) conflicting.add(key);
-      else facts[key] = value;
+      if (facts.has(key) && JSON.stringify(facts.get(key)) !== JSON.stringify(value)) conflicting.add(key);
+      facts.set(key, value);
     }
   }
-  return { facts, conflicting: [...conflicting] };
+  return { facts: Object.fromEntries([...facts].filter(([key]) => !conflicting.has(key))), conflicting: [...conflicting].sort() };
 }
 
 /** One check for the figures really used, whichever source they come from. */
@@ -183,9 +184,8 @@ function valueRow(row: ForeignIncomeRow, outcomes: FrozenFxOutcomes): RowValue {
   if (!outcome.ok) return failed(fxReason(outcome.code).message);
   const { rate, rate_date } = outcome.rate;
   if (!isRateDayFor(rate_date, row.date)) return failed("The ECB data has no rate for a day on which the ECB normally publishes one. Try again later.");
-  const [gross, withheld] = [row.gross, row.withheld].map(amount => usdCentsToEurCents(moneyToSafeCents(amount)!, rate));
-  if (gross == null || withheld == null) return failed(fxReason("ecb_response_invalid").message);
-  return { gross_eur: gross / 100, withheld_eur: withheld / 100, ecb: { rate, rate_date } };
+  // The amounts as given, also with more than two decimals: rounded once, after the conversion.
+  return { gross_eur: roundMoneyExact([row.gross], [rate]), withheld_eur: roundMoneyExact([row.withheld], [rate]), ecb: { rate, rate_date } };
 }
 
 function certificateNeeds({ certificate }: PayerFacts): Need[] {
@@ -196,26 +196,33 @@ function certificateNeeds({ certificate }: PayerFacts): Need[] {
   ];
 }
 
-function neededFacts(row: ForeignIncomeRow, facts: PayerFacts): Need[] {
+/** Facts nobody has given. A contradictory one is asked once, as conflicting_facts. */
+function neededFacts(row: ForeignIncomeRow, facts: PayerFacts, conflicting: readonly string[]): Need[] {
+  const missing = (key: keyof PayerFacts, need: Need) => facts[key] === undefined && !conflicting.includes(key) ? [need] : [];
   return [
-    ...(facts.payer_country === undefined ? ["payer_country" as const] : []),
-    ...(facts.payer_name === undefined ? ["payer_name" as const] : []),
-    ...(facts.payer_registry_code === undefined ? ["payer_registry_code" as const] : []),
-    ...(row.kind === "dividend" && facts.is_fund === undefined && /^(?:IE|LU)/.test(row.isin) ? ["fund_or_company" as const] : []),
-    ...(row.kind === "dividend" && facts.holding_at_least_10_percent === undefined ? ["holding" as const] : []),
-    ...(facts.max_rate_percent === undefined ? ["max_rate" as const] : []),
-    ...certificateNeeds(facts),
+    ...missing("payer_country", "payer_country"),
+    ...missing("payer_name", "payer_name"),
+    ...missing("payer_registry_code", "payer_registry_code"),
+    ...(row.kind === "dividend" && /^(?:IE|LU)/.test(row.isin) ? missing("is_fund", "fund_or_company") : []),
+    ...(row.kind === "dividend" ? missing("holding_at_least_10_percent", "holding") : []),
+    ...missing("max_rate_percent", "max_rate"),
+    ...(conflicting.includes("certificate") ? [] : certificateNeeds(facts)),
   ];
 }
 
+/** Judged in cents of the currency paid, so rounding alone never looks like too much tax. */
+const withheldAbove = (row: ForeignIncomeRow, maxRate: number): boolean =>
+  roundMoney(row.withheld) > roundMoneyExact([row.gross, maxRate], [100]);
+
 /** Papers to get for one payment. `rate` hints never change an amount. */
-function documentsFor(row: ForeignIncomeRow, facts: PayerFacts, needs: readonly Need[]): DocumentCode[] {
+function documentsFor(row: ForeignIncomeRow, facts: PayerFacts, needs: readonly Need[], conflicting: readonly string[]): DocumentCode[] {
+  const certificate: DocumentCode[] = needs.some(need => need.startsWith("certificate")) ? ["certificate"] : [];
+  // Which form applies depends on the country and the rate: no advice while either is contradictory.
+  if (conflicting.includes("payer_country") || conflicting.includes("max_rate_percent")) return certificate;
   const share = row.gross > 0 ? row.withheld / row.gross : 0;
-  const aboveMaximum = facts.max_rate_percent !== undefined
-    ? row.withheld > roundMoneyExact([row.gross, facts.max_rate_percent], [100])
-    : share > 0.16;
+  const aboveMaximum = facts.max_rate_percent !== undefined ? withheldAbove(row, facts.max_rate_percent) : share > 0.16;
   return [
-    ...(needs.some(need => need.startsWith("certificate")) ? ["certificate" as const] : []),
+    ...certificate,
     ...(row.kind === "dividend" && facts.payer_country === "US" && share >= 0.29 && share <= 0.31 ? ["w8ben_e" as const] : []),
     ...(facts.payer_country !== "US" && aboveMaximum ? ["tm3" as const] : []),
   ];
@@ -227,9 +234,7 @@ function creditOf(row: ValuedRow, maxRate: number): Pick<CreditLine, "creditable
   const mandatory = Math.min(withheld, roundMoneyExact([gross, maxRate], [100]));
   const creditable = foreignTaxCreditRates(row.date).map(rate => Math.min(mandatory, roundMoneyExact([gross, rate], [100])));
   if (creditable.some(amount => amount !== creditable[0])) return null;
-  // Judged in the currency paid, so conversion rounding alone never looks like an overpayment abroad.
-  const overpaid = row.withheld > roundMoneyExact([row.gross, maxRate], [100]);
-  const reclaim = overpaid ? roundMoney(withheld - mandatory) : 0;
+  const reclaim = withheldAbove(row, maxRate) ? roundMoney(withheld - mandatory) : 0;
   return {
     creditable_eur: creditable[0]!,
     reclaim_abroad_eur: reclaim,
@@ -239,15 +244,19 @@ function creditOf(row: ValuedRow, maxRate: number): Pick<CreditLine, "creditable
 
 interface Candidate { original: ForeignIncomeRow; row: ForeignIncomeRow }
 
+const inCents = (amount: number): number => moneyToSafeCents(amount) ?? amount;
+
 /**
- * Pairs with the same day, currency and amounts and no differing ISINs, unless
- * the owner said they are separate payments. The source figures count as well
- * as certificate figures: a certificate given for one copy must not hide the other.
+ * Pairs with the same day, currency and amounts in cents, whatever their kind,
+ * unless the owner said they are separate payments. The source figures count as
+ * well as certificate figures: a certificate given for one copy must not hide
+ * the other. Only two different valid ISINs prove two payments; a mistyped one
+ * proves nothing.
  */
 function possibleDuplicates(candidates: readonly Candidate[], separate: readonly (readonly string[])[]): Map<string, string[]> {
   const groups = new Map<string, ForeignIncomeRow[]>();
   for (const { original, row } of candidates) {
-    for (const key of new Set([original, row].map(item => [item.date, item.currency, item.gross, item.withheld].join("|")))) {
+    for (const key of new Set([original, row].map(item => [item.date, item.currency, inCents(item.gross), inCents(item.withheld)].join("|")))) {
       groups.set(key, [...(groups.get(key) ?? []), original]);
     }
   }
@@ -255,7 +264,7 @@ function possibleDuplicates(candidates: readonly Candidate[], separate: readonly
   for (const group of groups.values()) {
     for (const a of group) {
       for (const b of group) {
-        if (a === b || (a.isin && b.isin && a.isin !== b.isin)) continue;
+        if (a === b || (a.isin !== b.isin && isValidIsin(a.isin) && isValidIsin(b.isin))) continue;
         if (separate.some(list => list.includes(a.reference) && list.includes(b.reference))) continue;
         found.set(a.reference, (found.get(a.reference) ?? new Set()).add(b.reference));
       }
@@ -265,7 +274,9 @@ function possibleDuplicates(candidates: readonly Candidate[], separate: readonly
 }
 
 export async function computeForeignTaxCredit(params: {
+  /** The complete input: what one payment shows about its security counts for the others, also outside the period. */
   rows: readonly ForeignIncomeRow[];
+  inPeriod: (row: ForeignIncomeRow) => boolean;
   facts: ReadonlyArray<PayerFacts & { applies_to: readonly string[] }>;
   certificateAmounts: readonly CertificateAmounts[];
   /** Lists of references the owner confirmed as different payments. */
@@ -274,7 +285,8 @@ export async function computeForeignTaxCredit(params: {
   today: string;
   ecb?: EcbRateDeps;
 }): Promise<ForeignTaxCreditResult> {
-  const { rows, facts: factEntries, certificateAmounts, separatePayments, today } = params;
+  const { facts: factEntries, certificateAmounts, separatePayments, today } = params;
+  const rows = params.rows.filter(params.inPeriod);
   const result: ForeignTaxCreditResult = {
     lines: [], notReady: [], zeroTaxDividends: [], separateReview: [], funds: [], zeroTaxInterest: 0, zeroTaxConfirmed: 0,
     certificateAmountsNotUsed: [], unusedInputs: [],
@@ -285,17 +297,30 @@ export async function computeForeignTaxCredit(params: {
     ...[...certificateAmounts.map(entry => entry.reference), ...separatePayments.flat()].filter(reference => !references.has(reference)),
   ])];
 
-  const isFund = (row: ForeignIncomeRow) => row.kind === "fund_distribution" || isCashEquivalentTicker(row.instrument.toUpperCase());
-  const fundIsins = new Set(rows.filter(isFund).map(row => row.isin).filter(Boolean));
+  const factsFor = (row: ForeignIncomeRow) => factEntries.filter(entry => entry.applies_to.some(key => selects(key, row)));
+  const fundEvidence = (row: ForeignIncomeRow) => {
+    const answers = factsFor(row).map(entry => entry.is_fund);
+    return {
+      fund: row.kind === "fund_distribution" || isCashEquivalentTicker(row.instrument.toUpperCase()) || answers.includes(true),
+      company: answers.includes(false),
+    };
+  };
+  const byIsin = new Map<string, { fund: boolean; company: boolean }>();
+  for (const row of params.rows) {
+    if (row.isin === "") continue;
+    const own = fundEvidence(row);
+    const known = byIsin.get(row.isin);
+    byIsin.set(row.isin, { fund: own.fund || known?.fund === true, company: own.company || known?.company === true });
+  }
 
   const candidates: Candidate[] = [];
   const pending: Array<Candidate & { facts: PayerFacts; conflicting: string[]; certified: boolean; problem?: string }> = [];
   for (const original of rows) {
-    const { facts, conflicting } = mergeFacts(factEntries
-      .filter(entry => entry.applies_to.some(key => selects(key, original)))
-      .map(({ applies_to: _keys, ...entry }) => entry));
-    const knownFund = isFund(original) || fundIsins.has(original.isin);
-    if (knownFund && facts.is_fund === false && !conflicting.includes("is_fund")) conflicting.push("is_fund");
+    // Whether the payer is a fund is a fact about the security; the other facts belong to the payment.
+    const { facts: merged, conflicting } = mergeFacts(factsFor(original).map(({ applies_to: _keys, is_fund: _isFund, ...entry }) => entry));
+    const evidence = byIsin.get(original.isin) ?? fundEvidence(original);
+    if (evidence.fund && evidence.company) conflicting.push("is_fund");
+    const facts: PayerFacts = { ...merged, ...(evidence.fund === evidence.company ? {} : { is_fund: evidence.fund }) };
     const unambiguous = conflicting.length === 0;
 
     const amounts = certificateAmounts.find(entry => entry.reference === original.reference);
@@ -305,16 +330,18 @@ export async function computeForeignTaxCredit(params: {
       ? { ...withoutConflict, gross: amounts.gross, withheld: amounts.withheld_tax, currency: normalizedCurrency(amounts.currency ?? original.currency) }
       : original;
     const problem = sourceProblem(row);
-    if (row.withheld !== 0 || row.kind !== "interest") candidates.push({ original, row });
+    candidates.push({ original, row });
 
-    if (!conflicting.includes("is_fund") && (knownFund || facts.is_fund === true)) { result.funds.push(original); continue; }
+    if (facts.is_fund === true) { result.funds.push(original); continue; }
     if (unambiguous && facts.payer_country === "EE") { result.separateReview.push({ ...original, reason: "estonian_payer" }); continue; }
     if (unambiguous && original.kind === "dividend" && facts.holding_at_least_10_percent === true) {
       result.separateReview.push({ ...original, reason: "holding_at_least_10_percent" });
       continue;
     }
-    if (amounts !== undefined && !certified) result.certificateAmountsNotUsed.push(original.reference);
-    if (row.withheld === 0 && problem === undefined) {
+    const unusedAmounts = amounts !== undefined && !certified;
+    if (unusedAmounts) result.certificateAmountsNotUsed.push({ reference: original.reference, conflicting });
+    // With contradictory facts or an unused certificate the payment stays in review, so that the reason is visible.
+    if (inCents(row.withheld) === 0 && problem === undefined && unambiguous && !unusedAmounts) {
       if (certified) result.zeroTaxConfirmed++;
       else if (row.kind === "interest") result.zeroTaxInterest++;
       else result.zeroTaxDividends.push({ ...row, facts, gross_eur: null, withheld_eur: null, needs: [], documents: ["certificate"] });
@@ -347,11 +374,11 @@ export async function computeForeignTaxCredit(params: {
       ...(rateProblem !== undefined ? ["ecb_rate" as const] : []),
       ...(duplicates.has(row.reference) ? ["possible_duplicate" as const] : []),
       ...(conflicting.length ? ["conflicting_facts" as const] : []),
-      ...neededFacts(row, facts),
+      ...neededFacts(row, facts, conflicting),
     ];
     const credit = needs.length === 0 ? creditOf(valued, facts.max_rate_percent!) : null;
     if (needs.length === 0 && credit === null) needs.push("estonian_rate");
-    const documents = documentsFor(row, facts, needs);
+    const documents = documentsFor(row, facts, needs, conflicting);
     if (credit === null) {
       result.notReady.push({ ...valued, facts, needs, documents, ...(conflicting.length ? { conflicting } : {}), ...(problem !== undefined ? { problem } : {}) });
     } else result.lines.push({ ...valued, gross_eur: valued.gross_eur!, withheld_eur: valued.withheld_eur!, facts, ...credit, documents });

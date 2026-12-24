@@ -1,6 +1,7 @@
 import { parseCSV } from "../csv.js";
 import { todayInTallinn } from "../local-date.js";
 import { isStrictDate } from "../strict-date.js";
+import { isRateDayFor } from "./target-days.js";
 
 /**
  * ECB euro foreign-exchange reference rates (Lightyear FX, plan WP-C C1).
@@ -220,7 +221,9 @@ function rememberFinal(cache: Map<string, CachedResolution>, key: string, record
  * The ECB reference rate for `date`. An observation is cached (as final) only
  * when the same response also holds a later day's observation: the ECB may
  * correct a rate until the next business day's rate is published, so a
- * provisional rate is refetched on the next resolve.
+ * provisional rate is refetched on the next resolve. An earlier day's rate is
+ * final only over weekends and TARGET closing days: on a publication day the
+ * day's own rate is missing from the answer and may still appear.
  */
 export async function resolveEcbRate(currency: string, date: string, deps: EcbRateDeps = {}): Promise<FxOutcome> {
   return (await resolveEcbRateTracked(currency, date, deps, false)).outcome;
@@ -248,7 +251,7 @@ async function resolveEcbRateTracked(
   const cache = deps.cache ?? moduleCache;
   const key = fxOutcomeKey(normalized, date);
   const hit = cache.get(key);
-  if (hit) return outcome({ ok: true, rate: hit.record });
+  if (hit && isRateDayFor(hit.record.rate_date, date)) return outcome({ ok: true, rate: hit.record });
   if (unreachable) return outcome({ ok: false, code: "ecb_rate_unavailable" }, true);
 
   const start = addDays(date, -ECB_LOOKBACK_DAYS);
@@ -270,7 +273,9 @@ async function resolveEcbRateTracked(
     fetched_at: (deps.now ?? (() => new Date()))().toISOString(),
     url: fetched.url,
   };
-  if (fetched.observations.some(observation => observation.date > selected.date)) rememberFinal(cache, key, record);
+  if (isRateDayFor(selected.date, date) && fetched.observations.some(observation => observation.date > selected.date)) {
+    rememberFinal(cache, key, record);
+  }
   return outcome({ ok: true, rate: record });
 }
 

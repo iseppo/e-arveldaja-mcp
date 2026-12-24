@@ -6,7 +6,8 @@ import { resolveFileInput } from "../file-validation.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { rateFetch } from "../__fixtures__/lightyear-pool-harness.js";
-import { desandboxAllStrings } from "../external-text-renderer.js";
+import { desandboxAllStrings, sandboxExternalText } from "../external-text-renderer.js";
+import type { EcbRateDeps } from "../fx/ecb-rates.js";
 import { registerForeignTaxCreditTool } from "./foreign-tax-credit.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -47,14 +48,14 @@ interface Payload {
 
 let fetch = rateFetch("1.25", { "2026-03-10": "1.10" });
 
-async function run(args: Record<string, unknown>, rows?: Row[], extra?: string[]) {
+async function run(args: Record<string, unknown>, rows?: Row[], extra?: string[], cache: NonNullable<EcbRateDeps["cache"]> = new Map()) {
   if (rows) {
     vi.mocked(resolveFileInput).mockResolvedValue({ path: PATH });
     vi.mocked(readFileCapped).mockResolvedValue(Buffer.from(csv(rows, extra)));
   }
   const server = { registerTool: vi.fn() };
   registerForeignTaxCreditTool(server as never, createTestRuntimeSafetyContext(), {
-    ecb: { fetch, today: () => "2026-10-31", now: () => new Date("2026-10-31T08:00:00Z"), cache: new Map() },
+    ecb: { fetch, today: () => "2026-10-31", now: () => new Date("2026-10-31T08:00:00Z"), cache },
   });
   const [, config, handler] = server.registerTool.mock.calls[0] as [string, { inputSchema: z.ZodRawShape }, (a: unknown) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>];
   const parsed = z.object(config.inputSchema).strict().parse({ ...(rows ? { file_path: PATH } : {}), ...args });
@@ -330,7 +331,7 @@ describe("check_foreign_tax_credit: independent review findings", () => {
   });
 
   it("7: holds a duplicate pair despite an unrelated payment, until the owner says they are separate", async () => {
-    const rows = [payment("P1", { isin: "US0000000001" }), payment("P2", { isin: "US0000000001" }), payment("P3", { isin: "US0000000009" })];
+    const rows = [payment("P1", { isin: "US0000000002" }), payment("P2", { isin: "US0000000002" }), payment("P3", { isin: "US0000000010" })];
     const input = { rows, payer_facts: [facts(["P1", "P2", "P3"])] };
     const { data } = await run(input);
     expect(allLines(data).map(line => line.reference)).toEqual(["P3"]);
@@ -415,5 +416,132 @@ describe("check_foreign_tax_credit: independent review findings", () => {
     const source = readFileSync(new URL("../../workflows/lightyear-booking.md", import.meta.url), "utf8");
     const shared = source.replace(/<!-- E_ARVELDAJA_FEATURE_START:foreign-tax-credit -->[\s\S]*?<!-- E_ARVELDAJA_FEATURE_END:foreign-tax-credit -->/, "");
     expect(shared).toContain("Check ownership, treaty limits, proof from the withholding agent or tax authority and prior use.");
+  });
+});
+
+describe("check_foreign_tax_credit: second review findings", () => {
+  beforeEach(() => { vi.clearAllMocks(); fetch = rateFetch("1.25", { "2026-03-10": "1.10" }); });
+  const references = (data: Payload) => allLines(data).map(line => line.reference);
+  const pendingNeeds = (data: Payload) => (data.not_ready ?? []).map(group => group.needs);
+
+  it("1: only two valid ISINs prove two different payments", async () => {
+    const pair = (a: string, b: string) => run({ rows: [payment("A", { isin: a }), payment("B", { isin: b })], payer_facts: [facts(["A", "B"])] });
+    // A missing digit, a wrong check digit and a wrong shape are typing errors, not another security.
+    for (const typo of ["US037833100", "US0378331006", "378331005"]) {
+      expect(references((await pair("US0378331005", typo)).data), typo).toEqual([]);
+      expect(references((await pair(typo, "US0378331005")).data), typo).toEqual([]);
+    }
+    expect(references((await pair("US0378331005", "US0000000010")).data)).toEqual(["A", "B"]);
+  });
+
+  it("2: holds the other copy of an interest payment whose certificate shows no tax", async () => {
+    const rows = [payment("A", { kind: "interest" }), payment("B", { kind: "interest" })];
+    for (const reference of ["A", "B"]) {
+      const { data } = await run({ rows, payer_facts: [facts(["A", "B"])], certificate_amounts: [{ reference, gross: 85, withheld_tax: 0 }] });
+      expect(data.summary).toMatchObject({ certificate_shows_no_tax: 1, ready: 0, creditable_eur: 0 });
+      expect(pendingNeeds(data)).toEqual([["possible_duplicate"]]);
+    }
+    // The tax may also appear only in the certificate.
+    const zero = [payment("A", { kind: "interest", gross: 85, withheld_tax: 0 }), payment("B", { kind: "interest" })];
+    const added = await run({ rows: zero, payer_facts: [facts(["A", "B"])], certificate_amounts: [{ reference: "A", gross: 100, withheld_tax: 15 }] });
+    expect(added.data.summary.ready).toBe(0);
+  });
+
+  it("2: compares payments of different kinds too", async () => {
+    const { data } = await run({ rows: [payment("A"), payment("B", { kind: "interest" })], payer_facts: [facts(["A", "B"])] });
+    expect(data.summary.ready).toBe(0);
+  });
+
+  it("3: reads fund evidence from the whole input, whatever the period and the order", async () => {
+    const march = payment("A", { isin: "US0000000028" });
+    const april = payment("B", { isin: "US0000000028", received_on: "2026-04-10" });
+    for (const rows of [[{ ...march, kind: "fund_distribution" }, april], [april, { ...march, kind: "fund_distribution" }]]) {
+      expect((await run({ rows, payer_facts: [facts(["B"])], date_from: "2026-04-01" })).data.summary).toMatchObject({ ready: 0, fund_distributions: 1 });
+    }
+    // The owner's answer for one payment is about the security.
+    for (const rows of [[march, april], [april, march]]) {
+      const owner = { rows, payer_facts: [facts(["A"], { is_fund: true }), facts(["B"])] };
+      expect((await run(owner)).data.summary).toMatchObject({ ready: 0, fund_distributions: 2 });
+      expect((await run({ ...owner, date_from: "2026-04-01" })).data.summary).toMatchObject({ ready: 0, fund_distributions: 1 });
+      const contradictory = await run({ rows, payer_facts: [facts(["A"], { is_fund: true }), facts(["B"], { is_fund: false })], date_from: "2026-04-01" });
+      expect(contradictory.data.not_ready![0]).toMatchObject({ needs: ["conflicting_facts"], conflicting: ["is_fund"] });
+    }
+  });
+
+  it("4: a refused ECB rate is asked again and does not stay in the shared cache", async () => {
+    const cache: NonNullable<EcbRateDeps["cache"]> = new Map();
+    const complete = rateFetch("1.25");
+    fetch = vi.fn(async (url: string, init: { signal: AbortSignal }) => {
+      const response = await complete(url, init);
+      const body = (await response.text()).split("\n").filter((line: string) => !line.includes("2026-03-11")).join("\n");
+      return { ...response, text: async () => body };
+    }) as unknown as typeof fetch;
+    const input = { rows: [payment("R", { currency: "USD", received_on: "2026-03-11" })], payer_facts: [facts(["R"])] };
+    expect(pendingNeeds((await run(input, undefined, undefined, cache)).data)).toEqual([["ecb_rate"]]);
+    expect(cache.size).toBe(0);
+    fetch = complete;
+    expect(allLines((await run(input, undefined, undefined, cache)).data)[0]!.paid.rate_date).toBe("2026-03-11");
+  });
+
+  it("5: converts the original decimals and rounds once", async () => {
+    const line = async (gross: string, net: string, tax: string) => {
+      const row: Row = ["10/03/2026", "DD-1", "EXCO", "US0378331005", "Dividend", "USD", gross, net, tax];
+      return allLines((await run({ payer_facts: [facts(["DD-1"])] }, [row])).data)[0];
+    };
+    expect(await line("110", "94.994", "15.006")).toMatchObject({ "7130_gross_eur": 100, "7140_withheld_eur": 13.64, "7150_creditable_eur": 13.64 });
+    expect(await line("100.062", "85.052", "15.01")).toMatchObject({ "7130_gross_eur": 90.97, "7140_withheld_eur": 13.65, "7150_creditable_eur": 13.65 });
+    // 16.504 is 15% of 110 to the cent: nothing to reclaim abroad.
+    const rounded = await line("110", "93.496", "16.504");
+    expect(rounded!.reclaim_abroad_eur).toBeUndefined();
+    expect(rounded!.documents).toBeUndefined();
+  });
+
+  it("5: recognises a copy that differs only below the cent", async () => {
+    const { data } = await run({ rows: [payment("B", { currency: "USD", gross: 100.06, withheld_tax: 15.01 })], payer_facts: [facts(["DD-1", "B"])] },
+      [["10/03/2026", "DD-1", "EXCO", "US0378331005", "Dividend", "USD", "100.062", "85.052", "15.01"]]);
+    expect(data.summary.ready).toBe(0);
+    expect(data.not_ready!.every(group => group.needs.includes("possible_duplicate"))).toBe(true);
+  });
+
+  it("6: gives no country advice from contradictory facts, in either order", async () => {
+    const outcome = async (field: string, values: unknown[]) => {
+      const { data } = await run({ rows: [payment("R", { withheld_tax: 30 })],
+        payer_facts: [facts(["R"], { [field]: values[0] }), { applies_to: ["R"], [field]: values[1] }] });
+      return data.not_ready![0]!;
+    };
+    for (const [field, a, b] of [["payer_country", "US", "DK"], ["max_rate_percent", 15, 30]] as const) {
+      const [first, second] = [await outcome(field, [a, b]), await outcome(field, [b, a])];
+      expect(first).toMatchObject({ needs: ["conflicting_facts"], conflicting: [field] });
+      expect(first.documents).toBeUndefined();
+      expect(first.known).not.toHaveProperty(field);
+      expect(second).toEqual(first);
+    }
+  });
+
+  it("7: shows why a certificate for a payment without visible tax was not used", async () => {
+    for (const kind of ["dividend", "interest"]) {
+      const rows = [payment("R", { kind, gross: 85, withheld_tax: 0 })];
+      const certificate_amounts = [{ reference: "R", gross: 100, withheld_tax: 15 }];
+      const conflict = await run({ rows, certificate_amounts, payer_facts: [facts(["R"]), { applies_to: ["R"], payer_country: "DK" }] });
+      expect(conflict.data.not_ready![0]).toMatchObject({ needs: ["conflicting_facts"], conflicting: ["payer_country"], payments: [{ gross: 85, withheld: 0 }] });
+      expect(conflict.data.warnings!.join(" ")).toContain("payer_country");
+      expect(conflict.data.warnings!.join(" ")).not.toContain("accepted certificate");
+      const yearly = await run({ rows, certificate_amounts, payer_facts: [facts(["R"], { certificate: { issuer: "bank", confirms_each_payment: false } })] });
+      expect(pendingNeeds(yearly.data)).toEqual([["certificate_per_payment"]]);
+      expect(yearly.data.warnings!.join(" ")).toContain("accepted certificate");
+    }
+  });
+
+  it("8: takes back every wrapped value it returned, and still limits the text itself", async () => {
+    const wrapped = (value: string) => sandboxExternalText(value);
+    const long = "Payment reference ".padEnd(80, "x");
+    const { data } = await run({
+      rows: [payment(wrapped(long), { instrument: wrapped("Example Instrument"), isin: wrapped("US0378331005") })],
+      payer_facts: [facts([wrapped(long)], { payer_name: wrapped("Example Payer Inc"), payer_registry_code: wrapped("X-1000") })],
+      certificate_amounts: [{ reference: wrapped(long), gross: 110, withheld_tax: 16 }],
+    });
+    expect(allLines(data)[0]).toMatchObject({ reference: long, isin: "US0378331005", "7130_gross_eur": 110 });
+    await expect(run({ rows: [payment(`${long}y`)] })).rejects.toThrow();
+    await expect(run({ rows: [payment(wrapped(`${long}y`))] })).rejects.toThrow();
   });
 });
