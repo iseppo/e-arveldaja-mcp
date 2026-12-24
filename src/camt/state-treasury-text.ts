@@ -22,6 +22,12 @@ export function withoutStateTreasuryToken(text: string | undefined): string | un
   return text !== undefined && TOKEN_RE.test(text) ? text.replace(TOKEN_RE, "") || undefined : undefined;
 }
 
+/** The whole text without only the digits of its RKID token, or undefined when it has none. */
+export function withoutStateTreasuryDigits(text: string | undefined): string | undefined {
+  const rest = withoutStateTreasuryToken(text);
+  return rest === undefined ? undefined : MARK + rest;
+}
+
 /** [name, tail] of a text that ends with a complete date; the tail starts at the first word with a digit. */
 function nameAndTail(rest: string | undefined): [string, string] | undefined {
   const at = rest?.search(/\S*\d/) ?? -1;

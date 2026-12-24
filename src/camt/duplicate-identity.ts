@@ -6,7 +6,7 @@ import { isProjectTransaction } from "../transaction-status.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { buildCamtDescriptionWithMetadataV1, renderCamtDescriptionV1 } from "./marker-render-v1.js";
-import { completeStateTreasuryText, earlierStateTreasuryTrims, withoutStateTreasuryToken } from "./state-treasury-text.js";
+import { completeStateTreasuryText, earlierStateTreasuryTrims, withoutStateTreasuryDigits, withoutStateTreasuryToken } from "./state-treasury-text.js";
 import type {
   CamtPossibleDuplicateMatch,
   CamtRenderEntry,
@@ -282,7 +282,9 @@ function hardCutCamtDescription(text: string, budget: number): string {
  * invoice number and date stay whole (completeStateTreasuryText).
  */
 export function trimCamtDescriptionToBudget(text: string, budget: number): string {
-  return completeStateTreasuryText(text, budget) ?? trimWhateverText(withoutStateTreasuryToken(text) ?? text, budget);
+  const rest = withoutStateTreasuryToken(text);
+  // Cut at the limit, not at a text part, so that the length shows that the end is gone (storedTextEnd).
+  return completeStateTreasuryText(text, budget) ?? (rest === undefined ? trimWhateverText(text, budget) : hardCutCamtDescription(rest, budget));
 }
 
 /** The same trim for any text, as releases up to 0.61.0 did it for a state treasury text too. */
@@ -315,7 +317,15 @@ export function renderCamtDescriptionDetailed(
   entry: CamtRenderEntry,
   options: { readonly omitCounterpartyIban?: boolean } = {},
 ): CamtDescriptionRendering {
-  return renderCamtDescriptionWithCut(description, entry, options, trimCamtDescriptionToBudget);
+  const rendering = renderCamtDescriptionWithCut(description, entry, options, trimCamtDescriptionToBudget);
+  const cleanDescription = markerSafeDescription(description);
+  const withoutDigits = withoutStateTreasuryDigits(cleanDescription);
+  if (withoutDigits === undefined || rendering.truncated || storedTextEnd(rendering.description) === "kept" ||
+      (rendering.description?.length ?? 0) < TRANSACTION_DESCRIPTION_MAX_LENGTH - 1) return rendering;
+  // A whole state treasury text that just fits looks like one that 0.61.0 cut there. Without its digits it is known to be
+  // whole. `t=` and `instr=` go only beside a full text.
+  const evidenceless = { ...entry, settlement_time: undefined, instruction_id: undefined };
+  return withTruncationReport(renderCamtDescriptionWithCut(withoutDigits, evidenceless, {}, trimCamtDescriptionToBudget).description, cleanDescription);
 }
 
 /**
@@ -405,6 +415,30 @@ function renderCamtDescriptionWithCut(
   const budget = TRANSACTION_DESCRIPTION_MAX_LENGTH - markerLength - 1;
   const storedText = budget > 0 && cleanDescription ? cut(cleanDescription, budget) || undefined : undefined;
   return withTruncationReport(renderCamtMarkerForm(entry, shortest, storedText, undefined, withoutTime), cleanDescription);
+}
+
+/**
+ * Whether the marker shows that the stored text kept or lost the end of the
+ * statement text: a full text takes the first form that fits, a cut one always
+ * the shortest, without `t=`, `r=p`, `x=i` or `instr=`. "unknown" leaves only
+ * the length: a cut fills the description to its cap (a space may be trimmed).
+ * Dropped ` | ` parts can leave it up to 10 characters below that unnoticed.
+ */
+export function storedTextEnd(description: string | null | undefined): "kept" | "lost" | "unknown" {
+  const metadata = extractCamtDescriptionMetadata(description);
+  if (metadata.time !== undefined || metadata.paymentReference || metadata.iban_omitted) return "kept";
+  const marker = camtMarkerLine(description, CAMT_LINE_EXACT_DECODED)?.marker;
+  // V1 markers (`sig=`) were cut in any form and carried `instr=` beside a cut text too.
+  if (!description || !marker || !/ s=/.test(marker) || !metadata.source_direction || !metadata.bank_ref_number) return "unknown";
+  if (metadata.instruction_id !== undefined) return "kept";
+  const entry = { direction: metadata.source_direction, counterparty_iban: metadata.bank_account_no } as CamtRenderEntry;
+  const lengths = camtMarkerForms(entry, metadata.bank_ref_number).complete
+    .map((form) => camtMarkerFormLength(form, entry, undefined, { source: metadata.source, leg: metadata.leg }));
+  const own = lengths.indexOf(marker.length);
+  if (own < 0) return "unknown";
+  if (lengths.some((length) => length < marker.length)) return "kept";
+  const room = TRANSACTION_DESCRIPTION_MAX_LENGTH - description.length + marker.length;
+  return lengths.slice(0, own).some((length) => length <= room) ? "lost" : "unknown";
 }
 
 /** The full-text C3 (`x=i`) rendering of this entry, whether or not it is eligible today. */
