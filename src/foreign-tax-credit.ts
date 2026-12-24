@@ -244,19 +244,36 @@ function creditOf(row: ValuedRow, maxRate: number): Pick<CreditLine, "creditable
 
 interface Candidate { original: ForeignIncomeRow; row: ForeignIncomeRow }
 
-const inCents = (amount: number): number => moneyToSafeCents(amount) ?? amount;
+/** The amount in cents; an exact half cent may have been written either way. */
+function centsWritten(amount: number): number[] {
+  const below = Math.floor(amount * 100);
+  if (Math.abs(amount * 100 - below - 0.5) < 1e-6) return [below, below + 1];
+  return [moneyToSafeCents(amount) ?? amount];
+}
+
+/** Two neighbouring characters swapped: the check digit does not catch every such typing mistake. */
+const isSwapped = (a: string, b: string): boolean =>
+  [...a].some((_, i) => i > 0 && a.slice(0, i - 1) + a[i] + a[i - 1] + a.slice(i + 1) === b);
+
+/** Whether the ISINs prove two securities, and so two payments. */
+function differentSecurities(a: ForeignIncomeRow, b: ForeignIncomeRow): boolean {
+  if (a.isin === b.isin || !isValidIsin(a.isin) || !isValidIsin(b.isin) || isSwapped(a.isin, b.isin)) return false;
+  return a.instrument === "" || a.instrument.toUpperCase() !== b.instrument.toUpperCase();
+}
 
 /**
  * Pairs with the same day, currency and amounts in cents, whatever their kind,
  * unless the owner said they are separate payments. The source figures count as
  * well as certificate figures: a certificate given for one copy must not hide
- * the other. Only two different valid ISINs prove two payments; a mistyped one
- * proves nothing.
+ * the other. Only two different valid ISINs prove two payments; a mistyped one,
+ * or two for the same instrument, prove nothing.
  */
 function possibleDuplicates(candidates: readonly Candidate[], separate: readonly (readonly string[])[]): Map<string, string[]> {
   const groups = new Map<string, ForeignIncomeRow[]>();
   for (const { original, row } of candidates) {
-    for (const key of new Set([original, row].map(item => [item.date, item.currency, inCents(item.gross), inCents(item.withheld)].join("|")))) {
+    const keys = [original, row].flatMap(item => centsWritten(item.gross).flatMap(gross =>
+      centsWritten(item.withheld).map(withheld => [item.date, item.currency, gross, withheld].join("|"))));
+    for (const key of new Set(keys)) {
       groups.set(key, [...(groups.get(key) ?? []), original]);
     }
   }
@@ -264,7 +281,7 @@ function possibleDuplicates(candidates: readonly Candidate[], separate: readonly
   for (const group of groups.values()) {
     for (const a of group) {
       for (const b of group) {
-        if (a === b || (a.isin !== b.isin && isValidIsin(a.isin) && isValidIsin(b.isin))) continue;
+        if (a === b || differentSecurities(a, b)) continue;
         if (separate.some(list => list.includes(a.reference) && list.includes(b.reference))) continue;
         found.set(a.reference, (found.get(a.reference) ?? new Set()).add(b.reference));
       }
@@ -292,8 +309,12 @@ export async function computeForeignTaxCredit(params: {
     certificateAmountsNotUsed: [], unusedInputs: [],
   };
   const references = new Set(rows.map(row => row.reference));
+  // An is_fund answer for a payment outside the period still decides about the same security inside it.
+  const periodIsins = new Set(rows.map(row => row.isin).filter(isValidIsin));
+  const usedOutside = (entry: PayerFacts, key: string) =>
+    entry.is_fund !== undefined && params.rows.some(row => selects(key, row) && periodIsins.has(row.isin));
   result.unusedInputs = [...new Set([
-    ...factEntries.flatMap(entry => entry.applies_to).filter(key => !rows.some(row => selects(key, row))),
+    ...factEntries.flatMap(entry => entry.applies_to.filter(key => !rows.some(row => selects(key, row)) && !usedOutside(entry, key))),
     ...[...certificateAmounts.map(entry => entry.reference), ...separatePayments.flat()].filter(reference => !references.has(reference)),
   ])];
 
@@ -307,7 +328,8 @@ export async function computeForeignTaxCredit(params: {
   };
   const byIsin = new Map<string, { fund: boolean; company: boolean }>();
   for (const row of params.rows) {
-    if (row.isin === "") continue;
+    // "N/A" or an incomplete ISIN does not say that two payments are of one security.
+    if (!isValidIsin(row.isin)) continue;
     const own = fundEvidence(row);
     const known = byIsin.get(row.isin);
     byIsin.set(row.isin, { fund: own.fund || known?.fund === true, company: own.company || known?.company === true });
@@ -341,7 +363,7 @@ export async function computeForeignTaxCredit(params: {
     const unusedAmounts = amounts !== undefined && !certified;
     if (unusedAmounts) result.certificateAmountsNotUsed.push({ reference: original.reference, conflicting });
     // With contradictory facts or an unused certificate the payment stays in review, so that the reason is visible.
-    if (inCents(row.withheld) === 0 && problem === undefined && unambiguous && !unusedAmounts) {
+    if (row.withheld === 0 && problem === undefined && unambiguous && !unusedAmounts) {
       if (certified) result.zeroTaxConfirmed++;
       else if (row.kind === "interest") result.zeroTaxInterest++;
       else result.zeroTaxDividends.push({ ...row, facts, gross_eur: null, withheld_eur: null, needs: [], documents: ["certificate"] });

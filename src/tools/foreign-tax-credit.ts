@@ -153,7 +153,7 @@ function brokerRequest(rows: readonly ForeignIncomeRow[]) {
     const payments = rows.filter(row => row.source === source)
       .sort((a, b) => a.date.localeCompare(b.date))
       .map(row => [row.date, row.instrument, row.isin, row.reference].map(value => LISTABLE.test(value) ? value : "-").join("; ") +
-        `; ${/^[A-Z]{3}$/.test(row.currency) ? row.currency : "-"} ${row.gross.toFixed(2)}; tax ${row.withheld.toFixed(2)}`);
+        `; ${/^[A-Z]{3}$/.test(row.currency) ? row.currency : "-"} ${roundMoney(row.gross).toFixed(2)}; tax ${roundMoney(row.withheld).toFixed(2)}`);
     const blocks: string[] = [];
     for (let start = 0; start < payments.length; start += LIST_BLOCK_ROWS) {
       blocks.push(sandboxExternalText(payments.slice(start, start + LIST_BLOCK_ROWS).join("\n")));

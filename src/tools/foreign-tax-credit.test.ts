@@ -434,6 +434,40 @@ describe("check_foreign_tax_credit: second review findings", () => {
     expect(references((await pair("US0378331005", "US0000000010")).data)).toEqual(["A", "B"]);
   });
 
+  it("holds copies whose ISIN has two characters swapped, or that name the same instrument", async () => {
+    const pair = (a: Record<string, unknown>, b: Record<string, unknown>, extra = {}) =>
+      run({ rows: [payment("A", a), payment("B", b)], payer_facts: [facts(["A", "B"])], ...extra });
+    const swapped = [{ isin: "US00287Y1091" }, { isin: "US00287Y1901" }] as const;
+    expect(references((await pair(...swapped)).data)).toEqual([]);
+    expect(references((await pair(...swapped, { separate_payments: [["A", "B"]] })).data)).toEqual(["A", "B"]);
+    expect(references((await pair({ isin: "US0378331005", instrument: "aapl" }, { isin: "US0000000010", instrument: "AAPL" })).data)).toEqual([]);
+    // Two share classes that pay the same amount on the same day.
+    expect(references((await pair({ isin: "US02079K1079", instrument: "GOOG" }, { isin: "US02079K3059", instrument: "GOOGL" })).data)).toEqual(["A", "B"]);
+  });
+
+  it("holds a copy written with the half cent rounded either way, and keeps tax below half a cent", async () => {
+    const half: Row = ["10/03/2026", "DD-TESTHALF01", "EXUS", "US0378331005", "Dividend", "EUR", "100.065", "85.055", "15.01"];
+    for (const gross of [100.06, 100.07]) {
+      const { data } = await run({ rows: [payment("B", { gross, withheld_tax: 15.01 })], payer_facts: [facts(["DD-TESTHALF01", "B"])] }, [half]);
+      expect(data.summary.ready, String(gross)).toBe(0);
+    }
+    fetch = rateFetch("0.85", {});
+    const tiny: Row = ["10/03/2026", "DD-TESTTINY01", "EXUS", "US0378331005", "Dividend", "USD", "0.03", "0.0255", "0.0045"];
+    const { data } = await run({ payer_facts: [facts(["DD-TESTTINY01"])] }, [tiny]);
+    expect(data.not_ready).toBeUndefined();
+    expect(allLines(data)).toMatchObject([{ "7130_gross_eur": 0.04, "7140_withheld_eur": 0.01, "7150_creditable_eur": 0.01 }]);
+  });
+
+  it("shares a fund answer only between payments with the same complete ISIN, and does not call it unused", async () => {
+    const rows = (isin: string) => [payment("A", { isin, received_on: "2026-03-10" }), payment("B", { isin, received_on: "2026-04-10", gross: 200, withheld_tax: 30 })];
+    const april = (isin: string, is_fund: boolean) => run({ rows: rows(isin), date_from: "2026-04-01", payer_facts: [facts(["A"], { is_fund }), facts(["B"])] });
+    expect(references((await april("N/A", true)).data)).toEqual(["B"]);
+    expect(pendingNeeds((await april("IE", false)).data)).toEqual([["fund_or_company"]]);
+    const shared = (await april("US78462F1030", true)).data;
+    expect(shared.summary).toMatchObject({ ready: 0, fund_distributions: 1 });
+    expect(shared.warnings).toBeUndefined();
+  });
+
   it("2: holds the other copy of an interest payment whose certificate shows no tax", async () => {
     const rows = [payment("A", { kind: "interest" }), payment("B", { kind: "interest" })];
     for (const reference of ["A", "B"]) {
