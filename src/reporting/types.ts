@@ -4,7 +4,7 @@ import type { MissingDocumentsCore } from "../tools/document-audit.js";
 import type { ReceiptClientAlignmentCore } from "./receipt-client-alignment.js";
 import type { PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
 import type { YearCheckResult } from "./year-check/report.js";
-import type { ApprovedFigures } from "./year-check/types.js";
+import type { ApprovedFigures, VatPeriod } from "./year-check/types.js";
 
 // Typed accounting-report operations (Task 14, PR 8C). MCP-free: inputs and
 // results are plain typed, UNWRAPPED domain data. The guided façade
@@ -30,6 +30,8 @@ export interface RunAccountingReportInput {
   readonly report: AccountingReportType;
   readonly year?: number;
   readonly approved?: ApprovedFigures;
+  readonly vatHistory?: VatPeriod[];
+  readonly assetThreshold?: number;
   readonly period?: { from?: string; to?: string };
   /** aging only — the as-of cutoff date (YYYY-MM-DD, default today). */
   readonly asOfDate?: string;

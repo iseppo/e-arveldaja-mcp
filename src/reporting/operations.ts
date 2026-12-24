@@ -66,7 +66,8 @@ class ReportingOperationsImpl implements ReportingOperations {
         if (!year || !Number.isInteger(year) || year < 2000 || year > 2200) {
           return fail("year_required", "year_check requires the year in which the financial year ends.");
         }
-        return ok(await loadYearCheck(this.api, { year, period, approved }, this.enableSales));
+        return ok(await loadYearCheck(this.api, { year, period, approved,
+          assetThreshold: input.assetThreshold, vatHistory: input.vatHistory }, this.enableSales));
       }
       case "trial_balance": return this.trialBalance(input);
       case "balance_sheet": return this.balanceSheet(input);

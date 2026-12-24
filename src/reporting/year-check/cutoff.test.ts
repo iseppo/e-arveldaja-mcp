@@ -25,6 +25,62 @@ function data(purchases: PurchaseInvoice[] = [], sales: SaleInvoice[] = []) {
 }
 
 describe("year check – period of expense and revenue", () => {
+  it("accepts January utility bills accrued in December when the service supports the booking", () => {
+    const dates = { create_date: "2033-01-03", journal_date: "2032-12-31" };
+    const purchases = [bill(790, { ...dates, notes: "Elekter detsember 2032" }),
+      bill(791, { ...dates, notes: "Elekter jaanuar 2033" }), bill(792, dates),
+      bill(793, { ...dates, notes: "Kindlustus 05.12.2032-04.12.2033" })];
+    const journals = purchases.map(posting);
+    for (const year of [2032, 2033]) {
+      const result = checkCutoff(ledger({ year, accounts, journals, purchases }));
+      expect(result.findings).toMatchObject([{ purchase_ids: [791, 792, 793] }]);
+    }
+  });
+
+  it("does not interpret invoice serial numbers as months on either side of a June year-end", () => {
+    const sales = ["2032-08", "2032-05"].map((number, i): SaleInvoice => {
+      const date = i ? "2032-07-14" : "2032-06-22";
+      return { ...bill(800 + i, { create_date: date, journal_date: date, number }),
+        number_suffix: number, cl_templates_id: 7, cl_countries_id: "EST",
+        show_client_balance: false, sale_invoice_type: "INVOICE" };
+    });
+    const journals = sales.map(inv => ({ ...posting(inv), title: inv.number }));
+    for (const year of [2032, 2033]) {
+      const fiscal = { from: (year - 1) + "-07-01", to: year + "-06-30", source: "period_end" as const };
+      expect(checkCutoff(ledger({ year, period: fiscal, accounts, journals, sales })).findings).toEqual([]);
+    }
+  });
+
+  it("still catches advance rent for January at both boundaries using the explicit period", () => {
+    const sales = Array.from({ length: 13 }, (_, i): SaleInvoice => {
+      const date = new Date(Date.UTC(2031, 11 + i, 26)).toISOString().slice(0, 10);
+      const month = new Date(Date.UTC(2032, i, 1)).toISOString().slice(0, 7);
+      return { ...bill(810 + i, { create_date: date, journal_date: date, number: month }),
+        number_suffix: month, cl_templates_id: 7, cl_countries_id: "EST",
+        show_client_balance: false, sale_invoice_type: "INVOICE",
+        period_start_date: month + "-01", period_end_date: month + "-28" };
+    });
+    expect(checkCutoff(ledger({ accounts, sales, journals: sales.map(posting) })).findings)
+      .toMatchObject([{ sale_ids: [810, 822], count: 2 }]);
+  });
+
+  it("accepts a unique deferral number in a clientless journal title, never a prefix or ambiguous number", () => {
+    const charge: Journal = { ...posting(bill(830)), operation_type: "ENTRY", operations_id: undefined,
+      effective_date: "2037-03-05", document_number: "T8", title: "Kindlustus 05.03.2037-04.03.2038" };
+    const shift: Journal = { id: 7211, operation_type: "ENTRY", effective_date: period.to,
+      registered: true, title: "Kindlustuse ettemaks T8", postings: [
+        { type: "D", accounts_id: 1682, amount: 31.52 }, { type: "C", accounts_id: 6618, amount: 31.52 }] };
+    const d = { ...data(), journals: [charge, shift] };
+    expect(checkCutoff(d).findings).toEqual([]);
+    expect(checkCutoff({ ...d, journals: [charge, { ...shift, title: "Ettemaks T81" }] }).findings).toHaveLength(1);
+    expect(checkCutoff({ ...d, journals: [charge, { ...shift, clients_id: 948 }] }).findings).toHaveLength(1);
+    expect(checkCutoff({ ...d, journals: [charge, shift, { ...charge, id: 8112, clients_id: 948 }] }).findings)
+      .toMatchObject([{ count: 2 }]);
+    const inv = data([bill(832, { number: "T8", notes: charge.title })]);
+    inv.journals.push(shift);
+    expect(checkCutoff(inv).findings).toEqual([]);
+  });
+
   it("finds service for the new year billed and expensed just before its start", () => {
     const dates = { create_date: "2036-03-26", journal_date: "2036-03-26" };
     const result = checkCutoff(data([bill(786, { ...dates, notes: "Teenus aprill 2036" }),

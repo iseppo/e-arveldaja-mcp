@@ -1,10 +1,12 @@
 import type { ApprovedReportFigures } from "../../dividend-capacity.js";
+import type { CompanyVatStatus } from "../../company-vat-status.js";
 import type { StatementBalanceRecord } from "../../statement-balance-store.js";
 import type { BankAccount } from "../../types/api.js";
 import type { FinancialPeriod, FinancialPeriodAccounts } from "../../financial-period.js";
 import type { Account, AccountDimension, Client, Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
 
 export type LegalForm = "OU" | "AS" | "nonprofit" | "unknown";
+export type VatPeriod = { from: string; to: string; status: CompanyVatStatus };
 
 export interface ApprovedFigures extends ApprovedReportFigures {
   netAssets: number;
@@ -27,6 +29,8 @@ export interface YearLedger {
   end: string;
   legalForm: LegalForm;
   approved?: ApprovedFigures;
+  vatHistory?: VatPeriod[];
+  assetThreshold?: number;
   accounts: Account[];
   journals: Journal[];
   dimensions: AccountDimension[] | null;
@@ -57,6 +61,7 @@ export interface Finding {
   /** Namespaced direct causes only. Display evidence can include unrelated history. */
   cause_ids?: string[];
   journal_ids?: number[];
+  journal_count?: number;
   sale_ids?: number[];
   purchase_ids?: number[];
   transaction_ids?: number[];

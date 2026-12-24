@@ -27,6 +27,69 @@ const tx = makeTransaction({ id: 75510, date: end, amount: 8.3, type: "D", accou
   accounts_dimensions_id: dim, clients_id: 85220 });
 
 describe("year check – bank and cash", () => {
+  it("uses explicit bank evidence when the dimension mapping is missing and reports an unknown role", () => {
+    const data = sample();
+    data.dimensions = [];
+    data.accounts[0] = account(bank, "Kohandatud tegevuskonto", "Varad");
+    data.transactions = [{ ...tx, bank_accounts_id: 902 }];
+    expect(checkBank(data).findings[0]?.code).toBe("unposted_bank_rows");
+    data.transactions = [tx];
+    expect(checkBank(data).gaps?.join()).toContain(String(tx.id));
+  });
+  it("keeps a first-year founder reimbursement out of cash and counts an unmatched draft bank row once", () => {
+    const equity = account(78510, "Osakapital", "Omakapital");
+    const cost = account(78511, "Asutamiskulud", "Kulud");
+    const person = account(78512, "Arveldused aruandvate isikutega", "Varad");
+    const data = sample();
+    data.accounts.push(equity, cost, person);
+    data.journals = [makeJournal("2032-05-01", [makePosting(bank, "D", 570), makePosting(equity.id, "C", 570)], { id: 8801 }),
+      makeJournal("2032-06-01", [makePosting(cost.id, "D", 41), makePosting(person.id, "C", 41)], { id: 8802, clients_id: 43 })];
+    data.transactions = [{ ...tx, status: "PROJECT" }];
+    const result = runYearCheck(data);
+    expect(result.findings.filter(f => f.check_id === 1).map(f => f.code)).toEqual(["unposted_bank_rows", "bank_balance"]);
+    expect(result.findings.find(f => f.code === "accountable_person_debt")?.level).toBe("info");
+  });
+  it("leaves accountable people to closing even with a transaction and a linked dimension", () => {
+    const data = sample();
+    data.accounts[0] = account(bank, "Arveldused aruandvate isikutega", "Varad");
+    data.bankAccounts = [{ accounts_dimensions_id: dim, account_name_est: "Isik", account_no: "" }];
+    data.journals = [row(3451, end, -43)];
+    data.transactions = [tx];
+    expect(checkBank(data).findings).toEqual([]);
+    expect(runYearCheck(data).findings.some(f => f.check_id === 7 && f.code === "wrong_side_balance")).toBe(true);
+  });
+  it("checks each bank episode for three business days, including across closing, on that dimension alone", () => {
+    const data = sample();
+    data.journals = [row(3460, "2032-03-21", -55), row(3461, "2032-03-22", 55),
+      row(3462, "2032-04-02", -19), row(3463, "2032-04-06", 11), row(3464, "2032-04-07", 8),
+      row(3465, end, -23), row(3466, "2033-01-03", 23)];
+    const lows = () => checkBank(data).findings.filter(f => f.code === "negative_cash");
+    expect(lows()).toEqual([]);
+    expect(checkBank(data).findings[0].balances?.[0].balance).toBe(-23);
+    data.journals[4].effective_date = "2032-04-08";
+    data.journals[5].postings[0].accounts_dimensions_id = dim + 1;
+    expect(lows().map(f => f.amounts?.amount)).toEqual([19, 23]);
+    data.accounts[0].name_est = "Kassa";
+    expect(lows()[0].amounts?.amount).toBe(55);
+  });
+  it("keeps a real cash deficit and a bank gap when the transaction list is unavailable", () => {
+    const data = sample();
+    data.transactions = null;
+    data.accounts[0].name_est = "Sularaha kassas";
+    data.journals = [row(3470, "2032-06-01", 100), row(3471, "2032-06-02", -300)];
+    expect(checkBank(data).gaps?.length).toBeGreaterThan(0);
+    expect(checkBank(data).findings[0]).toMatchObject({ code: "negative_cash", amounts: { amount: 200 } });
+  });
+  it("preserves the reported count but limits journal evidence to the ten newest in both views", () => {
+    const data = sample();
+    data.journals = Array.from({ length: 31 }, (_, i) => row(3800 + i, end, -1));
+    const result = runYearCheck(data);
+    for (const detail of ["compact", "full"] as const) {
+      const f = projectYearCheck(result, detail, 0).findings.find(f => f.code === "negative_cash")!;
+      expect(f.journal_ids).toEqual(Array.from({ length: 10 }, (_, i) => 3830 - i));
+      expect(f.journal_count).toBe(31);
+    }
+  });
   it("marks unavailable bank mappings even when the visible EUR balance agrees", () => {
     const result = runYearCheck({ ...sample(), bankAccounts: null });
     expect(result.checks.find(c => c.id === 1)).toMatchObject({ status: "could_not_check" });
@@ -130,7 +193,7 @@ describe("year check – bank and cash", () => {
   });
   it("uses daily closing minima by role, separating physical cash from credit lines and brokers", () => {
     const data = sample();
-    data.journals.push(row(3455, "2032-03-16", -42), row(3456, "2032-03-17", 42));
+    data.journals.push(row(3455, "2032-03-16", -42), row(3456, "2032-03-23", 42));
     for (const name of ["Kassa", "Pangakonto"]) {
       data.accounts[0].name_est = name;
       expect(checkBank(data).findings.find(f => f.code === "negative_cash")).toMatchObject({

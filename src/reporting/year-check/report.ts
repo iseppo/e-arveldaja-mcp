@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { canonicalPlanJson } from "../../plan-canonicalization.js";
 import { roundMoney } from "../../money.js";
 import { yearCoverage } from "./coverage.js";
+import { deferredTopics } from "./scope.js";
 import { outsideScope, yearChecks, type CheckDefinition } from "./registry.js";
 import type { CheckResult, CheckStatus, Finding, YearLedger } from "./types.js";
 
 export { yearChecks };
 export const detailGetLimit = 100;
+export const purchaseDetailLimit = 100;
 
 type CheckSummary = CheckStatus & { id: number; name: string; count: number; gaps: string[]; gap_client_ids?: number[] };
 
@@ -38,6 +40,8 @@ function fingerprint(data: YearLedger) {
 export interface YearCheckResult {
   report: "year_check";
   detail_get_limit: number;
+  purchase_detail_get_limit: number;
+  purchase_details_missing: number | null;
   year: number;
   period: YearLedger["period"] | null;
   as_of: string;
@@ -55,6 +59,7 @@ export interface YearCheckResult {
 export function unavailable(year: number, asOf: string, reason: string): YearCheckResult {
   return {
     report: "year_check", detail_get_limit: detailGetLimit, year, as_of: asOf, checked_through: null, preliminary: true, period: null,
+    purchase_detail_get_limit: purchaseDetailLimit, purchase_details_missing: null,
     legal_form: "unknown", assets_eur: null, drafts: null, ledger_fingerprint: null, findings: [], outside_scope: outsideScope,
     checks: yearChecks.map(check => summarize(check, { findings: [], gaps: [reason] })),
   };
@@ -67,6 +72,7 @@ export function runYearCheck(data: YearLedger): YearCheckResult {
   const results = yearChecks.map((check): CheckResult => coverage.blocked.has(check.id) ? { findings: [] }
     : check.run({ ...data, invalidEur: coverage.invalid.get(check.id) }));
   const assets = results.find(r => r.assets != null)?.assets ?? null;
+  const dates = new Map(data.journals.map(j => [j.id, j.effective_date]));
   const initial = new Set(data.journals.filter(j => j.operation_type === "INITIAL").map(j => "journal:" + j.id));
   const checks = yearChecks.map((check, i) => {
     const { id } = check;
@@ -74,7 +80,12 @@ export function runYearCheck(data: YearLedger): YearCheckResult {
     for (const f of result.findings) {
       const a = f.amounts;
       const exposure = a?.outstanding ?? a?.excess ?? a?.difference ?? a?.unpaid ?? a?.debit_minus_credit ?? a?.amount;
-      findings.push({ ...f, check_id: id, cause_ids: f.cause_ids?.filter(key => !initial.has(key)),
+      const ids = [...new Set(f.journal_ids)];
+      const recent = ids.length > 10 ? {
+        journal_count: ids.length,
+        journal_ids: ids.sort((a,b) => (dates.get(b) ?? "").localeCompare(dates.get(a) ?? "") || b - a).slice(0, 10),
+      } : {};
+      findings.push({ ...f, ...recent, check_id: id, cause_ids: f.cause_ids?.filter(key => !initial.has(key)),
         ...(assets && assets > 0 && exposure != null
         ? { percent_of_assets: roundMoney(100 * Math.abs(exposure) / assets) } : {}) });
     }
@@ -84,6 +95,9 @@ export function runYearCheck(data: YearLedger): YearCheckResult {
     report: "year_check", detail_get_limit: detailGetLimit, year: data.year, period: data.period, as_of: data.asOf, checked_through: data.end,
     preliminary: data.end < data.period.to, legal_form: data.legalForm, drafts: coverage.drafts,
     ledger_fingerprint: fingerprint(data),
-    assets_eur: assets, checks, findings, outside_scope: outsideScope,
+    purchase_detail_get_limit: purchaseDetailLimit,
+    purchase_details_missing: data.purchases?.filter(i => !i.is_deleted && i.status === "CONFIRMED" && !i.items?.length &&
+      i.journal_date >= data.period.from.slice(0, 4) + "-01-01" && i.journal_date <= data.end).length ?? null,
+    assets_eur: assets, checks, findings, outside_scope: [...outsideScope, ...deferredTopics(data)],
   };
 }

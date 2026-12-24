@@ -10,6 +10,11 @@ import { checkClosing, readsLaterClosing } from "./closing.js";
 import { checkDividends, dividendAccountIds, hasDividendActivity } from "./dividends.js";
 import { checkEquity, equityAccountIds } from "./equity.js";
 import { checkInvoices, invoiceAccountIds } from "./invoices.js";
+import { checkVat, vatAccountIds } from "./vat.js";
+import { assetAccountIds, checkAssets } from "./assets.js";
+import { payrollAccountIds, checkPayroll } from "./payroll.js";
+import { stockAccountIds, checkStock } from "./stock.js";
+import { classificationAccountIds, checkClassification } from "./classification.js";
 import type { CheckResult, YearLedger } from "./types.js";
 
 export interface CheckDefinition {
@@ -31,9 +36,9 @@ export interface CheckDefinition {
 const issue = (priority: number) => ({ priority, found: true });
 const note = { priority: 0, found: false };
 export const outsideScope = [
-  "Käibemaks, põhivara, töötasud, muud maksukohustised, varud ja ostude liigitus.",
+  "Maksudeklaratsioone ja maksuhalduri saldosid ei kontrollitud.",
   "Laenude maksegraafikud, turuintress, lepingute sisu ja osaluste kontroll registrist.",
-  "Valuutade ja investeeringute ümberhindlus, kaardimaksed, toetused, andmete üleviimine ja arvete numeratsioon.",
+  "Andmete üleviimine, arvete numeratsioon ja tellimuste puuduvad kuud.",
 ];
 const ledger: (keyof YearLedger)[] = ["accounts", "journals"];
 function periodReads(resolve: (data: YearLedger) => Set<number>, priorDays = 0): CheckDefinition["reads"] {
@@ -63,7 +68,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 3, name: "Makse saaja ja otstarve", run: checkPayments,
-    sources: [...ledger, "transactions", "dimensions", "clients"],
+    sources: [...ledger, "transactions", "dimensions", "clients", "purchases"],
     reads(data, active) {
       const accounts = paymentAccountIds(data);
       return { accounts, opening: true, valuation: (j, a) => accounts.has(a.id) &&
@@ -85,6 +90,17 @@ export const yearChecks: CheckDefinition[] = [
       return { accounts, opening: true, isolate: true, valuation: (_, a) => accounts.has(a.id) };
     },
     codes: { invoice_balance_mismatch: issue(3), invoice_partner_mismatch: issue(3), aged_receivable: issue(2) },
+  },
+  {
+    id: 6, name: "Käibemaks", run: checkVat,
+    sources: [...ledger, "sales", "purchases", "transactions", "clients", "vatHistory"],
+    reads(data) {
+      const accounts = vatAccountIds(data);
+      return { accounts, isolate: true, valuation: (j,a) => j.effective_date >= data.period.from.slice(0,4) + "-01-01" &&
+        j.operation_type !== "INITIAL" && (accounts.has(a.id) || j.operation_type === "PURCHASE_INVOICE") };
+    },
+    codes: { input_vat_review: issue(3), reverse_vat_review: issue(3), vat_threshold: issue(4),
+      vat_acquisition_threshold: issue(4), foreign_service_review: issue(2) },
   },
   {
     id: 7, name: "Majandusaasta lõpetamine", run: checkClosing,
@@ -143,6 +159,37 @@ export const yearChecks: CheckDefinition[] = [
           : active.has(a.id) && equityAccountIds(data, j.effective_date).has(a.id) };
     },
     codes: { equity_below_half: issue(0), equity_recovered: issue(0), unpaid_capital: issue(4), capital_cleared_later: note },
+  },
+  {
+    id: 12, name: "Põhivara", run: checkAssets,
+    sources: [...ledger, "transactions", "purchases", "assetThreshold"],
+    reads(data) {
+      const accounts = assetAccountIds(data);
+      return { accounts, opening: true, isolate: true, valuation: (j,a) => accounts.has(a.id) &&
+        (a.account_type_est === "Varad" || j.effective_date >= data.period.from) };
+    },
+    codes: { asset_expensed: issue(1), depreciation_missing: issue(2) },
+  },
+  {
+    id: 13, name: "Töötasu ja maksud", run: checkPayroll, sources: ledger,
+    reads(data) {
+      const accounts = payrollAccountIds(data);
+      return { accounts, opening: true, valuation: (_,a) => accounts.has(a.id) };
+    },
+    codes: { payroll_review: issue(2), tax_balance_review: issue(2) },
+  },
+  {
+    id: 14, name: "Varud", run: checkStock, sources: ledger,
+    reads(data) {
+      const accounts = stockAccountIds(data);
+      return { accounts, opening: true, valuation: (_,a) => accounts.has(a.id) };
+    },
+    codes: { stock_review: issue(2) },
+  },
+  {
+    id: 15, name: "Sarnaste ostude kulukontod", run: checkClassification,
+    sources: [...ledger, "purchases", "transactions"], reads: periodReads(classificationAccountIds),
+    codes: { purchase_classification: issue(-1) },
   },
 ];
 

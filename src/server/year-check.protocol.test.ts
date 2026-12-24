@@ -56,12 +56,18 @@ describe("year_check over MCP", () => {
       const call = (args: object) => client.callTool({ name: "run_accounting_report", arguments: { report: "year_check", ...args } });
       expect((await call({})).isError).toBe(true);
       expect(calls).toEqual([]);
-      const result = await call({ year: 2017 });
+      const history = [{ from: "2017-01-01", to: "2017-12-31", status: "full" }];
+      expect((await call({ year: 2017, vat_history: [...history, ...history] })).isError).toBe(true);
+      expect((await call({ year: 2017, asset_threshold_eur: 1.222 })).isError).toBe(true);
+      expect(calls).toEqual([]);
+      const inputs = { year: 2017, vat_history: history, asset_threshold_eur: 456 };
+      const result = await call(inputs);
       expect(result.isError).not.toBe(true);
       const text = (result.content as Array<{ text: string }>)[0]!.text;
       const report = parseToolPayload<YearCheckPayload>(text);
       expect(report.report).toBe("year_check");
-      expect(report.checks.map(c => c.id)).toEqual([1, 2, 3, 4, 5, 7, 8, 9, 10, 11]);
+      expect(report.checks.map(c => c.id)).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+      expect(report.checks.find(c => c.id === 6)?.status).toBe("clean");
       expect(report.legal_form).toBe("nonprofit");
       const row = report.findings.find(f => f.code === "aged_receivable");
       expect(unwrapUntrustedOcr(row!.party!)).toBe(party);
@@ -69,7 +75,7 @@ describe("year_check over MCP", () => {
       expect(report.totals).toMatchObject({ question_groups: 41, remaining: 31 });
       expect(Buffer.byteLength(text)).toBeLessThanOrEqual(RESPONSE_BUDGETS.normal.hard);
       expect(report.next_offset).toEqual(report.findings.length);
-      const next = await call({ year: 2017, offset: report.next_offset, detail: "full" });
+      const next = await call({ ...inputs, offset: report.next_offset, detail: "full" });
       const nextText = (next.content as Array<{ text: string }>)[0]!.text;
       expect(Buffer.byteLength(nextText)).toBeLessThanOrEqual(RESPONSE_BUDGETS.detail.hard);
       const continued = parseToolPayload<YearCheckPayload>(nextText);
@@ -82,6 +88,11 @@ describe("year_check over MCP", () => {
       expect(identify).not.toHaveBeenCalled();
       expect(calls.filter(c => c.startsWith("GET /journals/"))).toEqual(toolProfile === "full" ? ["GET /journals/92071"] : []);
       expect(calls.every(c => /^GET \/(invoice_info|accounts|account_dimensions|bank_accounts|journals|journals\/92071|sale_invoices|purchase_invoices|transactions|clients)$/.test(c))).toBe(true);
+      const auto = await call({ year: 2017 });
+      expect(auto.isError).not.toBe(true);
+      expect(calls).toContain("GET /vat_info");
+      expect(calls.every(c => c.startsWith("GET "))).toBe(true);
+      expect(identify).not.toHaveBeenCalled();
     } finally {
       await Promise.allSettled([client.close(), server.close()]);
     }

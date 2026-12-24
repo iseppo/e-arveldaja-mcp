@@ -54,12 +54,17 @@ function readPersisted(path: string): PersistedStatementBalanceRecord[] {
 
 export function readStatementBalances(mode: "normal" | "readOnly" = "normal"): StatementBalanceRecord[] | null {
   const path = resolveStatementBalanceStorePath(mode);
-  if (!path) { lastIdentityWarning = null; return null; } // single-file mode: persistence unavailable
+  if (!path) {
+    if (mode === "normal") lastIdentityWarning = null;
+    return null;
+  }
   const key = `${path}\n${bundleRecordIdentityCacheKey()}`;
   if (mode === "normal" && cache && cache.key === key) { lastIdentityWarning = cache.warning; return cache.value; }
   if (!existsSync(path)) {
-    if (mode === "normal") cache = { key, value: [], warning: null };
-    lastIdentityWarning = null;
+    if (mode === "normal") {
+      cache = { key, value: [], warning: null };
+      lastIdentityWarning = null;
+    }
     return [];
   }
   let persisted: PersistedStatementBalanceRecord[];
@@ -75,8 +80,10 @@ export function readStatementBalances(mode: "normal" | "readOnly" = "normal"): S
     if (verdict.accept) value.push(record);
     else warning ??= verdict.warning;
   }
-  if (mode === "normal") cache = { key, value, warning };
-  lastIdentityWarning = warning;
+  if (mode === "normal") {
+    cache = { key, value, warning };
+    lastIdentityWarning = warning;
+  }
   return value;
 }
 

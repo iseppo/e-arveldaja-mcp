@@ -40,6 +40,7 @@ export function capitalLedger(variant: "clean" | "planted" | "look-alike") {
  * the same apparent problems, then supplies the correcting evidence. */
 export function yearScenario(variant: "clean" | "planted" | "look-alike"): YearLedger {
   const data = capitalLedger("clean");
+  data.vatHistory = [{ from: data.period.from, to: data.period.to, status: "full" }];
   data.accounts.push(
     account(81005, "Nõuded ostjate vastu", "Varad"), account(81006, "Müügitulu", "Tulud"),
     account(81007, "Arvestuslik koondtulemus", "Kulud"), account(81008, "Aruandeaasta kasum", "Omakapital"),

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeJournal, makePosting, makeTransaction } from "../../__fixtures__/accounting.js";
 import { account, ledger, yearScenario } from "../../__fixtures__/year-check.js";
-import type { PurchaseInvoice, Transaction } from "../../types/api.js";
+import type { Journal, PurchaseInvoice, Transaction } from "../../types/api.js";
 import { checkDuplicates } from "./duplicates.js";
 import type { YearLedger } from "./types.js";
 
@@ -47,6 +47,140 @@ function pay(d: YearLedger, id: number, patch: Partial<Transaction> = {}, other 
     makePosting(other, incoming ? "C" : "D", row.amount),
   ], { id: id + 400, operation_type: "TRANSACTION", operations_id: id, clients_id: row.clients_id }));
 }
+
+function manual(id: number, patch: Partial<Journal> = {}) {
+  return makeJournal(day, [
+    makePosting(expense, "D", amount),
+    makePosting(bank, "C", amount, undefined, { accounts_dimensions_id: dimension }),
+  ], { id, operation_type: "ENTRY", clients_id: supplier, document_number: "74", title: "Arve 74", ...patch });
+}
+
+describe("year check 2 – manual and bank postings", () => {
+  it("recognises short labelled invoice numbers and distinguishes other numbers, payees and dates", () => {
+    const d = books();
+    pay(d, 88201, { description: "Arve 74", bank_ref_number: "RX418" }, expense);
+    d.journals.push(manual(88911, { operation_type: undefined }));
+    expect(checkDuplicates(d).findings).toMatchObject([{
+      code: "duplicate_bank_row", level: "question", count: 2, amounts: { amount },
+      journal_ids: expect.arrayContaining([88601, 88911]), transaction_ids: [88201],
+      cause_ids: expect.arrayContaining(["transaction:88201", "journal:88911"]),
+    }]);
+    d.transactions![0].description = "Arve 741";
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.transactions![0].description = "Arve 74";
+    d.journals[1].clients_id = 89223;
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.journals[1] = manual(88911, { effective_date: "2032-12-28" });
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.journals[1] = manual(88911, { title: "Pilet", document_number: null });
+    d.transactions![0].description = "Pilet";
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("recognises a bank reference alone, even on an earlier manual booking and split bank leg", () => {
+    const d = books();
+    pay(d, 88201, { description: "Makse", bank_ref_number: "RX418" });
+    const entry = manual(88911, { clients_id: null, document_number: "RX418", effective_date: "2032-12-24" });
+    d.journals.push(entry);
+    expect(checkDuplicates(d).findings).toHaveLength(1);
+    entry.document_number = "BANK:RX418";
+    entry.postings[1].amount = 32;
+    entry.postings.push({ ...entry.postings[1], amount: 51.71 });
+    expect(checkDuplicates(d).findings).toHaveLength(1);
+    entry.document_number = "BANK:RX4180";
+    expect(checkDuplicates(d).findings).toEqual([]);
+    entry.document_number = "RX418";
+    entry.postings[1].accounts_dimensions_id = dimension + 1;
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("finds incoming payments by exact bank reference across year-end even outside the proximity window", () => {
+    const d = books();
+    pay(d, 88201, { type: "D", bank_ref_number: "RX418" });
+    const entry = manual(88911, { clients_id: null, document_number: "RX418", effective_date: "2033-01-11" });
+    entry.postings[0].type = "C";
+    entry.postings[1].type = "D";
+    d.journals.push(entry);
+    expect(checkDuplicates(d).findings).toMatchObject([{ transaction_ids: [88201] }]);
+    d.asOf = d.end;
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("also finds repeated manual bank payments, but not repeated daily cash sales", () => {
+    const d = books();
+    d.journals.push(manual(88911), manual(88912));
+    expect(checkDuplicates(d).findings).toMatchObject([{ code: "duplicate_bank_row", count: 2, amounts: { amount } }]);
+    d.journals[1].document_number = "75";
+    d.journals[1].title = "Arve 75";
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.journals = Array.from({ length: 28 }, (_, i) => manual(88920 + i, {
+      effective_date: "2032-03-" + String(i + 1).padStart(2, "0"), clients_id: null,
+      title: "Kassa päevamüük", document_number: null,
+    }));
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("requires a live matching bank account, dimension, direction and cent-exact amount", () => {
+    const d = books();
+    pay(d, 88201, { bank_ref_number: "RX418" });
+    const base = manual(88911, { document_number: "RX418" });
+    for (const patch of [{ accounts_id: bank + 5 }, { accounts_dimensions_id: dimension + 1 },
+      { type: "D" as const }, { amount: 83.72 }, { is_deleted: true }]) {
+      d.journals[1] = { ...base, postings: [base.postings[0], { ...base.postings[1], ...patch }] };
+      expect(checkDuplicates(d).findings).toEqual([]);
+    }
+    d.journals[1] = { ...base, registered: false };
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.journals[1] = base;
+    d.transactions![0].status = "PROJECT";
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("excludes paired transfers, matching statements, reversals and refunded transactions", () => {
+    const d = books();
+    pay(d, 88201, { bank_ref_number: "RX418" }, expense);
+    const entry = manual(88911, { document_number: "RX418" });
+    d.journals.push(entry);
+    d.statements = [{ dimensionId: dimension, date: d.end, closingBalance: -2 * amount,
+      currency: "EUR", source: "camt", recordedAt: "2033-01-03T08:30:00Z" }];
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.statements[0].dimensionId++;
+    expect(checkDuplicates(d).findings).toHaveLength(1);
+    entry.postings[0] = makePosting(bank, "D", amount, undefined, { accounts_dimensions_id: dimension + 1 });
+    expect(checkDuplicates(d).findings).toEqual([]);
+    entry.postings[0] = makePosting(expense, "D", amount);
+    d.journals.push(manual(88912, { parent_id: entry.id, effective_date: "2033-01-04",
+      postings: entry.postings.map(p => ({ ...p, type: p.type === "D" ? "C" : "D" })) }));
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.journals.pop();
+    pay(d, 88202, { type: "D", description: "Tagasimakse", date: "2033-01-04" }, expense);
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("keeps cheap same-day tickets and daily terminal payouts silent unless a bank reference repeats", () => {
+    const d = books();
+    const ticket = { description: "Pilet", amount: 2.37, bank_ref_number: null };
+    pay(d, 88201, ticket, expense);
+    pay(d, 88202, ticket, expense);
+    for (let i = 1; i <= 4; i++) pay(d, 88210 + i, { date: "2032-06-0" + i, type: "D", description: "Kaardimaksed" });
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.transactions![0].bank_ref_number = d.transactions![1].bank_ref_number = "R-8317";
+    expect(checkDuplicates(d).findings).toMatchObject([{ transaction_ids: [88201, 88202] }]);
+  });
+
+  it("keeps duplicate repayment narratives without a structured reference unless statement balances agree", () => {
+    const d = books();
+    const payment = { description: "Osaniku laenu tagasimakse", bank_ref_number: null };
+    pay(d, 88201, payment);
+    pay(d, 88202, payment);
+    expect(checkDuplicates(d).findings).toMatchObject([{ transaction_ids: [88201, 88202] }]);
+    d.statements = [{ dimensionId: dimension, date: d.end, closingBalance: -2 * amount,
+      currency: "EUR", source: "camt", recordedAt: "2033-01-03T08:30:00Z" }];
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.transactions![0].bank_ref_number = d.transactions![1].bank_ref_number = "R-8317";
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+});
 
 describe("year check 2", () => {
   it("uses the purchase guard across the boundary and counts one full credit only once", () => {

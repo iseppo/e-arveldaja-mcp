@@ -4,6 +4,8 @@ import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { capUntrustedText, toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { projectYearCheck } from "../reporting/year-check/grouping.js";
+import { COMPANY_VAT_STATUSES } from "../company-vat-status.js";
+import type { VatPeriod } from "../reporting/year-check/types.js";
 import { RESPONSE_BUDGETS } from "../response-budget.js";
 import { exactCents } from "../money-cents.js";
 import { readOnly } from "../annotations.js";
@@ -217,6 +219,8 @@ interface ReportArgs {
   year?: number;
   offset?: number;
   approved_report?: z.infer<typeof approvedReport>;
+  vat_history?: VatPeriod[];
+  asset_threshold_eur?: number;
   date_from?: string;
   date_to?: string;
   as_of_date?: string;
@@ -236,12 +240,15 @@ export function registerRunAccountingReportTool(
 
   registerTool(server,
     "run_accounting_report",
-    "Accounting reports. year_check reviews cash, bank balances, duplicates, payees, cut-off, unpaid invoices, closing, documents, dividends, loans and equity. Use month_end for drafts, payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
+    "Accounting reports. year_check reviews cash, banks, duplicates, payees, cut-off, unpaid invoices, VAT, closing, documents, dividends, loans, equity, fixed assets, payroll, taxes, stock and purchase classification. Use month_end for drafts, payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
     {
       report: z.enum(["trial_balance", "balance_sheet", "profit_and_loss", "aging", "month_end", "missing_documents", "receipt_client_alignment", "year_check"]).describe("Which report to run."),
       year: z.number().int().min(2000).max(2200).optional().describe("Required for year_check. Year the financial year ends in. Optional date_from/date_to override its boundaries."),
       offset: z.number().int().nonnegative().optional().describe("year_check findings: pass next_offset to continue."),
       approved_report: approvedReport.optional().describe("year_check only. Prior approved annual report figures in EUR supplied by the owner. Never infer from the ledger."),
+      vat_history: z.array(z.object({ from: z.string(), to: z.string(), status: z.enum(COMPANY_VAT_STATUSES) }).strict())
+        .min(1).max(64).optional().describe("year_check only. Owner-confirmed VAT periods, inclusive YYYY-MM-DD. Include January onward for calendar thresholds. Never infer past status from a current number."),
+      asset_threshold_eur: z.number().positive().optional().describe("year_check only. Company capitalisation threshold in EUR confirmed by the owner."),
       date_from: z.string().optional().describe("Period start (YYYY-MM-DD). Required for profit_and_loss; optional for trial_balance."),
       date_to: z.string().optional().describe("Period end / balance date (YYYY-MM-DD). balance_sheet defaults to today; trial_balance without it counts every posting (period.to=\"unbounded\")."),
       as_of_date: z.string().optional().describe("aging only: cutoff date (YYYY-MM-DD, default today)."),
@@ -253,6 +260,15 @@ export function registerRunAccountingReportTool(
     async (args: ReportArgs) => {
       const detail = args.detail ?? "compact";
       const approved = args.approved_report;
+      const vatHistory = args.vat_history?.slice().sort((a,b) => a.from.localeCompare(b.from));
+      if (vatHistory?.some((v,i) => !isStrictDate(v.from) || !isStrictDate(v.to) || v.from > v.to ||
+        (i > 0 && v.from <= vatHistory[i-1].to))) {
+        return textResult({ error: "Use valid, non-overlapping VAT periods.", category: "invalid_vat_history" }, true);
+      }
+      if (args.asset_threshold_eur != null) {
+        try { exactCents(args.asset_threshold_eur); }
+        catch { return textResult({ error: "Use whole cents for the threshold.", category: "invalid_asset_threshold" }, true); }
+      }
       if (approved) {
         try {
           if (!isStrictDate(approved.report_end)) throw new Error();
@@ -281,6 +297,7 @@ export function registerRunAccountingReportTool(
       const outcome = await operations.run({
         report: args.report as AccountingReportResult["report"],
         year: args.year,
+        vatHistory, assetThreshold: args.asset_threshold_eur,
         ...(approved ? { approved: {
           reportYear: Number(approved.report_end.slice(0, 4)), reportEnd: approved.report_end,
           retainedEarnings: approved.retained_earnings, profitForYear: approved.profit_for_year,

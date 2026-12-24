@@ -100,11 +100,13 @@ function separateSource(row: PeriodEntry, chart: Map<number, Account>) {
   const all = (role: RegExp) => expense.length > 0 && expense.every(p => role.test(chart.get(p.accounts_id)!.name_est));
   if (all(/finants|väärtpaber|investeer|valuuta|kurs|aktsi|fond|financial|investment|exchange loss/iu) &&
     !j.clients_id && /^LY[:-]/u.test(j.document_number ?? "") && /Lightyear/iu.test(j.title ?? "")) return true;
-  if (all(/tulumaks|income tax/iu) && /tulumaks|income tax/iu.test(j.title ?? "") &&
-    active.some(p => p.type === "C" && chart.get(p.accounts_id)?.account_type_est === "Kohustused" &&
-      /tulumaks|income tax/iu.test(chart.get(p.accounts_id)!.name_est))) return true;
   const tx = row.transaction;
-  if (!tx || !all(/panga|bank fee|bank charge|finants|financial|teenustasu|commiss/iu)) return false;
+  if (!tx) return false;
+  // A monthly subscription alone does not identify a bank fee.
+  if (/(?:^|\s)(?:pank|bank)(?:\s|$)/iu.test(tx.bank_account_name ?? "") &&
+    /^(?:(?:panga|konto|kaardi|pangakaardi|deebetkaardi|krediitkaardi|paketi)\s*)?(?:kuutasu|haldustasu|teenustasu|monthly fee|service fee)\b/iu
+      .test(tx.description?.trim() ?? "") && expense.length === 1 && active.length === 2) return true;
+  if (!all(/panga|bank fee|bank charge|finants|financial|teenustasu|commiss/iu)) return false;
   const wise = transactionSourceReferenceIdentity(tx)?.wise;
   return !!(wise && (wise.leg === "fee" || isWiseOwnActivityRow(wise))) ||
     /panga\s*teenustasu|bank (?:service )?(?:fee|charge)|konto haldustasu/iu.test(tx.description ?? "");

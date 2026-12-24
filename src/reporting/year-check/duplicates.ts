@@ -1,6 +1,8 @@
 import { verifiedPostingEurAmount } from "../../account-postings.js";
-import { findDuplicatePostingsInJournals, transactionSourceReferenceIdentity } from "../../bank-posting-duplicate-guard.js";
+import { findDuplicatePostingsInJournals, journalSourceReferenceIdentity, transactionSourceReferenceIdentity } from "../../bank-posting-duplicate-guard.js";
 import { documentReferenceOnTransaction, invoiceNumbersNamedInText } from "../../banking/reconciliation/document-reference.js";
+import { journalDocumentReferenceKeys } from "../../camt/duplicate-identity.js";
+import { daysPastDue } from "../../date-utils.js";
 import { detectDuplicatePurchaseInvoice } from "../../documents/duplicate-evidence.js";
 import { journalReferenceKey, textCarriesStrongReference } from "../../journal-reference-scan.js";
 import { eurGross, signedByInvoiceType } from "../../money.js";
@@ -8,7 +10,7 @@ import { exactCents } from "../../money-cents.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../../purchase-invoice-status.js";
 import { isStrictDate } from "../../strict-date.js";
 import type { Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
-import { statementAgrees } from "./bank.js";
+import { bankAccountIds, statementAgrees } from "./bank.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
 type Invoice = PurchaseInvoice | SaleInvoice;
@@ -35,7 +37,7 @@ const operation = (j: Journal) => j.operation_type + ":" + j.operations_id;
 const sourceTypes = new Set(["PURCHASE_INVOICE", "SALE_INVOICE", "TRANSACTION"]);
 
 export function duplicateAccountIds(data: YearLedger) {
-  const ids = new Set<number>();
+  const ids = bankAccountIds(data);
   for (const j of data.journals) {
     if (!sourceTypes.has(j.operation_type ?? "") || j.is_deleted || j.effective_date > data.asOf) continue;
     for (const p of j.postings) if (!p.is_deleted) ids.add(p.accounts_id);
@@ -86,15 +88,8 @@ function readSources(data: YearLedger, gaps: string[]) {
   const corrections = groups(live.filter(j => !j.operation_type || j.operation_type === "ENTRY" || j.parent_id != null),
     j => signature(j, -1));
   const used = new Set<Journal>();
-  function posted(type: string, id: number, date: string, number?: string) {
-    if (date > data.asOf) return;
-    const list = origins.get(type + ":" + id);
-    if (list?.length !== 1) {
-      if (period(date)) gaps.push(`${number == null ? "Pangatehingu" : "Arve"} ${id} kinnitatud kannet ei saanud üheselt määrata.`);
-      return;
-    }
-    const j = list[0];
-    if (!corrections.size) return j;
+  function reversed(j: Journal, number?: string | null) {
+    if (!corrections.size) return false;
     const opposite = corrections.get(signature(j, 1))?.find(other => {
       if (other === j || used.has(other)) return false;
       if (other.parent_id != null) return other.parent_id === j.id;
@@ -102,8 +97,18 @@ function readSources(data: YearLedger, gaps: string[]) {
       return textCarriesStrongReference(other.document_number, number) || textCarriesStrongReference(other.title, number) ||
         /parandus|tühist|storno|reversal|correction/iu.test(other.title ?? "");
     });
-    if (!opposite) return j;
+    if (!opposite) return false;
     used.add(opposite);
+    return true;
+  }
+  function posted(type: string, id: number, date: string, number?: string) {
+    if (date > data.asOf) return;
+    const list = origins.get(type + ":" + id);
+    if (list?.length !== 1) {
+      if (period(date)) gaps.push(`${number == null ? "Pangatehingu" : "Arve"} ${id} kinnitatud kannet ei saanud üheselt määrata.`);
+      return;
+    }
+    if (!reversed(list[0], number)) return list[0];
   }
 
   const bills: Bill[] = [];
@@ -141,7 +146,11 @@ function readSources(data: YearLedger, gaps: string[]) {
     }
     movements.push({ tx, journal, incoming: bank > 0, cents: value, original: value, key: "transaction:" + tx.id });
   }
-  return { bills, movements, period };
+  const banks = bankAccountIds(data);
+  const manual = live.filter(j => (!j.operation_type || j.operation_type === "ENTRY") && !j.parent_id &&
+    j.postings.some(p => !p.is_deleted && banks.has(p.accounts_id)) &&
+    !used.has(j) && !reversed(j, j.document_number)).filter(j => !used.has(j));
+  return { bills, movements, manual, banks, period };
 }
 
 function applyCredits(bills: Bill[]) {
@@ -190,6 +199,80 @@ function bankKey(m: Movement) {
   return JSON.stringify([t.accounts_id, t.accounts_dimensions_id, t.cl_currencies_id, m.incoming, m.cents, identity]);
 }
 
+// A bank reference survives a date change. Without it, require both the
+// counterparty and a whole invoice number on the very same day.
+function namesPayment(j: Journal, m: Movement) {
+  const ref = transactionSourceReferenceIdentity(m.tx);
+  if (ref?.camt && journalDocumentReferenceKeys(j.document_number).includes(ref.camt)) return true;
+  const wise = journalSourceReferenceIdentity(j.document_number, m.tx.accounts_dimensions_id)?.wise;
+  if (wise && ref?.wise) return wise.id === ref.wise.id && wise.leg === ref.wise.leg;
+  if (!j.clients_id || j.clients_id !== m.tx.clients_id || j.effective_date !== m.tx.date) return false;
+  const named = invoiceNumbersNamedInText(m.tx.description);
+  const number = j.document_number?.trim();
+  return (number && (named.has(journalReferenceKey(number)) || !!documentReferenceOnTransaction(m.tx.description, { number }))) ||
+    [...invoiceNumbersNamedInText(j.title)].some(key => named.has(key));
+}
+
+function manualDuplicates(data: YearLedger, entries: Journal[], payments: Movement[], banks: Set<number>, period: (date: string) => boolean) {
+  const findings: Finding[] = [];
+  const bankLegs = (j: Journal) => j.postings.filter(p => !p.is_deleted && banks.has(p.accounts_id));
+  const paired = (j: Journal) => new Set(bankLegs(j).map(p => p.type)).size > 1;
+  const candidates = entries.flatMap(j => {
+    const legs = bankLegs(j);
+    const first = legs[0];
+    if (!first?.accounts_dimensions_id || legs.some(p => p.accounts_id !== first.accounts_id ||
+      p.accounts_dimensions_id !== first.accounts_dimensions_id || p.type !== first.type)) return [];
+    const account = first.accounts_id, dimension = first.accounts_dimensions_id;
+    const amount = net(j, account, dimension);
+    return amount ? [{ j, account, dimension, amount }] : [];
+  });
+  const byLeg = groups(candidates, c => [c.account, c.dimension, c.amount].join("/"));
+  const used = new Set<Journal>();
+  const report = (rows: typeof candidates, movement?: Movement) => {
+    const { account, dimension, amount } = rows[0];
+    const journals = [...(movement ? [movement.journal] : []), ...rows.map(r => r.j)];
+    if (!journals.some(j => period(j.effective_date))) return;
+    const dates = journals.map(j => j.effective_date).sort();
+    if (statementAgrees(data, { accounts_id: account, accounts_dimensions_id: dimension, date: dates.at(-1)! })) return;
+    const ids = journals.map(j => j.id!);
+    findings.push({ code: "duplicate_bank_row", level: "question", count: ids.length, date: dates[0],
+      amounts: { amount: Math.abs(amount) * (ids.length - 1) / 100 },
+      client_id: movement?.tx.clients_id ?? rows[0].j.clients_id ?? undefined,
+      account_ids: [account], dimension_ids: [dimension], journal_ids: ids,
+      ...(movement && { transaction_ids: [movement.tx.id!] }),
+      cause_ids: [...(movement ? [movement.key] : []), ...ids.map(id => "journal:" + id)],
+      message: movement ? "Sama makse võib olla kirjendatud käsitsi ja pangarea järgi."
+        : "Sama makse võib olla käsitsi mitu korda kirjendatud.",
+      question: "Kas kõik need maksed on ka pangaväljavõttel?",
+      action: "Võrdle kandeid ja maksete viiteid väljavõttega." });
+  };
+  for (const m of payments) {
+    const tx = m.tx;
+    const pool = byLeg.get([tx.accounts_id, tx.accounts_dimensions_id, m.incoming ? m.original : -m.original].join("/"));
+    if (!pool || paired(m.journal)) continue;
+    const matches = pool.filter(({ j }) => !used.has(j) && namesPayment(j, m));
+    if (!matches.length) continue;
+    // The reference test already narrowed every non-same-day hit to an
+    // exact source identity. Include those even outside the proximity window.
+    const windowDays = matches.reduce((max, c) => Math.max(max, Math.abs(daysPastDue(c.j.effective_date, tx.date))), 0);
+    const hits = findDuplicatePostingsInJournals(matches.map(c => c.j), {
+      accountId: tx.accounts_id!, dimensionId: tx.accounts_dimensions_id, date: tx.date,
+      amount: m.original / 100, direction: m.incoming ? "D" : "C",
+    }, { amountTolerance: 0, windowDays });
+    const ids = new Set(hits.filter(h => h.amount != null).map(h => h.journal_id));
+    const rows = matches.filter(c => ids.has(c.j.id!));
+    if (!rows.length) continue;
+    rows.forEach(c => used.add(c.j));
+    report(rows, m);
+  }
+  const remaining = candidates.filter(({ j }) => !used.has(j) && j.clients_id && /\d/.test(j.document_number ?? ""));
+  for (const rows of groups(remaining, ({ j, account, dimension, amount }) =>
+    [account, dimension, amount, j.clients_id, j.effective_date, journalReferenceKey(j.document_number)].join("/")).values()) {
+    if (rows.length > 1) report(rows);
+  }
+  return findings;
+}
+
 function evidence(bills: Bill[], movements: Movement[], excess: number) {
   const rows = [...bills, ...movements];
   const first = bills[0];
@@ -214,7 +297,7 @@ export function checkDuplicates(data: YearLedger): CheckResult {
   if (!data.sales) gaps.push(data.salesDisabled ? "Müügiarveid selles seadistuses ei kontrollitud." : "Müügiarveid ei saanud lugeda.");
   if (!data.purchases) gaps.push("Ostuarveid ei saanud lugeda.");
   if (!data.transactions) gaps.push("Pangatehinguid ei saanud lugeda.");
-  const { bills, movements, period } = readSources(data, gaps);
+  const { bills, movements, manual, banks, period } = readSources(data, gaps);
   const active = applyCredits(bills);
   const payments = applyRefunds(movements);
   const current = (row: Source) => period(row.journal.effective_date);
@@ -277,13 +360,19 @@ export function checkDuplicates(data: YearLedger): CheckResult {
       action: "Võrdle arvet, makseid, tagastusi ja paranduskandeid." });
   }
 
+  findings.push(...manualDuplicates(data, manual, payments, banks, period));
   const repeatedRows = new Map<string, { rows: Movement[]; excess: number }>();
   for (const rows of groups(payments.filter(m => !reported.has(m)), bankKey).values()) {
     if (rows.length < 2 || !rows.some(current)) continue;
     const { tx, cents, incoming } = rows[0];
     const ref = transactionSourceReferenceIdentity(tx);
-    if (!ref && (!(tx.clients_id || tx.bank_account_no || tx.bank_account_name) ||
-      !tx.description?.trim() || statementAgrees(data, tx))) continue;
+    if (statementAgrees(data, tx)) continue;
+    if (!ref) {
+      if (!(tx.clients_id || tx.bank_account_no || tx.bank_account_name) || !tx.description?.trim()) continue;
+      // Generic card purchases and tickets often repeat at the same price.
+      if (!tx.ref_number?.trim() && /pilet|ticket|kaardi(?:makse|ost)|card (?:payment|purchase)/iu.test(tx.description) &&
+        !invoiceNumbersNamedInText(tx.description).size) continue;
+    }
     const hits = findDuplicatePostingsInJournals(rows.map(m => m.journal), {
       accountId: tx.accounts_id!, dimensionId: tx.accounts_dimensions_id, amount: cents / 100,
       direction: incoming ? "D" : "C", date: tx.date,
@@ -302,6 +391,6 @@ export function checkDuplicates(data: YearLedger): CheckResult {
       message: "Pearaamatus on korduvaid pangamakseid.",
       question: "Kas kõik need maksed on ka pangaväljavõttel?", action: "Võrdle maksete viiteid ja kontojääki väljavõttega." });
   }
-  const activity = [...bills, ...movements].some(current);
-  return { findings, gaps, ...(!activity && !gaps.length && { notApplicable: "Perioodil puudusid kinnitatud arved ja pangatehingud." }) };
+  const activity = manual.some(j => period(j.effective_date)) || [...bills, ...movements].some(current);
+  return { findings, gaps, ...(!activity && !gaps.length && { notApplicable: "Perioodil puudusid kinnitatud arved ja pangakanded." }) };
 }

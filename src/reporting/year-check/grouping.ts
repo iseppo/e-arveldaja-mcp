@@ -3,7 +3,7 @@ import type { YearCheckResult } from "./report.js";
 import { codePriority } from "./registry.js";
 
 const questionBudget = 10;
-const references = ["journal_ids", "sale_ids", "purchase_ids", "transaction_ids", "account_ids", "dimension_ids"] as const;
+const references = ["journal_ids", "sale_ids", "purchase_ids", "transaction_ids", "account_ids", "dimension_ids", "client_ids"] as const;
 
 // Evidence may span a whole account history. Only direct causes join symptoms.
 export function groupFindings(findings: Finding[]): Finding[][] {
@@ -44,19 +44,23 @@ function byImpact(a: Finding, b: Finding) {
     (a.journal_ids?.[0] ?? 0) - (b.journal_ids?.[0] ?? 0);
 }
 
-function evidence(f: Finding, limit: number) {
+function evidence(f: Finding) {
+  const limit = 10;
   const row = { ...f };
   const omitted: Partial<Record<typeof references[number], number>> = {};
+  const counts: typeof omitted = {};
   for (const key of references) {
     const ids = row[key];
-    if (ids && ids.length > limit) {
-      omitted[key] = ids.length - limit;
+    const total = key === "journal_ids" ? row.journal_count ?? ids?.length : ids?.length;
+    if (ids && total && total > limit) {
+      counts[key] = total;
+      omitted[key] = total - limit;
       row[key] = ids.slice(0, limit);
     }
   }
   delete row.cause_ids;
   delete row.question;
-  return { ...row, ...(Object.keys(omitted).length ? { omitted } : {}) };
+  return { ...row, ...(Object.keys(omitted).length ? { omitted, reference_counts: counts } : {}) };
 }
 
 /** Page findings, never the counts. Only the first page issues questions.
@@ -75,7 +79,7 @@ export function projectYearCheck(result: YearCheckResult, detail: "compact" | "f
   const ordered = [...errors, ...groups.flat(), ...info];
   const limit = detail === "compact" ? 25 : 100;
   const rows = ordered.slice(offset, offset + limit).map((f, i) => {
-    const row = evidence(f, detail === "compact" ? 12 : 100);
+    const row = evidence(f);
     const group = groupOf.get(f);
     return {
       id: offset + i + 1, ...row,
@@ -89,7 +93,7 @@ export function projectYearCheck(result: YearCheckResult, detail: "compact" | "f
     const confirmation = group.find(f => f.balances);
     const question = { group: i + 1, first_finding: first, symptoms: group.length,
       code: primary.code, message: primary.message, question: [...new Set(group.map(f => f.question ?? f.action))].join(" "),
-      amounts: primary.amounts, client_id: primary.client_id, client_ids: primary.client_ids,
+      amounts: primary.amounts, client_id: primary.client_id, client_ids: primary.client_ids?.slice(0, 10),
       count: primary.count ?? confirmation?.count, largest: primary.largest, balances: confirmation?.balances,
       exceptions: primary.exceptions,
       invoice_count: primary.invoice_count, oldest_invoice_date: primary.oldest_invoice_date,

@@ -894,6 +894,9 @@ describe("prepare_dividend_package", () => {
     }));
     const previewNotes = preview.compliance_notes as string[];
     expect(previewNotes.some(n => n.includes("KINNITATUD majandusaasta aruannet"))).toBe(true);
+    expect(previewNotes.join(" ")).toMatch(/§ 157 lg 3.*ettevaatus/i);
+    expect(previewNotes.join(" ")).toContain("§ 157 lg 3¹");
+    expect(previewNotes.join(" ")).toContain("§ 520¹ lg 3");
     expect(previewNotes.some(n => n.includes("attach_document"))).toBe(true);
     expect(previewNotes.some(n => n.includes("TSD lisal 7"))).toBe(true);
 
@@ -971,7 +974,10 @@ describe("prepare_dividend_package", () => {
 
     expect(isError(result)).toBe(true);
     const data = parseResult(result);
-    expect(data.error).toBe("ÄS § 157 net assets breach");
+    expect(data.error).toBe("Prudential net-assets check failed");
+    expect(data.error_code).toBe("dividend_prudential_net_assets_shortfall");
+    expect(data.net_assets_check).toMatchObject({ shortfall: 564.1 });
+    expect(data.hint).toContain("last approved report");
     // Net assets 7 000, floor 5 000 → max net = (7000 − 5000) × 78/100 = 1560.
     const max = data.maximum_distributable as { max_net_dividend: number; limited_by: string };
     expect(max.max_net_dividend).toBe(1560);
@@ -1004,7 +1010,7 @@ describe("prepare_dividend_package", () => {
 
     expect(isError(result)).toBe(true);
     const data = parseResult(result);
-    expect(data.error).toBe("ÄS § 157 net assets breach");
+    expect(data.error).toBe("Prudential net-assets check failed");
     const check = data.net_assets_check as { minimum_net_assets: number; restricted_reserves: number };
     expect(check.minimum_net_assets).toBe(5000);   // floor NOT lowered by the −3000 reserve
     expect(check.restricted_reserves).toBe(-3000); // raw signed total still surfaced for visibility
@@ -1043,7 +1049,7 @@ describe("prepare_dividend_package", () => {
 
     expect(isError(result)).toBe(true);
     const data = parseResult(result);
-    expect(data.error).toBe("ÄS § 157 net assets breach");
+    expect(data.error).toBe("Prudential net-assets check failed");
     const check = data.net_assets_check as { minimum_net_assets: number; restricted_reserves: number };
     expect(check.minimum_net_assets).toBe(8000); // 5000 + max(0,3000) + max(0,−2000), NOT 5000 + max(0,1000)
     expect(check.restricted_reserves).toBe(1000); // raw signed total (3000 + −2000) still surfaced
@@ -1083,6 +1089,8 @@ describe("prepare_dividend_package", () => {
     const warnings = (data.warnings ?? []) as string[];
     expect(warnings.some(w => w.includes("§ 157"))).toBe(true);
     expect(warnings.some(w => w.includes("Net assets after distribution"))).toBe(true);
+    expect(warnings.join(" ")).toMatch(/prudential.*approved report/i);
+    expect(warnings.join(" ")).not.toContain("below the ÄS § 157 floor");
   });
 
   it("does not add net-assets warning when distribution leaves net assets above share capital", async () => {
@@ -1143,7 +1151,7 @@ describe("prepare_dividend_package", () => {
 
     expect(isError(result)).toBe(true);
     const data = parseResult(result);
-    expect(data.error).toBe("ÄS § 157 net assets breach");
+    expect(data.error).toBe("Prudential net-assets check failed");
     const netCheck = data.net_assets_check as {
       share_capital: number; restricted_reserves: number; minimum_net_assets: number;
       net_assets_after_distribution: number; shortfall: number;
@@ -1205,6 +1213,7 @@ describe("prepare_dividend_package", () => {
     expect(netCheck.sufficient).toBe(true);
     const warnings = (data.warnings ?? []) as string[];
     expect(warnings.some(w => w.includes("restricted-reserve floor applied"))).toBe(true);
+    expect(warnings.join(" ")).toMatch(/prudential/i);
   });
 
   it("aggregates a funded-but-renamed 2940 into the § 157 lg 3 floor even when an empty legacy account owns the exact name", async () => {
@@ -1238,7 +1247,7 @@ describe("prepare_dividend_package", () => {
 
     expect(isError(result)).toBe(true);
     const data = parseResult(result);
-    expect(data.error).toBe("ÄS § 157 net assets breach");
+    expect(data.error).toBe("Prudential net-assets check failed");
     const netCheck = data.net_assets_check as {
       share_capital: number; restricted_reserves: number; minimum_net_assets: number;
       net_assets_after_distribution: number; shortfall: number;
@@ -1277,7 +1286,7 @@ describe("prepare_dividend_package", () => {
 
     expect(isError(result)).toBe(true);
     const data = parseResult(result);
-    expect(data.error).toBe("ÄS § 157 net assets breach");
+    expect(data.error).toBe("Prudential net-assets check failed");
     const netCheck = data.net_assets_check as { restricted_reserves: number; minimum_net_assets: number; shortfall: number };
     expect(netCheck.restricted_reserves).toBe(3000); // 2000 + 1000, both auto-detected
     expect(netCheck.minimum_net_assets).toBe(8000);
@@ -1850,7 +1859,7 @@ describe("prepare_dividend_package", () => {
 
       expect(isError(resultAfter)).toBe(true);
       expect((resultAfter as { content: Array<{ text: string }> }).content[0].text)
-        .toContain("ÄS § 157 net assets breach");
+        .toContain("Prudential net-assets check failed");
       const dataAfter = parseResult(resultAfter);
       const netCheckAfter = dataAfter.net_assets_check as {
         net_assets_before_distribution: number;
@@ -1866,7 +1875,7 @@ describe("prepare_dividend_package", () => {
       // so its absence plus the exact single-clause violation message is the
       // isolation proof here.
       expect(dataAfter.retained_earnings_check).toBeUndefined();
-      expect(dataAfter.error).toBe("ÄS § 157 net assets breach");
+      expect(dataAfter.error).toBe("Prudential net-assets check failed");
       const warningsAfter = (dataAfter.warnings ?? []) as string[];
       expect(warningsAfter).toEqual(
         expect.arrayContaining([expect.stringContaining("Opening balances applied from API INITIAL")]),
@@ -2316,6 +2325,8 @@ describe("prepare_dividend_package approved-report anchor", () => {
     ]);
     expect(data.net_assets_check).toMatchObject({ net_assets_before_distribution: 27500, commitments: 10000 });
     expect(data.net_assets_check!.commitment_journals).toEqual([expect.objectContaining({ journal_id: 20, reserved: 10000 })]);
+    expect(data.warnings?.join(" ")).toMatch(/10000 EUR.*prudential/i);
+    expect(data.warnings?.join(" ")).not.toContain("§ 157 lg 3 headroom");
   });
 
   it("ignores deleted journals in distributions and commitments", async () => {
@@ -2451,7 +2462,7 @@ describe("prepare_dividend_package approved-report anchor", () => {
       approved_retained_earnings: 25000, approved_profit_for_year: -10000, net_dividend: 15000,
     });
     expect(registered.data.holds).toBeUndefined();
-    expect(registered.data.error).toBe("ÄS § 157 net assets breach");
+    expect(registered.data.error).toBe("Prudential net-assets check failed");
     // A pre-report draft that raises net assets and has no equity posting stays ignored; an unvalued one holds.
     const income = await setup([...books(), pair(55, "2025-12-31", 1000, 4000, 500, { registered: false })]).call();
     expect(income.data.holds).toBeUndefined();
@@ -2620,7 +2631,7 @@ describe("prepare_dividend_package approved-report anchor", () => {
     expect(ok.api.journals.create).toHaveBeenCalledTimes(1);
     const over = setup(books());
     const refused = await over.call({ net_dividend: roundMoney(max + 0.01), dry_run: false });
-    expect(refused.data.error).toBe("ÄS § 157 net assets breach");
+    expect(refused.data.error).toBe("Prudential net-assets check failed");
     expect(over.api.journals.create).not.toHaveBeenCalled();
   });
 
@@ -2644,7 +2655,7 @@ describe("prepare_dividend_package approved-report anchor", () => {
     vi.mocked(api.journals.listAllWithPostings).mockResolvedValue([...books(), dividend(110, "2026-05-01", 10000, 2820.51, { registered: false })]);
     const executed = await call({ net_dividend: 15000, dry_run: false, plan_handle: preview.data.plan_handle });
     expect(executed.isError).toBe(true);
-    expect(executed.data.error).toBe("ÄS § 157 net assets breach");
+    expect(executed.data.error).toBe("Prudential net-assets check failed");
     expect(api.journals.invalidateListCache).toHaveBeenCalled();
     expect(api.journals.listAllWithPostings).toHaveBeenCalledTimes(2);
     expect(api.journals.create).not.toHaveBeenCalled();

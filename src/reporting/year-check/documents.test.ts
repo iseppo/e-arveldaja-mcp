@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { account, ledger } from "../../__fixtures__/year-check.js";
 import type { Journal, PurchaseInvoice, Transaction } from "../../types/api.js";
 import { checkDocuments, documentAccountIds } from "./documents.js";
+import { periodEntries } from "./period-entries.js";
 
 const accounts = [
   account(5822, "Sidekulud", "Kulud"), account(2622, "Võlad tarnijatele", "Kohustused"),
@@ -19,7 +20,7 @@ function data(purchases: PurchaseInvoice[] = []) {
       { type: "D", accounts_id: 5822, amount: p.gross_price! }, { type: "C", accounts_id: 2622, amount: p.gross_price! },
     ],
   }));
-  return ledger({ year: 2038, accounts, purchases, journals });
+  return ledger({ year: 2038, accounts: [...accounts], purchases, journals });
 }
 const tx: Transaction = { id: 7219, clients_id: 741, status: "CONFIRMED", date, amount: 46.32, accounts_dimensions_id: 735,
   cl_currencies_id: "EUR", type: "C" };
@@ -27,6 +28,59 @@ const direct: Journal = { id: 8019, clients_id: 741, operation_type: "TRANSACTIO
   effective_date: date, postings: [{ type: "D", accounts_id: 5822, amount: tx.amount }, { type: "C", accounts_id: 1624, amount: tx.amount }] };
 
 describe("year check – expense documents", () => {
+  it("keeps manual payroll, tax accruals and depreciation out of purchase rows without hiding mixed expenses", () => {
+    const d = data([purchase(711, { base_document_files_id: null })]);
+    d.accounts.push(account(5837, "Palgakulu", "Kulud"), account(5838, "Sotsiaalmaksukulu", "Kulud"),
+      account(5839, "Masinate amortisatsioon", "Kulud"), account(2637, "Võlad töövõtjatele", "Kohustused"),
+      account(2638, "Sotsiaalmaks", "Kohustused"), account(1639, "Masinate kulum", "Varad", "C"));
+    const entry = (id: number, title: string, expense: number, liability: number): Journal => ({
+      ...direct, id, operation_type: "ENTRY", operations_id: undefined, clients_id: null, title,
+      postings: [{ ...direct.postings[0], accounts_id: expense }, { ...direct.postings[1], accounts_id: liability }],
+    });
+    for (let month = 1; month <= 12; month++) {
+      const day = "2038-" + String(month).padStart(2, "0") + "-26";
+      const wages = entry(9100 + month, "Palgaarvestus", 5837, 2637);
+      wages.postings[1].amount = 32;
+      wages.postings.push({ accounts_id: 2638, type: "C", amount: 14.32 });
+      d.journals.push({ ...wages, effective_date: day },
+        { ...entry(9200 + month, "Kulum", 5839, 1639), effective_date: day });
+    }
+    d.journals.push(entry(9311, "Maksuarvestus", 5838, 2638), entry(9312, "Palgaarvestus", 5822, 2637),
+      entry(9313, "Kulum", 5839, 2622));
+    const mixed = entry(9314, "Palgaarvestus", 5837, 2637);
+    mixed.postings.push(...direct.postings);
+    d.journals.push(mixed);
+    const ids = [4711, 9312, 9313, 9314];
+    expect(periodEntries(d, new Set()).map(e => e.journal.id)).toEqual(ids);
+    expect(checkDocuments(d).findings).toMatchObject([{ count: 4, journal_ids: ids }]);
+  });
+
+  it("excludes interest within loan repayments while keeping an unrelated expense and a supplier invoice", () => {
+    const d = data([purchase(712, { notes: "Laenumakse" })]);
+    d.accounts.push(account(5841, "Intressikulu laenudelt", "Kulud"), account(2641, "Pikaajalised laenud", "Kohustused"));
+    d.journals[0].postings[0].accounts_id = 5841;
+    const instalment = { ...direct, postings: [{ ...direct.postings[0], accounts_id: 5841, amount: 6.32 },
+      { ...direct.postings[0], accounts_id: 2641, amount: 40 }, direct.postings[1]] };
+    d.journals.push(instalment, { ...instalment, id: 8021, operations_id: 7221, postings: [...instalment.postings, ...direct.postings] },
+      { ...direct, id: 8022, operations_id: 7222, postings: [{ ...direct.postings[0], accounts_id: 5841 }, direct.postings[1]] });
+    d.transactions = [{ ...tx, accounts_id: 1624, description: "Laenumakse" },
+      { ...tx, id: 7221, accounts_id: 1624, description: "Laenumakse", amount: 92.64 },
+      { ...tx, id: 7222, accounts_id: 1624, description: "Laenu intress" }];
+    expect(checkDocuments(d).findings).toMatchObject([{ count: 2, journal_ids: [4712, 8021] }]);
+  });
+
+  it("recognises a bank's own monthly fees even on office costs, but not merchant subscriptions or card purchases", () => {
+    const d = data();
+    d.accounts.push(account(5842, "Kontorikulud", "Kulud"));
+    for (const [i, description] of ["Kuutasu", "Kaardi kuutasu", "Konto haldustasu", "Kuutasu", "Kaardimakse", "Kuutasu"].entries()) {
+      d.transactions!.push({ ...tx, id: 7400 + i, description, accounts_id: 1624,
+        bank_account_name: i === 3 ? "Näidistarkvara OÜ" : i === 5 ? null : "Näidis Pank AS" });
+      d.journals.push({ ...direct, operations_id: 7400 + i, id: 8200 + i,
+        postings: [{ ...direct.postings[0], accounts_id: 5842 }, direct.postings[1]] });
+    }
+    expect(checkDocuments(d).findings).toMatchObject([{ count: 3, journal_ids: [8203, 8204, 8205] }]);
+  });
+
   it("counts a file on the invoice, its journal or the linked transaction", () => {
     const d = data([purchase(681, { base_document_files_id: 7611 }), purchase(682), purchase(683), purchase(684, { transactions: [7220] })]);
     d.journals[1].base_document_files_id = 7612;

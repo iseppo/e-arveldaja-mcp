@@ -3,6 +3,7 @@ import { payrollLiabilityCandidates, resolvePayrollLiability, salaryPaymentEvide
 import { parseDescription } from "../../ledger-markers/description-codec.js";
 import type { Journal, Posting, Transaction } from "../../types/api.js";
 import { debit, holderLookup, principal, sameName, type Holder } from "./holders.js";
+import { invoiceAccountIds } from "./invoices.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
 type Purpose = "salary" | "dividend" | "rent" | "loan";
@@ -65,6 +66,12 @@ export function checkPayments(data: YearLedger): CheckResult {
   const findings: Finding[] = [];
   if (!data.transactions) return { findings, gaps: ["Pangatehinguid ei saanud lugeda."] };
   const { map, liabilities } = roles(data);
+  const controls = invoiceAccountIds({ ...data, salesDisabled: true });
+  const suppliers = new Set(data.accounts.filter(a => a.account_type_est === "Kohustused" &&
+    controls.has(a.id) && !map.has(a.id)).map(a => a.id));
+  const expenses = new Set(data.accounts.filter(a => a.account_type_est === "Kulud").map(a => a.id));
+  const fitsPurpose = (id: number, expected: Purpose) => map.get(id) === expected ||
+    (expected === "rent" && (expenses.has(id) || map.get(id) === "salary" || suppliers.has(id)));
   const holders = holderLookup(data);
   const journals = data.journals.filter(j => j.registered && !j.is_deleted && j.effective_date <= data.asOf &&
     !(j.effective_date > data.end && data.invalidEur?.has(j.id!)))
@@ -74,6 +81,32 @@ export function checkPayments(data: YearLedger): CheckResult {
   const gaps: string[] = [];
   const unclear: number[] = [];
   const debts = new Map<number, Map<string, Debt>>();
+  const groups = new Map<string, { finding: Finding; cents: number }>();
+  function record(finding: Finding, cents: number, expected: Purpose | undefined, payee: string | undefined, holder?: Holder) {
+    // Unknown beneficiaries cannot be assumed to be the same person.
+    const key = JSON.stringify([finding.code, expected, finding.account_ids, holder?.key,
+      payee?.toLowerCase().replace(/\s+/g, " ") || finding.transaction_ids]);
+    const group = groups.get(key);
+    if (!group) {
+      groups.set(key, { finding, cents });
+      findings.push(finding);
+      return;
+    }
+    const first = group.finding;
+    group.cents += cents;
+    first.count = (first.count ?? 1) + 1;
+    first.amounts = { amount: group.cents / 100 };
+    first.transaction_ids!.push(...finding.transaction_ids!);
+    first.journal_ids!.push(...finding.journal_ids!);
+    first.cause_ids!.push(...finding.cause_ids!);
+    if (finding.dimension_ids) first.dimension_ids = [...new Set([...(first.dimension_ids ?? []), ...finding.dimension_ids])];
+    if (finding.code === "payment_purpose_mismatch" && expected) {
+      first.message = `${first.count} makse selgitus viitab ${label[expected]}, aga maksed on kirjendatud kontole ${first.account_ids![0]}.`;
+      first.question = "Mille eest need maksed tehti?";
+    } else {
+      first.message = `${first.count} maksel erineb saaja nimi võla omaniku nimest.`;
+    }
+  }
   for (const t of data.transactions) {
     if (t.is_deleted || t.status !== "CONFIRMED" || t.date < data.period.from || t.date > data.end ||
       bankTransactionDirection(t) === "incoming") continue;
@@ -94,7 +127,7 @@ export function checkPayments(data: YearLedger): CheckResult {
       // A bank reversal must point back to this payment on the same account.
       r.postings.some(q => !q.is_deleted && (q.accounts_id === t.accounts_id
         ? linked(r) && q.accounts_dimensions_id == bankDimension
-        : expected && map.get(q.accounts_id) === expected) && debit(q, r) === amount));
+        : expected && fitsPurpose(q.accounts_id, expected)) && debit(q, r) === amount));
     if (match) used.add(match);
     return !!match;
   }
@@ -111,8 +144,10 @@ export function checkPayments(data: YearLedger): CheckResult {
       return;
     }
     const expected = purpose(t);
-    const lines = j.postings.filter(p => !p.is_deleted && map.has(p.accounts_id) && debit(p, j) > 0);
+    const debits = j.postings.filter(p => !p.is_deleted && p.type === "D" && debit(p, j) > 0);
+    const lines = debits.filter(p => map.has(p.accounts_id));
     if (expected && !lines.length) {
+      if (debits.length && debits.every(p => suppliers.has(p.accounts_id) || fitsPurpose(p.accounts_id, expected))) return;
       // Some liabilities are paid through an advance or clearing account.
       // Require the whole amount, the same holder and a matching settlement.
       const via = j.postings.find(p => !p.is_deleted && p.accounts_id !== bank && debit(p, j) === paid);
@@ -121,8 +156,7 @@ export function checkPayments(data: YearLedger): CheckResult {
       else gaps.push(`Tehingu ${t.id} kandel puudub tunnus.`);
       return;
     }
-    const fits = lines.some(p => map.get(p.accounts_id) === expected ||
-      (expected === "rent" && map.get(p.accounts_id) === "salary"));
+    const fits = expected && debits.some(p => fitsPurpose(p.accounts_id, expected));
     for (const p of lines) {
       const id = p.accounts_id;
       const amount = debit(p, j);
@@ -133,10 +167,11 @@ export function checkPayments(data: YearLedger): CheckResult {
       const base = { date: t.date, transaction_ids: [t.id!], journal_ids: [j.id!], account_ids: [id],
         amounts: { amount: amount / 100 }, cause_ids: ["journal:" + j.id, "transaction:" + t.id] };
       if (expected && mismatch) {
-        findings.push({ ...base, code: "payment_purpose_mismatch", level: "question",
+        record({ ...base, code: "payment_purpose_mismatch", level: "question",
+          party: bankName || clientName,
           message: `Makse selgitus viitab ${label[expected]}, aga kanne on kontol ${id}.`,
           question: "Mille eest see makse tehti?",
-          action: "Võrdle makse selgitust lepingu ja kande kontoga." });
+          action: "Võrdle makse selgitust lepingu ja kande kontoga." }, amount, expected, bankName || clientName);
         return;
       }
       const payee = bankName || (t.clients_id !== j.clients_id ? clientName : undefined);
@@ -151,12 +186,12 @@ export function checkPayments(data: YearLedger): CheckResult {
       if ([holder.name, holder.client?.alt_name, holder.client?.bank_account_custom_name]
         .some(name => name && sameName(name, payee))) continue;
       if (unique?.holder && unique.source.id != null) base.journal_ids.push(unique.source.id);
-      findings.push({ ...base, code: "payment_holder_mismatch", level: "question",
+      record({ ...base, code: "payment_holder_mismatch", level: "question",
         party: holder.name + " / " + payee, client_id: holder.client?.id,
         ...(p.accounts_dimensions_id == null ? {} : { dimension_ids: [p.accounts_dimensions_id] }),
         message: "Võla omaniku nimi erineb pangamakse saaja nimest.",
         question: "Kas võla omanik lubas maksta teisele saajale?",
-        action: "Võrdle saajat arvestuse või otsusega. Kontrolli ka volitust ja makse kättesaamist." });
+        action: "Võrdle saajat arvestuse või otsusega. Kontrolli ka volitust ja makse kättesaamist." }, amount, expected, payee, holder);
       return;
     }
   }
@@ -187,5 +222,6 @@ export function checkPayments(data: YearLedger): CheckResult {
     gaps.push(`Makse otstarvet ei saanud kontrollida. Kanded ${unclear.slice(0, 10).join(", ")}${more}.`);
   }
   for (const id of tx.keys()) gaps.push(`Tehingu ${id} kinnitatud pangakannet ei leitud.`);
+  for (const f of findings) if (f.count) f.journal_ids = [...new Set(f.journal_ids)];
   return { findings, gaps };
 }

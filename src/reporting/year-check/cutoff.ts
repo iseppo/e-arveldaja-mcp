@@ -36,7 +36,7 @@ function serviceRange(text: string, number: boolean): Range | undefined {
   }
   const numeric = /(?:^|[\s:])(?:(\d{4})[-./](\d{2})|(\d{1,2})[./](\d{4}))(?=$|[\s,;])/u.exec(text);
   let month: string | undefined;
-  if (numeric && (service || number || text.trim() === numeric[0].trim())) {
+  if (numeric && (service || (!number && text.trim() === numeric[0].trim()))) {
     month = parseStrictMonth((numeric[1] ?? numeric[4]) + "-" + (numeric[2] ?? numeric[3]).padStart(2, "0"))?.canonical;
   }
   for (const match of text.matchAll(/(?<!\p{L})(\p{L}{3,12})\.?\s+(\d{4})(?!\d)/gu)) {
@@ -56,7 +56,7 @@ function evidence(row: PeriodEntry, gaps: Set<string>): Range[] {
   const fields = [inv?.number, inv?.notes, row.journal.title, row.transaction?.description,
     ...(inv?.items ?? []).map(i => i.custom_title)];
   if (inv && "sale_invoice_type" in inv) fields.push(inv.invoice_content_text, inv.additional_info_content);
-  return fields.flatMap((field, index) => field ? serviceRange(field, index === 0) ?? [] : []);
+  return fields.flatMap(field => field ? serviceRange(field, field.trim() === inv?.number?.trim()) ?? [] : []);
 }
 
 export function checkCutoff(data: YearLedger): CheckResult {
@@ -76,10 +76,13 @@ export function checkCutoff(data: YearLedger): CheckResult {
     if (row.invoice && (!issued || !isStrictDate(issued))) gaps.add("Kande " + row.journal.id + " arve kuupäeva ei saanud kontrollida.");
     const ranges = evidence(row, gaps);
     const spans = ranges.some(r => r.from <= to && r.to > to || r.from < from && r.to >= from && date <= first);
-    const earlier = ranges.some(r => (date <= first && r.to < from) || (date > to && r.to >= from && r.to <= to));
+    const earlier = ranges.some(r => (date >= from && date <= first && r.to < from) || (date > to && r.to >= from && r.to <= to));
     const later = (date >= before && date <= to && ranges.some(r => r.from > to)) ||
       (date < from && ranges.some(r => r.from >= from && r.from <= to));
-    const split = issued && isStrictDate(issued) && ((issued >= from && issued <= to) !== (date >= from && date <= to));
+    const supportsBooking = ranges.length > 0 && ranges.every(r => date < from ? r.to < from
+      : date > to ? r.from > to : r.from >= from && r.to <= to);
+    const split = !supportsBooking && issued && isStrictDate(issued) &&
+      ((issued >= from && issued <= to) !== (date >= from && date <= to));
     const reason = spans ? "Teenuseperiood ulatub üle majandusaasta piiri. Jaotuskannet ei leidnud."
       : earlier || later ? "Teenuse aeg ja kanne on eri majandusaastates."
       : split ? "Arve ja kande kuupäevad on eri majandusaastates." : undefined;

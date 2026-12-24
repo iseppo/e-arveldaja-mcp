@@ -25,36 +25,42 @@ interface Movement {
   client?: number;
 }
 
-// A historical repayment may be missing its loan's opening holder. Compare
-// all such repayments together so a common opening is never spent twice.
-function unresolvedOpening(data: YearLedger, groups: Iterable<Movement[]>, opening: Map<number, number>) {
-  const candidates = new Map<number, { total: number; rows: Movement[] }>();
-  for (const rows of groups) {
-    const accounts = new Map<number, Movement[]>();
-    for (const r of rows) {
-      if (!opening.has(r.account)) continue;
-      const list = accounts.get(r.account) ?? [];
-      list.push(r);
-      accounts.set(r.account, list);
-    }
-    for (const [id, list] of accounts) {
-      if (list.some(r => r.j.effective_date >= data.period.from && r.j.operation_type !== "INITIAL")) continue;
-      const balance = list.reduce((sum, r) => sum + r.cents, 0);
-      if (balance >= 0) continue;
-      const candidate = candidates.get(id) ?? { total: 0, rows: [] };
-      candidate.total -= balance;
-      candidate.rows.push(...list);
-      candidates.set(id, candidate);
-    }
-  }
-  const unresolved = new Set<Movement>();
-  for (const [id, group] of candidates) {
-    if (group.total <= opening.get(id)!) for (const r of group.rows) unresolved.add(r);
-  }
-  return unresolved;
+interface Opening {
+  cents: number;
+  claims: { cents: number; day: string; cause?: Journal }[];
+  rows: Movement[];
 }
 
-function review(data: YearLedger, holder: Holder, rows: Movement[]): Finding | undefined {
+// Each holder needs at most their largest daily shortfall from the shared
+// opening. Compare the sum once, without guessing who owns the excess.
+function checkOpening(account: number, opening: Opening, gapClients: Set<number>): Finding | undefined {
+  if (!opening.claims.length) return;
+  const clients = [...new Set(opening.rows.flatMap(r => r.client == null ? [] : [r.client]))].sort((a, b) => a - b);
+  for (const id of clients) gapClients.add(id);
+  const excess = opening.claims.reduce((sum, claim) => sum + claim.cents, -opening.cents);
+  if (excess <= 0) return;
+  const { day, cause } = opening.claims.sort((a, b) => b.day.localeCompare(a.day))[0];
+  const ids = opening.rows.map(r => r.j).sort((a, b) => b.effective_date.localeCompare(a.effective_date))
+    .flatMap(j => j.id == null ? [] : [j.id]);
+  if (cause?.id != null) ids.unshift(cause.id);
+  return {
+    code: "loan_review", level: "question", date: day, account_ids: [account], journal_ids: [...new Set(ids)],
+    ...(clients.length === 1 ? { client_id: clients[0] } : clients.length ? { client_ids: clients } : {}),
+    ...(cause?.id != null ? { cause_ids: ["journal:" + cause.id] } : {}),
+    amounts: { peak_reversed: excess / 100 },
+    message: "Laenude tagasimaksed ületasid põhiosa ka pärast kliendita algsaldo arvestamist.",
+    question: "Kuidas jagunes algsaldo laenude vahel?",
+    action: "Võrdle algsaldot, tagasimakseid ja tasaarvestusi laenulepingutega.",
+  };
+}
+
+interface Evidence {
+  openings: Map<number, Opening>;
+  interest: Map<string, { earned: number; expense: number }>;
+  gaps: Map<string, string>;
+}
+
+function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], evidence: Evidence): Finding | undefined {
   const balances = { lent: 0, borrowed: 0, advance: 0, earned: 0, expense: 0 };
   let peak = 0, date: string | undefined, cause: Journal | undefined;
   let advanceAfter = 0, cleared = false;
@@ -69,14 +75,32 @@ function review(data: YearLedger, holder: Holder, rows: Movement[]): Finding | u
       corrections.add(r);
     }
   }
+  const shared = new Map<number, {
+    balance: number; role: "lent" | "borrowed"; peak: number; day: string; cause?: Journal; lastPayment?: Journal;
+  }>();
+  let lent = 0, borrowed = 0;
   const inspect = (day: string) => {
-    const reversed = Math.max(-balances.lent, -balances.borrowed);
+    // Net maturities for this holder first. Only the account with an
+    // unassigned opening can explain any remaining shortfall.
+    const net = { lent: balances.lent, borrowed: balances.borrowed };
+    for (const state of shared.values()) {
+      const need = Math.min(-state.balance, -net[state.role]);
+      if (need <= 0) continue;
+      net[state.role] += need;
+      if (need > state.peak) {
+        state.peak = need;
+        state.day = day;
+        state.cause = state.lastPayment?.effective_date === day ? state.lastPayment : undefined;
+      }
+    }
+    ({ lent, borrowed } = net);
+    const reversed = Math.max(-lent, -borrowed);
     if (reversed <= peak) return;
     peak = reversed;
     date = day;
-    const direction = -balances.lent === peak ? "lent" : "borrowed";
+    const direction = -lent === peak ? "lent" : "borrowed";
     cause = before.find(r => r.j.effective_date === day && r.role === direction &&
-      r.j.operation_type !== "INITIAL" && r.cents < 0 && !corrections.has(r))?.j;
+      !shared.has(r.account) && r.j.operation_type !== "INITIAL" && r.cents < 0 && !corrections.has(r))?.j;
   };
   let day = data.period.from;
   for (const r of before) {
@@ -87,17 +111,44 @@ function review(data: YearLedger, holder: Holder, rows: Movement[]): Finding | u
       day = r.j.effective_date;
     }
     if (current || (r.role !== "earned" && r.role !== "expense")) balances[r.role] += r.cents;
+    if ((r.role === "lent" || r.role === "borrowed") && evidence.openings.has(r.account)) {
+      const state = shared.get(r.account) ?? { balance: 0, role: r.role, peak: 0, day };
+      state.balance += r.cents;
+      if (current && r.cents < 0) state.lastPayment = r.j;
+      shared.set(r.account, state);
+    }
   }
   inspect(day);
+  for (const [id, state] of shared) {
+    if (!state.peak) continue;
+    const opening = evidence.openings.get(id)!;
+    opening.claims.push({ cents: state.peak, day: state.day, cause: state.cause });
+    for (const r of before) if (r.account === id && !corrections.has(r)) opening.rows.push(r);
+  }
+  if (!holder) return;
   for (const r of rows) {
     if (r.j.effective_date <= data.end || r.role !== "advance" || r.j.operation_type === "INITIAL") continue;
     advanceAfter += r.cents;
     if (balances.advance + advanceAfter <= 0) cleared = true;
   }
-  const { lent, borrowed, advance, earned, expense } = balances;
+  const { advance, earned, expense } = balances;
   const c = holder.client;
   const related = (lent || borrowed || peak) && holder.related;
-  const noInterest = (lent > 0 && earned <= 0) || (borrowed > 0 && expense <= 0);
+  const missingInterest = (kind: "earned" | "expense") => {
+    const role = kind === "earned" ? "lent" : "borrowed";
+    // An unclaimed accrual may be under a separate servicing client.
+    // It supports a gap, never attribution to a particular loan.
+    const possible = [...evidence.interest.values()].some(totals => totals[kind] > 0);
+    if (!possible) return true;
+    const loan = before.find(r => r.role === role);
+    const reason = evidence.gaps.get(holder.key) ?? `Kandel ${loan?.j.id} on laen.`;
+    if (!reason.includes("intressikannet")) {
+      evidence.gaps.set(holder.key, reason + " Aasta intressikannet ei saanud laenuga kindlalt siduda.");
+    }
+    return false;
+  };
+  const noInterest = (lent > 0 && earned <= 0 && missingInterest("earned")) ||
+    (borrowed > 0 && expense <= 0 && missingInterest("expense"));
   const openAdvance = advance > 0 && !cleared;
   const notes: string[] = [];
   if (peak) notes.push("Laenu saldo suund oli vähemalt ühel päeval vastupidine.");
@@ -134,9 +185,10 @@ export function checkLoans(data: YearLedger): CheckResult {
   const creditNormal = new Set(data.accounts.filter(a => a.balance_type === "C").map(a => a.id));
   const holders = holderLookup(data);
   const groups = new Map<string, { holder: Holder; rows: Movement[] }>();
-  const gaps = new Set<string>();
+  const gaps = new Map<string, string>();
   const gapClients = new Set<number>();
-  const opening = new Map<number, number>();
+  const evidence: Evidence = { openings: new Map(), interest: new Map(), gaps };
+  const anonymous = new Map<number, Movement[]>();
   let active = false;
   const journals = data.journals.filter(j => j.registered && !j.is_deleted && j.effective_date <= data.asOf &&
     !(j.effective_date > data.end && data.invalidEur?.has(j.id!)))
@@ -149,20 +201,37 @@ export function checkLoans(data: YearLedger): CheckResult {
       if (!interest && j.effective_date <= data.end) active = true;
       const dim = holders.dimension(p);
       const common = !dim && kind === "advance" && p.accounts_dimensions_id != null;
-      const holder: Holder | undefined = dim ?? (common ? { key: "account:" + p.accounts_id } : holders.byClient(j.clients_id));
+      const journalHolder = holders.byClient(j.clients_id);
+      const holder: Holder | undefined = dim ?? (common ? { key: "account:" + p.accounts_id } : journalHolder);
       const sign = (interest ? creditNormal.has(p.accounts_id) : kind === "borrowed") ? -1 : 1;
       const cents = sign * debit(p, j);
+      if (interest && j.effective_date >= data.period.from && j.operation_type !== "INITIAL") {
+        const key = holder?.key ?? "";
+        const totals = evidence.interest.get(key) ?? { earned: 0, expense: 0 };
+        totals[kind] += cents;
+        evidence.interest.set(key, totals);
+      }
       if (!holder) {
-        if (!interest) gaps.add(`Kande ${j.id} saldo omanikku ei saanud tuvastada.`);
-        if ((kind === "lent" || kind === "borrowed") && (j.effective_date < data.period.from || j.operation_type === "INITIAL")) {
-          opening.set(p.accounts_id, (opening.get(p.accounts_id) ?? 0) + cents);
+        const key = "unassigned:" + p.accounts_id;
+        if ((kind === "lent" || kind === "borrowed") &&
+          (j.effective_date < data.period.from || j.operation_type === "INITIAL")) {
+          if (!evidence.openings.has(p.accounts_id)) {
+            gaps.set(key, `Konto ${p.accounts_id} algsaldo jaotust ei saanud kontrollida. Kandel ${j.id} puudub klient.`);
+            evidence.openings.set(p.accounts_id, { cents: 0, claims: [], rows: [] });
+          }
+          const opening = evidence.openings.get(p.accounts_id)!;
+          opening.cents += cents;
+          opening.rows.push({ j, role: kind, account: p.accounts_id, cents });
+        } else if (!interest) {
+          if (!gaps.has(key)) gaps.set(key, `Kande ${j.id} saldo omanikku ei saanud tuvastada.`);
+          const list = anonymous.get(p.accounts_id) ?? [];
+          list.push({ j, role: kind, account: p.accounts_id, cents });
+          anonymous.set(p.accounts_id, list);
         }
         continue;
       }
-      if ((kind === "lent" || kind === "borrowed") && holder.name && !holder.client) {
-        gaps.add(`Kande ${j.id} saldo omaniku seotust ei saanud kontrollida.`);
-      } else if (!interest && !common && !holder.name) {
-        gaps.add(`Kande ${j.id} saldo omaniku nime ja seotust ei saanud kontrollida.`);
+      if (!interest && !common && (!holder.name || (!holder.client && kind !== "advance")) && !gaps.has(holder.key)) {
+        gaps.set(holder.key, `Kande ${j.id} saldo omaniku ${holder.name ? "" : "nime ja "}seotust ei saanud kontrollida.`);
         if (!dim && j.clients_id != null) gapClients.add(j.clients_id);
       }
       const group = groups.get(holder.key) ?? { holder, rows: [] };
@@ -173,11 +242,21 @@ export function checkLoans(data: YearLedger): CheckResult {
   }
   if (!active) return { findings: [], notApplicable: "Laenude ja aruandvate isikute kandeid ei leitud." };
   const findings: Finding[] = [];
-  const uncertain = unresolvedOpening(data, [...groups.values()].map(g => g.rows), opening);
-  for (const r of uncertain) if (r.client != null) gapClients.add(r.client);
+  for (const [id, opening] of evidence.openings) if (opening.cents <= 0) evidence.openings.delete(id);
+  for (const [id, rows] of anonymous) if (evidence.openings.has(id)) review(data, undefined, rows, evidence);
+  // Interest already attributed to a principal cannot explain a second loan.
+  for (const [key, totals] of evidence.interest) {
+    const rows = groups.get(key)?.rows;
+    if (rows?.some(r => r.role === "lent")) totals.earned = 0;
+    if (rows?.some(r => r.role === "borrowed")) totals.expense = 0;
+  }
   for (const { holder, rows } of groups.values()) {
-    const f = review(data, holder, rows.filter(r => !uncertain.has(r)));
+    const f = review(data, holder, rows, evidence);
     if (f) findings.push(f);
   }
-  return { findings, gaps: [...gaps], ...(gapClients.size ? { gapClientIds: [...gapClients].sort((a, b) => a - b) } : {}) };
+  for (const [id, opening] of evidence.openings) {
+    const f = checkOpening(id, opening, gapClients);
+    if (f) findings.push(f);
+  }
+  return { findings, gaps: [...gaps.values()], ...(gapClients.size ? { gapClientIds: [...gapClients].sort((a, b) => a - b) } : {}) };
 }

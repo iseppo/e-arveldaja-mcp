@@ -1,5 +1,6 @@
 import { readCurrentYearProfitAccountRule } from "../../accounting-rules.js";
 import { JournalDetailLimitError } from "../../api/journals.api.js";
+import { cachedCompanyVatStatus } from "../../company-vat-status.js";
 import { ConnectionSwitchInterruptedError } from "../../connection-safety.js";
 import { resolveFinancialPeriod } from "../../financial-period.js";
 import { todayInTallinn } from "../../local-date.js";
@@ -8,15 +9,50 @@ import { isSetupModeError } from "../../server/setup-mode.js";
 import { isStrictDate } from "../../strict-date.js";
 import { readStatementBalances } from "../../statement-balance-store.js";
 import type { ApiContext } from "../../tools/crud-tools.js";
-import type { Account, Journal } from "../../types/api.js";
+import type { Account, Journal, PurchaseInvoice } from "../../types/api.js";
 import { resolveCloseAccounts } from "../../year-end-closing-journal.js";
-import { detailGetLimit, runYearCheck, unavailable, type YearCheckResult } from "./report.js";
-import type { ApprovedFigures, LegalForm } from "./types.js";
+import { detailGetLimit, purchaseDetailLimit, runYearCheck, unavailable, type YearCheckResult } from "./report.js";
+import type { ApprovedFigures, LegalForm, VatPeriod } from "./types.js";
 
 export interface YearCheckOptions {
   year: number;
   period?: { from?: string; to?: string };
   approved?: ApprovedFigures;
+  vatHistory?: VatPeriod[];
+  assetThreshold?: number;
+}
+
+async function savedPeriod(api: ApiContext, asOf: string): Promise<VatPeriod[] | undefined> {
+  const info = await read(() => api.readonly.getVatInfo());
+  if (!info || !Object.hasOwn(info, "vat_number") ||
+    (info.vat_number != null && typeof info.vat_number !== "string")) return;
+  const state = cachedCompanyVatStatus(info, new Date(), "readOnly");
+  if (state.status === "unknown" || state.lookup?.stale || !state.effective_from ||
+    !isStrictDate(state.effective_from) || state.effective_from > asOf) return;
+  return [{ from: state.effective_from, to: asOf, status: state.status }];
+}
+
+/** Supplement list headers only with matching line evidence. The separate
+ * purchase budget cannot starve the journal reads needed by every check. */
+async function purchaseDetails(api: ApiContext, purchases: PurchaseInvoice[] | null, start: string, end: string) {
+  if (!purchases) return;
+  const pending = purchases.filter(i => !i.is_deleted && i.status === "CONFIRMED" && !i.items?.length &&
+    i.journal_date >= start && i.journal_date <= end)
+    .sort((a,b) => Math.abs(b.base_net_price ?? b.net_price ?? 0) - Math.abs(a.base_net_price ?? a.net_price ?? 0))
+    .slice(0, purchaseDetailLimit);
+  for (let n = 0; n < pending.length; n += 5) {
+    await Promise.all(pending.slice(n, n+5).map(async i => {
+      const detail = await read(() => api.purchaseInvoices.get(i.id!));
+      if (!detail || detail.is_deleted || !Array.isArray(detail.items) || !detail.items.length ||
+        !detail.items.every(item => item && typeof item === "object")) return;
+      const fields = ["id","clients_id","number","status","create_date","journal_date","cl_currencies_id","net_price","gross_price"] as const;
+      if (!fields.every(key => i[key] === detail[key])) return;
+      i.items = detail.items;
+      if (Array.isArray(detail.transactions)) i.transactions = [...new Set([...(i.transactions ?? []), ...detail.transactions])];
+      i.paid_in_cash ??= detail.paid_in_cash;
+      i.cash_payment_date ??= detail.cash_payment_date;
+    }));
+  }
 }
 
 function form(name?: string | null): LegalForm {
@@ -150,11 +186,17 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
   } catch {
     statementGap = "Salvestatud pangaväljavõtete lõppsaldosid ei saanud lugeda.";
   }
+  const invoices = ordered(purchases)?.map(i => ({ ...i })) ?? null;
+  const [vatHistory] = await Promise.all([
+    input.vatHistory ?? savedPeriod(api, asOf),
+    purchaseDetails(api, invoices, period.from.slice(0, 4) + "-01-01", end),
+  ]);
   return runYearCheck({
+    vatHistory, assetThreshold: input.assetThreshold,
     statements, statementGap, bankAccounts: banks,
     year, period, incompleteOpening, closeAccounts, profitAccountRule, profitRuleGap, asOf, end, salesDisabled: !enableSales,
     legalForm: form(info?.invoice_company_name), approved: input.approved, accounts: chart, journals,
-    sales: ordered(sales), purchases: ordered(purchases), transactions: ordered(transactions),
+    sales: ordered(sales), purchases: invoices, transactions: ordered(transactions),
     dimensions: ordered(dimensions), clients: ordered(clients),
   });
 }

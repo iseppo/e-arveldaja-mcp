@@ -6,6 +6,7 @@
  */
 
 export const LIMITED_VAT_GUIDANCE_VERIFIED_AT = "2026-11-07";
+export const LIMITED_GOODS_THRESHOLD_EUR = 10_000;
 
 export interface LimitedVatGuidanceSection {
   id: "why" | "what_it_means" | "how_to_register" | "after_registering" | "monthly_routine" | "oss_caveat";
@@ -33,7 +34,7 @@ const SECTIONS: readonly LimitedVatGuidanceSection[] = [
     title: "Miks see vajalik on",
     paragraphs: [
       "Kui ettevõte ei ole käibemaksukohustuslasena registreeritud ja ostab välismaa ettevõttelt, kes ei ole Eestis registreeritud, KMS § 10 lg 5 nimetatud teenuseid, tuleb end registreerida piiratud maksukohustuslaseks alates teenuse saamise päevast (KMS § 21 lg 1).",
-      "Teenuste puhul piirmäära ei ole: kohustus tekib kohe esimese sellise teenuse saamisel. 10 000 € piirmäär kehtib ainult kaupade ühendusesisesele soetamisele (KMS § 21 lg 2).",
+      `Teenuste puhul piirmäära ei ole: kohustus tekib kohe esimese sellise teenuse saamisel. ${LIMITED_GOODS_THRESHOLD_EUR.toLocaleString("en-US").replace(",", " ")} € piirmäär kehtib ainult kaupade ühendusesisesele soetamisele (KMS § 21 lg 2).`,
       "KMS § 10 lg 5 teenused on: 1) intellektuaalomandi õigused, 2) reklaam, 3) konsultatsiooni-, raamatupidamis-, õigus-, auditi-, inseneri-, tõlke-, andmetöötlus- ja infoteenus, 4) finants- ja kindlustusteenus (v.a seifirent), 5) personali andmine, 6) vallasasja rent (v.a transpordivahend), 7) elektroonilise side teenus, 8) elektrooniliselt osutatav teenus, 9) gaasi-, elektri- ja soojusvõrgu juurdepääs, 10) heitkoguse ühikud, 11) punktides 1–10 nimetatust hoidumine.",
       "Pilveteenused, SaaS-tarkvara ja tehisintellekti API-d on tavaliselt punkt 3 ja/või punkt 8.",
       "Selles tööriistas ei loeta panga-, makse-, Wise'i ega Lightyeari tasusid (finantsteenused) kohustuse tekitajaks; omanik saab iga tarnija puhul selle otsuse üle kirjutada.",

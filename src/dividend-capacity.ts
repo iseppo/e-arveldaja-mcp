@@ -4,7 +4,7 @@
  * lg 1 (NET-based): approved retained earnings + approved profit for the year,
  * minus every distribution booked since the report (registered or draft, any
  * later date). The ledger is only a cross-check of the approved figure.
- * lg 3 (GROSS-based): as-of net assets − (share capital + restricted reserves)
+ * Additional prudential test (GROSS-based): as-of net assets − (share capital + restricted reserves)
  * − commitments of drafts and of journals dated after the dividend date.
  *
  * Pure: no API access. All arithmetic is in integer cents.
@@ -349,7 +349,7 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
     holds.push({ code: "pre_report_equity_draft", journals: heldDrafts.map(identity) });
   }
   // A pre-report draft without an equity posting that reduces net assets
-  // (e.g. a pending year-end expense): lg 3 would read net assets without it,
+  // (e.g. a pending year-end expense): the gross test would read net assets without it,
   // while the approved figures may already include it.
   const reducingDrafts = live.filter(j =>
     preReportDraft(j) && !heldDrafts.includes(j) && delta(j, inNa) < 0);
@@ -385,7 +385,7 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
   }
   const lg1Cents = approvedCents - totalDCents;
 
-  // lg 3: as-of net assets and floor over registered journals up to the dividend date.
+  // Prudential check: as-of net assets and floor over registered journals up to the dividend date.
   const asOf = live.filter(j => j.registered === true && j.effective_date <= effectiveDate);
   const naCents = asOf.reduce((s, j) => s + delta(j, inNa), 0);
   const balanceCents = (account: number) => asOf.reduce((s, j) => s + delta(j, id => id === account), 0);
@@ -452,7 +452,7 @@ export function computeDividendCapacity(input: DividendCapacityInput): DividendC
 }
 
 /**
- * Largest integer-cent net n with n ≤ lg 1 and n + CIT(n) ≤ lg 3 headroom, CIT
+ * Largest integer-cent net n with n ≤ lg 1 and n + CIT(n) ≤ prudential headroom, CIT
  * rounded exactly as booked. n + CIT(n) is strictly increasing, so binary search.
  */
 export function maxNetDividend(lg1Cents: number, headroomCents: number, rate: CitRate): {

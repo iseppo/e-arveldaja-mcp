@@ -2,6 +2,8 @@ import { listAccountDimensionPostings, verifiedPostingEurAmount } from "../../ac
 import { findDuplicatePostingsInJournals } from "../../bank-posting-duplicate-guard.js";
 import { bankTransactionDirection } from "../../bank-transaction-direction.js";
 import { positiveEurAmount } from "../../banking/eur-amount-proof.js";
+import { addUtcDays, businessDaysApart } from "../../date-utils.js";
+import { loanRole } from "./loans.js";
 import { exactCents } from "../../money-cents.js";
 import { buildBankDimensionCandidates } from "../../resolution/bank-account-resolution.js";
 import { isStrictDate } from "../../strict-date.js";
@@ -18,10 +20,12 @@ export function bankAccountIds(data: YearLedger) {
   const linked = new Set(buildBankDimensionCandidates(data.bankAccounts ?? [], data.dimensions ?? [])
     .map(c => c.accounts_dimensions_id));
   const evidence = new Set((data.dimensions ?? []).filter(d => d.id && linked.has(d.id)).map(d => d.accounts_id));
-  for (const t of data.transactions ?? []) if (isNonVoidTransaction(t) && t.accounts_id) evidence.add(t.accounts_id);
+  for (const t of data.transactions ?? []) {
+    if (t.bank_accounts_id && t.accounts_id && isNonVoidTransaction(t)) evidence.add(t.accounts_id);
+  }
   return new Set(data.accounts.filter(a => {
     const name = a.name_est + " " + a.name_eng;
-    return a.account_type_est === "Varad" && a.balance_type === "D" && !a.is_fixed_asset &&
+    return a.account_type_est === "Varad" && a.balance_type === "D" && !a.is_fixed_asset && !loanRole(a) &&
       (evidence.has(a.id) || cash.test(name) || bank.test(name) || facility.test(name) || broker.test(name));
   }).map(a => a.id));
 }
@@ -37,13 +41,15 @@ function statement(data: YearLedger, id: number, gaps: string[]) {
   gaps.push("Alamkonto " + id + " väljavõtte lõppsaldo pole eurodes üheselt teada.");
 }
 
-function accountOf(data: YearLedger, tx: Transaction) {
+type BankPosition = Pick<Transaction, "accounts_id" | "accounts_dimensions_id" | "date">;
+
+function accountOf(data: YearLedger, tx: BankPosition) {
   return tx.accounts_id ?? data.dimensions?.find(d => d.id === tx.accounts_dimensions_id)?.accounts_id;
 }
 
 // A balanced import rebuts a suspected duplicate only on this very dimension.
 // Never count unconfirmed transactions in the confirmed ledger balance.
-export function statementAgrees(data: YearLedger, tx: Transaction): boolean {
+export function statementAgrees(data: YearLedger, tx: BankPosition): boolean {
   const account = accountOf(data, tx);
   const dim = tx.accounts_dimensions_id;
   if (!account || !dim || data.incompleteOpening || data.statementGap || tx.date > data.end) return false;
@@ -142,13 +148,19 @@ function unposted(data: YearLedger, transactions: Transaction[], gaps: string[])
 export function checkBank(data: YearLedger): CheckResult {
   const gaps: string[] = [], findings: Finding[] = [];
   const accounts = bankAccountIds(data);
+  const advances = new Set(data.accounts.filter(a => loanRole(a) === "advance").map(a => a.id));
   const transactions = (data.transactions ?? []).filter(t => {
     if (!isNonVoidTransaction(t)) return false;
     if (!isStrictDate(t.date) || !["PROJECT","CONFIRMED"].includes(t.status ?? "")) {
       gaps.push("Tehingu " + t.id + " kuupäev või olek pole teada.");
       return false;
     }
-    return t.date >= data.period.from && t.date <= data.end;
+    if (t.date < data.period.from || t.date > data.end) return false;
+    const account = accountOf(data, t);
+    if (account && advances.has(account)) return false;
+    if (account && accounts.has(account)) return true;
+    gaps.push("Tehingu " + t.id + " pangakonto pole teada.");
+    return false;
   });
   if (!data.transactions) gaps.push("Pangatehinguid ei saanud lugeda.");
   if (data.bankAccounts === null || data.dimensions === null) {
@@ -163,6 +175,9 @@ export function checkBank(data: YearLedger): CheckResult {
   let checked = 0;
   for (const a of data.accounts.filter(a => accounts.has(a.id))) {
     const rows = listAccountDimensionPostings(data.journals, a.id, { dateTo: data.end });
+    const later = listAccountDimensionPostings(data.journals.filter(j => j.effective_date <= data.asOf &&
+      j.operation_type !== "INITIAL" && !data.invalidEur?.has(j.id!)), a.id,
+      { dateFrom: addUtcDays(data.end, 1), dateTo: addUtcDays(data.end, 5) });
     const dimensions = new Set(rows.flatMap(r => r.accounts_dimensions_id ? [r.accounts_dimensions_id] : []));
     const mapped = data.dimensions?.filter(d => !d.is_deleted && d.accounts_id === a.id) ?? [];
     for (const d of mapped) if (d.id && statementDimensions.has(d.id)) dimensions.add(d.id);
@@ -183,11 +198,30 @@ export function checkBank(data: YearLedger): CheckResult {
         const day = r.date < data.period.from ? data.period.from : r.date;
         days.set(day, (days.get(day) ?? 0) + (r.type === "D" ? 1 : -1) * exactCents(r.amount));
       }
-      let cents = 0, low = 0, date = "";
-      for (const day of [...days.keys()].sort()) {
-        cents += days.get(day)!;
-        if (cents < low) { low = cents; date = day; }
+      const physical = cash.test(label);
+      // Test each continuous deficit separately. Subsequent receipts can
+      // explain settlement timing, but must never change the closing balance.
+      if (!physical) for (const r of later) {
+        if ((id && r.accounts_dimensions_id !== id) || (!id && unassigned && mapped.length)) continue;
+        days.set(r.date, (days.get(r.date) ?? 0) + (r.type === "D" ? 1 : -1) * exactCents(r.amount));
       }
+      let cents = 0, running = 0, low = 0, date = "";
+      let episode: { start: string; date: string; low: number } | undefined;
+      for (const day of [...days.keys()].sort()) {
+        running += days.get(day)!;
+        if (day <= data.end) {
+          cents = running;
+          if (cents < 0) episode ??= { start: day, date: day, low: cents };
+          if (episode && cents < episode.low) { episode.low = cents; episode.date = day; }
+        }
+        if (episode && running >= 0) {
+          if (episode.low < low && (physical || businessDaysApart(episode.start, day) > 3)) {
+            ({ low, date } = episode);
+          }
+          episode = undefined;
+        }
+      }
+      if (episode && episode.low < low) ({ low, date } = episode);
       if (!cents && !(id && statementDimensions.has(id)) &&
         !rows.some(r => r.date >= data.period.from && (!id || r.accounts_dimensions_id === id)) &&
         !transactions.some(t => t.accounts_dimensions_id === id)) continue;
@@ -196,7 +230,6 @@ export function checkBank(data: YearLedger): CheckResult {
       if (expected !== cents) balances.push({ account_id: a.id, dimension_id: id, balance: cents / 100,
         ...(expected != null ? { statement: expected / 100, difference: (cents - expected) / 100 } : {}) });
       if (low >= 0 || facility.test(label) || broker.test(label) || (b && (b.credit_limit ?? 0) >= -low / 100)) continue;
-      const physical = cash.test(label);
       findings.push({
         code: "negative_cash", level: "question", date, amounts: { amount: -low / 100 },
         cause_ids: [balanceCause(a.id, id)],

@@ -1055,7 +1055,8 @@ class ReadingDocumentOperations {
       if (supplierClient?.id !== undefined) {
         isVatReg = await isCompanyVatRegistered(this.api, { purchaseDate: values.invoice_date });
         knownIban = sameIban(values.supplier_iban, supplierClient.bank_account_no) ? values.supplier_iban ?? undefined : undefined;
-        const suggestion = await computeBookingSuggestion(this.api, { clients_id: supplierClient.id, description: suggestionDescription, documentVatNo: values.supplier_vat });
+        const suggestion = await computeBookingSuggestion(this.api, { clients_id: supplierClient.id, description: suggestionDescription,
+          documentVatNo: values.supplier_vat, invoiceDate: values.invoice_date });
         bookingNotes = decisionNotes(suggestion);
         itemsSource = await resolveItemsSource(this.api, supplierClient.id, input.booking, suggestion);
         const template = itemsSource && "template" in itemsSource ? itemsSource.template : undefined;
@@ -1329,6 +1330,7 @@ class ReadingDocumentOperations {
             clients_id: plan.supplier_client_id,
             description: plan.suggestion_description ?? undefined,
             documentVatNo: final.supplier_vat,
+            invoiceDate: final.invoice_date,
           });
           if (canonicalPlanJson(decisionNotes(suggestion)) !== canonicalPlanJson(plan.booking_notes) || requiredDimensionChoices(suggestion, source).length) {
             holds.push({ code: "reading_booking_drift" });

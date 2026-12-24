@@ -25,7 +25,7 @@ const BASIS_KMS_DEDUCTION = "KMS § 29 lg 1 and 4: input VAT may be deducted onl
 const BASIS_KMS_RESTRICTIONS = "KMS § 30: input VAT on guest reception (külaliste vastuvõtt) and on catering or accommodation of the company's own employees is generally not deductible, except accommodation on a business trip (töölähetus).";
 const BASIS_KMS_INVOICE = "KMS § 31 and § 37: deducting an Estonian supplier's input VAT generally requires a compliant invoice; without an adequate source document, do not deduct it.";
 const BASIS_KMS_FOREIGN_SERVICE = "KMS § 29 lg 3 p 3, § 31 lg 3 and § 10: a service received from a foreign business may be subject to reverse charge (pöördmaksustamine) in Estonia, but the deduction still depends on business use and evidence.";
-const BASIS_KMS_PARTIAL = "KMS § 32 and the EMTA passenger-car guidance (EMTA sõiduauto juhis): with mixed use or VAT-exempt turnover only the taxable business share may be deducted; passenger-car costs are generally subject to the 50% cap.";
+const BASIS_KMS_PARTIAL = "KMS § 32 and the EMTA passenger-car guidance (EMTA sõiduauto juhis): with mixed use or VAT-exempt turnover only the taxable business share may be deducted; passenger-car costs are generally subject to the 50% cap (KMS § 30 lg 3, exceptions in lg 4).";
 
 function normalizedText(...parts: Array<string | undefined | null>): string {
   return parts
@@ -102,7 +102,7 @@ const Q_OWNER_DOCUMENT_COMPLETE = "Are the supplier, date, amount and VAT clearl
  * What a true/false answer to an owner-expense review question means:
  * - `proceed`: the booking may go ahead as answered;
  * - `limit_vat`: the booking may go ahead, but input VAT is not fully
- *   deductible (KMS § 29 lg 4, § 30 lg 4, § 32), so vat_deduction_mode
+ *   deductible (KMS § 29 lg 4, § 30 lg 3, § 32), so vat_deduction_mode
  *   must be "partial" or "none";
  * - `no_vat`: the booking may go ahead with NO input-VAT deduction (KMS § 30
  *   lg 1, e.g. guest reception), so vat_deduction_mode must be "none";
@@ -118,7 +118,7 @@ export interface OwnerExpenseQuestionEffect {
 const OWNER_EXPENSE_QUESTION_EFFECTS: ReadonlyMap<string, OwnerExpenseQuestionEffect> = new Map([
   // Not an M1 car → the passenger-car cap does not apply.
   [Q_OWNER_CAR_M1, { on_true: "proceed", on_false: "proceed" }],
-  // Private use not excluded → 50% cap (KMS § 30 lg 4).
+  // Private use not excluded → 50% cap (KMS § 30 lg 3).
   [Q_OWNER_CAR_PRIVATE_USE_EXCLUDED, { on_true: "proceed", on_false: "limit_vat" }],
   // Exempt / non-business turnover → deductible share shrinks (KMS § 32).
   [Q_OWNER_CAR_EXEMPT_TURNOVER, { on_true: "limit_vat", on_false: "proceed" }],
@@ -201,6 +201,8 @@ export function buildOwnerExpenseVatReviewGuidance(params: {
   };
 }
 
+// Old review cards used a different statutory citation. Both still require an explicit choice.
+const includesHalfDeduction = (text: string) => text.includes("half deductible (");
 const INPUT_VAT_QUESTION_START = "Is the VAT on this document";
 const FOREIGN_SERVICE_ACCOUNT_QUESTIONS: readonly string[] = [
   "Is the supplier a foreign business, and is the place of supply of the service in Estonia?",
@@ -215,7 +217,7 @@ const ACCOUNT_QUESTIONS: readonly string[] = [
 /** The input-VAT question of a held receipt. A saved rule answers it, except for a supplier whose VAT was deducted in half. */
 export function inputVatQuestion(questions: readonly string[]): { question: string; ruleAnswers: boolean } | undefined {
   const question = questions.find(candidate => candidate.startsWith(INPUT_VAT_QUESTION_START));
-  return question === undefined ? undefined : { question, ruleAnswers: !question.includes(INPUT_VAT_TREATMENTS.half_deductible) };
+  return question === undefined ? undefined : { question, ruleAnswers: !includesHalfDeduction(question) };
 }
 
 /** True for the questions that a chosen purchase account or article answers. */
@@ -331,7 +333,7 @@ export function buildReceiptReviewGuidance(params: {
 
   const vatHold = params.notes.find(note => note.startsWith(INPUT_VAT_HOLD_NOTE));
   const vatQuestion = vatHold !== undefined
-    ? `${INPUT_VAT_QUESTION_START} ${INPUT_VAT_TREATMENTS.not_deductible}, ${vatHold.includes(INPUT_VAT_TREATMENTS.half_deductible) ? `${INPUT_VAT_TREATMENTS.half_deductible}, ` : ""}or deductible?`
+    ? `${INPUT_VAT_QUESTION_START} ${INPUT_VAT_TREATMENTS.not_deductible}, ${includesHalfDeduction(vatHold) ? `${INPUT_VAT_TREATMENTS.half_deductible}, ` : ""}or deductible?`
     : undefined;
 
   if (missingFields.length > 0 || params.notes.some(note => note.includes("Missing supplier name"))) {

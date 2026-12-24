@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildAccountingRulesConnectionScope, initAccountingRulesConnection } from "../../accounting-rules.js";
@@ -23,11 +23,64 @@ function fixture(data: YearLedger = capitalLedger("planted")) {
   return { journals, api, read: (sales = true) => loadYearCheck(api as unknown as ApiContext, {
     year: 2032, period: { to: "2032-10-31" },
   }, sales, "2032-09-10"), full: () => loadYearCheck(api as unknown as ApiContext, {
-    year: data.year, period: data.period,
+    year: data.year, period: data.period, vatHistory: data.vatHistory, assetThreshold: data.assetThreshold,
   }, true, data.asOf) };
 }
 
 describe("GET list evidence", () => {
+  it("uses only dated bound VAT evidence without binding a legacy decision", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yc-vat-"));
+    try {
+      vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
+      const data = yearScenario("clean");
+      data.vatHistory = undefined;
+      const { api, full } = fixture(data);
+      Object.assign(api.readonly, { getVatInfo: async () => ({ vat_number: "EE000000000" }) });
+      const path = join(dir, "limited-vat.json");
+      const status = async () => (await full()).checks.find(c => c.id === 6)?.status;
+      expect(await status()).toBe("could_not_check");
+      const setting = { kind: "status", key: "company_vat_status", status: "full", effective_from: "2031-01-01" };
+      for (const vat_number of [undefined, "EE000000001", "EE000000000"]) {
+        const content = JSON.stringify([{ ...setting, vat_number }]);
+        writeFileSync(path, content);
+        expect(await status()).toBe(vat_number === "EE000000000" ? "clean" : "could_not_check");
+        expect(readFileSync(path, "utf8")).toBe(content);
+      }
+      expect(readdirSync(dir)).toEqual(["limited-vat.json"]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("bounds purchase reads, ignores mismatched detail and does not mutate list rows", async () => {
+    const data = yearScenario("clean");
+    data.purchases = Array.from({ length: 120 }, (_, i) => ({ ...data.purchases![0], id: 80100+i }));
+    const { api, full } = fixture(data);
+    const get = vi.fn(async () => ({ ...data.purchases![0], id: 1, items: [{ custom_title: "ÄRA_KUVA" }] }));
+    Object.assign(api.purchaseInvoices, { get });
+    const result = await full();
+    expect(get).toHaveBeenCalledTimes(result.purchase_detail_get_limit);
+    expect(result.purchase_detail_get_limit).toBeGreaterThan(0);
+    expect(result.purchase_detail_get_limit).toBeLessThanOrEqual(100);
+    expect(result.purchase_details_missing).toBe(120);
+    expect(data.purchases.every(i => i.items === undefined)).toBe(true);
+  });
+  it("keeps payment references from matching purchase detail for VAT dating", async () => {
+    const data = yearScenario("clean");
+    const { api, full } = fixture(data);
+    Object.assign(api.purchaseInvoices, { get: async () => ({ ...data.purchases![0], transactions: [78565],
+      items: [{ custom_title: "Materjal", purchase_accounts_id: 81012, total_net_price: 27.18, reversed_vat_id: 1 }] }) });
+    expect((await full()).checks.find(c => c.id === 6)?.gaps.join()).toMatch(/makse/iu);
+    expect(data.purchases![0].transactions).toBeUndefined();
+  });
+  it("reports unavailable purchase, transaction and client lists, while retaining independent bank evidence", async () => {
+    const data = yearScenario("clean");
+    data.transactions = null;
+    data.purchases = null;
+    const { api, full } = fixture(data);
+    api.clients.listAll = async () => { throw new Error("unavailable"); };
+    const report = await full();
+    expect(report.checks.find(c => c.id === 8)?.status).toBe("could_not_check");
+    expect(report.checks.find(c => c.id === 3)?.status).toBe("could_not_check");
+    expect(report.findings.some(f => f.code === "bank_balance")).toBe(true);
+  });
   afterEach(() => {
     vi.unstubAllEnvs();
     initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" }));
@@ -59,7 +112,7 @@ describe("GET list evidence", () => {
     expect((await fixture(data).full()).checks.filter(c => c.gaps.length)).toEqual([]);
     data.journals.at(-1)!.effective_date = data.end;
     const result = await fixture(data).full();
-    expect(result.checks.filter(c => c.gaps.some(g => g.includes("71301"))).map(c => c.id)).toEqual([2, 4, 5, 7, 11]);
+    expect(result.checks.filter(c => c.gaps.some(g => g.includes("71301"))).map(c => c.id)).toEqual([2, 4, 5, 6, 7, 11]);
     data.journals.at(-1)!.postings = [{ accounts_id: 81010, amount: 5, type: "C" }];
     expect((await fixture(data).full()).checks.filter(c => c.gaps.length).map(c => c.id)).toEqual([2, 3, 7, 9, 11]);
     data.journals.pop();

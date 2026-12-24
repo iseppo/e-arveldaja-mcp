@@ -10,6 +10,36 @@ function question(i: number): Finding {
 }
 
 describe("year check coverage and question budget", () => {
+  it("only discloses active version-two topics without echoing external text", () => {
+    const data = capitalLedger("clean");
+    const topics = () => runYearCheck(data).outside_scope.join(" ").toLowerCase();
+    expect(topics()).not.toMatch(/investeering|valuuta|platvorm|toetus/);
+    for (const [i, name] of ["Finantsinvesteeringud", "Sihtfinantseerimine ja toetused", "Platvormi väljamaksed"].entries()) {
+      data.accounts.push({ ...data.accounts[0], id: 880 + i, name_est: name });
+      data.journals.push({ ...data.journals[0], id: 990 + i, title: "ÄRA_KUVA", operation_type: "ENTRY",
+        postings: [{ type: "D", accounts_id: 880 + i, amount: 300 }, { type: "C", accounts_id: 81001, amount: 300 }] });
+    }
+    data.journals[0].postings[0].cl_currencies_id = "USD";
+    data.journals[0].postings[0].base_amount = 637;
+    for (const term of ["investeering", "valuuta", "platvorm", "toetus", "ei kontrollitud"]) expect(topics()).toContain(term);
+    expect(topics()).not.toContain("ära_kuva");
+  });
+  it("places even a large classification question last", () => {
+    const findings = [question(1), { ...question(59), code: "purchase_classification" }];
+    expect(projectYearCheck({ ...runYearCheck(ledger()), findings }, "compact", 0).questions.at(-1)?.code)
+      .toBe("purchase_classification");
+  });
+  it.each(["full", "compact"] as const)("bounds all reference lists without changing cause grouping in %s", detail => {
+    const ids = Array.from({ length: 42 }, (_, i) => 500 + i);
+    const findings = [{ ...question(0), transaction_ids: ids, client_ids: ids,
+      cause_ids: ids.map(id => "transaction:" + id) }, { ...question(1), cause_ids: ["transaction:541"] }];
+    const page = projectYearCheck({ ...runYearCheck(ledger()), findings }, detail, 0);
+    expect(page.totals.question_groups).toBe(1);
+    const row = page.findings.find(f => f.transaction_ids)!;
+    expect(row.transaction_ids).toEqual(ids.slice(0, 10));
+    expect(row.reference_counts).toMatchObject({ transaction_ids: 42, client_ids: 42 });
+    expect(row.client_ids).toHaveLength(10);
+  });
   it("rejects undeclared codes, including a code belonging to another check", () => {
     const definition = yearChecks.find(c => c.id === 5)!;
     for (const code of ["missing_code", "dividend_capacity"]) {
@@ -120,7 +150,7 @@ describe("year check coverage and question budget", () => {
     const data = capitalLedger("planted");
     const result = runYearCheck({ ...data, asOf: "2032-05-23", end: "2032-05-23", sales: null });
     expect(result.preliminary).toBe(true);
-    expect(result.checks.map(c => c.id)).toEqual([1, 2, 3, 4, 5, 7, 8, 9, 10, 11]);
+    expect(result.checks.map(c => c.id)).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
     expect(result.checks.find(c => c.id === 5)!).toMatchObject({ status: "could_not_check", reason: expect.any(String) });
     expect(result.checks.find(c => c.id === 11)!).toMatchObject({ status: "found" });
     expect(runYearCheck(capitalLedger("clean")).checks.find(c => c.id === 11)!.status).toBe("clean");

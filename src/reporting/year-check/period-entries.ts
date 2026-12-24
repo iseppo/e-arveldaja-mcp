@@ -1,8 +1,10 @@
 import { verifiedPostingEurAmount } from "../../account-postings.js";
+import { payrollLiabilityCandidates, resolvePayrollLiability } from "../../banking/salary-payment.js";
 import { addUtcDays } from "../../date-utils.js";
 import { exactCents } from "../../money-cents.js";
 import { normalizeInvoiceNumberForComparison } from "../../purchase-invoice-status.js";
-import type { Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
+import type { Account, Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
+import { loanRole } from "./loans.js";
 import type { Finding, YearLedger } from "./types.js";
 
 export interface PeriodEntry {
@@ -14,11 +16,39 @@ export interface PeriodEntry {
   deferred: boolean;
 }
 
+const wages = /palga|töötasu|puhkusetasu|tööjõukulu|salar(?:y|ies)|wages|payroll/iu;
+const taxes = /tulumaks|sotsiaalmaks|töötuskindlustus|kogumispension|maksuvõl|maksukohust|\btax(?:es)?\b/iu;
+const wear = /amortisatsioon|kulum|depreciation|amorti[sz]ation/iu;
+
+/** Require both sides of the accrual. An ordinary purchase or a mixed
+ * journal still needs a source even if the title mentions payroll. */
+function internalExpense(j: Journal, chart: Map<number, Account>, payroll: readonly number[], tx?: Transaction) {
+  const active = j.postings.filter(p => !p.is_deleted);
+  const debits = active.filter(p => p.type === "D").map(p => chart.get(p.accounts_id));
+  const credits = active.filter(p => p.type === "C").map(p => chart.get(p.accounts_id));
+  if (!debits.length || !credits.length) return false;
+  const name = (a: Account) => a.name_est + " " + a.name_eng;
+  if (tx) {
+    const principal = (a?: Account) => a && loanRole(a) === "borrowed";
+    const interest = (a?: Account) => a?.account_type_est === "Kulud" && loanRole(a) === "expense";
+    return debits.some(interest) && debits.every(a => interest(a) || principal(a)) &&
+      credits.every(a => a && a.id === tx.accounts_id) &&
+      (debits.some(principal) || /laenu\s*intress|loan interest/iu.test(tx.description ?? ""));
+  }
+  if (debits.every(a => a?.account_type_est === "Kulud" && wear.test(name(a)))) {
+    return credits.every(a => a?.account_type_est === "Varad" && wear.test(name(a)));
+  }
+  return debits.every(a => a?.account_type_est === "Kulud" && (wages.test(name(a)) || taxes.test(name(a)))) &&
+    credits.every(a => a?.account_type_est === "Kohustused" &&
+      (payroll.includes(a.id) || wages.test(name(a)) || taxes.test(name(a))));
+}
+
 /** Source entries only. Settlement legs, payroll, opening and closing entries
  * do not establish the period or source document of a purchase or sale. */
 export function periodEntries(data: YearLedger, gaps: Set<string>, deferrals?: Set<number>,
   relevantOutside?: (row: PeriodEntry) => boolean): PeriodEntry[] {
   const chart = new Map(data.accounts.map(a => [a.id, a]));
+  const payroll = payrollLiabilityCandidates(resolvePayrollLiability(data.accounts));
   const purchases = new Map((data.purchases ?? []).filter(i => !i.is_deleted && i.status === "CONFIRMED").map(i => [i.id, i]));
   const sales = new Map((deferrals && !data.salesDisabled ? data.sales ?? [] : [])
     .filter(i => !i.is_deleted && i.status === "CONFIRMED").map(i => [i.id, i]));
@@ -31,6 +61,7 @@ export function periodEntries(data: YearLedger, gaps: Set<string>, deferrals?: S
 
   const entries: PeriodEntry[] = [];
   const adjustments = new Map<string, PeriodEntry[]>();
+  const unlinkedDeferrals: PeriodEntry[] = [];
   const first = deferrals ? addUtcDays(data.period.from, -45) : data.period.from;
   const last = deferrals ? addUtcDays(data.period.to, 45) : data.end;
   const posted = new Set<PurchaseInvoice | SaleInvoice>();
@@ -46,6 +77,9 @@ export function periodEntries(data: YearLedger, gaps: Set<string>, deferrals?: S
     const party = inv?.clients_id ?? j.clients_id;
     const ref = normalizeInvoiceNumberForComparison(inv?.number || j.document_number);
     if (party && ref) ids.push([e.revenue, party, ref].join("/"));
+    // A standalone deferral may name the invoice only in its title. Require
+    // one whole reference, unique across parties, and no competing linkage.
+    if (deferrals && ref && !correction) ids.push("deferral/" + e.revenue + "/" + ref);
     return ids;
   };
   for (const j of data.journals) {
@@ -56,6 +90,7 @@ export function periodEntries(data: YearLedger, gaps: Set<string>, deferrals?: S
     const invoice = op === "PURCHASE_INVOICE" ? purchases.get(j.operations_id)
       : op === "SALE_INVOICE" ? sales.get(j.operations_id) : undefined;
     const transaction = op === "TRANSACTION" ? transactions.get(j.operations_id) : undefined;
+    if ((op === "ENTRY" || transaction) && internalExpense(j, chart, payroll, transaction)) continue;
     if (invoice) posted.add(invoice);
     const issuedInYear = deferrals && invoice && invoice.create_date >= data.period.from && invoice.create_date <= data.end;
     const unknown = { journal: j, invoice, transaction, revenue: op === "SALE_INVOICE", cents: 0, deferred: false };
@@ -91,6 +126,9 @@ export function periodEntries(data: YearLedger, gaps: Set<string>, deferrals?: S
     const revenue = op === "SALE_INVOICE" || (!expense && !!income);
     const row = { journal: j, invoice, transaction, revenue, cents: revenue ? income : expense, deferred };
     if (row.cents > 0) entries.push(row);
+    if (row.cents < 0 && deferred && op === "ENTRY" && !j.clients_id && !j.parent_id && !j.document_number?.trim()) {
+      unlinkedDeferrals.push(row);
+    }
     if (row.cents < 0) for (const key of keys(row, true)) {
       if (!adjustments.has(key)) adjustments.set(key, []);
       adjustments.get(key)!.push(row);
@@ -108,6 +146,16 @@ export function periodEntries(data: YearLedger, gaps: Set<string>, deferrals?: S
   // reference-based correction against multiple purchases sharing a number.
   const uses = new Map<string, number>();
   for (const row of entries) for (const key of keys(row, false)) uses.set(key, (uses.get(key) ?? 0) + 1);
+  for (const change of unlinkedDeferrals) {
+    const tokens = change.journal.title?.match(/[\p{L}\d]+(?:[./_-][\p{L}\d]+)*/gu) ?? [];
+    const matches = new Set(tokens.filter(t => t.length > 1 && /\d/.test(t))
+      .map(t => "deferral/" + change.revenue + "/" + normalizeInvoiceNumberForComparison(t))
+      .filter(k => uses.has(k)));
+    if (matches.size !== 1) continue;
+    const [key] = matches;
+    if (!adjustments.has(key)) adjustments.set(key, []);
+    adjustments.get(key)!.push(change);
+  }
   return entries.filter(row => {
     if (row.journal.effective_date <= last) for (const key of keys(row, false)) {
       const gap = laterGaps.get(key);
