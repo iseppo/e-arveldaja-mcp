@@ -176,7 +176,7 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
   for (const r of before) {
     if (r.role === "lent" || r.role === "borrowed") open.set(r.account, (open.get(r.account) ?? 0) + r.cents);
   }
-  const settled = peak > 0 && [...open.values()].every(cents => !cents) && !lent && !borrowed && !openAdvance;
+  const settled = peak > 0 && [...open.values()].every(cents => !cents) && !lent && !borrowed && advance <= 0;
   const notes: string[] = [];
   if (peak) notes.push("Laenu saldo suund oli vähemalt ühel päeval vastupidine.");
   if (settled) notes.push("Perioodi lõpuks oli saldo null.");

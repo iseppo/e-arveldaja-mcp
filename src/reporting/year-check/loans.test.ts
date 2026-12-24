@@ -98,6 +98,9 @@ describe("year check 10 — loans and advances", () => {
     // Opposite balances on two accounts are still open, also within one direction.
     expect(check(borrow, over, row(742, 101, 104, 25, 11, "2032-06-03")).findings).toMatchObject([asked]);
     expect(check(borrow, over, back, row(744, 102, 101, 8, 11)).findings).toMatchObject([asked]);
+    // A settlement that was itself reversed does not close an advance.
+    expect(check(borrow, over, back, row(743, 107, 101, 9, 11), row(745, 101, 107, 9, 11, "2033-01-03"),
+      row(746, 107, 101, 9, 11, "2033-01-04")).findings).toMatchObject([asked]);
     const result = runYearCheck(ledger({ accounts, clients, dimensions, journals: [borrow, over, back] }));
     for (const detail of ["compact", "full"] as const) {
       const page = projectYearCheck(result, detail, 0);

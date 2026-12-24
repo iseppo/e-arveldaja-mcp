@@ -189,7 +189,10 @@ describe("year check 2 – manual and bank postings", () => {
     const leg = d.journals[0].postings.find(p => p.accounts_id === d.transactions![0].accounts_id)!;
     leg.amount -= 1;
     d.journals[0].postings.push({ ...leg, amount: 1, accounts_dimensions_id: dimension + 1 });
-    expect(checkDuplicates(d).gaps?.join()).toMatch(/88601.*mitmel alamkontol/);
+    expect(d.transactions![0].accounts_dimensions_id).toBeNull();
+    const ambiguous = checkDuplicates(d);
+    expect(ambiguous.findings).toEqual([]);
+    expect(ambiguous.gaps?.join()).toMatch(/88601.*mitmel alamkontol/);
   });
 
   it("recognises a bank reference alone, even on an earlier manual booking and split bank leg", () => {

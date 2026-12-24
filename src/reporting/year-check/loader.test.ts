@@ -305,21 +305,38 @@ describe("GET list evidence", () => {
     }
   });
 
-  it("shows the largest and unreadable drafts first, totals the rest and survives decimal strings", async () => {
+  it("names large, unreadable and credit drafts whatever else is waiting, and never aborts", async () => {
     const data = yearScenario("clean");
     const draft = (id: number, gross_price: unknown, extra = {}) =>
       data.purchases!.push({ ...data.purchases![0], id, status: "PROJECT", gross_price, ...extra } as never);
+    const text = async (check: number) => (await fixture(data).full()).checks.find(c => c.id === check)!.pending;
     for (let i = 0; i < 6; i++) draft(73501 + i, 1);
     draft(73510, "50000.00");
-    draft(73511, 80, { cl_currencies_id: "USD" });
-    draft(73512, "n/a");
+    draft(73511, -100);
     draft(73513, 90, { cl_currencies_id: "USD", base_gross_price: 77.5 });
-    const pending = (await fixture(data).full()).checks.find(c => c.id === 5)!.pending!;
-    expect(pending).toBe("Kinnitamata on Ostuarve 73511 (summa teadmata), Ostuarve 73512 (summa teadmata), " +
-      "Ostuarve 73510 (50000.00 EUR), Ostuarve 73513 (77.50 EUR), Ostuarve 73501 (1.00 EUR) ja veel 5, kokku 5.00 EUR.");
+    draft(73521, 80, { cl_currencies_id: "USD" });
+    draft(73522, " ");
+    draft(73523, 80, { cl_currencies_id: 978 });
+    draft(73524, 80, { base_gross_price: 0 });
+    draft(73525, "n/a");
+    draft(73526, null);
+    const unknown = [73521, 73522, 73523, 73524, 73525].map(id => `Ostuarve ${id} (summa teadmata)`).join(", ");
+    expect(await text(5)).toBe("Kinnitamata on Ostuarve 73510 (50000.00 EUR), Ostuarve 73511 (-100.00 EUR), " +
+      `Ostuarve 73513 (77.50 EUR), Ostuarve 73501 (1.00 EUR), Ostuarve 73502 (1.00 EUR), ${unknown}, ` +
+      "veel 4, igaüks kuni 1.00 EUR, veel 1 teadmata summaga.");
+    data.purchases = data.purchases!.filter(i => i.status !== "PROJECT");
+    const tx = data.transactions![0];
+    data.transactions!.push({ ...tx, id: 73530, status: "PROJECT", amount: 50000, base_amount: 0 });
+    expect(await text(5)).toBe("Kinnitamata on Pangatehing 73530 (summa teadmata).");
+    data.transactions!.pop();
     const entry = data.journals[1];
-    data.journals.push({ ...entry, id: 73520, registered: false });
-    expect((await fixture(data).full()).checks.find(c => c.id === 11)!.pending).toContain("Kanne 73520 (163.52 EUR)");
+    data.journals.push({ ...entry, id: 73540, registered: false });
+    expect(await text(11)).toBe("Kinnitamata on Kanne 73540 (163.52 EUR).");
+    data.journals.at(-1)!.postings = entry.postings.map(p => ({ ...p, type: undefined })) as never;
+    expect(await text(7)).toBe("Kinnitamata on Kanne 73540 (summa teadmata).");
+    data.journals.at(-1)!.postings = [];
+    const empty = await fixture(data).full();
+    expect(empty.checks.filter(c => c.pending).map(c => [c.id, c.status])).toEqual([[7, "clean_except_pending"]]);
   });
 
   it("ignores later unvalued positions for a new party and a new clearing account", async () => {
