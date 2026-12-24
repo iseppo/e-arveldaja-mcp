@@ -142,6 +142,8 @@ export interface LimitedVatSupplierRecord {
   key: string;
   clients_id: number;
   classification: "counts" | "excluded";
+  /** The EX number (EU small-business scheme) the owner decided about. The decision ends when the number changes. */
+  ex_number?: string;
   set_at: string;
 }
 

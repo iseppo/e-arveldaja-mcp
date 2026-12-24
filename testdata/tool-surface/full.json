@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 151,
-    "toolsListBytes": 244042,
+    "toolsListBytes": 244100,
     "descriptionsBytes": 37031,
-    "inputSchemasBytes": 170507,
+    "inputSchemasBytes": 170565,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -5052,7 +5052,7 @@
             "type": "string"
           },
           "supplier_classifications": {
-            "description": "month: owner decisions per foreign supplier (counts = KMS § 10 lg 5 service; excluded = not); saved on execute",
+            "description": "month: owner decisions per foreign supplier (counts = KMS § 10 lg 5 service, and an EX supplier's exemption does not apply in Estonia; excluded = not); saved on execute",
             "items": {
               "additionalProperties": false,
               "properties": {

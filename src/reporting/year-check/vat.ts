@@ -3,7 +3,7 @@ import {
   VAT_ACQUISITION_BASIS, VAT_REGISTRATION_SCOPE_BASIS, VAT_REGISTRATION_THRESHOLD_EUR,
 } from "../../estonian-tax-rules.js";
 import { LIMITED_GOODS_THRESHOLD_EUR } from "../../limited-vat-guidance.js";
-import { classifySupplier, hasExSuffix, computeLimitedVatMonth, EU_COUNTRIES_EXCEPT_EST, limitedVatDocumentNumber, supplierChargedVat } from "../../limited-vat.js";
+import { classifySupplier, computeLimitedVatMonth, EU_COUNTRIES_EXCEPT_EST, limitedVatDocumentNumber, supplierChargedVat } from "../../limited-vat.js";
 import { asCents, creditRefersTo, purchaseTiming, reversedPurchase } from "./vat-evidence.js";
 import { deductedInputVatOn, pastInputVat } from "../../input-vat-history.js";
 import { roundMoneyExact } from "../../money.js";
@@ -123,6 +123,8 @@ export function checkVat(data: YearLedger): CheckResult {
   const clients = new Map(data.clients?.filter(c => !c.is_deleted).map(c => [c.id, c]));
   const sales = new Map(data.sales?.filter(i => !i.is_deleted && i.status === "CONFIRMED").map(i => [i.id, i]));
   const incompleteMonths = new Set<string>();
+  /** Months with an undecided EX supplier: more VAT than the certain amount may be due. */
+  const exMonths = new Set<string>();
   const timing = purchaseTiming(data, incompleteMonths);
   const journals = data.journals.filter(j => j.registered && !j.is_deleted && j.effective_date >= start &&
     j.effective_date <= data.asOf && !["INITIAL","YEAR_CLOSING","EMTA_VAT_DECLARATION","EMTA_PREPAYMENT"].includes(j.operation_type ?? ""))
@@ -266,15 +268,14 @@ export function checkVat(data: YearLedger): CheckResult {
       }
       const supplier = classifySupplier(client, undefined);
       // Exempt only if the supplier applies the scheme in Estonia: neither due nor cleared here.
-      const exNumber = supplier.decision === "unclassified" && hasExSuffix(client?.invoice_vat_no);
-      if (exNumber && (status !== "full" || checkUntaxed)) {
-        if (status !== "full") markIncomplete();
+      if (supplier.decision === "ex_unconfirmed" && noReverse && serviceInPeriod) {
+        if (status === "limited") exMonths.add(taxDate.slice(0,7));
         gaps.add("Tarnija number lõpeb \"EX\": kontrolli, kas väikeettevõtja maksuvabastus kehtib Eestis.");
       }
       if (checkUntaxed && (supplier.decision === "not_foreign" || supplier.decision === "estonian_registration") &&
         hasForeignVatNumber(client) && supplierChargedVat(invoice) !== true)
         gaps.add("Tarnija riik ja käibemaksunumber vajavad võrdlemist.");
-      if (serviceInPeriod && status === "limited" && supplier.decision === "unclassified" && !exNumber && noReverse) {
+      if (serviceInPeriod && status === "limited" && supplier.decision === "unclassified" && noReverse) {
         const month = taxDate.slice(0,7);
         const service = items.length && items.every(i => serviceText.test(i.custom_title));
         const result = service && computeLimitedVatMonth(month, [{ invoice, client, payments: time.payments }],
@@ -285,7 +286,7 @@ export function checkVat(data: YearLedger): CheckResult {
       }
       // Limited VAT's name-based financial-service default is not evidence
       // that a full taxpayer purchased an exempt service.
-      const foreign = (supplier.decision === "unclassified" && !exNumber) ||
+      const foreign = supplier.decision === "unclassified" ||
         (checkUntaxed && supplier.decision === "excluded" && supplier.source === "financial_service");
       if ((status === "none" || checkUntaxed) && foreign) {
         const eu = EU_COUNTRIES_EXCEPT_EST.has(client!.cl_code_country.toUpperCase());
@@ -349,6 +350,8 @@ export function checkVat(data: YearLedger): CheckResult {
     }
     const expected = expectedRows.reduce((s,r) => s+r.cents,0);
     const actual = actualRows.reduce((s,r) => s+r.cents,0);
+    // VAT booked above the certain amount may belong to an EX supplier; a shortfall may not.
+    if (actual > expected && exMonths.has(month)) continue;
     if (Math.abs(actual - expected) > 1) findings.push({
       ...evidence([...expectedRows,...actualRows]), code: "reverse_vat_review", level: "question",
       amounts: { amount: actual/100, expected: expected/100, difference: (actual-expected)/100 },

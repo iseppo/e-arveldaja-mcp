@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 135,
-    "toolsListBytes": 203007,
+    "toolsListBytes": 203065,
     "descriptionsBytes": 32041,
-    "inputSchemasBytes": 138392,
+    "inputSchemasBytes": 138450,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -4960,7 +4960,7 @@
             "type": "string"
           },
           "supplier_classifications": {
-            "description": "month: owner decisions per foreign supplier (counts = KMS § 10 lg 5 service; excluded = not); saved on execute",
+            "description": "month: owner decisions per foreign supplier (counts = KMS § 10 lg 5 service, and an EX supplier's exemption does not apply in Estonia; excluded = not); saved on execute",
             "items": {
               "additionalProperties": false,
               "properties": {

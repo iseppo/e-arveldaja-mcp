@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildLimitedVatPostings,
   classifySupplier,
-  computeLimitedVatMonth,
+  computeLimitedVatMonth, storedSupplierClassifications,
   fxKeysFor,
   isMonthCandidate,
   kmdFigures,
@@ -158,6 +158,22 @@ describe("limited VAT month computation", () => {
     expect(run()).toMatchObject({ included: [], excluded: [], reviews: [{ code: "limited_vat_supplier_ex_number" }] });
     expect(run("counts").included).toEqual([expect.objectContaining({ base_eur: 40, vat: 9.6 })]);
     expect(run("excluded").excluded).toEqual([expect.objectContaining({ invoice_id: 3, reason: "owner" })]);
+  });
+
+  it("asks about an EX number even when the supplier's name looks like a bank", () => {
+    const ex = client(20, "Data Bank Oy", "FIN", "FI123EX");
+    expect(computeLimitedVatMonth("2026-03", [input(invoice(3, 20, "2026-03-02", [item(40)]), ex)], new Map(), {}))
+      .toMatchObject({ excluded: [], reviews: [{ code: "limited_vat_supplier_ex_number" }] });
+  });
+
+  it("drops a saved decision once the supplier has another EX number", () => {
+    const record = (ex_number?: string) => ({ kind: "supplier" as const, key: "supplier:20", clients_id: 20, classification: "counts" as const, set_at: "2026-01-01", ...(ex_number ? { ex_number } : {}) });
+    const stored = (saved: string | undefined, now: string) => storedSupplierClassifications([record(saved)], [client(20, "Small Studio", "DEU", now)]).size;
+    expect(stored(undefined, "DE123456789")).toBe(1);
+    expect(stored(undefined, "DE123456789EX")).toBe(0);
+    expect(stored("DE123456789EX", "de 123456789 ex")).toBe(1);
+    expect(stored("DE123456789EX", "DE999EX")).toBe(0);
+    expect(stored("DE123456789EX", "DE123456789")).toBe(0);
   });
 
   it("excludes financial-service suppliers by default; the owner can override", () => {
@@ -338,7 +354,7 @@ describe("limited VAT month computation", () => {
       const result = computeLimitedVatMonth("2026-03", [input(invoice(2, aws.id!, "2026-03-05", [item(50)]), aws)], counts(aws.id!), {});
       expect(kmdFigures("2026-03", result.included).kmd_steps).toEqual([
         ...common(50, 12),
-        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR." },
+        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, kanna tema summa ritta 7." },
         ...tail(6, 12),
       ]);
     });
@@ -349,7 +365,7 @@ describe("limited VAT month computation", () => {
       const steps = kmdFigures("2026-03", result.included).kmd_steps;
       expect(steps).toEqual([
         ...common(92.59, 22.22),
-        { step: 5, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (ELi-väliste tarnijate teenuste väärtus): 92.59 EUR." },
+        { step: 5, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (muude tarnijate teenuste väärtus): 92.59 EUR." },
         ...tail(6, 22.22),
       ]);
       expect(steps.some(step => step.row === "6")).toBe(false);
@@ -362,8 +378,8 @@ describe("limited VAT month computation", () => {
       const figures = kmdFigures("2026-03", result.included);
       expect(figures.kmd_steps).toEqual([
         ...common(142.59, 34.22),
-        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR." },
-        { step: 6, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (ELi-väliste tarnijate teenuste väärtus): 92.59 EUR." },
+        { step: 5, action: "enter_amount", row: "6", amount: 50, text: "Rida 6 (ELi tarnijate teenuste väärtus): 50.00 EUR. Kui mõni neist tarnijatest ei ole teise liikmesriigi maksukohustuslane, kanna tema summa ritta 7." },
+        { step: 6, action: "enter_amount", row: "7", amount: 92.59, text: "Rida 7 (muude tarnijate teenuste väärtus): 92.59 EUR." },
         ...tail(7, 34.22),
       ]);
       expect(figures.kmd_steps.find(step => step.row === "12")!.amount).toBe(figures.row_4_vat);
