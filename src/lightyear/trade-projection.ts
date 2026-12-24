@@ -18,7 +18,7 @@ import { isStrictDate } from "../strict-date.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import { statementDay } from "./conversion-reservations.js";
 import type { MonthlySummary } from "./monthly-buys.js";
-import { CostBasisError, type CostBasisLedger, type CostBasisSummary, type OrderCostBasis } from "./cost-basis.js";
+import { CostBasisError, type CostMethodChangeReview, type CostBasisLedger, type CostBasisSummary, type OrderCostBasis } from "./cost-basis.js";
 
 /**
  * Match sell trades to capital gains entries by date + ticker + quantity + proceeds.
@@ -308,6 +308,7 @@ export interface TradeResultPool {
 export interface TradeCommand {
   conversion_reference?: string;
   position_checkpoint?: import("./cost-basis.js").PositionCheckpoint;
+  method_change?: import("./cost-basis.js").MethodChange;
   prior_orders_sha256?: string;
   mixed?: import("./monthly-mixed.js").MixedMonth;
   cost_basis?: OrderCostBasis;
@@ -337,6 +338,8 @@ export type PlannedTradeRow =
 
 export interface TradesProjection {
   cost_basis?: CostBasisSummary;
+  /** Owner-confirmed change of the company's cost method at a financial-year start. */
+  methodChange?: CostMethodChangeReview;
   planned: PlannedTradeRow[];
   commands: TradeCommand[];
   duplicates: Array<{ reference: string; ticker: string; date: string }>;

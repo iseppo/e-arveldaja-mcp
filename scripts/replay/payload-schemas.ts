@@ -1411,6 +1411,16 @@ const LightyearTradesPayloadSchema = z.strictObject({
   journal_id: z.number().optional(),
 }).optional(),
   cost_basis: CostBasisSummarySchema.optional(),
+  method_change: z.strictObject({
+    from: z.enum(["fifo", "weighted_average"]),
+    to: z.enum(["fifo", "weighted_average"]),
+    reason: z.string(),
+    comparatives_considered: z.literal(true),
+    as_of: z.string(),
+    financial_year: z.strictObject({ from: z.string(), to: z.string(), source: z.string() }),
+    other_lightyear_accounts: z.array(z.string()).optional(),
+    owner_note: z.string(),
+  }).optional(),
   reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional(),
   monthly_summary: z.strictObject({
   month: z.string(),

@@ -92,6 +92,7 @@ export interface PoolToolEnv<P> {
       connectionFingerprint: string;
       invalidateListCache: Mock;
       listAll: Mock<() => Promise<Journal[]>>;
+      listAllWithPostings: Mock<() => Promise<Journal[]>>;
       get: Mock<(id: number) => Promise<Journal>>;
       create: Mock<(payload: CreatedJournal) => Promise<{ created_object_id: number }>>;
     };
@@ -124,6 +125,7 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
       connectionFingerprint: POOL_CONNECTION,
       invalidateListCache: vi.fn(),
       listAll: vi.fn(async (): Promise<Journal[]> => [...ledger.values()]),
+      listAllWithPostings: vi.fn(async (): Promise<Journal[]> => [...ledger.values()]),
       get: vi.fn(async (id: number): Promise<Journal> => ledger.get(id)!),
       create,
     },

@@ -1,3 +1,4 @@
+import { canonicalPoolPostings } from "../lightyear/journal-evidence.js";
 import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -231,6 +232,24 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     trades("USD sale kept in the pool, with its capital-gains row", await dryRun("book_lightyear_trades",
       { ...TRADE_ACCOUNTS, file_path: poolSellFile }, { pool: [poolOpening(0, 0, "1.1797", "2026-03-31")], fetch: rateFetch("1.1797") },
       { capital_gains_file: gainsFile, reporting_method: "efs_fair_value" }));
+
+    // A confirmed change from FIFO to weighted average at a financial-year start, alone and with a second Lightyear account.
+    const newYearFile = statementFile(folder, "2026-01-01_2026-01-31", [
+      row("12/01/2026 10:00:00", "OR-NEWYEAR", "SAP", "DE0007164600", "Sell", "1", "EUR", "40", "40", "", "0", "40", "0")]);
+    const otherSale: Journal = { id: 71, document_number: "LY:OR-OTHER", effective_date: "2025-10-10", title: "Lightyear Sell: 1.000000 SAP",
+      registered: true, is_deleted: false, postings: [{ accounts_id: 1120, type: "D", amount: 30 }, { accounts_id: 1550, type: "C", amount: 30 }] };
+    for (const other of [false, true]) {
+      trades(`change of cost method${other ? ", second Lightyear account" : ""}`, await dryRun("book_lightyear_trades",
+        { ...TRADE_ACCOUNTS, file_path: newYearFile, reporting_method: "efs_fair_value" }, { journals: other ? [otherSale] : [] },
+        { cost_basis: { ...signoff, method: "weighted_average", as_of: "2025-12-31",
+          method_change: { from: "fifo", reason: "Average cost presents frequent trades more fairly", comparatives_considered: true },
+          lots: [{ isin: "DE0007164600", reference: "OR-OPEN", acquired_on: "2025-09-12", quantity: "2", carrying_cents: 6000 }] } },
+        env => {
+          if (other) tradeHistory.upsert([{ reference: "OR-OTHER", lightyear_account: "OTHERACC", date: "2025-10-10", journal_id: 71, kind: "Sell",
+            ticker: "SAP", isin: "DE0007164600", postings: canonicalPoolPostings(otherSale.postings!) }]);
+          return env;
+        }));
+    }
 
     // Lightyear MCP activity: an EUR buy, a USD buy without its conversion (held), a sale with reconciled cost basis.
     vi.useFakeTimers({ toFake: ["Date"] });

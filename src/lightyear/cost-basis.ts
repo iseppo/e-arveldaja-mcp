@@ -14,23 +14,40 @@ const lot = z.object({
   quantity: z.string().regex(quantityPattern), carrying_cents: z.number().int().min(0).max(1_000_000_000_000_000),
 }).strict();
 
+const method = z.enum(["fifo", "weighted_average"]);
+export const methodChangeSchema = z.object({
+  from: method.describe("The method used so far. Sales from the broker's gains file are fifo."),
+  reason: z.string().regex(/^\S[^\r\n]{4,199}$/).describe("The owner's reason: changed rules, or why the new method presents the company more objectively."),
+  comparatives_considered: z.literal(true).describe("Owner considered the prior-year comparatives and opening retained earnings (RTJ 1 p 69-73)."),
+}).strict();
+
 export const costBasisSchema = z.object({
-  method: z.enum(["fifo", "weighted_average"]),
+  method: method.describe("One method for all the company's securities and Lightyear accounts, kept from year to year."),
   as_of: date,
   reconciliation_id: id,
   adjustment_id: id.optional().describe("Only for a documented change to the prior closing positions (e.g. split or valuation). Use a separate, unique adjustment record and a fresh reconciliation ID."),
+  method_change: methodChangeSchema.optional().describe("Owner-confirmed change of method, once, with the first trades of a financial year. as_of = last day of the previous financial year. If closing lots were recorded before, also a fresh reconciliation_id and an adjustment_id."),
   balances_and_fees_reconciled: z.literal(true).describe("Owner verified the preceding day's quantities and EUR carrying cents including fees and all valuation adjustments. Same-day FIFO lots are in acquisition order."),
   complete_statement_confirmed: z.literal(true).describe("All movements for this portfolio are present, with no separate valuation adjustments, corporate actions or missing orders in this interval."),
   lots: z.array(lot).max(2000).describe("Remaining opening lots, oldest first per ISIN. Empty only for a verified empty opening. Weighted average accepts one combined position per ISIN or complete individual lots."),
 }).strict();
 
 export type CostBasisInput = z.infer<typeof costBasisSchema>;
+export type CostMethod = CostBasisInput["method"];
+export type MethodChange = z.infer<typeof methodChangeSchema>;
+export const COST_METHOD_NAMES: Record<CostMethod, string> = { fifo: "FIFO", weighted_average: "weighted average" };
 type Lot = CostBasisInput["lots"][number];
 type Source = Pick<CostBasisInput, "method" | "as_of" | "reconciliation_id">;
 type Allocation = Pick<Lot, "reference" | "quantity" | "carrying_cents">;
 export type OrderCostBasis = Source & { quantity: string; carrying_cents: number; allocations: Allocation[] };
 export type CostBasisSummary = Source & {
   through: string; closing_lots: Lot[]; opening_sha256: string; closing_sha256: string; adjustment_id?: string;
+};
+export type CostMethodChangeReview = MethodChange & {
+  to: CostMethod; as_of: string;
+  financial_year: { from: string; to: string; source: string };
+  other_lightyear_accounts?: string[];
+  owner_note: string;
 };
 export type PositionCheckpoint = Omit<CostBasisSummary, "closing_lots"> & {
   lightyear_account?: string;

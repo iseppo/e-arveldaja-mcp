@@ -12,12 +12,14 @@ import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./m
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
 import type { PoolPosting, UsdPoolStore } from "./usd-pool.js";
 import { mixedRefs, mixedTitle, validMixed, type MixedMonth, type MixedSummary } from "./monthly-mixed.js";
-import type { CostBasisSummary, OrderCostBasis, PositionCheckpoint } from "./cost-basis.js";
+import { COST_METHOD_NAMES, methodChangeSchema, type CostBasisSummary, type CostMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
 
 /** Unlike a pending reservation, an order's membership survives success and document renames. */
 export interface TradeHistoryRow {
   lightyear_account?: string;
   position_checkpoint?: PositionCheckpoint;
+  /** Owner-confirmed change of cost method, saved with the first journal booked under the new one. */
+  method_change?: MethodChange;
   conversion_reference?: string;
   reporting_method?: MonthlySummary["reporting_method"];
   reference: string;
@@ -83,8 +85,12 @@ export function monthlyMembers(rows: readonly TradeHistoryRow[]): Map<string, Se
   return members;
 }
 
+function rowCostBasis(row: TradeHistoryRow): OrderCostBasis | undefined {
+  return row.cost_basis ?? row.mixed_summary?.rows.find(r => r.cost_basis)?.cost_basis;
+}
+
 function validCheckpoint(row: TradeHistoryRow, point: PositionCheckpoint): boolean {
-  const cost = row.cost_basis ?? row.mixed_summary?.rows.find(r => r.cost_basis)?.cost_basis;
+  const cost = rowCostBasis(row);
   return !!cost && cost.method === point.method && cost.as_of === point.as_of &&
     cost.reconciliation_id === point.reconciliation_id && isStrictDate(point.through) && point.through >= row.date &&
     /^[a-f0-9]{64}$/.test(point.opening_sha256) && /^[a-f0-9]{64}$/.test(point.closing_sha256) &&
@@ -104,6 +110,8 @@ export function validateTradeHistory(rows: readonly TradeHistoryRow[]): TradeHis
         (row.monthly_summary && row.monthly_summary.lightyear_account !== row.lightyear_account))) ||
         (row.cost_basis !== undefined && !validBasis(row.cost_basis, row.date, row.kind)) ||
         (row.position_checkpoint !== undefined && !validCheckpoint(row, row.position_checkpoint)) ||
+        (row.method_change !== undefined && (!methodChangeSchema.safeParse(row.method_change).success ||
+          (rowCostBasis(row)?.method ?? row.method_change.from) === row.method_change.from)) ||
         (row.conversion_reference !== undefined && (typeof row.conversion_reference !== "string" ||
           !row.conversion_reference.trim() || row.kind === "Monthly" || row.kind === "Mixed")) ||
         (row.kind === "Distribution" && (!row.conversion_reference || row.reporting_method !== undefined)) ||
@@ -138,6 +146,8 @@ export const tradeHistory = createConnectionScopedBundleStore<TradeHistoryRow>({
 export interface TradeClaim {
   lightyear_account?: string;
   position_checkpoint?: PositionCheckpoint;
+  /** Owner-confirmed change of cost method, saved with the first journal booked under the new one. */
+  method_change?: MethodChange;
   conversion_reference?: string;
   prior_orders_sha256?: string;
   mixed?: MixedMonth;
@@ -271,11 +281,14 @@ function historyDigest(journals: readonly Journal[], created?: ReadonlySet<numbe
 
 export function bindPriorHistory(commands: TradeClaim[], evidence: readonly Journal[],
   summary: CostBasisSummary | undefined, lightyear_account: string | undefined,
-  investment_account: number, investment_dimension_id?: number): void {
+  investment_account: number, investment_dimension_id?: number, method_change?: MethodChange): void {
   if (lightyear_account) for (const command of commands) command.lightyear_account = lightyear_account;
   if (!commands.some(c => c.cost_basis || c.mixed || c.monthly)) return;
   const digest = historyDigest(evidence);
   for (const command of commands) command.prior_orders_sha256 = digest;
+  // The first journal carries the change, so a partial run cannot lose it.
+  const first = commands.find(c => c.cost_basis || c.mixed?.summary.rows.some(r => r.cost_basis));
+  if (method_change && first) first.method_change = method_change;
   // Only persist a closing balance once the last security trade is created.
   // Every earlier order remains independently reserved on a partial failure.
   const last = [...commands].reverse().find(c => c.cost_basis || c.mixed?.summary.rows.some(r => r.cost_basis));
@@ -288,6 +301,36 @@ export function bindPriorHistory(commands: TradeClaim[], evidence: readonly Jour
 
 const mismatch = "Opening positions or investment ledger differ from the last recorded closing lots. Compare the registered holdings, accounts, dimensions, amounts and fees. For a documented adjustment or account transfer supply a new reconciliation_id and a separate adjustment_id.";
 
+/**
+ * The cost method of the company's latest booked trade, over all its Lightyear
+ * accounts. A sale without cost_basis took the broker's FIFO cost, also when only
+ * its journal shows it (USD kept in the pool, or booked before this history).
+ * A changed method counts from its first trade; earlier rows no longer matter.
+ */
+function recordedMethod(history: readonly TradeHistoryRow[], journals: readonly Journal[]): { method: CostMethod; date: string } | undefined {
+  const known = new Set(history.flatMap(historyRefs));
+  const used = history.flatMap(h => (h.mixed_summary?.rows ?? [{ ...h, tradeType: h.kind }]).flatMap(r =>
+    r.cost_basis || r.tradeType === "Sell" ? [{ method: r.cost_basis?.method ?? "fifo" as const, date: r.date }] : []));
+  for (const j of journals) {
+    const number = String(j.document_number ?? "").trim();
+    if (!j.is_deleted && isOrder(number) && !known.has(number.replace(/^LY:/i, "")) && /^Lightyear Sell: .*[^\]]$/.test(j.title ?? "")) {
+      used.push({ method: "fifo", date: j.effective_date?.slice(0, 10) ?? "" });
+    }
+  }
+  return used.reduce<typeof used[number] | undefined>((last, row) => !last || row.date >= last.date ? row : last, undefined);
+}
+
+function methodHold(method: CostMethod, change: MethodChange | undefined, recorded: ReturnType<typeof recordedMethod>): string | undefined {
+  if (change?.from === method) return `cost_basis.method_change names ${COST_METHOD_NAMES[method]} as both the old and the new method.`;
+  if (!recorded || recorded.method === (change?.from ?? method)) return;
+  const name = COST_METHOD_NAMES[recorded.method];
+  if (change) return `cost_basis.method_change changes from ${COST_METHOD_NAMES[change.from]} to ${COST_METHOD_NAMES[method]}, but the company's latest trade (${recorded.date}) is already recorded with ${name}. ` +
+    "Continue without method_change, or correct it.";
+  return `This plan uses ${COST_METHOD_NAMES[method]}, but the company's securities are recorded with ${name} (latest trade ${recorded.date}). ` +
+    `One method applies to all securities and Lightyear accounts of a company and cannot change within a financial year. Continue with ${name}. ` +
+    "Only at the start of a financial year can the owner change it for a documented reason (RTJ 1 p 69-73): opening as_of = the last day of the previous financial year, with cost_basis.method_change.";
+}
+
 function samePortfolio(a?: string, b?: string): boolean {
   // An old row without the broker identifier cannot disprove overlap.
   return !a || !b || a === b;
@@ -298,7 +341,7 @@ function checkContinuity(point: PositionCheckpoint, history: TradeHistoryRow[], 
   const prior = points.filter(p => samePortfolio(p.lightyear_account, point.lightyear_account))
     .sort((a, b) => b.through.localeCompare(a.through))[0];
   if (!prior) return;
-  if (prior.through > point.as_of || prior.method !== point.method) return mismatch;
+  if (prior.through > point.as_of) return mismatch;
   if (point.adjustment_id && (point.adjustment_id === point.reconciliation_id ||
       points.some(p => p.adjustment_id === point.adjustment_id || p.reconciliation_id === point.adjustment_id))) return mismatch;
   // Older versions allowed intermediate purchases without a position checkpoint.
@@ -353,6 +396,9 @@ export function tradeHistoryHold(
   const afterOpening = (id: number | null | undefined, date: string | undefined) =>
     !review?.created?.has(id ?? 0) && (!date || (basis && date > basis.as_of) || (mixed && date >= mixed.month + "-01"));
   const monthly = commands.find(c => c.monthly)?.monthly;
+  const method = basis?.method ?? (members.some(m => m.tradeType === "Sell") ? "fifo" : undefined);
+  const changed = method && methodHold(method, commands.find(c => c.method_change)?.method_change, recordedMethod(history, journals));
+  if (changed) return changed;
   const point = commands.find(c => c.position_checkpoint)?.position_checkpoint;
   if (point && checkContinuity(point, history, journals, review?.created)) return mismatch;
   if (members.some(m => (m.tradeType === "Buy" || m.tradeType === "Sell") && !m.cost_basis) &&
@@ -415,7 +461,7 @@ export function tradeHistoryHold(
         postings: h.postings, broker: null, registration: review?.created?.has(h.journal_id!) ? "draft" : "registered",
       }) === "ok")) return transitionHold;
     }
-    if (h.cost_basis && (basis ? basis.method !== h.cost_basis.method : members.some(m => m.tradeType === "Sell"))) return policy;
+    if (h.cost_basis && !basis && members.some(m => m.tradeType === "Sell")) return policy;
   }
   for (const h of mixedHistory) {
     const saved = h.mixed_summary!;
@@ -427,7 +473,7 @@ export function tradeHistoryHold(
       if (!c.tradeType) continue;
       if (c.date.slice(0, 7) <= saved.month) return overlap;
       if ((c.monthly?.reporting_method ?? c.reporting_method ?? "efs_fair_value") !== saved.reporting_method && c.tradeType !== "Conversion") return policy;
-      if (saved.rows.some(m => m.cost_basis && (basis ? basis.method !== m.cost_basis.method : c.tradeType === "Sell"))) return policy;
+      if (!basis && c.tradeType === "Sell" && saved.rows.some(m => m.cost_basis)) return policy;
     }
   }
   for (const j of journals) {
@@ -546,6 +592,7 @@ export function reserveTrade(command: TradeClaim, postings: PoolPosting[]): Trad
     kind: command.monthly ? "Monthly" : kind, reference: command.reference, date: command.date,
     ...(command.lightyear_account ? { lightyear_account: command.lightyear_account } : {}),
     ...(command.position_checkpoint ? { position_checkpoint: command.position_checkpoint } : {}),
+    ...(command.method_change ? { method_change: command.method_change } : {}),
     ...(command.conversion_reference ? { conversion_reference: command.conversion_reference } : {}),
     isin: command.isin ?? "", ticker: command.ticker ?? "", journal_id: null, postings,
     ...(command.monthly ? { monthly_summary: command.monthly } : {}),

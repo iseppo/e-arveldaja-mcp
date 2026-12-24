@@ -165,7 +165,10 @@ import {
 import { planLightyearTrades } from "../lightyear/trade-planner.js";
 import { buildMonthlyRegister, registerDigest, renderMonthlyRegister, type MonthlyRegister } from "../lightyear/monthly-register.js";
 import { monthlyMixedSchema, groupMonthlyMixed, type MixedMonth } from "../lightyear/monthly-mixed.js";
-import { costBasisSchema, CostBasisError } from "../lightyear/cost-basis.js";
+import { costBasisSchema, CostBasisError, COST_METHOD_NAMES, type CostBasisInput, type CostMethodChangeReview, type MethodChange } from "../lightyear/cost-basis.js";
+import { compareCostMethods, costComparisonSchema } from "../lightyear/cost-comparison.js";
+import { dayAfter } from "../financial-period.js";
+import { resolveFinancialYearContaining } from "./annual-report.js";
 import { applyCrossSourceOutcome, contentBookedReferences, crossSourceDistributionHolds, crossSourceTradeCheck, frequencyJournals, isMcpReference } from "../lightyear/cross-source.js";
 import {
   describeAccountingRuleScope, effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory, saveLightyearBookingFrequency,
@@ -1187,6 +1190,8 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
   monthly_register?: ReturnType<typeof renderMonthlyRegister>;
   mixed_summary?: MixedMonth["summary"] & { postings: LyPosting[]; journal_id?: number };
   cost_basis?: TradesProjection["cost_basis"];
+  /** Owner-confirmed change of the cost method, with what to tell the owner. */
+  method_change?: CostMethodChangeReview;
   reporting_method?: MonthlyRegister["reporting_method"];
   monthly_summary?: MonthlySummary & { postings: LyPosting[]; journal_id?: number };
   fee_policy: { trade_fee: "expensed"; fx_conversion_fee: "expensed"; account: number; cost_basis: "fee_exclusive" }
@@ -1204,6 +1209,28 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
   execution_report?: PlanExecutionReport;
   note?: string;
 };
+
+/** The owner's change of cost method holds only from the first day of the company's own financial year. */
+async function reviewMethodChange(api: ApiContext, basis: CostBasisInput, change: MethodChange, account: string | undefined, fresh: boolean): Promise<CostMethodChangeReview | string> {
+  const { method: to, as_of } = basis;
+  const refused = `The cost method cannot change from ${COST_METHOD_NAMES[change.from]} to ${COST_METHOD_NAMES[to]} here: `;
+  const start = dayAfter(as_of);
+  const year = await resolveFinancialYearContaining(api, start, { fresh });
+  if (!year) return refused + `the books do not show which financial year ${start} belongs to. Close the previous financial year with e-arveldaja's annual report first (its closing entries name the period), then repeat the preview.`;
+  const { from, to: end, source } = year.period;
+  if (from !== start) return refused + `${as_of} is not the last day of a financial year. The books show the financial year ${from} to ${end}. ` +
+    `Continue with ${COST_METHOD_NAMES[change.from]} until it ends.` +
+    (source === "calendar" ? " If the company's financial year is not the calendar year, it is recognised once e-arveldaja's annual report has closed a year with those dates." : "");
+  const others = [...new Set((tradeHistory.read() ?? []).flatMap(row => row.lightyear_account && row.lightyear_account !== account ? [row.lightyear_account] : []))].sort();
+  return {
+    ...change, to, as_of, financial_year: { from, to: end, source },
+    ...(others.length ? { other_lightyear_accounts: others } : {}),
+    owner_note: "Before approval tell the owner: the previous year's comparative figures and the opening retained earnings may need correction, and the change is explained in the notes to the annual report (RTJ 1 p 69-73). Discuss this with the accountant. " +
+      "This plan books no such correction and changes no earlier sale. " +
+      `The new method then applies to every Lightyear account of the company${others.length ? ` (also ${others.join(", ")})` : ""}, so first book all their trades through ${as_of} with the old method.` +
+      (source === "calendar" ? " The books name no other financial year, so the calendar year is assumed. Confirm it with the owner." : ""),
+  };
+}
 
 function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
   const { projection, mode } = input;
@@ -1256,6 +1283,7 @@ function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
     ...(input.register ? { monthly_register: renderMonthlyRegister(input.register, results) } : {}),
     ...(projection.cost_basis && (dryRun || results.every(r =>
       (r.status === "created" || r.status === "recorded") && !("confirmation_blocked" in r && r.confirmation_blocked))) ? { cost_basis: projection.cost_basis } : {}),
+    ...(projection.methodChange ? { method_change: projection.methodChange } : {}),
     ...(input.reportingMethod ? { reporting_method: input.reportingMethod } : {}),
     fee_policy: input.reportingMethod === "efs_micro_abridged_cost"
       ? { trade_fee: "capitalized", fx_conversion_fee: "expensed", fx_fee_account: projection.accounts.fee, account: projection.accounts.investment, cost_basis: "fee_inclusive" }
@@ -2410,7 +2438,7 @@ export function registerLightyearTools(
         const investment = projection.commands.flatMap(command => command.postings)
           .find(posting => posting.accounts_id === investment_account);
         bindPriorHistory(projection.commands, evidence, projection.cost_basis, keyResolution.key?.lightyear_account,
-          investment_account, investment?.accounts_dimensions_id ?? investment_dimension_id);
+          investment_account, investment?.accounts_dimensions_id ?? investment_dimension_id, cost_basis?.method_change);
         // A duplicate-only preview skips pool valuation. Resolve a pending trade
         // before the method check would reject its as-yet unbound journal.
         const key = keyResolution.key;
@@ -2448,6 +2476,15 @@ export function registerLightyearTools(
         projection.warnings.push(...await releaseDeletedTradeClaims(projection.commands, usdPoolStore, id => api.journals.get(id)));
         const hold = tradeHistoryHold(projection.commands, evidence, usdPoolStore, { duplicates: projection.duplicates, reporting_method });
         if (hold) return { error: planErrorResult("lightyear_trade_history_review", hold) };
+        if (cost_basis?.method_change) {
+          const review = await reviewMethodChange(api, cost_basis, cost_basis.method_change, keyResolution.key?.lightyear_account ?? lightyear_account?.toUpperCase(), !isDryRun);
+          if (typeof review === "string") return { error: planErrorResult("lightyear_cost_method_review", review) };
+          const first = projection.commands.find(command => command.method_change);
+          if (!first) return { error: planErrorResult("lightyear_cost_method_review", "A method change is saved with the first trade booked under the new method, and this statement has none to book. Use a statement from the start of the financial year through its first trade.") };
+          first.reviewProjection = { ...first.reviewProjection, method_change: cost_basis.method_change };
+          first.auditDetails.method_change = cost_basis.method_change;
+          projection.methodChange = review;
+        }
         if (!monthlyMode) {
           const issue = await frequencyCheck(projection, guard, keyResolution.key);
           if (issue) return { error: issue };
@@ -3412,13 +3449,29 @@ export function registerLightyearTools(
   );
 
   registerTool(server, "lightyear_portfolio_summary",
-    "Analytical weighted-average-cost (WAC) estimate of current Lightyear holdings from an account statement. This estimate cannot verify booked values. For sales use book_lightyear_trades with reconciled fifo or weighted_average holdings, or the broker FIFO CSV if applicable.",
+    "Analytical weighted-average-cost (WAC) estimate of current Lightyear holdings from an account statement. This estimate cannot verify booked values. For sales use book_lightyear_trades with reconciled fifo or weighted_average holdings, or the broker FIFO CSV if applicable. compare_cost_methods instead calculates exact holdings and results under both FIFO and weighted average.",
     {
       file_path: z.string().optional().describe("AccountStatement path/base64 input. Provide exactly one of file_path or file_ref."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
+      compare_cost_methods: costComparisonSchema.optional().describe("Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Returns only this comparison and refuses incomplete history."),
     },
     { ...readOnly, openWorldHint: true, title: "Lightyear Portfolio Summary" },
-    async ({ file_path, file_ref }) => {
+    async ({ file_path, file_ref, compare_cost_methods }) => {
+      if (compare_cost_methods !== undefined) {
+        if (!costComparisonSchema.safeParse(compare_cost_methods).success) {
+          return planErrorResult("lightyear_cost_comparison_refused", "Confirm that the statement starts before the first purchase and that no split, transfer, impairment or revaluation is booked outside it. " +
+            "Otherwise the figures would be wrong. For equities measured at fair value the total carrying amount at year end does not depend on the method.");
+        }
+        const snapshot = await readCsvSnapshot(fileInputSource(file_path, file_ref), FILE_REFERENCE_OPERATIONS.lightyearStatement, runtimeSafetyContext);
+        try {
+          const comparison = await compareCostMethods(parseAccountStatement(snapshot.text()), statementPeriodFromFileName(snapshot.canonicalPath() ?? file_path),
+            compare_cost_methods, async date => (await resolveFinancialYearContaining(api, date))?.period);
+          return { content: [{ type: "text", text: toMcpJson(comparison) }] };
+        } catch (error) {
+          if (error instanceof CostBasisError) return planErrorResult("lightyear_cost_comparison_refused", error.message);
+          throw error;
+        }
+      }
       const csv = await readCsvFile(fileInputSource(file_path, file_ref), FILE_REFERENCE_OPERATIONS.lightyearStatement, runtimeSafetyContext);
       const rows = parseAccountStatement(csv);
       const { trades, warnings: fxWarnings } = extractTrades(rows, { fundingTickers: KNOWN_CASH_EQUIVALENT_TICKERS });

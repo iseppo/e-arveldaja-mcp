@@ -474,10 +474,10 @@ const tradeRun = refined(omitPaths(lightyearTradesConcrete.extend({ plan_handle:
  */
 const MONTHLY_INSPECTION_ABSENT = ["plan_handle", "pending_duplicate_journals", "blocked_journal_ids", "blocked_journals",
   // renderTradesPayload gets no register and no reportingMethod (src/tools/lightyear-investments.ts `built.inspection`);
-  // monthly_eur_buys refuses reporting_method, cost_basis (it needs reporting_method), mcp_activity, monthly_register and
+  // monthly_eur_buys refuses reporting_method, cost_basis (it needs reporting_method; method_change is part of it), mcp_activity, monthly_register and
   // skip_tickers (lightyear-investments.ts argument checks), so no cost basis, MCP hold or suppressed skip; monthlySummary
   // (src/lightyear/monthly-buys.ts) admits EUR buys only, so no USD pool opening decision and no mixed summary.
-  "reporting_method", "cost_basis", "monthly_register", "mixed_summary", "mcp_held", "needs_decision", "suppressed_warnings",
+  "reporting_method", "cost_basis", "method_change", "monthly_register", "mixed_summary", "mcp_held", "needs_decision", "suppressed_warnings",
   // The inspection returns before releaseDeletedTradeClaims (the only warning an EUR-buys month can get), and monthlySummary
   // refuses the rows behind every other warning (non-buys, foreign currency, conversions): no warnings.
   "warnings"];

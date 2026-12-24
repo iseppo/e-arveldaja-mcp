@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+**Securities sales now keep one cost method within a financial year.** You can choose FIFO or weighted average, and the choice applies to all the company's securities and Lightyear accounts. Before, after sales booked from Lightyear's own FIFO report the assistant could switch to weighted average in the middle of a year without a warning. Now it refuses and names both methods.
+
+Details: `book_lightyear_trades` checks the method in the preview and again before each entry, for single, monthly and mixed-month entries. Sales without `cost_basis` count as FIFO.
+
+**You can change the method at the start of a financial year.** Before, a justified change was refused even then. The assistant asks for your reason, saves it, and tells you that last year's comparative figures and the opening retained earnings may need correction. Discuss that with your accountant. Sales already booked do not change.
+
+Details: `cost_basis.method_change` (`from`, `reason`, `comparatives_considered: true`) with `as_of` on the last day of the company's previous financial year, which need not be 31 December. The plan binds it and the trade history keeps it. If the books do not show where the year starts, the plan is refused (`lightyear_cost_method_review`). RTJ 1 p 69-73.
+
+**You can compare FIFO and weighted average before deciding.** From an account statement that starts at the first purchase, the assistant calculates what your holdings and realised gains would be under each method. Nothing is booked.
+
+Details: `lightyear_portfolio_summary` with `compare_cost_methods` returns closing lots, carrying amounts, realised gains by financial year and a suggested adjusting entry for information. It refuses incomplete histories, splits and unknown events, and trades settled with dollars kept at Lightyear, because the statement does not show their euro amount.
+
 **You can now check a supplier's EX number yourself.** When a foreign supplier's VAT number ends with "EX", the assistant gives you the link to the European Commission's check, which shows in which countries the supplier's small-business exemption applies. The check shows today's state, so for an earlier invoice also ask the supplier from which date it applies in Estonia.
 
 Details: https://ec.europa.eu/taxation_customs/sme-verification in the `limited_vat` texts (`limited_vat_supplier_ex_number`, `ex_supplier_note`, mode `guide`) and in the booking note. Calculations do not change.

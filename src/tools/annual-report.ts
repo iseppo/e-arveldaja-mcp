@@ -516,8 +516,8 @@ export function openBooksStart(accounts: Account[], journals: Journal[], monthSt
  * year-end tools name it), or undefined when no year can be resolved without
  * the owner (a FinancialPeriodError). Read errors propagate.
  */
-export async function resolveFinancialYearContaining(api: ApiContext, date: string): Promise<{ year: number; period: FinancialPeriod } | undefined> {
-  const [accounts, { journals }] = await Promise.all([api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, { reportOnly: true })]);
+export async function resolveFinancialYearContaining(api: ApiContext, date: string, read: { fresh?: boolean; reportOnly?: boolean } = { reportOnly: true }): Promise<{ year: number; period: FinancialPeriod } | undefined> {
+  const [accounts, { journals }] = await Promise.all([api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, read)]);
   const ids = resolveCloseAccounts(accounts);
   const calendarYear = Number(date.slice(0, 4));
   for (const year of [calendarYear, calendarYear + 1]) {

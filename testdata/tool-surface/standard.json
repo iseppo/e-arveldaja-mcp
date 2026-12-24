@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 132,
-    "toolsListBytes": 199973,
-    "descriptionsBytes": 31481,
-    "inputSchemasBytes": 136661,
+    "toolsListBytes": 202255,
+    "descriptionsBytes": 31586,
+    "inputSchemasBytes": 138838,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 10327
+      "bytes": 11291
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 13113,
@@ -5656,11 +5656,42 @@
                 "type": "array"
               },
               "method": {
+                "description": "One method for all the company's securities and Lightyear accounts, kept from year to year.",
                 "enum": [
                   "fifo",
                   "weighted_average"
                 ],
                 "type": "string"
+              },
+              "method_change": {
+                "additionalProperties": false,
+                "description": "Owner-confirmed change of method, once, with the first trades of a financial year. as_of = last day of the previous financial year. If closing lots were recorded before, also a fresh reconciliation_id and an adjustment_id.",
+                "properties": {
+                  "comparatives_considered": {
+                    "const": true,
+                    "description": "Owner considered the prior-year comparatives and opening retained earnings (RTJ 1 p 69-73).",
+                    "type": "boolean"
+                  },
+                  "from": {
+                    "description": "The method used so far. Sales from the broker's gains file are fifo.",
+                    "enum": [
+                      "fifo",
+                      "weighted_average"
+                    ],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "description": "The owner's reason: changed rules, or why the new method presents the company more objectively.",
+                    "pattern": "^\\S[^\\r\\n]{4,199}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "reason",
+                  "comparatives_considered"
+                ],
+                "type": "object"
               },
               "reconciliation_id": {
                 "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
@@ -6149,7 +6180,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Analytical weighted-average-cost (WAC) estimate of current Lightyear holdings from an account statement. This estimate cannot verify booked values. For sales use book_lightyear_trades with reconciled fifo or weighted_average holdings, or the broker FIFO CSV if applicable.",
+      "description": "Analytical weighted-average-cost (WAC) estimate of current Lightyear holdings from an account statement. This estimate cannot verify booked values. For sales use book_lightyear_trades with reconciled fifo or weighted_average holdings, or the broker FIFO CSV if applicable. compare_cost_methods instead calculates exact holdings and results under both FIFO and weighted average.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6157,6 +6188,51 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "compare_cost_methods": {
+            "additionalProperties": false,
+            "description": "Before a change of method: compare FIFO and weighted average over a complete statement from the first purchase. Returns only this comparison and refuses incomplete history.",
+            "properties": {
+              "complete_history_confirmed": {
+                "const": true,
+                "description": "The statement starts before the account's first purchase and nothing is missing.",
+                "type": "boolean"
+              },
+              "no_valuation_adjustments_confirmed": {
+                "const": true,
+                "description": "No split, transfer of securities, impairment, revaluation or other carrying amount change is booked outside this statement.",
+                "type": "boolean"
+              },
+              "reporting_method": {
+                "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                "enum": [
+                  "efs_micro_abridged_cost",
+                  "efs_fair_value"
+                ],
+                "type": "string"
+              },
+              "through": {
+                "description": "Compare holdings at the end of this day, normally the last day of a financial year.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "to": {
+                "description": "The method considered instead of the current one.",
+                "enum": [
+                  "fifo",
+                  "weighted_average"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "to",
+              "through",
+              "reporting_method",
+              "complete_history_confirmed",
+              "no_valuation_adjustments_confirmed"
+            ],
+            "type": "object"
+          },
           "file_path": {
             "description": "AccountStatement path/base64 input. Provide exactly one of file_path or file_ref.",
             "type": "string"

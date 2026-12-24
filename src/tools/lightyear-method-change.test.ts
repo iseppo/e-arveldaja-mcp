@@ -1,0 +1,279 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileCapped } from "../bounded-read.js";
+import { resolveFileInput } from "../file-validation.js";
+import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
+import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { compareCostMethods } from "../lightyear/cost-comparison.js";
+import { tradeHistory, tradeHistoryHold, validateTradeHistory, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import type { Journal } from "../types/api.js";
+import type { LightyearTradesPayload } from "./lightyear-investments.js";
+
+vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
+vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
+vi.mock("../progress.js", () => ({ reportProgress: vi.fn() }));
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+const isin = "US0079031078";
+const signoff = { complete_statement_confirmed: true, balances_and_fees_reconciled: true };
+const change = { from: "fifo", reason: "Average cost shows the result of frequent trading more fairly", comparatives_considered: true };
+const reopened = { reconciliation_id: "NEW-YEAR", adjustment_id: "METHOD-CHANGE" };
+type Payload = LightyearTradesPayload & { error?: string; message?: string };
+type Env = ReturnType<typeof env>;
+
+/** Buy 1 at 100 + fee 1, or sell 1 at 100 - fee 1. */
+function trade(day: string, type: "Buy" | "Sell", ref = "OR-" + day): string[] {
+  return [day.split("-").reverse().join("/") + " 10:00:00", ref, "AMD", isin, type, "1", "EUR", "100", type === "Buy" ? "101" : "100", "0", "1", type === "Buy" ? "100" : "99", "0"];
+}
+const lot = (quantity: string, carrying_cents: number, acquired_on = "2025-11-30") => ({ isin, reference: "OPEN-A", acquired_on, quantity, carrying_cents });
+const file = (from: string, to: string, account = "TESTACCT1") => `/tmp/AccountStatement-LY-${account}-${from}_${to}_en.csv`;
+const gains = (day: string) => ["Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)",
+  `${day.split("-").reverse().join("/")} 10:00:00,AMD,AMD,${isin},United States,equity,1,1,50.00,100.00,50.00`].join("\n");
+function load(rows: string[][], gainsCsv = "") {
+  vi.mocked(readFileCapped).mockImplementation(async input => Buffer.from(JSON.stringify(input).includes("gains") ? gainsCsv : lightyearStatementCsv(rows)));
+}
+function env(journals: Journal[] = []) {
+  return setupPoolTool<Payload>("book_lightyear_trades", {
+    investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335, fx_account: 8500,
+    reporting_method: "efs_fair_value",
+  }, { pool: [poolOpening(12000, 10800, "1.1111")], fetch: rateFetch("1.2500"), journals });
+}
+const basis = (method: string, as_of: string, lots: unknown[], extra: object = {}) => ({ method, as_of, reconciliation_id: "R-" + as_of, lots, ...signoff, ...extra });
+const register = (tool: Env) => { for (const j of tool.ledger.values()) j.registered = true; };
+const text = (r: { payload: unknown }) => JSON.stringify(r.payload);
+const ok = async (run: Promise<{ exec: { payload: Payload } }>, created = 1) => {
+  const { exec } = await run;
+  expect(exec.payload.created, text(exec)).toBe(created);
+  return exec.payload;
+};
+function refusedNamingBoth(r: { payload: Payload }) {
+  expect(r.payload.plan_handle).toBeUndefined();
+  expect(text(r)).toMatch(/FIFO/);
+  expect(text(r)).toMatch(/weighted average/);
+  expect(text(r)).toMatch(/financial year/);
+}
+
+async function savedFifo(tool: Env, day: string, from: string, to: string, as_of: string) {
+  load([trade(day, "Sell")]);
+  const paid = await ok(tool.book({ file_path: file(from, to), cost_basis: basis("fifo", as_of, [lot("4", 20000, "2024-11-30")]) }));
+  register(tool);
+  return paid.cost_basis!.closing_lots;
+}
+async function brokerFifo(tool: Env, day: string, from: string, to: string, extra: object = {}) {
+  load([trade(day, "Sell")], gains(day));
+  await ok(tool.book({ file_path: file(from, to), capital_gains_file: "/tmp/gains.csv", ...extra }));
+  register(tool);
+}
+beforeEach(() => { vi.mocked(resolveFileInput).mockImplementation(async input => ({ path: input })); });
+
+describe("one cost method within a financial year", () => {
+  it("refuses a switch from a saved method mid-year, also with a confirmation", async () => {
+    const tool = env();
+    const lots = await savedFifo(tool, "2026-03-10", "2026-01-01", "2026-03-31", "2025-12-31");
+    load([trade("2026-04-10", "Sell")]);
+    const args = (extra: object) => ({ file_path: file("2026-04-01", "2026-04-30"), cost_basis: basis("weighted_average", "2026-03-31", lots, extra) });
+    for (const extra of [{}, { ...reopened }, { ...reopened, method_change: change }]) refusedNamingBoth(await tool.run(args(extra)));
+    expect(text(await tool.run(args({ ...reopened, method_change: change })))).toContain("2026-01-01 to 2026-12-31");
+    expect(tool.create).toHaveBeenCalledOnce();
+  });
+
+  it.each(["per trade", "monthly mixed"])("counts broker FIFO sales as FIFO before a %s plan", async kind => {
+    const tool = env();
+    await brokerFifo(tool, "2026-03-10", "2026-03-01", "2026-03-31", kind === "monthly mixed"
+      ? { lightyear_account: "TESTACCT1", monthly_mixed: { month: "2026-03", reconciliation_id: "M-3", ...signoff } } : {});
+    load([trade("2026-04-10", "Sell")]);
+    const cost_basis = basis("weighted_average", "2026-03-31", [lot("2", 10000)]);
+    const args = { file_path: file("2026-04-01", "2026-04-30"), cost_basis, ...(kind === "monthly mixed"
+      ? { lightyear_account: "TESTACCT1", monthly_mixed: { month: "2026-04", reconciliation_id: cost_basis.reconciliation_id, ...signoff } } : {}) };
+    refusedNamingBoth(await tool.run(args));
+    refusedNamingBoth(await tool.run({ ...args, cost_basis: { ...cost_basis, method_change: change } }));
+    expect((await tool.run({ ...args, cost_basis: { ...cost_basis, method: "fifo" } })).payload.plan_handle).toBeDefined();
+  });
+
+  it("refuses broker FIFO sales after weighted average, and weighted average after a FIFO sale shown only by its journal", async () => {
+    const tool = env();
+    load([trade("2026-03-10", "Sell")]);
+    await ok(tool.book({ file_path: file("2026-01-01", "2026-03-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("4", 20000)]) }));
+    register(tool);
+    load([trade("2026-04-10", "Sell")], gains("2026-04-10"));
+    refusedNamingBoth(await tool.run({ file_path: file("2026-04-01", "2026-04-30", "OTHERACC"), capital_gains_file: "/tmp/gains.csv" }));
+
+    tradeHistory.remove(["OR-2026-03-10"]);
+    const legacy = env([{ id: 5, document_number: "LY:OR-OLD", title: "Lightyear Sell: 1.000000 AMD kasum/kahjum +50 EUR", effective_date: "2026-03-10", registered: true,
+      postings: [{ type: "D", accounts_id: 1120, amount: 100 }, { type: "C", accounts_id: 1550, amount: 100 }] } as Journal]);
+    refusedNamingBoth(await legacy.run({ file_path: file("2026-04-01", "2026-04-30"), cost_basis: basis("weighted_average", "2026-03-31", [lot("2", 10000)]) }));
+  });
+
+  it("repeats the check before the write", async () => {
+    const tool = env();
+    load([trade("2026-04-10", "Sell")]);
+    const args = { file_path: file("2026-04-01", "2026-04-30"), cost_basis: basis("weighted_average", "2026-03-31", [lot("2", 10000)]) };
+    const dry = await tool.run(args);
+    expect(dry.payload.plan_handle, text(dry)).toBeDefined();
+    const row: TradeHistoryRow = { reference: "OR-LATE", date: "2026-03-10", journal_id: 77, kind: "Sell", ticker: "AMD", isin, reporting_method: "efs_fair_value",
+      postings: [{ accounts_id: 1550, accounts_dimensions_id: null, type: "C", amount_cents: 5000 }] };
+    tradeHistory.upsert([row]);
+    refusedNamingBoth(await tool.run({ ...args, dry_run: false, plan_handle: dry.payload.plan_handle }));
+    const command: TradeClaim = { reference: "OR-NEW", date: "2026-04-10", tradeType: "Sell", ticker: "AMD", isin, reporting_method: "efs_fair_value",
+      cost_basis: { method: "weighted_average", as_of: "2026-03-31", reconciliation_id: "R", quantity: "1", carrying_cents: 1, allocations: [] } };
+    expect(tradeHistoryHold([command], [], tool.store)).toMatch(/weighted average.*FIFO/);
+    expect(tool.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("change of cost method at the start of a financial year", () => {
+  it("needs the confirmation, saves it, continues without it and changes back only under the same rules", async () => {
+    const tool = env();
+    const old = await savedFifo(tool, "2025-03-10", "2025-01-01", "2025-12-31", "2024-12-31");
+    load([trade("2026-01-12", "Sell"), trade("2026-01-20", "Sell")]);
+    const january = (extra: object) => ({ file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", old, extra) });
+    refusedNamingBoth(await tool.run(january(reopened)));
+    expect((await tool.run(january({ ...reopened, method_change: { ...change, comparatives_considered: false } }))).result.isError).toBe(true);
+    expect((await tool.run(january({ ...reopened, method_change: { ...change, reason: "" } }))).result.isError).toBe(true);
+    expect(text(await tool.run(january({ ...reopened, method_change: { ...change, from: "weighted_average" } })))).toContain("both the old and the new method");
+    // The changed lots still need the documented adjustment.
+    expect(text(await tool.run(january({ method_change: change })))).toContain("adjustment_id");
+
+    const dry = await tool.run(january({ ...reopened, method_change: change }));
+    expect(dry.payload.method_change, text(dry)).toMatchObject({ ...change, to: "weighted_average", as_of: "2025-12-31",
+      financial_year: { from: "2026-01-01", to: "2026-12-31" } });
+    expect(dry.payload.method_change!.owner_note).toMatch(/tell the owner.*comparative figures.*opening retained earnings.*accountant/);
+    const altered = await tool.run({ ...january({ ...reopened, method_change: { ...change, reason: "Another reason" } }), dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(text(altered)).toContain("plan_drift");
+    expect(tool.create).toHaveBeenCalledOnce();
+
+    const booked = await ok(tool.book(january({ ...reopened, method_change: change })), 2);
+    register(tool);
+    expect(tradeHistory.read()!.filter(r => r.method_change)).toMatchObject([{ reference: "OR-2026-01-12", method_change: change }]);
+
+    load([trade("2026-02-10", "Sell")]);
+    const february = (method: string, extra: object = {}) => ({ file_path: file("2026-02-01", "2026-02-28"),
+      cost_basis: basis(method, "2026-01-31", method === "fifo" ? [lot("1", 5000)] : booked.cost_basis!.closing_lots, extra) });
+    const back = { from: "weighted_average", reason: "The owner reconsidered", comparatives_considered: true };
+    refusedNamingBoth(await tool.run(february("fifo", { reconciliation_id: "BACK", adjustment_id: "BACK-1" })));
+    refusedNamingBoth(await tool.run(february("fifo", { reconciliation_id: "BACK", adjustment_id: "BACK-1", method_change: back })));
+    expect(text(await tool.run(february("weighted_average", { method_change: change })))).toContain("Continue without method_change");
+    const next = await ok(tool.book(february("weighted_average")));
+    expect(next.method_change).toBeUndefined();
+    register(tool);
+
+    load([trade("2027-01-11", "Buy")]);
+    const newYear = (extra: object) => ({ file_path: file("2027-01-01", "2027-01-31"), cost_basis: basis("fifo", "2026-12-31", [], extra) });
+    refusedNamingBoth(await tool.run(newYear(reopened)));
+    const returned = await tool.run(newYear({ reconciliation_id: "BACK", adjustment_id: "BACK-1", method_change: back }));
+    expect(returned.payload.plan_handle, text(returned)).toBeDefined();
+  });
+
+  it("uses the company's own financial year", async () => {
+    const closing = { id: 1, operation_type: "YEAR_CLOSING", title: "Aruandeperioodi tulemuse kinnitamine (periood: 01.07.2024-30.06.2025)",
+      effective_date: "2025-06-30", registered: true, postings: [] } as unknown as Journal;
+    for (const [as_of, from, to, day, allowed] of [
+      ["2025-12-31", "2026-01-01", "2026-01-31", "2026-01-12", false], ["2026-06-30", "2026-07-01", "2026-07-31", "2026-07-13", true],
+    ] as const) {
+      const tool = env([closing]);
+      tradeHistory.remove((tradeHistory.read() ?? []).map(r => r.reference));
+      await brokerFifo(tool, "2025-09-10", "2025-09-01", "2025-09-30");
+      load([trade(day, "Sell")]);
+      const dry = await tool.run({ file_path: file(from, to), cost_basis: basis("weighted_average", as_of, [lot("2", 10000)], { method_change: change }) });
+      if (allowed) expect(dry.payload.method_change?.financial_year, text(dry)).toEqual({ from: "2026-07-01", to: "2027-06-30", source: "native_pattern" });
+      else refusedNamingBoth(dry);
+    }
+  });
+
+  it("refuses when the books cannot show the year start", async () => {
+    // Income from October with nothing older may be a long first financial year.
+    const tool = env([{ id: 1, document_number: "ARVE-1", title: "Tulu", effective_date: "2025-10-05", registered: true,
+      postings: [{ type: "D", accounts_id: 1120, amount: 10 }, { type: "C", accounts_id: 8400, amount: 10 }] } as Journal]);
+    const accounts = await tool.api.readonly.getAccounts();
+    accounts.find((a: { id: number }) => a.id === 8400).account_type_est = "Tulud";
+    load([trade("2026-01-12", "Sell")]);
+    const dry = await tool.run({ file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("2", 10000)], { method_change: change }) });
+    refusedNamingBoth(dry);
+    expect(text(dry)).toContain("annual report");
+  });
+
+  it("does not leave another Lightyear account on the old method", async () => {
+    const tool = env();
+    await brokerFifo(tool, "2025-09-10", "2025-09-01", "2025-09-30");
+    load([trade("2025-10-10", "Sell")], gains("2025-10-10"));
+    await ok(tool.book({ file_path: file("2025-10-01", "2025-10-31", "OTHERACC"), capital_gains_file: "/tmp/gains.csv" }));
+    register(tool);
+    load([trade("2026-01-12", "Sell")]);
+    const booked = await ok(tool.book({ file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("2", 10000)], { method_change: change }) }));
+    expect(booked.method_change).toMatchObject({ other_lightyear_accounts: ["OTHERACC"] });
+    register(tool);
+    load([trade("2026-02-10", "Sell")], gains("2026-02-10"));
+    const other = { file_path: file("2026-02-01", "2026-02-28", "OTHERACC") };
+    refusedNamingBoth(await tool.run({ ...other, capital_gains_file: "/tmp/gains.csv" }));
+    refusedNamingBoth(await tool.run({ ...other, cost_basis: basis("fifo", "2026-01-31", [lot("2", 10000)]) }));
+    const follows = await tool.run({ ...other, cost_basis: basis("weighted_average", "2026-01-31", [lot("2", 10000)]) });
+    expect(follows.payload.plan_handle, text(follows)).toBeDefined();
+  });
+
+  it("loads older rows unchanged and rejects a malformed change", () => {
+    const old: TradeHistoryRow = { reference: "OR-1", date: "2025-03-10", journal_id: 5, kind: "Sell", ticker: "AMD", isin,
+      postings: [{ accounts_id: 1550, accounts_dimensions_id: null, type: "C", amount_cents: 5000 }] };
+    expect(validateTradeHistory([old])).toEqual([old]);
+    expect(() => validateTradeHistory([{ ...old, method_change: change as never }])).toThrow("Invalid");
+  });
+});
+
+describe("read-only comparison of the cost methods", () => {
+  const order = (day: string, type: "Buy" | "Sell", quantity: number, price: number, ccy = "EUR") => {
+    const net = quantity * price;
+    return [day.split("-").reverse().join("/") + " 10:00:00", "OR-" + day, "AMD", isin, type, String(quantity), ccy, String(price),
+      String(type === "Buy" ? net + 1 : net), "0", "1", String(type === "Buy" ? net : net - 1), "0"];
+  };
+  const history = [order("2025-02-10", "Buy", 2, 100), order("2025-03-10", "Buy", 2, 200), order("2025-06-10", "Sell", 1, 300), order("2026-02-10", "Sell", 1, 300)];
+  const options = { to: "weighted_average", through: "2026-12-31", reporting_method: "efs_micro_abridged_cost",
+    complete_history_confirmed: true, no_valuation_adjustments_confirmed: true };
+  const run = async (rows: string[][], extra: object = {}, name = file("2025-01-01", "2026-12-31")) => {
+    load(rows);
+    const tool = setupPoolTool<Awaited<ReturnType<typeof compareCostMethods>>>("lightyear_portfolio_summary", {});
+    const result = await tool.run({ file_path: name, compare_cost_methods: { ...options, ...extra } });
+    expect(tool.create).not.toHaveBeenCalled();
+    return result;
+  };
+
+  it("matches figures calculated by hand", async () => {
+    // Fees included: 201 + 401 = 602 for 4 shares, average 150.50. FIFO sells 100.50 twice and keeps 401.
+    const { payload } = await run(history);
+    expect(payload.total_carrying_amount, JSON.stringify(payload)).toEqual({ fifo_eur: 401, weighted_average_eur: 301, difference_eur: -100 });
+    expect(payload.carrying_amounts).toEqual([{ isin, fifo_eur: 401, weighted_average_eur: 301, difference_eur: -100 }]);
+    expect(payload.realised_gain_by_financial_year).toEqual([
+      { from: "2025-01-01", to: "2025-12-31", fifo_eur: 199.5, weighted_average_eur: 149.5, difference_eur: -50 },
+      { from: "2026-01-01", to: "2026-12-31", fifo_eur: 199.5, weighted_average_eur: 149.5, difference_eur: -50 },
+    ]);
+    expect(payload.closing_lots).toEqual({
+      fifo: [{ isin, reference: "OR-2025-03-10", acquired_on: "2025-03-10", quantity: "2", carrying_cents: 40100 }],
+      weighted_average: [{ isin, reference: "AVG-" + isin, acquired_on: "2025-02-10", quantity: "2", carrying_cents: 30100 }],
+    });
+    expect(payload.suggested_adjusting_entry).toMatchObject({ information_only: true, lines: [{ side: "C", amount_eur: 100 }, { side: "D", amount_eur: 100 }],
+      of_which_comparative_year_result_eur: -50, of_which_earlier_years_eur: -50 });
+  });
+
+  it("suggests no entry at fair value or inside a year, and reverses the sign for the other direction", async () => {
+    const fair = (await run(history, { reporting_method: "efs_fair_value" })).payload;
+    expect(fair.total_carrying_amount).toEqual({ fifo_eur: 400, weighted_average_eur: 300, difference_eur: -100 });
+    expect(fair.suggested_adjusting_entry).toBeUndefined();
+    expect(fair.note).toContain("at fair value the total carrying amount at year end does not depend on the method");
+    const inside = (await run(history, { through: "2025-06-30", to: "fifo" })).payload;
+    expect(inside.total_carrying_amount).toEqual({ fifo_eur: 501.5, weighted_average_eur: 451.5, difference_eur: 50 });
+    expect(inside.suggested_adjusting_entry).toBeUndefined();
+  });
+
+  it.each([
+    ["starts with a sale", [history[2]!], {}, undefined, /starts with a sale/],
+    ["sells more than it bought", [history[0]!, order("2025-06-10", "Sell", 3, 300)], {}, undefined, /Insufficient/],
+    ["has a split", [history[0]!, [...history[1]!.slice(0, 4), "Split", ...history[1]!.slice(5)]], {}, undefined, /unrecognised/],
+    ["was paid from kept dollars", [order("2025-02-10", "Buy", 1, 100, "USD")], {}, undefined, /EUR amount/],
+    ["ends too early", history, { through: "2027-01-31" }, undefined, /covers/],
+    ["has no period in its name", history, {}, "/tmp/statement.csv", /file name/],
+    ["is not confirmed complete", history, { complete_history_confirmed: false }, undefined, /first purchase/],
+    ["has revaluations", history, { no_valuation_adjustments_confirmed: false }, undefined, /revaluation/],
+  ] as Array<[string, string[][], object, string | undefined, RegExp]>)("refuses a statement that %s", async (_name, rows, extra, name, reason) => {
+    const { result, payload } = await run(rows, extra, name);
+    expect(result.isError, JSON.stringify(payload)).toBe(true);
+    expect(JSON.stringify(payload)).toMatch(reason);
+    expect(payload.closing_lots).toBeUndefined();
+  });
+});
