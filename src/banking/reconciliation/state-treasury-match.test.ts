@@ -295,7 +295,7 @@ describe("a state treasury payment kept in review", () => {
       [], [purchase({ bank_account_no: null, number: "MA-88", notes: "Ostukorvi/tellimuse nr: 4500012345" })],
     );
     expect(pay(40).confirms).toEqual([expect.objectContaining({ invoiceId: 601, autoConfirmRule: "document_reference_exact" })]);
-    expectHeld(pay(150), /cut short/);
+    expectHeld(pay(150), /bank statement/);
   });
 
   it("does not confirm a held treasury row by another rule", () => {

@@ -71,7 +71,7 @@ describe("EV3 I2 the bank reference cap", () => {
     expect(instructionId(flipped, 20, false)).toEqual({ id: "68" });
   });
 
-  it("state_treasury_cut_text: a 148-character description names its invoice, one of 149 or 150 characters may be cut and is held", async () => {
+  it("state_treasury_cut_text: a 146-character description names its invoice, one of 147 to 150 characters may be cut and is held", async () => {
     const invoice = { id: 601, number: "90400222", clients_id: 801, gross_price: 610, status: "CONFIRMED", payment_status: "NOT_PAID", cl_currencies_id: "EUR", create_date: "2026-03-02" };
     const decide = (module: TreasuryMatch, length: number) => {
       const rest = "Arve nr. 90400222\n[source_direction=DBIT]";
@@ -80,7 +80,7 @@ describe("EV3 I2 the bank reference cap", () => {
       return { kind: module.readStateTreasuryPayment(tx, [], [purchase], [tx]).kind };
     };
     const reach = await assertConstantBoundary("state_treasury_cut_text", edgeProbes<TreasuryMatch>("stored description length", [
-      [148, 1, "inside", { kind: "invoice" }], [149, 1, "outside", { kind: "hold" }], [150, 1, "outside", { kind: "hold" }],
+      [146, 1, "inside", { kind: "invoice" }], [147, 1, "outside", { kind: "hold" }], [150, 1, "outside", { kind: "hold" }],
     ], decide));
     expect(pairs(reach)).toEqual(["positive single"]);
   });

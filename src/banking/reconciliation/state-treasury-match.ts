@@ -20,17 +20,19 @@ type NamedInvoice = { type: InvoiceKind; inv: SaleInvoice | PurchaseInvoice; num
 
 export type StateTreasuryReading =
   | { kind: "invoice"; type: InvoiceKind; inv: SaleInvoice | PurchaseInvoice; number: string }
-  /** `blocks`: the text contradicts an automatic match by any rule; otherwise it only proves nothing itself. */
-  | { kind: "hold"; blocks: boolean; reason: string };
+  /**
+   * `blocks`: the text contradicts an automatic match by any rule; otherwise it only proves nothing itself.
+   * `endMayBeLost`: what is missing may contradict it too, so no rule at any confidence confirms the row.
+   */
+  | { kind: "hold"; blocks: boolean; endMayBeLost: boolean; reason: string };
 
 /** An invoice label that ends right before the number. */
 const INVOICE_LABEL = /(?<![\p{L}\d])(?:arve|invoice|inv|arv)(?:[\s.]*(?:nr|no|number))?[\s.:#]*$/u;
 
 /** The import leaves out only the digits of the RKID token when all the rest fits. */
 const RKID_WITHOUT_DIGITS = /^\s*rkid\s/u;
-/** From this length a stored description may have been cut (the API keeps 150 characters; a space at the cut is trimmed). */
-const CUT_LENGTH = 149;
-const atStorageLimit = (tx: Transaction) => (tx.description?.length ?? 0) >= CUT_LENGTH;
+/** From this length a stored description may have been cut (the API keeps 150 characters; up to 3 spaces at the cut are trimmed). */
+const CUT_LENGTH = 147;
 
 /** Where the number's words stand one after another in the text, as [first, last] word positions. */
 function occurrences(read: PaymentText, number: string): Array<[number, number]> {
@@ -53,21 +55,19 @@ function isWrittenWhole(read: PaymentText, [first, last]: [number, number], numb
 }
 
 /**
- * Shortened in another way than the import does it, or without a complete date, the treasury's own text and any text
- * at the storage limit may have lost a part of the number.
- */
-function numberMayBeCut(tx: Transaction, read: PaymentText): boolean {
-  return read.shortened === null || (read.dates.length === 0 && (read.rkid || atStorageLimit(tx)));
-}
-
-/**
- * The lost end may name another invoice, a contract or a refund. A text the import shortened before the number still
- * has its end.
+ * The lost end may name another invoice, a contract or a refund. A text that the import shortened only before the
+ * number still has its end, but that never outweighs a marker that shows the loss.
  */
 function textEndMayBeLost(tx: Transaction, read: PaymentText): boolean {
-  if (read.shortened !== undefined || RKID_WITHOUT_DIGITS.test(read.plain)) return false;
   const end = storedTextEnd(tx.description);
-  return end === "lost" || (end === "unknown" && atStorageLimit(tx));
+  if (end === "kept" || end === "lost") return end === "lost";
+  if (typeof read.shortened === "string" || RKID_WITHOUT_DIGITS.test(read.plain)) return false;
+  return end === "ambiguous" || (tx.description?.length ?? 0) >= CUT_LENGTH;
+}
+
+/** Shortened in another way than the import does it, or without a complete date in the treasury's own text or in one that may be cut. */
+function numberMayBeCut(tx: Transaction, read: PaymentText): boolean {
+  return read.shortened === null || (read.dates.length === 0 && (read.rkid || textEndMayBeLost(tx, read)));
 }
 
 /** The treasury's text is complete and the document number (an invoice's or an order's) is the only number in it, written whole. */
@@ -100,14 +100,14 @@ export function readStateTreasuryPayment(
   purchases: readonly PurchaseInvoice[],
   pending: readonly Transaction[],
 ): StateTreasuryReading {
-  const hold = (reason: string, blocks = true): StateTreasuryReading => ({ kind: "hold", blocks, reason });
   const eligibility = getInvoiceMatchEligibility(tx);
   const read = readPaymentText(tx);
+  const endMayBeLost = textEndMayBeLost(tx, read);
+  const hold = (reason: string, blocks = true): StateTreasuryReading => ({ kind: "hold", blocks: blocks || endMayBeLost, endMayBeLost, reason });
   if (STATE_FEE.test(read.plain)) return hold("the payment text names a state fee (riigilõiv), not an invoice; book it as a state fee");
   if (REFUND.test(read.plain)) return hold("the payment text says it is a refund (tagastamine) or a repeated payment; ask what it returns");
   const mayBeCut = numberMayBeCut(tx, read);
   const cut = "the payment text is cut short, so the invoice number may not be complete; read it from the bank statement";
-  const endMayBeLost = textEndMayBeLost(tx, read);
   const endLost = "the end of the payment text may be missing (e-arveldaja keeps 150 characters), and it could name another invoice, a refund or a part payment; read the whole text from the bank statement";
 
   const live = <T extends SaleInvoice | PurchaseInvoice>(rows: readonly T[]) => rows.filter(inv => inv.id !== undefined && !isInvalidatedPurchaseInvoice(inv));

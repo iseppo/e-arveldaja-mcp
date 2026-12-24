@@ -881,9 +881,9 @@ export const CONSTANT_BOUNDARIES = {
     harness: "scenario/threshold-probes-references.test.ts",
   },
   state_treasury_cut_text: {
-    module: "banking/reconciliation/state-treasury-match.ts", constant: "CUT_LENGTH", value: 149, unit: "characters", inputStep: 1,
+    module: "banking/reconciliation/state-treasury-match.ts", constant: "CUT_LENGTH", value: 147, unit: "characters", inputStep: 1,
     site: "(tx.description?.length ?? 0) >= CUT_LENGTH",
-    decision: "exact matching: a state treasury payment whose stored description (marker included) is shorter than 149 characters is whole, so the invoice number in it is complete; from 149 characters the text may have been cut inside the number or have lost its end, and is held unless the marker or the shortened token shows that it is whole (readStateTreasuryPayment)",
+    decision: "exact matching: a state treasury payment whose stored description (marker included) is shorter than 147 characters is whole unless its marker tells otherwise, so the invoice number in it is complete; from 147 characters (up to 3 spaces are trimmed at a cut) the text may have been cut inside the number or have lost its end, and is held unless the marker or the shortened token shows that it is whole (readStateTreasuryPayment)",
     sides: ["positive"], groups: ["single"],
     scope: "a length cap on one stored description (positive lengths only); one payment against the one invoice its text names",
     harness: "scenario/threshold-probes-references.test.ts",
