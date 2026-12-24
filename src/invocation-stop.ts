@@ -134,6 +134,15 @@ export function assertLocalChangeAllowed(): void {
   if (cause && !hasWritten(run!)) throw new InvocationStoppedError(cause);
 }
 
+/**
+ * For the server's own upkeep that merely happens during a call: remembering a
+ * company's identity, moving a store to its new place. A stopped call must not
+ * leave it half done, and it does not count as a change made by the call.
+ */
+export function asUpkeep<T>(change: () => T): T {
+  return storage.exit(change);
+}
+
 export function noteLocalChange(): void {
   const run = storage.getStore();
   if (run) run.localChanges += 1;

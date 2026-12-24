@@ -1,4 +1,4 @@
-import { assertLocalChangeAllowed, noteLocalChange } from "./invocation-stop.js";
+import { assertLocalChangeAllowed, asUpkeep, noteLocalChange } from "./invocation-stop.js";
 import { closeSync, constants as fsConstants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync as writeFileSyncRaw, writeSync } from "fs";
 import { createHash, randomUUID } from "crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "path";
@@ -531,7 +531,7 @@ function ensureCompanyBundleMigrated(globalConfigDir: string, company: Accountin
   const companyDir = companyBundleDir(globalConfigDir, company.key);
   const companyLegacy = resolve(globalConfigDir, companyScopeName(company.key), LEGACY_FILE_NAME);
   try {
-    withBundleLock(companyDir, () => {
+    asUpkeep(() => withBundleLock(companyDir, () => {
       const candidates = connectionStoreCandidates(globalConfigDir, company);
       if (existsSync(companyDir)) {
         finishStagedLegacyFile(companyDir, companyLegacy);
@@ -576,7 +576,7 @@ function ensureCompanyBundleMigrated(globalConfigDir: string, company: Accountin
       renameSync(staging, companyDir);
       finishStagedLegacyFile(companyDir, companyLegacy);
       if (candidates.length > 1) companyStorageNotices.set(key, unmergedNotice(candidates.slice(1).map(c => c.scope), globalConfigDir));
-    });
+    }));
   } catch (error) {
     failedCompanyMigrations.add(key);
     process.stderr.write(`[accounting-rules] Could not prepare the company rules store ${companyDir} (${(error as Error).message}); this process keeps the per-key store.\n`);

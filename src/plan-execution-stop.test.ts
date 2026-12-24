@@ -2,8 +2,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { writePrivateFile } from "./config.js";
-import { assertInvocationMayWrite, hasWritten, InvocationStoppedError, runInvocation, trackWrite, type InvocationRun } from "./invocation-stop.js";
+import { commitApiKeyCredentialImport, writePrivateFile } from "./config.js";
+import { assertInvocationMayWrite, asUpkeep, hasWritten, InvocationStoppedError, runInvocation, trackWrite, type InvocationRun } from "./invocation-stop.js";
 import { runPlanCommands } from "./plan-execution.js";
 
 const COMMANDS = [
@@ -86,5 +86,24 @@ describe("local files", () => {
     abort.abort();
     await runInvocation({ toolName: "list_clients", mayWrite: false, signal: abort.signal }, async () => writePrivateFile(file, "record"));
     expect(readFileSync(file, "utf8")).toBe("record");
+  });
+
+  it("let the server finish its own upkeep in a stopped call, without counting it", async () => {
+    const abort = new AbortController();
+    abort.abort();
+    await runInvocation({ toolName: "create_client", mayWrite: true, signal: abort.signal }, async run => {
+      asUpkeep(() => writePrivateFile(file, "identity"));
+      expect(hasWritten(run)).toBe(false);
+      expect(() => writePrivateFile(file, "setting")).toThrow(InvocationStoppedError);
+    });
+    expect(readFileSync(file, "utf8")).toBe("identity");
+  });
+
+  it("are not even touched by a stopped credential import", async () => {
+    const abort = new AbortController();
+    abort.abort();
+    await runInvocation({ toolName: "import_apikey_credentials", mayWrite: true, signal: abort.signal }, async () => {
+      expect(() => commitApiKeyCredentialImport({} as Parameters<typeof commitApiKeyCredentialImport>[0])).toThrow(InvocationStoppedError);
+    });
   });
 });

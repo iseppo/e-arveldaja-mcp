@@ -1,3 +1,4 @@
+import { assertLocalChangeAllowed } from "../invocation-stop.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
@@ -366,6 +367,7 @@ async function handleExport(api: ApiContext, filePath: string | undefined): Prom
   if (Buffer.byteLength(serialized, "utf8") > MAX_COMPANY_DATA_BYTES) {
     return refuse("export_too_large", `The export would exceed ${MAX_COMPANY_DATA_BYTES} bytes.`);
   }
+  assertLocalChangeAllowed();
   try {
     // O_CREAT|O_EXCL: never overwrites and never follows a planted symlink.
     writeFileSync(target, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });

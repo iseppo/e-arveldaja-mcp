@@ -4,7 +4,7 @@ import { markShuttingDown, runInvocation, stopBeforeNextItem, trackWrite, type I
 import { installShutdownHandlers } from "./shutdown.js";
 
 function fakeProcess() {
-  return Object.assign(new EventEmitter(), { stdin: new EventEmitter(), stdout: new EventEmitter(), stderr: new EventEmitter() });
+  return Object.assign(new EventEmitter(), { stdin: new EventEmitter(), stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: undefined as number | undefined });
 }
 
 /** A call with one write that stays unanswered until `answer` is called. */
@@ -32,10 +32,15 @@ describe("shutdown", () => {
   });
   afterEach(() => { markShuttingDown(false); vi.useRealTimers(); });
 
-  it("ends at once when nothing runs", async () => {
+  it("ends when nothing runs, and at once on a signal", async () => {
     proc.stdin.emit("end");
     await vi.advanceTimersByTimeAsync(100);
-    expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+    // Left to Node, so that a pending resource read is still answered.
+    expect(proc.exitCode).toBe(0);
+    expect(exit).not.toHaveBeenCalled();
+    proc.emit("SIGTERM");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(exit).toHaveBeenCalledWith(143);
   });
 
   it("waits for an open write after the client closed, and starts no further item", async () => {
@@ -47,7 +52,7 @@ describe("shutdown", () => {
     call.answer();
     await expect(call.done).resolves.toBe(true);
     await vi.advanceTimersByTimeAsync(100);
-    expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+    expect(proc.exitCode).toBe(0);
   });
 
   it("records an unanswered write before the client's SIGTERM, once", async () => {

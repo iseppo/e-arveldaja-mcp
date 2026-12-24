@@ -1620,6 +1620,8 @@ export function commitApiKeyCredentialImport(args: {
   workingDir?: string;
   globalConfigDir?: string;
 }): ImportApiKeyCredentialsResult {
+  // Before anything is touched: tightening the file mode alone would activate old credentials.
+  assertLocalChangeAllowed();
   const { snapshot, projection } = args;
   const targetEnvFile = getTargetEnvFile(projection.storageScope, args);
   if (profileOverrideWarning(projection.storageScope, projection.profile, args) !== projection.profileWarning) {

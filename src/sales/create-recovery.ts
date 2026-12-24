@@ -1,4 +1,4 @@
-import { assertLocalChangeAllowed, noteLocalChange } from "../invocation-stop.js";
+import { assertLocalChangeAllowed, asUpkeep, noteLocalChange } from "../invocation-stop.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import type { CreateSaleInvoiceRequest } from "../types/mutations.js";
 import { parseSaleInvoiceItems, totalWithAbsoluteDiscount, type ApiContext } from "../tools/crud/shared.js";
@@ -243,8 +243,10 @@ async function withLedger<T>(
       for (const kind of ["markers", "released"] as const) {
         for (const marker of previous[kind]) if (!seen.has(marker.publicContext.marker)) records[kind].push(marker);
       }
-      saveRecords(destination, records);
-      saveRecords(path, { forward: target });
+      asUpkeep(() => {
+        saveRecords(destination, records);
+        saveRecords(path, { forward: target });
+      });
       return run(destination, records);
     });
   });

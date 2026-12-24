@@ -1897,8 +1897,8 @@ async function runWiseImport(
           : {}),
       });
       for (const [commandIndex, command] of commands.entries()) {
-      // A fee belongs to the row before it. Transfer confirmations come after all rows, each an item of its own.
-      if (command.action !== "fee_create_and_confirm" && stopBeforeNextItem(commands.length - commandIndex, "Wise import steps")) {
+      // The fee of a row created in this run belongs to that row. Transfer confirmations come after all rows, each an item of its own.
+      if (!(command.action === "fee_create_and_confirm" && command.depends_on) && stopBeforeNextItem(commands.length - commandIndex, "Wise import steps")) {
         for (const remaining of commands.slice(commandIndex)) {
           skipped.push({ wise_id: remaining.wise_id, reason: "Not attempted: the call was stopped", kind: "error" });
         }

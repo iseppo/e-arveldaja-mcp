@@ -28,6 +28,8 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
   let clientGone = false;
   let deadline = Infinity;
   let signalled = false;
+  /** Every call has ended; only the last answers are still leaving. */
+  let idle = false;
   let recordAt = Infinity;
   /** Writes each call had sent when it was last recorded. */
   const recorded = new WeakMap<InvocationRun, number>();
@@ -55,7 +57,11 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
     if (now >= recordAt) recordRunning();
     if (now >= deadline) return exit(exitCode!);
     if (waiting()) return void setTimeout(step, POLL_MS);
-    setTimeout(() => exit(exitCode!), FLUSH_MS);
+    if (signalled || clientGone) return void setTimeout(() => exit(exitCode!), FLUSH_MS);
+    // Node ends by itself once the last answer, also of a resource read, has left.
+    idle = true;
+    proc.exitCode = exitCode;
+    setTimeout(() => exit(exitCode!), Math.max(0, deadline - now)).unref();
   };
   const begin = (code: number, recordDelayMs: number) => {
     recordAt = Math.min(recordAt, performance.now() + recordDelayMs);
@@ -79,6 +85,7 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
     // sends: a call reporting progress would hang before its next item.
     proc.stdout.write = () => true;
     proc.stdout.emit("drain");
+    if (idle) return exit(0);
     begin(0, RECORD_AFTER_MS);
   });
   proc.stderr.on("error", () => undefined);
@@ -91,7 +98,7 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
       signalled = true;
       if (signals === 1) deadline = Math.min(deadline, performance.now() + SIGNAL_GRACE_MS);
       recordRunning();
-      if (signals > 1) return exit(code);
+      if (signals > 1 || idle) return exit(code);
       begin(code, 0);
     });
   }
