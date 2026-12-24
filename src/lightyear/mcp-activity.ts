@@ -4,7 +4,7 @@ import { canonicalPlanJson } from "../plan-canonicalization.js";
 
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { monthEnd } from "./monthly-buys.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, tradeConversionAmountCcy } from "./fx.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents, tradeConversionAmountCcy } from "./fx.js";
 import { extractTrades, FUNDING_WINDOW_SECONDS } from "./trade-extraction.js";
 import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
 
@@ -189,7 +189,7 @@ function readActivity(input: unknown) {
         for (const fee of Object.values(d.fees)) { const f = cents(fee,ccy); requireEvidence(f >= 0); fees += f; }
         requireEvidence(value > 0 && amount === (buy ? -value : value) - fees && (buy ? amount < 0 : amount > 0) &&
           cents(d.totalCostOrProceeds,ccy) === Math.abs(amount) && d.averagePrice.currency === ccy &&
-          moneyToSafeCents(d.averagePrice.amount * d.filledQuantity) === value);
+          matchesOrderPrice(d.filledQuantity, d.averagePrice.amount, value / 100));
         const q = d.filledQuantity.toFixed(9);
         requireEvidence(Number(q) === d.filledQuantity);
         add("OR",buy ? "Buy":"Sell",buy ? -amount : value,buy ? value : amount,fees,

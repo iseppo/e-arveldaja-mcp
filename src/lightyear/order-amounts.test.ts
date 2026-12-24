@@ -9,6 +9,7 @@ describe("order amount against quantity and price", () => {
   it("accepts either cent when the exact product ends in half a cent", () => {
     expect(validOrderAmounts(buy(737, 3.775, 2782.18))).toBe(true); // 2782.175
     expect(validOrderAmounts(buy(737, 3.775, 2782.17))).toBe(true);
+    expect(validOrderAmounts(buy(1_000_000_001, 3.775, 3775000003.78))).toBe(true);
   });
   it("still refuses an amount more than half a cent away", () => {
     expect(validOrderAmounts(buy(737, 3.775, 2782.19))).toBe(false);

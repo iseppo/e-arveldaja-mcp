@@ -38,6 +38,14 @@ describe("host supplied Lightyear activity", () => {
     expect(parseActivity(activity([pending, fill()]))).toBeUndefined();
   });
 
+  it("accepts an order on exactly half a cent, but no larger difference", () => {
+    const order = (value: number) => ({ ...fill(), amount: amount(-value), details: { ...fill().details, filledQuantity: 737,
+      averagePrice: amount(3.775), valueExcludingFees: amount(value), totalCostOrProceeds: amount(value), fees: {} } });
+    expect(parseActivity(activity([order(2782.18)]))).toBeDefined(); // 2782.175
+    expect(parseActivity(activity([order(2782.17)]))).toBeDefined();
+    expect(parseActivity(activity([order(2782.19)]))).toBeUndefined();
+  });
+
   it.each(["CANCELLED", "REJECTED", "EXPIRED"])("ignores only unfilled %s orders", state => {
     const canceled = (details: unknown) => ({ ...fill(), state, amount: undefined, details });
     for (const details of [{}, { filledQuantity: 0, fees: { commission: amount(0) }, conversions: [] }]) {

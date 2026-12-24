@@ -156,7 +156,7 @@ export function agreesToCent(left: number, right: number): boolean {
 
 /** The broker may round an exact half cent either way, so a consideration may differ by half a cent, no more. */
 export function matchesOrderPrice(quantity: number, price: number, consideration: number): boolean {
-  return Math.abs(quantity * price - consideration) <= 0.005 + 1e-7;
+  return Math.abs(quantity * price - consideration) <= 0.005 + 1e-7 + consideration * 1e-12;
 }
 
 export function moneyToPostingSafeCents(value: number): number | null {
