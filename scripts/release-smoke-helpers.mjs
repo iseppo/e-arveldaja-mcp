@@ -61,7 +61,12 @@ export function validatePackedFileList(files, packageJson, requiredWorkflowSlugs
     const sources = new Set(sourceModules);
     for (const name of names) {
       if (!name.startsWith("dist/")) continue;
-      const module = name.slice("dist/".length).replace(/\.(?:js|d\.ts)(?:\.map)?$/, "");
+      // Nothing reads these at runtime, and they used to be a third of the package.
+      if (/\.(?:map|d\.ts)$/.test(name)) {
+        errors.push(`packed payload must not include ${name} (source maps and type files are not shipped)`);
+        continue;
+      }
+      const module = name.slice("dist/".length).replace(/\.js$/, "");
       if (!sources.has(module)) errors.push(`packed payload contains stale ${name} with no src/${module}.ts`);
     }
   }

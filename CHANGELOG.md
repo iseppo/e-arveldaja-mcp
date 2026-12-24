@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+**The tax rules were compared with the law that applies from 1 January 2027.** The rates and limits the assistant uses stay the same: VAT 24, 13, 9 and 0%, the 40,000 euro registration threshold, 22/78 on dividends, and the limits for hosting guests, donations and company cars. One thing changes: the report on sales to other EU countries (VD) is no longer filed separately, but as part of the VAT return. The assistant now knows this. A bill to lower VAT on natural gas to 13% from January to April 2027 is not law, so gas stays at 24%.
+
+Details: the 2026 and 2027 texts of KMS, TuMS and RPS were compared; the note in `earveldaja://tax_rules` names what was checked and that KMD INF and VD belong to one return for tax periods from 2027-01-01 (KMS § 27 lg 1² and 1⁵, § 28 repealed). KMD row numbers do not change.
+
+**The package is about half the size.** It downloads and installs faster. Nothing changes in how it works.
+
+Details: `dist` no longer has source maps, type files or code comments; the package check refuses maps and type files. Stack traces already named the compiled files.
+
 ## [0.62.0] - 2026-12-24
 
 **You can check the year’s books before you close them.** You get up to ten questions at a time, a list of what could not be checked and a count of the questions left. The check changes nothing. Review each correction separately.

@@ -310,6 +310,7 @@ describe("buildTaxRulesReference", () => {
     expect(ref.vat_registration_threshold_eur).toBe(VAT_REGISTRATION_THRESHOLD_EUR);
     expect(ref.verified_at).toBe(TAX_RULES_VERIFIED_AT);
     expect(ref.verified_at).toBe("2026-12-24");
+    expect(ref.note).toContain("no separate VD report");
     expect(ref.note).toContain("2026-06");
 
     const distributionCodes = ref.profit_distribution_rules.map(r => r.code);

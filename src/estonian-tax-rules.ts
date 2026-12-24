@@ -408,7 +408,7 @@ function carDeduction(invoiceDate?: string | null) {
  * Reference catalogue of the deterministic deduction restrictions and the
  * tax-free limits an Estonian micro-company hits most often. Surfaced read-only
  * via the `earveldaja://tax_rules` resource. Figures verified against EMTA
- * (no 2026 changes to VAT rates, representation or donation limits).
+ * (no 2026 or 2027 changes to VAT rates, representation or donation limits).
  */
 export const DEDUCTION_AND_LIMIT_RULES: readonly TaxRuleReference[] = [
   {
@@ -609,7 +609,8 @@ export interface TaxRulesReference {
 export function buildTaxRulesReference(): TaxRulesReference {
   return {
     note:
-      "Estonian VAT / income-tax / accounting reference for booking. The latest EMTA / Riigi Teataja check covers 2027 VAT rates, registration thresholds, KMS § 30, dividend tax, OÜ distribution restrictions and TuMS § 49 limits. " +
+      "Estonian VAT / income-tax / accounting reference for booking. The latest EMTA / Riigi Teataja check covers 2027 VAT rates, registration thresholds, KMS § 30, dividend tax, OÜ distribution restrictions, fringe benefits (TuMS § 48), TuMS § 49 limits, the limited-taxpayer rules (KMS § 21) and RPS § 10, 12 and 15. " +
+      "For tax periods from 2027-01-01 the VAT return also holds the partner invoice data (KMD INF) and the intra-Community supply data (VD), so there is no separate VD report; KMD row numbers do not change. " +
       "Other entries retain their earlier verification dates (2026-06 unless specified separately). " +
       "Notes are advisory — confirm with the user before applying a restriction; the cumulative TuMS § 49 limits require the company's year-to-date payroll/profit to compute the taxable excess.",
     verified_at: TAX_RULES_VERIFIED_AT,
