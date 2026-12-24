@@ -68,6 +68,18 @@ export function yearScenario(variant: "clean" | "planted" | "look-alike"): YearL
       sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: invoice.id, gross_price: -163.52 });
     post("2032-04-09", 81006, 81005, 163.52, { ...source, operations_id: 73381 });
   } else {
+    if (variant === "clean") {
+      data.accounts.push(account(81011, "Võlad tarnijatele", "Kohustused"), account(81012, "Materjal", "Varad"));
+      data.purchases = [{
+        id: 73382, clients_id: 71082, client_name: "Näidistarnija", number: "M442",
+        create_date: date, journal_date: date, term_days: 7, status: "CONFIRMED", payment_status: "PAID",
+        gross_price: 27.18, cl_currencies_id: "EUR", liability_accounts_id: 81011,
+      }];
+      data.transactions = [{ id: 73383, date, clients_id: 71082, status: "CONFIRMED", type: "C",
+        accounts_id: 81001, accounts_dimensions_id: 81222, cl_currencies_id: "EUR", amount: 27.18 }];
+      post(date, 81012, 81011, 27.18, { clients_id: 71082, operation_type: "PURCHASE_INVOICE", operations_id: 73382 });
+      post(date, 81011, 81001, 27.18, { clients_id: 71082, operation_type: "TRANSACTION", operations_id: 73383 });
+    }
     post(data.end, 81007, 81008, variant === "clean" ? 163.52 : 163.51);
     if (variant === "clean") post("2033-01-01", 81008, 81009, 163.52);
   }

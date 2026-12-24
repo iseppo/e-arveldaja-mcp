@@ -2,11 +2,9 @@ import type { Finding } from "./types.js";
 import type { YearCheckResult } from "./report.js";
 
 const questionBudget = 10;
-const links = ["journal_ids", "sale_ids", "purchase_ids", "transaction_ids"] as const;
-const references = [...links, "account_ids", "dimension_ids"] as const;
+const references = ["journal_ids", "sale_ids", "purchase_ids", "transaction_ids", "account_ids", "dimension_ids"] as const;
 
-// Only a shared document, posting, transaction or explicit group joins
-// symptoms. Account numbers and counterparties alone are not transaction IDs.
+// Evidence may span a whole account history. Only direct causes join symptoms.
 export function groupFindings(findings: Finding[]): Finding[][] {
   const parent = findings.map((_, i) => i);
   const seen = new Map<string, number>();
@@ -18,9 +16,7 @@ export function groupFindings(findings: Finding[]): Finding[][] {
     return i;
   }
   findings.forEach((f, i) => {
-    const keys = links.flatMap(key => (f[key] ?? []).map(id => key + ":" + id));
-    if (f.group) keys.push("group:" + f.group);
-    for (const key of keys) {
+    for (const key of f.cause_ids ?? []) {
       const match = seen.get(key);
       if (match === undefined) seen.set(key, i);
       else parent[root(match)] = root(i);
@@ -35,10 +31,24 @@ export function groupFindings(findings: Finding[]): Finding[][] {
   return [...groups.values()];
 }
 
-const amount = (f: Finding) => Math.max(0, ...Object.values(f.amounts ?? {}).map(Math.abs));
+// Proven arithmetic comes first; prioritise distribution limits, duplicate
+// tax and reconciliation discrepancies over routine confirmations.
+const priority: Record<string, number> = {
+  opening_imbalance: 5, journal_imbalance: 5, balance_sheet_imbalance: 5,
+  dividend_capacity: 4, dividend_tax_double: 4, unpaid_capital: 4,
+  dividend_tax: 3, dividend_development: 3, invoice_balance_mismatch: 3, closing_result_mismatch: 3,
+  aged_receivable: 2, suspense_balance: 2, transfer_mismatch: 2, prior_result_residual: 2,
+  wrong_side_balance: 1, dividend_decision: 1, dividend_tax_correction: 1,
+};
+
+function amount(f: Finding) {
+  const a = f.amounts ?? {};
+  return Math.abs(a.excess ?? a.difference ?? a.outstanding ?? a.amount ?? a.total_absolute ??
+    Math.max(0, ...Object.values(a).map(Math.abs)));
+}
 
 function byImpact(a: Finding, b: Finding) {
-  return amount(b) - amount(a) || a.code.localeCompare(b.code) ||
+  return (priority[b.code] ?? 0) - (priority[a.code] ?? 0) || amount(b) - amount(a) || a.code.localeCompare(b.code) ||
     (a.client_id ?? 0) - (b.client_id ?? 0) || (a.date ?? "").localeCompare(b.date ?? "") ||
     (a.journal_ids?.[0] ?? 0) - (b.journal_ids?.[0] ?? 0);
 }
@@ -54,6 +64,7 @@ function evidence(f: Finding, limit: number) {
     }
   }
   delete row.group;
+  delete row.cause_ids;
   delete row.question;
   return { ...row, ...(Object.keys(omitted).length ? { omitted } : {}) };
 }
@@ -79,14 +90,17 @@ export function projectYearCheck(result: YearCheckResult, detail: "compact" | "f
     return {
       id: offset + i + 1, ...row,
       ...(group ? { question_group: group, deferred: group > questionBudget } : {}),
+      ...(detail === "full" && group && group > questionBudget ? { question: f.question ?? f.action } : {}),
     };
   });
   let first = errors.length + 1;
   const questions = (offset === 0 ? groups.slice(0, questionBudget) : []).map((group, i) => {
     const primary = group[0];
     const question = { group: i + 1, first_finding: first, symptoms: group.length,
-      code: primary.code, message: primary.message, question: primary.question ?? primary.action, amounts: primary.amounts,
-      client_id: primary.client_id };
+      code: primary.code, message: primary.message, question: [...new Set(group.map(f => f.question ?? f.action))].join(" "),
+      amounts: primary.amounts, client_id: primary.client_id, count: primary.count, largest: primary.largest,
+      invoice_count: primary.invoice_count, oldest_invoice_date: primary.oldest_invoice_date,
+      percent_of_assets: primary.percent_of_assets };
     first += group.length;
     return question;
   });

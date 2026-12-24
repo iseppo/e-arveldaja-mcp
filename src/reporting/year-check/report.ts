@@ -1,6 +1,8 @@
-import { gatherMonthEndScan } from "../../tools/financial-statements.js";
+import { createHash } from "node:crypto";
+import { canonicalPlanJson } from "../../plan-canonicalization.js";
 import { roundMoney } from "../../money.js";
 import { checkClosing } from "./closing.js";
+import { yearCoverage } from "./coverage.js";
 import { checkDividends } from "./dividends.js";
 import { checkEquity } from "./equity.js";
 import { checkInvoices } from "./invoices.js";
@@ -17,29 +19,26 @@ type CheckSummary = CheckStatus & { id: number; name: string; count: number; gap
 
 function summarize(id: number, name: string, result: CheckResult): CheckSummary {
   const count = result.findings.length;
-  const gaps = [...new Set(result.gaps)];
+  const reasons = [...new Set(result.gaps)];
+  const gaps = reasons.length <= 8 ? reasons : [...reasons.slice(0, 7), `Veel ${reasons.length - 7} kontrollimata asjaolu.`];
   const base = { id, name, count, gaps };
-  if (count) return { ...base, status: "found" };
+  if (result.findings.some(f => f.level !== "info" || f.code === "equity_below_half" || f.code === "equity_recovered")) {
+    return { ...base, status: "found" };
+  }
   if (gaps.length) return { ...base, status: "could_not_check", reason: gaps[0] };
   if (result.notApplicable) return { ...base, status: "not_applicable", reason: result.notApplicable };
   return { ...base, status: "clean" };
 }
 
-function draftCounts(data: YearLedger) {
-  // The due lists use today's status, so use only the draft portion of the
-  // shared month-end scan. Historical balances come from dated postings.
-  const scan = gatherMonthEndScan({
-    journals: data.journals, transactions: data.transactions ?? [],
-    saleInvoices: data.sales?.filter(i => i.status === "PROJECT") ?? [],
-    purchaseInvoices: data.purchases?.filter(i => i.status === "PROJECT") ?? [],
-    dateFrom: data.period.from, dateTo: data.end,
-  });
-  return {
-    journals: scan.unconfirmedJournals.length,
-    transactions: data.transactions && scan.unconfirmedTransactions.length,
-    sales: data.sales && scan.unconfirmedSales.length,
-    purchases: data.purchases && scan.unconfirmedPurchases.length,
-  };
+// The loader orders lists before hashing. Stream rows so the fingerprint
+// does not require a second, ledger-sized JSON document in memory.
+function fingerprint(data: YearLedger) {
+  const hash = createHash("sha256");
+  for (const [key, value] of Object.entries(data).sort(([a], [b]) => a.localeCompare(b))) {
+    hash.update(key + "\n");
+    for (const row of Array.isArray(value) ? value : [value]) hash.update(canonicalPlanJson(row) + "\n");
+  }
+  return hash.digest("hex").slice(0, 16);
 }
 
 export interface YearCheckResult {
@@ -51,7 +50,8 @@ export interface YearCheckResult {
   preliminary: boolean;
   legal_form: YearLedger["legalForm"];
   assets_eur: number | null;
-  drafts: ReturnType<typeof draftCounts> | null;
+  drafts: ReturnType<typeof yearCoverage>["drafts"] | null;
+  ledger_fingerprint: string | null;
   checks: CheckSummary[];
   findings: Finding[];
   outside_scope: string[];
@@ -68,27 +68,34 @@ const outsideScope = [
 export function unavailable(year: number, asOf: string, reason: string): YearCheckResult {
   return {
     report: "year_check", year, as_of: asOf, checked_through: null, preliminary: true, period: null,
-    legal_form: "unknown", assets_eur: null, drafts: null, findings: [], outside_scope: outsideScope,
+    legal_form: "unknown", assets_eur: null, drafts: null, ledger_fingerprint: null, findings: [], outside_scope: outsideScope,
     checks: yearChecks.map(({ id, name }) => summarize(id, name, { findings: [], gaps: [reason] })),
   };
 }
 
 export function runYearCheck(data: YearLedger): YearCheckResult {
   const findings: Finding[] = [];
-  const closing = checkClosing(data);
+  const coverage = yearCoverage(data);
+  if (coverage.overflow) return unavailable(data.year, data.asOf, "Kannete summa on täpseks võrdluseks liiga suur.");
+  const closing = coverage.blocked.has(7) ? { findings: [], assets: null }
+    : checkClosing({ ...data, invalidEur: coverage.invalidEur });
+  const initial = new Set(data.journals.filter(j => j.operation_type === "INITIAL").map(j => "journal:" + j.id));
   const checks = yearChecks.map(({ id, name, run }) => {
-    const result = run === checkClosing ? closing : run(data);
+    const result: CheckResult = run === checkClosing ? closing : coverage.blocked.has(id) ? { findings: [] }
+      : run({ ...data, invalidEur: id === 5 ? coverage.invoiceGaps : coverage.invalidEur });
     for (const f of result.findings) {
       const a = f.amounts;
       const exposure = a?.outstanding ?? a?.excess ?? a?.difference ?? a?.unpaid ?? a?.debit_minus_credit ?? a?.amount;
-      findings.push({ ...f, check_id: id, ...(closing.assets && closing.assets > 0 && exposure != null
+      findings.push({ ...f, check_id: id, cause_ids: f.cause_ids?.filter(key => !initial.has(key)),
+        ...(closing.assets && closing.assets > 0 && exposure != null
         ? { percent_of_assets: roundMoney(100 * Math.abs(exposure) / closing.assets) } : {}) });
     }
-    return summarize(id, name, result);
+    return summarize(id, name, { ...result, gaps: [...(coverage.gaps.get(id) ?? []), ...(result.gaps ?? [])] });
   });
   return {
     report: "year_check", year: data.year, period: data.period, as_of: data.asOf, checked_through: data.end,
-    preliminary: data.end < data.period.to, legal_form: data.legalForm, drafts: draftCounts(data),
+    preliminary: data.end < data.period.to, legal_form: data.legalForm, drafts: coverage.drafts,
+    ledger_fingerprint: fingerprint(data),
     assets_eur: closing.assets, checks, findings, outside_scope: outsideScope,
   };
 }

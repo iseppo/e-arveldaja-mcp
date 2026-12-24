@@ -1,9 +1,8 @@
-import { verifiedPostingEurAmount } from "../../account-postings.js";
+import { readCurrentYearProfitAccountRule } from "../../accounting-rules.js";
 import { ConnectionSwitchInterruptedError } from "../../connection-safety.js";
 import { resolveFinancialPeriod } from "../../financial-period.js";
 import { todayInTallinn } from "../../local-date.js";
-import { exactCents } from "../../money-cents.js";
-import { openingFromApi } from "../../opening-balance-journal.js";
+import { loadJournalsWithOpeningBalance } from "../../opening-balance-journal.js";
 import { isSetupModeError } from "../../server/setup-mode.js";
 import { isStrictDate } from "../../strict-date.js";
 import type { ApiContext } from "../../tools/crud-tools.js";
@@ -49,15 +48,6 @@ function ordered<T extends { id?: number }>(list: T[] | null): T[] | null {
 
 function ledgerGap(accounts: Account[], journals: Journal[]): string | undefined {
   const chart = new Map(accounts.map(a => [a.id, a]));
-  try {
-    const opening = openingFromApi(journals);
-    if (opening && (!opening.journal.registered || opening.journal.is_deleted || !opening.journal.postings?.some(p => !p.is_deleted))) {
-      return "Algbilanss on kustutatud, tühi või kinnitamata.";
-    }
-  } catch {
-    return "Algbilansi kanded on vigased või neid on mitu.";
-  }
-  let magnitude = 0;
   for (const j of journals) {
     if (j.is_deleted) continue;
     if (typeof j.registered !== "boolean" || !isStrictDate(j.effective_date) ||
@@ -74,37 +64,43 @@ function ledgerGap(accounts: Account[], journals: Journal[]): string | undefined
         return "Kande kontot, konto liiki või alamkontot ei saanud määrata.";
       }
       if (p.type !== "D" && p.type !== "C") return "Kande real ei ole deebet ega kreedit teada.";
-      try {
-        magnitude += Math.abs(exactCents(verifiedPostingEurAmount(p, j)));
-        if (!Number.isSafeInteger(magnitude * 2)) return "Kannete summa on täpseks võrdluseks liiga suur.";
-      } catch {
-        return "Kande eurosummat ei saanud sendi täpsusega kontrollida.";
-      }
     }
   }
 }
 
-/** Only complete list reads. In particular, do not use the posting enrichment
- * fallback (per-journal GETs), or trigger a local company-store migration. */
+/** The shared reader fills in missing postings only when the list omits them. */
 export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, enableSales: boolean,
   asOf = todayInTallinn()): Promise<YearCheckResult> {
   const { year } = input;
   const [accounts, rows, dimensions, clients, info, sales, purchases, transactions] = await Promise.all([
-    read(() => api.readonly.getAccounts()), read(() => api.journals.listAll()),
+    read(() => api.readonly.getAccounts()), read(() => loadJournalsWithOpeningBalance(api, { reportOnly: true })),
     read(() => api.readonly.getAccountDimensions()), read(() => api.clients.listAll()),
     read(() => api.readonly.getInvoiceInfo()), enableSales ? read(() => api.saleInvoices.listAll()) : null,
     read(() => api.purchaseInvoices.listAll()), read(() => api.transactions.listAll()),
   ]);
   const chart = ordered(accounts);
-  const all = ordered(rows);
+  const all = ordered(rows?.journals ?? null);
   if (!chart?.length || !all) return unavailable(year, asOf, "Kontoplaani või pearaamatut ei saanud täielikult lugeda.");
+  const opening = rows?.opening?.journal;
+  if (opening && (!opening.registered || opening.is_deleted || !opening.postings?.some(p => !p.is_deleted))) {
+    return unavailable(year, asOf, "Algbilanss on kustutatud, tühi või kinnitamata.");
+  }
   const throughToday = all.filter(j => !isStrictDate(j.effective_date) || j.effective_date <= asOf);
   const reason = ledgerGap(chart, throughToday);
   if (reason) return unavailable(year, asOf, reason);
   const journals = throughToday.filter(j => !j.is_deleted)
     .map(j => ({ ...j, postings: (j.postings ?? []).filter(p => !p.is_deleted) }))
     .sort((a, b) => a.effective_date.localeCompare(b.effective_date) || a.id! - b.id!);
-  const closeAccounts = resolveCloseAccounts(chart);
+  let profitAccountRule: number | undefined, profitRuleGap: string | undefined;
+  try {
+    const saved = readCurrentYearProfitAccountRule();
+    if (saved !== undefined && !chart.some(a => a.id === saved && a.is_valid !== false && a.account_type_est === "Omakapital")) {
+      profitRuleGap = "Salvestatud reegli aruandeaasta kasumi kontot ei leidnud aktiivsete omakapitali kontode hulgast.";
+    } else profitAccountRule = saved;
+  } catch {
+    profitRuleGap = "Aruandeaasta kasumi konto reeglit ei saanud lugeda.";
+  }
+  const closeAccounts = resolveCloseAccounts(chart, undefined, profitAccountRule);
   let period;
   try {
     period = resolveFinancialPeriod({ year, journals, accounts: closeAccounts,
@@ -113,8 +109,12 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
     return unavailable(year, asOf, "Majandusaasta piire ei saanud määrata. Kontrolli algus- ja lõppkuupäeva ning lõpetamiskandeid.");
   }
   if (period.from > asOf) return unavailable(year, asOf, "Majandusaasta ei ole alanud.");
+  const end = asOf < period.to ? asOf : period.to;
+  if (!journals.some(j => j.registered && j.effective_date <= end) || (opening && opening.effective_date > end)) {
+    return unavailable(year, asOf, "Perioodi lõpuks puudusid kinnitatud kanded või algbilanss oli hilisem.");
+  }
   return runYearCheck({
-    year, period, closeAccounts, asOf, end: asOf < period.to ? asOf : period.to,
+    year, period, closeAccounts, profitAccountRule, profitRuleGap, asOf, end, salesDisabled: !enableSales,
     legalForm: form(info?.invoice_company_name), approved: input.approved, accounts: chart, journals,
     sales: ordered(sales), purchases: ordered(purchases), transactions: ordered(transactions),
     dimensions: ordered(dimensions), clients: ordered(clients),

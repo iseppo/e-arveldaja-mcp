@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { account, ledger } from "../../__fixtures__/year-check.js";
 import type { Journal } from "../../types/api.js";
-import { checkClosing } from "./closing.js";
+import { checkClosing, readsLaterClosing } from "./closing.js";
 
 const accounts = [
   account(81, "Hoius", "Varad", "D"),
@@ -26,8 +26,125 @@ const earned = row(412, "2032-06-02", 81, 82, 71.13);
 const close = row(413, end, 84, 85, 71.13);
 const transfer = row(414, "2033-01-01", 85, 86, 71.13);
 const check = (...journals: Journal[]) => checkClosing(ledger({ accounts, journals }));
+const chart = [...accounts, account(93, "Palgavõlad", "Kohustused"), account(94, "Dividendivõlad", "Kohustused"),
+  account(95, "Antud laenud", "Varad"), account(96, "Vahekonto", "Varad")];
+const balances = (...journals: Journal[]) => checkClosing(ledger({ accounts: chart, journals })).findings
+  .filter(f => f.code !== "closing_pending");
+
+function holder(journal: Journal, dimension: number, client: number): Journal {
+  journal.postings[1].accounts_dimensions_id = dimension;
+  return { ...journal, clients_id: client };
+}
 
 describe("year check: closing", () => {
+  it("keeps a possible cost debt informational across a returned advance, until the holder balance clears", () => {
+    const cost = row(688, "2032-05-04", 83, 89, 84);
+    const returned = row(689, "2032-05-05", 81, 89, 11);
+    const reimbursed = row(690, "2032-05-06", 89, 81, 20);
+    expect(balances(cost, returned, reimbursed)).toMatchObject([
+      { code: "accountable_person_debt", level: "info", amounts: { debit_minus_credit: -75 } },
+    ]);
+    expect(balances(cost, row(691, "2032-05-05", 89, 81, 84), row(692, end, 81, 89, 11)))
+      .toMatchObject([{ code: "wrong_side_balance", level: "question" }]);
+  });
+  it("uses the holder dimension across shops and treats reimbursable costs as a single debt note", () => {
+    const paid = row(611, end, 89, 81, 34.93);
+    paid.postings[0].accounts_dimensions_id = 721;
+    const costs = [holder(row(612, end, 83, 89, 10.77), 721, 301), holder(row(613, end, 83, 89, 24.16), 721, 302)];
+    expect(balances(...costs, { ...paid, clients_id: 303 })).toEqual([]);
+    const others = Array.from({ length: 45 }, (_, i) => holder(row(620 + i, end, 83, 89, 2), 750 + i, 330 + i));
+    const result = balances(...costs, ...others);
+    expect(result).toMatchObject([{ level: "info", account_ids: [89], count: 46, amounts: { debit_minus_credit: -124.93 } }]);
+    expect(result[0].question).toBeUndefined();
+    expect(result[0].largest?.[0]).toEqual({ dimension_id: 721, debit_minus_credit: -34.93 });
+    expect(result[0].largest!.length).toBeLessThanOrEqual(5);
+  });
+
+  it("uses the whole account when a client is missing even on the last row or INITIAL", () => {
+    const paid = (id: number, account: number, client: number) => ({ ...row(id, end, account, 81, 21), clients_id: client });
+    expect(balances(paid(710, 93, 410), paid(711, 93, 411), row(712, end, 83, 93, 42))).toEqual([]);
+    expect(balances(row(713, end, 86, 94, 42), paid(714, 94, 412), paid(715, 94, 413))).toEqual([]);
+    expect(balances({ ...row(716, opening.effective_date, 81, 93, 21), operation_type: "INITIAL" },
+      paid(717, 93, 414))).toEqual([]);
+    expect(balances(row(718, end, 93, 81, 21), { ...row(719, "2033-01-03", 83, 93, 21), clients_id: 415 })).toEqual([]);
+  });
+
+  it("asks once per account with a signed total and largest holders, never grouping on all account history", () => {
+    const result = balances(holder(row(721, end, 81, 95, 22), 842, 421), holder(row(722, end, 81, 95, 58), 843, 422),
+      holder(row(723, end, 81, 95, 13), 842, 423));
+    expect(result).toMatchObject([{ code: "wrong_side_balance", level: "question", count: 2,
+      amounts: { debit_minus_credit: -93 }, account_ids: [95],
+      largest: [{ dimension_id: 843, debit_minus_credit: -58 }, { dimension_id: 842, debit_minus_credit: -35 }] }]);
+    expect(result[0].cause_ids).toBeUndefined();
+    expect(balances({ ...row(724, end, 81, 95, 11), clients_id: 424 }, { ...row(725, end, 81, 95, 21), clients_id: 425 }))
+      .toMatchObject([{ count: 2, largest: [{ client_id: 425, debit_minus_credit: -21 }, { client_id: 424, debit_minus_credit: -11 }] }]);
+  });
+
+  it("groups small unchanged opening residuals as one note without hiding current-year or large amounts", () => {
+    const date = "2031-07-12";
+    const funds = row(746, date, 81, 86, 9103);
+    const result = balances(funds, row(726, date, 81, 95, 2.37), row(727, date, 81, 88, 1.17));
+    expect(result).toMatchObject([{ level: "info", count: 2, account_ids: [95, 88] }]);
+    expect(result[0].question).toBeUndefined();
+    expect(balances(funds, row(728, date, 81, 95, 367), row(729, end, 81, 88, 1.17)))
+      .toMatchObject([{ level: "question" }, { level: "question" }]);
+  });
+
+  it("recognises an intervening cleared balance even when a new amount is now in transit", () => {
+    for (const id of [88, 96]) {
+      const start = row(730, end, 81, id, 42.11);
+      const cleared = row(731, "2033-01-03", id, 81, 42.11);
+      const next = row(732, "2033-02-05", 81, id, 19.65);
+      expect(balances(next, start, cleared)).toEqual([]);
+      expect(balances(start, { ...next, effective_date: "2033-01-02" }, cleared)).toEqual([]);
+      expect(balances(start, next)).toMatchObject([{ code: "suspense_balance", level: "question" }]);
+    }
+    expect(balances(row(733, end, 81, 96, 42.11), row(734, "2033-01-02", 96, 86, 12.11),
+      row(735, "2033-01-04", 96, 86, 30), row(736, "2033-01-21", 81, 96, 47))).toEqual([]);
+  });
+
+  it.each([true, false])("asks once if the same date closes this and the prior open year (split %s)", split => {
+    const prior = row(737, "2031-08-03", 81, 82, 50);
+    const now = row(738, end, 81, 82, 100);
+    const entries = split ? [row(739, end, 84, 85, 50), row(740, end, 84, 85, 100)] : [row(741, end, 84, 85, 150)];
+    const result = check(prior, now, ...entries).findings;
+    expect(result).toMatchObject([{ level: "question", amounts: { expected: 100, booked: 150 } }]);
+    expect(result[0].question).toBeTruthy();
+    expect(result[0].cause_ids).toEqual(entries.map(j => "journal:" + j.id));
+    expect(check(prior, row(742, "2031-12-31", 84, 85, 50), now, ...entries).findings)
+      .toContainEqual(expect.objectContaining({ code: "closing_result_mismatch", level: "error" }));
+  });
+
+  it("marks the actual out-of-balance journal as the cause and never links by INITIAL", () => {
+    const broken = row(743, end, 81, 82, 51);
+    broken.postings[1].amount = 52;
+    expect(check(broken).findings).toMatchObject([
+      { code: "journal_imbalance", cause_ids: ["journal:743"] },
+      { code: "balance_sheet_imbalance", cause_ids: ["journal:743"] },
+    ]);
+    expect(check({ ...broken, operation_type: "INITIAL" }).findings.every(f => !f.cause_ids)).toBe(true);
+  });
+
+  it("only needs post-period account amounts for monitored balances and relevant closing entries", () => {
+    const data = ledger({ accounts: chart });
+    expect(readsLaterClosing(data, transfer, accounts[4])).toBe(true);
+    expect(readsLaterClosing(data, row(744, transfer.effective_date, 88, 81, 31), accounts[7])).toBe(true);
+    expect(readsLaterClosing(data, row(745, transfer.effective_date, 81, 82, 31), accounts[1])).toBe(false);
+    const farTransfer = { ...transfer, effective_date: "2035-02-01", cl_currencies_id: "USD" };
+    const later = { ...row(762, transfer.effective_date, 81, 82, 31), cl_currencies_id: "USD" };
+    expect(readsLaterClosing({ ...data, asOf: farTransfer.effective_date }, farTransfer, accounts[4])).toBe(false);
+    expect(checkClosing({ ...data, asOf: farTransfer.effective_date, journals: [earned, close, transfer, later, farTransfer] }).findings)
+      .toEqual([]);
+    expect(check(earned).findings).toMatchObject([{ code: "closing_pending", level: "info" }]);
+    expect(check(earned).findings[0].question).toBeUndefined();
+  });
+
+  it("accepts a saved profit rule even when the number matches an otherwise unverified fallback", () => {
+    const accountsWithFallback = accounts.map(a => a.id === 85 ? account(2970, "Aastatulem", "Omakapital") : a);
+    const data = ledger({ accounts: accountsWithFallback, journals: [earned, row(761, end, 84, 2970, 71.13)] });
+    expect(checkClosing(data).gaps?.length).toBeGreaterThan(0);
+    expect(checkClosing({ ...data, profitAccountRule: 2970 }).gaps).toEqual([]);
+  });
   it("does not divide a general bank balance by payer and beneficiary", () => {
     const bank = { ...accounts[0]!, requires_positive_balance: true };
     const journals = [{ ...earned, clients_id: 8431 }, { ...row(485, end, 83, 81, 24.62), clients_id: 8432 }];

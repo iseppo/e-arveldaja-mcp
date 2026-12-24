@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Journal } from "../../types/api.js";
-import { checkDividends } from "./dividends.js";
+import { checkDividends, dividendAccountIds } from "./dividends.js";
 import { account, ledger } from "../../__fixtures__/year-check.js";
 import type { YearLedger } from "./types.js";
 
@@ -56,8 +56,60 @@ describe("year check 9 — distributions", () => {
       code: "dividend_capacity", level: "question",
       amounts: expect.objectContaining({ approved_profit: 300, approved_headroom: 233.99, excess: 0.01 }),
     }));
-    expect(check([opening, decision, accrual], { approved: { ...approved, netAssets: 413 } })
-      .findings.map(f => f.code)).toEqual(["dividend_decision"]);
+    expect(result.findings.some(f => f.code === "dividend_gross_capacity")).toBe(false);
+    const boundary = check([opening, decision, accrual], { approved: { ...approved, netAssets: 413 } });
+    expect(boundary.findings.filter(f => f.level !== "info").map(f => f.code)).toEqual(["dividend_decision"]);
+    expect(boundary.findings.filter(f => f.level === "info")).toMatchObject([{
+      code: "dividend_gross_capacity", amounts: { net_dividends: 234, approved_headroom: 234, gross: 300, excess: 66 },
+    }]);
+    expect(check([opening, decision, accrual], { approved }).findings.map(f => f.code)).toEqual(["dividend_decision"]);
+  });
+
+  it.each([undefined, 72202])("matches same-day payouts before the decision in the list, client %s", client => {
+    const result = check([opening,
+      { ...entry(375, decision.effective_date, payable, bank, 80), clients_id: client },
+      { ...entry(376, decision.effective_date, payable, bank, 154), clients_id: client },
+      { ...decision, clients_id: client == null ? undefined : 72201 }, accrual,
+    ], { approved });
+    expect(result.gaps).toEqual([]);
+    expect(result.findings).toMatchObject([{ code: "dividend_decision", amounts: { net_dividends: 234, payouts: 234 } }]);
+  });
+
+  it("accepts tax on the combined base and on split payments, but flags other amounts", () => {
+    const split = Array.from({ length: 12 }, (_, i) => entry(550 + i, paid.effective_date, payable, bank, 10.01));
+    const withTax = (amount: number) => check([opening, entry(538, decision.effective_date, profit, payable, 120.12),
+      entry(539, decision.effective_date, expense, tax, amount), ...split], { approved });
+    for (const amount of [33.84, 33.88]) expect(withTax(amount).findings.map(f => f.code)).toEqual(["dividend_decision"]);
+    expect(withTax(33.81).findings.map(f => f.code)).toContain("dividend_tax");
+  });
+
+  it("reports a combined tax even when each split payment rounds to zero", () => {
+    const split = Array.from({ length: 12 }, (_, i) => entry(660 + i, paid.effective_date, payable, bank, 0.01));
+    const result = check([opening, entry(651, decision.effective_date, profit, payable, 0.12), ...split], { approved });
+    expect(result.findings.find(f => f.code === "dividend_tax")?.amounts).toMatchObject({ expected_tax: 0.03, booked_tax: 0 });
+  });
+
+  it("limits grouping to direct causes and excludes opening entries and later candidate evidence", () => {
+    const result = check([opening, decision, paid, { ...accrual, effective_date: "2026-07-04" }]);
+    expect(result.findings.find(f => f.code === "dividend_tax")?.cause_ids).toEqual(["journal:402", "journal:404"]);
+  });
+
+  it("uses a configured result account for both opening capacity and decision recognition", () => {
+    const options = { profitAccountRule: profit, accounts: accounts.map(a =>
+      a.id === profit ? account(profit, "Eraldi tulemus", "Omakapital") : a), approved };
+    const result = check([opening, decision, accrual, paid], options);
+    expect(result.gaps).toEqual([]);
+    expect(result.findings).toMatchObject([{ code: "dividend_decision", amounts: { net_dividends: 234 } }]);
+    const data = ledger(options);
+    expect(dividendAccountIds(data, data.period.from).has(profit)).toBe(true);
+    expect(dividendAccountIds(data, data.period.from).has(revenue)).toBe(false);
+    expect(dividendAccountIds(data, "2031-12-31").has(revenue)).toBe(true);
+  });
+
+  it("checks opening P&L on the first day only for the INITIAL itself", () => {
+    const data = ledger({ accounts, journals: [{ ...opening, effective_date: "2032-01-01" }] });
+    expect(dividendAccountIds(data, data.period.from).has(revenue)).toBe(false);
+    expect(dividendAccountIds(data, data.period.from, true).has(revenue)).toBe(true);
   });
 
   it("asks about an approved profit discrepancy and rejects a different year as the basis", () => {

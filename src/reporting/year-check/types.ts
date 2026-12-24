@@ -15,6 +15,11 @@ export interface YearLedger {
   year: number;
   period: FinancialPeriod;
   closeAccounts?: FinancialPeriodAccounts;
+  profitAccountRule?: number;
+  profitRuleGap?: string;
+  salesDisabled?: boolean;
+  /** Journals whose relevant postings lack a verified valuation for this check. */
+  invalidEur?: ReadonlySet<number>;
   asOf: string;
   end: string;
   legalForm: LegalForm;
@@ -37,6 +42,12 @@ export interface Finding {
   action: string;
   amounts?: Record<string, number>;
   percent_of_assets?: number;
+  invoice_count?: number;
+  oldest_invoice_date?: string;
+  count?: number;
+  largest?: { dimension_id?: number; client_id?: number; debit_minus_credit: number }[];
+  /** Namespaced direct causes only. Display evidence can include unrelated history. */
+  cause_ids?: string[];
   journal_ids?: number[];
   sale_ids?: number[];
   purchase_ids?: number[];

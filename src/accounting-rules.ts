@@ -150,7 +150,7 @@ function resolveAbsolute(value: string): string {
   return isAbsolute(value) ? value : resolve(process.cwd(), value);
 }
 
-function resolveStorage(): RulesStorage {
+function resolveStorage(mode: "normal" | "readOnly" = "normal"): RulesStorage {
   const configuredFile = process.env.EARVELDAJA_RULES_FILE?.trim();
   if (configuredFile) {
     return { mode: "file", file: resolveAbsolute(configuredFile) };
@@ -172,6 +172,16 @@ function resolveStorage(): RulesStorage {
     : undefined;
   const storage = chooseDefaultBundleStorage(getProjectRoot(), globalConfigDir, connection.name, connection.stableIdentity, company);
   if (company && storage.dir === companyBundleDir(globalConfigDir, company.key)) {
+    if (mode === "readOnly") {
+      // Mirror the migration's source selection without a lock, copy or rename.
+      if (!existsSync(storage.dir)) {
+        const source = connectionStoreCandidates(globalConfigDir, company)[0];
+        if (source) return { mode: "bundle", dir: source.dir, legacyFile: source.legacyFile };
+      } else if (existsSync(resolve(storage.dir, STAGED_LEGACY_FILE))) {
+        throw new Error("Company rules migration is incomplete.");
+      }
+      return storage;
+    }
     if (!ensureCompanyBundleMigrated(globalConfigDir, company)) {
       return chooseDefaultBundleStorage(getProjectRoot(), globalConfigDir, connection.name, connection.stableIdentity);
     }
@@ -1880,6 +1890,30 @@ export function saveLightyearBookingFrequency(input: LightyearBookingFrequencyEn
 
 export function getCurrentYearProfitAccountRule(): number | undefined {
   return loadAccountingRules().annual_report?.current_year_profit_account;
+}
+
+/** Report reads must not initialise company storage or silently ignore a broken override. */
+export function readCurrentYearProfitAccountRule(): number | undefined {
+  const storage = resolveStorage("readOnly");
+  if (storage.mode === "bundle" && bundleHasConcepts(storage.dir)) {
+    const file = resolve(storage.dir, ...ANNUAL_REPORT_SETTINGS_FILE);
+    if (!existsSync(file)) return;
+    const text = readFileSync(file, "utf8");
+    const { frontmatter, closed, problems } = parseFrontmatter(text);
+    const value = frontmatter.current_year_profit_account;
+    const account = parseOptionalInt(value);
+    if (text.split("\n", 1)[0]?.trim() !== "---" || !closed || problems.length || (value !== undefined && account === undefined)) {
+      throw new Error("Invalid annual report settings.");
+    }
+    return account;
+  }
+  const file = storage.mode === "file" ? storage.file : storage.legacyFile;
+  if (!existsSync(file)) return;
+  const sections = splitMarkdownSections(readFileSync(file, "utf8"));
+  const lines = sections.get("annual_report")?.filter(line => /^current year profit account:/i.test(line.trim()));
+  const account = parseAnnualReportRules(sections)?.current_year_profit_account;
+  if (lines?.length && (lines.length > 1 || account === undefined)) throw new Error("Invalid profit account rule.");
+  return account;
 }
 
 export function getDefaultOwnerExpenseVatDeductionMode(): OwnerExpenseVatDeductionModeRule | undefined {

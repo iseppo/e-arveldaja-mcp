@@ -4,25 +4,54 @@ import { UNPAID_SHARE_CAPITAL_NAME } from "../../equity-journal-guard.js";
 import { toCents } from "../../money-cents.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
-/** ÄS §§ 171, 176. Compare end-of-day assets less liabilities, so the result
- * enters exactly once regardless of which closing entries have been posted. */
-export function checkEquity(data: YearLedger): CheckResult {
-  if (data.legalForm === "unknown") return { findings: [], gaps: ["Õiguslik vorm pole teada."] };
-  if (data.legalForm !== "OU") return { findings: [], notApplicable: "See osakapitali kontroll kehtib osaühingule." };
-  const roles = new Map(data.accounts.map(a => [a.id, a.account_type_est]));
+function capitalAccounts(data: YearLedger) {
   const equity = data.accounts.filter(a => a.account_type_est === "Omakapital");
   const capital = equity.filter(a => SHARE_CAPITAL_NAME.test(a.name_est) ||
     /^osakapital( nimiväärtuses)?$/i.test(a.name_est) || /^share capital$/i.test(a.name_eng));
   const unpaid = new Set(equity.filter(a => UNPAID_SHARE_CAPITAL_NAME.test(a.name_est) ||
     /^unpaid share capital$/i.test(a.name_eng)).map(a => a.id));
+  return { capital, unpaid };
+}
+
+export function equityAccountIds(data: YearLedger, date: string): Set<number> {
+  if (data.legalForm !== "OU") return new Set();
+  const { capital, unpaid } = capitalAccounts(data);
+  if (date > data.end) return unpaid;
+  const net = data.accounts.filter(a => a.account_type_est === "Varad" || a.account_type_est === "Kohustused");
+  return new Set([...unpaid, ...capital.map(a => a.id), ...net.map(a => a.id)]);
+}
+
+function nominalAccount(data: YearLedger, candidates: number[]): number | undefined {
+  if (candidates.length < 2) return candidates[0];
+  const balances = new Map(candidates.map(id => [id, 0]));
+  for (const j of data.journals) {
+    if (!j.registered || j.is_deleted || j.effective_date > data.end) continue;
+    for (const p of j.postings) {
+      if (p.is_deleted || !balances.has(p.accounts_id)) continue;
+      const change = toCents(verifiedPostingEurAmount(p, j)) * (p.type === "C" ? 1 : -1);
+      balances.set(p.accounts_id, balances.get(p.accounts_id)! + change);
+    }
+  }
+  const active = candidates.filter(id => balances.get(id) !== 0);
+  return active.length === 1 ? active[0] : undefined;
+}
+
+/** ÄS §§ 171, 176. Compare end-of-day assets less liabilities, so the result
+ * enters exactly once regardless of which closing entries have been posted. */
+export function checkEquity(data: YearLedger): CheckResult {
+  if (data.legalForm === "unknown") return { findings: [], gaps: ["Õiguslik vorm pole teada."] };
+  if (data.legalForm === "AS") return { findings: [], gaps: ["Aktsiaseltsi netovara ja poole aktsiakapitali võrdlus jäi tegemata."] };
+  if (data.legalForm !== "OU") return { findings: [], notApplicable: "See osakapitali kontroll kehtib osaühingule." };
+  const roles = new Map(data.accounts.map(a => [a.id, a.account_type_est]));
+  const { capital, unpaid } = capitalAccounts(data);
+  const nominal = nominalAccount(data, capital.map(a => a.id));
   const gaps: string[] = [];
   if (data.journals.some(j => j.operation_type === "INITIAL" && j.effective_date > data.period.from)) {
     gaps.push("Algbilanss on hilisem kui aasta algus. Varasemat netovara ei saanud kontrollida.");
   }
-  if (capital.length !== 1) gaps.push("Osakapitali kontot ei saanud üheselt määrata.");
+  if (nominal == null) gaps.push("Osakapitali kontot ei saanud üheselt määrata.");
   if (!unpaid.size) gaps.push("Sissemaksmata osakapitali kontot ei leidnud.");
 
-  const nominal = capital.length === 1 ? capital[0]!.id : undefined;
   let net = 0, issued = 0, outstanding = 0, later = 0;
   let firstLow: string | undefined;
   let lowest: { net: number; issued: number; date: string } | undefined;
@@ -44,16 +73,22 @@ export function checkEquity(data: YearLedger): CheckResult {
   for (const j of data.journals) {
     if (!j.registered || j.is_deleted) continue;
     const after = j.effective_date > data.end;
+    if (after && (outstanding <= 0 || !j.postings.some(p => !p.is_deleted && unpaid.has(p.accounts_id)))) continue;
     if (!after && j.effective_date > day) {
       observe(day, dayIds);
       day = j.effective_date;
       dayIds = [];
     }
     let difference = 0;
+    // The report has already stopped this check for invalid amounts on
+    // relevant accounts. An unreadable counter-entry cannot prove imbalance.
+    const checkBalance = j.id == null || !data.invalidEur?.has(j.id);
     for (const p of j.postings) {
       if (p.is_deleted) continue;
-      const change = toCents(verifiedPostingEurAmount(p, j)) * (p.type === "D" ? 1 : -1);
       const role = roles.get(p.accounts_id);
+      if (!checkBalance && !unpaid.has(p.accounts_id) &&
+        (after || (p.accounts_id !== nominal && role !== "Varad" && role !== "Kohustused"))) continue;
+      const change = toCents(verifiedPostingEurAmount(p, j)) * (p.type === "D" ? 1 : -1);
       difference += change;
       if (unpaid.has(p.accounts_id)) {
         if (after) later += change;
@@ -64,7 +99,7 @@ export function checkEquity(data: YearLedger): CheckResult {
       if (role === "Varad" || role === "Kohustused") net += change;
       if (p.accounts_id === nominal) issued -= change;
     }
-    if (difference && (!after || j.postings.some(p => unpaid.has(p.accounts_id)))) {
+    if (checkBalance && difference) {
       return { findings: [], gaps: ["Tasakaalust väljas kanne ei võimalda netovara usaldusväärselt hinnata."] };
     }
     if (!after && j.effective_date === day && j.id != null) dayIds.push(j.id);

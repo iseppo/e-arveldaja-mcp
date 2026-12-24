@@ -9,8 +9,25 @@ import type { CheckResult, Finding, YearLedger } from "./types.js";
 
 const signed = (p: Posting) => (p.type === "C" ? 1 : -1) * cents(p.base_amount ?? p.amount);
 const ids = (journals: Journal[]) => journals.flatMap(j => j.id == null ? [] : [j.id]);
+function causes(journals: Journal[]) {
+  const links = ids([...new Set(journals)].filter(j => j.operation_type !== "INITIAL"));
+  return links.length ? { cause_ids: links.map(id => `journal:${id}`) } : {};
+}
 const taxOn = (net: number, date: string) => cents(dividendCit(net / 100, getCitRateForDate(date)));
 const group = "dividends";
+
+// Sum separately across rate changes. Tax may be rounded once on the
+// total or independently for each partial payment.
+function taxBase() {
+  const amounts = new Map<string, { amount: number; date: string }>();
+  return {
+    add(amount: number, date: string) {
+      const rate = getCitRateForDate(date).formatted;
+      amounts.set(rate, { date, amount: (amounts.get(rate)?.amount ?? 0) + amount });
+    },
+    tax: () => [...amounts.values()].reduce((sum, row) => sum + taxOn(row.amount, row.date), 0),
+  };
+}
 
 // The booking resolvers allow standard-number fallbacks. For a retrospective
 // report a repurposed number alone is insufficient evidence of the role.
@@ -27,6 +44,46 @@ function taxAccounts(chart: Account[]): EmtaCitAccounts {
   };
 }
 
+function dividendAccounts(data: YearLedger) {
+  // The shared distribution guard recognises the reporting result by
+  // name. Apply a valid saved role only to this private view of the chart.
+  const chart = data.accounts.map(a => a.id === data.profitAccountRule && a.account_type_est === "Omakapital"
+    ? { ...a, name_est: "Aruandeaasta kasum" } : a);
+  const accounts = taxAccounts(chart);
+  const retained = new Set(chart.filter(a => a.account_type_est === "Omakapital" &&
+    (RETAINED_EARNINGS_NAME.test(a.name_est) || CURRENT_YEAR_PROFIT_NAME.test(a.name_est))).map(a => a.id));
+  const expenses = new Set(chart.filter(a => a.account_type_est === "Kulud" &&
+    /^(?:(?:dividendi(?:de)?|ettevõtte) ?)?tulumaks(?:ukulu| dividendidelt)?(?: \(vana\))?$/i.test(a.name_est)).map(a => a.id));
+  const loans = new Set(chart.filter(a => a.account_type_est === "Kohustused" && /laen/i.test(a.name_est)).map(a => a.id));
+  const development = new Set(chart.filter(a => a.account_type_est === "Varad" &&
+    /arendus(?:kulu|väljaminek)|development costs/i.test(a.name_est + " " + a.name_eng)).map(a => a.id));
+  const roles = resolveDividendRoles(chart);
+  roles.eq = new Set([...retained, ...chart.filter(a => CALCULATED_RESULT_NAME.test(a.name_est)).map(a => a.id)]);
+  return { chart, accounts, retained, expenses, loans, development, roles };
+}
+
+/** Later tax/correction entries and earlier profit figures matter only
+ * when there is a distribution or tax event to investigate in this period. */
+export function hasDividendActivity(data: YearLedger) {
+  const { accounts, retained } = dividendAccounts(data);
+  const taxOrDebt = new Set([...accounts.dividendPayable, ...accounts.citLiability, ...accounts.jtmExpense]);
+  return data.journals.some(j => j.registered && !j.is_deleted && j.operation_type !== "INITIAL" &&
+    j.effective_date >= data.period.from && j.effective_date <= data.end && j.postings.some(p => !p.is_deleted &&
+      (taxOrDebt.has(p.accounts_id) || (retained.has(p.accounts_id) && p.type === "D" && /dividend/i.test(j.title ?? "")))));
+}
+
+export function dividendAccountIds(data: YearLedger, date: string, opening = false): Set<number> {
+  if (data.legalForm === "nonprofit") return new Set();
+  const { accounts, retained, expenses, loans, development, roles } = dividendAccounts(data);
+  const relevant = new Set([...retained, ...accounts.dividendPayable, ...accounts.citLiability, ...accounts.jtmExpense, ...expenses]);
+  if (date <= data.end) for (const id of development) relevant.add(id);
+  if (date >= data.period.from && date <= data.end) for (const id of loans) relevant.add(id);
+  if (date < data.period.from || (date === data.period.from && opening)) {
+    for (const id of [...roles.eq, ...roles.pl]) relevant.add(id);
+  }
+  return relevant;
+}
+
 /** Match the entire opposite entry, including dimensions, never just a repeated
  * amount. An opening or a draft cannot cancel a distribution. Keep the cut-off
  * intact when the opposite entry is in a later financial year. */
@@ -35,7 +92,7 @@ function removeReversals(data: YearLedger, relevant: Set<number>) {
   const cancelled = new Set<Journal>();
   const later = new Map<Journal, Journal>();
   for (const j of data.journals) {
-    if (!j.registered || j.is_deleted || j.operation_type === "INITIAL" || j.effective_date > data.asOf ||
+    if (!j.registered || j.is_deleted || j.operation_type === "INITIAL" || j.effective_date > data.asOf || data.invalidEur?.has(j.id!) ||
       !j.postings.some(p => relevant.has(p.accounts_id))) continue;
     const signature = (sign: number) => JSON.stringify([
       j.effective_date < data.period.from, j.clients_id, j.subclients_id,
@@ -75,7 +132,8 @@ function emtaFindings(data: YearLedger, journals: Journal[], accounts: EmtaCitAc
     const corrected = f.confidence === "correction_outside_period" || f.confidence === "correction_pending_registration";
     return {
       code: corrected ? "dividend_tax_correction" : "dividend_tax_double",
-      level: "question", group, date: f.emta_date,
+      level: "question", date: f.emta_date,
+      ...(f.emta_journal_id != null ? { cause_ids: [`journal:${f.emta_journal_id}`] } : {}),
       journal_ids: [...f.dividend_tax_journal_ids, ...f.dividend_payout_journal_ids,
         f.emta_journal_id, correction].filter((n): n is number => n != null).sort((a, b) => a - b),
       account_ids: [f.jtm_expense_account, ...(f.ambiguous_liability_accounts ?? [f.cit_liability_account])],
@@ -90,10 +148,12 @@ function emtaFindings(data: YearLedger, journals: Journal[], accounts: EmtaCitAc
   });
 }
 
-function capacity(data: YearLedger, journals: Journal[], decisions: Journal[], net: number, gaps: string[]): Finding | undefined {
+function capacity(data: YearLedger, journals: Journal[], decisions: Journal[], net: number, tax: number,
+  roles: ReturnType<typeof resolveDividendRoles>, gaps: string[]): Finding | undefined {
   const cutoff = dayBefore(data.period.from);
   const approved = data.approved?.reportEnd === cutoff ? data.approved : undefined;
-  const openingKnown = journals.some(j => j.registered && (j.effective_date <= cutoff ||
+  if (data.profitRuleGap) gaps.push(data.profitRuleGap);
+  const openingKnown = !data.profitRuleGap && journals.some(j => j.registered && (j.effective_date <= cutoff ||
     (j.operation_type === "INITIAL" && j.effective_date === data.period.from))) &&
     !journals.some(j => j.registered && j.operation_type === "INITIAL" && j.effective_date > data.period.from && j.effective_date <= data.end);
   if (!openingKnown) gaps.push("Jaotamata kasumi algsaldo pole usaldusväärselt teada.");
@@ -104,10 +164,6 @@ function capacity(data: YearLedger, journals: Journal[], decisions: Journal[], n
   // The write-time capacity guard deliberately reserves drafts and every
   // later equity reduction. Here we compare only booked net decisions, with
   // reversals removed, and use the actual reported floor when available.
-  const roles = resolveDividendRoles(data.accounts);
-  roles.eq = new Set(data.accounts.filter(a => CALCULATED_RESULT_NAME.test(a.name_est) ||
-    (a.account_type_est === "Omakapital" && (RETAINED_EARNINGS_NAME.test(a.name_est) ||
-      CURRENT_YEAR_PROFIT_NAME.test(a.name_est)))).map(a => a.id));
   const opening = cents(ledgerPositionAtReportEnd(journals, roles, cutoff));
   const amounts: Record<string, number> = { net_dividends: net / 100 };
   if (openingKnown) amounts.opening_profit = opening / 100;
@@ -119,11 +175,17 @@ function capacity(data: YearLedger, journals: Journal[], decisions: Journal[], n
     amounts.approved_headroom = headroom / 100;
     if (openingKnown && profit !== opening) gaps.push("Kinnitatud aruande kasum ja pearaamatu algseis erinevad. Võrdle neid enne otsuse hindamist.");
     limit = Math.min(profit, headroom);
+    if (net <= limit && net + tax > headroom) return {
+      code: "dividend_gross_capacity", level: "info", group, journal_ids: ids(decisions), ...causes(decisions),
+      amounts: { ...amounts, gross: (net + tax) / 100, excess: (net + tax - headroom) / 100 },
+      message: "Netodividendid mahuvad kinnitatud aruande järgi arvutatud piiridesse. Koos tavamääraga tulumaksuga jääks netovara alla nõutud piiri.",
+      action: "Arvesta ettevaatuse mõttes ka tulumaksu mõju netovarale. Kontrolli, kas kehtis maksuvabastus.",
+    };
   }
   if (net <= Math.max(0, limit)) return;
   amounts.excess = (net - Math.max(0, limit)) / 100;
   return {
-    code: "dividend_capacity", level: "question", group, amounts, journal_ids: ids(decisions),
+    code: "dividend_capacity", level: "question", group, amounts, journal_ids: ids(decisions), ...causes(decisions),
     question: "Kui palju lubas viimane kinnitatud aruanne kasumit jaotada?",
     message: approved
       ? "Kirjendatud netodividendid ületavad kinnitatud aruande järgi arvutatud piiri."
@@ -134,26 +196,25 @@ function capacity(data: YearLedger, journals: Journal[], decisions: Journal[], n
 
 export function checkDividends(data: YearLedger): CheckResult {
   if (data.legalForm === "nonprofit") return { findings: [], notApplicable: "Sellele õiguslikule vormile dividendikontroll ei kohaldu." };
-  const accounts = taxAccounts(data.accounts);
-  const retained = new Set(data.accounts.filter(a => a.account_type_est === "Omakapital" &&
-    (RETAINED_EARNINGS_NAME.test(a.name_est) || CURRENT_YEAR_PROFIT_NAME.test(a.name_est))).map(a => a.id));
+  const { accounts, chart, retained, expenses, loans, development, roles } = dividendAccounts(data);
   const { journals, later } = removeReversals(data,
     new Set([...retained, ...accounts.dividendPayable, ...accounts.citLiability, ...accounts.jtmExpense]));
   const gaps: string[] = [];
   const decisions: Journal[] = [], payouts: Journal[] = [], accruals: Journal[] = [];
   const laterAccruals: { journal: Journal; tax: number }[] = [];
-  const expenses = new Set(data.accounts.filter(a => a.account_type_est === "Kulud" &&
-    /^(?:(?:dividendi(?:de)?|ettevõtte) ?)?tulumaks(?:ukulu| dividendidelt)?(?: \(vana\))?$/i.test(a.name_est)).map(a => a.id));
   const findings = emtaFindings(data, journals, accounts, expenses);
-  const loans = new Set(data.accounts.filter(a => a.account_type_est === "Kohustused" && /laen/i.test(a.name_est)).map(a => a.id));
-  const development = new Set(data.accounts.filter(a => a.account_type_est === "Varad" &&
-    /arendus(?:kulu|väljaminek)|development costs/i.test(a.name_est + " " + a.name_eng)).map(a => a.id));
+  const declared = taxBase(), taxable = taxBase();
   let developmentBalance = 0, developmentAtDecision = 0;
   const outstanding: { amount: number; journal: Journal }[] = [];
   let firstOutstanding = 0;
   let net = 0, paid = 0, converted = 0, booked = 0, expected = 0;
   let carriedDebt = 0, carriedTax = 0, previousTax = 0, unmatched = 0;
   let uncertain = false;
+  // Journal ids establish neither the order of same-day events nor the
+  // identity of the beneficiary. Settle the aggregate debt after decisions.
+  const order = (j: Journal) => j.operation_type === "INITIAL" ? 0 :
+    j.postings.reduce((n, p) => !p.is_deleted && accounts.dividendPayable.includes(p.accounts_id) ? n + signed(p) : n, 0) < 0 ? 2 : 1;
+  journals.sort((a, b) => a.effective_date.localeCompare(b.effective_date) || order(a) - order(b));
   for (const j of journals) {
     if (!j.registered) continue;
     const posts = j.postings.filter(p => !p.is_deleted);
@@ -182,7 +243,7 @@ export function checkDividends(data: YearLedger): CheckResult {
       accruals.push(j);
     }
     const shape = posts.some(p => retained.has(p.accounts_id) && signed(p) < 0)
-      ? detectDividendShape(posts, data.accounts, j.cl_currencies_id) : null;
+      ? detectDividendShape(posts, chart, j.cl_currencies_id) : null;
     const decrease = shape ? cents(shape.netDecrease) : 0;
     const direct = decrease > 0 && payable === 0 && /dividend/i.test(j.title ?? "");
     if (payable < 0 && posts.reduce((n, p) => retained.has(p.accounts_id) ? n + signed(p) : n, 0) === -payable) {
@@ -191,6 +252,7 @@ export function checkDividends(data: YearLedger): CheckResult {
       if (original) {
         original.amount += payable;
         net += payable;
+        declared.add(payable, original.journal.effective_date);
         decisions.push(j);
       } else uncertain = true;
       continue;
@@ -200,6 +262,7 @@ export function checkDividends(data: YearLedger): CheckResult {
       if (amount !== decrease) uncertain = true;
       decisions.push(j);
       net += amount;
+      declared.add(amount, j.effective_date);
       developmentAtDecision = Math.max(developmentAtDecision, developmentBalance);
       if (!direct) outstanding.push({ amount, journal: j });
     } else if (decrease > 0 || payable > 0) {
@@ -210,6 +273,7 @@ export function checkDividends(data: YearLedger): CheckResult {
       payouts.push(j);
       paid += amount;
       expected += taxOn(amount, j.effective_date);
+      taxable.add(amount, j.effective_date);
       if (!direct) {
         const older = Math.min(amount, Math.max(0, carriedDebt));
         carriedDebt -= older;
@@ -232,10 +296,10 @@ export function checkDividends(data: YearLedger): CheckResult {
     if (!expenses.size || !accounts.citLiability.length) gaps.push("Dividendide tulumaksukulu või maksuvõla kontot ei saanud määrata.");
     if (!accounts.jtmExpense.length) gaps.push("EMTA tulumaksukulu kontot ei leidnud. Võimalik topeltkulu jäi kontrollimata.");
     if (net) {
-      const limit = capacity(data, journals, decisions, net, gaps);
+      const limit = capacity(data, journals, decisions, net, declared.tax(), roles, gaps);
       if (limit) findings.push(limit);
       if (data.legalForm === "OU" && developmentAtDecision > 0) findings.push({
-        code: "dividend_development", level: "question", group, journal_ids: ids(decisions), account_ids: [...development],
+        code: "dividend_development", level: "question", group, journal_ids: ids(decisions), ...causes(decisions), account_ids: [...development],
         amounts: { development_costs: developmentAtDecision / 100 },
         message: "Dividendide otsuse ajal oli bilansis arendusväljaminekute jääk.",
         question: "Kui suur osa arenduskuludest oli otsuse ajal amortiseerimata?",
@@ -250,6 +314,7 @@ export function checkDividends(data: YearLedger): CheckResult {
     });
     findings.push({
       code: "dividend_decision", level: "question", group,
+      ...causes([...decisions, ...payouts]),
       journal_ids: ids([...new Set([...decisions, ...payouts])]),
       amounts: { net_dividends: net / 100, payouts: paid / 100, converted_to_loan: converted / 100 },
       question: "Kas summad ja kuupäevad vastavad kasumi jaotamise otsusele?",
@@ -261,14 +326,21 @@ export function checkDividends(data: YearLedger): CheckResult {
     // Cover older decisions first. Never reuse their unpaid tax balance
     // as evidence of tax on a new distribution.
     if (unmatched) gaps.push("Osale väljamaksest ei leitud dividendivõla algsaldot ega otsuse kannet.");
-    for (const d of outstanding) expected += taxOn(d.amount, d.journal.effective_date);
+    for (const d of outstanding) {
+      expected += taxOn(d.amount, d.journal.effective_date);
+      taxable.add(d.amount, d.journal.effective_date);
+    }
     booked += Math.min(previousTax, Math.max(0, carriedTax));
-    const candidates = laterAccruals.filter(a => a.tax === expected - booked);
-    if (Math.abs(expected - booked) > 1 || (expected > 0 && booked === 0)) findings.push({
+    const combined = taxable.tax();
+    const candidates = laterAccruals.filter(a => a.tax === expected - booked || a.tax === combined - booked);
+    const shown = candidates.length ? candidates[0]!.tax + booked : combined || expected;
+    if (Math.min(Math.abs(expected - booked), Math.abs(combined - booked)) > 1 ||
+        (Math.max(expected, combined) > 0 && booked === 0)) findings.push({
       code: "dividend_tax", level: "question", group,
+      ...causes([...decisions, ...payouts, ...accruals]),
       journal_ids: ids([...new Set([...decisions, ...payouts, ...accruals, ...candidates.map(c => c.journal)])]),
-      amounts: { expected_tax: expected / 100, booked_tax: booked / 100,
-        ...(candidates.length ? { later_tax_candidate: (expected - booked) / 100 } : {}) },
+      amounts: { expected_tax: shown / 100, booked_tax: booked / 100,
+        ...(candidates.length ? { later_tax_candidate: (shown - booked) / 100 } : {}) },
       message: candidates.length ? "Tulumaksu vahega sama suur maksukanne leidus hiljem, pärast perioodi lõppu."
         : "Tavamääraga arvutatud tulumaks erineb leitud maksukandest.",
       question: candidates.length ? "Kas hilisem maksukanne kuulub selle otsuse juurde?" : "Kas kehtis maksuvabastus või kirjendati maks mujal?",

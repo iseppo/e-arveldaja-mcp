@@ -5,7 +5,7 @@ import { runYearCheck } from "./report.js";
 import type { Finding } from "./types.js";
 
 function question(i: number): Finding {
-  return { code: "aged_receivable", level: "question", client_id: i, sale_ids: [i],
+  return { code: "aged_receivable", level: "question", client_id: i, sale_ids: [i], cause_ids: ["sale:" + i],
     message: "Arve on tasumata.", question: "Kas arve laekub?", action: "Kontrolli laekumist.", amounts: { outstanding: i } };
 }
 
@@ -26,10 +26,63 @@ describe("year check coverage and question budget", () => {
     expect(result.assets_eur).toBe(163.52);
     expect(result.findings.find(f => f.code === "aged_receivable")?.percent_of_assets).toBe(100);
   });
-  it("merges shared evidence transitively without treating different ID domains as equal", () => {
-    const symptoms = [question(43), { ...question(53), journal_ids: [43] },
-      { ...question(54), journal_ids: [65] }, { ...question(43), journal_ids: [65] }];
+  it("merges shared causes transitively without treating different ID domains as equal", () => {
+    const symptoms = [question(43), { ...question(53), cause_ids: ["journal:43"] },
+      { ...question(54), cause_ids: ["journal:65"] }, { ...question(43), cause_ids: ["sale:43", "journal:65"] }];
     expect(groupFindings(symptoms).map(g => g.length).sort()).toEqual([1, 3]);
+  });
+
+  it("keeps shared INITIAL and account-wide evidence separate and returns all distinct questions in priority order", () => {
+    const evidence = { journal_ids: [71001, 71002], account_ids: [81001] };
+    const urgent = { ...question(3), ...evidence, code: "dividend_capacity", question: "Kas kasumit jätkus?" };
+    const other = { ...urgent, code: "dividend_decision", question: "Kas otsus on olemas?" };
+    const findings = [{ ...question(81), ...evidence }, { ...question(99), ...evidence }, urgent, other, { ...other }];
+    const page = projectYearCheck({ ...runYearCheck(capitalLedger("clean")), findings }, "compact", 0);
+    expect(page.questions.map(q => q.client_id)).toEqual([3, 99, 81]);
+    expect(page.questions[0].question).toBe("Kas kasumit jätkus? Kas otsus on olemas?");
+    expect(page.findings[0].journal_ids).toEqual(evidence.journal_ids);
+    expect(page.findings[0]).not.toHaveProperty("cause_ids");
+  });
+
+  it("does not turn a pending close into a finding status", () => {
+    const data = yearScenario("clean");
+    data.journals = data.journals.slice(0, -2);
+    const result = runYearCheck(data);
+    expect(result.findings).toMatchObject([{ code: "closing_pending", level: "info" }]);
+    expect(result.checks[1].status).toBe("clean");
+  });
+
+  it("retains the question text for deferred groups in full evidence without spending another slot", () => {
+    const findings = Array.from({ length: 11 }, (_, i) => question(i + 1));
+    findings.push({ ...question(1), question: "Kas tingimused muutusid?" });
+    const page = projectYearCheck({ ...runYearCheck(ledger()), findings }, "full", 0);
+    expect(page.questions).toHaveLength(10);
+    expect(page.findings.filter(f => f.deferred).map(f => f.question))
+      .toEqual(["Kas arve laekub?", "Kas tingimused muutusid?"]);
+  });
+
+  it("returns the same short fingerprint on every page until evidence changes", () => {
+    const data = yearScenario("planted");
+    const stamp = (offset: number) => projectYearCheck(runYearCheck(data), "full", offset).ledger_fingerprint;
+    const first = stamp(0);
+    expect(first).toMatch(/^[a-f0-9]{16}$/);
+    expect(stamp(1)).toBe(first);
+    data.journals[0].postings.forEach(p => p.amount++);
+    expect(stamp(1)).not.toBe(first);
+    const second = stamp(1);
+    data.sales![0].payment_status = "PAID";
+    expect(stamp(1)).not.toBe(second);
+  });
+
+  it("keeps the shared list fixture free of detail-only links and transaction items", () => {
+    const data = yearScenario("clean");
+    expect(data.transactions!.length).toBeGreaterThan(0);
+    expect(data.purchases!.length).toBeGreaterThan(0);
+    for (const invoice of [...data.sales!, ...data.purchases!]) {
+      for (const key of ["transactions", "settlements", "journals"]) expect(invoice).not.toHaveProperty(key);
+      expect(data.journals.some(j => j.operations_id === invoice.id && j.clients_id === invoice.clients_id)).toBe(true);
+    }
+    expect(data.transactions!.every(t => !("items" in t))).toBe(true);
   });
 
   it("shows ten questions, counts every symptom, lists the remainder and pages without loss", () => {

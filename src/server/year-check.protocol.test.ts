@@ -25,15 +25,19 @@ describe("year_check over MCP", () => {
       calls.push((init?.method ?? "GET") + " " + path);
       const lists: Record<string, unknown> = {
         "/journals": Array.from({ length: 41 }, (_, i) => ({ id: 92071 + i, clients_id: 79311 + i, effective_date: date, registered: true, title: "ÄRA_KUVA",
-          operation_type: "SALE_INVOICE", operations_id: 75388 + i, postings: [
+          operation_type: "SALE_INVOICE", operations_id: 75388 + i, postings: i || toolProfile !== "full" ? [
             { accounts_id: 73613, type: "D", amount: 43.27 }, { accounts_id: 73614, type: "C", amount: 43.27 },
-          ] })),
+          ] : undefined })),
         "/sale_invoices": Array.from({ length: 41 }, (_, i) => ({ id: 75388 + i, clients_id: 79311 + i, client_name: i ? party.repeat(8) : party, status: "CONFIRMED",
           sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", create_date: date, journal_date: date,
           term_days: 9, payment_status: "NOT_PAID", gross_price: 43.27, receivable_accounts_id: 73613 })),
         "/transactions": [], "/clients": [], "/purchase_invoices": [],
       };
-      const data = path === "/invoice_info" ? { invoice_company_name: "Täherada MTÜ" }
+      const data = path === "/journals/92071" ? { id: 92071, clients_id: 79311, effective_date: date, registered: true,
+        operation_type: "SALE_INVOICE", operations_id: 75388, postings: [
+          { accounts_id: 73613, type: "D", amount: 43.27 }, { accounts_id: 73614, type: "C", amount: 43.27 },
+        ] }
+        : path === "/invoice_info" ? { invoice_company_name: "Täherada MTÜ" }
         : path === "/accounts" ? [account(73613, "Nõuded ostjate vastu", "Varad"), account(73614, "Müügitulu", "Tulud")]
         : path === "/account_dimensions" ? [] : { current_page: 1, total_pages: 1, items: lists[path] };
       return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
@@ -70,10 +74,13 @@ describe("year_check over MCP", () => {
       const continued = parseToolPayload<YearCheckPayload>(nextText);
       expect(continued.findings[0].id).toBe(report.findings.length + 1);
       expect(continued.questions).toEqual([]);
+      expect(report.ledger_fingerprint).toMatch(/^[a-f0-9]{16}$/);
+      expect(continued.ledger_fingerprint).toBe(report.ledger_fingerprint);
       expect(text).not.toContain("ÄRA_KUVA");
       expect(relabel).not.toHaveBeenCalled();
       expect(identify).not.toHaveBeenCalled();
-      expect(calls.every(c => /^GET \/(invoice_info|accounts|account_dimensions|journals|sale_invoices|purchase_invoices|transactions|clients)$/.test(c))).toBe(true);
+      expect(calls.filter(c => c.startsWith("GET /journals/"))).toEqual(toolProfile === "full" ? ["GET /journals/92071"] : []);
+      expect(calls.every(c => /^GET \/(invoice_info|accounts|account_dimensions|journals|journals\/92071|sale_invoices|purchase_invoices|transactions|clients)$/.test(c))).toBe(true);
     } finally {
       await Promise.allSettled([client.close(), server.close()]);
     }

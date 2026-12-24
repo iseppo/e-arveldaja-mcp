@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeJournal, makePosting } from "../../__fixtures__/accounting.js";
-import { capitalLedger } from "../../__fixtures__/year-check.js";
-import { checkEquity } from "./equity.js";
+import { account, capitalLedger } from "../../__fixtures__/year-check.js";
+import { checkEquity, equityAccountIds } from "./equity.js";
 
 describe("OÜ capital and daily net assets", () => {
   it.each(["clean", "look-alike"] as const)("ignores %s including same-day reversals", variant => {
@@ -52,5 +52,37 @@ describe("OÜ capital and daily net assets", () => {
     broken.journals[1]!.postings.pop();
     expect(checkEquity(broken).gaps?.length).toBeTruthy();
     expect(checkEquity(broken).findings).toEqual([]);
+  });
+
+  it("reports the AS threshold as unchecked", () => {
+    const result = checkEquity({ ...capitalLedger("clean"), legalForm: "AS" });
+    expect(result.notApplicable).toBeUndefined();
+    expect(result.gaps?.join(" ")).toMatch(/aktsia/i);
+    expect(result.findings).toEqual([]);
+  });
+
+  it("chooses the sole share capital account with a closing balance and leaves two nonzero balances unresolved", () => {
+    const data = capitalLedger("planted");
+    data.accounts.unshift(account(81995, "Osakapital", "Omakapital"));
+    const duplicate = makeJournal("2032-03-26", [
+      makePosting(81001, "D", 74.23), makePosting(81995, "C", 74.23),
+    ], { id: 71309, registered: false });
+    data.journals.push(duplicate);
+    expect(checkEquity(data).findings).toMatchObject([{ code: "equity_below_half", account_ids: [81002] }]);
+    duplicate.registered = true;
+    expect(checkEquity(data).gaps?.join(" ")).toMatch(/üheselt/i);
+    expect(checkEquity(data).findings).toEqual([]);
+    duplicate.effective_date = "2033-01-19";
+    expect(checkEquity(data).gaps).toBeUndefined();
+  });
+
+  it("does not read unrelated amounts after the period", () => {
+    const data = capitalLedger("clean");
+    const date = "2033-02-01";
+    data.journals.push(makeJournal(date, [makePosting(81004, "D", 19), makePosting(81001, "C", 19)],
+      { id: 71310, cl_currencies_id: "USD" }));
+    expect(checkEquity(data)).toEqual({ findings: [] });
+    expect(equityAccountIds(data, date)).toEqual(new Set([81003]));
+    expect(equityAccountIds(data, data.end)).toEqual(new Set([81001, 81002, 81003]));
   });
 });

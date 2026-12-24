@@ -1,5 +1,6 @@
-import { verifiedPostingEurAmount } from "../../account-postings.js";
+import { EurValuationError, verifiedPostingEurAmount } from "../../account-postings.js";
 import { invoiceLinksFromTransaction } from "../../banking/receipt-ledger-check.js";
+import { isUnpaidPaymentStatus } from "../../banking/reconciliation/match-score.js";
 import { addUtcDays, daysPastDue } from "../../date-utils.js";
 import { eurGross, signedByInvoiceType } from "../../money.js";
 import { exactCents } from "../../money-cents.js";
@@ -28,6 +29,14 @@ function cents(value: number | undefined): number | undefined {
   try { return exactCents(value); } catch { return undefined; }
 }
 
+function postingCents(p: Journal["postings"][number], j: Journal) {
+  try { return cents(verifiedPostingEurAmount(p, j)); }
+  catch (error) {
+    if (error instanceof EurValuationError) return undefined;
+    throw error;
+  }
+}
+
 function indexBy<T>(rows: T[], key: (row: T) => number | undefined) {
   const index = new Map<number, T[]>();
   for (const row of rows) {
@@ -49,6 +58,75 @@ function controlRole(a: Account, sales: boolean) {
       /ostjate(?:lt)? .*arve|nõuded ostjate|trade receivables|accounts receivable/iu.test(a.name_est)
     : a.account_type_est === "Kohustused" &&
       /võlad (?:tarnijatele|hankijatele)|tarnijatele tasumata|trade payables|accounts payable/iu.test(a.name_est);
+}
+
+function controlAccount(j: Journal, sales: boolean, chart: Map<number, Account>, explicit?: number) {
+  const type = sales ? "Varad" : "Kohustused";
+  const possible = new Set(j.postings.filter(p => !p.is_deleted &&
+    chart.get(p.accounts_id)?.account_type_est === type && !chart.get(p.accounts_id)?.is_vat_account)
+    .map(p => p.accounts_id));
+  if (explicit != null) return possible.has(explicit) ? explicit : undefined;
+  return possible.size === 1 ? [...possible][0] : undefined;
+}
+
+export function invoiceAccountIds(data: YearLedger): Set<number> {
+  const ids = new Set(data.accounts.filter(a => controlRole(a, false) ||
+    (!data.salesDisabled && (controlRole(a, true) || allowanceRole(a)))).map(a => a.id));
+  const chart = new Map(data.accounts.map(a => [a.id, a]));
+  for (const sales of [true, false]) {
+    if (sales && data.salesDisabled) continue;
+    const operation = sales ? "SALE_INVOICE" : "PURCHASE_INVOICE";
+    const missing = new Set<number>();
+    const linked = new Set<number>();
+    for (const inv of (sales ? data.sales : data.purchases) ?? []) {
+      if (inv.is_deleted || inv.status === "VOID") continue;
+      const account = "sale_invoice_type" in inv ? inv.receivable_accounts_id : inv.liability_accounts_id;
+      if (account) ids.add(account);
+      else {
+        if (inv.id) missing.add(inv.id);
+        for (const id of inv.journals ?? []) linked.add(id);
+      }
+    }
+    if (!missing.size && !linked.size) continue;
+    for (const j of data.journals) {
+      if (j.is_deleted || j.operation_type !== operation || !(j.operations_id ? missing.has(j.operations_id) : linked.has(j.id!))) continue;
+      const account = controlAccount(j, sales, chart);
+      if (account) ids.add(account);
+    }
+  }
+  return ids;
+}
+
+/** Unlinked payments can reconcile a party total. Only their registered
+ * dates affect the cutoff. Never assign individual payment IDs by amount. */
+function reconcilePayments(positions: Position[], before: number, after: number, gap: (reason: string) => void) {
+  const paid = positions.filter(p => p.invoice.payment_status === "PAID" && p.remaining !== 0);
+  const partial = positions.filter(p => p.invoice.payment_status === "PARTIALLY_PAID" && p.remaining > 0);
+  const paidTotal = paid.reduce((sum, p) => sum + p.remaining, 0);
+  const rest = before + after - paidTotal;
+  if (!paid.length && !partial.length) return after ? undefined : 0;
+  // With no later or partial collection, the paid invoices explain only
+  // their own total. Leave any excess on the ledger side of the comparison.
+  if (!partial.length && !after && before > paidTotal && paid.every(p =>
+    p.remaining > 0 && p.cutoff >= p.remaining)) return paidTotal;
+  if (paid.some(p => p.remaining < 0) || rest < 0 || before < 0 || after < 0 ||
+    before > paid.concat(partial).reduce((sum, p) => sum + Math.min(p.cutoff, p.remaining), 0)) return undefined;
+  if (rest > 0) {
+    // A mix of paid and partial balances on both sides of the cutoff
+    // does not establish how much of the partial debt was old.
+    if (partial.length !== 1 || (paid.length && before && after)) return undefined;
+    const p = partial[0];
+    if (rest > p.remaining || (rest === p.remaining && !("is_hopeless" in p.invoice && p.invoice.is_hopeless))) return undefined;
+    p.remaining -= rest;
+    p.cutoff -= paid.length ? Math.max(0, before - paidTotal) : before;
+  } else if (partial.some(p => p.remaining === cents(eurGross(p.invoice)))) return undefined;
+
+  // Equal, simultaneous invoices cannot be distinguished by list evidence.
+  // The aggregate debt still stands, but its attribution needs confirmation.
+  const openKeys = new Set(positions.filter(p => p.invoice.payment_status !== "PAID" && p.remaining > 0)
+    .map(p => p.invoice.journal_date + "/" + p.remaining));
+  if (paid.some(p => openKeys.has(p.invoice.journal_date + "/" + p.remaining))) gap(linksMissing);
+  return Math.min(before, paidTotal);
 }
 
 interface Allocation { date: string; amount: number; tx: number; client: Journal["clients_id"] }
@@ -81,7 +159,7 @@ function paymentLinks(
       [...assigned.values()].reduce((s, v) => s + v, 0) <= (cents(t.amount) ?? 0) &&
       [...assigned].every(([account, total]) => total === j.postings
         .filter(p => !p.is_deleted && p.accounts_id === account && p.type === (sales ? "C" : "D"))
-        .reduce((s, p) => s + (cents(verifiedPostingEurAmount(p, j)) ?? NaN), 0));
+        .reduce((s, p) => s + (postingCents(p, j) ?? NaN), 0));
     for (const link of links) {
       if (!proven || invalid.has(link.id)) { invalid.add(link.id); continue; }
       if (!allocations.has(link.id)) allocations.set(link.id, []);
@@ -99,18 +177,23 @@ export function checkInvoices(data: YearLedger): CheckResult {
   const chart = new Map(data.accounts.map(a => [a.id, a]));
   const registered = data.journals.filter(j => j.registered && !j.is_deleted && j.effective_date <= data.asOf);
   const transactions = (data.transactions ?? []).filter(t => !t.is_deleted && t.status === "CONFIRMED" && t.date <= data.asOf);
-  const receipts = indexBy(registered.filter(j => j.operation_type === "TRANSACTION"), j => j.operations_id);
+  const txById = new Map(transactions.map(t => [t.id, t]));
+  const receipts = indexBy(registered.filter(j => j.operation_type === "TRANSACTION" &&
+    !data.invalidEur?.has(j.id!)), j => j.operations_id);
   const clients = new Map((data.clients ?? []).map(c => [c.id, c.name]));
   let applicable = false;
 
   function compare(sales: boolean, source: Invoice[] | null) {
+    if (sales && data.salesDisabled) {
+      gaps.add("Selle seadistusega ei kontrollitud müügiarveid.");
+      return;
+    }
     if (!source) {
       gaps.add(sales ? "Müügiarveid ei saanud lugeda." : "Ostuarveid ei saanud lugeda.");
       return;
     }
     const operation = sales ? "SALE_INVOICE" : "PURCHASE_INVOICE";
     const normal = sales ? "D" : "C";
-    const accountType = sales ? "Varad" : "Kohustused";
     const controls = new Set(data.accounts.filter(a => controlRole(a, sales)).map(a => a.id));
     const allowances = new Set(sales ? data.accounts.filter(allowanceRole).map(a => a.id) : []);
     const invoiceJournals = registered.filter(j => j.operation_type === operation);
@@ -118,7 +201,9 @@ export function checkInvoices(data: YearLedger): CheckResult {
     const byId = indexBy(invoiceJournals.filter(j => j.operations_id == null), j => j.id);
     const parties = new Map<number, Invoice[]>();
     const blocked = new Set<number>();
-    const hold = (id: number, reason: string) => { blocked.add(id); gaps.add(reason); };
+    const partyGap = (id: number, reason: string) =>
+      gaps.add(Number.isSafeInteger(id) && id > 0 ? `Partner ${id}. ${reason}` : reason);
+    const hold = (id: number, reason: string) => { blocked.add(id); partyGap(id, reason); };
     const linked = new Map<number, number[]>();
     const accountOf = new Map<number, number>();
     for (const inv of [...source].sort((a, b) => (a.id ?? 0) - (b.id ?? 0))) {
@@ -127,7 +212,7 @@ export function checkInvoices(data: YearLedger): CheckResult {
         hold(inv.clients_id, sourceMissing);
         continue;
       }
-      if (inv.journal_date > data.asOf || inv.paid_in_cash) continue;
+      if (inv.journal_date > data.asOf) continue;
       if (inv.journal_date <= data.end) applicable = true;
       if (!Number.isSafeInteger(inv.clients_id) || inv.clients_id <= 0) { gaps.add(partyMissing); continue; }
       if (sales && (!("sale_invoice_type" in inv) || typeof inv.sale_invoice_type !== "string" ||
@@ -139,11 +224,14 @@ export function checkInvoices(data: YearLedger): CheckResult {
       const js = sources.get(inv.id!) ?? (inv.journals ?? []).flatMap(id => byId.get(id) ?? []);
       const j = js.length === 1 ? js[0] : undefined;
       const explicit = "sale_invoice_type" in inv ? inv.receivable_accounts_id : inv.liability_accounts_id;
-      const possible = new Set(j?.postings.filter(p => !p.is_deleted &&
-        chart.get(p.accounts_id)?.account_type_est === accountType && !chart.get(p.accounts_id)?.is_vat_account)
-        .map(p => p.accounts_id));
-      const account = explicit ?? (possible.size === 1 ? [...possible][0] : undefined);
-      if (!j || !inv.id || !account || !possible.has(account) || j.effective_date !== inv.journal_date ||
+      // Some confirmed zero-total invoices have no journal at all. Cash
+      // invoices can either bypass the control account or clear it in a
+      // separate transaction. Only the former are outside this comparison.
+      if (!js.length && inv.payment_status === "PAID" && inv.gross_price === 0 && (inv.base_gross_price ?? 0) === 0) continue;
+      if (inv.paid_in_cash && j && !j.postings.some(p => !p.is_deleted &&
+        (controls.has(p.accounts_id) || p.accounts_id === explicit))) continue;
+      const account = j && controlAccount(j, sales, chart, explicit);
+      if (!j || !inv.id || !account || j.effective_date !== inv.journal_date ||
         j.clients_id !== inv.clients_id || accountOf.has(inv.id)) {
         hold(inv.clients_id, sourceMissing);
         continue;
@@ -164,21 +252,30 @@ export function checkInvoices(data: YearLedger): CheckResult {
     const byParty = indexBy(rows, j => j.clients_id ?? undefined);
     if (rows.some(j => !j.clients_id)) {
       gaps.add(rows.some(j => !j.clients_id && isOpeningBalanceJournal(j)) ? openingMissing : partyMissing);
-      return;
     }
     const { allocations, invalid } = paymentLinks(sales, transactions, receipts, linked, accountOf);
 
     for (const client of [...new Set([...byParty.keys(), ...parties.keys()])].sort((a, b) => a - b)) {
+      const gap = (reason: string) => partyGap(client, reason);
       const invoices = parties.get(client) ?? [];
       const journals = byParty.get(client) ?? [];
       if (!journals.some(j => j.effective_date <= data.end) && !invoices.some(i => i.journal_date <= data.end)) continue;
       applicable = true;
       if (!data.transactions) hold(client, linksMissing);
       if (journals.some(isOpeningBalanceJournal)) hold(client, openingMissing);
+      for (const j of journals) {
+        if (data.invalidEur?.has(j.id!)) hold(client, `Kande ${j.id} eurosummat ei saanud sendi täpsusega kontrollida.`);
+      }
+      if (blocked.has(client)) continue;
       const positions = new Map<number, Position>();
       const payments = new Set<number>();
       for (const inv of invoices) {
-        if (inv.cl_currencies_id !== "EUR") { hold(client, fxMissing); continue; }
+        if (!isUnpaidPaymentStatus(inv.payment_status) && inv.payment_status !== "PAID" && inv.payment_status !== "PARTIALLY_PAID") {
+          hold(client, linksMissing);
+          continue;
+        }
+        if (inv.cl_currencies_id !== "EUR" && !(inv.cl_currencies_id && inv.base_gross_price != null &&
+          inv.payment_status === "PAID")) { hold(client, fxMissing); continue; }
         const gross = cents(inv.base_gross_price == null && inv.gross_price == null ? undefined : eurGross(inv));
         if (gross == null) { hold(client, sourceMissing); continue; }
         const amount = "sale_invoice_type" in inv ? signedByInvoiceType(gross, inv) : gross;
@@ -203,25 +300,36 @@ export function checkInvoices(data: YearLedger): CheckResult {
         pos.cutoff = pos.remaining = 0;
       }
       let ledger = 0, subsequent = 0, allowance = 0;
-      let unassignedLoss = 0, lossAtCutoff = 0, undatedPaid = 0, unassignedPayments = 0;
+      let unassignedLoss = 0, lossAtCutoff = 0, unassignedPayments = 0, laterPayments = 0;
+      const adjustments = new Map<Journal, number>();
       for (const j of journals) {
-        const loss = sales && j.postings.filter(p => !p.is_deleted).length === 2 && j.postings.some(p => {
+        const hopeless = j.operation_type === "SALE_INVOICE_HOPELESS";
+        const loss = sales && (hopeless || (j.postings.filter(p => !p.is_deleted).length === 2 && j.postings.some(p => {
           const a = chart.get(p.accounts_id);
           return !p.is_deleted && a?.account_type_est === "Kulud" && /lootusetu|ebatõenäoli|nõuete allahind|bad debt/iu.test(a.name_est);
-        });
+        })));
         for (const p of j.postings) {
           if (p.is_deleted || !(controls.has(p.accounts_id) || allowances.has(p.accounts_id))) continue;
-          const amount = cents(verifiedPostingEurAmount(p, j));
-          if (amount == null) { hold(client, sourceMissing); continue; }
+          const amount = postingCents(p, j);
+          if (amount == null) { hold(client, `Kande ${j.id} eurosummat ei saanud sendi täpsusega kontrollida.`); continue; }
           const change = p.type === normal ? amount : -amount;
           if (allowances.has(p.accounts_id)) { allowance -= change; continue; }
           const payment = j.operation_type === "TRANSACTION";
-          if (j.effective_date <= data.end) {
-            ledger += change;
-            if (payment && !payments.has(j.operations_id!)) unassignedPayments -= change;
-          } else if (j.operation_type !== operation && !(payment && payments.has(j.operations_id!)) && !loss) subsequent += change;
+          const before = j.effective_date <= data.end;
+          if (before) ledger += change;
+          if (payment && !payments.has(j.operations_id!)) {
+            const tx = txById.get(j.operations_id);
+            if (!tx || tx.date !== j.effective_date || receipts.get(j.operations_id!)?.length !== 1) hold(client, linksMissing);
+            if (before) unassignedPayments -= change;
+            else laterPayments -= change;
+          }
+          if (j.operation_type !== operation && !loss && !(payment && payments.has(j.operations_id!))) {
+            if (before) adjustments.set(j, (adjustments.get(j) ?? 0) + change);
+            else if (!payment) subsequent += change;
+          }
           if (!loss) continue;
-          const matches = [...positions.values()].filter(pos => j.document_number && pos.invoice.number === j.document_number);
+          const matches = [...positions.values()].filter(pos => hopeless && j.operations_id
+            ? pos.invoice.id === j.operations_id : j.document_number && pos.invoice.number === j.document_number);
           if (matches.length !== 1) {
             if (j.effective_date <= data.end) lossAtCutoff -= change;
             unassignedLoss -= change;
@@ -231,40 +339,42 @@ export function checkInvoices(data: YearLedger): CheckResult {
           matches[0].remaining += change;
         }
       }
-      let expected = -lossAtCutoff;
+      if (blocked.has(client)) continue;
+      // Only a recognised write-off, net of any reversal, can reduce the
+      // outstanding pool. Identify an entire invoice only if the other
+      // open invoices cannot explain that write-off in combination.
+      const open = [...positions.values()].filter(p => p.invoice.payment_status !== "PAID" && p.remaining > 0);
+      if (unassignedLoss > 0 && (lossAtCutoff === unassignedLoss || !lossAtCutoff)) {
+        const possible = open.filter(p => p.remaining <= unassignedLoss && (!lossAtCutoff || p.cutoff >= p.remaining));
+        if (possible.reduce((sum, p) => sum + p.remaining, 0) === unassignedLoss) {
+          for (const p of possible) {
+            if (lossAtCutoff) p.cutoff -= p.remaining;
+            p.remaining = 0;
+          }
+          lossAtCutoff = unassignedLoss = 0;
+        }
+      }
+      const paidAtCutoff = reconcilePayments([...positions.values()], unassignedPayments, laterPayments, gap);
+      if (paidAtCutoff == null) { gap(linksMissing); continue; }
+      let expected = -lossAtCutoff - paidAtCutoff;
       let flagged = 0;
       const old: Position[] = [];
       for (const pos of positions.values()) {
         const inv = pos.invoice;
         expected += pos.cutoff;
-        // Current status can expose a missing link, never date a payment.
-        if (inv.payment_status === "PAID" && pos.remaining !== 0) {
-          gaps.add(linksMissing);
-          undatedPaid += pos.remaining;
-          continue;
-        }
-        if (inv.payment_status === "PARTIALLY_PAID" && pos.remaining === cents(eurGross(inv))) hold(client, linksMissing);
+        if (inv.payment_status === "PAID") continue;
         if (!sales || pos.cutoff <= 0 || pos.remaining <= 0 || !("sale_invoice_type" in inv)) continue;
         if (inv.is_hopeless || inv.is_doubtful) { flagged += pos.remaining; continue; }
         if (!isStrictDate(inv.create_date) || !Number.isSafeInteger(inv.term_days) || inv.term_days < 0) {
-          gaps.add(dueMissing);
+          gap(dueMissing);
           continue;
         }
         if (daysPastDue(addUtcDays(inv.create_date, inv.term_days), data.end) > 90) old.push(pos);
       }
-      if (blocked.has(client)) continue;
-      if (flagged > allowance + unassignedLoss) gaps.add("Arve on märgitud kahtlaseks või lootusetuks. Allahindluse summat ei saanud kinnitada.");
+      if (flagged > allowance + unassignedLoss) gap("Arve on märgitud kahtlaseks või lootusetuks. Allahindluse summat ei saanud kinnitada.");
       // The marked debt has already been excluded from the old pool.
       const reduction = Math.max(0, Math.max(0, allowance) + Math.max(0, unassignedLoss) - flagged);
-      // When payment details are missing, do not report a discrepancy or
-      // invent an allocation. Only keep independently open debts if the
-      // registered payments explain the entire unassigned amount.
-      if (undatedPaid || unassignedPayments) {
-        gaps.add(linksMissing);
-        if (undatedPaid !== unassignedPayments || expected - ledger !== undatedPaid) continue;
-        expected -= undatedPaid;
-      }
-      if (unassignedLoss || lossAtCutoff) gaps.add("Kõiki mahakandmisi ei saanud üksikute arvetega siduda.");
+      if (unassignedLoss || lossAtCutoff) gap("Kõiki mahakandmisi ei saanud üksikute arvetega siduda.");
       const evidence = {
         client_id: client, party: clients.get(client) ?? invoices[0]?.client_name,
         journal_ids: journals.flatMap(j => j.id ? [j.id] : []).sort((a, b) => a - b),
@@ -273,10 +383,16 @@ export function checkInvoices(data: YearLedger): CheckResult {
         transaction_ids: [...payments].sort((a, b) => a - b), date: data.end,
       };
       if (ledger !== expected) {
-        if (subsequent && ledger + subsequent === expected) { gaps.add(linksMissing); continue; }
-        const ids = invoices.filter(i => i.journal_date <= data.end).map(i => i.id!);
+        if (subsequent && ledger + subsequent === expected) { gap(linksMissing); continue; }
+        const ids = [...positions.values()].filter(p => p.cutoff && p.invoice.payment_status !== "PAID").map(p => p.invoice.id!);
+        const causes = [...adjustments.keys()].filter(j => adjustments.get(j) === ledger - expected &&
+          (j.operation_type !== "TRANSACTION" || paidAtCutoff === 0));
         findings.push({
           ...evidence, ...(sales ? { sale_ids: ids } : { purchase_ids: ids }),
+          cause_ids: [...(ids.length === 1 ? [(sales ? "sale:" : "purchase:") + ids[0]] : []),
+            ...(causes.length === 1 && causes[0].id ? ["journal:" + causes[0].id] : [])],
+          transaction_ids: [...new Set([...payments, ...[...adjustments.keys()].flatMap(j =>
+            j.operation_type === "TRANSACTION" && j.operations_id ? [j.operations_id] : [])])].sort((a, b) => a - b),
           code: "invoice_balance_mismatch", level: "question",
           message: sales ? "Ostja arvete jääk erineb pearaamatu saldost." : "Tarnija arvete jääk erineb pearaamatu saldost.",
           question: "Milline makse või parandus selgitab vahet?",
@@ -286,7 +402,7 @@ export function checkInvoices(data: YearLedger): CheckResult {
         continue;
       }
       if (!old.length) continue;
-      if (subsequent < 0) { gaps.add(linksMissing); continue; }
+      if (subsequent < 0) { gap(linksMissing); continue; }
       // Unassigned write-offs and allowances reduce the old pool first.
       // This lower bound does not attribute the adjustment to any invoice.
       const atCutoff = old.reduce((s, p) => s + p.cutoff, 0) - Math.max(0, lossAtCutoff - flagged);
@@ -302,11 +418,16 @@ export function checkInvoices(data: YearLedger): CheckResult {
       const oldJournals = journals.filter(j => j.operation_type === operation
         ? !j.operations_id || related.has(j.operations_id)
         : j.operation_type !== "TRANSACTION" || oldPayments.has(j.operations_id!));
+      const attributed = !unassignedLoss || !reduction;
       findings.push({
-        ...evidence, sale_ids: [...oldIds], code: "aged_receivable", level: "question",
+        ...evidence, code: "aged_receivable", level: "question",
+        cause_ids: attributed ? [...oldIds].map(id => "sale:" + id) : [],
+        ...(attributed ? { sale_ids: [...oldIds], invoice_count: oldIds.size,
+          oldest_invoice_date: old.map(p => p.invoice.create_date).sort()[0] } : {}),
         transaction_ids: [...oldPayments].sort((a, b) => a - b),
         journal_ids: oldJournals.flatMap(j => j.id ? [j.id] : []).sort((a, b) => a - b),
-        message: "Ostjal on tasumata arveid, mille tähtajast oli möödas üle 90 päeva.",
+        message: attributed ? "Ostjal on tasumata arveid, mille tähtajast oli möödas üle 90 päeva."
+          : "Ostjal jäi ka pärast mahakandmisi alles üle 90 päeva tähtaja ületanud nõudeid.",
         question: "Kas ostja tasub need arved või tuleks nõuet alla hinnata?",
         action: "Kontrolli ostjaga kokku lepitud maksetähtaega ja hinda laekumise tõenäosust.",
         amounts: { at_cutoff: atCutoff / 100, outstanding: outstanding / 100 },

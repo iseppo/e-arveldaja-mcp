@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
 import { account, ledger } from "../../__fixtures__/year-check.js";
-import { checkInvoices } from "./invoices.js";
+import { checkInvoices, invoiceAccountIds } from "./invoices.js";
 import type { YearLedger } from "./types.js";
 
 const end = "2035-09-30";
@@ -70,6 +70,186 @@ function run(sales: SaleInvoice[], extra: Partial<YearLedger> = {}) {
 }
 
 describe("year check – invoices and control accounts", () => {
+  describe("list rows without invoice backlinks or transaction items", () => {
+    function listed(sales: SaleInvoice[], tx: Transaction[], extra: Journal[] = []) {
+      return run(sales, { transactions: tx, journals: [...sales.map(issued), ...tx.map(received), ...extra] });
+    }
+
+    it("reconciles an exact paid invoice from the party ledger on either side of the cutoff", () => {
+      for (const date of [recent, later]) {
+        expect(listed([sale(951, { payment_status: "PAID" })], [receipt(964, date, 63.18)])).toEqual({ findings: [] });
+      }
+      const inv = purchase(953, { payment_status: "PAID" });
+      const tx = { ...receipt(965, recent, 71.19), type: "C" };
+      expect(run([], { purchases: [inv], transactions: [tx], journals: [issued(inv),
+        entry(7965, ap, cash, tx.amount, { operation_type: "TRANSACTION", operations_id: tx.id })] })).toEqual({ findings: [] });
+    });
+
+    it("asks about an unlinked receipt posted directly to the control account of an unpaid sale", () => {
+      const result = listed([sale(951)], [receipt(964, recent, 63.18)]);
+      expect(result.findings).toMatchObject([{
+        code: "invoice_balance_mismatch", sale_ids: [951], transaction_ids: [964],
+        amounts: { invoices: 63.18, ledger: 0, difference: -63.18 },
+      }]);
+      expect(result.findings[0]!.cause_ids).toContain("journal:7964");
+    });
+
+    it("does not hide an unlinked receipt behind a second paid invoice", () => {
+      const sales = [sale(951), sale(952, { payment_status: "PAID", gross_price: 21.76 })];
+      const result = listed(sales, [receipt(964, recent, 63.18), receipt(965, recent, 21.76)]);
+      expect(result.findings).toMatchObject([{
+        code: "invoice_balance_mismatch", sale_ids: [951],
+        amounts: { invoices: 63.18, ledger: 0, difference: -63.18 },
+      }]);
+      expect(result.gaps).toBeUndefined();
+    });
+
+    it("keeps a null-status old debt alongside a later paid invoice without dating it retroactively", () => {
+      // The list can carry JSON null even though the public type only models an optional string.
+      const old = Object.assign(sale(951), { payment_status: null });
+      const paid = sale(952, { create_date: recent, journal_date: recent, payment_status: "PAID", gross_price: 21.76 });
+      const result = listed([old, paid], [receipt(964, later, 21.76)]);
+      expect(result.gaps).toBeUndefined();
+      expect(result.findings).toMatchObject([{
+        code: "aged_receivable", sale_ids: [951], journal_ids: [8951], invoice_count: 1,
+        oldest_invoice_date: early, amounts: { outstanding: 63.18, at_cutoff: 63.18 },
+      }]);
+      expect(result.findings[0]!.cause_ids).toContain("sale:951");
+      expect(result.findings[0]!.cause_ids).not.toContain("sale:952");
+    });
+
+    it("uses only the remaining balance of an old partially paid invoice", () => {
+      const old = sale(951, { payment_status: "PARTIALLY_PAID" });
+      const result = listed([old], [receipt(964, recent, 24.71), receipt(965, later, 7.18)]);
+      expect(result.gaps).toBeUndefined();
+      expect(result.findings).toMatchObject([{
+        code: "aged_receivable", sale_ids: [951], amounts: { outstanding: 31.29, at_cutoff: 38.47 },
+      }]);
+    });
+
+    it("excludes written-off invoices even when the list still shows unpaid", () => {
+      const sales = [sale(951), sale(952, { gross_price: 27.19 }), sale(953, { gross_price: 11.83 }),
+        sale(954, { create_date: "2034-02-11", journal_date: "2034-02-11" })];
+      const result = listed(sales, [], [
+        entry(9601, loss, ar, 27.19),
+        entry(9602, allowance, ar, 11.83, { operation_type: "SALE_INVOICE_HOPELESS", operations_id: 953 }),
+        entry(9603, loss, allowance, 11.83, { operation_type: "SALE_INVOICE_DOUBTFUL", operations_id: 953 }),
+      ]);
+      expect(result.findings).toMatchObject([{
+        code: "aged_receivable", sale_ids: [951, 954], invoice_count: 2, oldest_invoice_date: "2034-02-11",
+        amounts: { outstanding: 126.36, at_cutoff: 126.36 },
+      }]);
+      expect(result.gaps).toBeUndefined();
+    });
+
+    it("does not confuse a partly collected written-off sale with another outstanding debt", () => {
+      const sales = [sale(951, { payment_status: "PARTIALLY_PAID", is_doubtful: true, is_hopeless: true }), sale(952)];
+      const result = listed(sales, [receipt(964, recent, 43.27)], [
+        entry(9601, loss, allowance, 19.91, { operation_type: "SALE_INVOICE_DOUBTFUL", operations_id: 951 }),
+        entry(9602, allowance, ar, 19.91, { operation_type: "SALE_INVOICE_HOPELESS", operations_id: 951 }),
+      ]);
+      expect(result.findings).toMatchObject([{ code: "aged_receivable", sale_ids: [952], amounts: { outstanding: 63.18 } }]);
+      expect(result.gaps).toBeUndefined();
+    });
+
+    it("isolates uncertain partial allocations to one party and keeps independent findings", () => {
+      const sales = [sale(951, { payment_status: "PARTIALLY_PAID" }),
+        sale(952, { create_date: recent, journal_date: recent, payment_status: "PARTIALLY_PAID" }),
+        sale(953, { clients_id: 815 })];
+      const result = listed(sales, [receipt(964, recent, 43.27)]);
+      expect(result.gaps?.length).toBeGreaterThan(0);
+      expect(result.gaps?.join(" ")).toContain("813");
+      expect(result.gaps?.join(" ")).not.toContain("Näidisostja");
+      expect(result.findings).toMatchObject([{ sale_ids: [953] }]);
+    });
+
+    it("limits missing EUR amounts to the affected party", () => {
+      const sales = [sale(951), sale(952, { clients_id: 815 })];
+      const journals = sales.map(issued);
+      journals[0]!.cl_currencies_id = "JPY";
+      const result = run(sales, { journals, invalidEur: new Set([8951]) });
+      expect(result.gaps?.join(" ")).toContain("8951");
+      expect(result.findings).toMatchObject([{ sale_ids: [952] }]);
+    });
+
+    it("reports disabled sales separately and includes custom controls when selecting draft accounts", () => {
+      expect(run([], { sales: null, salesDisabled: true }).gaps?.join(" ")).toMatch(/seadistus/);
+      expect(invoiceAccountIds(ledger({ accounts, sales: [sale(951, { receivable_accounts_id: 1798 })],
+        purchases: [purchase(952, { liability_accounts_id: 2798 })] }))).toEqual(new Set([ar, ap, allowance, 1798, 2798]));
+    });
+
+    it("accepts a paid zero-total sale without a registration but requires evidence for any nonzero total", () => {
+      const noBalance = sale(951, { payment_status: "PAID", gross_price: 0 });
+      expect(run([noBalance], { journals: [] })).toEqual({ findings: [] });
+      expect(run([{ ...noBalance, gross_price: 0.01 }], { journals: [] }).gaps?.length).toBeGreaterThan(0);
+    });
+
+    it("includes cash payments when both the bill and payment pass through payables", () => {
+      const bill = purchase(953, { payment_status: "PAID", paid_in_cash: true, cash_accounts_id: cash });
+      const tx = { ...receipt(965, recent, 71.19), type: "C" };
+      const result = run([], { purchases: [bill], transactions: [tx], journals: [issued(bill),
+        entry(7965, ap, cash, tx.amount, { operation_type: "TRANSACTION", operations_id: tx.id })] });
+      expect(result).toEqual({ findings: [] });
+      expect(run([], { purchases: [bill], journals: [issued(bill)] }).gaps?.length).toBeGreaterThan(0);
+      const direct = entry(8953, 5871, cash, 71.19, { operation_type: "PURCHASE_INVOICE", operations_id: 953 });
+      expect(run([], { purchases: [bill], journals: [direct] }).findings).toEqual([]);
+    });
+
+    it("does not claim collection of an old sale from an unallocated later receipt", () => {
+      const result = listed([sale(951)], [receipt(964, later, 63.18)]);
+      expect(result.gaps?.length).toBeGreaterThan(0);
+      expect(result.findings).toEqual([]);
+    });
+
+    it("keeps an unallocated write-off out of the invoice count and grouping keys", () => {
+      const result = listed([sale(951), sale(952)], [], [entry(9601, loss, ar, 63.18)]);
+      expect(result.findings[0]!.invoice_count).toBeUndefined();
+      expect(result.findings[0]!.cause_ids).toEqual([]);
+      expect(result.findings[0]!.sale_ids).toBeUndefined();
+    });
+
+    it("does not link a party difference to other invoices or offsetting corrections", () => {
+      const sales = [sale(951, { payment_status: "PAID" }), sale(952)];
+      const tx = receipt(964, recent, 63.18);
+      const result = listed(sales, [tx], [entry(9601, ar, cash, 9.18), entry(9602, cash, ar, 9.18),
+        entry(9603, ar, cash, 0.06)]);
+      expect(result.findings).toMatchObject([{ code: "invoice_balance_mismatch", sale_ids: [952] }]);
+      expect(result.findings[0]!.cause_ids).toEqual(["sale:952", "journal:9603"]);
+    });
+
+    it("does not age an unknown payment status", () => {
+      const result = run([sale(951, { payment_status: "UNKNOWN" }), sale(952, { clients_id: 815 })]);
+      expect(result.gaps?.length).toBeGreaterThan(0);
+      expect(result.findings).toMatchObject([{ sale_ids: [952] }]);
+    });
+
+    it("recognises the API's empty unpaid value but holds an absent field for review", () => {
+      const missing = sale(951);
+      delete missing.payment_status;
+      const result = run([missing, sale(952, { clients_id: 815, payment_status: "" })]);
+      expect(result.gaps?.join()).toContain("813");
+      expect(result.findings).toMatchObject([{ sale_ids: [952] }]);
+    });
+
+    it("guards an inferred account even when the caller has not preflighted EUR values", () => {
+      const inv = sale(951, { receivable_accounts_id: undefined });
+      const result = run([inv], { accounts: [account(ar, "Kohalikud lepingud", "Varad"), ...accounts.slice(1)],
+        journals: [{ ...issued(inv), cl_currencies_id: "JPY" }] });
+      expect(result.gaps?.join(" ")).toContain("8951");
+      expect(result.findings).toEqual([]);
+    });
+
+    it("includes inferred custom controls in the shared draft and valuation checks", () => {
+      const inv = sale(951, { receivable_accounts_id: undefined });
+      const bill = purchase(952, { liability_accounts_id: undefined });
+      const data = ledger({
+        accounts: [account(ar, "Kohalikud lepingud", "Varad"), account(ap, "Välislepingud", "Kohustused"), ...accounts.slice(2)],
+        journals: [issued(inv), issued(bill)], sales: [inv], purchases: [bill],
+      });
+      expect(invoiceAccountIds(data)).toEqual(new Set([ar, ap, allowance]));
+    });
+  });
+
   it("distinguishes no activity from recent sales, purchases and purchase credits", () => {
     expect(run([]).notApplicable).toBeTruthy();
     const sales = [sale(951, { create_date: recent, journal_date: recent })];
