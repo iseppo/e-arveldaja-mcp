@@ -170,7 +170,9 @@ describe("contradicting or incomplete evidence of the method", () => {
 
   it("does not count a cash fund sold at par as FIFO, but does count one sold with the broker's cost", async () => {
     const fund = trade("2026-03-10", "Sell").map((v, i) => i === 2 ? "BRICEKSP" : i === 3 ? "IE00BCRY6557" : v);
-    for (const report of [undefined, gains("2026-03-10").replace(",AMD,AMD," + isin, ",BRICEKSP,BRICEKSP,IE00BCRY6557")]) {
+    // The broker's cost 99 and fee 1 have the same debit and credit amounts as a sale at par.
+    const brokerCost = gains("2026-03-10").replace(",AMD,AMD," + isin, ",BRICEKSP,BRICEKSP,IE00BCRY6557").replace("50.00,100.00,50.00", "99.00,100.00,1.00");
+    for (const report of [undefined, brokerCost]) {
       const tool = env();
       tradeHistory.remove((tradeHistory.read() ?? []).map(r => r.reference));
       load([fund], report);
@@ -269,29 +271,41 @@ describe("change of cost method at the start of a financial year", () => {
   const juneClose = (period: string) => ({ id: 1, operation_type: "YEAR_CLOSING", title: `Aruandeperioodi tulemuse kinnitamine (periood: ${period})`,
     effective_date: "2025-06-30", registered: true, postings: [] }) as unknown as Journal;
 
-  it.each([["01.07.2024\u201330.06.2025", "2025-07-01"], ["01.07.2024 kuni 30.06.2025", "cannot be read"]])("refuses the change, not ordinary booking, after a closing entry for %s", async (period, reason) => {
+  it.each(["01.07.2024\u201330.06.2025", "01.07.2024 kuni 30.06.2025"])("refuses the change, not ordinary booking, after a closing entry for %s", async period => {
     const tool = env([juneClose(period)]);
     load([trade("2026-01-12", "Sell")]);
     const dry = await tool.run(januaryChange());
     refusedNamingBoth(dry);
-    expect(text(dry)).toContain(reason);
+    expect(text(dry)).toContain("cannot be read");
     const ordinary = await tool.run(januaryChange({ method: "fifo", method_change: undefined }));
     expect(ordinary.payload.plan_handle, text(ordinary)).toBeDefined();
   });
 
-  it("writes nothing when a closing entry appears after the last review", async () => {
-    const tool = env();
-    load([trade("2026-01-12", "Sell")]);
+  const closePostings = (credit: number) => [{ type: "D", accounts_id: 9000, amount: 10 }, { type: "C", accounts_id: credit, amount: 10 }];
+  const handClose = (credit: number) => ({ ...juneClose("01.07.2024-30.06.2025"), operation_type: "ENTRY", postings: closePostings(credit) }) as Journal;
+  it.each([
+    ["a closing entry appears", 1, undefined, juneClose("01.07.2024-30.06.2025")],
+    ["an entry becomes a closing entry by its postings", 1, handClose(1120), handClose(2970)],
+    ["a closing entry appears after the first journal", 2, undefined, juneClose("01.07.2024-30.06.2025")],
+  ] as const)("stops when %s", async (_name, review, before, after) => {
+    const tool = env(before ? [before] : []);
+    const accounts = await tool.api.readonly.getAccounts();
+    accounts.push(...[["9000", "Tulemus"], ["2970", "Aruandeaasta kasum (kahjum)"]].map(([id, name]) => ({ ...accounts[0], id: Number(id), code: id, title_est: name, name_est: name })));
+    load([trade("2026-01-12", "Sell"), trade("2026-01-20", "Sell")]);
     const dry = await tool.run(januaryChange());
-    // The execute call reads postings last while it reviews the financial year.
-    tool.api.journals.listAllWithPostings.mockImplementation(async () => {
+    expect(dry.payload.plan_handle, text(dry)).toBeDefined();
+    if (review === 1) tool.api.journals.listAllWithPostings.mockImplementationOnce(async () => {
       const reviewed = [...tool.ledger.values()];
-      tool.ledger.set(1, juneClose("01.07.2024-30.06.2025"));
+      tool.ledger.set(1, after);
       return reviewed;
     });
+    else {
+      const create = tool.create.getMockImplementation()!;
+      tool.create.mockImplementationOnce(async payload => { const made = await create(payload); tool.ledger.set(1, after); return made; });
+    }
     const exec = await tool.run({ ...januaryChange(), dry_run: false, plan_handle: dry.payload.plan_handle });
     expect(text(exec)).toContain("lightyear_trade_history_changed");
-    expect(tool.create).not.toHaveBeenCalled();
+    expect(tool.create).toHaveBeenCalledTimes(review - 1);
   });
 
   it("needs the adjustment also when the last checkpoint was empty", async () => {
@@ -403,6 +417,30 @@ describe("read-only comparison of the cost methods", () => {
     const partly = await run(usd(1));
     expect(partly.result.isError, JSON.stringify(partly.payload)).toBe(true);
     expect(JSON.stringify(partly.payload)).toMatch(/2025-02-10.*conversion/);
+  });
+
+  it("does not take an unrelated deposit for the conversion that paid a purchase", async () => {
+    const { result, payload } = await run([
+      ["09/02/2025 09:00:00", "", "", "", "Deposit", "", "USD", "", "100", "0", "0", "100", "0"],
+      ["10/02/2025 09:59:00", "", "", "", "Conversion", "", "EUR", "", "-79.20", "1.25", "0", "-79.20", "0"],
+      ["10/02/2025 09:59:00", "", "", "", "Conversion", "", "USD", "", "100", "0.8", "1", "99", "0"],
+      ["10/02/2025 10:00:00", "OR-USD", "AMD", isin, "Buy", "1", "USD", "100", "100", "0", "0", "100", "0"],
+      order("2025-03-10", "Buy", 1, 120), order("2025-06-10", "Sell", 1, 150)]);
+    expect(result.isError, JSON.stringify(payload)).toBe(true);
+    expect(JSON.stringify(payload)).toMatch(/2025-02-10.*conversion/);
+  });
+
+  it("does not divide results into years past a closing entry it cannot read", async () => {
+    load(history);
+    const native = (id: number, day: string, period: string) => ({ id, operation_type: "YEAR_CLOSING", title: `Aruandeperioodi tulemuse kinnitamine (periood: ${period})`,
+      effective_date: day, registered: true, postings: [] }) as unknown as Journal;
+    for (const journals of [[native(1, "2025-12-31", "01.07.2024 kuni 31.12.2025")],
+      [native(1, "2025-12-31", "01.07.2024 kuni 31.12.2025"), native(2, "2024-06-30", "01.07.2023-30.06.2024")]]) {
+      const tool = setupPoolTool<Record<string, unknown>>("lightyear_portfolio_summary", {}, { journals });
+      const { result, payload } = await tool.run({ file_path: file("2025-01-01", "2026-12-31"), compare_cost_methods: options });
+      expect(result.isError, JSON.stringify(payload)).toBe(true);
+      expect(JSON.stringify(payload)).toContain("do not show which financial year");
+    }
   });
 
   it("tells an unknown financial year from a day inside one, and names an assumed calendar year", async () => {

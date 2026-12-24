@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { makeJournal, makePosting } from "./__fixtures__/accounting.js";
 import {
   FinancialPeriodError, anniversary, dayAfter, dayBefore, defaultStartFor, earliestStartFor, isMonthEnd, nativeClosePeriods,
-  nativePeriodEvidence, nonCalendarPeriods, resolveFinancialPeriod, shiftMonths, unreadableClose,
+  nativePeriodEvidence, nonCalendarPeriods, resolveFinancialPeriod, shiftMonths, unreadableCloses,
 } from "./financial-period.js";
 import type { Journal } from "./types/api.js";
 
@@ -141,17 +141,30 @@ describe("non-calendar financial year helpers (B2.1)", () => {
     expect(nativePeriodEvidence([close("Majandusaasta lõpetamine (periood: 01.12.2024-30.11.2025)")], accounts)).toEqual([]);
   });
 
-  it("reads other dashes and names a close whose period it cannot read, unless a later close is readable", () => {
+  it("does not continue a pattern past a later close whose period it cannot read", () => {
     const native = (id: number, day: string, title: string) => makeJournal(day, [], { id, title, operation_type: "YEAR_CLOSING" });
-    for (const dash of ["-", " \u2013 ", "\u2014", "\u2011", "\u2212"]) {
-      const closed = native(1, "2025-06-30", `Lõpetamine (periood: 01.07.2024${dash}30.06.2025)`);
-      expect(nativeClosePeriods([closed], accounts)).toEqual([{ journal_id: 1, from: "2024-07-01", to: "2025-06-30" }]);
-      expect(unreadableClose([closed], accounts)).toBeUndefined();
-      expect(unreadableClose([closed, native(2, "2024-06-30", "Lõpetamine")], accounts)).toBeUndefined();
-      expect(unreadableClose([closed, native(2, "2026-06-30", "Lõpetamine")], accounts)?.id).toBe(2);
-    }
-    expect(unreadableClose([titled("Tulemus (periood: 2025)")], accounts)?.id).toBe(2);
-    expect(unreadableClose([titled("Tulemus"), dec2024Expense, { ...native(3, "2025-06-30", "Lõpetamine"), registered: false }], accounts)).toBeUndefined();
+    const june = native(1, "2024-06-30", "Lõpetamine (periood: 01.07.2023-30.06.2024)");
+    const later = native(2, "2025-12-31", "Lõpetamine (periood: 01.07.2024 kuni 31.12.2025)");
+    expect(resolve([june], undefined, 2026)).toEqual({ from: "2025-07-01", to: "2026-06-30", source: "native_pattern" });
+    expect(codeOf(() => resolve([june, later], undefined, 2026))).toBe("financial_period_end_required");
+    expect(resolveFinancialPeriod({ year: 2026, periodStart: "2026-01-01", periodEnd: "2026-12-31", journals: [june, later], accounts }))
+      .toMatchObject({ from: "2026-01-01", to: "2026-12-31" });
+    // An unreadable close on the pattern's own day does not contradict it.
+    expect(resolve([june, native(2, "2025-06-30", "Lõpetamine")], undefined, 2026).from).toBe("2025-07-01");
+    // The year before the unreadable close still follows the pattern, and a readable title settles it.
+    expect(resolve([june, later]).to).toBe("2025-06-30");
+    expect(resolve([june, { ...later, title: "Lõpetamine (periood: 01.07.2024-31.12.2025)" }], undefined, 2026).from).toBe("2026-01-01");
+  });
+
+  it("names only a later native or period-titled close as unreadable", () => {
+    const native = (id: number, day: string, title: string) => makeJournal(day, [], { id, title, operation_type: "YEAR_CLOSING" });
+    const closed = native(1, "2025-06-30", "Lõpetamine (periood: 01.07.2024-30.06.2025)");
+    const ids = (journals: Journal[]) => unreadableCloses(journals, accounts).map(j => j.id);
+    expect(ids([closed, native(2, "2024-06-30", "Lõpetamine")])).toEqual([]);
+    expect(ids([closed, native(2, "2026-06-30", "Lõpetamine")])).toEqual([2]);
+    expect(ids([titled("Tulemus (periood: 2025)")])).toEqual([2]);
+    expect(ids([titled("Aruandeaasta 2025 tulemuse kandmine eelmiste perioodide jaotamata kasumisse")])).toEqual([]);
+    expect(ids([titled("Tulemus"), { ...native(3, "2025-06-30", "Lõpetamine"), registered: false }])).toEqual([]);
   });
 
   it("counts e-arveldaja's own YEAR_CLOSING journal whatever its postings, never an accrual with the same title", () => {

@@ -51,7 +51,7 @@ export class FinancialPeriodError extends Error {
 }
 
 const MAX_PERIOD_MONTHS = 18;
-const NATIVE_PERIOD = /periood:\s*(\d{2})\.(\d{2})\.(\d{4})\s*[-\u2010-\u2015\u2212]\s*(\d{2})\.(\d{2})\.(\d{4})/giu;
+const NATIVE_PERIOD = /periood:\s*(\d{2})\.(\d{2})\.(\d{4})\s*-\s*(\d{2})\.(\d{2})\.(\d{4})/giu;
 
 function isoDate(day: string, month: string, year: string): string | null {
   const iso = `${year}-${month}-${day}`;
@@ -162,12 +162,12 @@ function isPostedClose(journal: Journal, accounts: FinancialPeriodAccounts): boo
     isPostedLegacyClose(journal, Number(journal.effective_date?.slice(0, 4)), accounts);
 }
 
-/** A native close, or one whose title mentions a period, later than every readable period: its financial year is unknown. */
-export function unreadableClose(journals: Journal[], accounts: FinancialPeriodAccounts): Journal | undefined {
+/** Native closes, and closes titled "periood:", later than every readable period: their financial years are unknown. */
+export function unreadableCloses(journals: Journal[], accounts: FinancialPeriodAccounts): Journal[] {
   const readable = nativeClosePeriods(journals, accounts);
   const last = readable.map((period) => period.to).sort().at(-1) ?? "";
-  return journals.find((journal) => isPostedClose(journal, accounts) && !readable.some((period) => period.journal_id === journal.id) &&
-    (journal.operation_type === "YEAR_CLOSING" || /periood/iu.test(journal.title ?? "")) && (journal.effective_date ?? "").slice(0, 10) > last);
+  return journals.filter((journal) => isPostedClose(journal, accounts) && !readable.some((period) => period.journal_id === journal.id) &&
+    (journal.operation_type === "YEAR_CLOSING" || /periood:/iu.test(journal.title ?? "")) && (journal.effective_date ?? "") > last);
 }
 
 /**
@@ -415,8 +415,9 @@ function checkPriorClose(
 /**
  * The books show a financial year not ending 31 December, or the caller named
  * one (`periodEnd`). Order: the native period ending in `year`; the caller's
- * `periodEnd`; the pattern of the latest native close (a later year only; a
- * latest close ending 31.12 gives calendar years);
+ * `periodEnd`; the pattern of the latest native close (a later year only; not
+ * past a newer close on another day whose period is unreadable; a latest close
+ * ending 31.12 gives calendar years);
  * otherwise refuse `financial_period_end_required`. Never the calendar year.
  */
 function resolveNonCalendarPeriod(input: {
@@ -512,6 +513,17 @@ function resolveNonCalendarPeriod(input: {
   // non-31.12 close does not leave every later year without a period.
   if (latestClose !== undefined && year > Number(latestClose.to.slice(0, 4))) {
     const to = anniversary(latestClose.to, year);
+    // An unreadable close on the pattern's own closing day agrees with it. Any other day breaks it.
+    const unreadable = unreadableCloses(journals, accounts).filter(({ effective_date: day }) =>
+      day <= to && day !== anniversary(latestClose.to, Number(day.slice(0, 4))));
+    if (unreadable.length > 0) {
+      throw new FinancialPeriodError(
+        "financial_period_end_required",
+        `The financial year ${year} cannot be derived from the close of ${latestClose.to}: a later year-end closing entry does not name its period as DD.MM.YYYY-DD.MM.YYYY.`,
+        { year, native_periods: describeEvidence([latestClose]), journal_ids: unreadable.map((journal) => journal.id ?? null) },
+        "Ask the owner and pass period_end (and period_start when that year was not 12 months).",
+      );
+    }
     const from = dayAfter(anniversary(latestClose.to, year - 1));
     if (periodStart !== undefined && periodStart !== from) {
       throw new FinancialPeriodError(

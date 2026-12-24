@@ -14,6 +14,10 @@ Details: `cost_basis.method_change` (`from`, `reason`, `comparatives_considered:
 
 Details: `lightyear_portfolio_summary` with `compare_cost_methods` returns closing lots, carrying amounts, realised gains by financial year and a suggested adjusting entry for information. It refuses incomplete histories, splits and unknown events, and trades settled fully or partly with dollars kept at Lightyear, because the statement does not show their euro amount.
 
+**Reports no longer guess the financial year after a closing entry they cannot read.** This concerns a company whose financial year does not end on 31 December. If a later closing entry has another end date and its title does not show the period clearly, the annual report could count part of another year. Now it asks for the last day of the financial year.
+
+Details: `financial_period_end_required` instead of continuing the pattern of an older closing entry (`periood: DD.MM.YYYY-DD.MM.YYYY`); pass `period_end`. The month-end checklist then shows its year-end hint as unresolved.
+
 **You can now check a supplier's EX number yourself.** When a foreign supplier's VAT number ends with "EX", the assistant gives you the link to the European Commission's check, which shows in which countries the supplier's small-business exemption applies. The check shows today's state, so for an earlier invoice also ask the supplier from which date it applies in Estonia.
 
 Details: https://ec.europa.eu/taxation_customs/sme-verification in the `limited_vat` texts (`limited_vat_supplier_ex_number`, `ex_supplier_note`, mode `guide`) and in the booking note. Calculations do not change.

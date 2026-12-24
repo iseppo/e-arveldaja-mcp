@@ -45,7 +45,7 @@ import {
   yearEndResultDocumentNumber,
   yearEndTransferDocumentNumber,
 } from "../year-end-closing-journal.js";
-import { dayAfter, dayBefore, FinancialPeriodError, isPostedLegacyClose, movesPostedResult, nativeClosePeriods, resolveFinancialPeriod, shiftMonths, unreadableClose, type FinancialPeriod } from "../financial-period.js";
+import { dayAfter, dayBefore, FinancialPeriodError, isPostedLegacyClose, movesPostedResult, nativeClosePeriods, resolveFinancialPeriod, shiftMonths, unreadableCloses, type FinancialPeriod } from "../financial-period.js";
 
 type PostingType = "D" | "C";
 type LiabilityClass = "current" | "non_current" | "manual_review";
@@ -520,7 +520,7 @@ export function openBooksStart(accounts: Account[], journals: Journal[], monthSt
 export async function resolveFinancialYearContaining(api: ApiContext, date: string, read: { fresh?: boolean; reportOnly?: boolean } = { reportOnly: true }): Promise<{ year: number; period: FinancialPeriod; unreadable_close?: Journal } | undefined> {
   const [accounts, { journals }] = await Promise.all([api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, read)]);
   const ids = resolveCloseAccounts(accounts);
-  const unreadable = unreadableClose(journals, ids);
+  const [unreadable] = unreadableCloses(journals, ids);
   const calendarYear = Number(date.slice(0, 4));
   for (const year of [calendarYear, calendarYear + 1]) {
     try {

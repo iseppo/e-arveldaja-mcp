@@ -759,6 +759,8 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
   auditDetails: (command: C) => Record<string, unknown>;
   /** USD pool logging (call inside withUsdPoolLock): intent → create → readback → commit. */
   pool?: LightyearPoolExecution<C>;
+  /** Last check before each POST, on the journal list just read for it. */
+  stillAllowed?: () => Promise<boolean>;
   /** Document-number key; default LY:{reference}. */
   docKey?: (command: C) => DocKey;
 }): Promise<{ executionReport: PlanExecutionReport; createdByIndex: LightyearCreatedByIndex } | null> {
@@ -913,7 +915,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
               const evidence = await transitionEvidence(journals, command.monthly, id => api.journals.get(id), !!command.prior_orders_sha256);
               const reason = evidence && tradeHistoryHold([command], evidence, params.history, historyReview);
               if (reason === POOL_HISTORY_UNAVAILABLE && !poolEvent) throw historyUnavailable;
-              if (!evidence || reason) throw tradeChanged;
+              if (!evidence || reason || (params.stillAllowed && !await params.stillAllowed().catch(() => false))) throw tradeChanged;
               return matchJournalsByRef(journals, [{ reference: command.reference, date: command.date }])[0]?.journal;
             },
           },
@@ -2625,12 +2627,17 @@ export function registerLightyearTools(
 
       const guard = await BookingGuard.load(api);
       const poolNotes: string[] = [];
+      const methodChange = cost_basis?.method_change;
       const execution = await executeLightyearJournalCommands<TradeCommand>({
         api, guard, history: usdPoolStore, commands: projection.commands,
         commandId: lightyearTradeCommandId,
         category: LIGHTYEAR_TRADE_CREATE_CATEGORY,
         tool: "book_lightyear_trades",
         auditDetails: command => command.auditDetails,
+        ...(methodChange ? { stillAllowed: async () => {
+          const review = await reviewMethodChange(api, cost_basis, methodChange, undefined, false);
+          return typeof review !== "string" && canonicalPlanJson(review.financial_year) === canonicalPlanJson(projection.methodChange?.financial_year);
+        } } : {}),
         ...(storedPoolKey !== null ? { pool: { key: storedPoolKey, store: usdPoolStore, eventOf: command => command.poolEvent, notes: poolNotes } } : {}),
       });
 
@@ -3475,7 +3482,10 @@ export function registerLightyearTools(
         const snapshot = await readCsvSnapshot(fileInputSource(file_path, file_ref), FILE_REFERENCE_OPERATIONS.lightyearStatement, runtimeSafetyContext);
         try {
           const comparison = await compareCostMethods(parseAccountStatement(snapshot.text()), statementPeriodFromFileName(snapshot.canonicalPath() ?? file_path),
-            compare_cost_methods, async date => (await resolveFinancialYearContaining(api, date))?.period);
+            compare_cost_methods, async date => {
+              const year = await resolveFinancialYearContaining(api, date);
+              return year?.unreadable_close ? undefined : year?.period;
+            });
           return { content: [{ type: "text", text: toMcpJson(comparison) }] };
         } catch (error) {
           if (error instanceof CostBasisError) return planErrorResult("lightyear_cost_comparison_refused", error.message);

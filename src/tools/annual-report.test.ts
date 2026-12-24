@@ -3056,6 +3056,17 @@ describe("non-calendar financial year (1.12–30.11)", () => {
     expect(extractEquity(report).result_reconciliation.year_net_profit).toBe(30000);
   });
 
+  it("never adds an earlier year's result across a closing entry whose period it cannot read", async () => {
+    const native = (id: number, date: string, period: string) => makeJournal(date, [], { id, registered: true, operation_type: "YEAR_CLOSING", title: `Lõpetamine (periood: ${period})` });
+    const run = (first: string) => buildAnnualReportData(createApi([native(1, "2024-06-30", first), native(2, "2025-12-31", "01.07.2024 kuni 31.12.2025"),
+      revenue(5, "2023-10-15", 50), revenue(3, "2025-10-15", 100), revenue(4, "2026-02-15", 200)]), 2026);
+    // As before this change: neither title is evidence, so 2026 is the calendar year.
+    const report = await run("01.07.2023\u201330.06.2024");
+    expect(report.period).toMatchObject({ from: "2026-01-01", to: "2026-12-31" });
+    expect(extractEquity(report).result_reconciliation.year_net_profit).toBe(200);
+    await expect(run("01.07.2023-30.06.2024")).rejects.toMatchObject({ error_code: "financial_period_end_required" });
+  });
+
   // The six closing journals of Seppo OÜ (live read-only, 2026-12-06).
   const SEPPO_OU_CLOSES = (): Journal[] => [
     makeJournal("2025-11-30", [makePosting(9000, "D", 11393.45), makePosting(2970, "C", 11393.45)],

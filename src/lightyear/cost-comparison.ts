@@ -52,7 +52,7 @@ export async function compareCostMethods(
         (held.pool ? "It was settled with foreign currency kept at Lightyear. Compare the methods from the booked amounts instead." : held.fx_review_reason!.message));
     }
     // The extractor pairs a purchase with the conversion's gross amount. Here every cent must have come from it.
-    const uncovered = trades.find(t => t.type === "Buy" && normalizedCurrency(t.ccy) !== "EUR" && !selected.some(row => row.reference === t.conversion_ref &&
+    const uncovered = trades.find(t => t.type === "Buy" && normalizedCurrency(t.ccy) !== "EUR" && !selected.some(row => t.conversion_row_indexes.includes(row.row_index) &&
       normalizedCurrency(row.ccy) === normalizedCurrency(t.ccy) && moneyToSafeCents(row.net_amount) === moneyToSafeCents(t.gross_amount_ccy)));
     if (uncovered) {
       throw new CostBasisError(`The statement alone does not give the EUR amount of the purchase on ${uncovered.date}. Its currency conversion after the fee does not equal the amount paid, ` +

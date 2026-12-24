@@ -10,7 +10,6 @@ import { mixedEventsMatch } from "./mixed-event-integrity.js";
 import type { Journal } from "../types/api.js";
 import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./monthly-buys.js";
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
-import { isCashEquivalentTicker } from "./fx.js";
 import type { PoolPosting, UsdPoolRecord, UsdPoolStore } from "./usd-pool.js";
 import { mixedRefs, mixedTitle, validMixed, type MixedMonth, type MixedSummary } from "./monthly-mixed.js";
 import { COST_METHOD_NAMES, methodChangeSchema, type CostBasisSummary, type CostMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
@@ -151,8 +150,6 @@ export interface TradeClaim {
   method_change?: MethodChange;
   conversion_reference?: string;
   prior_orders_sha256?: string;
-  /** With method_change: the closing entries its financial year was reviewed against. */
-  year_closes_sha256?: string;
   mixed?: MixedMonth;
   cost_basis?: OrderCostBasis;
   reporting_method?: MonthlySummary["reporting_method"];
@@ -273,13 +270,6 @@ export function priorOrdersDigest(journals: readonly Journal[], through: string)
   return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
 }
 
-/** Closing entries decide where the financial year starts. */
-function yearClosesDigest(journals: readonly Journal[]): string {
-  const rows = journals.filter(j => !j.is_deleted && (j.operation_type === "YEAR_CLOSING" || /periood/i.test(j.title ?? "") || /^YEC/i.test(j.document_number ?? "")))
-    .map(j => canonicalPlanJson({ id: j.id ?? null, title: j.title ?? null, date: j.effective_date, registered: j.registered ?? null })).sort();
-  return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
-}
-
 /** Include monthly groups as well as ordinary orders, even those before durable local history. */
 function historyDigest(journals: readonly Journal[], created?: ReadonlySet<number>): string {
   const contents = journals.filter(j => !j.is_deleted && !created?.has(j.id ?? 0) &&
@@ -299,10 +289,7 @@ export function bindPriorHistory(commands: TradeClaim[], evidence: readonly Jour
   for (const command of commands) command.prior_orders_sha256 = digest;
   // The first journal carries the change, so a partial run cannot lose it.
   const first = commands.find(c => c.cost_basis || c.mixed?.summary.rows.some(r => r.cost_basis));
-  if (method_change && first) {
-    first.method_change = method_change;
-    first.year_closes_sha256 = yearClosesDigest(evidence);
-  }
+  if (method_change && first) first.method_change = method_change;
   // Only persist a closing balance once the last security trade is created.
   // Every earlier order remains independently reserved on a partial failure.
   const last = [...commands].reverse().find(c => c.cost_basis || c.mixed?.summary.rows.some(r => r.cost_basis));
@@ -317,26 +304,24 @@ const mismatch = "Opening positions or investment ledger differ from the last re
 
 interface RecordedMethod { methods: CostMethod[]; date: string; conflict?: string }
 
-/** A cash fund sold at par: its proceeds left the investment account, so no cost was calculated. */
-const soldAtPar = (h: TradeHistoryRow) => isCashEquivalentTicker(h.ticker) &&
-  h.postings.some(d => d.type === "D" && h.postings.some(c => c.type === "C" && c.amount_cents === d.amount_cents));
-
 /**
  * The company's cost method over all its Lightyear accounts. Trades with a
  * calculated cost_basis decide, the latest day first. Without any, a sale with
  * the broker's cost means FIFO, also when only its journal or USD pool record
- * shows it. An earlier broker sale is superseded. One on the same day or later
+ * shows it. A cash fund sold at par, as its own registered journal says, had no
+ * cost calculated and counts for nothing. An earlier broker sale is superseded. One on the same day or later
  * contradicts weighted average (`conflict`), as do two methods on one day.
  */
 function recordedMethod(history: readonly TradeHistoryRow[], journals: readonly Journal[], pool: readonly UsdPoolRecord[]): RecordedMethod | undefined {
   const known = new Set(history.flatMap(historyRefs));
   const ids = new Set(history.map(h => h.journal_id));
+  const atPar = new Set(journals.filter(j => j.registered === true && !j.is_deleted && j.title?.startsWith("Lightyear Cash-Equivalent Sell: ")).map(j => j.id));
   const undated = "an unknown date"; // sorts after every date
   const calculated: Array<{ method: CostMethod; date: string }> = [];
   const broker: string[] = [];
   for (const h of history) for (const r of h.mixed_summary?.rows ?? [{ ...h, tradeType: h.kind }]) {
     if (r.cost_basis) calculated.push({ method: r.cost_basis.method, date: r.date });
-    else if (r.tradeType === "Sell" && !soldAtPar(h)) broker.push(r.date);
+    else if (r.tradeType === "Sell" && !(h.journal_id && atPar.has(h.journal_id))) broker.push(r.date);
   }
   for (const j of journals) {
     const number = String(j.document_number ?? "").trim();
@@ -402,8 +387,6 @@ export function tradeHistoryHold(
   const duplicates = new Set(review?.duplicates.map(d => d.reference));
   const bound = commands.find(c => c.prior_orders_sha256)?.prior_orders_sha256;
   if (bound && historyDigest(journals, review?.created) !== bound) return transitionHold;
-  const closes = commands.find(c => c.year_closes_sha256)?.year_closes_sha256;
-  if (closes && yearClosesDigest(journals) !== closes) return "The year-end closing entries changed after the financial year was reviewed. Repeat the preview.";
   if (!commands.length && !duplicates.size) return undefined;
   const conflicts = (ref: string, method: TradeClaim["reporting_method"]) =>
     duplicates.has(ref) && (method ?? "efs_fair_value") !== (review?.reporting_method ?? "efs_fair_value");
