@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 118089,
+    "toolsListBytes": 118099,
     "descriptionsBytes": 17132,
-    "inputSchemasBytes": 80309,
+    "inputSchemasBytes": 80319,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9657
@@ -167,6 +167,7 @@
               "SENT",
               "DELETE_FAILED",
               "CONNECTION_SWITCH_INTERRUPTED",
+              "STOPPED",
               "MUTATION_INDETERMINATE",
               "LOG_CLEARED"
             ],

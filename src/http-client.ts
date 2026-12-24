@@ -660,7 +660,7 @@ export class HttpClient {
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 60_000);
-      const writeSettled = trackWrite(method, path);
+      const write = trackWrite(method, path);
 
       try {
         let response: Response;
@@ -684,6 +684,7 @@ export class HttpClient {
             HttpClient.isIdempotentMethod(method) &&
             attempt < MAX_RETRIES
           ) {
+            write.settled();
             if (method === "PUT") retry.uncertainPut ??= HttpClient.formatNetworkError(method, path, error);
             this.assertRequestAllowed(method);
             const delayMs = retryDelayMs(attempt);
@@ -711,6 +712,7 @@ export class HttpClient {
         if (!response.ok) {
           let rateLimitBlocked = false;
           if (response.status === 429) {
+            write.refused();
             // Retrying here is pointless when the server names a longer wait, or
             // when it still refuses after the retries or the waiting time are used up.
             const requested = retryAfterMs(response) ?? 0;
@@ -841,7 +843,7 @@ export class HttpClient {
         return { name, contents: base64 } as T;
       } finally {
         clearTimeout(timeoutId);
-        writeSettled();
+        write.settled();
       }
     }
 

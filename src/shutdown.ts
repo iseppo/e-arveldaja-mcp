@@ -1,10 +1,12 @@
-import { markShuttingDown, runningInvocations } from "./invocation-stop.js";
+import { markShuttingDown, runningInvocations, type InvocationRun } from "./invocation-stop.js";
 
 /** After the client closed the input, a write may take this long before it is recorded as unanswered. */
 const RECORD_AFTER_MS = 1_000;
 /** After a signal the process ends at the latest after this. */
 const SIGNAL_GRACE_MS = 10_000;
 const POLL_MS = 25;
+/** Between attempts to write an entry while another process holds the audit log. */
+const RECORD_RETRY_MS = 1_000;
 /** Lets the last answers leave after the last call settled. */
 const FLUSH_MS = 50;
 
@@ -24,13 +26,21 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
   let clientGone = false;
   let signalDeadline = Infinity;
   let recordAt = Infinity;
-  const recorded = new WeakSet<object>();
+  /** Writes each call had sent when it was last recorded. */
+  const recorded = new WeakMap<InvocationRun, number>();
+  let retryAt = 0;
 
-  const recordUnanswered = () => {
+  /**
+   * Also a call whose writes were all answered: until it ends, its own audit
+   * entry may be missing. A failed entry (log locked) is tried again.
+   */
+  const recordRunning = () => {
+    if (performance.now() < retryAt) return;
     for (const run of runningInvocations()) {
-      if (run.openWrites.size === 0 || recorded.has(run)) continue;
-      recorded.add(run);
-      run.record?.();
+      if (run.writesSent === 0 || recorded.get(run) === run.writesSent) continue;
+      const writes = run.writesSent;
+      if (run.record?.() === false) retryAt = performance.now() + RECORD_RETRY_MS;
+      else recorded.set(run, writes);
     }
   };
   const waiting = () => [...runningInvocations()].some(run =>
@@ -39,7 +49,7 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
 
   const step = () => {
     const now = performance.now();
-    if (now >= recordAt) recordUnanswered();
+    if (now >= recordAt) recordRunning();
     if (now >= signalDeadline) return exit(exitCode!);
     if (waiting()) return void setTimeout(step, POLL_MS);
     setTimeout(() => exit(exitCode!), FLUSH_MS);
@@ -56,16 +66,25 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
   proc.stdin.once("close", () => begin(0, RECORD_AFTER_MS));
   // The client closed the pipe: without a listener the next answer or progress
   // message would end the process in the middle of a write.
-  proc.stdout.on("error", () => { clientGone = true; begin(0, RECORD_AFTER_MS); });
+  proc.stdout.on("error", () => {
+    if (clientGone) return;
+    clientGone = true;
+    // The SDK waits for "drain" after a refused write, which a closed pipe never
+    // sends: a call reporting progress would hang before its next item.
+    proc.stdout.write = () => true;
+    proc.stdout.emit("drain");
+    begin(0, RECORD_AFTER_MS);
+  });
   proc.stderr.on("error", () => undefined);
 
   let signals = 0;
   for (const [signal, code] of Object.entries(SIGNAL_EXIT_CODES)) {
     proc.on(signal, () => {
       signals += 1;
-      recordUnanswered();
+      markShuttingDown();
+      if (signals === 1) signalDeadline = performance.now() + SIGNAL_GRACE_MS;
+      recordRunning();
       if (signals > 1) return exit(code);
-      signalDeadline = performance.now() + SIGNAL_GRACE_MS;
       begin(code, 0);
     });
   }

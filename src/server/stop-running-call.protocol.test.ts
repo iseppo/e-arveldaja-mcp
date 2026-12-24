@@ -14,8 +14,8 @@ const OWN: NamedConfig = {
   config: { apiKeyId: "own-id", apiPublicValue: "own-public", apiPassword: "own-secret", baseUrl: "https://demo-rmp-api.rik.ee/v1" },
 };
 
-/** Six draft journals; `hold` runs before each write (or the first journal read) is answered. */
-function fakeRik(hold: (request: string) => Promise<void> | void) {
+/** Six draft journals; `hold` runs before each request is answered and may return an HTTP error status. */
+function fakeRik(hold: (request: string) => number | void) {
   const registered = new Set<number>();
   const writes: string[] = [];
   const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -23,7 +23,8 @@ function fakeRik(hold: (request: string) => Promise<void> | void) {
     const method = init?.method ?? "GET";
     const ok = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
     if (method !== "GET") writes.push(`${method} ${path}`);
-    await hold(`${method} ${path}`);
+    const failure = hold(`${method} ${path}`);
+    if (failure) return new Response("{}", { status: failure, headers: { "content-type": "application/json" } });
     const register = /^\/journals\/(\d+)\/register$/.exec(path);
     if (register) { registered.add(Number(register[1])); return ok({ code: 200, messages: [] }); }
     const journal = /^\/journals\/(\d+)$/.exec(path);
@@ -32,6 +33,9 @@ function fakeRik(hold: (request: string) => Promise<void> | void) {
       return ok({ id, registered: registered.has(id), is_deleted: false, title: `Synthetic ${id}`, effective_date: "2026-12-01", cl_currencies_id: "EUR",
         postings: [{ accounts_id: 4000, type: "D", amount: 10, is_deleted: false }, { accounts_id: 1020, type: "C", amount: 10, is_deleted: false }] });
     }
+    const transaction = /^\/transactions\/(\d+)$/.exec(path);
+    if (transaction) return ok(method === "DELETE" ? { code: 200, messages: [] } : { id: Number(transaction[1]), status: "PROJECT", is_deleted: false,
+      type: "C", date: "2026-12-01", amount: 10, base_amount: 10, cl_currencies_id: "EUR", accounts_dimensions_id: 1, description: "Synthetic", items: [] });
     if (path === "/accounts") return ok([[1020, "Varad", "Assets"], [4000, "Kulud", "Expenses"]].map(([id, est, eng]) =>
       ({ id, is_deleted: false, is_valid: true, code: String(id), account_type_est: est, account_type_eng: eng, name_est: "x", allows_dimensions: false })));
     if (path === "/invoice_info") return ok({ invoice_company_name: "Synthetic Own OÜ" });
@@ -95,5 +99,34 @@ describe("stopping a running call", () => {
     await client.callTool({ name: "batch_confirm_journals", arguments: args });
     expect(rik.writes).toHaveLength(6);
     expect(stoppedEntries()).toEqual([]);
+  });
+
+  it("deletes no further draft after the call is cancelled", async () => {
+    const abort = new AbortController();
+    const rik = fakeRik(request => { if (request.startsWith("DELETE")) abort.abort("user pressed stop"); });
+    const client = await start();
+    await expect(client.callTool({ name: "batch_delete_transactions", arguments: { ids: [1, 2, 3], reason: "test" } }, undefined, { signal: abort.signal })).rejects.toThrow();
+    await settled();
+    expect(rik.writes).toEqual(["DELETE /transactions/1"]);
+    expect(stoppedEntries()[0]!.details).toMatchObject({ not_started: "2 transactions" });
+  });
+
+  it("does not retry a write the server refused as too frequent once the call is cancelled", async () => {
+    const abort = new AbortController();
+    const rik = fakeRik(request => { if (request.startsWith("PATCH")) { abort.abort("user pressed stop"); return 429; } });
+    const client = await start();
+    await expect(client.callTool({ name: "batch_confirm_journals", arguments: args }, undefined, { signal: abort.signal })).rejects.toThrow();
+    await settled();
+    expect(rik.writes).toHaveLength(1);
+    expect(stoppedEntries()).toEqual([]);
+  });
+
+  it("names a write whose outcome is unknown", async () => {
+    const abort = new AbortController();
+    fakeRik(request => { if (request.startsWith("PATCH")) { abort.abort("user pressed stop"); return 500; } });
+    const client = await start();
+    await expect(client.callTool({ name: "batch_confirm_journals", arguments: args }, undefined, { signal: abort.signal })).rejects.toThrow();
+    await settled();
+    expect(stoppedEntries()[0]!.details).toMatchObject({ writes_without_answer: "PATCH /journals/1/register" });
   });
 });

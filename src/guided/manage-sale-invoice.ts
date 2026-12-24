@@ -19,6 +19,12 @@ import type {
   SaleInvoiceReadResult,
 } from "../sales/invoice-types.js";
 
+/** A recurring run can end without a copy, for example when it was stopped before the first one. */
+function recurringWroteSomething(result: unknown): boolean {
+  const counts = result as { created?: number; confirmed?: number; errors?: number } | undefined;
+  return counts?.created !== 0 || Boolean(counts.confirmed) || Boolean(counts.errors);
+}
+
 // GUIDED-SALES FAÇADE. `manage_sale_invoice` absorbs all 11 granular
 // sale-invoice tools behind read/prepare/execute modes over the typed
 // SaleInvoiceOperations. mode='read' (list/get/document/xml/delivery_options)
@@ -60,7 +66,7 @@ export interface ManageSaleInvoiceExecutePayload {
   /** update / confirm: present only when the payment reference changed. */
   bank_ref_number_changed?: SaleInvoiceBankRefChange;
   warnings?: string[];
-  mutation_occurred: true;
+  mutation_occurred: boolean;
 }
 
 /**
@@ -230,7 +236,7 @@ export function registerManageSaleInvoiceTool(
         ...(value.vatCheck !== undefined ? { vat_check: value.vatCheck } : {}),
         ...(value.bankRefNumberChanged !== undefined ? { bank_ref_number_changed: value.bankRefNumberChanged } : {}),
         ...(value.warnings !== undefined ? { warnings: [...value.warnings] } : {}),
-        mutation_occurred: true,
+        mutation_occurred: action !== "recurring" || recurringWroteSomething(value.result),
       };
       return textResult({ ...executed });
     },

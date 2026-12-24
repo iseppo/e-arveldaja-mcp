@@ -1,3 +1,4 @@
+import { stopBeforeNextItem } from "../../invocation-stop.js";
 import { CONFIRM_TRANSACTION_LANE_B_GAP_DAYS } from "../../ledger-evidence/windows.js";
 import type { RuntimeSafetyContext } from "../../runtime-safety-context.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -1332,6 +1333,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       }> = [];
       let stoppedEarly: RateLimitBatchStop | undefined;
       for (const [index, id] of unique.entries()) {
+        if (stopBeforeNextItem(unique.length - index, "transactions")) break;
         const { cause, ...result } = { cause: undefined, ...await deleteDraft(id, reason) };
         results.push(result.status === "deleted" ? { id, status: "deleted", audit_warning: result.audit_warning }
           : result.status === "held_salary_payment"

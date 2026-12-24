@@ -111,8 +111,8 @@ let auditLogLockOptions: LockOptions = {};
 export function setAuditLogLockOptionsForTesting(options?: LockOptions): void {
   auditLogLockOptions = options ?? {};
 }
-function withAuditLogLock<T>(fn: () => T): T {
-  return withOwnedFileLockSync(AUDIT_LOG_LOCK, fn, auditLogLockOptions);
+function withAuditLogLock<T>(fn: () => T, timeoutMs?: number): T {
+  return withOwnedFileLockSync(AUDIT_LOG_LOCK, fn, timeoutMs === undefined ? auditLogLockOptions : { ...auditLogLockOptions, timeoutMs });
 }
 
 // Test seam: lets a test model an append landing on the source file while a
@@ -831,7 +831,7 @@ function truncateToBytes(s: string, maxBytes: number): string {
 
 export function logAudit(
   entry: Omit<AuditEntry, "timestamp">,
-  opts?: { connectionName?: string },
+  opts?: { connectionName?: string; lockTimeoutMs?: number },
 ): boolean {
   const full: AuditEntry = { ...entry, timestamp: new Date().toISOString() };
   try {
@@ -870,7 +870,7 @@ export function logAudit(
         ? getLogFilePathForConnection(opts.connectionName)
         : getLogFilePath();
       appendPrivateTextFile(filePath, md);
-    });
+    }, opts?.lockTimeoutMs);
     return true;
   } catch (error) {
     // Audit logging must not crash the server, but a lost audit record must

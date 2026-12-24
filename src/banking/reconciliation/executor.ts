@@ -961,6 +961,7 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
     commands.push({
       id: reconInvoiceConfirmCommandId(descriptor.transactionId),
       category: RECON_CONFIRM_INVOICE_CATEGORY,
+      ...(descriptor.needsClientUpdate ? { continues_previous: true } : {}),
       prepare: async () => {
         api.transactions.invalidateListCache(); // uncached: gates the mutation below
         const fresh = await api.transactions.get(descriptor.transactionId);
@@ -2955,6 +2956,7 @@ export async function executeInterAccount(
     commands.push({
       id: reconTransferConfirmCommandId(action.confirmedTxId),
       category: RECON_CONFIRM_TRANSFER_CATEGORY,
+      ...(needsClientUpdate ? { continues_previous: true } : {}),
       prepare: async () => {
         api.transactions.invalidateListCache(); // uncached: gates the mutation below
         const fresh = await api.transactions.get(action.confirmedTxId);
@@ -3007,6 +3009,7 @@ export async function executeInterAccount(
       commands.push({
         id: reconDeleteDuplicateCommandId(deleteTxId),
         category: RECON_DELETE_DUPLICATE_CATEGORY,
+        continues_previous: true,
         prepare: async () => {
           api.transactions.invalidateListCache(); // uncached: gates the mutation below
           let fresh = await api.transactions.get(deleteTxId);

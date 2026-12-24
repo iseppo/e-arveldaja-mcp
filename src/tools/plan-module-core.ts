@@ -64,6 +64,8 @@ export interface PlanExecutionCommandSpec {
   readonly id: string;
   readonly category: string;
   readonly known_object_limit?: number;
+  /** Completes the command before it: a stopped call still runs it. */
+  readonly continues_previous?: boolean;
   readonly prepare: () => Promise<PrepareCommandResult>;
   readonly mutate: () => Promise<MutateCommandResult>;
 }
@@ -84,6 +86,7 @@ export async function executePlanCommandSpecs(
       id: command.id,
       category: command.category,
       ...(command.known_object_limit !== undefined ? { known_object_limit: command.known_object_limit } : {}),
+      ...(command.continues_previous ? { continues_previous: true } : {}),
     })),
     prepare: (_command, index) => commands[index]!.prepare(),
     mutate: (_command, index) => commands[index]!.mutate(),

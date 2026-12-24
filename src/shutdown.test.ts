@@ -9,13 +9,13 @@ function fakeProcess() {
 
 /** A call with one write that stays unanswered until `answer` is called. */
 function callWithOpenWrite() {
-  const record = vi.fn();
+  const record = vi.fn(() => true);
   let answer!: () => void;
   const done = runInvocation({ toolName: "create_client", mayWrite: true }, async run => {
     run.record = record;
-    const settle = trackWrite("POST", "/clients");
+    const write = trackWrite("POST", "/clients");
     await new Promise<void>(resolve => { answer = resolve; });
-    settle();
+    write.settled();
     return stopBeforeNextItem(2, "clients");
   });
   return { record, done, answer: () => answer() };
@@ -97,5 +97,44 @@ describe("shutdown", () => {
     expect(exit).toHaveBeenCalledWith(0);
     finish();
     await read;
+  });
+
+  it("records a call whose write was answered but which has not ended", async () => {
+    const record = vi.fn(() => true);
+    let finish!: () => void;
+    const call = runInvocation({ toolName: "create_client", mayWrite: true }, async run => {
+      run.record = record;
+      trackWrite("POST", "/clients").settled();
+      await new Promise<void>(resolve => { finish = resolve; });
+      trackWrite("PATCH", "/clients/1").settled();
+      await new Promise<void>(resolve => { finish = resolve; });
+    });
+    proc.stdin.emit("end");
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(record).toHaveBeenCalledTimes(1);
+    finish();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(record).toHaveBeenCalledTimes(2);
+    finish();
+    await call;
+  });
+
+  it("tries again when the audit log was locked", async () => {
+    const call = callWithOpenWrite();
+    call.record.mockReturnValueOnce(false);
+    proc.emit("SIGTERM");
+    expect(call.record).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(call.record).toHaveBeenCalledTimes(2);
+    call.answer();
+    await call.done;
+  });
+
+  it("releases a writer that waits for a closed output pipe", () => {
+    const drained = vi.fn();
+    proc.stdout.once("drain", drained);
+    proc.stdout.emit("error", new Error("write EPIPE"));
+    expect(drained).toHaveBeenCalledOnce();
+    expect((proc.stdout as unknown as { write: (text: string) => boolean }).write("x")).toBe(true);
   });
 });

@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 47627,
+    "toolsListBytes": 47637,
     "descriptionsBytes": 5224,
-    "inputSchemasBytes": 37533,
+    "inputSchemasBytes": 37543,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -118,6 +118,7 @@
               "SENT",
               "DELETE_FAILED",
               "CONNECTION_SWITCH_INTERRUPTED",
+              "STOPPED",
               "MUTATION_INDETERMINATE",
               "LOG_CLEARED"
             ],

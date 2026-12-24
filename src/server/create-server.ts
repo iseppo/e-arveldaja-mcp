@@ -626,27 +626,30 @@ export async function createMcpServer(
     }) as unknown as T;
   }
 
-  /** What a stopped call wrote and left undone, for the owner to find in the audit log. */
-  function recordStoppedCall(run: InvocationRun, snapshot: ConnectionSnapshot): void {
+  /** What a stopped call wrote and left undone, for the owner to find in the audit log. False: not recorded. */
+  function recordStoppedCall(run: InvocationRun, snapshot: ConnectionSnapshot): boolean {
     const connectionName = connectionNames[snapshot.index];
-    const unanswered = [...run.openWrites].map(write => `${write.method} ${write.path}`);
-    logAudit({
+    const cause = stopCauseOf(run);
+    const name = (write: { method: string; path: string }) => `${write.method} ${write.path}`;
+    const uncertain = [...run.uncertainWrites, ...run.openWrites].map(name);
+    return logAudit({
       tool: run.toolName,
       action: "STOPPED",
       entity_type: "tool_execution",
-      summary: `"${run.toolName}" was stopped because ${stopCauseOf(run) === "cancelled" ? "the call was cancelled" : "the server was closing"}. ` +
-        (unanswered.length > 0
-          ? "e-arveldaja had not answered the last write yet, so it may or may not have been applied."
-          : "The item in progress was finished."),
+      summary: `"${run.toolName}" was stopped because ${cause === "cancelled" ? "the call was cancelled" : "the server was closing"}. ` +
+        (uncertain.length > 0
+          ? "It is not known whether e-arveldaja applied every write."
+          : "e-arveldaja answered every write that was sent."),
       details: {
         writes_sent: run.writesSent,
-        ...(unanswered.length > 0 ? { writes_without_answer: unanswered.join("; ") } : {}),
+        ...(uncertain.length > 0 ? { writes_without_answer: uncertain.join("; ") } : {}),
+        ...(run.lastWrite ? { last_write: name(run.lastWrite) } : {}),
         ...(run.notStarted.length > 0 ? { not_started: run.notStarted.join("; ") } : {}),
-        next_action: unanswered.length > 0
+        next_action: uncertain.length > 0
           ? "Check in e-arveldaja whether the unanswered write was applied before repeating anything."
-          : "The entries above show what was written. Make a new preview for the rest.",
+          : "Check the last write in e-arveldaja if no entry above describes it. Make a new preview for the rest.",
       },
-    }, connectionName ? { connectionName } : undefined);
+    }, { ...(connectionName ? { connectionName } : {}), ...(cause === "shutdown" ? { lockTimeoutMs: 300 } : {}) });
   }
 
   function companySwitchPayload({ fromIndex, toIndex }: { fromIndex: number; toIndex: number }) {

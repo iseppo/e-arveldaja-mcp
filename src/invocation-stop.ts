@@ -26,10 +26,14 @@ export interface InvocationRun {
   writesSent: number;
   /** Sent, but not answered yet. */
   readonly openWrites: Set<OpenWrite>;
+  /** The latest write sent, answered or not. */
+  lastWrite?: OpenWrite;
+  /** Writes whose outcome is unknown: no answer, or one that proves nothing. */
+  readonly uncertainWrites: OpenWrite[];
   /** What the stop left undone, in plain words ("3 journals"). */
   readonly notStarted: string[];
   /** Records the current state in the audit log. Set by the tool wrapper. */
-  record?: () => void;
+  record?: () => boolean;
 }
 
 /** Thrown by the request guard before anything is sent: a definite non-write. */
@@ -66,7 +70,7 @@ export async function runInvocation<T>(
   call: Pick<InvocationRun, "toolName" | "mayWrite" | "signal">,
   fn: (run: InvocationRun) => Promise<T>,
 ): Promise<T> {
-  const run: InvocationRun = { ...call, writesSent: 0, openWrites: new Set(), notStarted: [] };
+  const run: InvocationRun = { ...call, writesSent: 0, openWrites: new Set(), uncertainWrites: [], notStarted: [] };
   activeRuns.add(run);
   try {
     return await storage.run(run, () => fn(run));
@@ -83,14 +87,56 @@ export function assertInvocationMayWrite(method: string): void {
   if (cause && run!.writesSent === 0) throw new InvocationStoppedError(cause);
 }
 
-/** Called right before a write leaves; the returned function is called when it is answered or given up. */
-export function trackWrite(method: string, path: string): () => void {
+/**
+ * Called right before a write leaves. `settled`: it was answered or given up.
+ * `refused`: the server turned it away unprocessed (HTTP 429), so it does not
+ * count as a write and its retry may still be stopped.
+ */
+export function trackWrite(method: string, path: string): { settled: () => void; refused: () => void } {
   const run = storage.getStore();
-  if (!run || method === "GET") return () => undefined;
+  if (!run || method === "GET") return { settled: () => undefined, refused: () => undefined };
   const open: OpenWrite = { method, path };
   run.writesSent += 1;
   run.openWrites.add(open);
-  return () => { run.openWrites.delete(open); };
+  const previous = run.lastWrite;
+  run.lastWrite = open;
+  const settled = () => { run.openWrites.delete(open); };
+  return {
+    settled,
+    refused: () => {
+      settled();
+      run.writesSent -= 1;
+      if (run.lastWrite === open) run.lastWrite = previous;
+    },
+  };
+}
+
+/** The write adapter could not prove whether this write was applied. */
+export function noteUncertainWrite(method: string, path: string): void {
+  storage.getStore()?.uncertainWrites.push({ method, path });
+}
+
+/**
+ * Asked right before a change to a local store (audit log, USD pool) that
+ * follows reads. True: the call was stopped before it wrote anything.
+ */
+export function stoppedBeforeLocalWrite(): boolean {
+  const run = storage.getStore();
+  return stopCauseOf(run) !== undefined && run!.writesSent === 0;
+}
+
+/** A finished change to a local store counts as a write of the call. */
+export function noteLocalWrite(store: string): void {
+  const run = storage.getStore();
+  if (!run) return;
+  run.writesSent += 1;
+  run.lastWrite = { method: "local", path: store };
+}
+
+/** A stopped call that ended early for another reason: name what it left undone too. */
+export function noteNotStarted(count: number, what: string): void {
+  const run = storage.getStore();
+  if (count > 0 && stopCauseOf(run)) run!.notStarted.push(`${count} ${what}`);
 }
 
 /**
@@ -100,6 +146,6 @@ export function trackWrite(method: string, path: string): () => void {
 export function stopBeforeNextItem(remaining: number, what: string): boolean {
   const run = storage.getStore();
   if (!stopCauseOf(run)) return false;
-  if (remaining > 0) run!.notStarted.push(`${remaining} ${what}`);
+  noteNotStarted(remaining, what);
   return true;
 }
