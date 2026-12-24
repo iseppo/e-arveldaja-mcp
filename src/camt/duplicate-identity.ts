@@ -274,10 +274,18 @@ function hardCutCamtDescription(text: string, budget: number): string {
 // The state treasury starts its payment text with "RKID:<20 digits>", its own payment id; the paying body, the
 // invoice number and the invoice date follow and are lost when the text is cut from the end.
 const STATE_TREASURY_TOKEN_RE = /^RKID:\s*\d{20}(?!\d)\s*/i;
+/** What stays of the token while there is room: it still shows that the treasury wrote the text. */
+const STATE_TREASURY_MARK = "RKID ";
 
 /** The statement text without a leading RKID token, or undefined when it has none (or nothing else). */
 export function withoutStateTreasuryToken(text: string | undefined): string | undefined {
   return text !== undefined && STATE_TREASURY_TOKEN_RE.test(text) ? text.replace(STATE_TREASURY_TOKEN_RE, "") || undefined : undefined;
+}
+
+/** The shortened forms a state treasury text may be stored in: without the digits, or without the whole token. */
+export function shortenedStateTreasuryTexts(text: string | undefined): string[] {
+  const rest = withoutStateTreasuryToken(text);
+  return rest === undefined ? [] : [STATE_TREASURY_MARK + rest, rest];
 }
 
 /**
@@ -286,10 +294,12 @@ export function withoutStateTreasuryToken(text: string | undefined): string | un
  * first, then the `\`-separated address segments from the end — never the
  * merchant segment right after the timestamp. Then trailing ` | ` segments go.
  * Only what is still too long is cut to the budget. A state treasury text
- * gives up its leading RKID token before anything else.
+ * gives up the digits of its leading RKID token before anything else, then
+ * the token.
  */
 export function trimCamtDescriptionToBudget(text: string, budget: number): string {
-  return text.length <= budget ? text : trimKeepingTreasuryToken(withoutStateTreasuryToken(text) ?? text, budget);
+  return [text, ...shortenedStateTreasuryTexts(text)].find((form) => form.length <= budget)
+    ?? trimKeepingTreasuryToken(withoutStateTreasuryToken(text) ?? text, budget);
 }
 
 /** The same trim as releases up to 0.61.0 did it, the RKID token kept. */

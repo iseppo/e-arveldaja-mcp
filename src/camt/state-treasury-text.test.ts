@@ -7,8 +7,9 @@ import {
 } from "./duplicate-identity.js";
 import { findCrossSourceMatches } from "./day-reconciliation.js";
 import { computeCamtImportProjection } from "./projection.js";
+import { computeExactMatchProjection } from "../banking/reconciliation/duplicate-policy.js";
 import type { CamtParseResult, ParsedCamtEntry, Transaction } from "./types.js";
-import type { BankAccount } from "../types/api.js";
+import type { BankAccount, SaleInvoice } from "../types/api.js";
 
 // The state treasury's payment text: a 20-digit RKID token, the paying body, the invoice number and its date. Synthetic digits and names.
 const DIM = 77;
@@ -39,16 +40,16 @@ const project = (entries: ParsedCamtEntry[], ledger: Transaction[]) => computeCa
 });
 const text = (description: string | undefined) => stripCamtDescriptionMetadata(description);
 
-describe("a state treasury text that does not fit gives up its RKID token first", () => {
+describe("a state treasury text that does not fit gives up its RKID digits first", () => {
   it("keeps the invoice number, the date and a verifiable marker with the IBAN", async () => {
     const e = entry();
     const rendering = renderCamtDescriptionDetailed(e.description, e);
-    expect(text(rendering.description)).toBe(REST);
-    expect(rendering.truncated).toEqual({ stored_length: REST.length, full_length: TOKEN.length + REST.length });
+    expect(text(rendering.description)).toBe(`RKID ${REST}`);
+    expect(rendering.truncated).toEqual({ stored_length: REST.length + 5, full_length: TOKEN.length + REST.length });
     expect(isTrustedCamtDescriptionMetadata(stored(e, rendering.description))).toBe(true);
     // The import may leave out a proven outside IBAN to save text; here it is what proves the treasury.
     const [created] = (await project([e], [])).descriptors;
-    expect(text(created!.payload.description as string)).toBe(REST);
+    expect(text(created!.payload.description as string)).toBe(`RKID ${REST}`);
     expect(extractCamtDescriptionMetadata(created!.payload.description as string).bank_account_no).toBe(TREASURY_IBAN);
   });
 
@@ -62,6 +63,8 @@ describe("a state treasury text that does not fit gives up its RKID token first"
   });
 
   it("still cuts what is too long without the token", () => {
+    expect(trimCamtDescriptionToBudget(TOKEN + REST, REST.length + 5)).toBe(`RKID ${REST}`);
+    expect(trimCamtDescriptionToBudget(TOKEN + REST, REST.length + 4)).toBe(REST);
     expect(trimCamtDescriptionToBudget(TOKEN + REST, 25)).toBe(REST.slice(0, 25).trimEnd());
     expect(trimCamtDescriptionToBudget(`${TOKEN}${REST} | lisa`, 40)).toBe(REST);
   });
@@ -114,13 +117,43 @@ describe("a state treasury row of the other source", () => {
     expect(outcome([second], [row])).toEqual(["possible_duplicate"]);
   });
 
-  it("agrees by its text without the token, and never proves a payment whose own text lacks it", () => {
-    const row = { ...stored(entry(nameless), REST), description: `${REST}\n[source_direction=CRDT]` };
+  it.each([REST, `RKID ${REST}`])("agrees by its text without the token, and never proves a payment whose own text lacks it (%s)", (shortened) => {
+    const row = { ...stored(entry(nameless), shortened), description: `${shortened}\n[source_direction=CRDT]` };
     const withToken = lhv(nameless);
     const result = findCrossSourceMatches({ entries: [withToken], ledger: [row], dimension: DIM, consumed: new Set(), closingDate: "2026-12-31" });
     expect(result.ambiguous.get(withToken)).toMatchObject({ kind: "possible_duplicate", identity_agreed: true });
     const plain = lhv({ ...nameless, description: REST, bank_reference: "0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0E" });
     expect(outcome([withToken, plain], [row])).not.toContain("match");
-    expect(outcome([withToken, plain], [row])).not.toContain("create");
+    // The row stored without any trace of the token could be either payment; "RKID …" is only the first one's text.
+    expect(outcome([withToken, plain], [row])).toEqual(shortened === REST ? ["possible_duplicate", "possible_duplicate"] : ["possible_duplicate", "create"]);
+  });
+});
+
+// Review 2026-12-24: from the statement to the match, with 1024 and 1024/2 open for the same amount.
+describe("an imported state treasury receipt is matched only by its whole invoice number and date", () => {
+  const sale = (id: number, number: string): SaleInvoice => ({
+    id, number, clients_id: 801, client_name: "Näidisamet", gross_price: 610, base_gross_price: 610, payment_status: "NOT_PAID", status: "CONFIRMED",
+    cl_currencies_id: "EUR", sale_invoice_type: "INVOICE", create_date: "2026-03-02",
+  } as SaleInvoice);
+  const sales = [sale(501, "1024"), sale(502, "1024/2")];
+  const matched = async (source: "camt" | "lhv", description: string) => {
+    const e = (source === "lhv" ? lhv : entry)({ amount: 610, currency: "EUR", date: "2026-03-10", description });
+    const [created] = (await project([e], [])).descriptors;
+    const row = { ...created!.payload, id: 1, status: "PROJECT", is_deleted: false, bank_ref_number: null, bank_account_no: null } as unknown as Transaction;
+    const projection = computeExactMatchProjection([row], sales, [], 90, [], sales, undefined, new Set());
+    return projection.confirms[0]?.invoiceId ?? projection.skipped[0]?.reason;
+  };
+
+  it.each([
+    ["lhv", "TERVISEAMET ARVE 1024 2 02.03.2026"], ["lhv", "KAITSEMINISTEERIUM ARVE 1024 2 02.03.2026"], ["lhv", "NÄIDIS- JA TEADUSMINIST ARVE 1024 2 02.03.2026"],
+    ["camt", "NÄIDIS- JA KOMMUNIKATSIOONIMINISTEERIUM ARVE 1024 2 02.03.2026"], ["camt", "NÄIDIS- JA KOMMUNIKATSIOONIMINISTRI AMET ARVE 1024 2 02.03.2026"],
+  ] as const)("%s, cut before the date is complete: %s", async (source, body) => {
+    expect(await matched(source, TOKEN + body)).toMatch(/^state_treasury_review: /);
+  });
+
+  it("confirms the longer number when the whole text is kept", async () => {
+    expect(await matched("camt", `${TOKEN}TERVISEAMET ARVE 1024 2 02.03.2026`)).toBe(502);
+    expect(await matched("camt", `${TOKEN}NÄIDISMIN 1024 2 02.03.2026`)).toBe(502);
+    expect(await matched("lhv", `${TOKEN}AMET ARVE 1024 2 02.03.2026`)).toBe(502);
   });
 });

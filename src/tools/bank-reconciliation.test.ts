@@ -1304,7 +1304,7 @@ describe("bank_reconciliation plan binding", () => {
     const setup = () => {
       let tx: Transaction = { id: 1, status: "PROJECT", is_deleted: false, type: "D", amount: 610, date: "2026-03-10", clients_id: 700, cl_currencies_id: "EUR",
         accounts_dimensions_id: 9, bank_account_name: "RAHANDUSMINISTEERIUM", description: "RKID:12345678901234567890 NÄIDISMIN 2026 15 02.03.2026" };
-      const invoice = { id: 501, status: "CONFIRMED", payment_status: "NOT_PAID", number: "2026_15", clients_id: 801, client_name: "Näidisamet", gross_price: 610, cl_currencies_id: "EUR" };
+      const invoice = { id: 501, status: "CONFIRMED", payment_status: "NOT_PAID", number: "2026_15", create_date: "2026-03-02", clients_id: 801, client_name: "Näidisamet", gross_price: 610, cl_currencies_id: "EUR" };
       const { handler, api } = setupAutoConfirmTool({ transactions: [tx], sales: [invoice] });
       api.clients.listAllCached = vi.fn().mockResolvedValue([{ id: 700, code: "70000272", name: "Rahandusministeerium" }, { id: 801, code: "70009999", name: "Näidisamet" }]);
       // The confirm itself runs for real against an offline HTTP client.

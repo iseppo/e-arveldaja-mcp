@@ -872,6 +872,14 @@ export const CONSTANT_BOUNDARIES = {
     scope: "a length cap on one stored reference; one entry against one booked row",
     harness: "scenario/threshold-probes-references.test.ts",
   },
+  state_treasury_cut_text: {
+    module: "banking/reconciliation/state-treasury-match.ts", constant: "CUT_LENGTH", value: 149, unit: "characters", inputStep: 1,
+    site: "(tx.description?.length ?? 0) >= CUT_LENGTH",
+    decision: "exact matching: a state treasury payment whose stored description (marker included) is shorter than 149 characters is whole, so the invoice number in it is complete; from 149 characters a text without a complete date may have been cut inside the number and is held (readStateTreasuryPayment)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a length cap on one stored description (positive lengths only); one payment against the one invoice its text names",
+    harness: "scenario/threshold-probes-references.test.ts",
+  },
   lhv_reference_completeness_proof: {
     module: "camt/duplicate-identity.ts", constant: "REF_NUMBER_MAX_LENGTH", definedIn: "ref-number.ts", value: 20, unit: "characters",
     site: "ref.value?.length === REF_NUMBER_MAX_LENGTH",

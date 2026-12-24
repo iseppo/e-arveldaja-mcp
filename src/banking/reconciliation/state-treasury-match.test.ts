@@ -27,13 +27,13 @@ const outgoing = (overrides: Partial<Transaction> = {}) => row({ description: "A
 function sale(overrides: Partial<SaleInvoice> = {}): SaleInvoice {
   return {
     id: 501, number: "2026_15", clients_id: BODY, client_name: "Näidisamet", gross_price: 610, base_gross_price: 610,
-    payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR", sale_invoice_type: "INVOICE", ...overrides,
+    payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR", sale_invoice_type: "INVOICE", create_date: "2026-03-02", ...overrides,
   } as SaleInvoice;
 }
 function purchase(overrides: Partial<PurchaseInvoice> = {}): PurchaseInvoice {
   return {
     id: 601, number: "90400222", clients_id: BODY, client_name: "Näidisamet", gross_price: 610, base_gross_price: 610,
-    payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR", bank_account_no: "EE471000001020145685", ...overrides,
+    payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR", bank_account_no: "EE471000001020145685", create_date: "2026-03-02", ...overrides,
   } as PurchaseInvoice;
 }
 function project(txs: Transaction[], sales: SaleInvoice[], purchases: PurchaseInvoice[] = [], opts: { threshold?: number; ids?: ReadonlySet<number> } = {}) {
@@ -70,11 +70,21 @@ describe("a state treasury payment naming one invoice", () => {
   it.each([
     ["with a label", `${RKID} NÄIDISKANTSEL ARVE 2026 15 02.03.2026`],
     ["with its own separator", `${RKID} NÄIDISMIN 2026_15 02.03.2026`],
-    ["without the RKID token", "NÄIDISMIN 2026 15 02.03.2026"],
+    ["when the import kept only the word RKID", "RKID NÄIDISMIN 2026 15 02.03.2026"],
+    ["with a label and no RKID", "NÄIDISMIN ARVE 2026 15 02.03.2026"],
     ["with words after the date", `${RKID} NÄIDISMIN 2026 15 02.03.2026 koolitus`],
-    ["with a plain label and no date", "Arve number: 2026_15"],
+    ["with a plain label", "Arve number: 2026_15, 02.03.2026"],
   ])("reads the number %s", (_name, description) => {
     expect(project([row({ description })], [sale()]).confirms).toHaveLength(1);
+  });
+
+  it("reads 1024/2 as the longer number while 1024 is open for the same amount", () => {
+    const both = [sale({ number: "1024" }), sale({ id: 502, number: "1024/2" })];
+    expect(project([row({ description: `${RKID} NÄIDISMIN ARVE 1024 2 02.03.2026` })], both).confirms).toEqual([expect.objectContaining({ invoiceId: 502 })]);
+  });
+
+  it.each([["with a date", "Arve nr. 90400222, 02.03.2026"], ["by a bare document number", "90400222"]])("confirms an outgoing payment %s", (_name, description) => {
+    expect(project([outgoing({ description })], [], [purchase()]).confirms).toHaveLength(1);
   });
 
   it("confirms an outgoing payment whatever account and reference the invoice carries", () => {
@@ -150,6 +160,53 @@ describe("a state treasury payment kept in review", () => {
     ["the bank reference identifies another unpaid invoice", [row({ ref_number: "77" })], [sale(), sale({ id: 502, number: "2026_16", bank_ref_number: "77", gross_price: 5 })], /reference.*#502/],
   ] as const)("when %s", (_name, txs, sales, reason) => {
     expectHeld(project([...txs], [...sales]), reason);
+  });
+
+  // Review 2026-12-24, 1: the whole number, never the part of it that happens to be another invoice.
+  it.each([
+    ["a second number part follows", "Arve 1024 2, 02.03.2026"],
+    ["a second number part follows without a date", "Arve 1024 2"],
+    ["a contract number follows", "Arve nr 1024 2 02.03.2026 leping 7"],
+    ["the number goes on after a dash", "Arve 1024-A 02.03.2026"],
+    ["the number starts before it", "Arve KO-1024 02.03.2026"],
+    ["the date is cut", "NÄIDISAMET ARVE 1024 2 02.03."],
+    ["the date is cut in the year", "NÄIDISAMET ARVE 1024 02.03.20"],
+    ["the text is a list", "Arve 1024, 1025, 02.03.2026"],
+  ])("when %s", (_name, description) => {
+    expectHeld(project([row({ description })], [sale({ number: "1024" })]), /./);
+    expectHeld(project([outgoing({ description })], [], [purchase({ number: "1024" })]), /./);
+  });
+
+  it("when a longer invoice number also fits, open or not", () => {
+    for (const other of [{ number: "MA-15" }, { number: "MA15", payment_status: "PAID" }, { number: "MA 15", status: "PROJECT" }] as Array<Partial<SaleInvoice>>) {
+      expectHeld(project([row({ description: `${RKID} MA 15 02.03.2026` })], [sale({ number: "15" }), sale({ id: 502, ...other })]), /fits several invoices/);
+    }
+    expect(project([row({ description: "Arve 2026 15 02.03.2026" })], [sale({ number: "2026" }), sale({ id: 502 })]).confirms).toEqual([expect.objectContaining({ invoiceId: 502 })]);
+    expectHeld(project([row({ description: "Arve 2026 15 02.03.2026" })], [sale({ number: "202615" })]), /written differently/);
+  });
+
+  // Review 2026-12-24, 2: a receipt needs the treasury's own text form or a label, and the invoice's own date.
+  it("when an incoming text gives no date, another date, or neither RKID nor a label", () => {
+    expectHeld(project([row({ description: "Arve number: 2026_15" })], [sale()]), /no complete invoice date.*02\.03\.2026/);
+    expectHeld(project([row({ description: `${RKID} NÄIDISMIN 2026 15 02.03.2024` })], [sale()]), /02\.03\.2024.*02\.03\.2026/);
+    expectHeld(project([row({ description: `${RKID} NÄIDISMIN 2026 15 02.03.2026 05.03.2026` })], [sale()]), /05\.03\.2026/);
+    expectHeld(project([row({ description: "Ruumi rent saal 2 02.03.2026" })], [sale({ number: "2" })]), /neither/);
+    expectHeld(project([row()], [sale({ create_date: undefined })]), /no date/);
+  });
+
+  it("when an outgoing text gives another date than the invoice", () => {
+    expectHeld(project([outgoing({ description: "Arve nr. 90400222, 02.03.2024" })], [], [purchase()]), /02\.03\.2024.*02\.03\.2026/);
+  });
+
+  // Review 2026-12-24, 3.
+  it("when the text names only an order number from the invoice's notes", () => {
+    const ordered = purchase({ number: "MA-2026-0088", notes: "Ostukorvi/tellimuse nr: 4500012345" });
+    for (const description of ["MA-2026-0099 tellimus 4500012345", "4500012345"]) {
+      const projection = project([outgoing({ description })], [], [ordered]);
+      expect(projection.confirms).toEqual([]);
+      // Offered for review like any other payer's payment.
+      expect(projection.thirdPartyPayerReviews).toEqual([expect.objectContaining({ transaction_id: 1, invoice_id: 601 })]);
+    }
   });
 
   it("never reads a short number inside the RKID digits, the date or a longer number", () => {

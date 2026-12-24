@@ -317,13 +317,13 @@ function ruleCandidate(
  * the treasury has an unpaid invoice of its own for the same amount: that one is matched like any other client's.
  */
 function stateTreasuryReading(
-  tx: Transaction, namedNumbers: ReadonlySet<string>, sales: readonly SaleInvoice[], purchases: readonly PurchaseInvoice[],
+  tx: Transaction, sales: readonly SaleInvoice[], purchases: readonly PurchaseInvoice[],
   pending: readonly Transaction[], consumedInvoiceKeys: ReadonlySet<string>,
 ): StateTreasuryReading {
   const isOwnUnpaid = (inv: SaleInvoice | PurchaseInvoice) => tx.clients_id != null && inv.clients_id === tx.clients_id
     && !isInvalidatedPurchaseInvoice(inv) && inv.payment_status !== "PAID" && sameAmountToTheCent(tx.amount, inv.gross_price ?? Number.NaN);
   const blocks = !(sales.some(isOwnUnpaid) || purchases.some(isOwnUnpaid));
-  const reading = readStateTreasuryPayment(tx, namedNumbers, sales, purchases, pending);
+  const reading = readStateTreasuryPayment(tx, sales, purchases, pending);
   if (reading.kind === "hold") return { ...reading, blocks: reading.blocks && blocks };
   const { type, inv, number } = reading;
   const hold = (reason: string): StateTreasuryReading => ({ kind: "hold", blocks, reason: `the payment text names ${invoiceLabel(type, inv.id!, number)}, but ${reason}` });
@@ -483,7 +483,7 @@ export function computeExactMatchProjection(
       { sale: eligibility.allowSaleInvoices, purchase: eligibility.allowPurchaseInvoices }, consumedInvoiceKeys);
     // The state treasury pays and is paid for other state bodies: its payment settles the one invoice its text names.
     const treasury = documentRuleApplies && isStateTreasuryPayment(tx, treasuryClientIds)
-      ? stateTreasuryReading(tx, namedNumbers, referenceSales, referencePurchases, unconfirmed, consumedInvoiceKeys) : undefined;
+      ? stateTreasuryReading(tx, referenceSales, referencePurchases, unconfirmed, consumedInvoiceKeys) : undefined;
     const treasuryHold = treasury?.kind === "hold"
       ? { transaction_id: tx.id, reason: `${STATE_TREASURY_REVIEW}: this is a payment of the state treasury (Rahandusministeerium), but ${treasury.reason}. Nothing is confirmed automatically.` }
       : undefined;

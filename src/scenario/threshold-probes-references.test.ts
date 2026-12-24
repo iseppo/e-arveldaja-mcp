@@ -17,6 +17,7 @@ type DayReconciliation = typeof import("../camt/day-reconciliation.js");
 type DuplicateIdentity = typeof import("../camt/duplicate-identity.js");
 type CompanyVatStatus = typeof import("../company-vat-status.js");
 type EmtaKmkr = typeof import("../emta-kmkr.js");
+type TreasuryMatch = typeof import("../banking/reconciliation/state-treasury-match.js");
 
 // Astra EV3 S8 I2 / I3 (2026-12-16): constants the inventory exempted as a "size" or a "time" that
 // decide bookings. REF_NUMBER_MAX_LENGTH is the storage cap of a bank reference and, at every other
@@ -68,6 +69,20 @@ describe("EV3 I2 the bank reference cap", () => {
     // `>` instead of `>=`: a 20-character reference with no weave is trusted, though it may have been cut.
     const flipped = await loadMutant<Matcher>("banking/reconciliation/inter-account-matcher.ts", site, "ref.length > REF_NUMBER_MAX_LENGTH");
     expect(instructionId(flipped, 20, false)).toEqual({ id: "68" });
+  });
+
+  it("state_treasury_cut_text: a 148-character description names its invoice, one of 149 or 150 characters may be cut and is held", async () => {
+    const invoice = { id: 601, number: "90400222", clients_id: 801, gross_price: 610, status: "CONFIRMED", payment_status: "NOT_PAID", cl_currencies_id: "EUR", create_date: "2026-03-02" };
+    const decide = (module: TreasuryMatch, length: number) => {
+      const rest = "Arve nr. 90400222\n[source_direction=DBIT]";
+      const row = { id: 1, status: "PROJECT", type: "C", amount: 610, date: "2026-03-10", cl_currencies_id: "EUR", description: `${"x".repeat(length - rest.length - 1)} ${rest}` };
+      const [tx, purchase] = [row, invoice] as unknown as [Transaction, Parameters<TreasuryMatch["readStateTreasuryPayment"]>[2][number]];
+      return { kind: module.readStateTreasuryPayment(tx, [], [purchase], [tx]).kind };
+    };
+    const reach = await assertConstantBoundary("state_treasury_cut_text", edgeProbes<TreasuryMatch>("stored description length", [
+      [148, 1, "inside", { kind: "invoice" }], [149, 1, "outside", { kind: "hold" }], [150, 1, "outside", { kind: "hold" }],
+    ], decide));
+    expect(pairs(reach)).toEqual(["positive single"]);
   });
 
   // Cross-source day reconciliation: one LHV entry against one booked CAMT row (and back), all fields agreeing.
