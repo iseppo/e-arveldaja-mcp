@@ -4,7 +4,9 @@ import { bankTransactionDirection, signedBankTransactionDirection } from "../../
 import { camtMarkerLine, startsWithMainWiseTag, withoutDirectionMarker } from "../../ledger-markers/description-codec.js";
 import { normalizeCompanyName, sameCompanyIdentity } from "../../company-name.js";
 import { businessDaysApart, toUtcDay, WIDE_PAIR_MAX_BUSINESS_DAYS } from "../../date-utils.js";
+import { DUPLICATE_SCAN_WINDOW_DAYS } from "../../ledger-evidence/windows.js";
 import { toCents } from "../../money-cents.js";
+import { isNonVoidTransaction } from "../../transaction-status.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { REF_NUMBER_MAX_LENGTH } from "../../ref-number.js";
 import { normalizeReference } from "../../tools/inter-account-utils.js";
@@ -498,10 +500,119 @@ export function unverifiedMarkerTransferClaim(
   return inference.confidence > 0 || inference.ambiguousTargetDimensions || inference.unbookableOwnIban || inference.selfIban ? inference : undefined;
 }
 
+/**
+ * The largest difference, in cents, that a fee taken on the way can explain
+ * between the two sides of one own transfer: max(5 EUR, 5 %) of the larger
+ * side when they are dated within `maxGap` or the duplicate scan's 7 days
+ * (the transfers that lose a fee are the slow ones), nothing (-1) beyond.
+ * Review only: a fee is never booked from it.
+ */
+export function transferFeeLimitCents(largerCents: number, dateA: string, dateB: string, maxGap: number): number {
+  const days = Math.abs(toUtcDay(dateA) - toUtcDay(dateB)) / 86_400_000;
+  return days <= Math.max(maxGap, DUPLICATE_SCAN_WINDOW_DAYS) ? Math.max(500, largerCents / 20) : -1;
+}
+
+/** Whether a journal registers a live bank row of `dimensionId`: that row's own booking, never another row's other leg. */
+export function journalRegistersRowOn(dimensionId: number, transactions: readonly Transaction[]): (journal: Journal) => boolean {
+  return journal => journal.operation_type === "TRANSACTION" && journal.operations_id != null &&
+    transactions.some(tx => tx.id === journal.operations_id && !tx.is_deleted && tx.accounts_dimensions_id === dimensionId);
+}
+
+/** Whether a journal's document number is the bank reference of another live row of the same account: that row's booking. */
+export function journalNamesAnotherRowOf(tx: Transaction, transactions: readonly Transaction[]): (journal: Journal) => boolean {
+  return journal => transactions.some(row => row.id !== tx.id && row.accounts_dimensions_id === tx.accounts_dimensions_id &&
+    isNonVoidTransaction(row) && journalsClaimingTransferReference([row], [journal]).length > 0);
+}
+
+/**
+ * The live registered journals within the duplicate scan's 7 days that already
+ * move this row's own amount on its own account, with the other own account
+ * opposite (at another amount when the journal carries a fee), whatever their
+ * label. `booksOther`: journals known to book another movement. Review only.
+ */
+export function nearbyTransferJournals(
+  journals: readonly Journal[], tx: Transaction, targetDim: number, amountEur: number, booksOther: (journal: Journal) => boolean,
+): number[] {
+  return journals.filter(journal => journal.id != null && !journal.is_deleted && journal.registered === true &&
+    journalMovesTransfer(journal, tx, targetDim, amountEur) &&
+    Math.abs(toUtcDay(journal.effective_date) - toUtcDay(tx.date)) / 86_400_000 <= DUPLICATE_SCAN_WINDOW_DAYS && !booksOther(journal)).map(journal => journal.id!);
+}
+
+/** One side of an own transfer, as {@link feeDifferingTransferJournals} looks for its booking. */
+export interface FeeDifferingTransferQuery {
+  dimensionId: number;
+  targetDim: number;
+  /** The row's own EUR amounts (a Wise row: gross and net of its fee). */
+  amountsEur: readonly number[];
+  date: string;
+  /** Undefined: the row's direction is unproven, so either way counts. */
+  direction: "incoming" | "outgoing" | undefined;
+  maxGap: number;
+}
+
+/**
+ * The live registered journals that may already book this transfer from its
+ * other side at that side's amount: 100.00 left A, 97.00 reached B, and a
+ * journal moved 100.00 (or 97.00) between A and B. Lane B keys carry the
+ * amount, so it finds no such journal and the second leg would be booked
+ * again. The journal moves money between the two accounts in the row's
+ * direction, the same amount on both (a journal that already carries the fee
+ * matches each leg at its own amount), and the row differs as a fee can make
+ * it: less than the journal arrives, more than the journal leaves, by at least
+ * 10 cents (less is another amount, not a fee) and within {@link transferFeeLimitCents}. Left out: journals the caller
+ * knows to book another movement (`booksOther`): one registering a row of the
+ * row's own account, or one whose leg on that account is shown to be another
+ * waiting row. Review only.
+ */
+export function feeDifferingTransferJournals(
+  journals: readonly Journal[], query: FeeDifferingTransferQuery, booksOther: (journal: Journal) => boolean,
+): number[] {
+  if (query.dimensionId === query.targetDim) return [];
+  const rowCents = query.amountsEur.map(amount => Math.abs(toCents(amount)));
+  return journals.flatMap(journal => {
+    if (journal.id == null || journal.is_deleted || journal.registered !== true) return [];
+    const own = journalEurNetCents(journal, query.dimensionId);
+    if (!own || journalEurNetCents(journal, query.targetDim) !== -own) return [];
+    const direction = own > 0 ? "incoming" as const : "outgoing" as const;
+    const cents = Math.abs(own);
+    if ((query.direction !== undefined && query.direction !== direction) || rowCents.includes(cents)) return [];
+    const feeExplains = rowCents.some(row => (direction === "incoming" ? row < cents : row > cents) &&
+      Math.abs(row - cents) >= 10 && Math.abs(row - cents) <= transferFeeLimitCents(Math.max(row, cents), query.date, journal.effective_date, query.maxGap));
+    return feeExplains && !booksOther(journal) ? [journal.id] : [];
+  });
+}
+
+/**
+ * Why a row is held on {@link feeDifferingTransferJournals}, and the steps that
+ * settle each answer. A bank row's registration journal cannot be edited, so
+ * the one confirmed row is the outgoing one, with the fee split: its journal
+ * then moves each account's own statement amount and covers both rows.
+ */
+export function feeDifferingJournalReason(
+  tx: Transaction, amountEur: number, account: string, otherAccount: string, journalIds: readonly number[], journals: readonly Journal[],
+): string {
+  const found = journals.filter(journal => journal.id != null && journalIds.includes(journal.id));
+  const steps = found.map(journal => {
+    const booked = Math.abs(journalEurNetCents(journal, tx.accounts_dimensions_id) ?? 0) / 100;
+    const [out, inc] = [Math.max(booked, amountEur), Math.min(booked, amountEur)].map(amount => amount.toFixed(2));
+    const fee = (Math.abs(toCents(booked) - toCents(amountEur)) / 100).toFixed(2);
+    if (journal.operation_type !== "TRANSACTION" || journal.operations_id == null) {
+      return `journal #${journal.id} was made by hand: invalidate_journal, change its postings to ${out} out, ${inc} in and ${fee} to the fee account, confirm_journal, then delete draft row ${tx.id}`;
+    }
+    const registered = journal.operations_id;
+    const [outRow, incRow] = booked > amountEur ? [registered, tx.id] : [tx.id, registered];
+    return `journal #${journal.id} registers bank row ${registered}: invalidate_transaction ${registered}, confirm outgoing row ${outRow} with ${inc} to the other bank account and ${fee} to the fee account, then delete incoming row ${incRow}`;
+  });
+  return `Journal(s) ${journalIds.map(id => `#${id}`).join(", ")} already move a slightly different amount between ${account} and ${otherAccount} in this direction, so transaction ${tx.id} (${amountEur} EUR) may be the other side of that transfer after a fee was taken on the way. Compare both bank statements. If it is the same transfer, never confirm this row beside that booking. After the owner approves and names the fee account, book it once: ${steps.join("; or ")}. Importing a statement again later may bring a deleted row back for review: then book nothing and delete it again. Only if the statements show a separate transfer, confirm it inline after the owner approves.`;
+}
+
 /** Review-only evidence shared by early conflict reservation, the one-sided
  * pass and analysis. Only reciprocal IBANs with proven directions can waive
- * the fee tolerance. A self-IBAN never proves a reciprocal transfer. */
-export function possibleFeePair(a: Transaction, b: Transaction, maxGap: number, reciprocalIbans = false) {
+ * the fee tolerance. A self-IBAN never proves a reciprocal transfer. With
+ * `feeLimitGap` the wider {@link transferFeeLimitCents} applies: both rows are
+ * known to name each other's account, so booking each alone books one transfer
+ * twice. */
+export function possibleFeePair(a: Transaction, b: Transaction, maxGap: number, reciprocalIbans = false, feeLimitGap?: number) {
   const aAmount = comparableTransactionAmount(a);
   const bAmount = comparableTransactionAmount(b);
   if (sameAmountToTheCent(aAmount, bAmount) ||
@@ -515,7 +626,8 @@ export function possibleFeePair(a: Transaction, b: Transaction, maxGap: number, 
   const incCents = Math.abs(toCents(out === a ? bAmount : aAmount));
   if (directionsProven && outCents < incCents) return undefined;
   // Compare integer cents so exactly 2% (e.g. 100.50 minus 98.49) stays held.
-  const tolerance = Math.max(100, Math.max(outCents, incCents) / 50);
+  const larger = Math.max(outCents, incCents);
+  const tolerance = Math.max(100, larger / 50, feeLimitGap === undefined ? 0 : transferFeeLimitCents(larger, a.date, b.date, feeLimitGap));
   if (!(reciprocalIbans && directionsProven) && Math.abs(outCents - incCents) > tolerance) return undefined;
   return { out, inc, directionsProven, aAmount, bAmount };
 }

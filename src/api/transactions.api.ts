@@ -129,6 +129,8 @@ export interface TransactionConfirmOptions {
   camtScanSnapshot?: BankTransactionMaterialSnapshot;
   /** A removed bank link must not turn a reviewed transfer into an ordinary GL row. */
   camtBankMap?: readonly { dimensionId: number; accountId: number; bankId?: number; accountNo: string; iban: string }[];
+  /** Similar-amount transfer journals shown to the owner with the CAMT refusal; the digest covers exactly these. */
+  camtReviewedJournalIds?: readonly number[];
   autoFixClientsId?: boolean;
   reassignClientToInvoice?: boolean;
   expectedTransaction?: BankTransactionMaterialSnapshot;
@@ -624,6 +626,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
         if (invoices.length !== snapshots.size || (invoice && invoice.clientsId !== tx.clients_id)) throw new CamtReviewRequired(id);
         const digest = createHash("sha256").update(canonicalPlanJson([
           this.connectionFingerprint, current, body, [...snapshots.values()], options?.camtBankMap ?? null,
+          ...(options?.camtReviewedJournalIds?.length ? [options.camtReviewedJournalIds] : []),
         ])).digest("hex");
         if (digest !== options?.camtReviewDigest) throw new CamtReviewRequired(id, digest);
       }

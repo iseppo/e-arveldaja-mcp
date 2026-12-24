@@ -1533,6 +1533,34 @@ describe("Wise-side journal evidence and the transfer hold pass (WP1b)", () => {
         expect(actions(run([line("TRANSFER-G1", "IN", "100.00")], [near]))).toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
       });
 
+      describe("a transfer booked from the other bank at its own amount (a fee was taken on the way)", () => {
+        const bankSide = (extra: Partial<Journal> = {}) => journal(780, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-08", ...extra });
+
+        it("holds the row and names the journal; the owner's acknowledgement releases it", () => {
+          const output = run([line("TRANSFER-G1", "IN", "97.00")], [bankSide()]);
+          expect(actions(output)).toEqual([`held:TRANSFER-G1:${HELD_AMBIGUOUS}`]);
+          expect(onlyReview(output)).toMatchObject({ code: "wise_transfer_journal_ambiguous", candidate_journal_ids: [780], required_acknowledgement_ids: [780] });
+          expect(onlyReview(output).reason).toContain("with a fee taken on the way");
+          const released = run([line("TRANSFER-G1", "IN", "97.00")], [bankSide()], {
+            extra: { acknowledgedJournalHolds: [{ wise_id: "TRANSFER-G1", journal_ids: [780] }] },
+          });
+          expect(actions(released)).toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
+        });
+
+        it.each([
+          ["another Wise ID's label", bankSide({ document_number: "WISE:TRANSFER-OTHER" }), "97.00"],
+          ["a difference no fee explains", bankSide(), "90.00"],
+          ["more received than the bank sent", bankSide(), "103.00"],
+        ])("%s does not hold it", (_case, other, amount) => {
+          expect(actions(run([line("TRANSFER-G1", "IN", amount)], [other]))).toEqual(["main_create:TRANSFER-G1", "inter_account:TRANSFER-G1"]);
+        });
+
+        it("the journal of another statement row does not hold it", () => {
+          const output = run([line("TRANSFER-A", "IN", "100.00", { date: "2026-04-08" }), line("TRANSFER-B", "IN", "97.00")], [bankSide()]);
+          expect(actions(output)).toEqual(["main_create:TRANSFER-B", "inter_account:TRANSFER-B", "already_journalized:TRANSFER-A:780"]);
+        });
+      });
+
       it("a journal Lane B gives another statement row is never this row's G1 evidence", () => {
         // J 770 books TRANSFER-A (same day); TRANSFER-B, a new same-amount transfer 4 business days later, is booked.
         const booked = journal(770, [[WISE, "D", 100], [LHV, "C", 100]], { effective_date: "2026-04-06" });

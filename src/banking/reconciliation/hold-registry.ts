@@ -41,7 +41,7 @@ export const INTER_ACCOUNT_REVIEW_SPECS = {
   transfer_leg_outside_date_gap: reconciliation("transfer_leg_outside_date_gap",
     confirmOrDeleteInline("A leg or journal beyond max_date_gap may be the other side. If an existing journal already books the transfer, never confirm its rows: after the owner approves, delete each draft row whose bank account the journal already moves. Confirm inline only a movement that is not booked yet.")),
   possible_fee_deducted_transfer: reconciliation("possible_fee_deducted_transfer",
-    confirmOrDeleteInline("The legs differ by a possible fee. Check both statements: if they are one transfer, book it once (the outgoing leg with the fee split) and remove the incoming mirror only after verifying it and with the owner's approval; only separate payments are confirmed each on its own.")),
+    confirmOrDeleteInline("The legs, or a leg and an existing journal, differ by a possible fee. Check both statements: if they are one transfer, book it once (the outgoing leg with the fee split; correct an existing journal instead of confirming the second leg) and remove the leftover row only after verifying it and with the owner's approval; only separate payments are confirmed each on its own.")),
   counterpart_lacks_own_origin: reconciliation("counterpart_lacks_own_origin",
     confirmOrDeleteInline("The mirror leg lacks own-origin evidence, so it is not deleted automatically: delete it inline after the owner approves.")),
   conflicting_transfer_amounts: reconciliation("conflicting_transfer_amounts",

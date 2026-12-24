@@ -353,8 +353,10 @@ export interface AmbiguousReflessRow {
    * cannot be booked (no dimension, or not registered in e-arveldaja), or it
    * looks like the mirror of a transfer booked one-sided but has no signed
    * incoming direction (mirror_direction_unproven), or an existing journal
-   * beyond max_date_gap may already book its other leg (transfer_leg_outside_date_gap). */
-  code?: "camt_marker_unverified" | "transfer_direction_type_conflict" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "mirror_direction_unproven" | "source_iban_conflict" | "mirror_iban_conflict" | "transfer_leg_outside_date_gap";
+   * beyond max_date_gap may already book its other leg (transfer_leg_outside_date_gap),
+   * or an existing journal books the transfer at an amount a fee may explain
+   * (possible_fee_deducted_transfer). */
+  code?: "camt_marker_unverified" | "transfer_direction_type_conflict" | "own_account_not_bookable" | "unregistered_iban_needs_mirror" | "mirror_direction_unproven" | "source_iban_conflict" | "mirror_iban_conflict" | "transfer_leg_outside_date_gap" | "possible_fee_deducted_transfer";
 }
 
 export interface CrossCurrencyRow {

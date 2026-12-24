@@ -3,11 +3,16 @@ import type { Journal, Transaction } from "../../types/api.js";
 import { buildCamtDescriptionWithMetadata } from "../../camt/duplicate-identity.js";
 import {
   counterpartyIbanOf,
+  feeDifferingJournalReason,
+  feeDifferingTransferJournals,
   hasMirrorPostingEvidence,
   hasUnverifiableCamtMarker,
   inferOneSidedTransfer,
   sourceIbanConflicts,
   journalEurNetCents,
+  journalNamesAnotherRowOf,
+  journalRegistersRowOn,
+  nearbyTransferJournals,
   unverifiedMarkerTransferClaim,
   type InterAccountMatchLookups,
 } from "./inter-account-matcher.js";
@@ -230,5 +235,125 @@ describe("hasMirrorPostingEvidence", () => {
 
   it("refuses a counterpart signed in the row's own direction", () => {
     expect(hasMirrorPostingEvidence(row, counterpart({ description: "WISE:TRANSFER-1 top-up [source_direction=OUT]" }), 300, journal(), own)).toBe(false);
+  });
+});
+
+describe("feeDifferingJournalReason", () => {
+  const waiting = (amount: number) => ({ id: 8, amount, date: "2026-09-07", accounts_dimensions_id: 300 }) as unknown as Transaction;
+  const moved = (amount: number, side: "D" | "C", extra: Record<string, unknown> = {}) => ({
+    id: 900, registered: true, operation_type: "ENTRY", postings: [
+      { accounts_dimensions_id: 300, type: side, amount }, { accounts_dimensions_id: 100, type: side === "D" ? "C" : "D", amount },
+    ], ...extra,
+  }) as unknown as Journal;
+  const reason = (row: number, journal: Journal) => feeDifferingJournalReason(waiting(row), row, "B", "A", [900], [journal]);
+  const registers = { operation_type: "TRANSACTION", operations_id: 7 };
+
+  it("names the outgoing row to confirm with the fee split, whichever side was booked first", () => {
+    expect(reason(97, moved(100, "D", registers))).toContain(
+      "invalidate_transaction 7, confirm outgoing row 7 with 97.00 to the other bank account and 3.00 to the fee account, then delete incoming row 8");
+    expect(reason(100, moved(97, "C", registers))).toContain(
+      "invalidate_transaction 7, confirm outgoing row 8 with 97.00 to the other bank account and 3.00 to the fee account, then delete incoming row 7");
+  });
+
+  it("corrects a journal made by hand", () => {
+    expect(reason(97, moved(100, "D"))).toContain("invalidate_journal, change its postings to 100.00 out, 97.00 in and 3.00 to the fee account, confirm_journal, then delete draft row 8");
+  });
+});
+
+describe("feeDifferingTransferJournals", () => {
+  const DAY = "2026-09-07";
+  type Leg = [dim: number, type: "D" | "C", amount: number, extra?: Record<string, unknown>];
+  /** A journal moving money from account 100 to account 300, seen from 300. */
+  const journal = (legs: Leg[], extra: Partial<Journal> = {}): Journal => ({
+    id: 900, registered: true, is_deleted: false, effective_date: DAY, operation_type: "ENTRY", cl_currencies_id: "EUR",
+    postings: legs.map(([dim, type, amount, posting], index) => ({ id: index + 1, accounts_dimensions_id: dim, type, amount, is_deleted: false, ...posting })),
+    ...extra,
+  }) as unknown as Journal;
+  const moved = (amount: number, extra?: Partial<Journal>) => journal([[100, "C", amount], [300, "D", amount]], extra);
+  const find = (journals: Journal[], amount: number, overrides: Partial<Parameters<typeof feeDifferingTransferJournals>[1]> = {}, transactions: Transaction[] = []) =>
+    feeDifferingTransferJournals(journals, {
+      dimensionId: 300, targetDim: 100, amountsEur: [amount], date: DAY, direction: "incoming", maxGap: 1, ...overrides,
+    }, journalRegistersRowOn(overrides.dimensionId ?? 300, transactions));
+  const outgoing = { dimensionId: 100, targetDim: 300, direction: "outgoing" as const };
+
+  it.each([
+    ["exactly 5 EUR on a small transfer", 50, 45, true],
+    ["one cent over 5 EUR", 50, 44.99, false],
+    ["exactly 5 % of a larger transfer", 1000, 950, true],
+    ["one cent over 5 %", 1000, 949.99, false],
+    ["10 cents", 100, 99.9, true],
+    ["9 cents, no fee", 100, 99.91, false],
+    ["the same amount (the exact check decides)", 100, 100, false],
+    ["more than the journal moved", 100, 103, false],
+  ])("incoming: %s", (_case, booked, amount, held) => {
+    expect(find([moved(booked)], amount)).toEqual(held ? [900] : []);
+  });
+
+  it("outgoing: only a row larger than the journal", () => {
+    expect(find([moved(97)], 100, outgoing)).toEqual([900]);
+    expect(find([moved(100)], 97, outgoing)).toEqual([]);
+  });
+
+  it.each([["2026-09-14", true], ["2026-08-31", true], ["2026-09-15", false], ["2026-08-30", false]])("a journal dated %s", (effective_date, held) => {
+    expect(find([moved(100, { effective_date })], 97)).toEqual(held ? [900] : []);
+  });
+
+  it("a wider max_date_gap widens the search", () => {
+    expect(find([moved(100, { effective_date: "2026-09-17" })], 97, { maxGap: 10 })).toEqual([900]);
+  });
+
+  it.each([
+    ["a journal the other way", [[100, "D", 100], [300, "C", 100]] as Leg[], {}],
+    ["a journal that already carries the fee", [[100, "C", 100], [300, "D", 98], [500, "D", 2]] as Leg[], {}],
+    ["a transfer with a third account", [[400, "C", 100], [300, "D", 100]] as Leg[], {}],
+    ["a foreign posting without an EUR base", [[100, "C", 100, { cl_currencies_id: "USD" }], [300, "D", 100]] as Leg[], {}],
+    ["an unregistered journal", [[100, "C", 100], [300, "D", 100]] as Leg[], { registered: false }],
+    ["a deleted journal", [[100, "C", 100], [300, "D", 100]] as Leg[], { is_deleted: true }],
+  ])("%s is no evidence", (_case, legs, extra) => {
+    expect(find([journal(legs, extra)], 97)).toEqual([]);
+  });
+
+  it("an unsigned row is held on a journal either way, as a fee can explain it", () => {
+    expect(find([moved(100)], 97, { direction: undefined })).toEqual([900]);
+    expect(find([journal([[100, "D", 97], [300, "C", 97]])], 100, { direction: undefined })).toEqual([900]);
+  });
+
+  it("a journal registering a row of the row's own account is another movement", () => {
+    const registration = moved(100, { operation_type: "TRANSACTION", operations_id: 7 } as Partial<Journal>);
+    const row = (dim: number) => [{ id: 7, accounts_dimensions_id: dim, is_deleted: false } as unknown as Transaction];
+    expect(find([registration], 97, {}, row(300))).toEqual([]);
+    expect(find([registration], 97, {}, row(100))).toEqual([900]);
+  });
+});
+
+describe("nearbyTransferJournals", () => {
+  const row = { id: 8, amount: 97, date: "2026-09-10", accounts_dimensions_id: 300, status: "PROJECT", type: "D",
+    description: "WISE:TRANSFER-1 [source_direction=IN]" } as unknown as Transaction;
+  const journal = (effective_date: string, extra: Record<string, unknown> = {}, inc: "D" | "C" = "D") => ({
+    id: 900, registered: true, effective_date, document_number: null, postings: [
+      { accounts_dimensions_id: 100, type: inc === "D" ? "C" : "D", amount: 100 }, { accounts_dimensions_id: 300, type: inc, amount: 97 },
+      { accounts_dimensions_id: 500, type: "D", amount: 3 },
+    ], ...extra,
+  }) as unknown as Journal;
+  const find = (candidate: Journal, booksOther: (journal: Journal) => boolean = () => false) => nearbyTransferJournals([candidate], row, 100, 97, booksOther);
+
+  it.each([["2026-09-03", [900]], ["2026-09-17", [900]], ["2026-09-02", []], ["2026-09-18", []]])("a fee-carrying journal dated %s", (date, ids) => {
+    expect(find(journal(date))).toEqual(ids);
+  });
+
+  it("leaves out the other direction, drafts, deleted journals and another movement's booking", () => {
+    expect(find(journal(row.date, {}, "C"))).toEqual([]);
+    expect(find(journal(row.date, { registered: false }))).toEqual([]);
+    expect(find(journal(row.date, { is_deleted: true }))).toEqual([]);
+    expect(find(journal(row.date), () => true)).toEqual([]);
+  });
+
+  it("a document number naming another live row of the account is that row's booking", () => {
+    const other = { ...row, id: 9, bank_ref_number: "REF-9" } as Transaction;
+    const labelled = journal(row.date, { document_number: "REF-9" });
+    expect(journalNamesAnotherRowOf(row, [row, other])(labelled)).toBe(true);
+    expect(journalNamesAnotherRowOf(row, [row, { ...other, status: "VOID" }])(labelled)).toBe(false);
+    expect(journalNamesAnotherRowOf(row, [row, { ...other, accounts_dimensions_id: 100 }])(labelled)).toBe(false);
+    expect(journalNamesAnotherRowOf(other, [row, other])(labelled)).toBe(false);
   });
 });
