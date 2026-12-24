@@ -16,7 +16,6 @@ import {
 import { transactionCurrency } from "./amount-resolution.js";
 import { fxInvoiceDateProblem, fxLineDistributionAmount, planFxSettlement } from "./fx-settlement.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
-import { journalReferenceKey } from "../../journal-reference-scan.js";
 import { companyIdentityKey, normalizeCompanyName } from "../../company-name.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata, legacyTruncatedCamtMarkerHint, storedBankAccountNo } from "../../camt/duplicate-identity.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
@@ -306,9 +305,10 @@ function payeeContradiction(tx: Transaction, type: MatchCandidate["type"], inv: 
  * the state treasury is paid for other bodies, so there the payee settles nothing.
  */
 function longerNumberInvoices(
-  tx: Transaction, match: MatchCandidate, namedNumbers: ReadonlySet<string>, pool: readonly NamedInvoicePoolEntry[], treasury: boolean,
+  tx: Transaction, match: MatchCandidate, pool: readonly NamedInvoicePoolEntry[], treasury: boolean,
 ): NamedInvoicePoolEntry[] {
-  const number = match.matched_document_reference ?? (namedNumbers.has(journalReferenceKey(match.number)) ? match.number : undefined);
+  // Also when no label names the number: a bank reference may point to 2026-120 while the text says "2026-120/2".
+  const number = match.matched_document_reference ?? match.number;
   if (!number) return [];
   const read = readPaymentText(tx);
   const knownPayee = !treasury && match.type === "purchase_invoice" && match.clients_id != null
@@ -755,7 +755,7 @@ export function computeExactMatchProjection(
     }
 
     // The number read may be only a part: "Arve 1024 2" is 1024/2 when such an invoice exists.
-    const longer = treasuryInvoice !== undefined ? [] : longerNumberInvoices(tx, match, namedNumbers, readingPool, treasuryHold !== undefined);
+    const longer = treasuryInvoice !== undefined ? [] : longerNumberInvoices(tx, match, readingPool, treasuryHold !== undefined);
     if (longer.length > 0) {
       skipped.push({
         transaction_id: tx.id,

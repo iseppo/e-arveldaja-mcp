@@ -1380,11 +1380,16 @@ describe("bank_reconciliation plan binding", () => {
       expect(patches).toEqual([]);
     });
 
-    it("confirms nothing when the client list cannot be read", async () => {
+    it("fails when the client list cannot be read: the row's treasury holds would be missing", async () => {
       const { handler, api } = setup();
-      api.clients.listAllCached.mockRejectedValue(new Error("unavailable"));
-      const dry = parseToolPayload<ReconExactMatchPayload>((await handler({})).content[0]!.text);
-      expect(dry.results).toEqual([]);
+      api.clients.listAllCached.mockRejectedValue(new Error("client list unavailable"));
+      await expect(handler({})).rejects.toThrow("client list unavailable");
+    });
+
+    it("still runs without the client list when no waiting row may be the treasury's", async () => {
+      const { handler, api } = setup({ bank_account_name: "Näidis OÜ" });
+      api.clients.listAllCached.mockRejectedValue(new Error("client list unavailable"));
+      expect(parseToolPayload<ReconExactMatchPayload>((await handler({})).content[0]!.text).results).toEqual([]);
     });
   });
 
@@ -1453,6 +1458,12 @@ describe("bank_reconciliation plan binding", () => {
       const { confirmed, text } = await dryRun("sale", "Arve 1024 2", invoices, { ref_number: "77" });
       expect(confirmed).toEqual([]);
       expect(text).toContain("payment_text_names_other_invoice");
+    });
+
+    it("holds the bank reference's invoice when the text names a longer number without a label", async () => {
+      const invoices = [inv(10, "2026-120", { bank_ref_number: "77" }), inv(11, "2026-120/2")];
+      expect((await dryRun("purchase", "2026-120", invoices, { ref_number: "77" })).confirmed).toEqual([[10, undefined]]);
+      expect((await dryRun("purchase", "2026-120/2", invoices, { ref_number: "77" })).confirmed).toEqual([]);
     });
 
     it("counts another customer's sale invoice, but not another supplier's when the payee is known", async () => {
