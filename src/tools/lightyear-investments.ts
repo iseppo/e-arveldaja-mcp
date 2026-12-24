@@ -182,7 +182,7 @@ import { dayBefore } from "../financial-period.js";
 import { groupMonthlyBuys, monthEnd, monthlyBuysSchema, monthlySummary, type MonthlySummary } from "../lightyear/monthly-buys.js";
 import { inspectMonthlyDuplicate, monthlyTitlesMatch, readMonthlyJournal } from "../lightyear/monthly-inspection.js";
 import { reserveMonthlyEvents } from "../lightyear/monthly-mixed-events.js";
-import { bindPriorHistory, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, monthlyMembers, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { bindPriorHistory, duplicateMethodWarnings, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, monthlyMembers, releaseDeletedTradeClaims, reserveTrade, salesWithoutMethod, tradeHistory, tradeHistoryHold, transitionEvidence, verifyDeclarations, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
@@ -806,9 +806,10 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
       // The approved effective date is bound too: a journal moved to another day no longer matches (review 2026-11-01 #4).
       const effectiveDate = pending?.source_evidence ? {} : { effective_date: command.date };
       const methodPoolBuy = (pending?.kind === "buy_relief" && command.reporting_method !== undefined) ||
-        (!!pending && (!!command.cost_basis || !!command.conversion_reference || command.gains_method === "weighted_average"));
+        (!!pending && (!!command.cost_basis || !!command.conversion_reference || !!command.method_change || !!command.earlier_gains_method));
       const poolEvent = pending && {
         ...pending, postings, ...effectiveDate,
+        ...(pending.kind === "sell_in" && command.gains_method ? { gains_method: command.gains_method } : {}),
         ...(methodPoolBuy ? { trade_title: command.title } : {}),
         ...(pending.checkpoint ? { checkpoint: { ...pending.checkpoint, postings, ...effectiveDate } } : {}),
       };
@@ -2476,15 +2477,9 @@ export function registerLightyearTools(
         const investment = projection.commands.flatMap(command => command.postings)
           .find(posting => posting.accounts_id === investment_account);
         bindPriorHistory(projection.commands, evidence, projection.cost_basis, keyResolution.key?.lightyear_account,
-          investment_account, investment?.accounts_dimensions_id ?? investment_dimension_id, cost_basis?.method_change ?? capital_gains_method_change);
-        if (earlier_gains_method) {
-          const carrier = projection.commands.find(command => command.tradeType !== "Conversion");
-          if (!carrier) return { error: planErrorResult("lightyear_cost_method_review", "earlier_gains_method is saved with the next trade booked, and this statement has none to book.") };
-          carrier.earlier_gains_method = earlier_gains_method;
-          carrier.reviewProjection = { ...carrier.reviewProjection, earlier_gains_method };
-          carrier.auditDetails.earlier_gains_method = earlier_gains_method;
-          projection.warnings.push(`The owner's statement is saved with ${carrier.reference}: sales without a recorded cost method through ${earlier_gains_method.through} used Lightyear's average cost report. They then count as weighted average. No journal changes.`);
-        }
+          investment_account, investment?.accounts_dimensions_id ?? investment_dimension_id, cost_basis?.method_change ?? capital_gains_method_change,
+          cost_basis?.as_of ?? (period ? dayBefore(period.from) : undefined));
+        if (isDryRun) await verifyDeclarations(evidence, usdPoolStore, id => api.journals.get(id));
         // A duplicate-only preview skips pool valuation. Resolve a pending trade
         // before the method check would reject its as-yet unbound journal.
         const key = keyResolution.key;
@@ -2519,9 +2514,28 @@ export function registerLightyearTools(
           }
         }
         // A per-trade journal deleted in e-arveldaja must not block its order forever.
-        projection.warnings.push(...await releaseDeletedTradeClaims(projection.commands, usdPoolStore, id => api.journals.get(id)));
+        projection.warnings.push(...await releaseDeletedTradeClaims(projection.commands, usdPoolStore, id => api.journals.get(id), evidence));
+        if (earlier_gains_method) {
+          const carrier = projection.commands.find(command => command.tradeType !== "Conversion");
+          if (!carrier) return { error: planErrorResult("lightyear_cost_method_review", "earlier_gains_method is saved with the next trade booked, and this statement has none to book.") };
+          carrier.earlier_gains_method = earlier_gains_method;
+          let sales;
+          try { sales = salesWithoutMethod(evidence, usdPoolStore, earlier_gains_method.through); } catch (error) {
+            if (error instanceof LockBusyError) throw error;
+            return { error: planErrorResult("lightyear_trade_history_review", USD_POOL_REVIEW_MESSAGES.usd_pool_unavailable) };
+          }
+          carrier.earlier_gains_sales = sales;
+          const stated = { earlier_gains_method, earlier_gains_sales: sales.map(sale => ({ ...sale })) };
+          carrier.reviewProjection = { ...carrier.reviewProjection, ...stated };
+          Object.assign(carrier.auditDetails, stated);
+          projection.warnings.push(`The owner's statement is saved with ${carrier.reference}: the ${sales.length} sale(s) without a recorded cost method through ${earlier_gains_method.through} used Lightyear's average cost report: ${sales.slice(0, 50).map(sale => `${sandboxExternalText("LY:" + sale.reference)} (${sale.date})`).join(", ")}${sales.length > 50 ? ", …" : ""}. They then count as weighted average. No journal changes.`);
+        }
         const hold = tradeHistoryHold(projection.commands, evidence, usdPoolStore, { duplicates: projection.duplicates, reporting_method });
         if (hold) return { error: planErrorResult("lightyear_trade_history_review", hold) };
+        if (gainsMethod) {
+          try { projection.warnings.push(...duplicateMethodWarnings(projection.duplicates, evidence, usdPoolStore, gainsMethod)); }
+          catch { projection.warnings.push("The cost method of the already booked sales could not be compared with this gains file."); }
+        }
         const change = cost_basis?.method_change ?? capital_gains_method_change;
         if (change) {
           const basis = cost_basis ?? (gainsMethod && period ? { method: gainsMethod, as_of: dayBefore(period.from) } : undefined);

@@ -1357,8 +1357,8 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it.each(["FIFO", "AVERAGE_COST"])("T-FC2: a commit failure after the sell's journal is recovered on the next run without a second journal (%s report)", async report => {
-    const withGains = { capital_gains_file: GAINS_PATH.replace("FIFO", report) };
+  it.each(["FIFO", "AVERAGE_COST"].flatMap(report => [undefined, "efs_fair_value"].map(policy => [report, policy] as const)))("T-FC2: a commit failure after the sell's journal is recovered on the next run without a second journal (%s report, %s)", async (report, reporting_method) => {
+    const withGains = { capital_gains_file: GAINS_PATH.replace("FIFO", report), ...(reporting_method ? { reporting_method } : {}) };
     load([S, B], [S_GAIN]);
     const env = fcTool();
     const dry = await env.run({ ...withGains, dry_run: true });

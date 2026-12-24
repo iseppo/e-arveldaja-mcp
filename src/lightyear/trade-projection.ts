@@ -309,8 +309,11 @@ export interface TradeCommand {
   conversion_reference?: string;
   position_checkpoint?: import("./cost-basis.js").PositionCheckpoint;
   method_change?: import("./cost-basis.js").MethodChange;
+  method_change_as_of?: string;
   gains_method?: CostMethod;
+  at_par?: true;
   earlier_gains_method?: import("./cost-basis.js").EarlierGainsMethod;
+  earlier_gains_sales?: import("./trade-history.js").EarlierSale[];
   prior_orders_sha256?: string;
   mixed?: import("./monthly-mixed.js").MixedMonth;
   cost_basis?: OrderCostBasis;
@@ -855,7 +858,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       };
       commands.push({
         reference: trade.reference, date: trade.date, ticker: trade.ticker, isin: trade.isin, tradeType: "Sell",
-        title, postings, resultRow,
+        at_par: true, title, postings, resultRow,
         auditSummary: `Lightyear cash-equivalent sell: ${trade.ticker} ${trade.quantity} @ ${proceeds} EUR`,
         auditDetails: {
           effective_date: trade.date, ticker: trade.ticker, type: "Sell", amount: proceeds, gain_loss: 0,
@@ -954,7 +957,8 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     command.auditDetails.reporting_method = params.reporting_method;
   }
   if (params.gains_method) for (const command of commands) {
-    if (command.tradeType !== "Sell") continue;
+    // A cash fund sold at par has no row in the report and uses no cost from it.
+    if (command.tradeType !== "Sell" || !gainsMap.has(command.reference)) continue;
     command.gains_method = params.gains_method;
     command.auditDetails.gains_method = params.gains_method;
     command.reviewProjection = { ...command.reviewProjection, gains_method: params.gains_method };

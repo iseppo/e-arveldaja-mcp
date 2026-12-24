@@ -57,8 +57,11 @@ export async function recoverPoolRecords(
 ): ReturnType<typeof recoverUsdPoolIntents> {
   let history;
   try {
-    tradeHistory.reset();
-    history = tradeHistory.read();
+    // A simulation never reads or migrates the company's files.
+    if (!store.simulated) {
+      tradeHistory.reset();
+      history = tradeHistory.read();
+    }
   } catch {
     return { ok: false, code: "usd_pool_unavailable" };
   }
@@ -86,7 +89,9 @@ export async function recoverPoolRecords(
       const quantity = title?.startsWith(prefix) ? /^(\d+\.\d{6}) /.exec(title.slice(prefix.length))?.[1] : undefined;
       if (!title || !quantity || !row.ticker || !title.startsWith(prefix + quantity + " " + row.ticker + " ") ||
           (row.cost_basis && quantity !== Number(row.cost_basis.quantity).toFixed(6)) ||
-          (row.reporting_method ? !title.endsWith(" [" + row.reporting_method + "]") : title.endsWith("]")) ||
+          (event.trade_title !== undefined && title !== event.trade_title) ||
+          // Sales at the broker's cost carry no reporting method in the title.
+          (row.reporting_method && (kind === "Buy" || row.cost_basis) ? !title.endsWith(" [" + row.reporting_method + "]") : title.endsWith("]")) ||
           (listed.title != null && listed.title !== title) || (first?.title != null && first.title !== title)) return false;
       // A legacy title has no approved quantity of its own. Only an original
       // statement row matching the saved USD digest can supply missing evidence.

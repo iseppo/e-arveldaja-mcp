@@ -525,6 +525,203 @@ describe("cost method of Lightyear's gains report", () => {
   });
 });
 
+describe("cost method per sale day, over all evidence", () => {
+  const FIFO = "/tmp/CapitalGainsStatement-gains,FIFO.csv";
+  const AVERAGE = "/tmp/CapitalGainsStatement-gains,AVERAGE_COST.csv";
+  const run = (day: string, capital_gains_file: string, extra: object = {}, from = day.slice(0, 8) + "01", row = trade(day, "Sell")) => {
+    load([row], gains(day));
+    return { file_path: file(from, day), capital_gains_file, ...extra };
+  };
+  const january = { capital_gains_method_change: change };
+  const usdSale = (day: string) => [day.split("-").reverse().join("/") + " 10:00:00", "OR-" + day, "AMD", isin, "Sell", "1", "USD", "125", "125", "0", "0", "125", "0"];
+  const april = { file_path: file("2026-04-01", "2026-04-30"), cost_basis: basis("weighted_average", "2026-03-31", [lot("2", 10000)]) };
+  const byAverage = (through: string) => ({ earlier_gains_method: { method: "weighted_average", through, owner_confirmed: true } });
+  const createsWithoutAnswer = (tool: Env) => tool.create.mockRejectedValueOnce(new HttpError("timeout", "network", "POST", "/journals"));
+
+  it("refuses a change from a day after which the old method was already used, in any account", async () => {
+    const tool = env();
+    await ok(tool.book({ ...run("2026-03-10", FIFO), file_path: file("2026-03-01", "2026-03-31") }));
+    register(tool);
+    const args = { ...run("2026-04-10", AVERAGE, january), file_path: file("2026-01-01", "2026-04-30", "OTHERACC") };
+    refusedNamingBoth(await tool.run(args));
+    // The same with a calculated new method.
+    load([trade("2026-04-10", "Sell")]);
+    refusedNamingBoth(await tool.run({ file_path: file("2026-01-01", "2026-04-30", "OTHERACC"), cost_basis: basis("weighted_average", "2025-12-31", [lot("2", 10000)], { ...reopened, method_change: change }) }));
+    expect(tool.create).toHaveBeenCalledOnce();
+  });
+
+  it("repeats that check before the write", async () => {
+    const tool = env();
+    await ok(tool.book(run("2025-11-10", FIFO)));
+    register(tool);
+    const args = run("2026-04-10", AVERAGE, january, "2026-01-01");
+    // The FIFO sale appears at each possible reading of the journals during the execution, the last one included.
+    const list = tool.api.journals.listAll as unknown as { mockImplementation: (read: () => Promise<Journal[]>) => void };
+    let appearsAt = Infinity;
+    let reads = 0;
+    list.mockImplementation(async () => [...tool.ledger.values(), ...(++reads >= appearsAt ? [saleJournal("2026-03-10", { id: 77 })] : [])]);
+    const create = tool.create.getMockImplementation()!;
+    let readsBeforeWrite = 0;
+    tool.create.mockImplementation(async payload => { readsBeforeWrite = reads; return create(payload); });
+    let at = 0;
+    while (!readsBeforeWrite) {
+      appearsAt = Infinity;
+      const { plan_handle } = (await tool.run(args)).payload;
+      expect(plan_handle).toBeDefined();
+      [reads, appearsAt] = [0, ++at];
+      await tool.run({ ...args, dry_run: false, plan_handle });
+      expect(at).toBeLessThan(12);
+    }
+    // Only a sale that appears after the last reading can be missed.
+    expect(at).toBe(readsBeforeWrite + 1);
+    expect(at).toBeGreaterThan(2);
+  });
+
+  it("values a late sale with the method of its own year", async () => {
+    const tool = env();
+    await ok(tool.book(run("2025-11-10", FIFO)));
+    register(tool);
+    await ok(tool.book(run("2026-01-12", AVERAGE, january)));
+    register(tool);
+    const late = await tool.run(run("2025-12-10", AVERAGE));
+    expect(late.payload.plan_handle).toBeUndefined();
+    expect(text(late)).toMatch(/recorded with FIFO.*changed to weighted average only after 2025-12-31/);
+    expect((await tool.run(run("2025-12-10", FIFO))).payload.plan_handle).toBeDefined();
+    refusedNamingBoth(await tool.run(run("2026-02-10", FIFO)));
+    expect((await tool.run(run("2026-02-10", AVERAGE))).payload.plan_handle).toBeDefined();
+  });
+
+  it.each([["FIFO", FIFO, "fifo"], ["weighted average", AVERAGE, "weighted_average"]])("saves the method of a USD sale kept in USD (%s)", async (_name, report, method) => {
+    const tool = env();
+    await ok(tool.book(run("2026-03-10", report, {}, "2026-01-01", usdSale("2026-03-10"))));
+    register(tool);
+    expect(tool.store.read()).toContainEqual(expect.objectContaining({ kind: "sell_in", ref: "OR-2026-03-10", gains_method: method }));
+    refusedNamingBoth(await tool.run(run("2026-04-10", method === "fifo" ? AVERAGE : FIFO)));
+    if (method !== "fifo") return;
+    load([trade("2026-04-10", "Sell")]);
+    expect(text(await tool.run({ ...april, ...byAverage("2026-03-10") }))).toMatch(/not needed/);
+  });
+
+  it("keeps the reason for a change carried by a USD sale kept in USD", async () => {
+    const tool = env();
+    await ok(tool.book(run("2025-11-10", FIFO)));
+    register(tool);
+    await ok(tool.book(run("2026-01-12", AVERAGE, january, undefined, usdSale("2026-01-12"))));
+    expect(tradeHistory.read()!.find(row => row.date === "2026-01-12")).toMatchObject({ gains_method: "weighted_average", method_change: change, method_change_as_of: "2025-12-31" });
+  });
+
+  it("holds later sales while the journal that carries the change is not verified", async () => {
+    const tool = env();
+    await ok(tool.book(run("2025-11-10", FIFO)));
+    register(tool);
+    createsWithoutAnswer(tool);
+    const { exec } = await tool.book(run("2026-01-12", AVERAGE, january));
+    expect(exec.payload.method_change!.status).toBe("indeterminate");
+    for (const report of [AVERAGE, FIFO]) {
+      const held = await tool.run(run("2026-02-10", report));
+      expect(held.payload.plan_handle).toBeUndefined();
+      expect(text(held)).toMatch(/change of cost method was saved with .*OR-2026-01-12.*not verified/);
+    }
+    // The journal turns out to exist after all, once with other postings and then exactly as approved.
+    const row = tradeHistory.read()!.find(saved => saved.date === "2026-01-12")!;
+    const found = (amount: number) => ({ id: 88, document_number: "LY:OR-2026-01-12", title: "Lightyear Sell: 1.000000 AMD", effective_date: "2026-01-12", registered: true, is_deleted: false, cl_currencies_id: "EUR",
+      postings: row.postings.map(p => ({ accounts_id: p.accounts_id, type: p.type, amount: p.amount_cents / 100 + amount })) }) as Journal;
+    tool.ledger.set(88, found(1));
+    expect((await tool.run(run("2026-02-10", AVERAGE))).payload.plan_handle).toBeUndefined();
+    tool.ledger.set(88, found(0));
+    expect((await tool.run(run("2026-02-10", AVERAGE))).payload.plan_handle).toBeDefined();
+    expect(tradeHistory.read()!.find(saved => saved.date === "2026-01-12")!.journal_id).toBe(88);
+  });
+
+  it("binds exactly the earlier sales the owner's statement covers", async () => {
+    const tool = env([saleJournal("2026-03-10")]);
+    load([trade("2026-04-10", "Sell")]);
+    const args = { ...april, ...byAverage("2026-03-10") };
+    const dry = await tool.run(args);
+    expect(dry.payload.warnings!.join(" ")).toMatch(/the 1 sale\(s\).*OR-OLD.*2026-03-10/s);
+    const other = saleJournal("2026-02-01", { id: 6, document_number: "LY:OR-OTHER" });
+    tool.ledger.set(6, other);
+    expect(text(await tool.run({ ...args, dry_run: false, plan_handle: dry.payload.plan_handle }))).toContain("plan_drift");
+    expect(tool.create).not.toHaveBeenCalled();
+    // A sale found only after booking is not covered either.
+    tool.ledger.delete(6);
+    await ok(tool.book(args));
+    register(tool);
+    expect(tradeHistory.read()![0]!.earlier_gains_sales).toEqual([{ reference: "OR-OLD", date: "2026-03-10", journal_id: 5 }]);
+    const command: TradeClaim = { reference: "OR-X", date: "2026-05-10", tradeType: "Sell", ticker: "AMD", isin, gains_method: "weighted_average",
+      earlier_gains_method: { method: "weighted_average", through: "2026-03-10", owner_confirmed: true }, earlier_gains_sales: [{ reference: "OR-OLD", date: "2026-03-10", journal_id: 5 }] };
+    tradeHistory.remove(["OR-2026-04-10"]);
+    expect(tradeHistoryHold([command], [saleJournal("2026-03-10"), other], tool.store)).toMatch(/changed after the preview/);
+    expect(tradeHistoryHold([command], [saleJournal("2026-03-10")], tool.store)).toBeUndefined();
+  });
+
+  it("recovers an interrupted USD sale that carries a change, and holds later sales until then", async () => {
+    const tool = env();
+    await ok(tool.book(run("2025-11-10", FIFO)));
+    register(tool);
+    const args = run("2026-01-12", AVERAGE, january, undefined, usdSale("2026-01-12"));
+    const upsert = tool.store.upsert.bind(tool.store);
+    const { plan_handle } = (await tool.run(args)).payload;
+    tool.store.upsert = records => { if (records.some(r => r.record === "event" && r.state === "committed")) throw new Error("disk full"); upsert(records); };
+    await tool.run({ ...args, dry_run: false, plan_handle });
+    tool.store.upsert = upsert;
+    expect(tool.store.read()).toContainEqual(expect.objectContaining({ ref: "OR-2026-01-12", state: "intent" }));
+    expect(text(await tool.run(run("2026-02-10", AVERAGE)))).toMatch(/not verified/);
+    load([usdSale("2026-01-12")], gains("2026-01-12"));
+    await tool.run({ ...args, capital_gains_method_change: undefined });
+    expect(tool.store.read()).toContainEqual(expect.objectContaining({ ref: "OR-2026-01-12", state: "committed" }));
+    expect((await tool.run(run("2026-02-10", AVERAGE))).payload.plan_handle).toBeDefined();
+  });
+
+  it("keeps the reason for a change when its first draft is deleted", async () => {
+    const tool = env();
+    await ok(tool.book(run("2025-11-10", FIFO)));
+    register(tool);
+    await ok(tool.book(run("2026-01-12", AVERAGE, january)));
+    await ok(tool.book(run("2026-04-10", AVERAGE)));
+    const first = [...tool.ledger.values()].find(j => j.effective_date === "2026-01-12")!;
+    first.is_deleted = true;
+    expect((await tool.run(run("2026-01-12", AVERAGE))).payload.plan_handle).toBeDefined();
+    expect(tradeHistory.read()!.filter(row => row.method_change)).toMatchObject([{ date: "2026-04-10", method_change: change, method_change_as_of: "2025-12-31" }]);
+    refusedNamingBoth(await tool.run(run("2026-05-10", FIFO)));
+  });
+
+  it("asks for the change again when no other sale used it", async () => {
+    const tool = env();
+    await ok(tool.book(run("2025-11-10", FIFO)));
+    register(tool);
+    await ok(tool.book(run("2026-01-12", AVERAGE, january)));
+    [...tool.ledger.values()].find(j => j.effective_date === "2026-01-12")!.is_deleted = true;
+    refusedNamingBoth(await tool.run(run("2026-01-12", AVERAGE)));
+    expect((await tool.run(run("2026-01-12", AVERAGE, january))).payload.plan_handle).toBeDefined();
+  });
+
+  it("gives a cash fund sold at par no method and no change to carry", async () => {
+    const fund = trade("2026-01-12", "Sell").map((v, i) => i === 2 ? "BRICEKSP" : i === 3 ? "IE000GWTNRJ7" : v);
+    const tool = env();
+    await ok(tool.book(run("2025-11-10", FIFO)));
+    register(tool);
+    load([fund], gains("2026-01-20"));
+    const args = { file_path: file("2026-01-01", "2026-01-31"), capital_gains_file: AVERAGE, skip_tickers: "none" };
+    expect(text(await tool.run({ ...args, ...january }))).toMatch(/has none to book/);
+    await ok(tool.book(args));
+    expect(tradeHistory.read()!.find(row => row.date === "2026-01-12")).toMatchObject({ at_par: true });
+    expect(tradeHistory.read()!.find(row => row.date === "2026-01-12")!.gains_method).toBeUndefined();
+    expect((await tool.run(run("2026-02-10", FIFO))).payload.plan_handle).toBeDefined();
+  });
+
+  it("warns about an already booked sale when the report uses another method", async () => {
+    const tool = env();
+    await ok(tool.book(run("2026-03-10", FIFO)));
+    register(tool);
+    const again = await tool.run(run("2026-03-10", AVERAGE));
+    expect(again.payload).toMatchObject({ duplicates_skipped: 1 });
+    expect(again.payload.warnings!.join(" ")).toMatch(/already booked with FIFO, but the gains file uses weighted average.*OR-2026-03-10/s);
+    expect((await tool.run(run("2026-03-10", FIFO))).payload.warnings?.join(" ") ?? "").not.toMatch(/already booked with/);
+    expect(tool.create).toHaveBeenCalledOnce();
+  });
+});
+
 describe("read-only comparison of the cost methods", () => {
   const order = (day: string, type: "Buy" | "Sell", quantity: number, price: number, ccy = "EUR") => {
     const net = quantity * price;
@@ -547,6 +744,67 @@ describe("read-only comparison of the cost methods", () => {
   const conversion = (when: string, ref: string, eur: string, usd: string, rate = "1.25", inverse = "0.8") => [
     [when, ref, "", "", "Conversion", "", "EUR", "", eur, rate, "0", eur, "0"], [when, ref, "", "", "Conversion", "", "USD", "", usd, inverse, "0", usd, "0"]];
   const usdPurchase = (when: string, ref = "OR-USD") => [when, ref, "AMD", isin, "Buy", "1", "USD", "100", "101", "0", "1", "100", "0"];
+
+  it("never reads or migrates the company's trade history", async () => {
+    const read = vi.spyOn(tradeHistory, "read");
+    const reset = vi.spyOn(tradeHistory, "reset");
+    const { payload } = await run([order("2025-02-10", "Buy", 1, 100), order("2025-03-10", "Sell", 1, 250, "USD")]);
+    expect(payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 249 });
+    expect(read).not.toHaveBeenCalled();
+    expect(reset).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
+  it("refuses a split that is listed twice, not yet in effect or not on a calendar day", async () => {
+    const split = { isin, first_day: "2025-05-05", new_shares: 3, old_shares: 2 };
+    const rows = [order("2025-02-10", "Buy", 2, 100), order("2025-06-10", "Sell", 1, 60)];
+    expect((await run(rows, { splits: [split] })).payload.splits_applied).toEqual([split]);
+    expect(JSON.stringify((await run(rows, { splits: [split, split] })).payload)).toMatch(/listed twice/);
+    expect(JSON.stringify((await run(rows, { splits: [{ ...split, first_day: "2027-01-01" }] })).payload)).toMatch(/after 2026-12-31/);
+    expect(JSON.stringify((await run(rows, { splits: [{ ...split, first_day: "2025-02-30" }] })).payload)).toMatch(/not a calendar date/);
+  });
+
+  it.each([["1.05", "1.89", true], ["1.89", "1.05", true], ["1.05", "1.88", false]])("compares prices exactly: %s then %s", async (first, second, refused) => {
+    const at = (day: string, type: "Buy" | "Sell", price: string) => order(day, type, 100, Number(price)).map((v, i) => i === 7 ? price : [8, 11].includes(i) ? Number(v).toFixed(2) : v);
+    const { payload } = await run([at("2025-02-10", "Buy", first), at("2025-06-10", "Sell", second)], { no_split_isins: undefined });
+    expect(/does not show share splits/.test(JSON.stringify(payload))).toBe(refused);
+  });
+
+  it("accepts one second only for one conversion and one purchase", async () => {
+    const usd = [...conversion("09/02/2025 09:00:00", "CN-0", "-80", "100")];
+    const small = (ref: string) => ["10/02/2025 10:00:00", ref, "AMD", isin, "Buy", "1", "USD", "75", "75", "0", "0", "75", "0"];
+    const second = conversion("10/02/2025 10:00:00", "CN-1", "-180", "200", "1.11111", "0.9");
+    expect(JSON.stringify((await run([...usd, ...second, small("OR-1"), small("OR-2")])).payload)).toMatch(/same second on 2025-02-10/);
+    const large = small("OR-1").map(v => v === "75" ? "150" : v);
+    expect((await run([...usd, ...second, large])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 150, closing_carrying_eur: 130 });
+  });
+
+  it("refuses a conversion dated after the purchase it would pay", async () => {
+    const purchase = ["10/02/2025 10:00:00", "OR-1", "AMD", isin, "Buy", "1", "USD", "50", "50", "0", "0", "50", "0"];
+    const later = conversion("10/02/2025 15:00:00", "CN-1", "-45", "50", "1.11111", "0.9");
+    const before = conversion("09/02/2025 09:00:00", "CN-0", "-80", "100");
+    expect(JSON.stringify((await run([...before, purchase, ...later])).payload)).toMatch(/dated after the purchase/);
+    const earlier = conversion("10/02/2025 09:59:00", "CN-1", "-45", "50", "1.11111", "0.9");
+    expect((await run([...before, ...earlier, purchase])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 80 });
+  });
+
+  it("takes only a complete conversion with a matching rate into the USD balance", async () => {
+    const buyShares = order("2025-03-10", "Buy", 1, 100);
+    const withdrawal = conversion("10/02/2025 10:00:00", "CN-1", "-80", "100").map((row, i) => i ? row : row.map(v => v === "Conversion" ? "Withdrawal" : v));
+    const apart = conversion("10/02/2025 10:00:00", "CN-1", "-80", "100").map((row, i) => i ? row : ["10/02/2025 11:00:00", ...row.slice(1)]);
+    for (const rows of [withdrawal, apart, conversion("10/02/2025 10:00:00", "CN-1", "-80", "100", "2", "2")]) {
+      const { payload } = await run([...rows, buyShares]);
+      expect(payload.total_carrying_amount).toBeUndefined();
+      expect(JSON.stringify(payload)).toMatch(/2025-02-10/);
+    }
+  });
+
+  it("keeps the cent by which a conversion exceeds its purchase", async () => {
+    const purchase = ["10/02/2025 10:00:30", "OR-1", "AMD", isin, "Buy", "1", "USD", "100", "100", "0", "0", "100", "0"];
+    const rows = [...conversion("09/02/2025 09:00:00", "CN-0", "-80", "100"), ...conversion("10/02/2025 10:00:00", "CN-1", "-80.01", "100.01"), purchase];
+    const { payload } = await run(rows);
+    expect(payload.usd_kept_at_lightyear, JSON.stringify(payload)).toMatchObject({ closing_usd: 100.01, of_which_rounding_usd: 0.01, closing_carrying_eur: 80 });
+  });
 
   it("values kept USD as booking does, once for both methods", async () => {
     // Pool: income 12.50 + 1.25 USD at 1.25 = 11.00 EUR, bought 100 USD for 80.00. The purchase takes 101 USD:

@@ -73,6 +73,8 @@ export interface UsdPoolCheckpoint {
 }
 
 export interface UsdPoolEvent {
+  /** Sales booked from a gains report: the cost method the report was exported with. */
+  gains_method?: "fifo" | "weighted_average";
   /** Approved title when this event also reserved an individual trade. */
   trade_title?: string;
   /** Shared draft identity for a month. Member timestamps still order the USD ledger. */
@@ -245,7 +247,9 @@ export function usdPoolRecordKey(record: UsdPoolRecord): string {
 }
 
 export type UsdPoolStore = ConnectionScopedBundleStore<UsdPoolRecord> &
-  Partial<Pick<ConditionalConnectionScopedBundleStore<UsdPoolRecord>, "upsertIf">>;
+  Partial<Pick<ConditionalConnectionScopedBundleStore<UsdPoolRecord>, "upsertIf">> &
+  /** In-memory store of a simulation, which must not touch the company's files. */
+  { simulated?: true };
 
 /** Call under the pool lock. Only recovery/commit may replace an existing
  * event. The file store checks again against disk inside its bundle lock. */
@@ -285,6 +289,9 @@ export class UsdPoolRebindError extends Error {
 }
 
 function validateTradeTitle(record: UsdPoolRecord, index: number): void {
+  if (record.record === "event" && record.gains_method !== undefined && (record.kind !== "sell_in" || !["fifo", "weighted_average"].includes(record.gains_method))) {
+    throw new UsdPoolRebindError("invalid_trade_title", index, "Invalid cost method of a Lightyear USD sale.");
+  }
   if (record.record !== "event" || record.trade_title === undefined) return;
   const kind = record.kind === "buy_relief" ? "Buy" : record.kind === "sell_in" ? "Sell" : undefined;
   if (!kind || record.mixed_title !== undefined || typeof record.trade_title !== "string" ||

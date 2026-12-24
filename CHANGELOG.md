@@ -4,7 +4,7 @@
 
 **You can now compare FIFO and weighted average even if you buy US shares with dollars kept at Lightyear.** Before, the comparison refused as soon as one purchase or sale used dollars from the account, which is the ordinary case for US shares. Now the dollars are valued as in booking: with European Central Bank rates and their average carrying amount. The result says so, and shows the exchange gain or loss separately from the gains on securities. The figures may differ from your books if the past was booked differently.
 
-Details: `compare_cost_methods` runs the booking engine over an in-memory USD balance that starts empty, and stores nothing. ECB rates are requested by the year, not by the day. EUR to USD conversions without a purchase count at their actual euro amount. When a conversion's printed rate differs from its amounts only by rounding, the amounts are used (`conversions_with_rounded_rate`). It still refuses a USD movement without a euro amount, an unclear order within one second, a statement that does not start with an empty USD balance and a missing rate, and names the day where it can. Booking has not changed.
+Details: `compare_cost_methods` runs the booking engine over an in-memory USD balance that starts empty, and stores nothing. ECB rates are requested by the year, not by the day. EUR to USD conversions without a purchase count at their actual euro amount. When a conversion's printed rate differs from its amounts only by rounding, the amounts are used (`conversions_with_rounded_rate`). It still refuses a USD movement without a euro amount, a conversion dated after the purchase it would pay, an unclear order within one second, a statement that does not start with an empty USD balance and a missing rate, and names the day where it can. Booking has not changed.
 
 **The comparison can take share splits into account.** Lightyear's account statement does not show splits, so the comparison could not follow shares bought before one. Tell the assistant the day and the ratio. If a price changes to about half or double between two trades while you hold the shares, or more is sold than held, the assistant names the security and asks. It never assumes a split.
 
@@ -12,11 +12,15 @@ Details: `compare_cost_methods.splits` with `isin`, `first_day`, `new_shares` an
 
 **Lightyear's gains report no longer has to be FIFO.** When you export it, you can choose FIFO or weighted average. Before, the assistant took every such report for FIFO, so a company using weighted average could later be refused for changing its method. Now it reads the method from the file name, saves it with each sale and checks that the company keeps one method. Pick your company's method in Lightyear and keep the file name. If the file was renamed, the assistant asks which method you chose.
 
-Details: the name ends with `FIFO` or `AVERAGE_COST`; otherwise `book_lightyear_trades` needs `capital_gains_method`, and it refuses a value that contradicts the name. The method is part of the approved plan. New sales from a weighted average report have `(kaalutud keskmine)` at the end of the journal title. FIFO titles have not changed. `capital_gains_method_change` changes the method at the start of a financial year when sales come from the report.
+Details: the name ends with `FIFO` or `AVERAGE_COST`; otherwise `book_lightyear_trades` needs `capital_gains_method`, and it refuses a value that contradicts the name. The method is part of the approved plan. New sales from a weighted average report have `(kaalutud keskmine)` at the end of the journal title. FIFO titles have not changed. `capital_gains_method_change` changes the method at the start of a financial year when sales come from the report. A sale already booked with the other method gets a warning when its report is read again.
+
+**The method is now checked for the day of each trade.** Before, a change could be entered from the start of the year although a sale in another Lightyear account already used the old method that year. A late sale from last year could also get the new method. Both are now refused. If the entry that carries your reason for the change is unfinished, later sales wait until it has been checked.
+
+Details: a change is refused if a trade under the old method is dated on or after its first day, and this is checked again before each entry. The reason for a change is kept when its first draft is deleted and other sales rest on it.
 
 **If you booked earlier sales from a weighted average report, you can say so once.** The old records do not show the method and still count as FIFO. When this matters, the assistant explains it and asks. Your answer is saved, and existing entries do not change.
 
-Details: `earlier_gains_method` with `method: "weighted_average"`, `through` and `owner_confirmed: true`, saved with the next trade booked. It covers only sales without a recorded method up to that day.
+Details: `earlier_gains_method` with `method: "weighted_average"`, `through` and `owner_confirmed: true`, saved with the next trade booked. It covers only the sales listed in the preview.
 
 ## [0.64.0] - 2026-12-24
 

@@ -154,6 +154,7 @@ function cents(amount: number): number {
 function memoryStore(initial: UsdPoolRecord[]): UsdPoolStore & { records: () => UsdPoolRecord[] } {
   let records = initial.map(record => structuredClone(record));
   return {
+    simulated: true,
     records: () => records,
     read: () => records.map(record => structuredClone(record)),
     upsert(next) {
