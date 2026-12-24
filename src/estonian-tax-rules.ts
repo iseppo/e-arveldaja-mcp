@@ -594,22 +594,22 @@ export const SMALL_BUSINESS_ABROAD_RULES: readonly TaxRuleReference[] = [
     title: "Käibemaksuvabastus teises liikmesriigis (väikeettevõtete erikord, EX-number)",
     summary:
       "Vabatahtlik kord Eesti ettevõtjale, kellel tekiks teises liikmesriigis käibemaksukohustus, nt müük sealsetele eraisikutele või seal kohapeal toimuv tasuline üritus. Eestis müümist see ei muuda. Teenuse puhul, mille käibemaksu arvestab teise riigi ettevõtjast ostja ise, pole seda tavaliselt vaja. " +
-      "Tingimused: käive kogu ELis, Eesti kaasa arvatud, on jooksval ja eelmisel aastal kuni 100 000 €, käive selles riigis ei ületa sealset piirmäära (mõnes riigis vaadatakse kahte eelmist aastat) ja seal ei ole püsivat tegevuskohta. Vabastus hõlmab kogu käivet selles riigis.",
-    basis: "KMS § 19¹ lg 1–2¹",
+      "Tingimused: käive kogu ELis, Eesti kaasa arvatud, on jooksval ja eelmisel aastal kuni 100 000 €, käive selles riigis ei ületa samal ajal sealset piirmäära (mõnes riigis vaadatakse ka üle-eelmist aastat) ja seal ei ole püsivat tegevuskohta. Impordi erikorra (IOSS) kasutajale see ei sobi. Vabastus hõlmab kogu käivet selles riigis.",
+    basis: "KMS § 19¹ lg 1–2¹; püsiva tegevuskoha tingimus: EMTA selgitus",
   },
   {
     code: "KMS § 19¹ lg 6–7",
     title: "EX-numbri taotlemine e-MTAs",
     summary:
-      "e-MTA: Registrid ja päringud – Väikeettevõtete erikorra kasutajaks registreerimine (VKE) – Uus avaldus. Vaja on jooksva ja eelmise aasta käivet riikide kaupa ning riike, kus vabastust soovitakse. Vastus tuleb üldjuhul 35 tööpäeva jooksul. Vabastus kehtib alates päevast, mil maksuhaldur numbri teatas, ja ainult riikides, kes selle andsid.",
+      "e-MTA: Registrid ja päringud – Väikeettevõtete erikorra kasutajaks registreerimine (VKE) – Uus avaldus. Vaja on jooksva ja eelmise aasta (mõne riigi puhul ka üle-eelmise aasta) käivet riikide kaupa, vahel kaubad ja teenused eraldi, ning riike, kus vabastust soovitakse. Vastus tuleb üldjuhul 35 tööpäeva jooksul. Kasuta vabastust igas riigis alles päevast, mil maksuhaldur teatas selle riigi jaoks EX-numbri või, kui riik lisati hiljem, kinnitas olemasoleva numbri kehtivuse pärast avalduse muutmist. Enne seda kehtivad selle riigi tavalised käibemaksureeglid.",
     basis: "KMS § 19¹ lg 1, 4, 6 ja 7; EMTA väikeettevõtete erikorra juhend",
   },
   {
     code: "KMS § 19¹ lg 8–9",
     title: "Kohustused EX-numbri kasutajale",
     summary:
-      "Iga kvartali käive Eestis ja teistes liikmesriikides esitatakse e-MTAs kvartalile järgneva kuu lõpuks, ka siis, kui käivet ei olnud (märge „0”). Kui ELi käive ületab 100 000 €, tuleb sellest teatada 15 tööpäeva jooksul ja vabastus lõpeb ületamise päeval. Vabastusega teenus on maksuvaba käive, mitte 0% määraga käive. Selle müügiga seotud kulude sisendkäibemaksu ei saa maha arvata ja üldkulude sisendkäibemaks tuleb jaotada. e-arveldajas eraldi müügiartiklit selle korra jaoks ei ole: lähim on „Käibemaksuvaba käive”; enne esimest arvet küsi EMTA-lt või raamatupidajalt, kuidas see käibedeklaratsioonil näidata. Teiste riikide piirmäärasid ega aruande tähtaega see server ei jälgi.",
-    basis: "KMS § 19¹ lg 8, 9, 11 ja 12; KMS § 15 lg 4 p 1; KMS § 29 lg 1",
+      "Iga kvartali käive Eestis ja teistes liikmesriikides esitatakse e-MTAs kvartalile järgneva kuu lõpuks, ka siis, kui käivet ei olnud (märge „0”). Esimeses aruandes on ka eelmises kvartalis pärast avalduse esitamist tekkinud käive. Kui ELi käive ületab 100 000 €, tuleb sellest 15 tööpäeva jooksul teatada ja esitada käive kvartali algusest kuni ületamiseni; vabastus lõpeb ületamise päeval. Vabastusega teenus on maksuvaba käive, mitte 0% määraga käive. Selle müügiga seotud kulude sisendkäibemaksu ei saa maha arvata ja kui ettevõttel on ka maksustatavat käivet, tuleb üldkulude sisendkäibemaks jaotada. e-arveldajas eraldi müügiartiklit selle korra jaoks ei ole: lähim on „Käibemaksuvaba käive”; enne esimest arvet küsi EMTA-lt või raamatupidajalt, kuidas see käibedeklaratsioonil näidata. Teiste riikide piirmäärasid ega aruande tähtaega see server ei jälgi.",
+    basis: "KMS § 19¹ lg 8, 9, 11 ja 12; KMS § 15 lg 4 p 1; KMS § 29 lg 1; KMS § 32–33",
   },
 ];
 

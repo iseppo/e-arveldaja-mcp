@@ -338,7 +338,7 @@ describe("buildTaxRulesReference", () => {
     expect(ref.deduction_and_limit_rules.map(r => r.code)).toContain("TuMS § 48");
     // How an Estonian company gets its own EX number, with its limits and duties.
     const abroad = ref.small_business_abroad_rules.map(r => r.summary).join("\n");
-    for (const fact of ["100 000 €", "(VKE)", "35 tööpäeva", "kvartalile järgneva kuu lõpuks", "15 tööpäeva"]) expect(abroad).toContain(fact);
+    for (const fact of ["100 000 €", "(VKE)", "35 tööpäeva", "kvartalile järgneva kuu lõpuks", "15 tööpäeva", "kui riik lisati hiljem"]) expect(abroad).toContain(fact);
   });
 });
 
