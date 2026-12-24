@@ -18,6 +18,10 @@ Details: `lightyear_portfolio_summary` with `compare_cost_methods` returns closi
 
 Details: `financial_period_end_required` instead of continuing the pattern of an older closing entry (`periood: DD.MM.YYYY-DD.MM.YYYY`); pass `period_end`. The month-end checklist then shows its year-end hint as unresolved.
 
+**Lightyear orders whose amount falls exactly on half a cent are no longer refused.** For example 737 shares at 3.775 € cost 2782.175 €, which Lightyear shows as 2782.18 €.
+
+Details: the check of quantity × price against the order amount in `cost_basis`, `monthly_mixed`, `monthly_eur_buys` and `compare_cost_methods` now allows half a cent.
+
 **You can now check a supplier's EX number yourself.** When a foreign supplier's VAT number ends with "EX", the assistant gives you the link to the European Commission's check, which shows in which countries the supplier's small-business exemption applies. The check shows today's state, so for an earlier invoice also ask the supplier from which date it applies in Estonia.
 
 Details: https://ec.europa.eu/taxation_customs/sme-verification in the `limited_vat` texts (`limited_vat_supplier_ex_number`, `ex_supplier_note`, mode `guide`) and in the booking note. Calculations do not change.

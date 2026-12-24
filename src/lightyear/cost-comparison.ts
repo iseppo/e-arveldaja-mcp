@@ -49,14 +49,14 @@ export async function compareCostMethods(
     const held = trades.find(t => t.pool || t.fx_review_reason);
     if (held) {
       throw new CostBasisError(`The statement alone does not give the EUR amount of the ${held.type === "Buy" ? "purchase" : "sale"} on ${held.date}. ` +
-        (held.pool ? "It was settled with foreign currency kept at Lightyear. Compare the methods from the booked amounts instead." : held.fx_review_reason!.message));
+        (held.pool ? "It was settled with foreign currency kept at Lightyear. The comparison is not available for such trades. Ask the accountant about the effect of a change." : held.fx_review_reason!.message));
     }
     // The extractor pairs a purchase with the conversion's gross amount. Here every cent must have come from it.
     const uncovered = trades.find(t => t.type === "Buy" && normalizedCurrency(t.ccy) !== "EUR" && !selected.some(row => t.conversion_row_indexes.includes(row.row_index) &&
       normalizedCurrency(row.ccy) === normalizedCurrency(t.ccy) && moneyToSafeCents(row.net_amount) === moneyToSafeCents(t.gross_amount_ccy)));
     if (uncovered) {
       throw new CostBasisError(`The statement alone does not give the EUR amount of the purchase on ${uncovered.date}. Its currency conversion after the fee does not equal the amount paid, ` +
-        "so foreign currency kept at Lightyear was also used or left over. Compare the methods from the booked amounts instead.");
+        "so foreign currency kept at Lightyear was also used or left over. The comparison is not available for such trades. Ask the accountant about the effect of a change.");
     }
     return computeTradesProjection({
       trades, ledger, reporting_method, gainsMap: new Map(), existingRefs: new Set(), seedWarnings: [], gainsRows: null,

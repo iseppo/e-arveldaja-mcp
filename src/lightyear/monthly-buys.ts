@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents } from "./fx.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
 import { todayInTallinn } from "../local-date.js";
 import { parseStrictMonth } from "../strict-date.js";
 import type { TradeCommand, TradesProjection } from "./trade-projection.js";
@@ -76,7 +76,7 @@ export function monthlySummary(
         !/^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/.test(ticker) || !/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(isin) ||
         KNOWN_CASH_EQUIVALENT_TICKERS.has(ticker) || !(quantity > 0) || !(price_per_share > 0) ||
         cash === null || net === null || fee === null || net <= 0 || fee < 0 || cash !== net + fee ||
-        moneyToSafeCents(quantity * price_per_share) !== net) {
+        !matchesOrderPrice(quantity, price_per_share, net / 100)) {
       return "Monthly booking requires only direct EUR equity buys with unique order references, timestamps, ISINs, quantities, prices and reconciled cents. Review the complete statement without filtering it.";
     }
     refs.add(reference);

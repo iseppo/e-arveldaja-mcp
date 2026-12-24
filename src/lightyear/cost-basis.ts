@@ -2,7 +2,7 @@ import { z } from "zod";
 import { createHash } from "node:crypto";
 import { isStrictDate } from "../strict-date.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents } from "./fx.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
 import type { InvestmentTrade } from "./trade-extraction.js";
 
 const isinPattern = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/;
@@ -92,12 +92,11 @@ const nonTrades = new Set(["Deposit", "Withdrawal", "Distribution", "Dividend", 
  * purchases without an opening ledger and sales using broker FIFO. */
 export function validOrderAmounts(row: AccountStatementRow): boolean {
   const quantity = row.quantity_text ?? String(row.quantity);
-  const priceCents = moneyToSafeCents(row.quantity * row.price_per_share);
   const consideration = row.type === "Buy" ? row.net_amount : row.gross_amount;
   return (row.type === "Buy" || row.type === "Sell") &&
     quantityPattern.test(quantity) && Number(quantity) === row.quantity && row.quantity > 0 &&
     row.tax_amount === 0 &&
-    priceCents !== null && priceCents > 0 && priceCents / 100 === consideration &&
+    consideration > 0 && matchesOrderPrice(row.quantity, row.price_per_share, consideration) &&
     [row.gross_amount, row.net_amount, row.fee].every(value => {
       const cents = moneyToSafeCents(value);
       return cents !== null && cents >= 0 && cents / 100 === value;

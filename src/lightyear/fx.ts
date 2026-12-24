@@ -154,6 +154,11 @@ export function agreesToCent(left: number, right: number): boolean {
   return Math.abs(roundMoney(left) - roundMoney(right)) <= LEGACY_CENT_MATCH_TOLERANCE;
 }
 
+/** The broker may round an exact half cent either way, so a consideration may differ by half a cent, no more. */
+export function matchesOrderPrice(quantity: number, price: number, consideration: number): boolean {
+  return Math.abs(quantity * price - consideration) <= 0.005 + 1e-7;
+}
+
 export function moneyToPostingSafeCents(value: number): number | null {
   if (!Number.isFinite(value)) return null;
   const rounded = roundMoney(value);
