@@ -101,6 +101,12 @@ describe("year check 10 — loans and advances", () => {
     // A settlement that was itself reversed does not close an advance.
     expect(check(borrow, over, back, row(743, 107, 101, 9, 11), row(745, 101, 107, 9, 11, "2033-01-03"),
       row(746, 107, 101, 9, 11, "2033-01-04")).findings).toMatchObject([asked]);
+    const reopened = [row(743, 107, 101, 9, 12), row(745, 101, 107, 9, 12, "2033-01-03")];
+    const undo = row(746, 107, 101, 9, 12, "2033-01-04");
+    expect(check(...reopened).findings).toEqual([]);
+    expect(check(...reopened, { ...undo, parent_id: 745 }).findings).toMatchObject([{ ...asked, amounts: { advance: 9 } }]);
+    // A separate later advance does not reopen the settled one.
+    expect(check(...reopened, undo).findings).toEqual([]);
     const result = runYearCheck(ledger({ accounts, clients, dimensions, journals: [borrow, over, back] }));
     for (const detail of ["compact", "full"] as const) {
       const page = projectYearCheck(result, detail, 0);

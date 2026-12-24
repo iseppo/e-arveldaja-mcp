@@ -2,6 +2,7 @@ import { verifiedPostingEurAmount } from "../../account-postings.js";
 import { positiveEurAmount } from "../../banking/eur-amount-proof.js";
 import { signedByInvoiceType } from "../../money.js";
 import { exactCents } from "../../money-cents.js";
+import { hasWrongSaleInvoiceType } from "../../sales/credit-note.js";
 import { gatherMonthEndScan } from "../../tools/financial-statements.js";
 import { yearChecks } from "./registry.js";
 import type { Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
@@ -12,6 +13,8 @@ interface Draft { text: string; cents?: number }
 // Lists can carry decimal strings. An unreadable, unconverted or contradictory
 // amount is named as unknown, never dropped, and never aborts the report.
 function invoiceCents(i: PurchaseInvoice | SaleInvoice): number | undefined {
+  // RIK books the old credit note spelling as an ordinary sale: the sign is uncertain.
+  if ("sale_invoice_type" in i && hasWrongSaleInvoiceType(i)) return;
   const read = (value: unknown) => {
     if (value == null) return;
     if (typeof value === "string" && !/^-?\d+(?:\.\d+)?$/.test(value)) throw new Error("unreadable amount");

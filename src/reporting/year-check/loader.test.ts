@@ -329,6 +329,10 @@ describe("GET list evidence", () => {
     data.transactions!.push({ ...tx, id: 73530, status: "PROJECT", amount: 50000, base_amount: 0 });
     expect(await text(5)).toBe("Kinnitamata on Pangatehing 73530 (summa teadmata).");
     data.transactions!.pop();
+    const sale = { ...data.sales![0], status: "PROJECT" as const, gross_price: 500 };
+    data.sales!.push({ ...sale, id: 73531, sale_invoice_type: "CREDIT_INVOICE" }, { ...sale, id: 73532, sale_invoice_type: "CREDIT-INVOICE" });
+    expect(await text(5)).toBe("Kinnitamata on Müügiarve 73532 (-500.00 EUR), Müügiarve 73531 (summa teadmata).");
+    data.sales!.splice(-2);
     const entry = data.journals[1];
     data.journals.push({ ...entry, id: 73540, registered: false });
     expect(await text(11)).toBe("Kinnitamata on Kanne 73540 (163.52 EUR).");

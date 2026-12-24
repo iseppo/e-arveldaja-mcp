@@ -145,8 +145,19 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
     for (const r of before) if (r.account === id && !corrections.has(r)) opening.rows.push(r);
   }
   if (!holder) return;
-  for (const r of rows) {
-    if (r.j.effective_date <= data.end || r.role !== "advance" || r.j.operation_type === "INITIAL") continue;
+  const later = rows.filter(r => r.j.effective_date > data.end && r.role === "advance" && r.j.operation_type !== "INITIAL");
+  // A settlement that was itself reversed never closed the advance.
+  const undone = new Set<Movement>();
+  for (const r of later) {
+    const original = r.j.parent_id != null && !undone.has(r) && later.find(o => o.j.id === r.j.parent_id &&
+      o.account === r.account && o.cents === -r.cents && !undone.has(o));
+    if (original) {
+      undone.add(original);
+      undone.add(r);
+    }
+  }
+  for (const r of later) {
+    if (undone.has(r)) continue;
     advanceAfter += r.cents;
     if (balances.advance + advanceAfter <= 0) cleared = true;
   }
