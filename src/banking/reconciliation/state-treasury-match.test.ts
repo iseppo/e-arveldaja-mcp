@@ -282,6 +282,20 @@ describe("a state treasury payment kept in review", () => {
     expect(projection.skipped).toEqual([expect.objectContaining({ reason: expect.stringMatching(/#601 .*#602/) })]);
   });
 
+  it.each([["with a matched invoice beside it", true], ["without one", false]])("proposes no split that another body's longer number may contradict, %s", (_name, beside) => {
+    const own = (id: number, number: string, gross_price: number) => purchase({ id, number, gross_price, base_gross_price: gross_price, clients_id: TREASURY, client_name: "Rahandusministeerium" });
+    const pay = outgoing({ description: "Arve 1024 2; Arve 1025", ref_number: null, amount: 100 });
+    const invoices = [own(601, "1024", 60), own(603, "1025", 40), ...(beside ? [own(604, "999", 100)] : [])];
+    const reasons = (purchases: PurchaseInvoice[]) => {
+      const projection = project([pay], [], purchases);
+      expect(projection.confirms).toEqual([]);
+      return projection.skipped.map(row => row.reason).join(" ");
+    };
+    if (beside) expect(reasons(invoices)).toContain("add up exactly");
+    expect(reasons([...invoices, purchase({ id: 602, number: "1024/2", gross_price: 60 })])).not.toContain("add up exactly");
+    if (beside) expect(reasons([...invoices, purchase({ id: 602, number: "1024/2", gross_price: 60 })])).toContain("#602 (nr 1024/2)");
+  });
+
   it("confirms a row without a client by a whole order number", () => {
     const tx = outgoing({ clients_id: null, bank_account_no: IBAN, ref_number: null, description: "Tellimus 4500012345" });
     expect(project([tx], [], [purchase({ bank_account_no: null, number: "MA-88", notes: "Ostukorvi/tellimuse nr: 4500012345" })]).confirms)

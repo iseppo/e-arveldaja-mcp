@@ -477,7 +477,7 @@ export function computeExactMatchProjection(
       continue;
     }
     const eligibility = getInvoiceMatchEligibility(tx);
-    const payment = splitPaymentOf(tx);
+    const payment = { ...splitPaymentOf(tx), treasury: isStateTreasuryPayment(tx, treasuryClientIds) };
     // Labelled numbers, plus a period- or amount-shaped one that is a live invoice's number.
     const namedNumbers = withLedgerNumbers(invoiceNumbersNamedInText(tx.description), readingPool);
     const splitWithoutMatch = () => paymentTextSplitWithoutMatch(tx, payment, namedNumbers, readingPool,

@@ -66,12 +66,14 @@ const STATED_AMOUNT = /(?<![\p{L}\d./_-])\d+[.,]\d{2}(?=\s*(?:€|eur(?!\p{L})))
 
 /**
  * The text spells `number` inside the longer number `other`: "1024 2" may mean 1024 or 1024/2, but
- * "1024, 2.03.2026" only 1024: a longer reading never takes a part of a date or of an amount in euros. One that takes the whole of it still counts.
+ * "1024, 2.03.2026" only 1024: a longer reading never takes a part of a date or of the payment's own amount in euros (another amount proves nothing:
+ * "1024 2,50 EUR" may be 1024/2 and 50 euros). One that takes the whole of it still counts.
  */
-export function mayNameLongerNumber(read: PaymentText, number: string, other: string): boolean {
+export function mayNameLongerNumber(read: PaymentText, number: string, other: string, amount?: number): boolean {
   const own = spellings(read, number);
   if (own.length === 0) return false;
-  const wholes = [...read.body.matchAll(ORDINARY_DATE), ...read.body.matchAll(STATED_AMOUNT)].map(match => ({ start: match.index, end: match.index + match[0].length }));
+  const wholes = [...read.body.matchAll(ORDINARY_DATE), ...[...read.body.matchAll(STATED_AMOUNT)].filter(match => amount !== undefined
+    && Math.round(Number(match[0].replace(",", ".")) * 100) === Math.round(amount * 100))].map(match => ({ start: match.index, end: match.index + match[0].length }));
   const cutsWhole = (start: number, end: number) => wholes.some(whole =>
     start < whole.end && end > whole.start && (start > whole.start || end < whole.end));
   return spellings(read, other).some(([first, last]) => !cutsWhole(read.words[first]!.start, read.words[last]!.end)

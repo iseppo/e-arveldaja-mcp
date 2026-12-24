@@ -162,6 +162,7 @@ describe("receipt bank-link invoice number conflict", () => {
   it("leaves the payment unlinked when its text may name an invoice with a longer number", async () => {
     const numberedReceipt = { ...receipt, invoice_number: "1024" };
     const longer = { ...otherInvoice, id: 324, number: "1024/2" };
+    const wholeEuros = { ...longer, number: `1024/${Math.trunc(gross)}` };
     const run = async (existing: unknown[], mode: "dry_run" | "create_and_confirm", description = "Arve 1024 2", fresh: unknown[] = existing, freshFromRead = 1) => {
       const fake = transport(gross);
       let list = existing;
@@ -185,7 +186,7 @@ describe("receipt bank-link invoice number conflict", () => {
       expect(late.fake.api.transactions.confirm).not.toHaveBeenCalled();
     }
     // Neither a voided invoice, another number, a date nor an amount after the number holds the link.
-    for (const [existing, text] of [[[{ ...longer, status: "VOID" }], "Arve 1024 2"], [[{ ...longer, number: "1024/3" }], "Arve 1024 2"], [[longer], "Arve 1024 2.03.2026"], [[longer], "Arve 1024, 2.00 EUR"]] as const) {
+    for (const [existing, text] of [[[{ ...longer, status: "VOID" }], "Arve 1024 2"], [[{ ...longer, number: "1024/3" }], "Arve 1024 2"], [[longer], "Arve 1024 2.03.2026"], [[wholeEuros], `Arve 1024, ${gross.toFixed(2)} EUR`]] as const) {
       const linked = await run([...existing], "create_and_confirm", text);
       expect(linked.result.status).toBe("matched");
       expect(linked.fake.api.transactions.confirm).toHaveBeenCalledTimes(1);

@@ -570,7 +570,7 @@ export async function runSuggestMatches(
         matched_document_reference: bestMatch.type === "purchase_invoice" ? documentReferenceByInvoiceId.get(bestMatch.id)?.matchedReference : undefined }, readingPool);
       // The bank reference's invoices all being paid already leaves the invoice the text names as the payment's
       // likely target: its distribution is offered, the row still needs review.
-      const referencedAllPaid = referencedOthers.length > 0 && longer.length === 0 && referencedOthers.every(invoice => invoice.payment_status === "PAID");
+      const referencedAllPaid = referencedOthers.length > 0 && referencedOthers.every(invoice => invoice.payment_status === "PAID");
       // The payment's reviewed foreign amount settles this foreign invoice in
       // full: its row is the invoice's EUR base, the difference an FX row.
       let invoiceAmount = tx.amount;
@@ -661,7 +661,7 @@ export async function runSuggestMatches(
         const numberOf = (invoice: SaleInvoice | PurchaseInvoice) => bestMatch.type === "sale_invoice" ? saleInvoiceNumber(invoice as SaleInvoice) : (invoice as PurchaseInvoice).number;
         const best = invoiceLabel(bestMatch.type, bestMatch.id, bestMatch.number);
         const referenced = referencedOthers.map(invoice => invoiceLabel(bestMatch.type, invoice.id!, numberOf(invoice)));
-        if (referencedAllPaid) {
+        if (referencedAllPaid && distribution !== undefined) {
           manualReviewNotes.push(`The payment text names ${best} (${bestMatch.gross_price.toFixed(2)}), but the structured bank reference identifies `
             + `${referenced.join(", ")}, ${referenced.length === 1 ? "which is" : "which are"} already paid. The payment most likely settles ${best}: the distribution is proposed; `
             + "confirm it if the owner agrees.");

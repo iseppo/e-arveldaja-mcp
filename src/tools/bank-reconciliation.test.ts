@@ -336,6 +336,14 @@ describe("reconcile_transactions", () => {
         if (mode === "suggest") expect(held.matches[0]!.distribution).toBeUndefined();
       });
 
+      it("does not advise confirming one invoice beside a withheld split and a paid bank reference invoice", async () => {
+        const row = (await run("suggest", [...parts, longer, inv(9, "999", { payment_status: "PAID", bank_ref_number: "12344" })],
+          "Arve 1024 2; Arve 1025", { ref_number: "12344" })).matches[0]!;
+        expect(row.split_distribution).toBeUndefined();
+        expect(row.manual_review_required).toContain("no split is proposed until then");
+        expect(row.manual_review_required).not.toContain("the distribution is proposed");
+      });
+
       it("does not advise confirming beside a paid bank reference invoice", async () => {
         const row = (await run("suggest", [inv(10, "1024"), inv(9, "999", { payment_status: "PAID", bank_ref_number: "12344" }), inv(11, "1024/2", { gross_price: 70 })],
           "Arve 1024 2", { ref_number: "12344" })).matches[0]!;

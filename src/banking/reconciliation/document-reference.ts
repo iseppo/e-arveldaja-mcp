@@ -443,9 +443,11 @@ interface PaymentTextPayment {
   clientsId?: number | null;
   /** The payment's text and payee, to tell whether a number in it may be a part of a longer one. */
   text?: PaymentTextSource;
+  /** Paid by or to the state treasury, which stands for other bodies: the payee does not tell whose invoice it is. */
+  treasury?: boolean;
 }
 
-type PaymentTextSource = Pick<Transaction, "description" | "clients_id" | "bank_account_name">;
+type PaymentTextSource = Pick<Transaction, "amount" | "description" | "clients_id" | "bank_account_name">;
 
 interface NumberedMatch {
   type: NamedInvoicePoolEntry["type"];
@@ -463,7 +465,7 @@ interface NumberedMatch {
  * the state treasury is paid for other bodies, so there the payee settles nothing.
  */
 export function longerNumberInvoices(
-  tx: Pick<Transaction, "description" | "clients_id" | "bank_account_name">, match: NumberedMatch, pool: readonly NamedInvoicePoolEntry[], treasury = false,
+  tx: PaymentTextSource, match: NumberedMatch, pool: readonly NamedInvoicePoolEntry[], treasury = false,
 ): NamedInvoicePoolEntry[] {
   // Also when no label names the number: a bank reference may point to 2026-120 while the text says "2026-120/2".
   // An order reference that led to the invoice does not settle which number the text gives, so both are read.
@@ -473,7 +475,7 @@ export function longerNumberInvoices(
     && (tx.clients_id != null ? tx.clients_id === match.clients_id : sameFullCounterpartyName(tx.bank_account_name, match.client_name));
   return pool.filter(inv => inv.type === match.type && inv.id !== match.id && !isInvalidatedPurchaseInvoice(inv)
     && !(knownPayee && inv.clients_id != null && inv.clients_id !== match.clients_id)
-    && numbers.some(number => mayNameLongerNumber(read, number, inv.number))).sort((a, b) => a.id - b.id);
+    && numbers.some(number => mayNameLongerNumber(read, number, inv.number, tx.amount))).sort((a, b) => a.id - b.id);
 }
 
 /** The rest of a sentence that began with the number the text gives. */
@@ -489,7 +491,7 @@ function splitDoubt(payment: PaymentTextPayment, split: readonly SplitDistributi
   const members = pool.filter(inv => split.some(row => row.related_id === inv.id
     && row.related_table === (inv.type === "sale_invoice" ? "sale_invoices" : "purchase_invoices")));
   const doubts = members.flatMap(member => {
-    const longer = longerNumberInvoices(text, member, pool).filter(inv => !members.includes(inv));
+    const longer = longerNumberInvoices(text, member, pool, payment.treasury).filter(inv => !members.includes(inv));
     return longer.length === 0 ? [] : [`The payment text gives the number of ${invoiceLabel(member.type, member.id, member.number)}, ${longerNumberText(longer)}`];
   });
   return doubts.length === 0 ? undefined : `${doubts.join(" ")} Ask which invoices this payment settles; no split is proposed until then.`;
@@ -499,7 +501,7 @@ function splitDoubt(payment: PaymentTextPayment, split: readonly SplitDistributi
  * The payment as a split may use it: its currency only when stated explicitly, and only when a stated EUR base
  * amount agrees with the amount to the cent (otherwise "", which never splits).
  */
-export function splitPaymentOf(tx: Pick<Transaction, "amount" | "base_amount"> & PaymentTextSource): PaymentTextPayment {
+export function splitPaymentOf(tx: Pick<Transaction, "base_amount"> & PaymentTextSource): PaymentTextPayment {
   const raw = (tx as { cl_currencies_id?: unknown }).cl_currencies_id;
   const code = typeof raw === "string" ? raw.trim().toUpperCase() : "";
   const baseAgrees = tx.base_amount == null || Math.round(tx.base_amount * 100) === Math.round(tx.amount * 100);
