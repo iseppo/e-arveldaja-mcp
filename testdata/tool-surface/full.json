@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 250331,
+    "toolsListBytes": 250635,
     "descriptionsBytes": 37475,
-    "inputSchemasBytes": 176106,
+    "inputSchemasBytes": 176410,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 11291
@@ -5291,6 +5291,21 @@
               "type": "object"
             },
             "maxItems": 500,
+            "type": "array"
+          },
+          "separate_payments": {
+            "description": "Only when the owner confirmed it: lists of references that look like one payment (possible_duplicate) but are different payments",
+            "items": {
+              "items": {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 50,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100,
             "type": "array"
           }
         },

@@ -1,15 +1,23 @@
 import type { AccountStatementRow } from "./lightyear/csv.js";
-import { extractDistributions, extractLightyearDistributions } from "./lightyear/distribution-extraction.js";
-import { isCashEquivalentTicker, normalizedCurrency } from "./lightyear/fx.js";
+import { extractDistributions } from "./lightyear/distribution-extraction.js";
+import { fxReason, isCashEquivalentTicker, moneyToSafeCents, normalizedCurrency } from "./lightyear/fx.js";
+import { usdCentsToEurCents } from "./lightyear/usd-pool.js";
 import { foreignTaxCreditRates } from "./estonian-tax-rules-foreign-credit.js";
-import type { EcbRateDeps } from "./fx/ecb-rates.js";
+import { desandboxText } from "./external-text-renderer.js";
+import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "./fx/ecb-rates.js";
+import { isRateDayFor } from "./fx/target-days.js";
 import { roundMoney, roundMoneyExact } from "./money.js";
+import { isStrictDate } from "./strict-date.js";
 
 /**
  * Foreign income tax for TSD lisa 7 part Ib: pure calculation over neutral
  * income rows and owner-confirmed facts. Nothing about the payer is inferred
  * from the statement; a missing fact makes the row not ready.
  */
+
+/** The one form of references and other short texts, whichever source they come from, so equal values always match. */
+export const normalizeText = (value: string): string => desandboxText(value).trim();
+export const normalizeIsin = (value: string): string => normalizeText(value).toUpperCase();
 
 export type IncomeKind = "dividend" | "interest" | "fund_distribution";
 
@@ -25,8 +33,10 @@ export interface ForeignIncomeRow {
   withheld: number;
   instrument: string;
   isin: string;
-  /** The source's own amounts contradict each other or cannot be read. */
+  /** The source's own amounts contradict each other or cannot be read. Accepted certificate amounts replace them. */
   conflict?: string;
+  /** The source's date cannot be read. No certificate amount changes that. */
+  date_conflict?: string;
 }
 
 export interface Certificate {
@@ -57,7 +67,11 @@ export const NEEDS = {
   certificate: "Proof of the foreign tax: a certificate, or a bank transfer that shows both the income and the tax withheld.",
   certificate_per_payment: "The certificate must show each payment and agree with these amounts. From a yearly total, part Ib can only be filled in for the month the certificate arrived.",
   certificate_acceptance: "The EMTA page names the foreign tax authority, the withholding agent and a bank, but does not say whether an investment firm's statement is enough. Ask EMTA or your accountant.",
-  conflicting_facts: "Two entries in payer_facts give different answers for this payment. Keep the right one.",
+  fund_or_company: "Whether the payer is an ordinary company or a fund (pass is_fund true or false). Many ETFs have an Irish or Luxembourg ISIN, and fund payments do not belong in part Ib.",
+  conflicting_facts: "payer_facts give different answers for this payment, or contradict the source, on the fields in `conflicting`. Keep the right one.",
+  possible_duplicate: "This looks like the same payment given twice: same day, amounts and currency as the payments in possible_duplicate_of. If it is one payment, leave one copy out of rows. " +
+    "If the owner confirms they are separate payments, pass their references together in separate_payments.",
+  future_date: "The date received is after today. Check the date.",
   estonian_rate: "Income received before 2025: the EMTA page does not say which Estonian rate caps the credit, and here it changes the amount. Ask EMTA.",
   source_amounts: "The amounts or the date of this payment cannot be used as given (see problem). Check the original document.",
   ecb_rate: "No usable ECB rate for this day and currency (see problem). A rate for today is not final yet. For a currency the ECB does not quote, use that country's central bank rate of the day and pass the amounts in EUR.",
@@ -66,6 +80,8 @@ export const NEEDS = {
 export type DocumentCode = "certificate" | "w8ben_e" | "tm3";
 
 export interface ValuedRow extends ForeignIncomeRow {
+  /** References of payments that may be this same payment. */
+  possible_duplicate_of?: string[];
   /** Set when the amounts come from the certificate instead of the source. */
   statement_amounts?: { currency: string; gross: number; withheld: number };
   gross_eur: number | null;
@@ -85,7 +101,7 @@ export interface CreditLine extends ValuedRow {
   documents: DocumentCode[];
 }
 
-export interface PendingRow extends ValuedRow { facts: PayerFacts; needs: Need[]; problem?: string; documents: DocumentCode[] }
+export interface PendingRow extends ValuedRow { facts: PayerFacts; needs: Need[]; conflicting?: string[]; problem?: string; documents: DocumentCode[] }
 export interface ReviewRow extends ForeignIncomeRow { reason: "holding_at_least_10_percent" | "estonian_payer" }
 
 export interface ForeignTaxCreditResult {
@@ -98,7 +114,8 @@ export interface ForeignTaxCreditResult {
   zeroTaxInterest: number;
   /** Certificate amounts that themselves show no tax. */
   zeroTaxConfirmed: number;
-  possibleDuplicates: string[][];
+  /** References whose certificate_amounts were left out, because the certificate is not (yet) accepted proof. */
+  certificateAmountsNotUsed: string[];
   unusedInputs: string[];
 }
 
@@ -106,88 +123,100 @@ const KIND_BY_TYPE: Partial<Record<AccountStatementRow["type"], IncomeKind>> = {
   Dividend: "dividend", Interest: "interest", Distribution: "fund_distribution",
 };
 
-function statementRow(row: Pick<ForeignIncomeRow, "date" | "currency" | "gross" | "withheld" | "reference">, index: number): AccountStatementRow {
-  const [year, month, day] = row.date.split("-");
-  return {
-    row_index: index, date: `${day}/${month}/${year} 00:00:00`, reference: row.reference, ticker: "", isin: "", type: "Dividend",
-    quantity: 0, ccy: row.currency, price_per_share: 0, gross_amount: row.gross, fx_rate: 0, fee: 0,
-    net_amount: roundMoney(row.gross - row.withheld), tax_amount: row.withheld,
-  };
-}
-
 /** Neutral rows from Lightyear's own rows (statement CSV; the MCP activity parser returns the same shape). */
 export function foreignIncomeFromLightyear(rows: readonly AccountStatementRow[]): ForeignIncomeRow[] {
   const income = rows.filter(row => KIND_BY_TYPE[row.type] !== undefined);
   // Without outcomes nothing is fetched: a row that only lacks its rate is fine, any other reason is a fault in the row.
   const { distributions } = extractDistributions(income, new Set(), { fxSource: "ecb" });
-  return distributions.map(row => ({
-    source: "lightyear_statement",
-    reference: row.reference,
-    kind: isCashEquivalentTicker(row.ticker) && row.type === "Dividend" ? "fund_distribution" : KIND_BY_TYPE[row.type]!,
-    date: row.date, currency: row.currency, gross: row.gross_amount, withheld: row.tax_amount,
-    instrument: row.ticker, isin: row.isin,
-    ...(row.fx_review_reason && row.fx_review_reason.code !== "fx_rate_unbound" ? { conflict: row.fx_review_reason.message } : {}),
-  }));
+  return distributions.map(row => {
+    const reason = row.fx_review_reason;
+    return {
+      source: "lightyear_statement",
+      reference: normalizeText(row.reference),
+      kind: KIND_BY_TYPE[row.type]!,
+      date: row.date, currency: row.currency, gross: row.gross_amount, withheld: row.tax_amount,
+      instrument: normalizeText(row.ticker), isin: normalizeIsin(row.isin),
+      ...(reason && reason.code !== "fx_rate_unbound" ? { [reason.code === "invalid_date" ? "date_conflict" : "conflict"]: reason.message } : {}),
+    };
+  });
 }
 
-function mergeFacts(entries: readonly PayerFacts[]): { facts: PayerFacts; conflict: boolean } {
+/** Whether a key of applies_to names this payment, by its reference or its ISIN. */
+export const selects = (key: string, row: ForeignIncomeRow): boolean =>
+  key === row.reference || (row.isin !== "" && normalizeIsin(key) === row.isin);
+
+function mergeFacts(entries: readonly PayerFacts[]): { facts: PayerFacts; conflicting: string[] } {
   const facts: Record<string, unknown> = {};
-  let conflict = false;
+  const conflicting = new Set<string>();
   for (const entry of entries) {
     for (const [key, value] of Object.entries(entry)) {
       if (value === undefined) continue;
-      if (key in facts && JSON.stringify(facts[key]) !== JSON.stringify(value)) conflict = true;
+      if (key in facts && JSON.stringify(facts[key]) !== JSON.stringify(value)) conflicting.add(key);
       else facts[key] = value;
     }
   }
-  return { facts, conflict };
+  return { facts, conflicting: [...conflicting] };
 }
 
-type RowValue = Pick<ValuedRow, "gross_eur" | "withheld_eur" | "ecb"> & { problem?: string; rateProblem?: boolean };
+/** One check for the figures really used, whichever source they come from. */
+function sourceProblem(row: ForeignIncomeRow): string | undefined {
+  if (row.date_conflict !== undefined) return row.date_conflict;
+  if (!isStrictDate(row.date)) return "The date is not a valid calendar day.";
+  if (row.conflict !== undefined) return row.conflict;
+  if (!/^[A-Z]{3}$/.test(row.currency)) return "The currency is not a three-letter code.";
+  const gross = moneyToSafeCents(row.gross);
+  const withheld = moneyToSafeCents(row.withheld);
+  return gross !== null && withheld !== null && withheld >= 0 && gross > withheld ? undefined : "Gross must be above zero and above the tax withheld.";
+}
 
-/** EUR at the ECB rate of the day received for every row, also one the broker converted at its own rate. */
-async function valueRows(rows: readonly ForeignIncomeRow[], ecb: EcbRateDeps | undefined): Promise<Map<ForeignIncomeRow, RowValue>> {
-  const usable = rows.filter(row => row.conflict === undefined);
-  const { distributions } = await extractLightyearDistributions(usable.map(statementRow), "ecb", ecb);
-  const byIndex = new Map(distributions.map(item => [item.row_index, item]));
-  return new Map(rows.map((row): [ForeignIncomeRow, RowValue] => {
-    const valued = byIndex.get(usable.indexOf(row));
-    if (!valued) return [row, { gross_eur: null, withheld_eur: null, ...(row.conflict !== undefined ? { problem: row.conflict } : {}) }];
-    if (valued.fx_review_reason) {
-      return [row, { gross_eur: null, withheld_eur: null, problem: valued.fx_review_reason.message, rateProblem: valued.fx_review_reason.code.startsWith("ecb_") }];
-    }
-    const fx = valued.fx_provenance;
-    return [row, {
-      gross_eur: valued.gross_eur, withheld_eur: valued.tax_eur,
-      ...(fx?.source === "ecb" ? { ecb: { rate: fx.rate, rate_date: fx.rate_date } } : {}),
-    }];
-  }));
+type RowValue = Pick<ValuedRow, "gross_eur" | "withheld_eur" | "ecb"> & { problem?: string };
+
+/**
+ * EUR at the ECB rate of the day received, also for a row the broker converted
+ * at its own rate. Gross and tax are each converted directly from the amount
+ * paid; the booking helpers derive gross from a rounded net and tax instead.
+ */
+function valueRow(row: ForeignIncomeRow, outcomes: FrozenFxOutcomes): RowValue {
+  if (row.currency === "EUR") return { gross_eur: roundMoney(row.gross), withheld_eur: roundMoney(row.withheld) };
+  const failed = (problem: string): RowValue => ({ gross_eur: null, withheld_eur: null, problem });
+  const outcome = replayFrozenFx(outcomes, row.currency, row.date);
+  if (!outcome.ok) return failed(fxReason(outcome.code).message);
+  const { rate, rate_date } = outcome.rate;
+  if (!isRateDayFor(rate_date, row.date)) return failed("The ECB data has no rate for a day on which the ECB normally publishes one. Try again later.");
+  const [gross, withheld] = [row.gross, row.withheld].map(amount => usdCentsToEurCents(moneyToSafeCents(amount)!, rate));
+  if (gross == null || withheld == null) return failed(fxReason("ecb_response_invalid").message);
+  return { gross_eur: gross / 100, withheld_eur: withheld / 100, ecb: { rate, rate_date } };
+}
+
+function certificateNeeds({ certificate }: PayerFacts): Need[] {
+  if (certificate === undefined) return ["certificate"];
+  return [
+    ...(!certificate.confirms_each_payment ? ["certificate_per_payment" as const] : []),
+    ...(certificate.issuer === "investment_firm" && certificate.acceptance_confirmed !== true ? ["certificate_acceptance" as const] : []),
+  ];
 }
 
 function neededFacts(row: ForeignIncomeRow, facts: PayerFacts): Need[] {
-  const { certificate } = facts;
   return [
     ...(facts.payer_country === undefined ? ["payer_country" as const] : []),
     ...(facts.payer_name === undefined ? ["payer_name" as const] : []),
     ...(facts.payer_registry_code === undefined ? ["payer_registry_code" as const] : []),
+    ...(row.kind === "dividend" && facts.is_fund === undefined && /^(?:IE|LU)/.test(row.isin) ? ["fund_or_company" as const] : []),
     ...(row.kind === "dividend" && facts.holding_at_least_10_percent === undefined ? ["holding" as const] : []),
     ...(facts.max_rate_percent === undefined ? ["max_rate" as const] : []),
-    ...(certificate === undefined ? ["certificate" as const] : []),
-    ...(certificate && !certificate.confirms_each_payment ? ["certificate_per_payment" as const] : []),
-    ...(certificate?.issuer === "investment_firm" && certificate.acceptance_confirmed !== true ? ["certificate_acceptance" as const] : []),
+    ...certificateNeeds(facts),
   ];
 }
 
 /** Papers to get for one payment. `rate` hints never change an amount. */
 function documentsFor(row: ForeignIncomeRow, facts: PayerFacts, needs: readonly Need[]): DocumentCode[] {
   const share = row.gross > 0 ? row.withheld / row.gross : 0;
-  const maybeUs = facts.payer_country === "US" || (facts.payer_country === undefined && row.isin.startsWith("US"));
   const aboveMaximum = facts.max_rate_percent !== undefined
     ? row.withheld > roundMoneyExact([row.gross, facts.max_rate_percent], [100])
     : share > 0.16;
   return [
     ...(needs.some(need => need.startsWith("certificate")) ? ["certificate" as const] : []),
-    ...(row.kind === "dividend" && maybeUs && share >= 0.29 && share <= 0.31 ? ["w8ben_e" as const] : []),
+    ...(row.kind === "dividend" && facts.payer_country === "US" && share >= 0.29 && share <= 0.31 ? ["w8ben_e" as const] : []),
     ...(facts.payer_country !== "US" && aboveMaximum ? ["tm3" as const] : []),
   ];
 }
@@ -208,77 +237,124 @@ function creditOf(row: ValuedRow, maxRate: number): Pick<CreditLine, "creditable
   };
 }
 
-/** Same day, currency and amounts with different references, and no differing ISINs. */
-function possibleDuplicates(rows: readonly ForeignIncomeRow[]): string[][] {
+interface Candidate { original: ForeignIncomeRow; row: ForeignIncomeRow }
+
+/**
+ * Pairs with the same day, currency and amounts and no differing ISINs, unless
+ * the owner said they are separate payments. The source figures count as well
+ * as certificate figures: a certificate given for one copy must not hide the other.
+ */
+function possibleDuplicates(candidates: readonly Candidate[], separate: readonly (readonly string[])[]): Map<string, string[]> {
   const groups = new Map<string, ForeignIncomeRow[]>();
-  for (const row of rows) {
-    const key = [row.kind, row.date, row.currency, row.gross, row.withheld].join("|");
-    groups.set(key, [...(groups.get(key) ?? []), row]);
+  for (const { original, row } of candidates) {
+    for (const key of new Set([original, row].map(item => [item.date, item.currency, item.gross, item.withheld].join("|")))) {
+      groups.set(key, [...(groups.get(key) ?? []), original]);
+    }
   }
-  return [...groups.values()]
-    .filter(group => group.length > 1 && new Set(group.map(row => row.isin).filter(Boolean)).size < 2)
-    .map(group => group.map(row => row.reference));
+  const found = new Map<string, Set<string>>();
+  for (const group of groups.values()) {
+    for (const a of group) {
+      for (const b of group) {
+        if (a === b || (a.isin && b.isin && a.isin !== b.isin)) continue;
+        if (separate.some(list => list.includes(a.reference) && list.includes(b.reference))) continue;
+        found.set(a.reference, (found.get(a.reference) ?? new Set()).add(b.reference));
+      }
+    }
+  }
+  return new Map([...found].map(([reference, others]) => [reference, [...others]]));
 }
 
 export async function computeForeignTaxCredit(params: {
   rows: readonly ForeignIncomeRow[];
   facts: ReadonlyArray<PayerFacts & { applies_to: readonly string[] }>;
   certificateAmounts: readonly CertificateAmounts[];
+  /** Lists of references the owner confirmed as different payments. */
+  separatePayments: readonly (readonly string[])[];
+  /** YYYY-MM-DD in Tallinn. */
+  today: string;
   ecb?: EcbRateDeps;
 }): Promise<ForeignTaxCreditResult> {
-  const { rows, facts: factEntries, certificateAmounts } = params;
+  const { rows, facts: factEntries, certificateAmounts, separatePayments, today } = params;
   const result: ForeignTaxCreditResult = {
     lines: [], notReady: [], zeroTaxDividends: [], separateReview: [], funds: [], zeroTaxInterest: 0, zeroTaxConfirmed: 0,
-    possibleDuplicates: [], unusedInputs: [],
+    certificateAmountsNotUsed: [], unusedInputs: [],
   };
-  const known = new Set(rows.flatMap(row => [row.reference, ...(row.isin ? [row.isin] : [])]));
   const references = new Set(rows.map(row => row.reference));
-  result.unusedInputs = [
-    ...factEntries.flatMap(entry => entry.applies_to).filter(key => !known.has(key)),
-    ...certificateAmounts.map(entry => entry.reference).filter(reference => !references.has(reference)),
-  ];
+  result.unusedInputs = [...new Set([
+    ...factEntries.flatMap(entry => entry.applies_to).filter(key => !rows.some(row => selects(key, row))),
+    ...[...certificateAmounts.map(entry => entry.reference), ...separatePayments.flat()].filter(reference => !references.has(reference)),
+  ])];
 
-  const pending: Array<{ row: ForeignIncomeRow; facts: PayerFacts; conflict: boolean; statement?: ValuedRow["statement_amounts"] }> = [];
+  const isFund = (row: ForeignIncomeRow) => row.kind === "fund_distribution" || isCashEquivalentTicker(row.instrument.toUpperCase());
+  const fundIsins = new Set(rows.filter(isFund).map(row => row.isin).filter(Boolean));
+
+  const candidates: Candidate[] = [];
+  const pending: Array<Candidate & { facts: PayerFacts; conflicting: string[]; certified: boolean; problem?: string }> = [];
   for (const original of rows) {
-    const { facts, conflict } = mergeFacts(factEntries
-      .filter(entry => entry.applies_to.includes(original.reference) || (original.isin !== "" && entry.applies_to.includes(original.isin)))
+    const { facts, conflicting } = mergeFacts(factEntries
+      .filter(entry => entry.applies_to.some(key => selects(key, original)))
       .map(({ applies_to: _keys, ...entry }) => entry));
-    if (original.kind === "fund_distribution" || facts.is_fund === true) { result.funds.push(original); continue; }
-    if (!conflict && facts.payer_country === "EE") { result.separateReview.push({ ...original, reason: "estonian_payer" }); continue; }
-    if (!conflict && original.kind === "dividend" && facts.holding_at_least_10_percent === true) {
+    const knownFund = isFund(original) || fundIsins.has(original.isin);
+    if (knownFund && facts.is_fund === false && !conflicting.includes("is_fund")) conflicting.push("is_fund");
+    const unambiguous = conflicting.length === 0;
+
+    const amounts = certificateAmounts.find(entry => entry.reference === original.reference);
+    const certified = amounts !== undefined && unambiguous && certificateNeeds(facts).length === 0;
+    const { conflict: _conflict, ...withoutConflict } = original;
+    const row: ForeignIncomeRow = certified
+      ? { ...withoutConflict, gross: amounts.gross, withheld: amounts.withheld_tax, currency: normalizedCurrency(amounts.currency ?? original.currency) }
+      : original;
+    const problem = sourceProblem(row);
+    if (row.withheld !== 0 || row.kind !== "interest") candidates.push({ original, row });
+
+    if (!conflicting.includes("is_fund") && (knownFund || facts.is_fund === true)) { result.funds.push(original); continue; }
+    if (unambiguous && facts.payer_country === "EE") { result.separateReview.push({ ...original, reason: "estonian_payer" }); continue; }
+    if (unambiguous && original.kind === "dividend" && facts.holding_at_least_10_percent === true) {
       result.separateReview.push({ ...original, reason: "holding_at_least_10_percent" });
       continue;
     }
-    const certified = certificateAmounts.find(entry => entry.reference === original.reference);
-    const row: ForeignIncomeRow = certified
-      ? { ...original, gross: certified.gross, withheld: certified.withheld_tax, currency: normalizedCurrency(certified.currency ?? original.currency) }
-      : original;
-    if (certified) delete row.conflict;
-    if (row.withheld === 0 && row.conflict === undefined) {
+    if (amounts !== undefined && !certified) result.certificateAmountsNotUsed.push(original.reference);
+    if (row.withheld === 0 && problem === undefined) {
       if (certified) result.zeroTaxConfirmed++;
       else if (row.kind === "interest") result.zeroTaxInterest++;
       else result.zeroTaxDividends.push({ ...row, facts, gross_eur: null, withheld_eur: null, needs: [], documents: ["certificate"] });
       continue;
     }
-    pending.push({ row, facts, conflict,
-      ...(certified ? { statement: { currency: original.currency, gross: original.gross, withheld: original.withheld } } : {}) });
+    pending.push({ original, row, facts, conflicting, certified, ...(problem !== undefined ? { problem } : {}) });
   }
 
-  const values = await valueRows(pending.map(item => item.row), params.ecb);
-  for (const { row, facts, conflict, statement } of pending) {
-    const { problem, rateProblem, ...value } = values.get(row)!;
-    const valued: ValuedRow = { ...row, ...value, ...(statement ? { statement_amounts: statement } : {}) };
+  const duplicates = possibleDuplicates(candidates, separatePayments);
+  const duplicateOf = (row: ForeignIncomeRow) => {
+    const others = duplicates.get(row.reference);
+    return others ? { possible_duplicate_of: others } : {};
+  };
+  result.zeroTaxDividends = result.zeroTaxDividends.map(row => duplicates.has(row.reference)
+    ? { ...row, ...duplicateOf(row), needs: ["possible_duplicate"] } : row);
+
+  const canBeValued = (item: typeof pending[number]) => item.problem === undefined && item.row.date <= today;
+  const outcomes = await resolveFrozenFxOutcomes(pending
+    .filter(item => canBeValued(item) && item.row.currency !== "EUR").map(({ row }) => fxOutcomeKey(row.currency, row.date)), params.ecb);
+  for (const item of pending) {
+    const { original, row, facts, conflicting, certified } = item;
+    const { problem: rateProblem, ...value } = canBeValued(item) ? valueRow(row, outcomes) : { gross_eur: null, withheld_eur: null, problem: undefined };
+    const problem = item.problem ?? rateProblem;
+    const valued: ValuedRow = {
+      ...row, ...value, ...duplicateOf(row),
+      ...(certified ? { statement_amounts: { currency: original.currency, gross: original.gross, withheld: original.withheld } } : {}),
+    };
     const needs: Need[] = [
-      ...(problem !== undefined ? [rateProblem ? "ecb_rate" as const : "source_amounts" as const] : []),
-      ...(conflict ? ["conflicting_facts" as const] : []),
+      ...(item.problem !== undefined ? ["source_amounts" as const] : row.date > today ? ["future_date" as const] : []),
+      ...(rateProblem !== undefined ? ["ecb_rate" as const] : []),
+      ...(duplicates.has(row.reference) ? ["possible_duplicate" as const] : []),
+      ...(conflicting.length ? ["conflicting_facts" as const] : []),
       ...neededFacts(row, facts),
     ];
     const credit = needs.length === 0 ? creditOf(valued, facts.max_rate_percent!) : null;
     if (needs.length === 0 && credit === null) needs.push("estonian_rate");
     const documents = documentsFor(row, facts, needs);
-    if (credit === null) result.notReady.push({ ...valued, facts, needs, documents, ...(problem !== undefined ? { problem } : {}) });
-    else result.lines.push({ ...valued, gross_eur: valued.gross_eur!, withheld_eur: valued.withheld_eur!, facts, ...credit, documents });
+    if (credit === null) {
+      result.notReady.push({ ...valued, facts, needs, documents, ...(conflicting.length ? { conflicting } : {}), ...(problem !== undefined ? { problem } : {}) });
+    } else result.lines.push({ ...valued, gross_eur: valued.gross_eur!, withheld_eur: valued.withheld_eur!, facts, ...credit, documents });
   }
-  result.possibleDuplicates = possibleDuplicates([...pending.map(item => item.row), ...result.zeroTaxDividends]);
   return result;
 }

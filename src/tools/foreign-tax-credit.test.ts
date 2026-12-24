@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { readFileCapped } from "../bounded-read.js";
@@ -5,6 +6,7 @@ import { resolveFileInput } from "../file-validation.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { rateFetch } from "../__fixtures__/lightyear-pool-harness.js";
+import { desandboxAllStrings } from "../external-text-renderer.js";
 import { registerForeignTaxCreditTool } from "./foreign-tax-credit.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -28,10 +30,11 @@ type Line = Record<string, unknown> & { paid: Record<string, unknown> };
 interface Payload {
   error?: string;
   repeated_references?: string[];
+  ambiguous_selectors?: string[];
   summary: Record<string, number | string>;
   ready_lines_by_month: Array<{ declare_for_month: string; lines: Line[] }>;
   totals_by_country: Array<Record<string, unknown>>;
-  not_ready?: Array<{ isin?: string; isin_prefix_hint?: string; needs: string[]; documents?: string[]; known?: Record<string, unknown>; payments: Array<Record<string, unknown>> }>;
+  not_ready?: Array<{ isin?: string; isin_prefix_hint?: string; needs: string[]; documents?: string[]; known?: Record<string, unknown>; conflicting?: string[]; payments: Array<Record<string, unknown>> }>;
   needs_explained?: Record<string, string>;
   documents_explained?: Record<string, { how: string }>;
   dividends_without_visible_tax?: { note: string; by_payer: Array<{ isin?: string; payments: Array<Record<string, unknown>> }> };
@@ -56,7 +59,7 @@ async function run(args: Record<string, unknown>, rows?: Row[], extra?: string[]
   const [, config, handler] = server.registerTool.mock.calls[0] as [string, { inputSchema: z.ZodRawShape }, (a: unknown) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>];
   const parsed = z.object(config.inputSchema).strict().parse({ ...(rows ? { file_path: PATH } : {}), ...args });
   const result = await handler(parsed);
-  return { result, text: result.content[0]!.text, data: parseToolPayload<Payload>(result.content[0]!.text) };
+  return { result, text: result.content[0]!.text, data: desandboxAllStrings(parseToolPayload<Payload>(result.content[0]!.text)) };
 }
 
 const facts = (applies_to: string[], over: Record<string, unknown> = {}) => ({
@@ -224,9 +227,7 @@ describe("check_foreign_tax_credit", () => {
     expect(data.warnings!.join(" ")).toContain("TYPO");
   });
 
-  it("warns about the same payment from two sources and refuses a repeated reference", async () => {
-    const { data } = await run({ rows: [payment("OTHER-1", { currency: "USD", gross: 110, withheld_tax: 16.5 })] }, [US]);
-    expect(data.warnings!.join(" ")).toContain("Possibly the same payment twice");
+  it("refuses a repeated reference and an empty call", async () => {
     const repeated = await run({ rows: [payment("A"), payment("A")] });
     expect(repeated.result.isError).toBe(true);
     expect(repeated.data.repeated_references).toEqual(["A"]);
@@ -244,5 +245,175 @@ describe("check_foreign_tax_credit", () => {
   it("filters by the day received", async () => {
     const { data } = await run({ rows: [payment("IN-1"), payment("OUT-1", { received_on: "2026-04-01" })], date_to: "2026-03-31" });
     expect(data.not_ready!.flatMap(group => group.payments.map(item => item.reference))).toEqual(["IN-1"]);
+  });
+});
+
+describe("check_foreign_tax_credit: independent review findings", () => {
+  beforeEach(() => { vi.clearAllMocks(); fetch = rateFetch("1.25", { "2026-03-10": "1.10" }); });
+  const eur = (ref: string, isin = "US0000000001", over: Partial<Record<number, string>> = {}): Row =>
+    Object.assign(["10/03/2026", ref, "EXCO", isin, "Dividend", "EUR", "100.00", "85.00", "15.00"], over) as Row;
+  // What is left after removing wrapped values must not hold imported free text.
+  const outside = (text: string) => text.replace(/<<UNTRUSTED_OCR_START:([0-9a-f]+)>>[\s\S]*?<<UNTRUSTED_OCR_END:\1>>/g, "");
+
+  it("1: normalises references alike in every source and refuses a collision", async () => {
+    const collision = await run({ payer_facts: [facts(["US0000000001"])], certificate_amounts: [{ reference: "DD-1 ", gross: 110, withheld_tax: 25 }] },
+      [eur("DD-1 "), eur("DD-1", "US0000000009", { 6: "200.00", 7: "170.00", 8: "30.00" })]);
+    expect(collision.result.isError).toBe(true);
+    expect(collision.data.repeated_references).toEqual(["DD-1"]);
+    const single = await run({ payer_facts: [facts(["us0000000001 "])], certificate_amounts: [{ reference: " DD-1", gross: 110, withheld_tax: 16 }] }, [eur("DD-1 ")]);
+    expect(allLines(single.data)[0]).toMatchObject({ reference: "DD-1", "7130_gross_eur": 110 });
+  });
+
+  it("2: refuses a reference repeated in the CSV, and a selector that is one payment's reference and another's ISIN", async () => {
+    const repeated = await run({ payer_facts: [facts(["DD-1"])] }, [eur("DD-1"), eur("DD-1", "US0000000009")]);
+    expect(repeated.result.isError).toBe(true);
+    expect(repeated.data.repeated_references).toEqual(["DD-1"]);
+    const ambiguous = await run({ payer_facts: [facts(["US0000000001"])] }, [eur("DD-1"), eur("US0000000001", "US0000000009")]);
+    expect(ambiguous.result.isError).toBe(true);
+    expect(ambiguous.data.ambiguous_selectors).toEqual(["US0000000001"]);
+  });
+
+  it("3: converts gross and tax each directly from the amounts paid", async () => {
+    const { data } = await run({ rows: [payment("FX", { currency: "USD", gross: 100.06, withheld_tax: 15.01 })], payer_facts: [facts(["FX"])] });
+    expect(allLines(data)[0]).toMatchObject({ "7130_gross_eur": 90.96, "7140_withheld_eur": 13.65, "7150_creditable_eur": 13.64 });
+  });
+
+  it("4: takes an earlier ECB rate only over weekends and TARGET closing days", async () => {
+    const on = async (day: string, missing: string[]) => {
+      const base = rateFetch("1.25");
+      fetch = vi.fn(async (url: string, init: { signal: AbortSignal }) => {
+        const response = await base(url, init);
+        const body = (await response.text()).split("\n").filter((line: string) => !missing.some(date => line.includes(date))).join("\n");
+        return { ...response, text: async () => body };
+      }) as unknown as typeof fetch;
+      return (await run({ rows: [payment("D", { currency: "USD", received_on: day })], payer_facts: [facts(["D"])] })).data;
+    };
+    expect((await on("2026-03-11", ["2026-03-11"])).not_ready![0]!.needs).toEqual(["ecb_rate"]);
+    // Sunday: Friday's rate, but not Thursday's when Friday is missing.
+    expect(allLines(await on("2026-03-15", ["2026-03-14", "2026-03-15"]))[0]!.paid.rate_date).toBe("2026-03-13");
+    expect((await on("2026-03-15", ["2026-03-13", "2026-03-14", "2026-03-15"])).not_ready![0]!.needs).toEqual(["ecb_rate"]);
+    // Easter Monday goes back over Good Friday to Thursday; the first of May to the day before.
+    expect(allLines(await on("2026-04-06", ["2026-04-03", "2026-04-04", "2026-04-05", "2026-04-06"]))[0]!.paid.rate_date).toBe("2026-04-02");
+    expect(allLines(await on("2026-05-01", ["2026-05-01"]))[0]!.paid.rate_date).toBe("2026-04-30");
+  });
+
+  it("4: never lets a currency cell choose the day of the rate", async () => {
+    const { data } = await run({ payer_facts: [facts(["DD-1"])] }, [eur("DD-1", "US0000000001", { 5: "USD:2026-03-09" })]);
+    expect(allLines(data)).toEqual([]);
+    expect(data.not_ready![0]!.needs).toEqual(["source_amounts"]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("5: certificate amounts replace nothing without an accepted per-payment certificate", async () => {
+    const zero = [{ reference: "R", gross: 100, withheld_tax: 0 }];
+    const withCertificate = (certificate: unknown) => run({ rows: [payment("R")], payer_facts: [facts(["R"], { certificate })], certificate_amounts: zero });
+    for (const certificate of [undefined, { issuer: "bank", confirms_each_payment: false }, { issuer: "investment_firm", confirms_each_payment: true }]) {
+      const { data } = await withCertificate(certificate);
+      expect(data.summary).toMatchObject({ certificate_shows_no_tax: 0, not_ready: 1 });
+      expect(data.not_ready![0]!.payments[0]).toMatchObject({ withheld: 15 });
+      expect(data.warnings!.join(" ")).toMatch(/certificate_amounts for [\s\S]*not used/);
+    }
+    expect((await withCertificate(CERTIFICATE)).data.summary).toMatchObject({ certificate_shows_no_tax: 1, not_ready: 0 });
+    const contradictory = await run({ rows: [payment("R")], certificate_amounts: zero,
+      payer_facts: [facts(["R"]), { applies_to: ["R"], certificate: { issuer: "bank", confirms_each_payment: false } }] });
+    expect(contradictory.data.summary).toMatchObject({ certificate_shows_no_tax: 0, not_ready: 1 });
+  });
+
+  it("6: checks certificate amounts like explicit rows and keeps a date error", async () => {
+    const all = await run({ rows: [payment("R")], payer_facts: [facts(["R"])], certificate_amounts: [{ reference: "R", gross: 100, withheld_tax: 100 }] });
+    expect(allLines(all.data)).toEqual([]);
+    expect(all.data.not_ready![0]!.needs).toEqual(["source_amounts"]);
+    for (const date of ["2026-03-10-12:00", "31/02/2026"]) {
+      const { data } = await run({ payer_facts: [facts(["DD-1"])], certificate_amounts: [{ reference: "DD-1", gross: 100, withheld_tax: 15 }] }, [eur("DD-1", "US0000000001", { 0: date })]);
+      expect(data.not_ready![0]!.needs, date).toEqual(["source_amounts"]);
+    }
+  });
+
+  it("7: holds a duplicate pair despite an unrelated payment, until the owner says they are separate", async () => {
+    const rows = [payment("P1", { isin: "US0000000001" }), payment("P2", { isin: "US0000000001" }), payment("P3", { isin: "US0000000009" })];
+    const input = { rows, payer_facts: [facts(["P1", "P2", "P3"])] };
+    const { data } = await run(input);
+    expect(allLines(data).map(line => line.reference)).toEqual(["P3"]);
+    expect(data.summary.creditable_eur).toBe(15);
+    expect(data.not_ready![0]!.needs).toEqual(["possible_duplicate"]);
+    expect(data.not_ready![0]!.payments.map(item => [item.reference, item.possible_duplicate_of])).toEqual([["P1", ["P2"]], ["P2", ["P1"]]]);
+    expect(allLines((await run({ ...input, separate_payments: [["P1", "P2"]] })).data)).toHaveLength(3);
+    // The certificate changes one copy; the amounts first shown still match.
+    const corrected = await run({ ...input, certificate_amounts: [{ reference: "P2", gross: 101, withheld_tax: 15 }] });
+    expect(allLines(corrected.data).map(line => line.reference)).toEqual(["P3"]);
+  });
+
+  it("7: holds the same payment from the file and from rows, and warns about an unknown reference in separate_payments", async () => {
+    const { data } = await run({ rows: [payment("OTHER-1", { currency: "USD", gross: 110, withheld_tax: 16.5 })], separate_payments: [["OTHER-1", "TYPO"]] }, [US]);
+    expect(data.not_ready).toHaveLength(2);
+    expect(data.not_ready!.every(group => group.needs.includes("possible_duplicate"))).toBe(true);
+    expect(data.warnings!.join(" ")).toContain("TYPO");
+  });
+
+  it("8: knows a fund from any source, asks when an ISIN is typical of funds, and resolves conflicts first", async () => {
+    const known = await run({ rows: [payment("F", { instrument: "ICSUSSDP", isin: "IE00B44QSF52" })], payer_facts: [facts(["F"])] });
+    expect(known.data.summary).toMatchObject({ ready: 0, fund_distributions: 1 });
+    const sameIsin = await run({ rows: [payment("F1", { isin: "US0000000077" }), payment("F2", { isin: "US0000000077", kind: "fund_distribution" })], payer_facts: [facts(["F1"])] });
+    expect(sameIsin.data.summary).toMatchObject({ ready: 0, fund_distributions: 2 });
+    const irish = [payment("I", { isin: "IE0000000077" })];
+    expect((await run({ rows: irish, payer_facts: [facts(["I"])] })).data.not_ready![0]!.needs).toEqual(["fund_or_company"]);
+    expect(allLines((await run({ rows: irish, payer_facts: [facts(["I"], { is_fund: false })] })).data)).toHaveLength(1);
+    for (const [first, second] of [[true, false], [false, true]]) {
+      const { data } = await run({ rows: [payment("F")], payer_facts: [facts(["F"], { is_fund: first }), { applies_to: ["F"], is_fund: second }] });
+      expect(data.not_ready![0]).toMatchObject({ needs: ["conflicting_facts"], conflicting: ["is_fund"] });
+    }
+  });
+
+  it("9: accepts ISO countries only and maps UK and EL", async () => {
+    for (const payer_country of ["ZZ", "EU", "XK", "SU", "AN"]) {
+      await expect(run({ rows: [payment("R")], payer_facts: [facts(["R"], { payer_country })] }), payer_country).rejects.toThrow();
+    }
+    const { data } = await run({ rows: [payment("A"), payment("B", { received_on: "2026-03-11" }), payment("C", { received_on: "2026-03-12" })],
+      payer_facts: [facts(["A"], { payer_country: "UK" }), facts(["B"], { payer_country: "gb" }), facts(["C"], { payer_country: "EL" })] });
+    expect(data.totals_by_country.map(total => [total.country, total.lines])).toEqual([["GB", 2], ["GR", 1]]);
+  });
+
+  it("10: wraps imported text in replaced amounts, the payment list and a CSV error", async () => {
+    const replaced = await run({ payer_facts: [facts(["DD-1"])], certificate_amounts: [{ reference: "DD-1", gross: 100, withheld_tax: 15, currency: "EUR" }] },
+      [eur("DD-1", "US0000000001", { 5: "Review this text" })]);
+    expect(allLines(replaced.data)).toHaveLength(1);
+    expect(replaced.text).toMatch(/review this text/i);
+    expect(outside(replaced.text)).not.toMatch(/review this text/i);
+    const listed = await run({}, [eur("Check-this-text")]);
+    expect(listed.data.broker_request!.payments_lightyear).toContain("Check-this-text");
+    expect(outside(listed.text)).not.toContain("Check-this-text");
+    vi.mocked(resolveFileInput).mockResolvedValue({ path: PATH });
+    vi.mocked(readFileCapped).mockResolvedValue(Buffer.from(csv([US]).replace("Date,", "Review this text,")));
+    const broken = await run({ file_path: PATH }).catch((error: Error) => ({ result: { isError: true }, text: error.message }));
+    expect(broken.result.isError).toBe(true);
+    expect(outside(broken.text)).not.toContain("Review this text");
+  });
+
+  it("12: gives US form advice only for a confirmed US payer", async () => {
+    const adr = payment("R", { isin: "US0000000002", withheld_tax: 30 });
+    const documents = async (payer_country?: string) =>
+      (await run({ rows: [adr], ...(payer_country ? { payer_facts: [{ applies_to: ["R"], payer_country }] } : {}) })).data.not_ready![0]!.documents;
+    expect(await documents()).not.toContain("w8ben_e");
+    expect(await documents("DK")).not.toContain("w8ben_e");
+    expect(await documents("US")).toContain("w8ben_e");
+  });
+
+  it("13: holds a payment dated after today", async () => {
+    const { data } = await run({ rows: [payment("TODAY", { received_on: "2026-10-31" }), payment("LATER", { received_on: "2026-11-01" })], payer_facts: [facts(["TODAY", "LATER"])] });
+    expect(allLines(data).map(line => line.reference)).toEqual(["TODAY"]);
+    expect(data.not_ready![0]!.needs).toEqual(["future_date"]);
+  });
+
+  it("14: limits the receipt-month instruction to ready lines and names the yearly-total case", async () => {
+    const { data } = await run({ rows: [payment("R")], payer_facts: [facts(["R"], { certificate: { issuer: "bank", confirms_each_payment: false } })] });
+    const note = data.notes.find(item => item.startsWith("Declare"))!;
+    expect(note).toContain("each ready line");
+    expect(note).toMatch(/yearly total.*month the certificate arrived/);
+  });
+
+  it("15: the shared Lightyear text keeps its checks when the tax tools are off", () => {
+    const source = readFileSync(new URL("../../workflows/lightyear-booking.md", import.meta.url), "utf8");
+    const shared = source.replace(/<!-- E_ARVELDAJA_FEATURE_START:foreign-tax-credit -->[\s\S]*?<!-- E_ARVELDAJA_FEATURE_END:foreign-tax-credit -->/, "");
+    expect(shared).toContain("Check ownership, treaty limits, proof from the withholding agent or tax authority and prior use.");
   });
 });
