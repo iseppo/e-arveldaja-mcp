@@ -4464,11 +4464,11 @@ describe("reconcile_inter_account_transfers", () => {
       expect(smallOneCent.api.transactions.confirm).toHaveBeenCalledWith(8404, [
         { related_table: "accounts", related_id: 1020, related_sub_id: 100, amount: 0.07 },
       ], expect.objectContaining({ autoFixClientsId: false, expectedTransaction: expect.objectContaining({contract: "bank_transaction_material_v1"}), expectedLinkedInvoices: expect.any(Object) }));
-      expect(smallAuditCalls).toHaveLength(1);
-      expect(smallAuditCalls[0]![0].summary).toBe(
+      expect(smallAuditCalls.map(call => call[0].action)).toEqual(["UPDATED", "CONFIRMED"]);
+      expect(smallAuditCalls[1]![0].summary).toBe(
         "Confirmed one-sided inter-account transfer 0.07 EUR (Wise -> LHV)",
       );
-      expect(smallAuditCalls[0]![0].details).toEqual({
+      expect(smallAuditCalls[1]![0].details).toEqual({
         amount: 1, currency: "USD", amount_eur: 0.07, date: "2026-07-15",
       });
 
