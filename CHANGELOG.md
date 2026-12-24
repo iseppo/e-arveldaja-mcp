@@ -4,7 +4,7 @@
 
 **You can check the year’s books before you close them.** You get up to ten questions at a time, a list of what could not be checked and a count of the questions left. The check changes nothing. Review each correction separately.
 
-Details: `year-end-check` runs the 15 checks in `run_accounting_report` with `report: "year_check"`. Standard now exposes this existing tool alongside guided, guided-sales and full. Incomplete years are preliminary. Purchase details are selected by relevance and capped at 100. Both output modes page findings. A saved VAT status counts only for matching dates and registration. The report saves no answers and is not an audit or legal opinion.
+Details: `year-end-check` runs the 15 checks in `run_accounting_report` with `report: "year_check"`. Standard now exposes this existing tool alongside guided, guided-sales and full. Incomplete years are preliminary. Purchase details are selected by relevance and capped at 100. Unconfirmed rows are listed with their amounts under `pending`. A check that found nothing in confirmed entries then has the status `clean_except_pending`. A loan balance that changed direction during the period but ended at zero is a note, not a question. Both output modes page findings. A saved VAT status counts only for matching dates and registration. The report saves no answers and is not an audit or legal opinion.
 
 **Car VAT guidance now follows the invoice date.** The notification requirement for full deduction on business-only passenger cars applies through 2026. The guidance also explains restrictions on employee meals and accommodation, including the business-trip accommodation exception.
 

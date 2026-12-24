@@ -10,19 +10,22 @@ export { yearChecks };
 export const detailGetLimit = 100;
 export const purchaseDetailLimit = 100;
 
-type CheckSummary = CheckStatus & { id: number; name: string; count: number; gaps: string[]; note?: string; gap_client_ids?: number[] };
+type CheckSummary = CheckStatus & { id: number; name: string; count: number; gaps: string[]; note?: string; pending?: string; gap_client_ids?: number[] };
 
-function summarize({ id, name, codes }: CheckDefinition, result: CheckResult): CheckSummary {
+function summarize({ id, name, codes }: CheckDefinition, result: CheckResult, pending?: string): CheckSummary {
   const count = result.findings.length;
   const reasons = [...new Set(result.gaps)];
   const gaps = reasons.length <= 8 ? reasons : [...reasons.slice(0, 7), `Veel ${reasons.length - 7} kontrollimata asjaolu.`];
-  const base = { id, name, count, gaps, ...(result.note && { note: result.note }),
+  const base = { id, name, count, gaps, ...(result.note && { note: result.note }), ...(pending && { pending }),
     ...(result.gapClientIds?.length ? { gap_client_ids: result.gapClientIds } : {}) };
   for (const f of result.findings) {
     if (!Object.hasOwn(codes, f.code)) throw new Error(`Undeclared year_check ${id} code: ${f.code}`);
   }
   if (result.findings.some(f => codes[f.code].found)) return { ...base, status: "found" };
   if (gaps.length) return { ...base, status: "could_not_check", reason: gaps[0] };
+  if (pending) {
+    return { ...base, status: "clean_except_pending", ...(result.notApplicable && { reason: result.notApplicable }) };
+  }
   if (result.notApplicable) return { ...base, status: "not_applicable", reason: result.notApplicable };
   return { ...base, status: "clean" };
 }
@@ -92,7 +95,7 @@ export function runYearCheck(data: YearLedger): YearCheckResult {
         ...(assets && assets > 0 && exposure != null
         ? { percent_of_assets: roundMoney(100 * Math.abs(exposure) / assets) } : {}) });
     }
-    return summarize(check, { ...result, gaps: [...(coverage.gaps.get(id) ?? []), ...(result.gaps ?? [])] });
+    return summarize(check, { ...result, gaps: [...(coverage.gaps.get(id) ?? []), ...(result.gaps ?? [])] }, coverage.pending.get(id));
   });
   return {
     report: "year_check", detail_get_limit: detailGetLimit, year: data.year, period: data.period, as_of: data.asOf, checked_through: data.end,

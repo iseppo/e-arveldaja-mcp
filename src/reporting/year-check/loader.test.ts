@@ -240,19 +240,29 @@ describe("GET list evidence", () => {
   it("only flags in-period drafts for affected checks, including invoice and transaction drafts", async () => {
     const data = yearScenario("clean");
     data.journals.push({ ...data.journals[1], registered: false, id: 71301, effective_date: "2031-12-31" });
-    expect((await fixture(data).full()).checks.filter(c => c.gaps.length)).toEqual([]);
+    expect((await fixture(data).full()).checks.filter(c => c.gaps.length || c.pending)).toEqual([]);
     data.journals.at(-1)!.effective_date = data.end;
     const result = await fixture(data).full();
-    expect(result.checks.filter(c => c.gaps.some(g => g.includes("71301"))).map(c => c.id)).toEqual([2, 4, 5, 6, 7, 11]);
+    expect(result.checks.filter(c => c.pending?.includes("71301")).map(c => c.id)).toEqual([2, 4, 5, 6, 7, 11]);
+    // A draft alone never hides that the confirmed entries were checked.
+    expect(result.checks.filter(c => c.gaps.length)).toEqual([]);
+    expect(result.checks.find(c => c.id === 5)).toMatchObject({ status: "clean_except_pending" });
     data.journals.at(-1)!.postings = [{ accounts_id: 81010, amount: 5, type: "C" }];
-    expect((await fixture(data).full()).checks.filter(c => c.gaps.length).map(c => c.id)).toEqual([2, 3, 7, 9, 11]);
+    const dividend = await fixture(data).full();
+    expect(dividend.checks.filter(c => c.pending).map(c => c.id)).toEqual([2, 3, 7, 9, 11]);
+    // "Not applicable" would deny the waiting entry.
+    expect(dividend.checks.find(c => c.id === 9)).toMatchObject({ status: "clean_except_pending", reason: expect.any(String) });
     data.journals.pop();
     data.sales!.push({ ...data.sales![0], id: 71302, status: "PROJECT" });
     data.transactions!.push({ id: 71303, status: "PROJECT", date: data.end, accounts_id: 81001,
       accounts_dimensions_id: 81222, cl_currencies_id: "EUR", amount: 15, type: "D" });
     const drafts = await fixture(data).full();
-    expect(drafts.checks.find(c => c.id === 5)!.gaps.join()).toContain("71302");
-    expect(drafts.checks.find(c => c.id === 11)!.gaps.join()).toContain("71303");
+    expect(drafts.checks.find(c => c.id === 5)!.pending).toContain("71302 (163.52 EUR)");
+    expect(drafts.checks.find(c => c.id === 11)!.pending).toContain("71303 (15.00 EUR)");
+    // Missing evidence still outranks a draft.
+    data.purchases = null;
+    expect((await fixture(data).full()).checks.find(c => c.id === 5))
+      .toMatchObject({ status: "could_not_check", pending: expect.stringContaining("71303") });
   });
 
   it("isolates unvalued positions by account and period and identifies the affected journal", async () => {
@@ -289,7 +299,27 @@ describe("GET list evidence", () => {
     for (let i = 0; i < 16; i++) data.journals.push({ ...entry, registered: false, id: 72501 + i });
     entry.postings[0].cl_currencies_id = "USD";
     const result = await fixture(data).full();
-    for (const c of result.checks.filter(c => [5, 7, 11].includes(c.id))) expect(c.gaps.join()).toContain(String(entry.id));
+    for (const c of result.checks.filter(c => [5, 7, 11].includes(c.id))) {
+      expect(c.gaps.join()).toContain(String(entry.id));
+      expect(c).toMatchObject({ status: "could_not_check", pending: expect.stringContaining("7250") });
+    }
+  });
+
+  it("shows the largest and unreadable drafts first, totals the rest and survives decimal strings", async () => {
+    const data = yearScenario("clean");
+    const draft = (id: number, gross_price: unknown, extra = {}) =>
+      data.purchases!.push({ ...data.purchases![0], id, status: "PROJECT", gross_price, ...extra } as never);
+    for (let i = 0; i < 6; i++) draft(73501 + i, 1);
+    draft(73510, "50000.00");
+    draft(73511, 80, { cl_currencies_id: "USD" });
+    draft(73512, "n/a");
+    draft(73513, 90, { cl_currencies_id: "USD", base_gross_price: 77.5 });
+    const pending = (await fixture(data).full()).checks.find(c => c.id === 5)!.pending!;
+    expect(pending).toBe("Kinnitamata on Ostuarve 73511 (summa teadmata), Ostuarve 73512 (summa teadmata), " +
+      "Ostuarve 73510 (50000.00 EUR), Ostuarve 73513 (77.50 EUR), Ostuarve 73501 (1.00 EUR) ja veel 5, kokku 5.00 EUR.");
+    const entry = data.journals[1];
+    data.journals.push({ ...entry, id: 73520, registered: false });
+    expect((await fixture(data).full()).checks.find(c => c.id === 11)!.pending).toContain("Kanne 73520 (163.52 EUR)");
   });
 
   it("ignores later unvalued positions for a new party and a new clearing account", async () => {

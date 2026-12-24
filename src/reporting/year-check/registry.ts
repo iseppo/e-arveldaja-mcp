@@ -147,7 +147,7 @@ export const yearChecks: CheckDefinition[] = [
       return { accounts, opening: true, valuation: (j, a) => accounts.has(a.id) &&
         (j.effective_date <= data.end || (active.has(a.id) && loanRole(a) === "advance")) };
     },
-    codes: { loan_review: issue(2) },
+    codes: { loan_review: issue(2), loan_direction_settled: note },
   },
   {
     id: 11, name: "Omakapital", run: checkEquity,

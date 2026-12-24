@@ -178,6 +178,20 @@ describe("year check 2 – manual and bank postings", () => {
     expect(checkDuplicates(d).gaps?.join()).toMatch(/88601.*alamkonto/);
   });
 
+  it("uses the booked leg's only dimension when the payment itself has none", () => {
+    const d = books();
+    pay(d, 88201, { description: "Töövahendid" }, expense);
+    d.journals.push(manual(88911, { title: "Töövahendid", clients_id: null, document_number: null }));
+    const expected = checkDuplicates(d);
+    expect(expected).toMatchObject({ findings: [{ code: "duplicate_bank_row" }], gaps: [] });
+    Reflect.set(d.transactions![0], "accounts_dimensions_id", null);
+    expect(checkDuplicates(d)).toEqual(expected);
+    const leg = d.journals[0].postings.find(p => p.accounts_id === d.transactions![0].accounts_id)!;
+    leg.amount -= 1;
+    d.journals[0].postings.push({ ...leg, amount: 1, accounts_dimensions_id: dimension + 1 });
+    expect(checkDuplicates(d).gaps?.join()).toMatch(/88601.*mitmel alamkontol/);
+  });
+
   it("recognises a bank reference alone, even on an earlier manual booking and split bank leg", () => {
     const d = books();
     pay(d, 88201, { description: "Makse", bank_ref_number: "RX418" });

@@ -17,7 +17,7 @@ Start with what is known. Ask only for a fact that could change a relevant check
 Use Estonian formats for amounts (1 234,56 €) and dates (31.12.2026) in the owner summary.
 
 1. Start with `questions` from the first page, at most 10 groups. For each, give the amount, party and date in plain language, then ask what needs confirming. Match `first_finding` to the finding ID and use `question_group` for related evidence. Show the largest holders for a shared opening balance. Say which details are missing. Never guess a name. Keep every proven error and arithmetic difference visible separately.
-2. Under “Mida ei saanud kontrollida”, explain `could_not_check` and all `gaps`, even on checks with findings. Mention missing purchase details, drafts and `outside_scope` where relevant. Distinguish inapplicable checks from missing evidence.
+2. Under “Mida ei saanud kontrollida”, explain `could_not_check` and all `gaps`, even on checks with findings. State each unconfirmed row in `pending` once with its amount, and the count and total of the rest. Say when an amount is unknown. `clean_except_pending` means nothing was found in confirmed entries, not that the drafts were checked. Mention missing purchase details and `outside_scope` where relevant. Distinguish inapplicable checks from missing evidence.
 3. Give `answered_count` for previously confirmed facts and `totals.remaining` with counts by topic from `remaining_work`. Do not ask the deferred questions now.
 
 Read further evidence with `offset` set to `next_offset` until absent. Keep inputs unchanged. Use `detail: "full"` from offset zero for omitted detail. Restart if `ledger_fingerprint` changes. Never combine different runs or repeat questions across pages.

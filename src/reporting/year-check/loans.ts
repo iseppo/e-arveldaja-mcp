@@ -169,8 +169,17 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
   const noInterest = (lent > 0 && earned <= 0 && missingInterest("earned")) ||
     (borrowed > 0 && expense <= 0 && missingInterest("expense"));
   const openAdvance = advance > 0 && !cleared;
+  // A running account that changed direction but ended at zero leaves nothing
+  // to correct in the balances. Show it without asking a question.
+  // Opposite balances on two loan accounts are still open.
+  const open = new Map<number, number>();
+  for (const r of before) {
+    if (r.role === "lent" || r.role === "borrowed") open.set(r.account, (open.get(r.account) ?? 0) + r.cents);
+  }
+  const settled = peak > 0 && [...open.values()].every(cents => !cents) && !lent && !borrowed && !openAdvance;
   const notes: string[] = [];
   if (peak) notes.push("Laenu saldo suund oli vähemalt ühel päeval vastupidine.");
+  if (settled) notes.push("Perioodi lõpuks oli saldo null.");
   if (noInterest) notes.push("Laenu jäägi juurde ei leidnud aasta intressikannet.");
   if (related) notes.push("Laen võib olla seotud isikuga.");
   if (openAdvance) notes.push("Aruandva isiku ettemakse jäi avatuks.");
@@ -181,7 +190,7 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
   const ids = references.reverse().flatMap(r => r.j.id == null ? [] : [r.j.id]);
   if (cause?.id != null) ids.unshift(cause.id);
   return {
-    code: "loan_review", level: "question", date: date ?? data.end,
+    ...(settled ? { code: "loan_direction_settled", level: "info" } : { code: "loan_review", level: "question" }), date: date ?? data.end,
     ...(holder.name ? { party: holder.name } : {}),
     ...(c?.id != null ? { client_id: c.id } : clients.length === 1 ? { client_id: clients[0] } : {}),
     ...(clients.length > 1 ? { client_ids: clients } : {}), ...(dimensions.length ? { dimension_ids: dimensions } : {}),
@@ -190,8 +199,8 @@ function review(data: YearLedger, holder: Holder | undefined, rows: Movement[], 
     ...(cause?.id != null ? { cause_ids: ["journal:" + cause.id] } : {}),
     amounts: { lent: lent / 100, borrowed: borrowed / 100, advance: advance / 100, peak_reversed: peak / 100 },
     message: notes.join(" "),
-    question: openAdvance && !peak && !lent && !borrowed ? "Milliste kulude katteks jäi ettemakse?"
-      : "Kas saldod ja intressid vastavad kokkulepetele?",
+    ...(!settled && { question: openAdvance && !peak && !lent && !borrowed ? "Milliste kulude katteks jäi ettemakse?"
+      : "Kas saldod ja intressid vastavad kokkulepetele?" }),
     action: [peak || lent || borrowed ? "Võrdle põhiosa, intressi ja tasaarvestusi lepinguga. Laen võib olla intressita." : "",
       related && data.legalForm === "OU" && (lent > 0 || borrowed < 0) ?
         `Kontrolli osalust, juhatuse liikme rolli ja ${OU_LOAN_RESTRICTIONS_BASIS} erandeid.` : "",

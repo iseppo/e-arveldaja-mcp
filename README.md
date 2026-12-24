@@ -364,7 +364,7 @@ The 15 checks cover cash and bank balances, duplicates, payees, cut-off, unpaid 
 
 Call `run_accounting_report` with `{"report":"year_check","year":2032}`. Check the period returned. Use `date_from` and `date_to` for known boundaries. Pass confirmed `vat_history`, `asset_threshold_eur` or prior `approved_report` figures only where needed. A separate `limited_vat` status preview and approval can save the current company VAT status and start date. That setting affects bookkeeping. Never overwrite it for an earlier year. `answered_count` counts its reuse (0 or 1). Explicit VAT history replaces it for this run.
 
-The loader requests up to 100 journal details and 100 purchase details. It targets VAT and classification evidence first. Without a threshold it samples the 20 largest eligible purchases for assets and looks for recognised device names. Review `purchase_details_missing` and the gaps even when a check has findings. Both compact and full results use `next_offset` as the next `offset`. Start again if `ledger_fingerprint` changes.
+The loader requests up to 100 journal details and 100 purchase details. It targets VAT and classification evidence first. Without a threshold it samples the 20 largest eligible purchases for assets and looks for recognised device names. Review `purchase_details_missing` and the gaps even when a check has findings. Unconfirmed rows are listed separately under `pending`, the largest first, with a total for the rest. The status `clean_except_pending` covers confirmed entries only. Both compact and full results use `next_offset` as the next `offset`. Start again if `ledger_fingerprint` changes.
 
 ### Year-end close
 

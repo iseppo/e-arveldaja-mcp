@@ -98,4 +98,6 @@ export interface CheckResult {
 
 export type CheckStatus =
   | { status: "clean" | "found" }
+  /** Nothing found in confirmed entries. The drafts in `pending` were not assessed. */
+  | { status: "clean_except_pending"; reason?: string }
   | { status: "not_applicable" | "could_not_check"; reason: string };

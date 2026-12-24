@@ -83,6 +83,30 @@ describe("year check 10 — loans and advances", () => {
     ] }, row(709, 103, 101, 170, 12, "2032-05-23")).findings).toEqual([]);
   });
 
+  it("notes a temporary reversal without a question only when every balance ends at zero", () => {
+    const borrow = row(740, 101, 103, 45, 11);
+    const over = row(741, 103, 101, 70, 11, "2032-05-22");
+    const back = row(742, 101, 103, 25, 11, "2032-06-03");
+    const settled = check(borrow, over, back).findings;
+    expect(settled).toMatchObject([{ code: "loan_direction_settled", level: "info", amounts: { peak_reversed: 25 } }]);
+    expect(settled[0].question).toBeUndefined();
+    expect(settled[0].message).toMatch(/null.*seotud/u);
+    const asked = { code: "loan_review", level: "question", question: expect.any(String) };
+    expect(check(borrow, over).findings).toMatchObject([asked]);
+    expect(check(borrow, over, { ...back, effective_date: "2033-01-02" }).findings).toMatchObject([asked]);
+    expect(check(borrow, over, back, row(743, 107, 101, 9, 11)).findings).toMatchObject([asked]);
+    // Opposite balances on two accounts are still open, also within one direction.
+    expect(check(borrow, over, row(742, 101, 104, 25, 11, "2032-06-03")).findings).toMatchObject([asked]);
+    expect(check(borrow, over, back, row(744, 102, 101, 8, 11)).findings).toMatchObject([asked]);
+    const result = runYearCheck(ledger({ accounts, clients, dimensions, journals: [borrow, over, back] }));
+    for (const detail of ["compact", "full"] as const) {
+      const page = projectYearCheck(result, detail, 0);
+      expect(page.questions.filter(q => q.code.startsWith("loan"))).toEqual([]);
+      expect(page.findings.find(f => f.code === "loan_direction_settled")).toMatchObject({ level: "info",
+        amounts: { peak_reversed: 25 }, message: expect.stringContaining("seotud") });
+    }
+  });
+
   it("does not apply another person's interest, a draft or an interest receivable balance as principal", () => {
     const loan = row(711, 102, 101, 183, 14);
     const interest = row(712, 109, 105, 13, 14);

@@ -131,7 +131,8 @@ function readSources(data: YearLedger, gaps: string[]) {
   }
 
   const movements: Movement[] = [];
-  for (const tx of data.transactions ?? []) {
+  for (const source of data.transactions ?? []) {
+    let tx = source;
     if (isInvalidatedPurchaseInvoice(tx) || tx.status === "PROJECT") continue;
     if (!tx.accounts_id || tx.status !== "CONFIRMED" || !isStrictDate(tx.date)) {
       if (!isStrictDate(tx.date) || period(tx.date)) gaps.push(`Pangatehingu ${tx.id} konto, olek või kuupäev puudub.`);
@@ -139,13 +140,19 @@ function readSources(data: YearLedger, gaps: string[]) {
     }
     const journal = posted("TRANSACTION", tx.id!, tx.date);
     if (!journal) continue;
-    if (!tx.accounts_dimensions_id || journal.postings.some(p => !p.is_deleted &&
-      p.accounts_id === tx.accounts_id && !p.accounts_dimensions_id)) {
-      if (period(tx.date)) gaps.push(`Kande ${journal.id} pangareal puudub alamkonto. Topeltkirjendust ei saanud kontrollida.`);
+    // A payment made outside the bank often has its dimension only on the
+    // booked leg. Use it when that leg leaves a single possibility.
+    const account = tx.accounts_id;
+    const booked = new Set(journal.postings.filter(p => !p.is_deleted && p.accounts_id === account)
+      .map(p => p.accounts_dimensions_id));
+    const [only] = booked;
+    if (!tx.accounts_dimensions_id && only && booked.size === 1) tx = { ...tx, accounts_dimensions_id: only };
+    if (!tx.accounts_dimensions_id || [...booked].some(id => !id)) {
+      if (period(tx.date)) gaps.push(`Kande ${journal.id} konto ${account} ${[...booked].every(Boolean) && booked.size > 1 ? "read on mitmel alamkontol" : "real puudub alamkonto"}. Topeltkirjendust ei saanud kontrollida.`);
       continue;
     }
     // The booked bank leg establishes direction even for old unsigned rows.
-    const bank = net(journal, tx.accounts_id, tx.accounts_dimensions_id);
+    const bank = net(journal, account, tx.accounts_dimensions_id);
     const value = verifiedCents(tx.base_amount ?? (tx.cl_currencies_id === "EUR" ? tx.amount : undefined));
     if (!value || Math.abs(bank) !== value) {
       if (period(tx.date)) gaps.push(`Pangatehingu ${tx.id} ja kande ${journal.id} summat ei saanud võrrelda.`);
