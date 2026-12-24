@@ -1,0 +1,126 @@
+import { describe, expect, it } from "vitest";
+import { GOLDEN_CASES } from "../__fixtures__/camt-marker-golden.js";
+import {
+  buildDuplicateLookup, extractCamtDescriptionMetadata, findDuplicateTransactionIds, isTrustedCamtDescriptionMetadata,
+  renderCamtDescriptionDetailed, renderCamtDescriptionIbanOmitted, renderCamtDescriptionLegacyCut, renderCamtDescriptionWithTreasuryToken,
+  stripCamtDescriptionMetadata, trimCamtDescriptionToBudget,
+} from "./duplicate-identity.js";
+import { findCrossSourceMatches } from "./day-reconciliation.js";
+import { computeCamtImportProjection } from "./projection.js";
+import type { CamtParseResult, ParsedCamtEntry, Transaction } from "./types.js";
+import type { BankAccount } from "../types/api.js";
+
+// The state treasury's payment text: a 20-digit RKID token, the paying body, the invoice number and its date. Synthetic digits and names.
+const DIM = 77;
+const OWN = "EE382200221020145685";
+const TREASURY_IBAN = "EE932200221023778606";
+const TOKEN = "RKID:12345678901234567890 ";
+const REST = "NÄIDIS- JA DIGIMIN 2026 15 02.03.2026";
+const entry = (overrides: Partial<ParsedCamtEntry> = {}): ParsedCamtEntry => ({
+  ...GOLDEN_CASES.issue_example!, direction: "CRDT", counterparty_iban: TREASURY_IBAN, counterparty_name: "RAHANDUSMINISTEERIUM",
+  reference_number: undefined, end_to_end_id: undefined, instruction_id: undefined, bank_reference: "C8A32C96CA5FF1118B0F000000000001",
+  description: TOKEN + REST, duplicate: false, duplicate_transaction_ids: [], ...overrides,
+});
+const lhv = (overrides: Partial<ParsedCamtEntry> = {}) => entry({
+  source: "lhv", settlement_time: "2026-03-10T10:11:12+02:00", bank_reference: "0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0F", ...overrides,
+});
+/** As the API returns it: the bank reference and IBAN only in the marker. */
+const stored = (e: ParsedCamtEntry, description: string | undefined, overrides: Partial<Transaction> = {}): Transaction => ({
+  id: 501, status: "PROJECT", accounts_dimensions_id: DIM, type: e.direction === "CRDT" ? "D" : "C", amount: e.amount, date: e.date,
+  cl_currencies_id: e.currency, bank_ref_number: null, bank_account_no: null, bank_account_name: e.counterparty_name ?? null,
+  ref_number: e.reference_number ?? null, description, ...overrides,
+} as Transaction);
+const project = (entries: ParsedCamtEntry[], ledger: Transaction[]) => computeCamtImportProjection({
+  loaded: { entries, statement_metadata: { iban: OWN, period: {} }, summary: {} } as CamtParseResult,
+  accountsDimensionsId: DIM, dateFrom: undefined, dateTo: undefined, ledgerTransactions: ledger,
+  journalCoverage: { journals: [], accountId: 1020, bankAccounts: [{ iban_code: OWN, account_no: OWN } as BankAccount], accountDimensions: [],
+    interAccountResolver: () => ({ resolveInterAccount: () => ({ status: "none" }), hasOtherLabelledInterAccount: () => false }) },
+  resolveClient: async () => ({}), reportProgress: async () => {},
+});
+const text = (description: string | undefined) => stripCamtDescriptionMetadata(description);
+
+describe("a state treasury text that does not fit gives up its RKID token first", () => {
+  it("keeps the invoice number, the date and a verifiable marker with the IBAN", async () => {
+    const e = entry();
+    const rendering = renderCamtDescriptionDetailed(e.description, e);
+    expect(text(rendering.description)).toBe(REST);
+    expect(rendering.truncated).toEqual({ stored_length: REST.length, full_length: TOKEN.length + REST.length });
+    expect(isTrustedCamtDescriptionMetadata(stored(e, rendering.description))).toBe(true);
+    // The import may leave out a proven outside IBAN to save text; here it is what proves the treasury.
+    const [created] = (await project([e], [])).descriptors;
+    expect(text(created!.payload.description as string)).toBe(REST);
+    expect(extractCamtDescriptionMetadata(created!.payload.description as string).bank_account_no).toBe(TREASURY_IBAN);
+  });
+
+  it("leaves a text that fits, and any other text, exactly as before", () => {
+    const short = entry({ description: `${TOKEN}AMET 7 02.03.2026`, counterparty_iban: undefined });
+    expect(text(renderCamtDescriptionDetailed(short.description, short).description)).toBe(short.description);
+    for (const description of [`Makse ${TOKEN}${REST}`, `RKID:123 ${REST} ${REST}`, `${REST} ${REST} ${REST}`]) {
+      const other = entry({ description });
+      expect(renderCamtDescriptionDetailed(description, other).description).toBe(renderCamtDescriptionLegacyCut(description, other));
+    }
+  });
+
+  it("still cuts what is too long without the token", () => {
+    expect(trimCamtDescriptionToBudget(TOKEN + REST, 25)).toBe(REST.slice(0, 25).trimEnd());
+    expect(trimCamtDescriptionToBudget(`${TOKEN}${REST} | lisa`, 40)).toBe(REST);
+  });
+});
+
+describe.each([
+  ["CAMT", entry()],
+  ["CAMT with several text parts", entry({ description: `${TOKEN}NÄIDISMIN 2026 15 | 02.03.2026 | selgitus` })],
+  ["LHV MCP", lhv()],
+] as const)("re-import of a state treasury row: %s", (_name, e) => {
+  const forms = {
+    "stored now": renderCamtDescriptionDetailed(e.description, e).description,
+    "stored by the last release, cut with the token": renderCamtDescriptionWithTreasuryToken(e.description, e),
+    ...(e.source === "lhv" ? {} : {
+      "stored before the text trim": renderCamtDescriptionLegacyCut(e.description, e),
+      "stored whole by the last release, without the IBAN": renderCamtDescriptionIbanOmitted(e.description, e),
+    }),
+  };
+  it.each(Object.entries(forms))("recognises the row %s", async (_form, description) => {
+    const direct = stored(e, description, { bank_ref_number: e.bank_reference!,
+      // An `x=i` row is stored without the IBAN.
+      bank_account_no: extractCamtDescriptionMetadata(description).iban_omitted ? null : e.counterparty_iban! });
+    for (const row of [stored(e, description), direct, stored(e, description, { status: "CONFIRMED", clients_id: 9 })]) {
+      expect(findDuplicateTransactionIds(e, buildDuplicateLookup([row], DIM), new Set(), DIM)).toEqual([501]);
+      // By the exact key alone too: a repeated bank reference turns the reference lookup off.
+      expect(findDuplicateTransactionIds(e, buildDuplicateLookup([row], DIM), new Set([e.bank_reference!]), DIM)).toEqual([501]);
+      const projection = await project([e], [row]);
+      expect(projection.descriptors).toEqual([]);
+      expect(projection.skipped).toEqual([expect.objectContaining({ duplicate_transaction_ids: [501] })]);
+    }
+  });
+
+  it("does not take another payment's shortened row for this one", () => {
+    const other = { ...e, bank_reference: `${e.bank_reference!.slice(0, -1)}2` };
+    const row = stored(other, renderCamtDescriptionDetailed(other.description, other).description);
+    expect(findDuplicateTransactionIds(e, buildDuplicateLookup([row], DIM), new Set(), DIM)).toEqual([]);
+  });
+});
+
+describe("a state treasury row of the other source", () => {
+  const outcome = (entries: ParsedCamtEntry[], ledger: Transaction[]) => {
+    const result = findCrossSourceMatches({ entries, ledger, dimension: DIM, consumed: new Set(), closingDate: "2026-12-31" });
+    return entries.map(item => result.matches.has(item) ? "match" : result.ambiguous.get(item)?.kind ?? "create");
+  };
+  // No counterparty: only the text can tell.
+  const nameless = { counterparty_name: undefined, counterparty_iban: undefined };
+
+  it.each([[entry(), lhv()], [lhv(), entry()]] as const)("is never created again", (first, second) => {
+    const row = stored(first, renderCamtDescriptionDetailed(first.description, first).description);
+    expect(outcome([second], [row])).toEqual(["possible_duplicate"]);
+  });
+
+  it("agrees by its text without the token, and never proves a payment whose own text lacks it", () => {
+    const row = { ...stored(entry(nameless), REST), description: `${REST}\n[source_direction=CRDT]` };
+    const withToken = lhv(nameless);
+    const result = findCrossSourceMatches({ entries: [withToken], ledger: [row], dimension: DIM, consumed: new Set(), closingDate: "2026-12-31" });
+    expect(result.ambiguous.get(withToken)).toMatchObject({ kind: "possible_duplicate", identity_agreed: true });
+    const plain = lhv({ ...nameless, description: REST, bank_reference: "0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0E" });
+    expect(outcome([withToken, plain], [row])).not.toContain("match");
+    expect(outcome([withToken, plain], [row])).not.toContain("create");
+  });
+});

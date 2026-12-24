@@ -303,6 +303,7 @@ function exactPresenterAnswer(): unknown {
     transactionId: 1001, date: "2026-03-03", amount: 50, currency: "EUR", clientsId: 7, invoiceType: "sale_invoice", invoiceTable: "sale_invoices", invoiceId: 11,
     invoiceNumber: "ARV-9", invoiceClientsId: 7, confidence: 95, autoConfirmRule: "document_reference_exact", matchedDocumentReference: "ARV-9",
     fxDifference: { invoiceAmount: 49, accountsId: 8500, amount: 1, direction: "loss", distributionAmount: 1, foreignCurrency: "USD", foreignAmount: 53 },
+    clientReassignment: { from: 7, to: 9, payerName: "RAHANDUSMINISTEERIUM", invoiceClientName: "Näidisamet" },
     clientResolution: "unchanged", needsClientUpdate: false, accountsDimensionsId: 100, direction: "D", baseAmount: 50, possibleDuplicatePostings: [suspect],
   };
   return wire(renderExactMatchPayload({

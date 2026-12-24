@@ -46,7 +46,7 @@ import type {
 } from "./types.js";
 import type { ReconFailure } from "./executor.js";
 import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, PAYMENT_TEXT_NAMES_VOIDED_INVOICE } from "./document-reference.js";
-import { SALARY_PAYMENT, SALE_CREDIT_NOTE } from "./duplicate-policy.js";
+import { SALARY_PAYMENT, SALE_CREDIT_NOTE, STATE_TREASURY_INVOICE_NUMBER, STATE_TREASURY_REVIEW } from "./duplicate-policy.js";
 import { DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT } from "../transaction-material-snapshot.js";
 
 // --- Wire payload types ------------------------------------------------------
@@ -91,10 +91,12 @@ export type ReconExactMatchConfirmRow = {
     id: number;
     number: string;
     confidence: number;
-    auto_confirm_rule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number" | "foreign_amount_exact";
+    auto_confirm_rule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number" | "state_treasury_invoice_number" | "foreign_amount_exact";
     /** document_reference_exact: the invoice or order number the payment text names (sandbox-wrapped). */
     matched_document_reference?: string;
   };
+  /** State treasury payment: the client change this confirm makes. */
+  client_reassignment?: RenderedClientReassignment;
   /** The confirm's rows when the payment settles a foreign-currency invoice in full. */
   fx_difference?: RenderedFxDifference;
   status: "would_confirm" | ReconItemStatus;
@@ -104,6 +106,25 @@ export type ReconExactMatchConfirmRow = {
   failure_detail?: PlanFailureDetail;
   possible_duplicate_postings?: RenderedDuplicatePostingSuspect[];
 };
+
+/** The bank counterparty (its client, null when the row has none) and the invoice's client the row is moved to. */
+export type RenderedClientReassignment = {
+  from_clients_id: number | null;
+  /** Counterparty on the bank row, kept as it is (sandbox-wrapped). */
+  payer_name?: string;
+  to_clients_id: number;
+  /** The invoice's client (sandbox-wrapped). */
+  invoice_client_name?: string;
+};
+
+function renderClientReassignment(change: NonNullable<ExactMatchProjection["confirms"][number]["clientReassignment"]>): RenderedClientReassignment {
+  return {
+    from_clients_id: change.from,
+    ...(change.payerName ? { payer_name: wrapUntrustedOcr(change.payerName) } : {}),
+    to_clients_id: change.to,
+    ...(change.invoiceClientName ? { invoice_client_name: wrapUntrustedOcr(change.invoiceClientName) } : {}),
+  };
+}
 
 /** Executed only: one exact-match confirm's outcome (client update, then the confirm). */
 function exactConfirmOutcome(report: PlanExecutionReport, transactionId: number): ReconItemOutcome {
@@ -353,6 +374,7 @@ export function exactMatchReviewCommands(projection: ExactMatchProjection): Reco
         confidence: descriptor.confidence,
         ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),
         ...(descriptor.matchedDocumentReference !== undefined ? { matched_document_reference: wrapUntrustedOcr(descriptor.matchedDocumentReference) } : {}),
+        ...(descriptor.clientReassignment !== undefined ? { client_reassignment: renderClientReassignment(descriptor.clientReassignment) } : {}),
         ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
         ...(descriptor.possibleDuplicatePostings && descriptor.possibleDuplicatePostings.length > 0
           ? { possible_duplicate_postings: renderDuplicatePostingSuspects(descriptor.possibleDuplicatePostings) }
@@ -477,6 +499,7 @@ export function renderExactMatchPayload(input: {
         ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),
         ...(descriptor.matchedDocumentReference !== undefined ? { matched_document_reference: wrapUntrustedOcr(descriptor.matchedDocumentReference) ?? "" } : {}),
       },
+      ...(descriptor.clientReassignment !== undefined ? { client_reassignment: renderClientReassignment(descriptor.clientReassignment) } : {}),
       ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
       status: dryRun ? "would_confirm" : outcome?.status ?? "not_attempted",
       ...(outcome?.code !== undefined && outcome.status !== "confirmed" ? { failure_code: outcome.code } : {}),
@@ -914,6 +937,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   const refRuleConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "ref_number_exact");
   const documentRuleConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "document_reference_exact");
   const textNumberConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "payment_text_invoice_number");
+  const treasuryConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === STATE_TREASURY_INVOICE_NUMBER);
   const foreignAmountConfirms = projection.confirms.filter(descriptor => descriptor.autoConfirmRule === "foreign_amount_exact");
   const fxLineConfirms = projection.confirms.filter(descriptor => descriptor.fxDifference !== undefined);
   const fxReviews = projection.skipped.filter(row => row.reason.startsWith("fx_difference_review:"));
@@ -927,6 +951,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
   const salaryPayments = projection.skipped.filter(isSalaryPaymentSkip);
   const creditNotes = projection.skipped.filter(row => row.reason.startsWith(`${SALE_CREDIT_NOTE}:`));
   const typeConflicts = projection.skipped.filter(row => row.reason.startsWith(`${DIRECTION_TYPE_CONFLICT}:`));
+  const treasuryReviews = projection.skipped.filter(row => row.reason.startsWith(`${STATE_TREASURY_REVIEW}:`));
   const invoiceDirectionConflicts = projection.skipped.filter(row => row.reason.startsWith(`${INVOICE_DIRECTION_CONFLICT}:`));
 
   const counts = {
@@ -935,6 +960,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     ref_number_exact: refRuleConfirms.length,
     document_reference_exact: documentRuleConfirms.length,
     payment_text_invoice_number: textNumberConfirms.length,
+    [STATE_TREASURY_INVOICE_NUMBER]: treasuryConfirms.length,
     foreign_amount_exact: foreignAmountConfirms.length,
     fx_difference_lines: fxLineConfirms.length,
     skipped: projection.skipped.length,
@@ -947,6 +973,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     [SALE_CREDIT_NOTE]: creditNotes.length,
     [DIRECTION_TYPE_CONFLICT]: typeConflicts.length,
     [INVOICE_DIRECTION_CONFLICT]: invoiceDirectionConflicts.length,
+    [STATE_TREASURY_REVIEW]: treasuryReviews.length,
     third_party_payer_reviews: projection.thirdPartyPayerReviews.length,
     blocked_duplicates: projection.blockedDuplicateSuspects.length,
     duplicates: duplicateCount,
@@ -988,6 +1015,16 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       + "it is the payee's only open EUR invoice of that number, the amount is exact and the direction is verified; the bank reference identifies no other unpaid invoice. "
       + "Approve this batch only if every proposed match is acceptable.",
   })), moreHint));
+  warnings.push(...cappedWarnings(STATE_TREASURY_INVOICE_NUMBER, treasuryConfirms.map(descriptor => ({
+    item_id: String(descriptor.transactionId),
+    code: STATE_TREASURY_INVOICE_NUMBER,
+    message: `Transaction ${descriptor.transactionId} is in the ${dryRun ? "proposed" : "executed"} confirm set against ${descriptor.invoiceType} #${descriptor.invoiceId} `
+      + `(nr ${wrapUntrustedOcr(descriptor.invoiceNumber)}): the state treasury (Rahandusministeerium) made or received this payment for another state body, and its text names this one open EUR invoice for the exact amount. `
+      + (descriptor.clientReassignment !== undefined
+        ? `The transaction's client changes from ${descriptor.clientReassignment.from ?? "none"} to the invoice's client ${descriptor.clientReassignment.to} (${wrapUntrustedOcr(descriptor.clientReassignment.invoiceClientName) ?? "no name"}); the bank's payer name is kept. `
+        : "")
+      + "Approve this batch only if every proposed match is acceptable.",
+  })), moreHint));
   warnings.push(...cappedWarnings("foreign_amount_exact", foreignAmountConfirms.map(descriptor => ({
     item_id: String(descriptor.transactionId),
     code: "foreign_amount_exact",
@@ -1010,6 +1047,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
     [SALE_CREDIT_NOTE, creditNotes],
     [DIRECTION_TYPE_CONFLICT, typeConflicts],
     [INVOICE_DIRECTION_CONFLICT, invoiceDirectionConflicts],
+    [STATE_TREASURY_REVIEW, treasuryReviews],
     ["transaction_not_pending", notPending],
   ] as const) {
     warnings.push(...cappedWarnings(code, rows.map(row => ({
@@ -1100,6 +1138,7 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       confidence: descriptor.confidence,
       ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),
     },
+    ...(descriptor.clientReassignment !== undefined ? { client_reassignment: renderClientReassignment(descriptor.clientReassignment) } : {}),
     ...(descriptor.fxDifference !== undefined ? { fx_difference: renderFxDifference(descriptor.fxDifference) } : {}),
     status: dryRun ? "would_confirm" : input.executionReport ? exactConfirmOutcome(input.executionReport, descriptor.transactionId).status : "not_attempted",
   }));
@@ -1172,6 +1211,8 @@ export function renderExactMatchCompact(input: ExactMatchCompactInput): ReconCom
       ref_number_exact: moreHint,
       document_reference_exact: moreHint,
       payment_text_invoice_number: moreHint,
+      [STATE_TREASURY_INVOICE_NUMBER]: moreHint,
+      [STATE_TREASURY_REVIEW]: moreHint,
       direction_unproven: moreHint,
       ambiguous_invoice_candidates: moreHint,
       document_reference_review: moreHint,

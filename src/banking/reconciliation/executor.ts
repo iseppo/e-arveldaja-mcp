@@ -100,6 +100,8 @@ import {
   type OneSidedInference,
   type TransferResolution,
 } from "./inter-account-matcher.js";
+import { bankConfirmationPartial } from "../confirmation-outcome.js";
+import { stateTreasuryClientIds } from "../state-treasury.js";
 import { computeExactMatchProjection, EXACT_CONFIRM_DEFAULT_MIN_CONFIDENCE, verifiedCamtDirection } from "./duplicate-policy.js";
 import {
   checkReceiptLedger,
@@ -969,6 +971,9 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
             descriptor.transactionId,
             distributions,
             { autoFixClientsId: false,
+              // The proven state treasury: moved to the invoice's client by the confirm itself, which restores it when RIK refuses.
+              ...(descriptor.clientResolution === "reassign" && descriptor.clientsId !== null && descriptor.invoiceClientsId !== null
+                ? { reassignClientToInvoice: true, approvedClientTransition: { from: descriptor.clientsId, to: descriptor.invoiceClientsId } } : {}),
               ...(fx ? { fxDifferenceAccountsId: fx.accountsId } : {}),
               expectedTransaction: descriptor.transactionMaterial && {...descriptor.transactionMaterial, clients_id: clientWritten ? descriptor.invoiceClientsId : descriptor.clientsId},
               expectedLinkedInvoices: descriptor.invoiceMaterial ? {[`${descriptor.invoiceTable}:${descriptor.invoiceId}`]: descriptor.invoiceMaterial} : {},
@@ -978,7 +983,9 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
             tool: "auto_confirm_exact_matches", action: "CONFIRMED", entity_type: "transaction",
             entity_id: descriptor.transactionId,
             summary: `Confirmed transaction ${descriptor.transactionId} against ${descriptor.invoiceType} #${descriptor.invoiceId} (${descriptor.invoiceNumber})`,
-            details: { amount: descriptor.amount, distributions, ...(fx ? { fx_difference: { direction: fx.direction, amount: fx.amount, foreign_amount: fx.foreignAmount, foreign_currency: fx.foreignCurrency } } : {}) },
+            details: { amount: descriptor.amount, distributions,
+              ...(descriptor.clientResolution === "reassign" ? { client_reassigned_to_invoice: true, previous_clients_id: descriptor.clientsId, clients_id: descriptor.invoiceClientsId } : {}),
+              ...(fx ? { fx_difference: { direction: fx.direction, amount: fx.amount, foreign_amount: fx.foreignAmount, foreign_currency: fx.foreignCurrency } } : {}) },
           });
           return { outcome: "completed", known_objects: [{ entity_type: "transaction", entity_id: descriptor.transactionId, outcome: "confirmed" }] };
         } catch (err) {
@@ -986,12 +993,15 @@ function buildExactMatchCommands(api: ApiContext, projection: ExactMatchProjecti
           if (err instanceof TransactionMaterialDriftError) return {outcome: "failed", error_code: err.category, mutation_occurred: err.mutation_occurred, known_objects: err.known_objects,
             failure_detail: failed(err.category)};
           if (err instanceof MutationIndeterminateError) return { outcome: "indeterminate", error_code: "mutation_outcome_unknown", failure_detail: failed("mutation_outcome_unknown") };
-          // A differing payer leaves `confirms` as a third-party-payer review,
-          // so the api guard should never fire here. Mapped anyway: if the
+          // A differing payer other than the state treasury leaves `confirms` as a
+          // third-party-payer review, so the api guard should never fire here. Mapped anyway: if the
           // ledger changed between projection and mutate, the reason the
           // register was refused must reach the report, not a generic failure.
           const code = confirmRefusalErrorCode(err);
-          return { outcome: "failed", error_code: code, mutation_occurred: false, failure_detail: failed(code) };
+          // A reassigned client that could not be restored is a real change of the row.
+          const partial = bankConfirmationPartial(err, descriptor.transactionId);
+          const changed = partial?.mutation_occurred === true && partial.rollback !== "restored";
+          return { outcome: "failed", error_code: code, mutation_occurred: changed, ...(changed ? { known_objects: partial.known_objects } : {}), failure_detail: failed(code) };
         }
       },
     });
@@ -1174,10 +1184,21 @@ async function loadExactMatchProjection(
     const critical = decodeInvoiceStatusCritical(inv);
     return critical.payment_status !== "PAID" && critical.status === "CONFIRMED";
   };
-  const projection = computeExactMatchProjection(unconfirmed, allSales.filter(isOpen), allPurchases.filter(isOpen), threshold, allPurchases, allSales, fxAccount);
+  const treasuryClientIds = await loadStateTreasuryClientIds(api, unconfirmed);
+  const projection = computeExactMatchProjection(unconfirmed, allSales.filter(isOpen), allPurchases.filter(isOpen), threshold, allPurchases, allSales, fxAccount, treasuryClientIds);
   if (input.transactionIds !== undefined) limitProjectionToTransactions(projection, input.transactionIds, unconfirmed);
   await enrichExactMatchProjectionWithDuplicateGuard(api, projection, input.blockOnDuplicate === true, allTx, unconfirmed, reportOnly);
   return { projection, threshold, purchases: allPurchases };
+}
+
+/** The state treasury's clients; an unreadable client list proves none, so their rows stay in review as any other payer's. */
+async function loadStateTreasuryClientIds(api: ApiContext, pending: readonly Transaction[]): Promise<ReadonlySet<number>> {
+  if (!pending.some(tx => tx.clients_id != null)) return new Set();
+  try {
+    return stateTreasuryClientIds(await api.clients.listAllCached(120));
+  } catch {
+    return new Set();
+  }
 }
 
 /**

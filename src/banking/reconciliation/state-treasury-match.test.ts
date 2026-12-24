@@ -1,0 +1,202 @@
+import { describe, expect, it } from "vitest";
+import { computeExactMatchProjection } from "./duplicate-policy.js";
+import { exactMatchFingerprint } from "./projection.js";
+import type { PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
+import { withSignedCamtMarker } from "../../__fixtures__/camt-marker.js";
+import { STATE_TREASURY_IBANS, STATE_TREASURY_REGISTRY_CODE, stateTreasuryClientIds } from "../state-treasury.js";
+
+// All names, numbers and references are made up; only the treasury's own published identifiers are real.
+const TREASURY = 700;
+const BODY = 801;
+const OTHER_BODY = 802;
+const RKID = "RKID:12345678901234567890";
+const IBAN = STATE_TREASURY_IBANS[0]!;
+const IDS = new Set([TREASURY]);
+
+function row(overrides: Partial<Transaction> = {}, direction: "CRDT" | "DBIT" = "CRDT"): Transaction {
+  return withSignedCamtMarker({
+    id: 1, status: "PROJECT", is_deleted: false, type: "D", amount: 610, date: "2026-03-10",
+    accounts_dimensions_id: 9, cl_currencies_id: "EUR", clients_id: TREASURY,
+    bank_account_name: "RAHANDUSMINISTEERIUM", bank_account_no: null, ref_number: null,
+    description: `${RKID} NÄIDISMIN 2026 15 02.03.2026`,
+    ...overrides,
+  } as unknown as Transaction & { date: string }, direction) as Transaction;
+}
+const outgoing = (overrides: Partial<Transaction> = {}) => row({ description: "Arve nr. 90400222", ref_number: "2800000001", ...overrides }, "DBIT");
+
+function sale(overrides: Partial<SaleInvoice> = {}): SaleInvoice {
+  return {
+    id: 501, number: "2026_15", clients_id: BODY, client_name: "Näidisamet", gross_price: 610, base_gross_price: 610,
+    payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR", sale_invoice_type: "INVOICE", ...overrides,
+  } as SaleInvoice;
+}
+function purchase(overrides: Partial<PurchaseInvoice> = {}): PurchaseInvoice {
+  return {
+    id: 601, number: "90400222", clients_id: BODY, client_name: "Näidisamet", gross_price: 610, base_gross_price: 610,
+    payment_status: "NOT_PAID", status: "CONFIRMED", cl_currencies_id: "EUR", bank_account_no: "EE471000001020145685", ...overrides,
+  } as PurchaseInvoice;
+}
+function project(txs: Transaction[], sales: SaleInvoice[], purchases: PurchaseInvoice[] = [], opts: { threshold?: number; ids?: ReadonlySet<number> } = {}) {
+  const open = <T extends { payment_status?: string | null; status?: string }>(rows: T[]) => rows.filter(inv => inv.payment_status !== "PAID" && inv.status === "CONFIRMED");
+  return computeExactMatchProjection(txs, open(sales), open(purchases), opts.threshold ?? 90, purchases, sales, undefined, opts.ids ?? IDS);
+}
+function expectHeld(projection: ReturnType<typeof project>, reason: RegExp) {
+  expect(projection.confirms).toEqual([]);
+  expect(projection.skipped).toEqual([expect.objectContaining({ transaction_id: 1, reason: expect.stringMatching(/^state_treasury_review: /) })]);
+  expect(projection.skipped[0]!.reason).toMatch(reason);
+}
+
+describe("state treasury identity", () => {
+  it("is established by the registry code of a live client only", () => {
+    expect([...stateTreasuryClientIds([
+      { id: 1, code: STATE_TREASURY_REGISTRY_CODE }, { id: 2, code: "10000000" }, { id: 3, code: null },
+      { id: 4, code: STATE_TREASURY_REGISTRY_CODE, is_deleted: true }, { id: 5, code: ` ${STATE_TREASURY_REGISTRY_CODE} ` },
+    ])]).toEqual([1, 5]);
+  });
+});
+
+describe("a state treasury payment naming one invoice", () => {
+  it("confirms an incoming payment under the invoice's client", () => {
+    const projection = project([row()], [sale()]);
+    expect(projection.skipped).toEqual([]);
+    expect(projection.thirdPartyPayerReviews).toEqual([]);
+    expect(projection.confirms).toEqual([expect.objectContaining({
+      transactionId: 1, invoiceId: 501, autoConfirmRule: "state_treasury_invoice_number", matchedDocumentReference: "2026_15",
+      clientsId: TREASURY, invoiceClientsId: BODY, clientResolution: "reassign", needsClientUpdate: false,
+      clientReassignment: { from: TREASURY, to: BODY, payerName: "RAHANDUSMINISTEERIUM", invoiceClientName: "Näidisamet" },
+    })]);
+  });
+
+  it.each([
+    ["with a label", `${RKID} NÄIDISKANTSEL ARVE 2026 15 02.03.2026`],
+    ["with its own separator", `${RKID} NÄIDISMIN 2026_15 02.03.2026`],
+    ["without the RKID token", "NÄIDISMIN 2026 15 02.03.2026"],
+    ["with words after the date", `${RKID} NÄIDISMIN 2026 15 02.03.2026 koolitus`],
+    ["with a plain label and no date", "Arve number: 2026_15"],
+  ])("reads the number %s", (_name, description) => {
+    expect(project([row({ description })], [sale()]).confirms).toHaveLength(1);
+  });
+
+  it("confirms an outgoing payment whatever account and reference the invoice carries", () => {
+    const projection = project([outgoing()], [], [purchase()]);
+    expect(projection.skipped).toEqual([]);
+    expect(projection.confirms).toEqual([expect.objectContaining({
+      invoiceType: "purchase_invoice", invoiceId: 601, autoConfirmRule: "state_treasury_invoice_number", clientResolution: "reassign",
+    })]);
+  });
+
+  it("is established by a treasury IBAN of a verified marker when the row has no client", () => {
+    // The importer stores the IBAN in the marker; the row itself has none.
+    const stored = { ...row({ clients_id: null, bank_account_no: IBAN } as Partial<Transaction>), bank_account_no: null } as Transaction;
+    const projection = project([stored], [sale()], [], { ids: new Set() });
+    expect(projection.confirms).toEqual([expect.objectContaining({
+      clientResolution: "set_missing", needsClientUpdate: true, autoConfirmRule: "state_treasury_invoice_number",
+      clientReassignment: expect.objectContaining({ from: null, to: BODY }),
+    })]);
+    // The same IBAN in a marker that does not verify proves nothing.
+    const broken = { ...stored, amount: 611 } as Transaction;
+    expect(project([broken], [sale({ gross_price: 611, base_gross_price: 611 })], [], { ids: new Set() }).confirms).toEqual([]);
+  });
+
+  it("is not established by the bank name alone", () => {
+    const projection = project([row({ clients_id: null })], [sale()], [], { ids: new Set() });
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toEqual([]);
+  });
+
+  it("leaves a row whose client is neither the treasury nor the invoice's client to review", () => {
+    const projection = project([row({ clients_id: 999, bank_account_no: IBAN, description: "Arve nr 2026_15" })], [sale()]);
+    expect(projection.confirms).toEqual([]);
+  });
+
+  it("does not use the named body: neither a differing one blocks nor a matching one proves", () => {
+    expect(project([row({ description: `${RKID} HOOPIS MUU MINISTEERIUM 2026 15 02.03.2026` })], [sale()]).confirms).toHaveLength(1);
+    expectHeld(project([row({ description: `${RKID} NÄIDISAMET 02.03.2026` })], [sale()]), /names no invoice/);
+  });
+
+  it("does not apply above the default threshold", () => {
+    expect(project([row()], [sale()], [], { threshold: 95 }).confirms).toEqual([]);
+  });
+
+  it("keeps an ordinary third-party payer in review", () => {
+    const projection = project([row({ clients_id: 999, ref_number: "77", description: "Arve nr 2026_15" })], [sale({ bank_ref_number: "77" })]);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.thirdPartyPayerReviews).toHaveLength(1);
+  });
+
+  it("binds both clients in the plan fingerprint", () => {
+    const projection = project([row()], [sale()]);
+    expect(exactMatchFingerprint(projection, 90)).toContain(`"reassign_client":{"from":${TREASURY},"to":${BODY}}`);
+  });
+});
+
+describe("a state treasury payment kept in review", () => {
+  it.each([
+    ["the amount differs", [row({ amount: 600 })], [sale()], /600\.00 EUR.*610\.00 EUR/],
+    ["the text names no number", [row({ description: `${RKID} NÄIDISMIN` })], [sale()], /cut short|no complete/],
+    ["the number is cut", [row({ description: `${RKID} NÄIDISMIN 2026 1` })], [sale({ number: "2026_1" })], /cut short/],
+    ["the date is cut", [row({ description: `${RKID} NÄIDISMIN 2026 15 02.03.20` })], [sale()], /cut short/],
+    ["the text is a refund", [row({ description: `${RKID} TAGASTAMINE 2026 15 02.03.2026` })], [sale()], /refund/],
+    ["the text is a state fee", [row({ description: "Riigilõiv, arve 2026_15" })], [sale()], /state fee/],
+    ["the invoice is partly paid", [row()], [sale({ payment_status: "PARTIALLY_PAID" })], /partially paid/],
+    ["the invoice is paid", [row()], [sale({ payment_status: "PAID" })], /already paid/],
+    ["the invoice is a draft", [row()], [sale({ status: "PROJECT" })], /not confirmed/],
+    ["the invoice is a credit note", [row()], [sale({ sale_invoice_type: "CREDIT-INVOICE" })], /credit note/],
+    ["the invoice is not in EUR", [row()], [sale({ cl_currencies_id: "USD" })], /EUR/],
+    ["two numbers are listed", [row({ description: `${RKID} NÄIDISMIN 2026 15 ja 2026 16 02.03.2026` })], [sale(), sale({ id: 502, number: "2026_16" })], /names no invoice|several/],
+    ["two labelled numbers are listed", [row({ description: "Arve 2026_15, 2026_16" })], [sale(), sale({ id: 502, number: "2026_16" })], /several/],
+    ["an unknown second number is listed", [row({ description: "Arve 2026_15, 2026_99" })], [sale()], /several/],
+    ["two clients carry the number", [row()], [sale(), sale({ id: 502, clients_id: OTHER_BODY })], /sale_invoice #501.*sale_invoice #502/],
+    ["the bank reference identifies another unpaid invoice", [row({ ref_number: "77" })], [sale(), sale({ id: 502, number: "2026_16", bank_ref_number: "77", gross_price: 5 })], /reference.*#502/],
+  ] as const)("when %s", (_name, txs, sales, reason) => {
+    expectHeld(project([...txs], [...sales]), reason);
+  });
+
+  it("never reads a short number inside the RKID digits, the date or a longer number", () => {
+    for (const number of ["15", "5", "02", "2026", "03", "1234567890"]) {
+      expect(project([row()], [sale({ number })]).confirms, number).toEqual([]);
+    }
+  });
+
+  it("holds both payments naming one invoice, whatever their order", () => {
+    for (const ids of [[1, 2], [2, 1]]) {
+      const projection = project(ids.map(id => outgoing({ id })), [], [purchase()]);
+      expect(projection.confirms).toEqual([]);
+      expect(projection.skipped.map(skip => skip.reason)).toEqual([expect.stringMatching(/transactions 1, 2/), expect.stringMatching(/transactions 1, 2/)]);
+    }
+  });
+
+  it("holds an outgoing payment without a verified direction", () => {
+    const unmarked = { ...outgoing(), description: "Arve nr. 90400222" } as Transaction;
+    expectHeld(project([unmarked], [], [purchase()]), /direction/);
+  });
+
+  it("holds an outgoing number carried by two suppliers", () => {
+    const projection = project([outgoing()], [], [purchase(), purchase({ id: 602, clients_id: OTHER_BODY, payment_status: "PAID" })]);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toHaveLength(1);
+  });
+
+  it("asks for the invoice's client first when it has none", () => {
+    const projection = project([row()], [sale({ clients_id: undefined })]);
+    expect(projection.confirms).toEqual([]);
+    expect(projection.thirdPartyPayerReviews).toEqual([expect.objectContaining({ reason: "invoice_client_missing" })]);
+  });
+
+  it("still matches the ministry's own invoice", () => {
+    const own = sale({ clients_id: TREASURY, client_name: "Rahandusministeerium", bank_ref_number: "77" });
+    expect(project([row()], [own]).confirms).toEqual([expect.objectContaining({ clientResolution: "unchanged", needsClientUpdate: false })]);
+    // A word that would hold another body's payment changes nothing here: client, reference and amount agree.
+    const words = row({ ref_number: "77", description: "Riigilõivu koolitus" });
+    expect(project([words], [own]).confirms).toEqual([expect.objectContaining({ invoiceId: 501, confidence: 95 })]);
+  });
+
+  it("does not confirm a held treasury row by another rule", () => {
+    // No client yet, so the reference match alone would set the invoice's client and confirm.
+    const refund = row({ clients_id: null, bank_account_no: IBAN, ref_number: "77", description: "Tagastamine" });
+    expectHeld(project([refund], [sale({ bank_ref_number: "77" })]), /refund/);
+    // Without a contradiction the reference rule works as before.
+    const plain = row({ clients_id: null, bank_account_no: IBAN, ref_number: "77", description: "Makse" });
+    expect(project([plain], [sale({ bank_ref_number: "77" })]).confirms).toEqual([expect.objectContaining({ autoConfirmRule: "ref_number_exact" })]);
+  });
+});

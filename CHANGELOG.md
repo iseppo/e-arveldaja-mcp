@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+**Payments from and to state bodies are matched to the right invoice, even though the bank shows the Ministry of Finance.** The state pays and collects through one account of Rahandusministeerium, also when the invoice belongs to another ministry or agency. Before, you had to match every such payment by hand. Now it is in the automatic confirm set when its text names exactly one open invoice and the amount agrees to the cent. The preview shows both clients, and the payment is booked under the client on the invoice. State fees, refunds, payments naming several invoices or none, and different amounts still wait for you. Payments made for someone else by any other payer are held as before.
+
+Details: new auto-confirm rule `state_treasury_invoice_number` in `reconcile_bank_transactions` (at the default `min_confidence` only), sales receipts and purchase payments. The treasury is proven by the row's client with registry code 70000272 or, on a row without a client, by a treasury IBAN in a verified bank marker; the name alone proves nothing. Rows show `client_reassignment`, which the plan handle covers; held rows carry `state_treasury_review` with the reason.
+
+**The invoice number in a long state payment text is no longer cut off on import.** e-arveldaja keeps only 150 characters of a bank description. The state's texts start with a long payment code, so the invoice number at the end was often lost. Now that code is left out first, and only when the text would not fit. Rows imported earlier are still recognised, so importing the same statement again does not add them twice.
+
+Details: CAMT and LHV MCP import drop a leading `RKID:<20 digits>` before any other cut; the counterparty IBAN stays in the marker when that makes room. Re-import also recognises the earlier renderings.
+
 ## [0.61.0] - 2026-12-24
 
 **A transfer between your own accounts is less likely to be booked twice.** When a bank row may be the other half of a transfer that a journal already contains, the assistant is now told to check that journal first and never to confirm the second half if it is there. The unconfirmed rows that the journal covers are then deleted with your approval; left in place, they count the money twice.
