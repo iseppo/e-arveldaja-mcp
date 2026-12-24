@@ -76,7 +76,7 @@ async function reconcile(tx: Transaction, invoices: ReturnType<typeof invoice>[]
     saleInvoices: list([]),
     purchaseInvoices: list(invoices),
     journals: { invalidateListCache: vi.fn(), listAllWithPostings: vi.fn().mockResolvedValue([]) },
-    clients: { findByName: vi.fn().mockResolvedValue([]) },
+    clients: { findByName: vi.fn().mockResolvedValue([]), listAllCached: vi.fn(async () => []) },
     readonly: {
       getBankAccounts: vi.fn().mockResolvedValue([]),
       getAccountDimensions: vi.fn().mockResolvedValue([]),
