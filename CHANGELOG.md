@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.63.0] - 2026-12-24
+
+The Christmas edition. Häid jõule!
+
 **The tax rules were compared with the law that applies from 1 January 2027.** The rates and limits the assistant applies stay the same: VAT 24, 13, 9 and 0%, the 40,000 euro registration threshold, 22/78 on dividends, and the limits for hosting guests, donations and company cars. What changes for the assistant: the report on sales to other EU countries (VD) is no longer filed separately, but as part of the VAT return. The assistant now knows this. A bill to lower VAT on natural gas to 13% from January to April 2027 is not law, so gas stays at 24%.
 
 Details: the 2026 and 2027 texts of KMS, TuMS and RPS were compared; the note in `earveldaja://tax_rules` names what was checked and that KMD INF and VD belong to one return for tax periods from 2027-01-01 (KMS § 27 lg 1² and 1⁵, § 28 repealed). KMD row numbers do not change.
