@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-24
+
 **A transfer between your own accounts is less likely to be booked twice.** When a bank row may be the other half of a transfer that a journal already contains, the assistant is now told to check that journal first and never to confirm the second half if it is there. The unconfirmed rows that the journal covers are then deleted with your approval; left in place, they count the money twice.
 
 Details: `transfer_leg_outside_date_gap` reason and the reconcile-bank workflow; the reason also names a journal already matched to the other row; inline confirmation only for movements shown to be unbooked, with `block_on_duplicate: true`.
