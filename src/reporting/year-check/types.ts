@@ -89,6 +89,7 @@ export interface Finding extends YearCheckParty {
 
 export interface CheckResult {
   findings: Finding[];
+  note?: string;
   assets?: number | null;
   gapClientIds?: number[];
   gaps?: string[];

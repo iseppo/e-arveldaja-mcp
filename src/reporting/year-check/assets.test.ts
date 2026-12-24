@@ -25,6 +25,16 @@ function plant(wear = 125) {
   ], { id: 3199, operation_type: "INITIAL" })] });
 }
 describe("year check 12", () => {
+  it("explains the limited search in check 12 even without an expense finding", () => {
+    const d = plant();
+    const summary = () => runYearCheck(d).checks.find(c => c.id === 12);
+    const note = expect.stringMatching(/ainult.*seadme.*alampiir.*aitab/i);
+    expect(summary()).toMatchObject({ status: "found", note });
+    d.journals.push(makeJournal(d.end, [makePosting(16703, "D", 109), makePosting(16702, "C", 109)], { id: 3302 }));
+    expect(summary()).toMatchObject({ status: "clean", note });
+    d.assetThreshold = 670;
+    expect(summary()).not.toHaveProperty("note");
+  });
   it("uses the Estonian family before a generic English equipment translation", () => {
     const d = plant();
     d.accounts = [...accounts, { ...account(16713, "Muu materiaalne põhivara", "Varad"),
@@ -36,7 +46,8 @@ describe("year check 12", () => {
     expect(checkAssets(d).findings).toEqual([]);
   });
   it("uses the policy on goods at the unit boundary, not just known devices", () => {
-    for (const custom_title of ["Haagis Näidis", "iPhone mudel X", "Terrassimööbli komplekt", "Keraamikapress"]) {
+    for (const custom_title of ["Haagis Näidis", "iPhone mudel X", "Terrassimööbli komplekt", "Keraamikapress",
+      "Koristusmasin", "Auditooriumi projektor"]) {
       const d = expense([{ custom_title, amount: 2 }], 1340);
       expect(checkAssets(d).findings).toMatchObject([{ code: "asset_expensed", amounts: { amount: 670 } }]);
       d.assetThreshold = 670.01;
@@ -46,11 +57,18 @@ describe("year check 12", () => {
       { custom_title: "Terrassimööbel", total_net_price: 988 }], 1919);
     expect(checkAssets(pair).findings).toMatchObject([{ amounts: { amount: 988 } }]);
   });
+  it("keeps services out of the threshold check even when a bill also contains goods", () => {
+    for (const custom_title of ["Õigusabi", "Kontori koristus", "Aastaaruande audit", "Lennupiletid", "Ürituse korraldus"]) {
+      const d = expense([{ custom_title, total_net_price: 991 }, { custom_title: "Haagis", total_net_price: 715 }], 1706);
+      expect(checkAssets(d).findings, custom_title).toMatchObject([{ code: "asset_expensed", amounts: { amount: 715 } }]);
+    }
+  });
   it("discloses a device-only search without policy and excludes consumables, services and resale", () => {
     const d = expense([{ custom_title: "Haagis" }]);
     delete d.assetThreshold;
     expect(checkAssets(d).findings).toEqual([]);
-    expect(runYearCheck(d).outside_scope.join()).toMatch(/alampiir.*seadme/i);
+    expect(checkAssets(d).notApplicable).toMatch(/ainult.*seadme.*alampiir.*aitab/i);
+    expect(runYearCheck(d).outside_scope.join()).toMatch(/alampiir.*seadme.*alampiir.*aitab/i);
     for (const custom_title of ["Arvutihiir ja klaviatuur", "Laser printer paper A4", "Printeripaber", "Kohvimasina kapslid",
       "Monitoring teenus", "Serveri majutus", "Computer mouse", "Keyboard for laptop", "Haagise rent",
       "Konsultatsioon", "Reklaamikampaania", "Veoteenus", "Haagis edasimüügiks", "Arvuti hooldus",
@@ -100,6 +118,7 @@ describe("year check 12", () => {
       { id: 3314, title: "Lauaarvuti" }));
     const result = checkAssets(d);
     expect(result.findings).toMatchObject([{ count: 2, question: expect.stringMatching(/alampiir/i) }]);
+    expect(result.findings[0].message).toMatch(/ainult.*seadme.*alampiir.*aitab/i);
     expect(JSON.stringify(result)).not.toContain("<juhis>");
   });
   it("excludes repairs, rentals, low-value units and several inexpensive lines", () => {

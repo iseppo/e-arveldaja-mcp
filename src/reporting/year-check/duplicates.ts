@@ -2,10 +2,11 @@ import { verifiedPostingEurAmount } from "../../account-postings.js";
 import { findDuplicatePostingsInJournals, journalSourceReferenceIdentity, transactionSourceReferenceIdentity } from "../../bank-posting-duplicate-guard.js";
 import { documentReferenceOnTransaction, invoiceNumbersNamedInText } from "../../banking/reconciliation/document-reference.js";
 import { journalDocumentReferenceKeys } from "../../camt/duplicate-identity.js";
+import { normalizeBatchDuplicateKeyPart } from "../../camt/marker-identity.js";
 import { businessDaysApart, daysPastDue, WIDE_PAIR_MAX_BUSINESS_DAYS } from "../../date-utils.js";
 import { detectDuplicatePurchaseInvoice } from "../../documents/duplicate-evidence.js";
 import { journalReferenceKey, textCarriesStrongReference } from "../../journal-reference-scan.js";
-import { TRANSFER_LEG_WINDOW_CALENDAR_DAYS } from "../../ledger-evidence/windows.js";
+import { CAMT_POSTING_SCAN_WINDOW_DAYS, TRANSFER_LEG_WINDOW_CALENDAR_DAYS } from "../../ledger-evidence/windows.js";
 import { eurGross, signedByInvoiceType } from "../../money.js";
 import { exactCents } from "../../money-cents.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../../purchase-invoice-status.js";
@@ -210,29 +211,37 @@ function bankKey(m: Movement) {
   return JSON.stringify([t.accounts_id, t.accounts_dimensions_id, t.cl_currencies_id, m.incoming, m.cents, identity]);
 }
 
+const genericCardOrTicket = /pilet|ticket|kaardi(?:makse|ost|tehing)|(?:makse|ost) kaardiga|card (?:payment|purchase|transaction)/iu;
+
 // Exact bank references survive date changes. A short settlement delay
 // can also explain two different dates for the same client's payment.
-function namesPayment(j: Journal, m: Movement) {
+function namesPayment(j: Journal, m: Movement): boolean | "uncertain" {
   const ref = transactionSourceReferenceIdentity(m.tx);
   if (ref?.camt && journalDocumentReferenceKeys(j.document_number).includes(ref.camt)) return true;
   const wise = journalSourceReferenceIdentity(j.document_number, m.tx.accounts_dimensions_id)?.wise;
   if (wise && ref?.wise) return wise.id === ref.wise.id && wise.leg === ref.wise.leg;
-  if (!j.clients_id || j.clients_id !== m.tx.clients_id) return false;
+  if (j.clients_id && j.clients_id !== m.tx.clients_id) return false;
   const days = Math.abs(daysPastDue(j.effective_date, m.tx.date));
-  if (days > TRANSFER_LEG_WINDOW_CALENDAR_DAYS) return false;
-  const weekdays = businessDaysApart(j.effective_date, m.tx.date);
-  if (weekdays > WIDE_PAIR_MAX_BUSINESS_DAYS) return false;
+  if (days > (j.clients_id ? TRANSFER_LEG_WINDOW_CALENDAR_DAYS : CAMT_POSTING_SCAN_WINDOW_DAYS)) return false;
+  if (businessDaysApart(j.effective_date, m.tx.date) > WIDE_PAIR_MAX_BUSINESS_DAYS) return false;
   const named = invoiceNumbersNamedInText(m.tx.description);
   const number = j.document_number?.trim();
   if (ref?.camt && number?.startsWith("BANK:")) return false;
   const manual = invoiceNumbersNamedInText(j.title);
-  if ((number && (named.has(journalReferenceKey(number)) || documentReferenceOnTransaction(m.tx.description, { number }))) ||
-    [...manual].some(key => named.has(key))) return true;
-  // With no intervening business day, require a matching reference.
-  return weekdays > 0 && (!named.size || (!number && !manual.size));
+  const sameInvoice = (number && (named.has(journalReferenceKey(number)) || documentReferenceOnTransaction(m.tx.description, { number }))) ||
+    [...manual].some(key => named.has(key));
+  if (named.size && (number || manual.size) && !sameInvoice) return false;
+  if (sameInvoice && j.clients_id) return true;
+  const text = normalizeBatchDuplicateKeyPart(m.tx.description ?? undefined);
+  if (j.clients_id) return !genericCardOrTicket.test(text) && !genericCardOrTicket.test(j.title ?? "");
+  if (text !== normalizeBatchDuplicateKeyPart(j.title) || !/\p{L}/u.test(text) ||
+    /^(?:makse|ülekanne|ost|arve|payment|transfer|purchase|invoice)$/u.test(text) ||
+    (!sameInvoice && genericCardOrTicket.test(text))) return "uncertain";
+  return true;
 }
 
-function manualDuplicates(data: YearLedger, entries: Journal[], payments: Movement[], banks: Set<number>, period: (date: string) => boolean) {
+function manualDuplicates(data: YearLedger, entries: Journal[], payments: Movement[], banks: Set<number>,
+  period: (date: string) => boolean, gaps: string[]) {
   const findings: Finding[] = [];
   const bankLegs = (j: Journal) => j.postings.filter(p => !p.is_deleted && banks.has(p.accounts_id));
   const paired = (j: Journal) => new Set(bankLegs(j).map(p => p.type)).size > 1;
@@ -247,6 +256,7 @@ function manualDuplicates(data: YearLedger, entries: Journal[], payments: Moveme
   });
   const byLeg = groups(candidates, c => [c.account, c.dimension, c.amount].join("/"));
   const used = new Set<Journal>();
+  const uncertain = new Set<Journal>();
   const report = (rows: typeof candidates, movement?: Movement) => {
     const { account, dimension, amount } = rows[0];
     const journals = [...(movement ? [movement.journal] : []), ...rows.map(r => r.j)];
@@ -269,7 +279,15 @@ function manualDuplicates(data: YearLedger, entries: Journal[], payments: Moveme
     const tx = m.tx;
     const pool = byLeg.get([tx.accounts_id, tx.accounts_dimensions_id, m.incoming ? m.original : -m.original].join("/"));
     if (!pool || paired(m.journal)) continue;
-    const matches = pool.filter(({ j }) => !used.has(j) && namesPayment(j, m));
+    const matches = pool.filter(({ j }) => {
+      if (used.has(j)) return false;
+      const match = namesPayment(j, m);
+      if (match === "uncertain" && (period(j.effective_date) || period(m.journal.effective_date))) {
+        const date = j.effective_date > m.journal.effective_date ? j.effective_date : m.journal.effective_date;
+        if (!statementAgrees(data, { ...tx, date })) uncertain.add(j);
+      }
+      return match === true;
+    });
     if (!matches.length) continue;
     // Include exact source identities even beyond the settlement window.
     const windowDays = matches.reduce((max, c) => Math.max(max, Math.abs(daysPastDue(c.j.effective_date, tx.date))), 0);
@@ -282,6 +300,9 @@ function manualDuplicates(data: YearLedger, entries: Journal[], payments: Moveme
     if (!rows.length) continue;
     rows.forEach(c => used.add(c.j));
     report(rows, m);
+  }
+  for (const j of uncertain) {
+    if (!used.has(j)) gaps.push("Kandel " + j.id + " puudub partner. Selgituse järgi ei saanud topeltkirjendust kontrollida.");
   }
   const remaining = candidates.filter(({ j }) => !used.has(j) && j.clients_id && /\d/.test(j.document_number ?? ""));
   for (const rows of groups(remaining, ({ j, account, dimension, amount }) =>
@@ -378,7 +399,7 @@ export function checkDuplicates(data: YearLedger): CheckResult {
       action: "Võrdle arvet, makseid, tagastusi ja paranduskandeid." });
   }
 
-  findings.push(...manualDuplicates(data, manual, payments, banks, period));
+  findings.push(...manualDuplicates(data, manual, payments, banks, period, gaps));
   const repeatedRows = new Map<string, { rows: Movement[]; excess: number }>();
   for (const rows of groups(payments.filter(m => !reported.has(m)), bankKey).values()) {
     if (rows.length < 2 || !rows.some(current)) continue;
@@ -388,7 +409,7 @@ export function checkDuplicates(data: YearLedger): CheckResult {
     if (!ref) {
       if (!(tx.clients_id || tx.bank_account_no || tx.bank_account_name) || !tx.description?.trim()) continue;
       // Generic card purchases and tickets often repeat at the same price.
-      if (!tx.ref_number?.trim() && /pilet|ticket|kaardi(?:makse|ost)|card (?:payment|purchase)/iu.test(tx.description) &&
+      if (!tx.ref_number?.trim() && genericCardOrTicket.test(tx.description) &&
         !invoiceNumbersNamedInText(tx.description).size) continue;
     }
     const hits = findDuplicatePostingsInJournals(rows.map(m => m.journal), {

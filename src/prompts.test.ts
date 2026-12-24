@@ -113,6 +113,8 @@ describe("registerPrompts", () => {
       'approved_report', 'at most 10', 'one question at a time', 'preview', 'approval', 'kirjendama',
       'not an audit or legal opinion', 'answered_count', 'next_offset', 'ledger_fingerprint']) expect(text).toContain(phrase);
     expect(text.indexOf("at most 10")).toBeLessThan(text.indexOf("Mida ei saanud kontrollida"));
+    expect(text).toContain("1 234,56 €");
+    expect(text).toContain("31.12.2026");
     expect(text).not.toContain("broneerima");
     expect(text.includes("limited_vat")).toBe(!toolProfile.startsWith("guided"));
   });

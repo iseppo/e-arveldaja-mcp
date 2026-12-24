@@ -1,10 +1,11 @@
 import { payrollLiabilityCandidates, resolvePayrollLiability } from "../../banking/salary-payment.js";
 import { shiftMonths } from "../../financial-period.js";
+import { paymentDeadline } from "../../limited-vat.js";
 import type { Journal } from "../../types/api.js";
 import { debit } from "./holders.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
-type Role = "salary" | "board" | "socialCost" | "payable" | "holiday" | "social" | "tax" | "prepaid";
+type Role = "salary" | "board" | "socialCost" | "payable" | "holiday" | "social" | "vat" | "incomeTax" | "tax" | "prepaid";
 function roles(data: YearLedger) {
   const salary = payrollLiabilityCandidates(resolvePayrollLiability(data.accounts));
   const map = new Map<number, Role>();
@@ -17,7 +18,9 @@ function roles(data: YearLedger) {
       if (/puhkus|holiday|vacation|annual leave/i.test(name)) map.set(a.id, "holiday");
       else if (social) map.set(a.id, "social");
       else if (salary.includes(a.id) || /palgavõl|töötasuvõl|võlad töötajatele|payables to employees|salary payable|wages payable/i.test(name)) map.set(a.id, "payable");
-      else if (a.is_vat_account || /tulumaks|käibemaks|maamaks|aktsiis|maksuvõl|maksukohust|maksud|\b(?:vat|tax|taxes)\b/i.test(name)) map.set(a.id, "tax");
+      else if (a.is_vat_account || /käibemaks|\bvat\b/i.test(name)) map.set(a.id, "vat");
+      else if (/tulumaks|income tax/i.test(name)) map.set(a.id, "incomeTax");
+      else if (/maamaks|aktsiis|maksuvõl|maksukohust|maksud|\btax(?:es)?\b/i.test(name)) map.set(a.id, "tax");
     } else if (a.account_type_est === "Kulud") {
       if (social) map.set(a.id, "socialCost");
       else if (/juhatuse liikme|board (?:member|fee)/i.test(name)) map.set(a.id, "board");
@@ -71,15 +74,27 @@ function movements(data: YearLedger): Row[] | string {
 // Track the lowest balance since closing. Payments against new charges
 // cannot erase an amount that never cleared. Net each journal as a unit.
 function aged(data: YearLedger, rows: Row[], balance: number) {
+  const role = rows[0].role;
+  const current = month(data.asOf);
+  const previous = month(shiftMonths(data.asOf, -1));
+  // The 10th is a review cutoff for wages, not a contractual payday.
+  const wait = role === "vat" ? data.asOf <= paymentDeadline(previous)
+    : (role === "payable" || role === "social" || role === "incomeTax") && data.asOf <= current + "-10";
   let lowest = balance;
+  let net = 0;
   for (const [i, r] of rows.entries()) {
+    net += r.cents;
+    if (rows[i + 1]?.j === r.j) continue;
     if (r.j.effective_date <= data.end) {
-      // The open month's charges are not due for this review yet.
-      if (r.cents > 0 && month(r.j.effective_date) === month(data.asOf)) lowest -= r.cents;
-      continue;
+      const booked = month(r.j.effective_date);
+      const recentCharge = wait && booked === previous && r.j.operation_type !== "INITIAL";
+      // Carry the same adjusted closing balance into subsequent settlements.
+      if (net > 0 && (booked === current || recentCharge)) balance -= net;
+    } else {
+      balance += net;
     }
-    balance += r.cents;
-    if (rows[i + 1]?.j !== r.j) lowest = Math.min(lowest, balance);
+    lowest = Math.min(lowest, balance);
+    net = 0;
   }
   return Math.max(0, lowest);
 }
@@ -123,7 +138,7 @@ export function checkPayroll(data: YearLedger): CheckResult {
     }
   }
   if (!activity) return { findings, notApplicable: "Töötasu ega maksude kandeid või jääke ei leitud." };
-  const payroll = booked.filter(r => r.role !== "tax" && r.role !== "prepaid");
+  const payroll = booked.filter(r => cost(r.role) || r.role === "payable" || r.role === "holiday" || r.role === "social");
   const issues = new Set<string>();
   if (salary) issues.add("Varasema kuu töötasu kohustis jäi avatuks.");
   const months = new Map<string, { wages: number; board: number; liability: boolean; taxes: boolean }>();

@@ -56,6 +56,62 @@ function manual(id: number, patch: Partial<Journal> = {}) {
 }
 
 describe("year check 2 – manual and bank postings", () => {
+  it("compares a manual expense even at zero business days, never the registration itself", () => {
+    const d = books();
+    const title = "Kontoritarbed";
+    pay(d, 88201, { description: title }, expense);
+    d.journals[0].title = title;
+    expect(checkDuplicates(d)).toMatchObject({ findings: [], gaps: [] });
+    const entry = manual(88911, { title, document_number: null });
+    d.journals.push(entry);
+    expect(checkDuplicates(d).findings).toMatchObject([{
+      code: "duplicate_bank_row", level: "question", journal_ids: [88601, 88911], transaction_ids: [88201],
+    }]);
+    d.statements = [{ dimensionId: dimension, date: d.end, closingBalance: -2 * amount,
+      currency: "EUR", source: "camt", recordedAt: "2033-01-03T08:30:00Z" }];
+    expect(checkDuplicates(d).findings).toEqual([]);
+    d.statements = [];
+    d.journals.push(manual(88912, { parent_id: entry.id, effective_date: "2033-01-04",
+      postings: entry.postings.map(p => ({ ...p, type: p.type === "D" ? "C" : "D" })) }));
+    expect(checkDuplicates(d).findings).toEqual([]);
+  });
+
+  it("includes a weekend with zero business days but leaves generic ticket and card texts alone", () => {
+    const d = books();
+    pay(d, 88201, { date: "2032-12-26", description: "Kontoritarbed" }, expense);
+    const entry = manual(88911, { effective_date: "2032-12-24", title: "Kontoritarbed", document_number: null });
+    d.journals.push(entry);
+    expect(checkDuplicates(d).findings).toHaveLength(1);
+    for (const text of ["Pilet", "Kaardimakse", "Card purchase", "Kaarditehing", "Makse kaardiga", "Card transaction"]) {
+      entry.title = d.transactions![0].description = text;
+      expect(checkDuplicates(d).findings, text).toEqual([]);
+    }
+  });
+
+  it.each([day, "2032-12-28"])("requires matching specific text without a manual client on %s", effective_date => {
+    const d = books();
+    pay(d, 88201, { description: "Kontoritarbed" }, expense);
+    const entry = manual(88911, { effective_date, clients_id: null, document_number: null, title: " kontoritarbed " });
+    d.journals.push(entry);
+    expect(checkDuplicates(d)).toMatchObject({ findings: [{
+      code: "duplicate_bank_row", level: "question", journal_ids: [88601, 88911],
+    }], gaps: [] });
+    entry.effective_date = "2032-12-29";
+    expect(checkDuplicates(d)).toMatchObject({ findings: [], gaps: [] });
+  });
+
+  it.each([["Kaubavedu", "Kontoritarbed"], ["Makse", "Makse"], ["Kaardimakse", "Kaardimakse"],
+    ["Kaarditehing", "Kaarditehing"], ["", ""]])(
+    "reports a gap for a clientless entry with uncertain text '%s' / '%s'", (title, description) => {
+      const d = books();
+      pay(d, 88201, { description }, expense);
+      d.journals.push(manual(88911, { clients_id: null, document_number: null, title }));
+      expect(checkDuplicates(d)).toMatchObject({ findings: [], gaps: [expect.stringMatching(/88911.*partner/i)] });
+      d.statements = [{ dimensionId: dimension, date: d.end, closingBalance: -2 * amount,
+        currency: "EUR", source: "camt", recordedAt: "2033-01-03T08:30:00Z" }];
+      expect(checkDuplicates(d)).toMatchObject({ findings: [], gaps: [] });
+    });
+
   it("recognises short labelled invoice numbers and distinguishes other numbers, payees and dates", () => {
     const d = books();
     pay(d, 88201, { description: "Arve 74", bank_ref_number: "RX418" }, expense);

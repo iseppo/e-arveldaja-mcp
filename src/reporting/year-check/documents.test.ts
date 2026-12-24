@@ -68,6 +68,19 @@ describe("year check – expense documents", () => {
     expect(checkDocuments(d).findings).toMatchObject([{ count: 3, journal_ids: [8485, 8486, 8487] }]);
   });
 
+  it("recognises manual interest accruals without a client by both accounts, regardless of title", () => {
+    const d = data();
+    d.accounts.push(account(8492, "Intressikulud", "Kulud"), account(2882, "Intressivõlg", "Kohustused"));
+    const accrual: Journal = { id: 8493, registered: true, operation_type: "ENTRY", effective_date: date, clients_id: null,
+      postings: [{ type: "D", accounts_id: 8492, amount: 500 }, { type: "C", accounts_id: 2882, amount: 500 }] };
+    const named = { ...accrual, id: 8494, title: "Intressiarvestus" };
+    d.journals.push(accrual, named);
+    expect(checkDocuments(d).findings).toEqual([]);
+    d.journals.push({ ...named, id: 8495, postings: [{ ...named.postings[0], accounts_id: 5822 }, named.postings[1]] },
+      { ...named, id: 8496, postings: [named.postings[0], { ...named.postings[1], accounts_id: 2622 }] });
+    expect(checkDocuments(d).findings).toMatchObject([{ count: 2, journal_ids: [8495, 8496] }]);
+  });
+
   it("keeps manual payroll, tax accruals and depreciation out of purchase rows without hiding mixed expenses", () => {
     const d = data([purchase(711, { base_document_files_id: null })]);
     d.accounts.push(account(5837, "Palgakulu", "Kulud"), account(5838, "Sotsiaalmaksukulu", "Kulud"),

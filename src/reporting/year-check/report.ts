@@ -10,13 +10,14 @@ export { yearChecks };
 export const detailGetLimit = 100;
 export const purchaseDetailLimit = 100;
 
-type CheckSummary = CheckStatus & { id: number; name: string; count: number; gaps: string[]; gap_client_ids?: number[] };
+type CheckSummary = CheckStatus & { id: number; name: string; count: number; gaps: string[]; note?: string; gap_client_ids?: number[] };
 
 function summarize({ id, name, codes }: CheckDefinition, result: CheckResult): CheckSummary {
   const count = result.findings.length;
   const reasons = [...new Set(result.gaps)];
   const gaps = reasons.length <= 8 ? reasons : [...reasons.slice(0, 7), `Veel ${reasons.length - 7} kontrollimata asjaolu.`];
-  const base = { id, name, count, gaps, ...(result.gapClientIds?.length ? { gap_client_ids: result.gapClientIds } : {}) };
+  const base = { id, name, count, gaps, ...(result.note && { note: result.note }),
+    ...(result.gapClientIds?.length ? { gap_client_ids: result.gapClientIds } : {}) };
   for (const f of result.findings) {
     if (!Object.hasOwn(codes, f.code)) throw new Error(`Undeclared year_check ${id} code: ${f.code}`);
   }

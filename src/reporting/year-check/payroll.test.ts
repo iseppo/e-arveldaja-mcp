@@ -25,6 +25,44 @@ const deposit = row(75, "2033-01-09", 107, 101, 84);
 const cleared = row(76, "2033-01-10", 106, 107, 84);
 
 describe("year check 13 — payroll and tax balances", () => {
+  it("waits through the 10th for wages and TSD taxes and through the 20th for VAT", () => {
+    const chart = [...accounts, account(112, "Kinnipeetud tulumaks", "Kohustused")];
+    const journals = [salary, tax, leave, row(310, date, 101, 112, 33), row(311, date, 101, 108, 65)];
+    const review = (asOf: string) => checkPayroll(ledger({ accounts: chart, journals, asOf })).findings;
+    expect(review("2033-01-04")).toEqual([]);
+    expect(review("2033-01-10")).toEqual([]);
+    for (const day of ["2033-01-11", "2033-01-20"]) {
+      expect(review(day)).toMatchObject([
+        { code: "payroll_review", amounts: { salary_payable: 317 } },
+        { code: "tax_balance_review", amounts: { tax_payable: 117 } },
+      ]);
+    }
+    expect(review("2033-01-21")[1].amounts?.tax_payable).toBe(182);
+  });
+  it("keeps older residuals and does not infer a deadline for other taxes or deposits", () => {
+    const chart = [...accounts, account(113, "Maamaks", "Kohustused")];
+    const journals = [salary, tax, leave, row(312, date, 101, 108, 65),
+      row(313, "2032-11-30", 101, 108, 46), row(314, "2032-12-15", 108, 101, 17),
+      row(315, date, 101, 113, 12), row(316, date, 107, 101, 32)];
+    expect(checkPayroll(ledger({ accounts: chart, journals, asOf: "2033-01-04" })).findings).toMatchObject([
+      { code: "tax_balance_review", amounts: { tax_payable: 41, prepayment: 32 } },
+    ]);
+  });
+  it("counts a payment against older VAT on either side of year-end during the grace period", () => {
+    const old = row(317, "2032-11-30", 101, 108, 46);
+    const recent = row(318, date, 101, 108, 65);
+    const review = (day: string, amount: number) => checkPayroll(ledger({ accounts, asOf: "2033-01-04",
+      journals: [old, recent, row(319, day, 108, 101, amount)] })).findings;
+    for (const day of [date, "2033-01-02"]) {
+      expect(review(day, 46)).toEqual([]);
+      expect(review(day, 17)).toMatchObject([{ amounts: { tax_payable: 29 } }]);
+    }
+  });
+  it("does not let a zero-net VAT journal hide an older balance", () => {
+    const journals = [row(320, "2032-11-30", 101, 108, 46), row(321, date, 108, 108, 65)];
+    expect(checkPayroll(ledger({ accounts, journals, asOf: "2033-01-04" })).findings)
+      .toMatchObject([{ code: "tax_balance_review", amounts: { tax_payable: 46 } }]);
+  });
   it.each([
     ["VAT", 108, 6, 240, "tax_balance_review", "tax_payable"],
     ["social tax", 106, 3, 84, "tax_balance_review", "tax_payable"],
