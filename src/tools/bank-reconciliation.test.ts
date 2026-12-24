@@ -1426,15 +1426,33 @@ describe("bank_reconciliation plan binding", () => {
         expect((await dryRun(kind, description, [inv(10, "1024"), ...others])).confirmed).toEqual([[10, "payment_text_invoice_number"]]);
       });
 
-      it.each(["Arve 1024", "Arve 1024 24.12.2026", "Arve 1024 leping 2", "ARVE 1024 viitenumber 2"])(
+      it.each(["Arve 1024", "Arve 1024 24.12.2026", "Arve 1024 leping 2", "ARVE 1024 viitenumber 2",
+        "Arve 1024, 2.03.2026", "Arve 1024 2.3.2026", "Arve 1024 2/3/2026"])(
         "still confirms %s while 1024/2 is open", async description => {
           expect((await dryRun(kind, description, [inv(10, "1024"), inv(11, "1024/2")])).confirmed).toEqual([[10, "payment_text_invoice_number"]]);
         });
     });
 
+    it.each([
+      ["Arve 1024 24.12.26", "1024/24"], ["Arve 1024 24/12/2026", "1024/24"], ["Arve 1024, 2026-12-24", "1024/2026"],
+    ])("still confirms a receipt %s while %s is open: a date is no part of a number", async (description, longer) => {
+      expect((await dryRun("sale", description, [inv(10, "1024"), inv(11, longer)])).confirmed).toEqual([[10, "payment_text_invoice_number"]]);
+    });
+
+    it.each([
+      ["Arve 1024 2.03.2026", "1024/2.03.2026"], ["Arve 1024 2026-12-24", "1024/2026-12-24"], ["Arve 1024 /2.03.2026", "1024/2"],
+      ["Arve 1024 2.30.2026", "1024/2"], ["Arve 1024 2.03", "1024/2.03"],
+    ])("holds a receipt %s while %s is open: the number itself may be written like a date", async (description, longer) => {
+      expect((await dryRun("sale", description, [inv(10, "1024"), inv(11, longer)])).confirmed).toEqual([]);
+    });
+
     it("holds the bank reference's invoice too: the text may name the other one", async () => {
-      const { confirmed } = await dryRun("sale", "Arve 1024 2", [inv(10, "1024", { bank_ref_number: "77" }), inv(11, "1024/2", { bank_ref_number: "77" })], { ref_number: "77" });
+      // Only 1024 has the payment's amount, so the shared reference and the amount alone would confirm it.
+      const invoices = [inv(10, "1024", { bank_ref_number: "77" }), inv(11, "1024/2", { bank_ref_number: "77", gross_price: 99 })];
+      expect((await dryRun("sale", "Arve 1024", invoices, { ref_number: "77" })).confirmed).toEqual([[10, undefined]]);
+      const { confirmed, text } = await dryRun("sale", "Arve 1024 2", invoices, { ref_number: "77" });
       expect(confirmed).toEqual([]);
+      expect(text).toContain("payment_text_names_other_invoice");
     });
 
     it("counts another customer's sale invoice, but not another supplier's when the payee is known", async () => {

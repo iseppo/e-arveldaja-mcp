@@ -56,9 +56,21 @@ export function wholeNumberAt(read: PaymentText, number: string): [number, numbe
   return spellings(read, number).find(([first, last]) => first <= digits[0]! && last >= digits.at(-1)!);
 }
 
-/** The text spells `number` inside the longer number `other`: "1024 2" may mean 1024 or 1024/2. */
+// A date as people write it ("2.03.2026", "24.12.26", "2/3/2026", "2026-12-24"), not glued to a number before or after it.
+const [DAY, MONTH, YEAR] = ["(?:0?[1-9]|[12]\\d|3[01])", "(?:0?[1-9]|1[0-2])", "(?:19|20)\\d{2}"];
+const ORDINARY_DATE = new RegExp(`(?<![\\p{L}\\d./_-])(?:${DAY}\\.${MONTH}\\.${YEAR}|(?:0[1-9]|[12]\\d|3[01])\\.(?:0[1-9]|1[0-2])\\.\\d{2}`
+  + `|${DAY}/${MONTH}/${YEAR}|${YEAR}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01]))(?![\\p{L}\\d]|[./_-][\\p{L}\\d])`, "gu");
+
+/**
+ * The text spells `number` inside the longer number `other`: "1024 2" may mean 1024 or 1024/2, but
+ * "1024, 2.03.2026" only 1024: a longer reading never takes a part of a date. One that takes the whole date still counts.
+ */
 export function mayNameLongerNumber(read: PaymentText, number: string, other: string): boolean {
   const own = spellings(read, number);
-  return own.length > 0 && spellings(read, other).some(([first, last]) =>
-    own.some(([from, to]) => first <= from && to <= last && last - first > to - from));
+  if (own.length === 0) return false;
+  const dates = [...read.body.matchAll(ORDINARY_DATE)].map(match => ({ start: match.index, end: match.index + match[0].length }));
+  const cutsDate = (start: number, end: number) => dates.some(date =>
+    start < date.end && end > date.start && (start > date.start || end < date.end));
+  return spellings(read, other).some(([first, last]) => !cutsDate(read.words[first]!.start, read.words[last]!.end)
+    && own.some(([from, to]) => first <= from && to <= last && last - first > to - from));
 }
