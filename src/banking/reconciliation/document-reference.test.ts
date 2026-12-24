@@ -145,7 +145,7 @@ describe("payment text review hardening (Neon round 3)", () => {
     expect(exactSplitDistribution(readings, 150, "EUR")).toHaveLength(2);
     expect(exactSplitDistribution(readings, -150, "EUR")).toBeUndefined();
     expect(exactSplitDistribution(readings, 150.004, "EUR")).toBeUndefined();
-    expect(splitPaymentOf({ amount: 150, base_amount: 150, clients_id: 5 }).currency).toBe("");
+    expect(splitPaymentOf({ amount: 150, base_amount: 150, clients_id: 5 } as never).currency).toBe("");
     expect(splitPaymentOf({ amount: 150, base_amount: 135, clients_id: 5, cl_currencies_id: "EUR" } as never).currency).toBe("");
     expect(splitPaymentOf({ amount: 150, base_amount: 150, clients_id: 5, cl_currencies_id: "eur" } as never).currency).toBe("EUR");
     const noCurrency = readNamedNumbers(invoiceNumbersNamedInText("Arve nr 1, 2"), 5, "purchase_invoice", [inv(1, "1", { currency: null }), inv(2, "2", { gross_price: 50 })]);

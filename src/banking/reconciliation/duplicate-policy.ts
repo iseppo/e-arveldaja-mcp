@@ -735,7 +735,7 @@ export function computeExactMatchProjection(
     }
 
     // The number read may be only a part: "Arve 1024 2" is 1024/2 when such an invoice exists.
-    const longer = treasuryInvoice !== undefined ? [] : longerNumberInvoices(tx, match, readingPool, treasuryHold !== undefined);
+    const longer = treasuryInvoice !== undefined ? [] : longerNumberInvoices(tx, match, readingPool, payment.treasury);
     if (longer.length > 0) {
       skipped.push({
         transaction_id: tx.id,

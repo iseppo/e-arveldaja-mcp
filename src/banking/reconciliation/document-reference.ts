@@ -7,6 +7,7 @@ import { orderReferencesFromNotes } from "../../order-reference-note.js";
 import { stripCamtDescriptionMetadata } from "../../camt/duplicate-identity.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { mayNameLongerNumber, readPaymentText } from "./payment-text-number.js";
+import { isStateTreasuryPayment } from "../state-treasury.js";
 
 export const PAYMENT_TEXT_NAMES_OTHER_INVOICE = "payment_text_names_other_invoice";
 /** Informational: the text also names a voided invoice; the row is still matched. */
@@ -442,12 +443,10 @@ interface PaymentTextPayment {
   /** The payer's client, to warn when the split invoices belong to another client. */
   clientsId?: number | null;
   /** The payment's text and payee, to tell whether a number in it may be a part of a longer one. */
-  text?: PaymentTextSource;
+  text?: Transaction;
   /** Paid by or to the state treasury, which stands for other bodies: the payee does not tell whose invoice it is. */
   treasury?: boolean;
 }
-
-type PaymentTextSource = Pick<Transaction, "amount" | "description" | "clients_id" | "bank_account_name">;
 
 interface NumberedMatch {
   type: NamedInvoicePoolEntry["type"];
@@ -462,20 +461,25 @@ interface NumberedMatch {
 /**
  * Live invoices, paid and draft ones too, whose longer number the text may name instead of the matched one: "Arve 1024 2"
  * is 1024/2 as well as 1024. Another supplier's invoice does not count when the payee is known to be the matched one's;
- * the state treasury is paid for other bodies, so there the payee settles nothing.
+ * the state treasury is paid for other bodies, so there the payee settles nothing. Without the client list (the default)
+ * only a row without a client is known to be the treasury's, by its IBAN.
  */
 export function longerNumberInvoices(
-  tx: PaymentTextSource, match: NumberedMatch, pool: readonly NamedInvoicePoolEntry[], treasury = false,
+  tx: Transaction, match: NumberedMatch, pool: readonly NamedInvoicePoolEntry[],
+  treasury = isStateTreasuryPayment(tx, new Set()),
 ): NamedInvoicePoolEntry[] {
   // Also when no label names the number: a bank reference may point to 2026-120 while the text says "2026-120/2".
   // An order reference that led to the invoice does not settle which number the text gives, so both are read.
   const numbers = [...new Set([match.number, match.matched_document_reference])].filter((number): number is string => !!number);
   const read = readPaymentText(tx);
+  // The text's amount is in euros: it is the payment's own only for a payment stated in euros.
+  const { amount, currency } = splitPaymentOf(tx);
+  const euros = currency === "EUR" ? amount : undefined;
   const knownPayee = !treasury && match.type === "purchase_invoice" && match.clients_id != null
     && (tx.clients_id != null ? tx.clients_id === match.clients_id : sameFullCounterpartyName(tx.bank_account_name, match.client_name));
   return pool.filter(inv => inv.type === match.type && inv.id !== match.id && !isInvalidatedPurchaseInvoice(inv)
     && !(knownPayee && inv.clients_id != null && inv.clients_id !== match.clients_id)
-    && numbers.some(number => mayNameLongerNumber(read, number, inv.number, tx.amount))).sort((a, b) => a.id - b.id);
+    && numbers.some(number => mayNameLongerNumber(read, number, inv.number, euros))).sort((a, b) => a.id - b.id);
 }
 
 /** The rest of a sentence that began with the number the text gives. */
@@ -501,7 +505,7 @@ function splitDoubt(payment: PaymentTextPayment, split: readonly SplitDistributi
  * The payment as a split may use it: its currency only when stated explicitly, and only when a stated EUR base
  * amount agrees with the amount to the cent (otherwise "", which never splits).
  */
-export function splitPaymentOf(tx: Pick<Transaction, "base_amount"> & PaymentTextSource): PaymentTextPayment {
+export function splitPaymentOf(tx: Transaction): PaymentTextPayment {
   const raw = (tx as { cl_currencies_id?: unknown }).cl_currencies_id;
   const code = typeof raw === "string" ? raw.trim().toUpperCase() : "";
   const baseAgrees = tx.base_amount == null || Math.round(tx.base_amount * 100) === Math.round(tx.amount * 100);

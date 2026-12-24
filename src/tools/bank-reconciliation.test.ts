@@ -344,6 +344,29 @@ describe("reconcile_transactions", () => {
         expect(row.manual_review_required).not.toContain("the distribution is proposed");
       });
 
+      it("reads an amount in euros as the payment's own only for a payment in euros", async () => {
+        const invoices = [inv(10, "1024"), inv(11, "1024/100", { gross_price: 70 })];
+        expect(JSON.stringify(await run("suggest", invoices, "Arve 1024 100,00 EUR"))).not.toContain("nr 1024/100");
+        const row = (await run("suggest", invoices, "Arve 1024 100,00 EUR", { cl_currencies_id: "USD", base_amount: 92 })).matches[0]!;
+        expect(row.distribution).toBeUndefined();
+        expect(row.manual_review_required).toContain("(nr 1024/100)");
+      });
+
+      it("knows the state treasury by its IBAN when the row has no client", async () => {
+        const ministry = { clients_id: 700, client_name: "Rahandusministeerium" };
+        const other = inv(11, "1024/2", { gross_price: 60, clients_id: 801, client_name: "Näidisamet" });
+        const pay = (iban: string | null) => ({ clients_id: null, bank_account_name: "Rahandusministeerium", bank_account_no: iban });
+        const own = inv(10, "1024", ministry);
+        const held = (await run("suggest", [own, other], "Arve 1024 2", pay("EE932200221023778606"))).matches[0]!;
+        expect(held.best_match.id).toBe(10);
+        expect(held.distribution).toBeUndefined();
+        expect(held.manual_review_required).toContain("#11 (nr 1024/2)");
+        expect((await run("suggest", [own, other], "Arve 1024 2", pay(null))).matches[0]!.distribution).toBeDefined();
+        const split = JSON.stringify(await run("suggest", [...parts.map(part => ({ ...part, ...ministry })), other], "Arve 1024 2; Arve 1025", pay("EE932200221023778606")));
+        expect(split).toContain("no split is proposed until then");
+        expect(split).not.toContain("split_distribution");
+      });
+
       it("does not advise confirming beside a paid bank reference invoice", async () => {
         const row = (await run("suggest", [inv(10, "1024"), inv(9, "999", { payment_status: "PAID", bank_ref_number: "12344" }), inv(11, "1024/2", { gross_price: 70 })],
           "Arve 1024 2", { ref_number: "12344" })).matches[0]!;

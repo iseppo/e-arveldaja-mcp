@@ -282,6 +282,14 @@ describe("a state treasury payment kept in review", () => {
     expect(projection.skipped).toEqual([expect.objectContaining({ reason: expect.stringMatching(/#601 .*#602/) })]);
   });
 
+  it.each([90, 95])("holds the ministry's own referenced invoice for another body's longer number at confidence %s", threshold => {
+    const own = purchase({ number: "1024", clients_id: TREASURY, client_name: "Rahandusministeerium", bank_ref_number: "2800000001" });
+    const pay = outgoing({ description: "Arve 1024 2" });
+    const projection = project([pay], [], [own, purchase({ id: 602, number: "1024/2", bank_account_no: null, gross_price: 99 })], { threshold });
+    expect(projection.confirms).toEqual([]);
+    expect(projection.skipped).toHaveLength(1);
+  });
+
   it.each([["with a matched invoice beside it", true], ["without one", false]])("proposes no split that another body's longer number may contradict, %s", (_name, beside) => {
     const own = (id: number, number: string, gross_price: number) => purchase({ id, number, gross_price, base_gross_price: gross_price, clients_id: TREASURY, client_name: "Rahandusministeerium" });
     const pay = outgoing({ description: "Arve 1024 2; Arve 1025", ref_number: null, amount: 100 });
