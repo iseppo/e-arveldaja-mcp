@@ -10,30 +10,21 @@ import { mixedEventsMatch } from "./mixed-event-integrity.js";
 import type { Journal } from "../types/api.js";
 import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./monthly-buys.js";
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
-import { journalReservations, pendingJournals } from "./journal-reservations.js";
 import type { PoolPosting, UsdPoolRecord, UsdPoolStore } from "./usd-pool.js";
 import { mixedRefs, mixedTitle, validMixed, type MixedMonth, type MixedSummary } from "./monthly-mixed.js";
-import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, earlierGainsMethodSchema, methodChangeSchema, type CostBasisSummary, type CostMethod, type EarlierGainsMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
-
-/** A sale booked without a recorded cost method. */
-export interface EarlierSale { reference: string; date: string; journal_id: number | null }
+import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, methodChangeSchema, type CostBasisSummary, type CostMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
+import { periodAfter, periodAt, storedPeriods, type CostMethodPeriod } from "./cost-method-periods.js";
 
 /** Unlike a pending reservation, an order's membership survives success and document renames. */
 export interface TradeHistoryRow {
   lightyear_account?: string;
   position_checkpoint?: PositionCheckpoint;
-  /** Owner-confirmed change of cost method, saved with the first journal booked under the new one. */
+  /** Only on rows of v0.64.0, which saved a change of cost method here. Now see cost-method-periods.ts. */
   method_change?: MethodChange;
-  /** Last day of the old method. Rows without it use the opening day of their cost_basis. */
-  method_change_as_of?: string;
-  /** Cost method of the broker gains report behind this sale. Missing on older rows, which count as FIFO. */
+  /** Cost method of the gains report behind this sale. Missing on older rows. */
   gains_method?: CostMethod;
   /** A cash fund sold at par: no cost was calculated, so the sale says nothing about the method. */
   at_par?: true;
-  /** Owner's statement about older sales without gains_method, saved with the next trade booked. */
-  earlier_gains_method?: EarlierGainsMethod;
-  /** Exactly the sales that statement covers, as approved. */
-  earlier_gains_sales?: EarlierSale[];
   conversion_reference?: string;
   reporting_method?: MonthlySummary["reporting_method"];
   reference: string;
@@ -125,13 +116,9 @@ export function validateTradeHistory(rows: readonly TradeHistoryRow[]): TradeHis
         (row.cost_basis !== undefined && !validBasis(row.cost_basis, row.date, row.kind)) ||
         (row.position_checkpoint !== undefined && !validCheckpoint(row, row.position_checkpoint)) ||
         (row.method_change !== undefined && (!methodChangeSchema.safeParse(row.method_change).success ||
-          (rowCostBasis(row)?.method ?? row.gains_method ?? row.method_change.from) === row.method_change.from)) ||
+          (rowCostBasis(row)?.method ?? row.method_change.from) === row.method_change.from)) ||
         (row.gains_method !== undefined && (!["fifo", "weighted_average"].includes(row.gains_method) || !["Sell", "Mixed"].includes(row.kind) || rowCostBasis(row) !== undefined)) ||
-        (row.method_change_as_of !== undefined && (!row.method_change || !isStrictDate(row.method_change_as_of) || row.method_change_as_of >= row.date)) ||
         (row.at_par !== undefined && (row.at_par !== true || !["Sell", "Mixed"].includes(row.kind) || row.gains_method !== undefined || rowCostBasis(row) !== undefined)) ||
-        ((row.earlier_gains_method !== undefined || row.earlier_gains_sales !== undefined) && (!earlierGainsMethodSchema.safeParse(row.earlier_gains_method).success ||
-          !isStrictDate(row.earlier_gains_method!.through) || !Array.isArray(row.earlier_gains_sales) || !row.earlier_gains_sales.length ||
-          row.earlier_gains_sales.some(sale => typeof sale?.reference !== "string" || !isStrictDate(sale.date) || sale.date > row.earlier_gains_method!.through))) ||
         (row.conversion_reference !== undefined && (typeof row.conversion_reference !== "string" ||
           !row.conversion_reference.trim() || row.kind === "Monthly" || row.kind === "Mixed")) ||
         (row.kind === "Distribution" && (!row.conversion_reference || row.reporting_method !== undefined)) ||
@@ -166,18 +153,8 @@ export const tradeHistory = createConnectionScopedBundleStore<TradeHistoryRow>({
 export interface TradeClaim {
   lightyear_account?: string;
   position_checkpoint?: PositionCheckpoint;
-  /** Owner-confirmed change of cost method, saved with the first journal booked under the new one. */
-  method_change?: MethodChange;
-  /** Last day of the old method. Rows without it use the opening day of their cost_basis. */
-  method_change_as_of?: string;
-  /** Cost method of the broker gains report behind this sale. Missing on older rows, which count as FIFO. */
   gains_method?: CostMethod;
-  /** A cash fund sold at par: no cost was calculated, so the sale says nothing about the method. */
   at_par?: true;
-  /** Owner's statement about older sales without gains_method, saved with the next trade booked. */
-  earlier_gains_method?: EarlierGainsMethod;
-  /** Exactly the sales that statement covers, as approved. */
-  earlier_gains_sales?: EarlierSale[];
   conversion_reference?: string;
   prior_orders_sha256?: string;
   mixed?: MixedMonth;
@@ -203,7 +180,7 @@ export function orderRefs(command: TradeClaim): Set<string> {
  * part of a reconciled position ledger even when the checkpoint sits on a later
  * row of its batch. Returns one note per freed row. */
 export async function releaseDeletedTradeClaims(
-  commands: readonly TradeClaim[], pool: UsdPoolStore, get: (id: number) => Promise<Journal>, journals: readonly Journal[] = [],
+  commands: readonly TradeClaim[], pool: UsdPoolStore, get: (id: number) => Promise<Journal>,
 ): Promise<string[]> {
   const creating = new Set(commands.flatMap(command => [...orderRefs(command)]));
   if (!creating.size) return [];
@@ -231,27 +208,11 @@ export async function releaseDeletedTradeClaims(
       deleted = isNotFoundHttpError(error);
     }
     if (!deleted) continue;
-    if (declares(row) && !keepDeclaration(row, history, journals, records)) continue;
     // Only the unchanged row may go: a concurrent rebooking keeps its new claim.
     if (!tradeHistory.removeIf([row.reference], own => own.some(saved => isDeepStrictEqual(saved, row)))) continue;
-    notes.push(`Released the local Lightyear history row for ${sandboxExternalText("LY:" + row.reference)}: its journal ${row.journal_id} was deleted in e-arveldaja, so the order can be booked again.` + (row.method_change ? " If no other trade uses the changed cost method, the change must be confirmed again." : ""));
+    notes.push(`Released the local Lightyear history row for ${sandboxExternalText("LY:" + row.reference)}: its journal ${row.journal_id} was deleted in e-arveldaja, so the order can be booked again.`);
   }
   return notes;
-}
-
-/** The reason for a change, or the owner's statement, outlives its first journal while another trade rests on it:
- * it moves to the earliest of them. False when it cannot move, so the row has to stay. */
-function keepDeclaration(row: TradeHistoryRow, history: readonly TradeHistoryRow[], journals: readonly Journal[], pool: readonly UsdPoolRecord[]): boolean {
-  const { method_change, method_change_as_of, earlier_gains_method, earlier_gains_sales } = row;
-  const others = history.filter(h => h !== row);
-  const from = changeOf(row)?.as_of ?? "";
-  const resting = methodEvidence(others, journals.filter(j => j.id !== row.journal_id), pool).filter(e => !e.assumed && e.method === methodOf(row) && e.date > from);
-  if (!resting.length) return true;
-  const heir = others.filter(h => h.journal_id !== null && !declares(h) && methodOf(h) === methodOf(row) && h.date > from).sort((a, b) => a.date.localeCompare(b.date))[0];
-  return !!heir && tradeHistory.upsertIf([{ ...heir,
-    ...(method_change ? { method_change, method_change_as_of } : {}),
-    ...(earlier_gains_method ? { earlier_gains_method, earlier_gains_sales } : {}),
-  }], current => current.some(saved => isDeepStrictEqual(saved, heir)));
 }
 
 export const POOL_HISTORY_UNAVAILABLE = "Lightyear USD pool history is unavailable. Restore the company history and repeat the preview.";
@@ -328,17 +289,11 @@ function historyDigest(journals: readonly Journal[], created?: ReadonlySet<numbe
 
 export function bindPriorHistory(commands: TradeClaim[], evidence: readonly Journal[],
   summary: CostBasisSummary | undefined, lightyear_account: string | undefined,
-  investment_account: number, investment_dimension_id?: number, method_change?: MethodChange, method_change_as_of?: string): void {
+  investment_account: number, investment_dimension_id?: number): void {
   if (lightyear_account) for (const command of commands) command.lightyear_account = lightyear_account;
-  // The first sale from a gains report carries the change, as the first calculated trade does below.
-  const sale = commands.find(c => c.gains_method);
-  if (method_change && sale) Object.assign(sale, { method_change, method_change_as_of });
   if (!commands.some(c => c.cost_basis || c.mixed || c.monthly)) return;
   const digest = historyDigest(evidence);
   for (const command of commands) command.prior_orders_sha256 = digest;
-  // The first journal carries the change, so a partial run cannot lose it.
-  const first = commands.find(c => c.cost_basis || c.mixed?.summary.rows.some(r => r.cost_basis));
-  if (method_change && first) Object.assign(first, { method_change, method_change_as_of });
   // Only persist a closing balance once the last security trade is created.
   // Every earlier order remains independently reserved on a partial failure.
   const last = [...commands].reverse().find(c => c.cost_basis || c.mixed?.summary.rows.some(r => r.cost_basis));
@@ -351,43 +306,45 @@ export function bindPriorHistory(commands: TradeClaim[], evidence: readonly Jour
 
 const mismatch = "Opening positions or investment ledger differ from the last recorded closing lots. Compare the registered holdings, accounts, dimensions, amounts and fees. For a documented adjustment or account transfer supply a new reconciliation_id and a separate adjustment_id.";
 
-interface RecordedMethod { methods: CostMethod[]; date: string; conflict?: string; assumed?: string }
-/** `assumed`: the broker's cost without a recorded method, which counts as FIFO. */
-interface MethodEvidence extends EarlierSale { method: CostMethod; assumed: boolean }
-/** `as_of`: the last day of the old method, the last day of a financial year. */
-interface RecordedChange { from: CostMethod; to: CostMethod; as_of: string }
+/** A trade that shows the company's cost method. Without `method` it used the broker's cost and nothing says which. */
+interface MethodEvidence {
+  reference: string; date: string; sale: boolean; method?: CostMethod;
+  /** False for an unfinished attempt whose journal is not in the books. */
+  booked: boolean;
+}
 
-const saleKey = (sale: EarlierSale) => sale.reference + "|" + sale.date;
-const methodOf = (row: TradeHistoryRow) => rowCostBasis(row)?.method ?? row.gains_method;
+/** The periods to save before the first journal, and the unfinished attempts without a journal that an owner's statement sets aside. */
+export interface CostMethodPlan { periods: CostMethodPeriod[]; unfinished?: string[] }
 
-function changeOf(row: TradeHistoryRow): RecordedChange | undefined {
-  const as_of = row.method_change_as_of ?? rowCostBasis(row)?.as_of;
-  const to = methodOf(row);
-  return row.method_change && as_of && to ? { from: row.method_change.from, to, as_of } : undefined;
+/** The owner's decisions about the method in one plan. */
+export interface MethodDecision {
+  /** The method used until now (`earlier_gains_method`). */
+  stated?: CostMethod;
+  /** `from` is the first day of the new financial year. */
+  change?: { method: CostMethod; from: string; confirmed: MethodChange };
+  /** During execution the approved periods are already saved. */
+  saved?: boolean;
 }
 
 /**
- * Every trade of the company that shows a cost method, over all its Lightyear
- * accounts: a calculated cost_basis, a sale from a gains report whose method was
- * saved or stands in its title, and a sale at the broker's cost without either,
- * also when only its journal or USD pool record shows it. The last kind is FIFO
- * unless the owner's saved statement names exactly that sale. A cash fund sold
- * at par, as saved or as its own registered journal says, counts for nothing.
+ * Every trade that shows a cost method, over all the company's Lightyear
+ * accounts and including unfinished attempts: a calculated cost_basis, a gains
+ * report's method as saved or as the title says, and a sale at the broker's
+ * cost without either, also when only its journal or USD pool record shows it.
+ * A cash fund sold at par, as saved or as its own registered journal says, had
+ * no cost calculated and counts for nothing.
  */
-function methodEvidence(history: readonly TradeHistoryRow[], journals: readonly Journal[], pool: readonly UsdPoolRecord[],
-  stated: readonly EarlierSale[] = []): MethodEvidence[] {
+function methodEvidence(history: readonly TradeHistoryRow[], journals: readonly Journal[], pool: readonly UsdPoolRecord[]): MethodEvidence[] {
   const known = new Set(history.flatMap(historyRefs));
   const ids = new Set(history.map(h => h.journal_id));
+  const listed = new Set(journals.filter(j => !j.is_deleted).map(j => j.document_number?.trim()));
   const atPar = new Set(journals.filter(j => j.registered === true && !j.is_deleted && j.title?.startsWith("Lightyear Cash-Equivalent Sell: ")).map(j => j.id));
-  const covered = new Set([...stated, ...history.flatMap(h => h.earlier_gains_sales ?? [])].map(saleKey));
   const undated = "an unknown date"; // sorts after every date
-  const found: MethodEvidence[] = [];
-  const add = (sale: EarlierSale, method: CostMethod | undefined) => found.push({ ...sale, method: method ?? (covered.has(saleKey(sale)) ? "weighted_average" : "fifo"),
-    assumed: method === undefined && !covered.has(saleKey(sale)) });
+  const found = new Map<string, MethodEvidence>();
   for (const h of history) for (const r of h.mixed_summary?.rows ?? [{ ...h, tradeType: h.kind }]) {
-    const sale = { reference: r.reference, date: r.date, journal_id: h.journal_id };
-    if (r.cost_basis) add(sale, r.cost_basis.method);
-    else if (r.tradeType === "Sell" && !h.at_par && !(h.journal_id && atPar.has(h.journal_id))) add(sale, h.gains_method);
+    const sale = r.tradeType === "Sell";
+    if (!r.cost_basis && (!sale || h.at_par || (h.journal_id && atPar.has(h.journal_id)))) continue;
+    found.set(r.reference, { reference: r.reference, date: r.date, sale, method: r.cost_basis?.method ?? h.gains_method, booked: h.journal_id !== null || listed.has("LY:" + h.reference) });
   }
   for (const j of journals) {
     const number = String(j.document_number ?? "").trim();
@@ -395,135 +352,142 @@ function methodEvidence(history: readonly TradeHistoryRow[], journals: readonly 
     const title = j.title ?? "";
     if (!j.is_deleted && (isOrder(number) || /^LY:\S/i.test(number)) && !ids.has(j.id ?? null) && !known.has(reference) &&
         title.startsWith("Lightyear Sell: ") && !reportingSuffix.test(title)) {
-      add({ reference, date: j.effective_date?.slice(0, 10) || undated, journal_id: j.id ?? null }, title.endsWith(AVERAGE_COST_TITLE) ? "weighted_average" : undefined);
+      found.set(reference, { reference, date: j.effective_date?.slice(0, 10) || undated, sale: true, booked: true, ...(title.endsWith(AVERAGE_COST_TITLE) ? { method: "weighted_average" as const } : {}) });
     }
   }
-  const listed = new Set(found.map(sale => sale.reference));
   for (const e of pool) {
-    if (e.record !== "event" || e.kind !== "sell_in" || e.state !== "committed" || known.has(e.ref)) continue;
-    // The record of a USD sale names the method that its journal's title may not show.
-    if (listed.has(e.ref) && !e.gains_method) continue;
-    if (e.gains_method) for (let i = found.length; i--;) if (found[i]!.reference === e.ref) found.splice(i, 1);
-    add({ reference: e.ref, date: e.effective_date ?? undated, journal_id: e.journal_id }, e.gains_method);
+    if (e.record !== "event" || e.kind !== "sell_in" || known.has(e.ref) || (found.has(e.ref) && !e.gains_method)) continue;
+    found.set(e.ref, { reference: e.ref, date: e.effective_date ?? undated, sale: true, method: e.gains_method, booked: e.journal_id !== null || listed.has(e.document_number ?? "LY:" + e.ref) });
   }
-  return found;
+  return [...found.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
-/** The sales without a recorded method through a day, for the owner's statement about them. */
-export function salesWithoutMethod(journals: readonly Journal[], pool: UsdPoolStore, through: string): EarlierSale[] {
-  return methodEvidence(tradeHistory.read() ?? [], journals, pool.read() ?? [])
-    .filter(sale => sale.assumed && sale.date <= through)
-    .map(({ reference, date, journal_id }) => ({ reference, date, journal_id }))
-    .sort((a, b) => saleKey(a).localeCompare(saleKey(b)));
+/**
+ * What the trades show when no period is saved. Those with a recorded method
+ * decide, the latest day first. Without any, the broker's cost means FIFO. An
+ * earlier such sale is superseded. One on the same day or later contradicts
+ * weighted average (`conflict`), as do two methods on one day.
+ */
+function recordedMethod(evidence: readonly MethodEvidence[]): { methods: CostMethod[]; date: string; conflict?: string } | undefined {
+  const brokerDate = evidence.filter(e => !e.method).at(-1)?.date;
+  const date = evidence.filter(e => e.method).at(-1)?.date;
+  if (!date) return brokerDate ? { methods: ["fifo"], date: brokerDate } : undefined;
+  const methods = [...new Set(evidence.flatMap(e => e.method && e.date === date ? [e.method] : []))].sort();
+  const conflict = methods.length > 1 ? date : methods[0] !== "fifo" && brokerDate && brokerDate >= date ? brokerDate : undefined;
+  return { methods, date, ...(conflict ? { conflict } : {}) };
 }
 
-/** Booked orders which this report would value with another method. The duplicate stays skipped. */
+/** The saved periods, else those of the older records: v0.64.0 kept a change on its first trade. */
+function currentPeriods(history: readonly TradeHistoryRow[], evidence: readonly MethodEvidence[], used: CostMethod | undefined): CostMethodPeriod[] {
+  const stored = storedPeriods();
+  if (stored.length) return stored;
+  const changes = history.flatMap(row => {
+    const basis = rowCostBasis(row);
+    return row.method_change && basis ? [{ from: row.method_change.from, period: periodAfter(basis.as_of, basis.method, row.method_change) }] : [];
+  }).sort((a, b) => a.period.from!.localeCompare(b.period.from!));
+  if (changes.length) return [{ method: changes[0]!.from, from: null }, ...changes.map(change => change.period)];
+  const methods = recordedMethod(evidence)?.methods;
+  return methods ? [{ method: used && methods.includes(used) ? used : methods[0]!, from: null }] : [];
+}
+
+const names = (method: CostMethod) => COST_METHOD_NAMES[method];
+
+/**
+ * The one rule: each trade uses the method of the company's period containing
+ * its day. Returns the periods to save before the first journal, or the hold.
+ */
+export function planCostMethod(commands: readonly TradeClaim[], journals: readonly Journal[], pool: UsdPoolStore, decision: MethodDecision = {}): CostMethodPlan | { hold: string } {
+  const mixed = commands.find(c => c.mixed)?.mixed;
+  const members: readonly TradeClaim[] = mixed?.summary.rows ?? commands;
+  const point = commands.find(c => c.position_checkpoint)?.position_checkpoint;
+  const trades = commands.some(c => c.mixed && c.at_par) ? [] : members.filter(m => m.cost_basis || (m.tradeType === "Sell" && !m.at_par));
+  const basis = trades.find(t => t.cost_basis)?.cost_basis;
+  const method = basis?.method ?? commands.find(c => c.gains_method)?.gains_method ?? (trades.length ? "fifo" : undefined);
+  const { stated, change, saved } = decision;
+  if (!method && !stated && !change) return { periods: [] };
+  let evidence: MethodEvidence[];
+  let periods: CostMethodPeriod[];
+  let known: boolean;
+  try {
+    pool.reset();
+    const history = tradeHistory.read() ?? [];
+    evidence = methodEvidence(history, journals, pool.read() ?? []);
+    periods = currentPeriods(history, evidence, change?.confirmed.from ?? method);
+    known = storedPeriods().length > 0;
+  } catch (error) {
+    if (error instanceof LockBusyError) throw error;
+    return { hold: POOL_HISTORY_UNAVAILABLE };
+  }
+  const last = periods.at(-1);
+  let unfinished: string[] = [];
+  if (stated && !saved && last?.method !== stated) {
+    // An attempt without a journal binds nobody: its order stays held on its own.
+    const against = evidence.filter(e => e.booked && e.method && e.method !== stated && e.date >= (last?.from ?? "")).at(-1);
+    if (against) return { hold: `earlier_gains_method says ${names(stated)}, but the trade ${sandboxExternalText("LY:" + against.reference)} (${against.date}) is recorded with ${names(against.method!)}. ` +
+      `Only a method that no booked trade uses can be corrected. Continue with ${names(against.method!)}, or change the method at the start of a financial year.` };
+    periods = last?.from ? periods.slice(0, -1) : [{ method: stated, from: null }];
+    unfinished = evidence.filter(e => !e.booked && e.method && e.method !== stated).map(e => e.reference);
+    evidence = evidence.filter(e => e.booked);
+  }
+  /** How the owner can correct a period that rests on no recorded trade. */
+  const correction = (period: CostMethodPeriod | undefined) => {
+    if (!period || evidence.some(e => e.booked && e.method === period.method && e.date >= (period.from ?? ""))) return "";
+    const unmarked = evidence.filter(e => !e.method).at(-1);
+    const attempts = evidence.filter(e => !e.booked && e.method === period.method).map(e => sandboxExternalText("LY:" + e.reference));
+    return (unmarked && !known ? ` Sales booked earlier from Lightyear's gains report without a recorded method count as FIFO (latest ${unmarked.date}).` : ` No booked trade is recorded with ${names(period.method)}.`) +
+      (attempts.length ? ` The books have no journal for the unfinished ${attempts.slice(0, 5).join(", ")}: check that first.` : "") +
+      " If the owner confirms that the company has used the other method until now, say so once with earlier_gains_method.";
+  };
+  if (change) {
+    const { from, confirmed } = change;
+    const to = change.method;
+    if (confirmed.from === to) return { hold: `The method change names ${names(to)} as both the old and the new method.` };
+    // Sales without a recorded method were booked with the old one.
+    const old = evidence.find(e => e.date >= from && (e.method ?? confirmed.from) !== to);
+    if (old) return { hold: `The method cannot change from ${names(confirmed.from)} to ${names(to)} on ${from}: the trade of ${old.date} is already recorded with ${names(old.method ?? confirmed.from)}. ` +
+      `One method applies to all securities and Lightyear accounts of a company for the whole financial year. Continue with ${names(old.method ?? confirmed.from)}.` + correction(periods.at(-1)) };
+    if (!saved) {
+      const current = periods.at(-1);
+      if (current && (current.method !== confirmed.from || (current.from ?? "") >= from)) {
+        return { hold: `The method change goes from ${names(confirmed.from)} to ${names(to)} on ${from}, but the company already uses ${names(current.method)}${current.from ? ` since ${current.from}` : ""}. Continue without method_change, or correct it.` + correction(current) };
+      }
+      periods = [...(current ? periods : [{ method: confirmed.from, from: null }]),
+        { method: to, from, reason: confirmed.reason, comparatives_considered: confirmed.comparatives_considered }];
+    }
+  }
+  const plan = () => ({ periods, ...(unfinished.length ? { unfinished } : {}) });
+  if (!method) return plan();
+  if (!periods.length) periods = [{ method, from: null }];
+  for (const { date } of trades) {
+    const period = periodAt(periods, date)!;
+    if (period.method === method) continue;
+    const next = periods[periods.indexOf(period) + 1];
+    return { hold: `This plan uses ${names(method)}, but the company's trades of ${date} are recorded with ${names(period.method)}. ` + (next
+      ? `The company changed to ${names(next.method)} only on ${next.from}, the start of a financial year. Book earlier trades with ${names(period.method)}, in a separate statement.`
+      : `One method applies to all securities and Lightyear accounts of a company and cannot change within a financial year. Continue with ${names(period.method)}. ` +
+        "Only at the start of a financial year can the owner change it for a documented reason (RTJ 1 p 69-73): opening as_of = the last day of the previous financial year, with cost_basis.method_change, or a statement from the first day of the year with capital_gains_method_change." + correction(period)) };
+  }
+  const start = periodAt(periods, trades.at(-1)?.date ?? "")?.from ?? "";
+  const recorded = recordedMethod(evidence.filter(e => e.booked && e.date >= start));
+  if (recorded?.conflict && !stated && (point ? !point.adjustment_id : !basis && !known)) {
+    return { hold: `The books contradict themselves: the trades of ${recorded.date} are recorded with ${recorded.methods.map(names).join(" and ")}, but a sale of ${recorded.conflict} has a FIFO cost and no recorded change of method. ` +
+      "Check that sale with the owner. Correct its cost to the company's method with a documented entry, then repeat with the corrected opening lots, a new reconciliation_id and an adjustment_id naming that correction. " +
+      "If it was booked from a gains report exported with average cost, the owner can say so once with earlier_gains_method." };
+  }
+  return plan();
+}
+
+/** Booked sales which this report would value with another method. The duplicate stays skipped. */
 export function duplicateMethodWarnings(duplicates: readonly { reference: string }[], journals: readonly Journal[], pool: UsdPoolStore, method: CostMethod): string[] {
   const refs = new Set(duplicates.map(d => d.reference));
   if (!refs.size) return [];
-  const other = methodEvidence(tradeHistory.read() ?? [], journals, pool.read() ?? []).filter(sale => refs.has(sale.reference) && sale.method !== method);
-  return other.length ? [`${other.length} sale(s) in this statement are already booked with ${COST_METHOD_NAMES[other[0]!.method]}` +
-    `${other.some(sale => sale.assumed) ? " (assumed, because no method was saved)" : ""}, but the gains file uses ${COST_METHOD_NAMES[method]}: ` +
-    `${other.slice(0, 10).map(sale => sandboxExternalText("LY:" + sale.reference)).join(", ")}${other.length > 10 ? ", …" : ""}. They were not booked again. Check with the owner which report is the company's.`] : [];
-}
-
-/**
- * The method that a set of trades shows. Trades with a recorded method decide,
- * the latest day first. Without any, a sale without one means FIFO (`assumed`).
- * An earlier such sale is superseded. One on the same day or later contradicts
- * weighted average (`conflict`), as do two methods on one day.
- */
-function recordedMethod(evidence: readonly MethodEvidence[]): RecordedMethod | undefined {
-  const brokerDate = evidence.filter(e => e.assumed).map(e => e.date).sort().at(-1);
-  const date = evidence.filter(e => !e.assumed).map(e => e.date).sort().at(-1);
-  if (!date) return brokerDate ? { methods: ["fifo"], date: brokerDate, assumed: brokerDate } : undefined;
-  const methods = [...new Set(evidence.filter(e => !e.assumed && e.date === date).map(e => e.method))].sort();
-  const conflict = methods.length > 1 ? date : methods[0] !== "fifo" && brokerDate && brokerDate >= date ? brokerDate : undefined;
-  return { methods, date, ...(conflict ? { conflict, ...(methods.length === 1 ? { assumed: conflict } : {}) } : {}) };
-}
-
-interface MethodPlan {
-  method: CostMethod; dates: readonly string[]; change?: MethodChange; as_of?: string;
-  /** The plan's closing checkpoint, present in the preview and on the last command of an execution. */
-  point?: PositionCheckpoint; brokerCost: boolean;
-}
-
-/**
- * One rule for every plan: each trade uses the method valid on its own day. A
- * recorded change divides the company's trades into periods. Within a period
- * the recorded trades decide, and before a change its old method.
- */
-function methodHold(plan: MethodPlan, evidence: readonly MethodEvidence[], changes: readonly RecordedChange[]): string | undefined {
-  const { method, change, as_of, point, brokerCost } = plan;
-  if (change?.from === method) return `The method change names ${COST_METHOD_NAMES[method]} as both the old and the new method.`;
-  if (change && as_of) {
-    const old = evidence.filter(e => e.date > as_of && e.method !== method).sort((a, b) => a.date.localeCompare(b.date))[0];
-    if (old) return `The method cannot change from ${COST_METHOD_NAMES[change.from]} to ${COST_METHOD_NAMES[method]} after ${as_of}: a trade of ${old.date} is already recorded with ${COST_METHOD_NAMES[old.method]}. ` +
-      `One method applies to all securities and Lightyear accounts of a company for the whole financial year. Continue with ${COST_METHOD_NAMES[old.method]}.` + assumedNote(old.assumed ? old.date : undefined);
-    const later = evidence.find(e => e.date > as_of && !e.assumed)?.date ?? changes.find(c => c.as_of >= as_of)?.as_of;
-    if (later) return `The change to ${COST_METHOD_NAMES[method]} after ${as_of} is already recorded (${later}). Continue without method_change, or correct it.`;
-  }
-  const checked = new Set<string>();
-  for (const date of change && as_of ? [as_of] : plan.dates) {
-    const current = changes.filter(c => c.as_of < date).at(-1);
-    const next = changes.find(c => c.as_of >= date);
-    const period = `${current?.as_of}|${next?.as_of}`;
-    if (checked.has(period)) continue;
-    checked.add(period);
-    const recorded = recordedMethod(evidence.filter(e => (!current || e.date > current.as_of) && (!next || e.date <= next.as_of))) ??
-      (next ? { methods: [next.from], date: next.as_of } : current ? { methods: [current.to], date: current.as_of } : undefined);
-    const hold = recorded && periodHold(change?.from ?? method, method, change, point, recorded, brokerCost, next);
-    if (hold) return hold;
-  }
-  return undefined;
-}
-
-const assumedNote = (date: string | undefined) => date ? ` Sales booked earlier from Lightyear's gains report without a recorded method count as FIFO (latest ${date}). ` +
-  "If the owner confirms those reports were exported with average cost, say so once with earlier_gains_method." : "";
-
-function periodHold(expected: CostMethod, method: CostMethod, change: MethodChange | undefined, point: PositionCheckpoint | undefined,
-  recorded: RecordedMethod, brokerCost: boolean, next: RecordedChange | undefined): string | undefined {
-  const name = recorded.methods.map(m => COST_METHOD_NAMES[m]).join(" and ");
-  const conflict = recorded.conflict && ` The books contradict themselves: the trades of ${recorded.date} are recorded with ${name}, but a sale of ${recorded.conflict} has ${recorded.assumed ? "a FIFO cost" : "another cost"} and no recorded change of method. ` +
-    "Check that sale with the owner. Correct its cost to the company's method with a documented entry, then repeat with the corrected opening lots, a new reconciliation_id and an adjustment_id naming that correction.";
-  const earlier = assumedNote(recorded.assumed);
-  if (recorded.methods.includes(expected)) return conflict && (point ? !point.adjustment_id : brokerCost) ? conflict.trim() + earlier : undefined;
-  if (change) return `The method change goes from ${COST_METHOD_NAMES[change.from]} to ${COST_METHOD_NAMES[method]}, but the company's latest trade (${recorded.date}) is already recorded with ${name}. ` +
-    "Continue without method_change, or correct it." + (conflict ?? "") + earlier;
-  return `This plan uses ${COST_METHOD_NAMES[method]}, but the company's securities are recorded with ${name} (latest trade ${recorded.date}). ` +
-    (next ? `The company changed to ${COST_METHOD_NAMES[next.to]} only after ${next.as_of}, the end of a financial year. Book earlier trades with ${name}, in a separate statement.`
-      : `One method applies to all securities and Lightyear accounts of a company and cannot change within a financial year. Continue with ${name}. ` +
-        "Only at the start of a financial year can the owner change it for a documented reason (RTJ 1 p 69-73): opening as_of = the last day of the previous financial year, with cost_basis.method_change, or a statement from the first day of the year with capital_gains_method_change.") + (conflict ?? "") + earlier;
-}
-
-const declares = (row: TradeHistoryRow) => !!(row.method_change || row.earlier_gains_method);
-
-/** Orders that carry a change or the owner's statement and whose journal is not verified yet. */
-function unverifiedDeclarations(history: readonly TradeHistoryRow[], pool: readonly UsdPoolRecord[]): TradeHistoryRow[] {
-  const rows = history.filter(declares);
-  if (!rows.length) return [];
-  const pending = new Set([...pendingJournals(new Set(rows.map(row => row.reference))).map(row => row.reference),
-    ...pool.flatMap(e => e.record === "event" && e.state === "intent" ? [e.ref] : [])]);
-  return rows.filter(row => row.journal_id === null || historyRefs(row).some(ref => pending.has(ref)));
-}
-
-/** Preview only: an unfinished create that carries a declaration is settled once exactly its approved journal exists. */
-export async function verifyDeclarations(journals: readonly Journal[], pool: UsdPoolStore, get: (id: number) => Promise<Journal>): Promise<void> {
-  let rows: TradeHistoryRow[];
-  try { rows = unverifiedDeclarations(tradeHistory.read() ?? [], pool.read() ?? []); } catch { return; }
-  for (const row of rows) {
-    const listed = journals.filter(j => !j.is_deleted && j.document_number?.trim() === "LY:" + row.reference);
-    // A USD sale is settled by the recovery of its pool record.
-    if (listed.length !== 1 || !listed[0]!.id || (row.journal_id !== null && row.journal_id !== listed[0]!.id) ||
-        pool.read()?.some(e => e.record === "event" && historyRefs(row).includes(e.ref))) continue;
-    const expected: JournalExpectation = { journal_id: listed[0]!.id, document_number: "LY:" + row.reference, effective_date: row.date, postings: row.postings, broker: null, registration: "either" };
-    try {
-      if (listedJournalConflicts(listed[0]!, expected) || checkJournalDetail(await get(expected.journal_id!), expected) !== "ok") continue;
-    } catch { continue; }
-    if (tradeHistory.upsertIf([{ ...row, journal_id: expected.journal_id }], current => current.some(saved => isDeepStrictEqual(saved, row)))) {
-      journalReservations.remove([row.reference]);
-    }
-  }
+  const history = tradeHistory.read() ?? [];
+  const evidence = methodEvidence(history, journals, pool.read() ?? []);
+  const periods = currentPeriods(history, evidence, undefined);
+  const other = evidence.filter(e => e.sale && refs.has(e.reference) && (e.method ?? periodAt(periods, e.date)?.method) !== method);
+  return other.length ? [`${other.length} sale(s) in this statement are already booked with ${names(method === "fifo" ? "weighted_average" : "fifo")}` +
+    `${other.some(e => !e.method) ? " (assumed, because no method was saved)" : ""}, but the gains file uses ${names(method)}: ` +
+    `${other.slice(0, 10).map(e => sandboxExternalText("LY:" + e.reference)).join(", ")}${other.length > 10 ? ", …" : ""}. They were not booked again. Check with the owner which report is the company's.`] : [];
 }
 
 function samePortfolio(a?: string, b?: string): boolean {
@@ -553,7 +517,7 @@ function checkContinuity(point: PositionCheckpoint, history: TradeHistoryRow[], 
 /** Preview and execute, including a final check under the shared company history lock. */
 export function tradeHistoryHold(
   commands: readonly TradeClaim[], journals: readonly Journal[], pool: UsdPoolStore,
-  review?: { duplicates: readonly { reference: string }[]; reporting_method?: TradeClaim["reporting_method"]; created?: ReadonlySet<number> },
+  review?: { duplicates: readonly { reference: string }[]; reporting_method?: TradeClaim["reporting_method"]; created?: ReadonlySet<number>; decision?: MethodDecision },
 ): string | undefined {
   const duplicates = new Set(review?.duplicates.map(d => d.reference));
   const bound = commands.find(c => c.prior_orders_sha256)?.prior_orders_sha256;
@@ -591,44 +555,9 @@ export function tradeHistoryHold(
   const afterOpening = (id: number | null | undefined, date: string | undefined) =>
     !review?.created?.has(id ?? 0) && (!date || (basis && date > basis.as_of) || (mixed && date >= mixed.month + "-01"));
   const monthly = commands.find(c => c.monthly)?.monthly;
-  const sales = commands.some(c => c.gains_method || c.at_par) ? [] : members.filter(m => m.tradeType === "Sell");
-  const method = basis?.method ?? commands.find(c => c.gains_method)?.gains_method ?? (sales.length ? "fifo" : undefined);
-  const statement = commands.find(c => c.earlier_gains_method);
   const point = commands.find(c => c.position_checkpoint)?.position_checkpoint;
-  if (method || statement) {
-    let records: readonly UsdPoolRecord[];
-    let unverified: TradeHistoryRow[];
-    try {
-      pool.reset();
-      records = pool.read() ?? [];
-      unverified = unverifiedDeclarations(history, records);
-    } catch (error) {
-      if (error instanceof LockBusyError) throw error;
-      return POOL_HISTORY_UNAVAILABLE;
-    }
-    if (unverified.length) {
-      return `The ${unverified[0]!.method_change ? "change of cost method" : "owner's statement about earlier sales"} was saved with ${sandboxExternalText("LY:" + unverified[0]!.reference)} (${unverified[0]!.date}), but that journal is not verified. ` +
-        "No further trade that depends on the method can be booked before that. Find the journal in e-arveldaja by this number and compare its date and postings with the approved plan. If it exists, preview the original statement again. " +
-        "If it does not, create it once with that number, date and postings after the owner approves, then repeat the preview.";
-    }
-    if (statement) {
-      const latest = methodEvidence(history, journals, records).filter(sale => sale.assumed).map(sale => sale.date).sort().at(-1);
-      const { through } = statement.earlier_gains_method!;
-      if (!latest || !recordedMethod(methodEvidence(history, journals, records))?.assumed) return "earlier_gains_method is not needed: the company's recorded method does not rest on sales without one. Repeat the preview without it.";
-      if (through > latest) return `earlier_gains_method.through must be no later than ${latest}, the latest sale without a recorded cost method.`;
-      if (!isDeepStrictEqual(statement.earlier_gains_sales, salesWithoutMethod(journals, pool, through))) {
-        return "The earlier sales covered by earlier_gains_method changed after the preview. Repeat the preview and show the owner the new list.";
-      }
-    }
-    const changes = history.flatMap(row => changeOf(row) ?? []).sort((a, b) => a.as_of.localeCompare(b.as_of));
-    const carrier = commands.find(c => c.method_change);
-    const as_of = carrier && (carrier.method_change_as_of ?? basis?.as_of);
-    const hold = method && methodHold({
-      method, dates: members.filter(m => m.cost_basis || m.tradeType === "Sell").map(m => m.date).sort(),
-      change: carrier?.method_change, as_of, point, brokerCost: !basis,
-    }, methodEvidence(history, journals, records, statement?.earlier_gains_sales), changes);
-    if (hold) return hold;
-  }
+  const plan = planCostMethod(commands, journals, pool, review?.decision);
+  if ("hold" in plan) return plan.hold;
   if (point && checkContinuity(point, history, journals, review?.created)) return mismatch;
   if (members.some(m => (m.tradeType === "Buy" || m.tradeType === "Sell") && !m.cost_basis) &&
       history.some(h => h.position_checkpoint && samePortfolio(h.position_checkpoint.lightyear_account, commands[0]?.lightyear_account))) {
@@ -821,11 +750,8 @@ export function reserveTrade(command: TradeClaim, postings: PoolPosting[]): Trad
     kind: command.monthly ? "Monthly" : kind, reference: command.reference, date: command.date,
     ...(command.lightyear_account ? { lightyear_account: command.lightyear_account } : {}),
     ...(command.position_checkpoint ? { position_checkpoint: command.position_checkpoint } : {}),
-    ...(command.method_change ? { method_change: command.method_change } : {}),
     ...(command.gains_method ? { gains_method: command.gains_method } : {}),
-    ...(command.method_change_as_of ? { method_change_as_of: command.method_change_as_of } : {}),
     ...(command.at_par ? { at_par: command.at_par } : {}),
-    ...(command.earlier_gains_method ? { earlier_gains_method: command.earlier_gains_method, earlier_gains_sales: command.earlier_gains_sales } : {}),
     ...(command.conversion_reference ? { conversion_reference: command.conversion_reference } : {}),
     isin: command.isin ?? "", ticker: command.ticker ?? "", journal_id: null, postings,
     ...(command.monthly ? { monthly_summary: command.monthly } : {}),

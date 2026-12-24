@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 132,
-    "toolsListBytes": 204840,
+    "toolsListBytes": 204755,
     "descriptionsBytes": 31606,
-    "inputSchemasBytes": 141403,
+    "inputSchemasBytes": 141318,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 12921
+      "bytes": 12799
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 13154,
@@ -5752,26 +5752,24 @@
           },
           "earlier_gains_method": {
             "additionalProperties": false,
-            "description": "Once, if earlier sales were booked from an average cost report but count as FIFO. Saved with the next trade.",
+            "description": "Only when a refusal asks for it: the method the company has used until now, stated by the owner.",
             "properties": {
               "method": {
-                "const": "weighted_average",
+                "description": "The method the company has used until now.",
+                "enum": [
+                  "fifo",
+                  "weighted_average"
+                ],
                 "type": "string"
               },
               "owner_confirmed": {
                 "const": true,
-                "description": "Owner confirmed that every such sale through this day used a gains report exported with average cost.",
+                "description": "Owner confirmed that all earlier sales used this method.",
                 "type": "boolean"
-              },
-              "through": {
-                "description": "Date of the last earlier sale this covers.",
-                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                "type": "string"
               }
             },
             "required": [
               "method",
-              "through",
               "owner_confirmed"
             ],
             "type": "object"
@@ -7392,11 +7390,12 @@
                 "camt-review-acknowledgements.json",
                 "limited-vat.json",
                 "lightyear-usd-pool.json",
-                "lightyear-trade-history.json"
+                "lightyear-trade-history.json",
+                "lightyear-cost-method-periods.json"
               ],
               "type": "string"
             },
-            "maxItems": 6,
+            "maxItems": 7,
             "type": "array"
           }
         },

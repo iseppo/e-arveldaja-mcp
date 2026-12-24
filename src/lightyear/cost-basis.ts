@@ -21,13 +21,11 @@ export const methodChangeSchema = z.object({
   comparatives_considered: z.literal(true).describe("Owner considered the prior-year comparatives and opening retained earnings (RTJ 1 p 69-73)."),
 }).strict();
 
-/** Once, for sales booked before the server saved the method of Lightyear's gains report and took it for FIFO. */
+/** For sales booked before the server saved the method of Lightyear's gains report, and to correct a saved method no booked trade uses. */
 export const earlierGainsMethodSchema = z.object({
-  method: z.literal("weighted_average"),
-  through: date.describe("Date of the last earlier sale this covers."),
-  owner_confirmed: z.literal(true).describe("Owner confirmed that every such sale through this day used a gains report exported with average cost."),
+  method: method.describe("The method the company has used until now."),
+  owner_confirmed: z.literal(true).describe("Owner confirmed that all earlier sales used this method."),
 }).strict();
-export type EarlierGainsMethod = z.infer<typeof earlierGainsMethodSchema>;
 
 export const costBasisSchema = z.object({
   method: method.describe("One method for all the company's securities and Lightyear accounts, kept from year to year."),
@@ -59,7 +57,7 @@ export type CostMethodChangeReview = MethodChange & {
   other_lightyear_accounts?: string[];
   owner_note: string;
   /** Execute only. */
-  status?: "recorded" | "not_recorded" | "indeterminate";
+  status?: "recorded" | "not_recorded";
 };
 export type PositionCheckpoint = Omit<CostBasisSummary, "closing_lots"> & {
   lightyear_account?: string;

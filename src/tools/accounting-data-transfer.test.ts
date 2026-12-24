@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -542,6 +542,9 @@ describe("accounting_data_transfer export → import", () => {
         { accounts_id: 1550, accounts_dimensions_id: null, type: "D", amount_cents: 500 }] };
     const seed = (id: string, ref: string) => writeFileSync(resolve(resolveActiveRulesBundle()!.dir, name),
       JSON.stringify([{ ...trade, reference: ref, connectionIdentity: id }]));
+    const methods = "lightyear-cost-method-periods.json";
+    const periods = [{ method: "fifo", from: null }, { method: "weighted_average", from: "2025-01-01", reason: "Frequent trading", comparatives_considered: true }];
+    writeFileSync(resolve(resolveActiveRulesBundle()!.dir, methods), JSON.stringify(periods.map(period => ({ ...period, connectionIdentity: "fp-old" }))));
     seed("fp-old", trade.reference);
     const file_path = await exportFrom(ACME);
     useMachine("b", "fp-new");
@@ -551,9 +554,18 @@ describe("accounting_data_transfer export → import", () => {
     await tool.call({ mode: "import", file_path, execute: true, plan_handle: preview.plan_handle });
     const path = resolve(resolveActiveRulesBundle()!.dir, name);
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual([{ ...trade, connectionIdentity: "fp-new" }]);
+    const saved = resolve(resolveActiveRulesBundle()!.dir, methods);
+    expect(JSON.parse(readFileSync(saved, "utf8"))).toEqual(periods.map(period => ({ ...period, connectionIdentity: "fp-new" })));
     seed("fp-new", "OR-LOCAL");
-    const refused = await dryRun(ACME, { file_path, replace_state_stores: [name] });
-    expect(refused.result.isError).toBe(true);
+    for (const store of [name, methods]) {
+      const refused = await dryRun(ACME, { file_path, replace_state_stores: [store] });
+      expect(refused.result.isError).toBe(true);
+    }
+    // The method belongs to the exported trades, not to other ones already here.
+    rmSync(saved);
+    const other = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, { file_path })).text);
+    expect(other.state_stores).toContainEqual(expect.objectContaining({ name: methods, action: "held" }));
+    expect(other.will_write.state_stores).not.toContain(methods);
     expect(readFileSync(path, "utf8")).toContain("OR-LOCAL");
   });
 

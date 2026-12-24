@@ -308,12 +308,8 @@ export interface TradeResultPool {
 export interface TradeCommand {
   conversion_reference?: string;
   position_checkpoint?: import("./cost-basis.js").PositionCheckpoint;
-  method_change?: import("./cost-basis.js").MethodChange;
-  method_change_as_of?: string;
   gains_method?: CostMethod;
   at_par?: true;
-  earlier_gains_method?: import("./cost-basis.js").EarlierGainsMethod;
-  earlier_gains_sales?: import("./trade-history.js").EarlierSale[];
   prior_orders_sha256?: string;
   mixed?: import("./monthly-mixed.js").MixedMonth;
   cost_basis?: OrderCostBasis;
@@ -345,6 +341,8 @@ export interface TradesProjection {
   cost_basis?: CostBasisSummary;
   /** Owner-confirmed change of the company's cost method at a financial-year start. */
   methodChange?: CostMethodChangeReview;
+  /** The company's cost method after this plan, saved before its first journal. */
+  costMethod?: import("./trade-history.js").CostMethodPlan;
   planned: PlannedTradeRow[];
   commands: TradeCommand[];
   duplicates: Array<{ reference: string; ticker: string; date: string }>;

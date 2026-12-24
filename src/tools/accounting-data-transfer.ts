@@ -40,6 +40,7 @@ import { limitedVatStore, LIMITED_VAT_STORE_FILE } from "../company-vat-status.j
 import { LockBusyError } from "../file-lock.js";
 import { defaultUsdPoolStore, poolKeyId, rebindUsdPoolRecords, revaluationRecoveryTargets, usdPoolRecordKey, USD_POOL_STORE_FILE, UsdPoolRebindError, withUsdHistoryLock, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import { tradeHistory, validateTradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { costMethodPeriods, COST_METHOD_PERIODS_FILE, validateCostMethodPeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
 import { mixedEventsMatch } from "../lightyear/mixed-event-integrity.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
@@ -63,6 +64,7 @@ export const STATE_STORE_FILES = [
   LIMITED_VAT_STORE_FILE,
   "lightyear-usd-pool.json",
   "lightyear-trade-history.json",
+  COST_METHOD_PERIODS_FILE,
 ] as const;
 export type StateStoreFile = typeof STATE_STORE_FILES[number];
 const STATE_STORE_LABELS: Record<StateStoreFile, string> = {
@@ -72,6 +74,7 @@ const STATE_STORE_LABELS: Record<StateStoreFile, string> = {
   "limited-vat.json": "Limited-VAT settings (limited-vat.json)",
   "lightyear-usd-pool.json": "Lightyear USD pool records",
   "lightyear-trade-history.json": "Lightyear trade history",
+  "lightyear-cost-method-periods.json": "Lightyear cost method periods",
 };
 /** Minimal per-store record shape: the fields each store keys or reads by. */
 function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): boolean {
@@ -82,6 +85,7 @@ function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): b
     case "limited-vat.json": return typeof r.key === "string" && typeof r.kind === "string";
     case "lightyear-usd-pool.json": return r.record === "event" || r.record === "checkpoint";
     case "lightyear-trade-history.json": return typeof r.reference === "string" && Array.isArray(r.postings);
+    case "lightyear-cost-method-periods.json": return typeof r.method === "string";
   }
 }
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -525,6 +529,13 @@ function parseStateContent(name: StateStoreFile, content: string): Record<string
       throw new TransferRefusal("import_file_invalid", "Invalid Lightyear trade history. Check the original company export.");
     }
   }
+  if (name === COST_METHOD_PERIODS_FILE) {
+    try {
+      validateCostMethodPeriods(rows as unknown as CostMethodPeriod[]);
+    } catch {
+      throw new TransferRefusal("import_file_invalid", "Invalid Lightyear cost method periods. Check the original company export.");
+    }
+  }
   return rows;
 }
 
@@ -781,6 +792,13 @@ function buildImportPlan(
     }
   }
   const historyName = "lightyear-trade-history.json";
+  // The method describes the trades it was exported with, never a different local history.
+  const periods = plan.state.find(s => s.name === COST_METHOD_PERIODS_FILE);
+  const history = plan.state.find(s => s.name === historyName);
+  if (periods?.action === "write" && (history ? history.action === "held" : readOwnStateRecords(dir, historyName).own.length)) {
+    Object.assign(periods, { action: "held", hold: "state_store_exists" });
+    plan.stateWrites = plan.stateWrites.filter(w => w.name !== COST_METHOD_PERIODS_FILE);
+  }
   if (plan.stateWrites.some(w => w.name === USD_POOL_STORE_FILE || w.name === historyName)) {
     const resulting = (name: StateStoreFile) => plan.stateWrites.find(w => w.name === name)?.records ?? readOwnStateRecords(dir, name).own;
     try {
@@ -817,6 +835,7 @@ function resetStateCaches(): void {
   limitedVatStore.reset();
   defaultUsdPoolStore.reset();
   tradeHistory.reset();
+  costMethodPeriods.reset();
 }
 
 interface ImportArgs {
@@ -860,8 +879,8 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   const stateNames = new Set(doc.files.filter(f => f.kind === "state").map(f => f.path));
   const applyRuleFiles = [...new Set(args.apply_rule_files ?? [])].sort();
   const replaceStateStores = [...new Set(args.replace_state_stores ?? [])].sort();
-  if (replaceStateStores.includes("lightyear-trade-history.json")) {
-    return refuse("trade_history_conflict", "Lightyear trade history can only be imported into an empty store. Reconcile existing bookings before migration.");
+  if (replaceStateStores.includes("lightyear-trade-history.json") || replaceStateStores.includes(COST_METHOD_PERIODS_FILE)) {
+    return refuse("trade_history_conflict", "Lightyear trade history and cost method periods can only be imported into an empty store. Reconcile existing bookings before migration.");
   }
   const unknownRule = applyRuleFiles.find(rel => !ruleNames.has(rel));
   if (unknownRule) return refuse("unknown_file", `apply_rule_files names ${JSON.stringify(unknownRule)}, which is not a rule file in this export.`);
@@ -890,7 +909,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   };
   const touchedRules = [...ruleNames].filter(rel => rel !== "index.md" && rel !== "log.md");
   const touchedState = [...stateNames] as StateStoreFile[];
-  if (stateNames.has(USD_POOL_STORE_FILE) || stateNames.has("lightyear-trade-history.json")) {
+  if (stateNames.has(USD_POOL_STORE_FILE) || stateNames.has("lightyear-trade-history.json") || stateNames.has(COST_METHOD_PERIODS_FILE)) {
     for (const name of [USD_POOL_STORE_FILE, "lightyear-trade-history.json"] as const) {
       if (!touchedState.includes(name)) touchedState.push(name);
     }
@@ -978,7 +997,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         `Before importing, migrate the local legacy rules into the active bundle (${plan.legacyMigration.concept_count} concept files). ` +
         (plan.legacyMigration.archive_if_absent ? "The original will be renamed with a .migrated suffix if possible." : "A .migrated archive already exists, so the original will remain in place."),
       ] : [])],
-      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. A rule file the rule reader would reject (rule_file_invalid, see its problem) is never written. For state_store_exists, replace_state_stores replaces this company's records except Lightyear trade history, which requires an empty destination. It cannot override a server mismatch, conflicting USD history in the export or a conflict with a pending journal attempt. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
+      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. A rule file the rule reader would reject (rule_file_invalid, see its problem) is never written. For state_store_exists, replace_state_stores replaces this company's records except Lightyear trade history and cost method periods, which require an empty destination. It cannot override a server mismatch, conflicting USD history in the export or a conflict with a pending journal attempt. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
     };
     return respond(payload);
   }

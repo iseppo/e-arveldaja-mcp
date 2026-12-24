@@ -1420,7 +1420,7 @@ const LightyearTradesPayloadSchema = z.strictObject({
     financial_year: z.strictObject({ from: z.string(), to: z.string(), source: z.string() }),
     other_lightyear_accounts: z.array(z.string()).optional(),
     owner_note: z.string(),
-    status: z.enum(["recorded", "not_recorded", "indeterminate"]).optional(),
+    status: z.enum(["recorded", "not_recorded"]).optional(),
   }).optional(),
   reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional(),
   monthly_summary: z.strictObject({
