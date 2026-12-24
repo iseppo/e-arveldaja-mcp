@@ -288,6 +288,16 @@ describe("a state treasury payment kept in review", () => {
       .toEqual([expect.objectContaining({ invoiceId: 601, autoConfirmRule: "document_reference_exact" })]);
   });
 
+  it("does not confirm a row without a client by an order number when the end of the text may be lost", () => {
+    const text = (length: number) => "Tellimus 4500012345 02.03.2026 eest ".padEnd(length, "x");
+    const pay = (length: number) => project(
+      [outgoing({ clients_id: null, bank_account_no: IBAN, ref_number: null, description: text(length) })],
+      [], [purchase({ bank_account_no: null, number: "MA-88", notes: "Ostukorvi/tellimuse nr: 4500012345" })],
+    );
+    expect(pay(40).confirms).toEqual([expect.objectContaining({ invoiceId: 601, autoConfirmRule: "document_reference_exact" })]);
+    expectHeld(pay(150), /cut short/);
+  });
+
   it("does not confirm a held treasury row by another rule", () => {
     // No client yet, so the reference match alone would set the invoice's client and confirm.
     const refund = row({ clients_id: null, bank_account_no: IBAN, ref_number: "77", description: "Tagastamine" });

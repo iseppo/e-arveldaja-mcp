@@ -26,6 +26,18 @@ Details: CAMT and LHV MCP import shorten a leading `RKID:<20 digits>` to `RKID`,
 
 Details: `reconcile_inter_account_transfers` holds the row as `possible_fee_deducted_transfer` in `ambiguous_refless`; `import_wise_transactions` holds it as `wise_transfer_journal_ambiguous` (released by `acknowledged_journal_holds`) in the plan and in the check before the write; `analyze_unconfirmed_transactions` returns `manual_review`; `confirm_transaction` warns (`fee_differing_journal_ids`), and refuses with `block_on_duplicate: true`; a `camt_review_digest` covers the listed journals. Compared are journals that move the same amount on both own accounts in the row's direction, within 7 days (or `max_date_gap`, if larger), when the difference is what a fee can explain: from 0.10 EUR up to 5 EUR or 5 %, whichever is larger. A journal under another document number that already moves the row's own amount within 7 days is held as `transfer_leg_outside_date_gap`; analyze and `confirm_transaction` look that far on the row's own account too. A journal is left out when another waiting row was matched to it as its other side. The same limit now applies when both sides are still unconfirmed (before: 1 EUR or 2 %).
 
+**A payment is no longer confirmed against the wrong invoice when its text may mean a longer invoice number.** Before, "Arve 1024 2" could settle invoice 1024 even though you also had invoice 1024/2. Now such a payment waits for your decision; other payments are confirmed as before.
+
+Details: `reconcile_bank_transactions` skips the row with `payment_text_names_other_invoice` and names both invoices when the matched number, read with the words beside it, spells the number of another invoice that is not voided. A state treasury row without a client is matched by its text only when the text gives the whole number and is not cut short.
+
+**A state payment whose text was cut off at the end now waits for you.** Words after the invoice date, such as "refund" or a second invoice number, could be lost when only 150 characters were kept, and the payment was still confirmed. Now you are asked to read the whole text from the bank statement, also for most rows imported earlier.
+
+Details: `state_treasury_review` when the marker shows that the text was cut, or when the description has 149–150 characters and nothing shows that it is whole. Import stores a whole `RKID` text of that length without the digits, and cuts one that is too long at the limit. Rows stored in earlier forms are still recognised on re-import. A text that lost a whole ` | ` part and is a little shorter than the limit cannot always be told from a whole one.
+
+**The analysis of unconfirmed bank rows now agrees with reconciliation about transfers between your own accounts.** When two waiting rows are the two sides of one transfer, it no longer asks you to check a pair that reconciliation books by itself. It also no longer suggests confirming both sides separately, which would have booked the transfer twice.
+
+Details: `analyze_unconfirmed_transactions` uses the matching of `reconcile_inter_account_transfers`. A pair returns `confirm_inter_account` without a `distribution` and points to `inter_account_dry_run`; a held row returns `manual_review` with reconcile's reason.
+
 ## [0.61.0] - 2026-12-24
 
 **A transfer between your own accounts is less likely to be booked twice.** When a bank row may be the other half of a transfer that a journal already contains, the assistant is now told to check that journal first and never to confirm the second half if it is there. The unconfirmed rows that the journal covers are then deleted with your approval; left in place, they count the money twice.
