@@ -1,4 +1,5 @@
 import { types as utilTypes } from "node:util";
+import { noteNotStarted, stopBeforeNextItem } from "./invocation-stop.js";
 import { cloneAndFreezePlanData } from "./plan-store.js";
 
 const COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._/-]{0,127}$/;
@@ -16,6 +17,8 @@ export interface PlanExecutionCommand {
   readonly category: string;
   /** Maximum known object IDs this command may return; defaults to one. */
   readonly known_object_limit?: number;
+  /** Completes the command before it: a stopped call still runs it. */
+  readonly continues_previous?: boolean;
   readonly [key: string]: unknown;
 }
 
@@ -261,13 +264,16 @@ function buildReport(args: {
   indeterminate: CommandPartitionItem[];
   knownObjectIds: KnownObjectId[];
   stoppedAt: number | undefined;
+  /** The command at `stoppedAt` was not started either (the call was stopped before it). */
+  stoppedBeforeStart?: boolean;
   stopKind?: "plan_drift" | "mutation_failed" | "mutation_indeterminate";
   stopCode?: string;
   mutationMayHaveOccurred: boolean;
 }): PlanExecutionReport {
   const notAttempted = args.stoppedAt === undefined
     ? []
-    : args.commands.slice(args.stoppedAt + 1).map(command => commandItem(command));
+    : args.commands.slice(args.stoppedAt + (args.stoppedBeforeStart ? 0 : 1)).map(command => commandItem(command));
+  if (!args.stoppedBeforeStart) noteNotStarted(notAttempted.length, "planned steps");
   let status: PlanExecutionStatus;
   if (args.stopKind === undefined) status = "completed";
   else if (args.stopKind === "plan_drift" && !args.mutationMayHaveOccurred) status = "plan_drift";
@@ -322,6 +328,10 @@ export async function runPlanCommands<TCommand extends PlanExecutionCommand>(opt
 
   for (let index = 0; index < commands.length; index += 1) {
     const command = commands[index]!;
+    if (!(index > 0 && command.continues_previous) && stopBeforeNextItem(commands.length - index, "planned steps")) {
+      return buildReport({ commands, completed, skipped, failed, indeterminate, knownObjectIds, stoppedAt: index,
+        stoppedBeforeStart: true, stopKind: "mutation_failed", stopCode: "call_stopped", mutationMayHaveOccurred });
+    }
     let prepared: PrepareCommandResult | undefined;
     let prepareCause: { failure_detail?: PlanFailureDetail } = {};
     try {

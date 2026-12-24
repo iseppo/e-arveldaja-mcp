@@ -87,6 +87,7 @@ import { toolError } from "../tool-error.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "../lightyear/projection-types.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
 import { HttpError } from "../http-client.js";
+import { InvocationStoppedError } from "../invocation-stop.js";
 import { CompanySwitchConfirmationRequiredError } from "../connection-safety.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
@@ -580,7 +581,7 @@ async function validateProjectedPostings(
 function definitiveCreateRejection(
   error: unknown,
 ): { status: "failed"; upstream_detail?: string } | null {
-  if (error instanceof CompanySwitchConfirmationRequiredError) return { status: "failed" };
+  if (error instanceof CompanySwitchConfirmationRequiredError || error instanceof InvocationStoppedError) return { status: "failed" };
   if (!(error instanceof HttpError) || classifyMutationFailure(error) !== "definitive") return null;
   return {
     status: "failed",
@@ -3377,7 +3378,7 @@ export function registerLightyearTools(
         if (evaluation.kind === "opening" || evaluation.kind === "checkpoint_only") {
           try {
             usdPoolStore.upsert([{ ...evaluation.checkpoint, recorded_at: new Date().toISOString() }]);
-          } catch {
+            } catch {
             return toolError({ error: "The USD pool store could not be written; nothing was recorded.", category: "internal", retry: "safe", mutation_occurred: false });
           }
           return { content: [{ type: "text", text: toMcpJson(render(result, evaluation.kind === "opening" ? "opening_stored" : "checkpoint_recorded")) }] };

@@ -1,3 +1,4 @@
+import { assertLocalChangeAllowed } from "../invocation-stop.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -322,6 +323,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
           hint: "Call get_setup_instructions and configure credentials before using mutating session-log tools.",
         }));
       }
+      assertLocalChangeAllowed();
       const result = clearAuditLog();
       if (!result.cleared) {
         return toolError({

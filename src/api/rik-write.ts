@@ -1,5 +1,6 @@
 import type { AuditEntityType } from "../audit-log.js";
 import { isCompletedWriteStatus } from "../connection-safety.js";
+import { noteUncertainWrite } from "../invocation-stop.js";
 import { writeResponseStatus, type HttpClient } from "../http-client.js";
 import {
   classifyMutationFailure, isMutationIndeterminate, MutationIndeterminateError,
@@ -86,6 +87,7 @@ async function attempt(client: HttpClient, wire: WireRequest, invalidate: Invali
   } catch (error) {
     const status = classifyMutationFailure(error);
     if (status === "indeterminate") {
+      noteUncertainWrite(wire.method, wire.path);
       caches.forEach(invalidate);
       journalPostingsAfterWrite(client.cacheNamespace, wire.path);
       listBasesAfterWrite(client.cacheNamespace, wire.method, wire.path, false);

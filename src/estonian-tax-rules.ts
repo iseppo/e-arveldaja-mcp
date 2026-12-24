@@ -398,7 +398,7 @@ function carDeduction(invoiceDate?: string | null) {
   const rule = "M1-kategooria sõiduauto soetuse ja kasutuse sisendkäibemaksust võib üldjuhul maha arvata kuni 50%. " +
     "100% mahaarvamiseks peab kehtima erand, näiteks tõendatud kasutus ainult ettevõtluses, takso, õppesõit, edasimüük või rent. ";
   const earlier = "Ainult ettevõtluses kasutamist tuleb tõendada koos EMTA teavitusega (KMS § 30 lg 6).";
-  const later = "EMTAt eraldi teavitama ei pea. Täielikult ettevõtluses kasutatavad autod ja nende mahaarvatud käibemaks näita KMD lahtris 5.3, osaliselt kasutatavad lahtris 5.4.";
+  const later = "EMTAt eraldi teavitama ei pea. Täielikult ettevõtluses kasutatavad autod (v.a edasimüügiks või rentimiseks soetatud) ja nende mahaarvatud käibemaks näita KMD lahtris 5.3, osaliselt kasutatavad lahtris 5.4.";
   if (!invoiceDate || !isStrictDate(invoiceDate)) return rule +
     "Kuni 31.12.2026 tuleb ainult ettevõtluses kasutatava auto sisendkäibemaksu 100% mahaarvamiseks EMTAt teavitada. Alates 01.01.2027 " + later;
   return rule + (invoiceDate < "2027-01-01" ? earlier : later);
@@ -435,7 +435,7 @@ export const DEDUCTION_AND_LIMIT_RULES: readonly TaxRuleReference[] = [
     code: "TuMS § 49 lg 2",
     title: "Kingituste ja annetuste maksuvaba piirmäär",
     summary:
-      "Tulumaksusoodustusega nimekirja kantud ühingutele tehtud kingitused/annetused on maksuvabad kuni 3% kalendriaasta sotsiaalmaksuga maksustatud väljamaksetest VÕI 10% eelmise majandusaasta kasumist (maksumaksja valib ühe piirmäära). Ületav osa maksustatakse 22/78.",
+      "Tulumaksusoodustusega nimekirja kantud ühingutele tehtud kingitused/annetused on maksuvabad kuni 3% kalendriaasta sotsiaalmaksuga maksustatud väljamaksetest VÕI 10% kalendriaasta 1. jaanuariks lõppenud viimase majandusaasta kasumist (maksumaksja valib ühe piirmäära). Ületav osa maksustatakse 22/78.",
     basis: "TuMS § 49 lg 2",
   },
   {
@@ -505,7 +505,7 @@ export const ACCOUNTING_PROCESS_RULES: readonly TaxRuleReference[] = [
     code: "RPS § 10",
     title: "Paranduskanded peavad jääma tuvastatavaks",
     summary:
-      "Raamatupidamisregistris tehtud parandus ei tohi muuta algset kirjendit tuvastamatuks: paranduse sisu, tegemise aeg ja alusdokument (parandusdokument või viide algdokumendile) peavad olema tuvastatavad. Praktikas: kande tühistamisel/asendamisel dokumenteeri, miks ja millega see asendati.",
+      "Kirjendit tohib parandada või kustutada ainult siis, kui see tuleb viia vastavusse alg- või koonddokumendiga. Paranduse sisu või kustutamise põhjus ja selle aeg peavad jääma tuvastatavaks kogu säilitustähtaja jooksul (§ 12 lg 2). Praktikas: kande tühistamisel/asendamisel dokumenteeri, miks ja millega see asendati.",
     basis: "RPS § 10",
   },
   {
@@ -536,7 +536,7 @@ export const LIMITED_TAXPAYER_RULES: readonly TaxRuleReference[] = [
     code: LIMITED_REGISTRATION_RULE_CODE,
     title: "Piiratud maksukohustuslaseks registreerimine välismaa teenuse saamisel",
     summary:
-      "Eestis käibemaksukohustuslasena registreerimata isik, kes saab KMS § 10 lg 5 nimetatud teenuse Eestis registreerimata välismaa ettevõtjalt, peab end registreerima piiratud maksukohustuslaseks alates teenuse saamise päevast. Teenuste puhul piirmäära ei ole; 10 000 € piirmäär kehtib ainult kaupade ühendusesisesele soetamisele (§ 21 lg 2). Erand: ELi väikeettevõtja erikorra tarnija, kelle number lõpeb \"EX\".",
+      "Eestis käibemaksukohustuslasena registreerimata isik, kes saab KMS § 10 lg 5 nimetatud teenuse Eestis registreerimata välismaa ettevõtjalt, peab end registreerima piiratud maksukohustuslaseks alates teenuse saamise päevast. Teenuste puhul piirmäära ei ole; 10 000 € piirmäär kehtib ainult kaupade ühendusesisesele soetamisele (§ 21 lg 2). Erand: tarnija, kes rakendab ELi väikeettevõtja maksuvabastust Eestis ja kelle number lõpeb \"EX\"; ainult EX-numbrist ei piisa.",
     basis: "KMS § 21 lg 1–2",
   },
   {
@@ -550,7 +550,7 @@ export const LIMITED_TAXPAYER_RULES: readonly TaxRuleReference[] = [
     code: "KMS § 10 lg 5",
     title: "Teenused, mille saaja on maksukohustuslane",
     summary:
-      "1) intellektuaalomandi õigused, 2) reklaam, 3) konsultatsiooni-, raamatupidamis-, õigus-, auditi-, inseneri-, tõlke-, andmetöötlus- ja infoteenus, 4) finants- ja kindlustusteenus (v.a seifirent), 5) personali andmine, 6) vallasasja rent (v.a transpordivahend), 7) elektroonilise side teenus, 8) elektrooniliselt osutatav teenus, 9) gaasi-, elektri- ja soojusvõrgu juurdepääs, 10) heitkoguse ühikud, 11) punktides 1–10 nimetatust hoidumine. Pilv/SaaS/AI API = p 3 ja/või p 8.",
+      "1) intellektuaalomandi õigused, 2) reklaam, 3) konsultatsiooni-, raamatupidamis-, õigus-, auditi-, inseneri-, tõlke-, andmetöötlus- ja infoteenus, 4) finants- ja kindlustusteenus (v.a seifirent), 5) personali andmine, 6) vallasasja rent (v.a transpordivahend), 7) elektroonilise side teenus, 8) elektrooniliselt osutatav teenus, 9) gaasi-, elektri-, soojus- ja jahutusvõrgu juurdepääs, energia edastamine ja nendega otseselt seotud teenused, 10) heitkoguse ühikud, 11) tasu eest punktides 1–10 nimetatust hoidumine, õigusest loobumine või olukorra talumine. Pilv/SaaS/AI API = p 3 ja/või p 8.",
     basis: "KMS § 10 lg 5",
   },
   {
@@ -612,7 +612,7 @@ export function buildTaxRulesReference(): TaxRulesReference {
       "Estonian VAT / income-tax / accounting reference for booking. The latest EMTA / Riigi Teataja check covers 2027 VAT rates, registration thresholds, KMS § 30, dividend tax, OÜ distribution restrictions, fringe benefits (TuMS § 48), TuMS § 49 limits, the limited-taxpayer rules (KMS § 21) and RPS § 10, 12 and 15. " +
       "For tax periods from 2027-01-01 the VAT return also holds the partner invoice data (KMD INF) and the intra-Community supply data (VD), so there is no separate VD report; KMD row numbers do not change. " +
       "Other entries retain their earlier verification dates (2026-06 unless specified separately). " +
-      "Notes are advisory — confirm with the user before applying a restriction; the cumulative TuMS § 49 limits require the company's year-to-date payroll/profit to compute the taxable excess.",
+      "Notes are advisory — confirm with the user before applying a restriction; the cumulative TuMS § 49 limits require the company's year-to-date payroll and, for the 10% limit, the profit of the last financial year ended by 1 January to compute the taxable excess.",
     verified_at: TAX_RULES_VERIFIED_AT,
     standard_vat_rate_timeline: STANDARD_VAT_RATE_TIMELINE,
     reduced_vat_rates: REDUCED_VAT_RATES,

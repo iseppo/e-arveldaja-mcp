@@ -50,7 +50,8 @@ export interface ConnectionSnapshot {
  * is exactly the partial-state hole the switch gate is supposed to close.
  *
  * A permanently-wedged handler therefore blocks switch forever. The
- * mitigation is to cancel the MCP client request (or restart the server),
+ * mitigation is to cancel the MCP client request (the call then stops at its
+ * next item, see invocation-stop.ts) or to restart the server,
  * not to silently let the switch proceed.
  */
 export const LONG_RUNNING_SNAPSHOT_MS = 120_000;
@@ -283,8 +284,8 @@ export function buildSwitchBlockedPayload(
       `leaving the transaction state partially applied. Wait for them to complete, then retry.`,
     in_flight_tools: interruptable,
     hint: hasLongRunning
-      ? "One or more tools have been running for over 2 minutes. If wedged, cancel the MCP client request (or restart the server) — the gate will not auto-release, because auto-releasing would re-open the partial-state window the gate is meant to close."
-      : "If an in-flight tool is stuck, cancel the MCP client request instead of forcing the switch.",
+      ? "One or more tools have been running for over 2 minutes. Cancel the MCP client request: the tool finishes the item in progress, starts no new one, and the switch is then possible. Restart the server only if that does not help — the gate will not auto-release, because auto-releasing would re-open the partial-state window the gate is meant to close."
+      : "To stop an in-flight tool, cancel the MCP client request: it finishes the item in progress and starts no new one. Then retry the switch.",
   };
 }
 

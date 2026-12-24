@@ -64,14 +64,15 @@ describe("dated VAT evidence", () => {
     d.journals.push({ ...row(982, 403, 404, 8.88, "2033-02-04"), parent_id: software.j.id });
     expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
   });
-  it("gaps an unidentified foreign purchase and excludes domestic, EX and supplier-taxed purchases", () => {
+  it("gaps an unidentified foreign or EX purchase and excludes domestic and supplier-taxed purchases", () => {
     const d = books("full");
     const { invoice } = purchase(d, 60);
     invoice.items![0].custom_title = "Lepingu lisa";
     expect(inspect(d)).toMatchObject({ status: "could_not_check", issues: [] });
     invoice.items![0].custom_title = "Pilveteenus";
-    for (const supplier of [{ ...client, cl_code_country: "EST" }, { ...client, invoice_vat_no: "FI102EX" }])
-      expect(inspect({ ...d, clients: [supplier] })).toMatchObject({ status: "clean", issues: [] });
+    expect(inspect({ ...d, clients: [{ ...client, cl_code_country: "EST" }] })).toMatchObject({ status: "clean", issues: [] });
+    // The exemption behind an EX number may be valid in another country only.
+    expect(inspect({ ...d, clients: [{ ...client, invoice_vat_no: "FI102EX" }] })).toMatchObject({ status: "could_not_check", issues: [] });
     invoice.vat_price = 12;
     invoice.gross_price = 72;
     expect(inspect(d)).toMatchObject({ status: "clean", issues: [] });

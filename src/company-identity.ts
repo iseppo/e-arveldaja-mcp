@@ -1,3 +1,4 @@
+import { asUpkeep } from "./invocation-stop.js";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "fs";
 import { resolve } from "path";
@@ -154,7 +155,7 @@ export function recordCompanyIdentity(
     const veto = check?.(state.value);
     if (veto) return veto;
     const entries = { ...state.value, [fingerprint]: entry };
-    writePrivateFile(mappingPath(), `${JSON.stringify({ version: MAPPING_VERSION, entries }, null, 2)}\n`);
+    asUpkeep(() => writePrivateFile(mappingPath(), `${JSON.stringify({ version: MAPPING_VERSION, entries }, null, 2)}\n`));
     mappingCache = undefined;
     return undefined;
   });

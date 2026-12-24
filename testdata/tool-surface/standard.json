@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 132,
-    "toolsListBytes": 199913,
+    "toolsListBytes": 199923,
     "descriptionsBytes": 31489,
-    "inputSchemasBytes": 136593,
+    "inputSchemasBytes": 136603,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 10335
@@ -167,6 +167,7 @@
               "SENT",
               "DELETE_FAILED",
               "CONNECTION_SWITCH_INTERRUPTED",
+              "STOPPED",
               "MUTATION_INDETERMINATE",
               "LOG_CLEARED"
             ],

@@ -5,6 +5,8 @@
  * only the facts verified on LIMITED_VAT_GUIDANCE_VERIFIED_AT are stated.
  */
 
+import { EX_SUPPLIER_TEXTS, LIMITED_NUMBER_GOODS_WARNING } from "./estonian-tax-rules-limited-vat.js";
+
 export const LIMITED_VAT_GUIDANCE_VERIFIED_AT = "2026-11-07";
 export const LIMITED_GOODS_THRESHOLD_EUR = 10_000;
 
@@ -35,10 +37,10 @@ const SECTIONS: readonly LimitedVatGuidanceSection[] = [
     paragraphs: [
       "Kui ettevõte ei ole käibemaksukohustuslasena registreeritud ja ostab välismaa ettevõttelt, kes ei ole Eestis registreeritud, KMS § 10 lg 5 nimetatud teenuseid, tuleb end registreerida piiratud maksukohustuslaseks alates teenuse saamise päevast (KMS § 21 lg 1).",
       `Teenuste puhul piirmäära ei ole: kohustus tekib kohe esimese sellise teenuse saamisel. ${LIMITED_GOODS_THRESHOLD_EUR.toLocaleString("en-US").replace(",", " ")} € piirmäär kehtib ainult kaupade ühendusesisesele soetamisele (KMS § 21 lg 2).`,
-      "KMS § 10 lg 5 teenused on: 1) intellektuaalomandi õigused, 2) reklaam, 3) konsultatsiooni-, raamatupidamis-, õigus-, auditi-, inseneri-, tõlke-, andmetöötlus- ja infoteenus, 4) finants- ja kindlustusteenus (v.a seifirent), 5) personali andmine, 6) vallasasja rent (v.a transpordivahend), 7) elektroonilise side teenus, 8) elektrooniliselt osutatav teenus, 9) gaasi-, elektri- ja soojusvõrgu juurdepääs, 10) heitkoguse ühikud, 11) punktides 1–10 nimetatust hoidumine.",
+      "KMS § 10 lg 5 teenused on: 1) intellektuaalomandi õigused, 2) reklaam, 3) konsultatsiooni-, raamatupidamis-, õigus-, auditi-, inseneri-, tõlke-, andmetöötlus- ja infoteenus, 4) finants- ja kindlustusteenus (v.a seifirent), 5) personali andmine, 6) vallasasja rent (v.a transpordivahend), 7) elektroonilise side teenus, 8) elektrooniliselt osutatav teenus, 9) gaasi-, elektri-, soojus- ja jahutusvõrgu juurdepääs, energia edastamine ja nendega otseselt seotud teenused, 10) heitkoguse ühikud, 11) tasu eest punktides 1–10 nimetatust hoidumine, õigusest loobumine või olukorra talumine.",
       "Pilveteenused, SaaS-tarkvara ja tehisintellekti API-d on tavaliselt punkt 3 ja/või punkt 8.",
       "Selles tööriistas ei loeta panga-, makse-, Wise'i ega Lightyeari tasusid (finantsteenused) kohustuse tekitajaks; omanik saab iga tarnija puhul selle otsuse üle kirjutada.",
-      "Erand: kui tarnija on ELi väikeettevõtja erikorra kasutaja ja tema registreerimisnumber lõpeb tähtedega \"EX\", registreerimiskohustust selle teenuse tõttu ei teki.",
+      EX_SUPPLIER_TEXTS.exception,
     ],
   },
   {
@@ -66,7 +68,8 @@ const SECTIONS: readonly LimitedVatGuidanceSection[] = [
     id: "after_registering",
     title: "Pärast registreerimist",
     paragraphs: [
-      "Anna saadud number välismaa tarnijatele (nende arveldusliideses maksunumbri väljale), et nad lõpetaksid käibemaksu lisamise.",
+      "Anna saadud number välismaa teenusepakkujatele (nende arveldusliideses maksunumbri väljale), et nad lõpetaksid käibemaksu lisamise.",
+      LIMITED_NUMBER_GOODS_WARNING,
       "Kui number on e-arveldajas olemas, kontrollib server EMTA avalikust KMKR päringust ise, kas see on piiratud või täieliku käibemaksukohustuslase number, ja võtab registreerimise kuupäeva staatuse alguseks; vaata limited_vat mode \"status\". Piiratud maksukohustuslasena ei käsitle server ettevõtet täieliku käibemaksukohustuslasena: ostuarvetel sisendkäibemaksu maha ei arvata ja pöördmaksustamise sisendrida ei teki. Müügiarvetele ära lisa käibemaksu.",
       "Kui EMTA päring ei õnnestu või ei näita täpselt üht kehtivat registreeringut, keeldub server käibemaksust sõltuvast kirjendamisest, kuni päring õnnestub või omanik kinnitab staatuse: limited_vat mode \"set_status\" status \"limited\" koos effective_from kuupäevaga (või \"full\"). Omaniku kinnitus kehtib selle KMKR numbri kohta ja on EMTA päringust ülimuslik.",
     ],
@@ -76,7 +79,7 @@ const SECTIONS: readonly LimitedVatGuidanceSection[] = [
     title: "Igakuine töö",
     paragraphs: [
       "Pärast kuu ostuarvete kinnitamist ja enne järgmise kuu 20. kuupäeva: käivita limited_vat mode \"month\" selle kuu kohta (eelvaade), kinnita tarnijate liigitus ja vaata kanne üle; pärast omaniku nõusolekut loob server kande PKM-AAAA-KK (deebet kulukontod, kreedit 2511 \"Käibemaks müügil (täismäär)\") ja kinnitab selle.",
-      "Käibedeklaratsioon e-arveldajas (RIK-i juhis, 06.11.2026): rida 1 ja rida 4 on maksustatav väärtus ja käibemaks; saadud teenuse väärtus läheb ritta 6 (ELi tarnija) või ritta 7 (ELi-väline tarnija). Need summad on limited_vat mode \"month\" väljundis. Kui KMD on eeltäidetud, kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5: piiratud maksukohustuslane sisendkäibemaksu maha ei arva. Kui salvestamisel küsitakse rida 12 (tasumisele kuuluv käibemaks), täida see käsitsi: see võrdub reaga 4, sest sisendkäibemaksu maha ei arvata. Samm-sammult juhend koos summadega on limited_vat mode \"month\" väljundis (kmd.kmd_steps).",
+      "Käibedeklaratsioon e-arveldajas (RIK-i juhis, 06.11.2026): rida 1 ja rida 4 on maksustatav väärtus ja käibemaks; saadud teenuse väärtus läheb ritta 6 (teise liikmesriigi maksukohustuslasest tarnija) või ritta 7 (muu tarnija). Need summad on limited_vat mode \"month\" väljundis. Kui KMD on eeltäidetud, kustuta rida \"sh pöördmaksustamisega seotud käive\" ja rida 5: piiratud maksukohustuslane sisendkäibemaksu maha ei arva. Kui salvestamisel küsitakse rida 12 (tasumisele kuuluv käibemaks), täida see käsitsi: see võrdub reaga 4, sest sisendkäibemaksu maha ei arvata. Samm-sammult juhend koos summadega on limited_vat mode \"month\" väljundis (kmd.kmd_steps).",
       "Esitatud KMD alusel teeb e-arveldaja ise kande D 2511 / K 2510. Seepärast krediteerib PKM-kanne kontot 2511, mitte 2510: pärast KMD kannet on 2511 null ja võlg on kontol 2510. Kontot 2510 PKM-kandes ei kasutata.",
       "See server KMD-d ei esita.",
       "Maksu tasumine EMTA-le käib nagu tavaliselt ettemaksukonto (1516) kaudu: pangamakse EMTA-le kirjendatakse ettemaksukonto täiendusena.",

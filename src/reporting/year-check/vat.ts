@@ -3,7 +3,7 @@ import {
   VAT_ACQUISITION_BASIS, VAT_REGISTRATION_SCOPE_BASIS, VAT_REGISTRATION_THRESHOLD_EUR,
 } from "../../estonian-tax-rules.js";
 import { LIMITED_GOODS_THRESHOLD_EUR } from "../../limited-vat-guidance.js";
-import { classifySupplier, computeLimitedVatMonth, EU_COUNTRIES_EXCEPT_EST, limitedVatDocumentNumber, supplierChargedVat } from "../../limited-vat.js";
+import { classifySupplier, hasExSuffix, computeLimitedVatMonth, EU_COUNTRIES_EXCEPT_EST, limitedVatDocumentNumber, supplierChargedVat } from "../../limited-vat.js";
 import { asCents, creditRefersTo, purchaseTiming, reversedPurchase } from "./vat-evidence.js";
 import { deductedInputVatOn, pastInputVat } from "../../input-vat-history.js";
 import { roundMoneyExact } from "../../money.js";
@@ -265,10 +265,16 @@ export function checkVat(data: YearLedger): CheckResult {
         gaps.add("Tarnija riiki ei saanud kontrollida.");
       }
       const supplier = classifySupplier(client, undefined);
+      // Exempt only if the supplier applies the scheme in Estonia: neither due nor cleared here.
+      const exNumber = supplier.decision === "unclassified" && hasExSuffix(client?.invoice_vat_no);
+      if (exNumber && (status !== "full" || checkUntaxed)) {
+        if (status !== "full") markIncomplete();
+        gaps.add("Tarnija number lõpeb \"EX\": kontrolli, kas väikeettevõtja maksuvabastus kehtib Eestis.");
+      }
       if (checkUntaxed && (supplier.decision === "not_foreign" || supplier.decision === "estonian_registration") &&
         hasForeignVatNumber(client) && supplierChargedVat(invoice) !== true)
         gaps.add("Tarnija riik ja käibemaksunumber vajavad võrdlemist.");
-      if (serviceInPeriod && status === "limited" && supplier.decision === "unclassified" && noReverse) {
+      if (serviceInPeriod && status === "limited" && supplier.decision === "unclassified" && !exNumber && noReverse) {
         const month = taxDate.slice(0,7);
         const service = items.length && items.every(i => serviceText.test(i.custom_title));
         const result = service && computeLimitedVatMonth(month, [{ invoice, client, payments: time.payments }],
@@ -279,7 +285,7 @@ export function checkVat(data: YearLedger): CheckResult {
       }
       // Limited VAT's name-based financial-service default is not evidence
       // that a full taxpayer purchased an exempt service.
-      const foreign = supplier.decision === "unclassified" ||
+      const foreign = (supplier.decision === "unclassified" && !exNumber) ||
         (checkUntaxed && supplier.decision === "excluded" && supplier.source === "financial_service");
       if ((status === "none" || checkUntaxed) && foreign) {
         const eu = EU_COUNTRIES_EXCEPT_EST.has(client!.cl_code_country.toUpperCase());

@@ -1,3 +1,4 @@
+import { noteNotStarted, stopBeforeNextItem } from "../invocation-stop.js";
 import { WISE_LANE_B_GAP_DAYS, WISE_MANUAL_LOOKALIKE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import {
   firstSpaceToken,
@@ -1895,7 +1896,14 @@ async function runWiseImport(
           ? { currency_rate: command.fx.rate, currency_rate_date: command.fx.rate_date, eur_amount: command.fx.eur_amount }
           : {}),
       });
-      for (const command of commands) {
+      for (const [commandIndex, command] of commands.entries()) {
+      // The fee of a row created in this run belongs to that row. Transfer confirmations come after all rows, each an item of its own.
+      if (!(command.action === "fee_create_and_confirm" && command.depends_on) && stopBeforeNextItem(commands.length - commandIndex, "Wise import steps")) {
+        for (const remaining of commands.slice(commandIndex)) {
+          skipped.push({ wise_id: remaining.wise_id, reason: "Not attempted: the call was stopped", kind: "error" });
+        }
+        break;
+      }
       if (command.depends_on && !successfulCommands.has(command.depends_on)) {
         skipped.push({
           wise_id: command.wise_id,
@@ -2241,6 +2249,7 @@ async function runWiseImport(
               `Import stopped. Check ${transactionId ? "transaction " + transactionId : "bank transactions"} and journals before any new plan. Never retry automatically.`,
             kind: "error",
           });
+          noteNotStarted(commands.length - commandIndex - 1, "Wise import steps");
           for (const remaining of commands.slice(commands.indexOf(command) + 1)) {
             skipped.push({
               wise_id: remaining.wise_id,
