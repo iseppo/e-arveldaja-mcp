@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.64.0] - 2026-12-24
+
+Christmas Edition 2. Häid jõule, teist korda!
+
 **Securities sales now keep one cost method within a financial year.** You can choose FIFO or weighted average, and the choice applies to all the company's securities and Lightyear accounts. Before, after sales booked from Lightyear's own FIFO report the assistant could switch to weighted average in the middle of a year without a warning. Now it refuses and names both methods.
 
 Details: `book_lightyear_trades` checks the method in the preview and again before each entry, for single, monthly and mixed-month entries. Sales without `cost_basis` count as FIFO, except a cash fund sold at par. If a FIFO sale contradicts recorded weighted average, the plan is refused until the correction is documented with `adjustment_id`.
