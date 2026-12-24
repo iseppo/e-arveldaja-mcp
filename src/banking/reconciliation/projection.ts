@@ -49,6 +49,9 @@ export function exactMatchFingerprint(projection: ExactMatchProjection, threshol
         amount: descriptor.amount,
         currency: descriptor.currency,
         expected_clients_id: descriptor.clientsId,
+        // The reviewed client change is part of the approval.
+        ...(descriptor.clientReassignment !== undefined
+          ? { reassign_client: { from: descriptor.clientReassignment.from, to: descriptor.clientReassignment.to } } : {}),
         // A row admitted by a guarded rule instead of its score is a
         // different approval: a switch either way is plan drift.
         ...(descriptor.autoConfirmRule !== undefined ? { auto_confirm_rule: descriptor.autoConfirmRule } : {}),

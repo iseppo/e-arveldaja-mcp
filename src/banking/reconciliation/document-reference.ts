@@ -330,7 +330,7 @@ export function namedInvoicePoolEntries(
   ];
 }
 
-function stateOf(invoice: NamedInvoicePoolEntry): NamedNumberState {
+export function stateOf(invoice: NamedInvoicePoolEntry): NamedNumberState {
   if (isInvalidatedPurchaseInvoice(invoice)) return "voided";
   if ((invoice.status ?? "").toUpperCase() !== "CONFIRMED") return "draft";
   // As isUnpaidPaymentStatus: the live API reports an unpaid invoice as null or "" (or NOT_PAID).

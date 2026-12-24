@@ -23,6 +23,8 @@ import { mentionsImporterMarker } from "../../ledger-markers/description-codec.j
 import { bankReferenceClipped } from "../../bank-transaction-create.js";
 import { PAYROLL_OTHER_MONTH_ROUTE_EN } from "../payroll-remainder-route.js";
 import { salaryPaymentEvidence } from "../salary-payment.js";
+import { isStateTreasuryPayment } from "../state-treasury.js";
+import { readStateTreasuryPayment, type StateTreasuryReading } from "./state-treasury-match.js";
 import { PAYMENT_TEXT_NAMES_OTHER_INVOICE, countedNamedNumbers, describeNamedNumbers, documentReferenceOnTransaction, invoiceDirectionConflictSkip, invoiceLabel, invoiceNamedByPaymentText, isSaleCreditNoteOrUnknownType, readNamedNumbers, splitPaymentOf, withLedgerNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, paymentTextHoldReason, paymentTextSplitWithoutMatch, saleInvoiceNumber, unknownNamedNumber, voidedNamedInvoiceNote, storedTypeReversesInvoice } from "./document-reference.js";
 import type {
   ExactConfirmClientResolution,
@@ -64,6 +66,10 @@ export const REFERENCE_CLIPPED = "reference_clipped";
 export const SALARY_PAYMENT = "salary_payment";
 /** Exact-match skip code: the matching sale invoice is a credit note. */
 export const SALE_CREDIT_NOTE = "sale_credit_note";
+/** Exact-match skip code: a state treasury payment whose text does not settle one invoice. */
+export const STATE_TREASURY_REVIEW = "state_treasury_review";
+/** Auto-confirm rule: a state treasury payment whose text names exactly one open invoice for the exact amount. */
+export const STATE_TREASURY_INVOICE_NUMBER = "state_treasury_invoice_number";
 
 /**
  * Why a unique exact match must NOT be auto-confirmed, or `undefined` when the
@@ -292,6 +298,45 @@ function payeeContradiction(tx: Transaction, type: MatchCandidate["type"], inv: 
   return bothRegistered ? "the payee's registered name is not the invoice's client" : undefined;
 }
 
+/** The candidate a guarded rule selected; the confidence stays the score. */
+function ruleCandidate(
+  tx: Transaction, type: MatchCandidate["type"], inv: SaleInvoice | PurchaseInvoice, number: string, rule: NonNullable<MatchCandidate["auto_confirm_rule"]>,
+): MatchCandidate {
+  const { confidence, reasons } = matchScore(tx, inv, tx.amount);
+  return {
+    type, id: inv.id!, number,
+    client_name: inv.client_name ?? "", clients_id: inv.clients_id,
+    gross_price: inv.gross_price ?? 0, payment_status: inv.payment_status ?? "NOT_PAID",
+    partially_paid_warning: false, confidence, match_reasons: reasons,
+    auto_confirm_rule: rule, matched_document_reference: number,
+  };
+}
+
+/**
+ * The invoice a state treasury payment settles, or why it stays in review. A hold does not block the other rules when
+ * the treasury has an unpaid invoice of its own for the same amount: that one is matched like any other client's.
+ */
+function stateTreasuryReading(
+  tx: Transaction, sales: readonly SaleInvoice[], purchases: readonly PurchaseInvoice[],
+  pending: readonly Transaction[], consumedInvoiceKeys: ReadonlySet<string>,
+): StateTreasuryReading {
+  const isOwnUnpaid = (inv: SaleInvoice | PurchaseInvoice) => tx.clients_id != null && inv.clients_id === tx.clients_id
+    && !isInvalidatedPurchaseInvoice(inv) && inv.payment_status !== "PAID" && sameAmountToTheCent(tx.amount, inv.gross_price ?? Number.NaN);
+  const blocks = !(sales.some(isOwnUnpaid) || purchases.some(isOwnUnpaid));
+  const reading = readStateTreasuryPayment(tx, sales, purchases, pending);
+  if (reading.kind === "hold") return { ...reading, blocks: reading.blocks && blocks };
+  const { type, inv, number } = reading;
+  const hold = (reason: string): StateTreasuryReading => ({ kind: "hold", blocks, reason: `the payment text names ${invoiceLabel(type, inv.id!, number)}, but ${reason}` });
+  if (consumedInvoiceKeys.has(`${type === "sale_invoice" ? "sale" : "purchase"}:${inv.id!}`)) return hold("that invoice is already matched to another payment in this plan");
+  // Owner rule 2026-11-29: a reference that still identifies another unpaid invoice leaves the choice to the owner.
+  const referenced = unpaidReferenceTargets(tx, sales, purchases).filter(other => other.type !== type || other.inv.id !== inv.id);
+  if (referenced.length > 0) {
+    return hold(`the bank reference identifies ${referenced.map(other => invoiceLabel(other.type, other.inv.id!, other.number)).join(", ")}, not paid yet; ask which invoice this payment settles`);
+  }
+  if (!hasProvenDirectionFor(tx, type)) return hold("the payment has no verified direction; check it on the bank statement and confirm it by hand");
+  return reading;
+}
+
 function ambiguousInvoiceCandidatesReason(candidates: ReadonlyArray<{ type: MatchCandidate["type"]; id: number }>): string {
   const named = [...new Map(candidates.map(c => [`${c.type} #${c.id}`, c])).values()]
     .sort((a, b) => a.type.localeCompare(b.type) || a.id - b.id)
@@ -385,6 +430,8 @@ export function computeExactMatchProjection(
    * any. Without it a payment that needs an FX line is held for review.
    */
   fxAccount?: { accountsId: number; problem?: string },
+  /** Clients that carry the state treasury's registry code (`stateTreasuryClientIds`). */
+  treasuryClientIds: ReadonlySet<number> = new Set(),
 ): ExactMatchProjection {
   const saleIndex = buildInvoiceIndex(openSales);
   const purchaseIndex = buildInvoiceIndex(openPurchases);
@@ -434,9 +481,20 @@ export function computeExactMatchProjection(
     const namedNumbers = withLedgerNumbers(invoiceNumbersNamedInText(tx.description), readingPool);
     const splitWithoutMatch = () => paymentTextSplitWithoutMatch(tx, payment, namedNumbers, readingPool,
       { sale: eligibility.allowSaleInvoices, purchase: eligibility.allowPurchaseInvoices }, consumedInvoiceKeys);
+    // The state treasury pays and is paid for other state bodies: its payment settles the one invoice its text names.
+    const treasury = documentRuleApplies && isStateTreasuryPayment(tx, treasuryClientIds)
+      ? stateTreasuryReading(tx, referenceSales, referencePurchases, unconfirmed, consumedInvoiceKeys) : undefined;
+    const treasuryHold = treasury?.kind === "hold"
+      ? { transaction_id: tx.id, reason: `${STATE_TREASURY_REVIEW}: this is a payment of the state treasury (Rahandusministeerium), but ${treasury.reason}. Nothing is confirmed automatically.` }
+      : undefined;
+    if (treasury?.kind === "hold" && treasury.blocks) {
+      skipped.push(treasuryHold!);
+      continue;
+    }
+    const treasuryInvoice = treasury?.kind === "invoice" ? treasury : undefined;
     // Raw hits before any score or consumed-key filtering, so a filtered
     // competitor cannot manufacture uniqueness.
-    const documentHits = eligibility.allowPurchaseInvoices
+    const documentHits = eligibility.allowPurchaseInvoices && treasuryInvoice === undefined
       ? documentReferenceHits(tx, referencePurchases)
       : [];
     if (documentHits.length > 1) {
@@ -454,7 +512,9 @@ export function computeExactMatchProjection(
     }
     const unverifiedMarkerMatches: string[] = [];
     const foreignAmountMatches: Array<{ type: MatchCandidate["type"]; id: number }> = [];
-    let candidates = collectExactMatchCandidates(tx, saleIndex, purchaseIndex, threshold, consumedInvoiceKeys, unverifiedMarkerMatches, foreignAmountMatches);
+    let candidates = treasuryInvoice !== undefined
+      ? [ruleCandidate(tx, treasuryInvoice.type, treasuryInvoice.inv, treasuryInvoice.number, STATE_TREASURY_INVOICE_NUMBER)]
+      : collectExactMatchCandidates(tx, saleIndex, purchaseIndex, threshold, consumedInvoiceKeys, unverifiedMarkerMatches, foreignAmountMatches);
     if (candidates.length === 0 && unverifiedMarkerMatches.length > 0) {
       // A stored "C" is refused on a sale invoice by the confirm too: name the exit that works.
       const conflict = tx.type === "C" && unverifiedMarkerMatches.some(match => match.startsWith("sale_invoice")) ? invoiceDirectionConflictText("sale_invoice") : undefined;
@@ -608,6 +668,7 @@ export function computeExactMatchProjection(
       // split for the owner to approve. Never confirmed here.
       const splitReason = splitWithoutMatch();
       if (splitReason !== undefined) skipped.push({ transaction_id: tx.id, reason: splitReason });
+      else if (treasuryHold !== undefined) skipped.push(treasuryHold);
       continue;
     }
     // A credit note keeps competing above, so it never makes another invoice look unique, but it is never settled here.
@@ -621,7 +682,10 @@ export function computeExactMatchProjection(
       });
       continue;
     }
-    if (candidates.length !== 1) continue;
+    if (candidates.length !== 1) {
+      if (treasuryHold !== undefined) skipped.push(treasuryHold);
+      continue;
+    }
     const match = candidates[0]!;
 
     // Before the invoice is consumed: such a row can never settle it, so a rightly stored payment still may.
@@ -647,10 +711,11 @@ export function computeExactMatchProjection(
     }
 
     // A known reference conflict or explicit list needs review before allocating the whole payment.
-    const namedOther = otherNamedInvoice(namedNumbers, match, namedInvoicePool);
-    if (namedOther !== undefined || countedNamedNumbers(namedNumbers, match.clients_id, match.type, readingPool, match.number).size > 1
+    // The treasury rule has read the whole number already: a label reads only "2025" of "ARVE 2025 7".
+    const namedOther = treasuryInvoice !== undefined ? undefined : otherNamedInvoice(namedNumbers, match, namedInvoicePool);
+    if (treasuryInvoice === undefined && (namedOther !== undefined || countedNamedNumbers(namedNumbers, match.clients_id, match.type, readingPool, match.number).size > 1
       // Astra D1: one named number, not the match's own, that no invoice of the client carries yet.
-      || unknownNamedNumber(namedNumbers, match.clients_id, match.type, readingPool, match.number, tx.ref_number) !== undefined) {
+      || unknownNamedNumber(namedNumbers, match.clients_id, match.type, readingPool, match.number, tx.ref_number) !== undefined)) {
       skipped.push({ transaction_id: tx.id, reason: paymentTextHoldReason(payment, match, namedNumbers, readingPool) });
       continue;
     }
@@ -687,7 +752,8 @@ export function computeExactMatchProjection(
     // The invoice key is consumed above BEFORE this partition, so a reviewed
     // row still blocks a second transaction from claiming the same invoice.
     const reviewReason = thirdPartyPayerReviewReason(clientsId, invoiceClientsId);
-    if (reviewReason !== undefined) {
+    const reassign = reviewReason === "third_party_payer" && treasuryInvoice !== undefined;
+    if (reviewReason !== undefined && !reassign) {
       thirdPartyPayerReviews.push({
         transaction_id: tx.id!,
         ...(tx.date !== undefined ? { date: tx.date } : {}),
@@ -770,7 +836,8 @@ export function computeExactMatchProjection(
 
     const voidedNote = voidedNamedInvoiceNote(match, namedNumbers, readingPool);
     if (voidedNote !== undefined) paymentTextNotes.push({ transaction_id: tx.id!, message: voidedNote });
-    const clientResolution: ExactConfirmClientResolution = clientsId == null ? "set_missing" : "unchanged";
+    // A treasury row without a client goes the same way, so a refused registration takes the client off again.
+    const clientResolution: ExactConfirmClientResolution = reassign || (treasuryInvoice !== undefined && clientsId == null) ? "reassign" : clientsId == null ? "set_missing" : "unchanged";
     confirms.push({
       transactionMaterial: snapshotBankTransaction(tx),
       invoiceMaterial: invoice ? snapshotLinkedInvoice(match.type === "sale_invoice" ? "sale_invoices" : "purchase_invoices", invoice) : undefined,
@@ -791,6 +858,8 @@ export function computeExactMatchProjection(
       ...(fxDifference !== undefined ? { fxDifference } : {}),
       clientResolution,
       needsClientUpdate: clientResolution === "set_missing",
+      ...(treasuryInvoice !== undefined && invoiceClientsId !== null && invoiceClientsId !== clientsId
+        ? { clientReassignment: { from: clientsId, to: invoiceClientsId, payerName: tx.bank_account_name ?? undefined, invoiceClientName: match.client_name } } : {}),
       accountsDimensionsId: tx.accounts_dimensions_id,
       direction: bankPostingSideForInvoiceMatch(tx, match.type),
     });

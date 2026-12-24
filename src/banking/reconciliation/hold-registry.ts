@@ -128,6 +128,7 @@ export type ExactMatchSkipCode =
   | "sale_credit_note"
   | "direction_type_conflict"
   | "invoice_direction_conflict"
+  | "state_treasury_review"
   | "transaction_not_pending";
 
 /** `skipped` rows of the exact-match pass, by the code that starts their reason. */
@@ -163,6 +164,8 @@ export const EXACT_MATCH_SKIP_SPECS = {
     tools: ["delete_transaction", "create_transaction", "confirm_transaction"],
     profiles: STANDARD_FULL,
   }),
+  state_treasury_review: exactMatch("state_treasury_review",
+    confirmByHand("The state treasury (Rahandusministeerium) paid or was paid for another state body and the payment text does not settle one invoice: resolve the reason given, then confirm the transaction against the right invoice and move it to that invoice's client with reassign_client_to_invoice.")),
   // executor.ts limitProjectionToTransactions: a requested transaction_ids entry that is not pending.
   transaction_not_pending: exactMatch("transaction_not_pending", {
     kind: "not_a_hold",

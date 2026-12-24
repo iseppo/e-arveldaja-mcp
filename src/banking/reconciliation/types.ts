@@ -19,7 +19,7 @@ import type {
 
 // --- Exact-match confirm projection ------------------------------------------
 
-export type ExactConfirmClientResolution = "unchanged" | "set_missing";
+export type ExactConfirmClientResolution = "unchanged" | "set_missing" | "reassign";
 
 export type ThirdPartyPayerReviewReason = "third_party_payer" | "invoice_client_missing";
 
@@ -77,7 +77,7 @@ export interface ExactConfirmDescriptor {
   /** Set when the match was admitted by the ref-number + exact-amount rule
    * (see duplicate-policy isRefNumberExactMatch) or chosen by the
    * document-reference rule (documentReferenceRuleGap), not by its score. */
-  autoConfirmRule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number" | "foreign_amount_exact";
+  autoConfirmRule?: "ref_number_exact" | "document_reference_exact" | "payment_text_invoice_number" | "state_treasury_invoice_number" | "foreign_amount_exact";
   /** document_reference_exact: the invoice or order number the payment text names. */
   matchedDocumentReference?: string;
   /** A EUR payment settling a foreign-currency invoice in full: the invoice
@@ -87,13 +87,17 @@ export interface ExactConfirmDescriptor {
   /** How the confirm reconciles the transaction's client with the invoice's.
    * "set_missing": the transaction carries no client, so the invoice's is
    * copied onto it before registering. "unchanged": it already carries the
-   * invoice's client. A DIFFERING payer is never auto-confirmed — it leaves
-   * `confirms` entirely and becomes a ThirdPartyPayerReview, because
+   * invoice's client. "reassign": the proven state treasury paid (or was paid)
+   * for another state body, so the confirm itself moves the transaction (with
+   * or without a client) to the invoice's client and undoes it on a refusal. Any other DIFFERING payer is never auto-confirmed — it
+   * leaves `confirms` entirely and becomes a ThirdPartyPayerReview, because
    * journal.clients_id is copied from the transaction and would file the
    * receivable/payable leg in the payer's sub-ledger. */
   clientResolution: ExactConfirmClientResolution;
   /** Derived view of `clientResolution` === "set_missing". */
   needsClientUpdate: boolean;
+  /** state_treasury_invoice_number only: both clients, shown to the owner before approval. Names are RAW text. */
+  clientReassignment?: { from: number | null; to: number; payerName?: string; invoiceClientName?: string };
   // Cash-leg identity for the cross-mechanism duplicate guard (Task 3). The
   // dimension resolves to a bank account via resolveBankDimensions; direction
   // mirrors createBankTransaction (incoming -> D, else C).

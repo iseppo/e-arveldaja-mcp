@@ -244,6 +244,7 @@ function exactMatch(result: Obj): Decisions {
       const postings = arr(row.possible_duplicate_postings).map(suspect => str(suspect.journal_id)).filter(Boolean);
       // The presented amount and date (presenter.ts renderExactMatchPayload) are part of the confirmation.
       creates.push(`${str(row.transaction_id)} ${status} ${str(match.type)}:${str(match.id)} ${fields(row, ["amount", "date"])} ${fields(match, ["number", "auto_confirm_rule", "matched_document_reference"])}${
+        isObj(row.client_reassignment) ? ` client=${str(row.client_reassignment.from_clients_id) || "none"}->${str(row.client_reassignment.to_clients_id)}` : ""}${
         row.fx_difference !== undefined ? ` fx=${JSON.stringify(row.fx_difference)}` : ""}${postings.length ? ` possible_duplicate_journals=[${postings.join(",")}]` : ""}`.trim());
     } else {
       holds.push({ row: str(row.transaction_id), code: status || "unknown_status", detail: fields(row, ["conflicting_journal_ids"]) });

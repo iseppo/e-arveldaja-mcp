@@ -2,9 +2,9 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 47542,
-    "descriptionsBytes": 5170,
-    "inputSchemasBytes": 37502,
+    "toolsListBytes": 47627,
+    "descriptionsBytes": 5224,
+    "inputSchemasBytes": 37533,
     "largestTool": {
       "name": "process_bank_input",
       "bytes": 10449
@@ -171,7 +171,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Invoice matching: suggest, then dry_run_auto_confirm. Review warnings and auto_confirm_rule (exact reference, purchase invoice document, payment text or owner-reviewed Wise FX with possible gain/loss). For own transfers use inter_account_dry_run. Verify both EUR bases before pairing foreign legs. Only after explicit approval use execute_auto_confirm or execute_inter_account with the reviewed plan_handle.",
+      "description": "Invoice matching: suggest, then dry_run_auto_confirm. Review warnings and auto_confirm_rule (exact reference, purchase invoice document, payment text, state treasury payment moved to the invoice's client or owner-reviewed Wise FX with possible gain/loss). For own transfers use inter_account_dry_run. Verify both EUR bases before pairing foreign legs. Only after explicit approval use execute_auto_confirm or execute_inter_account with the reviewed plan_handle.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -202,7 +202,7 @@
             "type": "integer"
           },
           "min_confidence": {
-            "description": "Minimum confidence threshold for invoice matching modes (auto-confirm default 90). Above 90, ref_number_exact, document_reference_exact, payment_text_invoice_number and foreign_amount_exact no longer admit rows; the conflict checks (a structured reference or payment text naming another invoice, or several) still hold rows for review.",
+            "description": "Minimum confidence threshold for invoice matching modes (auto-confirm default 90). Above 90, ref_number_exact, document_reference_exact, payment_text_invoice_number, state_treasury_invoice_number and foreign_amount_exact no longer admit rows; the conflict checks (a structured reference or payment text naming another invoice, or several) still hold rows for review.",
             "maximum": 100,
             "minimum": 0,
             "type": "number"

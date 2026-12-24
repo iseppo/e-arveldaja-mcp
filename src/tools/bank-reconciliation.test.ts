@@ -3,18 +3,21 @@ import { z } from "zod";
 import { registerBankReconciliationTools, matchScore, type ReconcileBankTransactionsPayload } from "./bank-reconciliation.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import type {
+  ReconExactMatchConfirmRow,
   ReconExactMatchPayload,
   ReconInterAccountPayload,
   ReconPlanErrorPayload,
   ReconSuggestPayload,
 } from "../banking/reconciliation/presenter.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
-import { LinkedInvoiceClientsAmbiguousError } from "../api/transactions.api.js";
+import { LinkedInvoiceClientsAmbiguousError, TransactionsApi } from "../api/transactions.api.js";
+import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { toolMetadataText } from "../__fixtures__/tool-metadata.js";
 import { buildCamtDescriptionWithMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
 import { getComparableBaseInvoiceAmount } from "../banking/reconciliation/invoice-index.js";
 import { runWithToolProfile } from "../tool-profile.js";
-import { HttpError } from "../http-client.js";
+import { HttpError, type HttpClient } from "../http-client.js";
+import type { Transaction } from "../types/api.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { canonicalRefNumber } from "../ref-number.js";
@@ -220,7 +223,7 @@ describe("reconcile_transactions", () => {
       expect(text).toContain("document_reference_exact");
       expect(text).toContain("purchase invoice");
       expect(text).toContain("payment_text_invoice_number");
-      expect(text).toMatch(/Above 90, ref_number_exact, document_reference_exact, payment_text_invoice_number and foreign_amount_exact no longer admit rows; the conflict checks/i);
+      expect(text).toMatch(/Above 90, ref_number_exact, document_reference_exact, payment_text_invoice_number, state_treasury_invoice_number and foreign_amount_exact no longer admit rows; the conflict checks/i);
     }
   });
 
@@ -1296,6 +1299,93 @@ describe("bank_reconciliation plan binding", () => {
     const completedIds = res.execution.execution_report!.command_partitions.completed.map(c => c.command_id);
     expect(completedIds).toContain("recon-update-client-tx-1");
     expect(completedIds).toContain("recon-confirm-invoice-tx-1");
+  });
+
+  describe("a state treasury payment for another body's invoice", () => {
+    const setup = (row: Partial<Transaction> = {}) => {
+      let tx: Transaction = { id: 1, status: "PROJECT", is_deleted: false, type: "D", amount: 610, date: "2026-03-10", clients_id: 700, cl_currencies_id: "EUR",
+        accounts_dimensions_id: 9, bank_account_name: "RAHANDUSMINISTEERIUM", description: "RKID:12345678901234567890 NÄIDISMIN 2026 15 02.03.2026", ...row };
+      const invoice = { id: 501, status: "CONFIRMED", payment_status: "NOT_PAID", number: "2026_15", create_date: "2026-03-02", clients_id: 801, client_name: "Näidisamet", gross_price: 610, cl_currencies_id: "EUR" };
+      const { handler, api } = setupAutoConfirmTool({ transactions: [tx], sales: [invoice] });
+      api.clients.listAllCached = vi.fn().mockResolvedValue([{ id: 700, code: "70000272", name: "Rahandusministeerium" }, { id: 801, code: "70009999", name: "Näidisamet" }]);
+      // The confirm itself runs for real against an offline HTTP client.
+      const patches: Array<[string, unknown]> = [];
+      const http = {
+        refuse: false,
+        cacheNamespace: "treasury-test",
+        get: async (path: string) => path === "/transactions/1" ? { ...tx } : path === "/sale_invoices/501" ? { ...invoice } : Promise.reject(new Error(`unexpected read ${path}`)),
+        patch: async (path: string, body: Partial<Transaction>) => {
+          patches.push([path, body]);
+          if (path === "/transactions/1") tx = { ...tx, ...body };
+          else if (http.refuse) throw new HttpError("refused", 409, "PATCH", path);
+          else tx = { ...tx, status: "CONFIRMED" };
+          return { code: 200 };
+        },
+      };
+      const real = new TransactionsApi(http as unknown as HttpClient);
+      api.transactions.get.mockImplementation(async () => ({ ...tx }));
+      api.transactions.confirm.mockImplementation((...args: Parameters<TransactionsApi["confirm"]>) => real.confirm(...args));
+      return { handler, api, patches, http, current: () => tx };
+    };
+
+    it("shows both clients in the dry run and moves the row to the invoice's client on execute", async () => {
+      const { handler, patches, current } = setup();
+      const dry = parseToolPayload<ReconExactMatchPayload>((await handler({})).content[0]!.text);
+      expect(patches).toEqual([]);
+      expect(dry.third_party_payer_reviews).toEqual([]);
+      const [row] = dry.results as ReconExactMatchConfirmRow[];
+      expect(row).toMatchObject({
+        transaction_id: 1, status: "would_confirm", match: { id: 501, auto_confirm_rule: "state_treasury_invoice_number" },
+        client_reassignment: { from_clients_id: 700, to_clients_id: 801, payer_name: expect.stringMatching(/^<<UNTRUSTED_OCR_START/), invoice_client_name: expect.stringContaining("Näidisamet") },
+      });
+      const res = parseToolPayload<ReconExactMatchPayload>((await handler({ execute: true, plan_handle: dry.plan_handle })).content[0]!.text);
+      expect(res.results[0]!.status).toBe("confirmed");
+      expect(patches).toEqual([
+        ["/transactions/1", { clients_id: 801 }],
+        ["/transactions/1/register", [{ related_table: "sale_invoices", related_id: 501, amount: 610 }]],
+      ]);
+      expect(current()).toMatchObject({ status: "CONFIRMED", clients_id: 801, bank_account_name: "RAHANDUSMINISTEERIUM" });
+    });
+
+    it("puts the payer's client back when the registration is refused", async () => {
+      const { handler, http, patches, current } = setup();
+      const handle = await issueAutoConfirmPlanHandle(handler, {});
+      http.refuse = true;
+      const res = parseToolPayload<ReconExactMatchPayload>((await handler({ execute: true, plan_handle: handle })).content[0]!.text);
+      expect(res.results[0]!.status).toBe("failed");
+      expect(patches.map(([path]) => path)).toEqual(["/transactions/1", "/transactions/1/register", "/transactions/1"]);
+      expect(current()).toMatchObject({ status: "PROJECT", clients_id: 700 });
+    });
+
+    // An LHV MCP row has no client; the treasury's IBAN is in its signed marker.
+    it.each([["confirmed", false], ["failed", true]] as const)("a row without a client ends %s and keeps no new client after a refusal", async (status, refuse) => {
+      const signed = withSignedCamtMarker({ type: "D", amount: 610, date: "2026-03-10", cl_currencies_id: "EUR", clients_id: null,
+        bank_account_name: "RAHANDUSMINISTEERIUM", bank_account_no: "EE932200221023778606", description: "RKID NÄIDISMIN 2026 15 02.03.2026" }, "CRDT");
+      const { handler, http, patches, current } = setup({ ...signed, bank_account_no: null } as Partial<Transaction>);
+      const handle = await issueAutoConfirmPlanHandle(handler, {});
+      http.refuse = refuse;
+      const res = parseToolPayload<ReconExactMatchPayload>((await handler({ execute: true, plan_handle: handle })).content[0]!.text);
+      expect(res.results[0]!.status).toBe(status);
+      expect(patches[0]).toEqual(["/transactions/1", { clients_id: 801 }]);
+      expect(patches).toHaveLength(refuse ? 3 : 2);
+      expect(current()).toMatchObject(refuse ? { status: "PROJECT", clients_id: null } : { status: "CONFIRMED", clients_id: 801 });
+    });
+
+    it("refuses the approved plan when the payer is no longer the proven treasury", async () => {
+      const { handler, api, patches } = setup();
+      const handle = await issueAutoConfirmPlanHandle(handler, {});
+      api.clients.listAllCached.mockResolvedValue([{ id: 700, code: "70001111", name: "Rahandusministeerium" }]);
+      const res = parseToolPayload<ReconPlanErrorPayload>((await handler({ execute: true, plan_handle: handle })).content[0]!.text);
+      expect(res.category).toBe("plan_drift");
+      expect(patches).toEqual([]);
+    });
+
+    it("confirms nothing when the client list cannot be read", async () => {
+      const { handler, api } = setup();
+      api.clients.listAllCached.mockRejectedValue(new Error("unavailable"));
+      const dry = parseToolPayload<ReconExactMatchPayload>((await handler({})).content[0]!.text);
+      expect(dry.results).toEqual([]);
+    });
   });
 
   it("stops with plan_drift in the execution report when a bound transaction is no longer PROJECT before its mutate", async () => {
