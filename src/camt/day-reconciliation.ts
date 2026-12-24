@@ -10,9 +10,9 @@ import {
   extractCamtDescriptionMetadata,
   isTrustedCamtDescriptionMetadata,
   markerSafeDescription,
-  shortenedStateTreasuryTexts,
   stripCamtDescriptionMetadata,
 } from "./duplicate-identity.js";
+import { shortenedStateTreasuryTexts } from "./state-treasury-text.js";
 import { camtMarkerLine } from "../ledger-markers/description-codec.js";
 import type { ParsedCamtEntry, Transaction } from "./types.js";
 
@@ -211,10 +211,11 @@ function identityAgrees(entry: ParsedCamtEntry, row: Transaction): boolean {
     iban === normalizeIban(extractCamtDescriptionMetadata(row.description).bank_account_no))) return true;
   // One source may carry a shorter text than the other (a CAMT export cut a
   // card text the LHV MCP lists whole): a long enough prefix still agrees.
-  // A state treasury text may be stored without its RKID digits or token.
-  const stored = plainText(stripCamtDescriptionMetadata(row.description ?? undefined));
+  // A state treasury text may be stored without its RKID digits, token or the end of the name.
+  const storedText = stripCamtDescriptionMetadata(row.description ?? undefined) ?? "";
+  const stored = plainText(storedText);
   const full = markerSafeDescription(entry.description);
-  return [full, ...shortenedStateTreasuryTexts(full)].map(plainText).some((text) => {
+  return [full, ...shortenedStateTreasuryTexts(full, storedText)].map(plainText).some((text) => {
     if (text === "" || stored === "") return false;
     if (text === stored) return true;
     const [shorter, longer] = text.length < stored.length ? [text, stored] : [stored, text];
@@ -314,13 +315,13 @@ export function findCrossSourceMatches(input: {
       if (row.cl_currencies_id !== entry.currency) return false;
       if (entryReference(entry) && canonicalRefNumber(entry.reference_number).truncated) return false;
       // A stored text another statement entry of the movement extends may be
-      // that entry's text cut short (or stored without its RKID digits): no
+      // that entry's text cut short (or a shortened state treasury text): no
       // proof for either.
       const storedText = stripCamtDescriptionMetadata(row.description ?? undefined) ?? "";
       if (input.entries.some((other) => {
         if (other.date !== row.date || centsKey(other.amount) !== centsKey(row.amount)) return false;
         const text = markerSafeDescription(other.description) ?? "";
-        return (text.length > storedText.length && text.startsWith(storedText)) || shortenedStateTreasuryTexts(text).some((form) => form.startsWith(storedText));
+        return (text.length > storedText.length && text.startsWith(storedText)) || shortenedStateTreasuryTexts(text, storedText).some((form) => form.startsWith(storedText));
       })) return false;
       const rowTime = extractCamtDescriptionMetadata(row.description).time;
       return entryTime === undefined || rowTime === undefined || entryTime === rowTime;

@@ -6,6 +6,7 @@ import { isProjectTransaction } from "../transaction-status.js";
 import { TRANSACTION_DESCRIPTION_MAX_LENGTH } from "../bank-transaction-create.js";
 import { encodeMarkerTime } from "../settlement-time.js";
 import { buildCamtDescriptionWithMetadataV1, renderCamtDescriptionV1 } from "./marker-render-v1.js";
+import { completeStateTreasuryText, earlierStateTreasuryTrims, withoutStateTreasuryToken } from "./state-treasury-text.js";
 import type {
   CamtPossibleDuplicateMatch,
   CamtRenderEntry,
@@ -271,39 +272,21 @@ function hardCutCamtDescription(text: string, budget: number): string {
   return text.slice(0, budget).trimEnd();
 }
 
-// The state treasury starts its payment text with "RKID:<20 digits>", its own payment id; the paying body, the
-// invoice number and the invoice date follow and are lost when the text is cut from the end.
-const STATE_TREASURY_TOKEN_RE = /^RKID:\s*\d{20}(?!\d)\s*/i;
-/** What stays of the token while there is room: it still shows that the treasury wrote the text. */
-const STATE_TREASURY_MARK = "RKID ";
-
-/** The statement text without a leading RKID token, or undefined when it has none (or nothing else). */
-export function withoutStateTreasuryToken(text: string | undefined): string | undefined {
-  return text !== undefined && STATE_TREASURY_TOKEN_RE.test(text) ? text.replace(STATE_TREASURY_TOKEN_RE, "") || undefined : undefined;
-}
-
-/** The shortened forms a state treasury text may be stored in: without the digits, or without the whole token. */
-export function shortenedStateTreasuryTexts(text: string | undefined): string[] {
-  const rest = withoutStateTreasuryToken(text);
-  return rest === undefined ? [] : [STATE_TREASURY_MARK + rest, rest];
-}
-
 /**
  * Shortens a description that does not fit its budget, keeping what names the
  * movement (#9). On a card payment the trailing `#seq` and country-code run go
  * first, then the `\`-separated address segments from the end — never the
  * merchant segment right after the timestamp. Then trailing ` | ` segments go.
  * Only what is still too long is cut to the budget. A state treasury text
- * gives up the digits of its leading RKID token before anything else, then
- * the token.
+ * gives up its RKID digits, then the end of the body's name, so that the
+ * invoice number and date stay whole (completeStateTreasuryText).
  */
 export function trimCamtDescriptionToBudget(text: string, budget: number): string {
-  return [text, ...shortenedStateTreasuryTexts(text)].find((form) => form.length <= budget)
-    ?? trimKeepingTreasuryToken(withoutStateTreasuryToken(text) ?? text, budget);
+  return completeStateTreasuryText(text, budget) ?? trimWhateverText(withoutStateTreasuryToken(text) ?? text, budget);
 }
 
-/** The same trim as releases up to 0.61.0 did it, the RKID token kept. */
-function trimKeepingTreasuryToken(text: string, budget: number): string {
+/** The same trim for any text, as releases up to 0.61.0 did it for a state treasury text too. */
+function trimWhateverText(text: string, budget: number): string {
   const fits = (value: string) => value.length <= budget;
   if (fits(text)) return text;
   let trimmed = text;
@@ -345,13 +328,14 @@ export function renderCamtDescriptionLegacyCut(description: string | undefined, 
 }
 
 /**
- * What releases up to 0.61.0 stored for a state treasury text that does not
- * fit: cut with its RKID token. Kept only to recognise those rows, LHV MCP
- * rows included. Undefined for any other text.
+ * What earlier versions stored for a state treasury text that does not fit
+ * (earlierStateTreasuryTrims). Kept only to recognise those rows, LHV MCP rows
+ * included. Empty for any other text.
  */
-export function renderCamtDescriptionWithTreasuryToken(description: string | undefined, entry: CamtRenderEntry): string | undefined {
-  if (withoutStateTreasuryToken(markerSafeDescription(description)) === undefined) return undefined;
-  return renderCamtDescriptionWithCut(description, entry, {}, trimKeepingTreasuryToken).description;
+export function renderEarlierStateTreasuryDescriptions(description: string | undefined, entry: CamtRenderEntry): string[] {
+  if (withoutStateTreasuryToken(markerSafeDescription(description)) === undefined) return [];
+  return earlierStateTreasuryTrims(trimWhateverText)
+    .flatMap((trim) => renderCamtDescriptionWithCut(description, entry, {}, trim).description ?? []);
 }
 
 function renderCamtDescriptionWithCut(
@@ -385,10 +369,9 @@ function renderCamtDescriptionWithCut(
   const forms = camtMarkerForms(entry, reference);
   const fullTextFits = (form: CamtMarkerForm, ext: CamtMarkerExtension, instructionId?: string) =>
     camtMarkerFormLength(form, entry, instructionId, ext) + (cleanDescription ? cleanDescription.length + 1 : 0) <= TRANSACTION_DESCRIPTION_MAX_LENGTH;
-  // The treasury's IBAN proves who paid, so it is not left out when dropping the RKID token alone makes room.
-  const withoutToken = withoutStateTreasuryToken(cleanDescription);
-  const mayOmitIban = options.omitCounterpartyIban && !(withoutToken !== undefined && forms.complete.some((form) =>
-    camtMarkerFormLength(form, entry, undefined, withoutTime) + withoutToken.length + 1 <= TRANSACTION_DESCRIPTION_MAX_LENGTH));
+  // The treasury's IBAN proves who paid, so it is not left out when the number and the date fit beside it.
+  const mayOmitIban = options.omitCounterpartyIban && !(cleanDescription && forms.complete.some((form) =>
+    completeStateTreasuryText(cleanDescription, TRANSACTION_DESCRIPTION_MAX_LENGTH - camtMarkerFormLength(form, entry, undefined, withoutTime) - 1) !== undefined));
   for (const ext of extensions) {
     const fullTextForm = forms.complete.find((form) => fullTextFits(form, ext)) ??
       (mayOmitIban ? forms.ibanOmitted.find((form) => fullTextFits(form, ext)) : undefined);
@@ -704,8 +687,9 @@ function storedTextIsRenderedDescription(stored: string | null | undefined, clea
   if (text === cleanDescription) return true;
   const budget = TRANSACTION_DESCRIPTION_MAX_LENGTH - marker.length - 1;
   if (budget <= 0 || cleanDescription.length <= budget) return false;
-  // Today's trim, the one that kept the RKID token (#9) or the plain cut of earlier releases, nothing broader.
-  return [trimCamtDescriptionToBudget(cleanDescription, budget), trimKeepingTreasuryToken(cleanDescription, budget), hardCutCamtDescription(cleanDescription, budget)]
+  // Today's trim, an earlier one of a state treasury text or the plain cut of releases before #9, nothing broader.
+  const earlier = withoutStateTreasuryToken(cleanDescription) === undefined ? [] : earlierStateTreasuryTrims(trimWhateverText);
+  return [trimCamtDescriptionToBudget, ...earlier, hardCutCamtDescription].map((trim) => trim(cleanDescription, budget))
     .some(rendered => rendered.length > 0 && text === rendered);
 }
 
@@ -718,8 +702,8 @@ function computeMarkerSignatures(entry: ParsedCamtEntry): ReadonlySet<string> {
     extractCamtDescriptionMetadata(buildCamtDescriptionWithMetadata(entry.description, entry)).entry_sig,
     // What a release before #9 stored for a text that does not fit.
     extractCamtDescriptionMetadata(renderCamtDescriptionLegacyCut(entry.description, entry)).entry_sig,
-    // What a release up to 0.61.0 stored for a state treasury text that does not fit.
-    extractCamtDescriptionMetadata(renderCamtDescriptionWithTreasuryToken(entry.description, entry)).entry_sig,
+    // What earlier versions stored for a state treasury text that does not fit.
+    ...renderEarlierStateTreasuryDescriptions(entry.description, entry).map((description) => extractCamtDescriptionMetadata(description).entry_sig),
     // What a release before #64 stored for this entry, with and without `instr=`.
     extractCamtDescriptionMetadata(buildCamtDescriptionWithMetadataV1(entry.description, entry)).entry_sig,
     extractCamtDescriptionMetadata(renderCamtDescriptionV1(entry.description, entry)).entry_sig,
@@ -930,8 +914,8 @@ function computeExistingDuplicateKeys(entry: ParsedCamtEntry, selectedDimensionI
  * One exact key per rendering this entry could have been stored as,
  * independent of today's ownership evidence: the current rendering, the V1
  * rendering (a release before #64), the full-text `x=i` rendering, whose
- * row reads back without an IBAN, a state treasury text cut with its RKID
- * token (releases up to 0.61.0), and the plain cut of a release before #9.
+ * row reads back without an IBAN, the earlier cuts of a state treasury text,
+ * and the plain cut of a release before #9.
  */
 function currentExistingDuplicateKeys(entry: ParsedCamtEntry, bankReferenceKey: string): Array<{ key: string; lossy: boolean }> {
   const cleanDescription = markerSafeDescription(entry.description);
@@ -940,12 +924,11 @@ function currentExistingDuplicateKeys(entry: ParsedCamtEntry, bankReferenceKey: 
   // V1 and the pre-#9 cut predate `src=`/`t=`/`l=`: no LHV row was stored so,
   // and a CAMT entry's pre-extension renderings come from its alias identity.
   const extended = hasMarkerExtension(camtMarkerExtension(entry));
-  const withTreasuryToken = current.held ? undefined : renderCamtDescriptionWithTreasuryToken(entry.description, entry);
   const renderings = [
     ...(current.held ? [] : [{ description: current.description, ibanOmitted: false }]),
     ...(extended ? [] : [{ description: buildCamtDescriptionWithMetadataV1(entry.description, entry), ibanOmitted: false }]),
     ...(ibanOmitted !== undefined ? [{ description: ibanOmitted, ibanOmitted: true }] : []),
-    ...(withTreasuryToken !== undefined ? [{ description: withTreasuryToken, ibanOmitted: false }] : []),
+    ...renderEarlierStateTreasuryDescriptions(entry.description, entry).map((description) => ({ description, ibanOmitted: false })),
     // A release before #9 cut a text that does not fit from the start.
     ...(current.held || extended ? [] : [{ description: renderCamtDescriptionLegacyCut(entry.description, entry), ibanOmitted: false }]),
   ];

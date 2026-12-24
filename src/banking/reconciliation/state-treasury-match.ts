@@ -2,6 +2,9 @@ import type { PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.
 import { storedBankAccountNo, stripCamtDescriptionMetadata } from "../../camt/duplicate-identity.js";
 import { isInvalidatedPurchaseInvoice } from "../../purchase-invoice-status.js";
 import { journalReferenceKey, journalReferenceStrength, textCarriesStrongReference } from "../../journal-reference-scan.js";
+import {
+  afterShortenedName, COMPLETE_DATE_SOURCE, foldText as fold, OTHER_NUMBER_WORD, REFUND, STATE_FEE, textWords as words,
+} from "../../camt/state-treasury-text.js";
 import { normalizeIban } from "../../resolution/bank-account-resolution.js";
 import { STATE_TREASURY_IBANS } from "../state-treasury.js";
 import {
@@ -21,20 +24,15 @@ export type StateTreasuryReading =
   /** `blocks`: the text contradicts an automatic match by any rule; otherwise it only proves nothing itself. */
   | { kind: "hold"; blocks: boolean; reason: string };
 
-const fold = (text: string) => text.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
-const STATE_FEE = /riigiloiv|kandeavaldus/u;
-const REFUND = /tagast|tagasimakse|tagasikan|topelt|kreedit/u;
-/** Beside one of these words an unlabelled number is a contract, order or reference number. */
-const OTHER_NUMBER_WORD = /^(?:leping|tellimu|hange|hanke|viite)/u;
 /** An invoice label that ends right before the number. */
 const INVOICE_LABEL = /(?<![\p{L}\d])(?:arve|invoice|inv|arv)(?:[\s.]*(?:nr|no|number))?[\s.:#]*$/u;
 
 // The treasury's own payment text: "RKID:<20 digits> <paying body> <invoice number> <invoice date>", where the
-// number's separators have become spaces ("2026_15" → "2026 15"). The import may have dropped the digits, or the token.
+// number's separators have become spaces ("2026_15" → "2026 15"). The import may have dropped the digits, the token, or the end
+// of the body's name ("RKID NÄID.. 2026 15 02.03.2026").
 const RKID_START = /^\s*rkid\b/u;
 const RKID_TOKEN = /^\s*rkid(?::\s*\d{20}(?!\d))?(?=\s)/u;
-const COMPLETE_DATE = /(?<![\p{L}\d.])(?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.(?:19|20)\d{2}(?![\p{L}\d])/gu;
-const words = (text: string) => fold(text).split(/[^\p{L}\d]+/u).filter(word => word !== "");
+const COMPLETE_DATE = new RegExp(COMPLETE_DATE_SOURCE, "gu");
 /** From this length a stored description may have been cut (the API keeps 150 characters; a space at the cut is trimmed). */
 const CUT_LENGTH = 149;
 
@@ -44,7 +42,9 @@ type TextWord = { word: string; start: number; end: number; date: boolean };
 function readText(tx: Transaction) {
   const visible = stripCamtDescriptionMetadata(tx.description ?? undefined) ?? "";
   const plain = fold(visible);
-  const body = plain.replace(RKID_TOKEN, "");
+  // Nothing before the mark of a shortened name counts as text: "MA.. 15" is not MA-15.
+  const shortened = afterShortenedName(plain);
+  const body = shortened ?? plain.replace(RKID_TOKEN, "");
   const dates = [...body.matchAll(COMPLETE_DATE)].map(match => ({ word: match[0], start: match.index, end: match.index + match[0].length, date: true }));
   const inDate = (start: number) => dates.some(date => start >= date.start && start < date.end);
   const textWords: TextWord[] = [
@@ -52,7 +52,7 @@ function readText(tx: Transaction) {
     ...[...body.matchAll(/[\p{L}\d]+/gu)].filter(match => !inDate(match.index))
       .map(match => ({ word: match[0], start: match.index, end: match.index + match[0].length, date: false })),
   ].sort((a, b) => a.start - b.start);
-  return { visible, plain, body, words: textWords, dates: dates.map(date => date.word), rkid: RKID_START.test(plain) };
+  return { visible, plain, body, words: textWords, dates: dates.map(date => date.word), rkid: RKID_START.test(plain), shortened };
 }
 type PaymentText = ReturnType<typeof readText>;
 
@@ -79,6 +79,12 @@ function wholeNumberAt(read: PaymentText, number: string): [number, number] | un
     }
   }
   return undefined;
+}
+
+/** As above, or by its digits alone when the name was shortened: the letters before them ("MA-15") may have gone with it. */
+function mayNameNumber(read: PaymentText, number: string): boolean {
+  return wholeNumberAt(read, number) !== undefined
+    || (typeof read.shortened === "string" && wholeNumberAt(read, words(number).join("").replace(/^\p{L}+/u, "")) !== undefined);
 }
 
 /** The number is written as the invoice has it and is not glued to more text ("KO-1024", "1024-A"). */
@@ -115,9 +121,9 @@ export function readStateTreasuryPayment(
   const read = readText(tx);
   if (STATE_FEE.test(read.plain)) return hold("the payment text names a state fee (riigilõiv), not an invoice; book it as a state fee");
   if (REFUND.test(read.plain)) return hold("the payment text says it is a refund (tagastamine) or a repeated payment; ask what it returns");
-  // Without a complete date, the treasury's own text and any text at the storage limit may have lost a part of the number.
-  const mayBeCut = read.dates.length === 0 && (read.rkid || (tx.description?.length ?? 0) >= CUT_LENGTH);
-  const cut = "the payment text is cut short before a complete invoice date, so the invoice number may not be complete; read it from the bank statement";
+  // Shortened in another way than the import does it, or without a complete date, the treasury's own text and any text at the storage limit may have lost a part of the number.
+  const mayBeCut = read.shortened === null || (read.dates.length === 0 && (read.rkid || (tx.description?.length ?? 0) >= CUT_LENGTH));
+  const cut = "the payment text is cut short, so the invoice number may not be complete; read it from the bank statement";
 
   const live = <T extends SaleInvoice | PurchaseInvoice>(rows: readonly T[]) => rows.filter(inv => inv.id !== undefined && !isInvalidatedPurchaseInvoice(inv));
   const pool: NamedInvoice[] = [
@@ -126,7 +132,7 @@ export function readStateTreasuryPayment(
   ];
   const label = (hit: NamedInvoice) => invoiceLabel(hit.type, hit.inv.id!, hit.number);
   const list = (hits: NamedInvoice[]) => [...hits].sort((a, b) => a.type.localeCompare(b.type) || a.inv.id! - b.inv.id!).map(label).join(", ");
-  const hits = pool.filter(candidate => wholeNumberAt(read, candidate.number) !== undefined);
+  const hits = pool.filter(candidate => mayNameNumber(read, candidate.number));
   if (hits.length > 1) return hold(`the payment text fits several invoices: ${list(hits)}; ask which one it settles`);
   if (hits.length === 0) {
     if (mayBeCut) return hold(cut, false);
@@ -138,8 +144,8 @@ export function readStateTreasuryPayment(
   const hit = hits[0]!;
   const { type, inv, number } = hit;
   if (mayBeCut) return hold(`${cut} (it may be ${label(hit)})`);
-  const at = wholeNumberAt(read, number)!;
-  if (!isWrittenWhole(read, at, number)) return hold(`the payment text may name ${label(hit)}, but the number is written differently; check it`);
+  const at = wholeNumberAt(read, number);
+  if (!at || !isWrittenWhole(read, at, number)) return hold(`the payment text may name ${label(hit)}, but the number is written differently; check it`);
 
   const labelled = INVOICE_LABEL.test(read.body.slice(0, read.words[at[0]]!.start));
   if (!labelled && read.words.some(word => OTHER_NUMBER_WORD.test(word.word))) {
@@ -183,7 +189,7 @@ export function readStateTreasuryPayment(
     if (!!reference && other.ref_number?.trim() === reference) return true;
     // Broader than the match itself: any payment that may mean this invoice.
     const text = readText(other);
-    return wholeNumberAt(text, number) !== undefined || occurrences(text, number).length > 0;
+    return mayNameNumber(text, number) || occurrences(text, number).length > 0;
   });
   if (rivals.length > 0) {
     return hold(`transactions ${[tx, ...rivals].map(row => row.id).sort((a, b) => (a ?? 0) - (b ?? 0)).join(", ")} name ${label(hit)} for the same amount; decide which payment settles it`);

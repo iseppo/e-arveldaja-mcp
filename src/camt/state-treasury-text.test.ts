@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { GOLDEN_CASES } from "../__fixtures__/camt-marker-golden.js";
 import {
   buildDuplicateLookup, extractCamtDescriptionMetadata, findDuplicateTransactionIds, isTrustedCamtDescriptionMetadata,
-  renderCamtDescriptionDetailed, renderCamtDescriptionIbanOmitted, renderCamtDescriptionLegacyCut, renderCamtDescriptionWithTreasuryToken,
+  renderCamtDescriptionDetailed, renderCamtDescriptionIbanOmitted, renderCamtDescriptionLegacyCut, renderEarlierStateTreasuryDescriptions,
   stripCamtDescriptionMetadata, trimCamtDescriptionToBudget,
 } from "./duplicate-identity.js";
 import { findCrossSourceMatches } from "./day-reconciliation.js";
@@ -62,28 +62,62 @@ describe("a state treasury text that does not fit gives up its RKID digits first
     }
   });
 
-  it("still cuts what is too long without the token", () => {
+  it("then shortens the body's name, never the number and the date", () => {
     expect(trimCamtDescriptionToBudget(TOKEN + REST, REST.length + 5)).toBe(`RKID ${REST}`);
-    expect(trimCamtDescriptionToBudget(TOKEN + REST, REST.length + 4)).toBe(REST);
-    expect(trimCamtDescriptionToBudget(TOKEN + REST, 25)).toBe(REST.slice(0, 25).trimEnd());
+    expect(trimCamtDescriptionToBudget(TOKEN + REST, REST.length + 4)).toBe("RKID NÄIDIS- JA DIGI.. 2026 15 02.03.2026");
+    expect(trimCamtDescriptionToBudget(TOKEN + REST, 30)).toBe("RKID NÄID.. 2026 15 02.03.2026");
+    // A space at the cut goes too.
+    expect(trimCamtDescriptionToBudget(TOKEN + REST, 34)).toBe("RKID NÄIDIS-.. 2026 15 02.03.2026");
+    expect(trimCamtDescriptionToBudget(TOKEN + REST, 26)).toBe("RKID .. 2026 15 02.03.2026");
+    // Everything from the first word with a digit is kept, not only the last number.
+    expect(trimCamtDescriptionToBudget(`${TOKEN}NÄIDISMIN KO-10 osa 24/2 02.03.2026`, 34)).toBe("RKID N.. KO-10 osa 24/2 02.03.2026");
+  });
+
+  it.each([
+    ["the number and the date do not fit", REST, 25],
+    ["the text does not end with the date", `${REST} lisa`, 38],
+    ["the date is not complete", "NÄIDIS- JA DIGIMIN 2026 15 02.03.20", 30],
+    ["the date does not exist", "NÄIDIS- JA DIGIMIN 2026 15 02.13.2026", 30],
+    ["the text has no name", "2026 15 AB 2026 16 02.03.2026", 28],
+    ["the name says the number is no invoice number", "NÄIDISMINISTEERIUM LEPING 15 02.03.2026", 30],
+    ["the name says it is a refund", "NÄIDISMINISTEERIUM TAGASTUS 15 02.03.2026", 30],
+    ["the name says it is a state fee", "NÄIDISMINISTEERIUM RIIGILÕIV 15 02.03.2026", 30],
+  ])("cuts from the end as before when %s", (_name, rest, budget) => {
+    expect(trimCamtDescriptionToBudget(TOKEN + rest, budget)).toBe(rest.slice(0, budget).trimEnd());
+  });
+
+  it("drops trailing text parts before it cuts", () => {
     expect(trimCamtDescriptionToBudget(`${TOKEN}${REST} | lisa`, 40)).toBe(REST);
   });
+});
+
+const EARLIER = ["cut with its token (0.61.0)", "stored without the token", "stored with RKID, else without it", "stored with a shortened name"];
+
+it("lists every earlier form of a state treasury text", () => {
+  const texts = (e: ParsedCamtEntry) => renderEarlierStateTreasuryDescriptions(e.description, e).map(text);
+  expect(texts(lhv())).toEqual([`${TOKEN}NÄID`, "NÄIDIS- JA DIGIMIN 2026 15 02.", "NÄIDIS- JA DIGIMIN 2026 15 02.", "RKID NÄID.. 2026 15 02.03.2026"]);
+  expect(texts(entry()).slice(1, 3)).toEqual([REST, `RKID ${REST}`]);
+  expect(texts(lhv({ description: REST }))).toEqual([]);
 });
 
 describe.each([
   ["CAMT", entry()],
   ["CAMT with several text parts", entry({ description: `${TOKEN}NÄIDISMIN 2026 15 | 02.03.2026 | selgitus` })],
+  ["CAMT with a long name", entry({ description: `${TOKEN}NÄIDIS- JA KOMMUNIKATSIOONIMINISTEERIUM 2026 15 02.03.2026` })],
   ["LHV MCP", lhv()],
+  ["LHV MCP with a short name", lhv({ description: `${TOKEN}NÄIDISAMET 1024 02.03.2026` })],
+  ["LHV MCP that says it is a refund", lhv({ description: `${TOKEN}NÄIDISMINISTEERIUM TAGASTUS 15 02.03.2026` })],
 ] as const)("re-import of a state treasury row: %s", (_name, e) => {
   const forms = {
     "stored now": renderCamtDescriptionDetailed(e.description, e).description,
-    "stored by the last release, cut with the token": renderCamtDescriptionWithTreasuryToken(e.description, e),
+    ...Object.fromEntries(renderEarlierStateTreasuryDescriptions(e.description, e).map((description, index) => [EARLIER[index]!, description])),
     ...(e.source === "lhv" ? {} : {
       "stored before the text trim": renderCamtDescriptionLegacyCut(e.description, e),
       "stored whole by the last release, without the IBAN": renderCamtDescriptionIbanOmitted(e.description, e),
     }),
   };
-  it.each(Object.entries(forms))("recognises the row %s", async (_form, description) => {
+  // A long text never fitted whole, even without the IBAN.
+  it.each(Object.entries(forms).filter(([, description]) => description !== undefined))("recognises the row %s", async (_form, description) => {
     const direct = stored(e, description, { bank_ref_number: e.bank_reference!,
       // An `x=i` row is stored without the IBAN.
       bank_account_no: extractCamtDescriptionMetadata(description).iban_omitted ? null : e.counterparty_iban! });
@@ -112,9 +146,26 @@ describe("a state treasury row of the other source", () => {
   // No counterparty: only the text can tell.
   const nameless = { counterparty_name: undefined, counterparty_iban: undefined };
 
-  it.each([[entry(), lhv()], [lhv(), entry()]] as const)("is never created again", (first, second) => {
-    const row = stored(first, renderCamtDescriptionDetailed(first.description, first).description);
-    expect(outcome([second], [row])).toEqual(["possible_duplicate"]);
+  it.each([[entry(), lhv()], [lhv(), entry()], [entry(nameless), lhv(nameless)], [lhv(nameless), entry(nameless)]] as const)("is never created again, in whatever form it is stored", (first, second) => {
+    for (const description of [renderCamtDescriptionDetailed(first.description, first).description, ...renderEarlierStateTreasuryDescriptions(first.description, first)]) {
+      expect(outcome([second], [stored(first, description)])).toEqual([text(description) === TOKEN + REST ? "match" : "possible_duplicate"]);
+    }
+  });
+
+  it("agrees by its text with a shortened name, but not with another name or number", () => {
+    const agreed = (description: string) => {
+      const second = entry({ ...nameless, description });
+      const row = stored(lhv(nameless), renderCamtDescriptionDetailed(TOKEN + REST, lhv(nameless)).description);
+      return findCrossSourceMatches({ entries: [second], ledger: [row], dimension: DIM, consumed: new Set(), closingDate: "2026-12-31" }).ambiguous.get(second)?.identity_agreed ?? false;
+    };
+    expect([TOKEN + REST, `${TOKEN}TEINE AMET 2026 15 02.03.2026`, `${TOKEN}NÄIDIS- JA DIGIMIN 2026 16 02.03.2026`].map(agreed)).toEqual([true, false, false]);
+  });
+
+  it("never proves a payment whose whole text looks like another one's shortened text", () => {
+    const shortened = "RKID NÄID.. 2026 15 02.03.2026";
+    const row = { ...stored(entry(nameless), shortened), description: `${shortened}\n[source_direction=CRDT]` };
+    const plain = lhv({ ...nameless, description: shortened, bank_reference: "0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0E" });
+    expect(outcome([lhv(nameless), plain], [row])).not.toContain("match");
   });
 
   it.each([REST, `RKID ${REST}`])("agrees by its text without the token, and never proves a payment whose own text lacks it (%s)", (shortened) => {
@@ -145,15 +196,20 @@ describe("an imported state treasury receipt is matched only by its whole invoic
   };
 
   it.each([
-    ["lhv", "TERVISEAMET ARVE 1024 2 02.03.2026"], ["lhv", "KAITSEMINISTEERIUM ARVE 1024 2 02.03.2026"], ["lhv", "NÄIDIS- JA TEADUSMINIST ARVE 1024 2 02.03.2026"],
-    ["camt", "NÄIDIS- JA KOMMUNIKATSIOONIMINISTEERIUM ARVE 1024 2 02.03.2026"], ["camt", "NÄIDIS- JA KOMMUNIKATSIOONIMINISTRI AMET ARVE 1024 2 02.03.2026"],
-  ] as const)("%s, cut before the date is complete: %s", async (source, body) => {
-    expect(await matched(source, TOKEN + body)).toMatch(/^state_treasury_review: /);
+    ["lhv", "TERVISEAMET ARVE 1024 2 02.03.2026"], ["lhv", "KAITSEMINISTEERIUM ARVE 1024 2 02.03.2026"], ["lhv", "NÄIDIS- JA TEADUSMINIST 1024 2 02.03.2026"],
+    ["lhv", "AMET ARVE 1024 2 02.03.2026"], ["lhv", "NÄIDISMIN 1024 2 02.03.2026"],
+    ["camt", "NÄIDIS- JA KOMMUNIKATSIOONIMINISTEERIUM ARVE 1024 2 02.03.2026"], ["camt", "NÄIDIS- JA KOMMUNIKATSIOONIMINISTRI AMET 1024 2 02.03.2026"],
+    ["camt", "TERVISEAMET ARVE 1024 2 02.03.2026"], ["camt", "NÄIDISMIN 1024 2 02.03.2026"],
+  ] as const)("%s, confirms the longer number, the name shortened or not: %s", async (source, body) => {
+    expect(await matched(source, TOKEN + body)).toBe(502);
+    expect(await matched(source, TOKEN + body.replace("1024 2", "1024"))).toBe(501);
   });
 
-  it("confirms the longer number when the whole text is kept", async () => {
-    expect(await matched("camt", `${TOKEN}TERVISEAMET ARVE 1024 2 02.03.2026`)).toBe(502);
-    expect(await matched("camt", `${TOKEN}NÄIDISMIN 1024 2 02.03.2026`)).toBe(502);
-    expect(await matched("lhv", `${TOKEN}AMET ARVE 1024 2 02.03.2026`)).toBe(502);
+  it.each([
+    ["lhv", "NÄIDISMINISTEERIUM LEPING 1024 2 02.03.2026"], ["lhv", "NÄIDISMINISTEERIUM TAGASTUS 1024 02.03.2026"],
+    ["lhv", "NÄIDISMINISTEERIUM ARVED 1024 2, 1025, 1026 02.03.2026"], ["lhv", "NÄIDISMINISTEERIUM ARVE 1024 02.03.2026 lisa ja muud"],
+    ["camt", "NÄIDIS- JA KOMMUNIKATSIOONIMINISTEERIUM ARVE 1024 2 02.03.2026 lisa"],
+  ] as const)("%s, holds a text whose number and date cannot both be kept: %s", async (source, body) => {
+    expect(await matched(source, TOKEN + body)).toMatch(/^state_treasury_review: /);
   });
 });

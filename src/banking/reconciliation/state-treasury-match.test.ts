@@ -270,3 +270,35 @@ describe("a state treasury payment kept in review", () => {
     expect(project([plain], [sale({ bank_ref_number: "77" })]).confirms).toEqual([expect.objectContaining({ autoConfirmRule: "ref_number_exact" })]);
   });
 });
+
+describe("a state treasury text whose name the import shortened", () => {
+  const shortened = (description: string) => row({ description });
+  const both = [sale({ number: "1024" }), sale({ id: 502, number: "1024/2" })];
+
+  it("is complete evidence: the whole number and the date follow the mark", () => {
+    expect(project([shortened("RKID NÄID.. 2026 15 02.03.2026")], [sale()]).confirms).toEqual([expect.objectContaining({ invoiceId: 501 })]);
+    expect(project([shortened("RKID .. 1024 2 02.03.2026")], both).confirms).toEqual([expect.objectContaining({ invoiceId: 502 })]);
+    expect(project([shortened("RKID NÄIDIS- JA.. 1024 02.03.2026")], both).confirms).toEqual([expect.objectContaining({ invoiceId: 501 })]);
+  });
+
+  it.each([
+    ["no RKID", "NÄID.. 1024 02.03.2026"], ["the mark inside the number", "RKID NÄIDISMIN 10.. 1024 02.03.2026"],
+    ["the mark after the number", "RKID NÄIDISMIN 1024.. 02.03.2026"], ["another mark", "RKID NÄID... 1024 02.03.2026"], ["an ellipsis", "RKID NÄID\u2026 1024 02.03.2026"],
+    ["no space after the mark", "RKID NÄID..1024 02.03.2026"], ["text after the date", "RKID NÄID.. 1024 02.03.2026 lisa"], ["a word before the number", "RKID NÄID.. osa 1024 02.03.2026"],
+    ["no complete date", "RKID NÄID.. 1024 02.03.20"], ["two marks", "RKID NÄID.. .. 1024 02.03.2026"],
+  ])("holds any other form: %s", (_name, description) => {
+    expectHeld(project([shortened(description)], [sale({ number: "1024" })]), /./);
+  });
+
+  it("holds a number whose first letters may have gone with the name", () => {
+    const [plain, lettered] = [sale({ number: "15" }), sale({ id: 502, number: "MA-15" })];
+    const text = shortened("RKID MA.. 15 02.03.2026");
+    expect(project([text], [plain]).confirms).toEqual([expect.objectContaining({ invoiceId: 501 })]);
+    expectHeld(project([text], [plain, lettered]), /fits several invoices/);
+    expectHeld(project([text], [lettered]), /written differently/);
+    // The other payment may mean the same invoice.
+    const whole = shortened("RKID NÄIDISMIN MA-15 02.03.2026");
+    expect(project([whole], [lettered]).confirms).toEqual([expect.objectContaining({ invoiceId: 502 })]);
+    expect(project([whole, { ...text, id: 2 }], [lettered]).confirms).toEqual([]);
+  });
+});
