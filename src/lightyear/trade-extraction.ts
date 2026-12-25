@@ -85,7 +85,16 @@ export type PoolTradeValuation =
     snapshot_digest: string;
   };
 
+/** The fee part of a USD purchase, as its journal splits the purchase at the ECB rate. */
+export function buyFeeCents(pool: Pick<TradePool, "fee_usd_cents" | "gross_usd_cents">, total: number): number {
+  const numerator = BigInt(pool.fee_usd_cents) * BigInt(total), denominator = BigInt(pool.gross_usd_cents);
+  return Number((2n * numerator + denominator) / (2n * denominator));
+}
+
 export function tradeFeeInEur(trade: {
+  type?: "Buy" | "Sell";
+  eur_amount?: number;
+  pool?: TradePool;
   ccy: string;
   fee_eur: number;
   fx_rate: number | null;
@@ -102,6 +111,7 @@ export function tradeFeeInEur(trade: {
     rate < MIN_FX_RATE ||
     (orientation !== "eur_per_foreign" && orientation !== "foreign_per_eur")
   ) return null;
+  if (trade.type === "Buy" && trade.pool && trade.eur_amount) return buyFeeCents(trade.pool, Math.round(trade.eur_amount * 100)) / 100;
   const convertedFee = convertForeignToEur(trade.fee_eur, rate, orientation);
   return Number.isFinite(convertedFee) ? roundMoney(convertedFee) : null;
 }

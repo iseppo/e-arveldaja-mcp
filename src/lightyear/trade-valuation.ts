@@ -26,6 +26,7 @@ import {
   type FxReviewReason,
 } from "./fx.js";
 import {
+  buyFeeCents,
   fxReviewWarning,
   quantityToSafeMicrounits,
   type InvestmentTrade,
@@ -155,7 +156,7 @@ export function withEcbValues(extraction: TradeExtractionResult, rates: FrozenFx
 
 /** The parts of a purchase valued at ECB; null when the investment rounds to ≤ 0. */
 function buyInvestmentCents(trade: InvestmentTrade, total: number): { fee: number; investment: number } | null {
-  const fee = divideHalfUp(BigInt(trade.pool!.fee_usd_cents) * BigInt(total), BigInt(trade.pool!.gross_usd_cents));
+  const fee = buyFeeCents(trade.pool!, total);
   return total - fee <= 0 ? null : { fee, investment: total - fee };
 }
 

@@ -974,7 +974,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     ...(params.ledger ? { cost_basis: params.ledger.finish() } : {}),
     accounts: { investment: investment_account, broker: broker_account, gain: gainAccount, loss: lossAccount, fee: feeAccount },
     totalTrades: trades.length,
-    newEntries: newTrades.length,
+    newEntries: commands.filter(command => command.postings.length > 0).length,
     ...(gainsMethodMissing ? { gainsMethodMissing } : {}),
   };
 }
