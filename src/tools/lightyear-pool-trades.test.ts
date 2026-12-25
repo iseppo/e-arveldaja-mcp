@@ -181,7 +181,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
           save(rows);
         };
         const interrupted = await env.book(method);
-        expect(interrupted.exec.payload.error).toBeDefined();
+        expect((interrupted.exec.payload as { error?: string }).error).toBeDefined();
         expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
         expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
         env.store.upsert = save;
@@ -1340,7 +1340,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     } else if (mode === "read error") env.api.journals.listAll.mockRejectedValueOnce(new Error("list failed"));
     else env.api.journals.listAll.mockResolvedValueOnce([]);
     // What an execution does before it books anything.
-    await loadPendingDuplicateJournals(env.api, [listed], [{ reference: "OR-TESTFCS", date: "2026-04-10" }], env.store, { key: OPENING.pool_key });
+    await loadPendingDuplicateJournals(env.api as never, [listed], [{ reference: "OR-TESTFCS", date: "2026-04-10" }], env.store, { key: OPENING.pool_key });
     expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
     env.ledger.set(9002, { ...original, id: 9002 });
     original.document_number = "renamed";

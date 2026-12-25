@@ -7,7 +7,7 @@ import { readFileCapped } from "../bounded-read.js";
 import { resetAccountingRulesCache } from "../accounting-rules.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "../__fixtures__/lightyear-pool-harness.js";
-import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { twinConversion, twinDeposit, twinOrder, twinPages, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { useMovementKeys } from "../__fixtures__/lightyear-names.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 

@@ -4,6 +4,7 @@ import { readFileCapped } from "../bounded-read.js";
 import {
   book, conserved, dayAfter, dayBefore, deposit, events, files, forgetBooks, held, input, journals, MARCH_FIRST, MARCH_LAST, keyOf, named, open, openings, OTHER_ID, rateOf, records, revalue, same, start, times, TODAY, tool, usdOn,
   type Books, type Method, type Part, type Source,
+  sharedKeys,
 } from "../__fixtures__/lightyear-books.js";
 import { usdAfter, valued } from "../__fixtures__/lightyear-ledger-model.js";
 import { history, movement, sameSecondOrders, type Row } from "../__fixtures__/lightyear-moves.js";
@@ -44,7 +45,7 @@ it(`an entry made by hand holds its rows until the owner has answered, over ${se
   const rows = history(seed), source = sourceOf(seed), part: Part = { source, from: MARCH_FIRST, through: MARCH_LAST, withoutLots: true }, before = { usd: OPENING, eur: OPENING * 0.9 };
   if (!usable(rows, source)) return undefined;
   const begin = (journals: Journal[] = []) => start(methodOf(seed), OPENING, journals), base = await book(rows, part, BOTH, begin()), booked = rows.filter(row => times(base, row) > 0);
-  const { steps } = valued(booked, before, rateOf), from = seed % (booked.length || 1), chosen = booked.slice(from, from + 1 + seed % 3), whole = chosen.reduce((sum, row) => sum + steps.get(row.id)!.broker, 0),
+  const { steps } = valued(booked, before, rateOf), from = seed % (booked.length || 1), chosen = booked.slice(from, from + 1 + seed % 3),
     // Without a number, with a number of the owner, with the broker's reference, and with the key that these tools write.
     kind = Math.floor(seed / 4) % 4, isKeyed = kind === 3, covered = isKeyed ? chosen.slice(0, 1) : chosen, broker = covered.reduce((sum, row) => sum + steps.get(row.id)!.broker, 0);
   if (!broker) return undefined;
@@ -81,7 +82,7 @@ it(`a reading that starts while USD is held never starts the pool at zero, over 
   const after = await book(rows, part, BOTH, begin, { first: [deposit("2026-03-01T08:00:00Z")] }), found = lost(after, rows), opening = openings(after).at(-1);
   if (after.unopened) found.push(`${source}: the owner cannot open with the USD that is there`);
   if (opening && opening.usd_cents !== usdOn(rows, begin, opening.as_of)) found.push(`${source}: starts at USD ${opening.usd_cents}`);
-  if (!rows.every(row => row.kind === "fund" || times(after, row))) found.push("not everything is booked after the owner's answer");
+  if (!sharedKeys(rows).length && !rows.every(row => row.kind === "fund" || times(after, row))) found.push("not everything is booked after the owner's answer");
   else if (opening) found.push(...conserved(after, rows, { usd: opening.usd_cents, eur: opening.eur_cents }));
   return { rows, found };
 }), 1_800_000);

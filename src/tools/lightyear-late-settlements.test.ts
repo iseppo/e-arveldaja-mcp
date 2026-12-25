@@ -7,7 +7,6 @@ import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { resetAccountingRulesCache, saveLightyearBookingFrequency } from "../accounting-rules.js";
-import { parseActivity } from "../lightyear/mcp-activity.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
 import { useMovementKeys } from "../__fixtures__/lightyear-names.js";
 import type { Journal } from "../types/api.js";

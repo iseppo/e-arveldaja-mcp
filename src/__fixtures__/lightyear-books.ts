@@ -226,6 +226,8 @@ export const same = (one: Books, other: Books) => JSON.stringify(content(one)) =
 export const OTHER_ID = "acct-other";
 /** What the tools call the row, whichever source it comes from. */
 export const keyOf = (row: Row): string => parseAccountStatement(lightyearStatementCsv(twinRows([row.twin])))[0]!.reference;
+/** Movements to book that share their key with another one, such as two conversions of one second. */
+export const sharedKeys = (rows: readonly Row[]) => rows.filter(row => row.kind !== "fund" && rows.some(other => other.id !== row.id && keyOf(other) === keyOf(row)));
 /** Its key, and the broker's reference that earlier versions wrote. */
 export const refsOf = (row: Row) => [keyOf(row), row.ref];
 /** How often a row is in the books, from either source: by its own entry or its pool event. */

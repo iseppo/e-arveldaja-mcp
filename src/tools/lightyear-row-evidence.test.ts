@@ -24,16 +24,13 @@ afterEach(forgetBooks);
 
 const BOTH = ["distributions", "trades"] as const;
 const rowsOf = (specs: ReadonlyArray<Omit<Spec, "id">>, first = 1): Row[] => specs.map((spec, index) => movement({ ...spec, id: index + first }));
-const MARCH: Part = { source: "csv", from: "2026-03-01", through: "2026-03-31" }, APRIL: Part = { source: "csv", from: "2026-04-01", through: "2026-04-30" };
+const MARCH: Part = { source: "csv", from: "2026-03-01", through: "2026-03-31" };
 const text = (value: unknown) => JSON.stringify(value);
 /** An entry made by hand: the broker account against the investment account. */
 const entry = (id: number, effective_date: string, eur: number, more: Partial<Journal> = {}): Journal => ({ id, document_number: "KD-7", title: "Ost", operation_type: "ENTRY", effective_date, registered: true, is_deleted: false,
   postings: [{ accounts_id: 1120, type: eur < 0 ? "C" : "D", amount: Math.abs(eur) }, { accounts_id: 1550, type: eur < 0 ? "D" : "C", amount: Math.abs(eur) }], ...more } as Journal);
 
 describe("the starting balance", () => {
-  const rows = rowsOf([{ at: "2026-04-02T09:00:00Z", kind: "in", usd: 10000, fee: 28 }, { at: "2026-04-02T10:00:00Z", kind: "buy", usd: 10000, fee: 100 }]);
-  const first = [deposit("2026-04-01T08:00:00Z")];
-
   const deposits = [deposit("2026-03-05T08:00:00Z")], call = { mode: "opening", as_of: "2026-03-31" };
   it.each([["100 USD held before the file", 100, "review"], ["the balance that the file shows", 0, "ready"]] as const)("an opening never leaves out the balance that the owner gave: %s", async (_, usd, outcome) => {
     const env = tool("revaluation", start("fifo", null)), given = { ...call, ...input(MARCH, [], deposits), expected_usd_holding: usd }, { payload } = await env.run({ ...given, dry_run: true });

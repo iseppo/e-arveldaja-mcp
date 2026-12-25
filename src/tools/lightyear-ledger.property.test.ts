@@ -4,6 +4,7 @@ import { readFileCapped } from "../bounded-read.js";
 import {
   book, byHand, conserved, dayAfter, dayBefore, deposit, EMPTY, events, files, forgetBooks, held, journals, MARCH_FIRST, MARCH_LAST, NOISE, OLD_BOOKS, oldBooks, onAccount, open, records, revalue, same, signed, start, sums, times, TODAY,
   withLaterSale, type Books, type Method, type Part,
+  named, sharedKeys,
 } from "../__fixtures__/lightyear-books.js";
 import { usdAfter } from "../__fixtures__/lightyear-ledger-model.js";
 import { over, seeds } from "../__fixtures__/lightyear-seeds.js";
@@ -33,18 +34,13 @@ afterEach(forgetBooks);
 const FORWARD = ["distributions", "trades"] as const, BACK = ["trades", "distributions"] as const;
 const WHOLE = { from: MARCH_FIRST, through: MARCH_LAST }, CSV: Part = { source: "csv", ...WHOLE }, MCP: Part = { source: "mcp", ...WHOLE };
 const day = (row: Row) => row.at.slice(0, 10);
-/** Lightyear MCP has no references, so two equal movements in one second cannot be told apart. The reader refuses them all. */
-const twins = (rows: readonly Row[]) => {
-  const keys = rows.map(({ at, twin: { item } }) => JSON.stringify([at, item.type, item.instrumentId, item.amount]));
-  return new Set(keys).size < keys.length;
-};
 
 /** The invariants that a history breaks. `opening` null: the company has no USD pool yet. */
 async function broken(rows: Row[], split: string, opening: number | null, method: Method): Promise<string[]> {
   const usd = opening ?? 0, before = { usd, eur: usd * 0.9 }, first = opening === null ? { first: [deposit("2026-03-01T08:00:00Z")] } : {}, read = opening === null ? { readFrom: "2020-01-01" } : {};
   const begin = (noise: typeof NOISE = []) => start(method, opening, noise), run = (part: Part, order: typeof FORWARD | typeof BACK, from: Books) => book(rows, { ...(part.source === "mcp" ? read : {}), ...part }, order, from, first);
-  const { payable } = usdAfter(rows, usd), base = await run(CSV, FORWARD, begin()), found = conserved(base, rows, before);
-  if ((base.confirmed ?? 0) + (base.balance ? 1 : 0) > (opening === null ? 1 : 0)) found.push("10 the owner is asked too often");
+  const payable = usdAfter(rows, usd).payable && !sharedKeys(rows).length, base = await run(CSV, FORWARD, begin()), found = conserved(base, rows, before);
+  if ((base.confirmed ?? 0) > (opening === null ? 1 : 0)) found.push("10 the owner is asked too often");
   // All are booked when the account could pay them in order.
   if (payable && rows.some(row => row.kind !== "fund" && times(base, row) === 0)) found.push("1 not booked although payable");
   // Nothing depends on the order of the tools, the source or unrelated journals, and a replay adds nothing.
@@ -52,20 +48,16 @@ async function broken(rows: Row[], split: string, opening: number | null, method
   await check("3 replay", run(CSV, BACK, base));
   await check("3 tool order", run(CSV, BACK, begin()));
   await check("3 unrelated journals", run(CSV, FORWARD, begin(NOISE)));
-  const mcp = twins(rows) ? undefined : await run(MCP, FORWARD, begin());
-  if (mcp) {
-    if (!same(mcp, base)) found.push("3 source");
-    // Somebody booked a day by hand: nothing of that day is booked, and everything not booked is named.
-    const hand = await book(rows, { ...MCP, ...read, withoutLots: true }, FORWARD, start(method, opening, [byHand(split)]), first);
-    if (journals(hand).some(journal => journal.effective_date === split) || events(hand).some(event => new Date(event.ts * 1000).toISOString().slice(0, 10) === split)) found.push("7 booked on a day booked by hand");
-    if (held(hand).usd < 0) found.push("7 USD below zero");
-    // Lightyear shows a movement only once it has settled. What a first reading could not show changes nothing.
-    const early = await inTwoReadings(rows, split, begin(), { ...read }, first);
-    if (payable && !same(early, base)) found.push("4 settled after the first reading");
-  } else {
-    const refused = await run(MCP, FORWARD, begin());
-    if (!/activity_identical_items/.test(refused.text) || journals(refused).length || events(refused).length) found.push("3 equal MCP items are not refused");
-  }
+  await check("3 source", run(MCP, FORWARD, begin()));
+  // Two movements with one name cannot be told apart: neither is booked, and both are named.
+  for (const row of sharedKeys(rows)) if (times(base, row) || !named(base, row)) found.push("3 two movements with one name");
+  // Somebody booked a day by hand: nothing of that day is booked, and everything not booked is named.
+  const hand = await book(rows, { ...MCP, ...read, withoutLots: true }, FORWARD, start(method, opening, [byHand(split)]), first);
+  if (journals(hand).some(journal => journal.effective_date === split) || events(hand).some(event => new Date(event.ts * 1000).toISOString().slice(0, 10) === split)) found.push("7 booked on a day booked by hand");
+  if (held(hand).usd < 0) found.push("7 USD below zero");
+  // Lightyear shows a movement only once it has settled. What a first reading could not show changes nothing.
+  const early = await inTwoReadings(rows, split, begin(), { ...read }, first);
+  if (payable && !same(early, base)) found.push("4 settled after the first reading");
   // A security left out of a run holds what comes after it.
   const skipped = await book(rows, { ...CSV, withoutLots: true, skip: "MSFT" }, FORWARD, begin(), first);
   found.push(...conserved(skipped, rows, before, undefined, { lots: false, skip: true }).map(name => `8 left out: ${name}`));
@@ -76,7 +68,6 @@ async function broken(rows: Row[], split: string, opening: number | null, method
   const kinds = (books: Books) => events(books).map(event => JSON.stringify([event.kind, event.ts, event.usd_cents])).sort();
   const seconds: Books[] = [];
   for (const [name, second] of [["4 split", { source: "csv", from: split, through: MARCH_LAST }], ["4 change of source", { source: "mcp", from: split, through: MARCH_LAST }], ["4 reading too short", { source: "mcp", from: split, through: MARCH_LAST, readFrom: split }]] as const) {
-    if (second.source === "mcp" && twins(rows)) continue;
     let one = await run(part, BACK, begin());
     if (opening !== null || earlier.some(row => row.usd !== 0)) {
       one = await revalue(rows, part, one, until.usd, first.first);
@@ -119,10 +110,9 @@ it(`keeps them in books that 0.64.0 made, over ${seeds.length} random histories`
   const march = [...old.specs.map((spec, index) => movement({ ...spec, id: index + 1 })), ...(more ? [withLaterSale(oldBooks(name)).sale] : [])], april = specs(seed).map(spec => movement({ ...spec, id: spec.id + 100, at: spec.at.replace("2026-03", "2026-04") }));
   if (sameSecondOrders(april)) return undefined;
   const rows = [...march, ...april], found: string[] = [], whole: Part = { source: "csv", from: MARCH_FIRST, through: old.through ?? MARCH_LAST };
-  const usd = usdAfter(march, old.opening ?? 0).usd, { payable } = usdAfter(april, usd);
+  const usd = usdAfter(march, old.opening ?? 0).usd, payable = usdAfter(april, usd).payable && !sharedKeys(april).length;
   const results: Books[] = [];
   for (const source of ["csv", "mcp"] as const) {
-    if (source === "mcp" && twins(rows)) continue;
     let books = begin();
     // What 0.64.0 held as a whole is booked first, as the owner would.
     if (!books.journals!.length) { books = await book(march, whole, FORWARD, books); books = { ...books, journals: journals(books) }; }
@@ -136,7 +126,7 @@ it(`keeps them in books that 0.64.0 made, over ${seeds.length} random histories`
     const asked = books.confirmed ?? 0, state = books.env ? held(books) : EMPTY, on = (id: number) => books.env ? onAccount(books, id) : signed(made.flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === id)));
     const after = await book(rows, { source, from, through: "2026-04-30" }, seed % 3 ? FORWARD : BACK, books);
     // The owner is asked at most once: to confirm the balance, or to state it for a file.
-    if ((after.confirmed ?? 0) + (source === "csv" && after.balance ? 1 : 0) > 1) found.push(`${source}: more than one confirmation (${asked} before April)`);
+    if ((after.confirmed ?? 0) > 1) found.push(`${source}: more than one confirmation (${asked} before April)`);
     // MCP has its own references. Its books are compared with those of the CSV below.
     if (source === "csv") {
       found.push(...conserved(after, rows.filter(row => day(row) >= from), state, on, { lots: false }));

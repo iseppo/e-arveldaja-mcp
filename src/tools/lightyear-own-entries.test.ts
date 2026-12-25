@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, content, events, files, forgetBooks, held, input, journals, keyOf, OLD_BOOKS, oldBooks, openings, start, times, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
+import { book, content, events, files, forgetBooks, held, input, journals, keyOf, start, times, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
 import { twinConversion } from "../__fixtures__/lightyear-twin.js";
 import type { Journal } from "../types/api.js";
@@ -61,7 +61,6 @@ describe("findings of round 8", () => {
     expect(after.text).toContain("8960");
   });
   const march: Part = { source: "mcp", from: "2026-03-01", through: "2026-03-31", month: "2026-03", monthly: true };
-  const APRIL: Part = { source: "csv", from: "2026-04-01", through: "2026-04-30", withoutLots: true };
   it("7: a new account id does not hide what was booked under the old one", async () => {
     const rows = [...rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "eurbuy", usd: 15100, days: 2 }]), ...rowsOf([{ at: "2026-03-12T10:00:00Z", kind: "eurbuy", usd: 17100 }], 3)];
     const first = await book(rows, { source: "mcp", from: "2026-03-01", through: "2026-03-10", withoutLots: true }, BOTH, start("fifo", 0));
