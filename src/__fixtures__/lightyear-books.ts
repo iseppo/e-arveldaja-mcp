@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { vi } from "vitest";
 import { resetAccountingRulesCache } from "../accounting-rules.js";
 import { parseAccountStatement } from "../lightyear/csv.js";
-import { poolSourceDigest } from "../lightyear/pool-statement.js";
-import { statementPool } from "../lightyear/statement-events.js";
-import type { UsdPoolRecord } from "../lightyear/usd-pool.js";
-import { tradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { factsOf } from "../lightyear/account-facts.js";
+import { earlierPoolStore, earlierTradeStore, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
+import { baseNumber, claimOf } from "../lightyear/numbers.js";
+import { memberHash } from "../lightyear/movement-key.js";
+import { openRun } from "../lightyear/run.js";
 import { STATE_STORE_FILES } from "../tools/accounting-data-transfer.js";
 import type { Journal } from "../types/api.js";
 import { lightyearStatementCsv } from "./lightyear-rows.js";
@@ -29,7 +30,7 @@ export function freshBooks(): void {
   process.env.EARVELDAJA_RULES_DIR = join(mkdtempSync(join(tmpdir(), "ly-books-")), "accounting-rules");
   resetAccountingRulesCache();
 }
-/** A new installation that has only what the export of the company's data carries. The USD pool of the tests is in memory and stays. */
+/** A new installation that has only what the export of the company's data carries. */
 export function moveBooks(): void {
   const from = process.env.EARVELDAJA_RULES_DIR!;
   freshBooks();
@@ -47,7 +48,7 @@ export function forgetBooks(): void {
 // ---- the tools -----------------------------------------------------------------
 export type Payload = Record<string, unknown> & {
   plan_handle?: string; error?: string; status?: string; cost_basis?: { closing_lots?: Array<{ carrying_cents: number }> };
-  needs_decision?: Array<{ code?: string; journal_id?: number; rows?: Array<{ reference: string }>; as_of: string; meaning?: string; statement_usd: number | null; next_action: { tool: string; args: Record<string, unknown> }; in_doubt?: string[] }>;
+  needs_decision?: Array<{ code?: string; journal_id?: number; question_id?: string; rows?: Array<{ reference: string }>; as_of: string; meaning?: string; statement_usd: number | null; next_action: { tool: string; args: Record<string, unknown> }; in_doubt?: string[] }>;
 };
 type Env = PoolToolEnv<Payload>;
 type Name = "trades" | "distributions" | "revaluation" | "parse";
@@ -63,9 +64,10 @@ export interface Books {
   /** The USD held then, when no pool and no reading shows it, and what an older statement shows of it. */
   unseen?: number;
   past?: readonly Twin[];
-  journals?: readonly Journal[]; pool?: UsdPoolRecord[];
+  journals?: readonly Journal[]; earlier?: EarlierPoolRecord[];
   /** The list of journals has no postings, as in e-arveldaja. */
   bareList?: true;
+  settled?: Settled;
   /** How often the owner confirmed a starting balance. */
   confirmed?: number;
   /** A day that a tool asked an opening for, although the opening tool does not show the USD that is there. */
@@ -90,7 +92,7 @@ export function tool(name: Name, { env, ...books }: Books): Env {
   return setupPoolTool<Payload>(DEFAULTS[name][0], { ...account, ...DEFAULTS[name][1] }, {
     fetch: rateFetch("1.25", RATES), ...(books.bareList ? { bareList: true } : {}),
     ...(env ? { store: env.store, journals: [...env.ledger.values()].filter(journal => journal.id !== BANK_JOURNAL.id).map(journal => ({ ...journal, registered: true })) }
-      : { journals: [...books.journals ?? []], pool: books.pool ?? (books.usd === null ? [] : [poolOpening(books.usd, books.usd * 0.9, "1.111111", "2026-02-28")]) }) });
+      : { journals: [...books.journals ?? []], ...(books.earlier ? { earlier: books.earlier } : {}), pool: books.usd === null || books.earlier ? [] : [poolOpening(books.usd, books.usd * 0.9, "1.111111", "2026-02-28")] }) });
 }
 export const dayBefore = (day: string) => new Date(Date.parse(day) - 86400000).toISOString().slice(0, 10);
 export const dayAfter = (day: string) => new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
@@ -99,24 +101,24 @@ export const LOT_CENTS = 600000;
 export const start = (method: Method, usd: number | null, journals: readonly Journal[] = []): Books => { freshBooks(); return { method, lots: LOTS, text: "", usd, journals }; };
 
 /** Books that version 0.64.0 made from its own synthetic movements. */
-export interface OldBooks { opening: number | null; monthly?: true; through?: string; specs: Array<Omit<Spec, "id">>; lots: unknown[]; journals: Journal[]; pool: UsdPoolRecord[]; history: TradeHistoryRow[] }
+export interface OldBooks { opening: number | null; monthly?: true; through?: string; specs: Array<Omit<Spec, "id">>; lots: unknown[]; journals: Journal[]; pool: EarlierPoolRecord[]; history: EarlierTrade[] }
 export const OLD_BOOKS = JSON.parse(readFileSync(new URL("./lightyear-books-0-64.json", import.meta.url), "utf8")) as Record<string, OldBooks>;
 export function oldBooks(name: string): Books {
   const { opening, lots, journals, pool, history } = structuredClone(OLD_BOOKS[name]!);
   freshBooks();
-  if (history.length) tradeHistory.upsert(history);
-  return { method: "fifo", lots, text: "", usd: opening, journals, pool };
+  if (history.length) earlierTradeStore.upsert(history);
+  return { method: "fifo", lots, text: "", usd: opening, journals, earlier: pool };
 }
 
 /** The same books with one more sale of March that 0.64.0 booked and logged after everything else: 100 USD at 80 EUR. */
 export function withLaterSale(books: Books): { books: Books; sale: Row } {
   const sale = movement({ id: 50, at: "2026-03-12T15:00:00Z", kind: "sell", usd: 10000 }), day = "2026-03-12", document_number = `LY:${sale.ref}`, id = 9050;
   const postings = [[1120, "D"], [1550, "C"]].map(([accounts_id, type]) => ({ accounts_id, type, amount: 80 }));
-  const event = { record: "event", pool_key: books.pool![0]!.pool_key, ref: sale.ref, ts: Date.parse(sale.at) / 1000, kind: "sell_in", usd_cents: 10000, eur_cents: 8000, document_number, journal_id: id, journal_broker_net_cents: 8000,
+  const event = { record: "event", pool_key: books.earlier![0]!.pool_key, ref: sale.ref, ts: Date.parse(sale.at) / 1000, kind: "sell_in", usd_cents: 10000, eur_cents: 8000, document_number, journal_id: id, journal_broker_net_cents: 8000,
     state: "committed", postings: postings.map(({ accounts_id, type, amount }) => ({ accounts_id, accounts_dimensions_id: null, type, amount_cents: amount * 100 })), effective_date: day,
-    source_digest: poolSourceDigest(statementPool(parseAccountStatement(lightyearStatementCsv(twinRows([sale.twin])))).rows, sale.ref), recorded_at: "" } as unknown as UsdPoolRecord;
+    recorded_at: "" } as unknown as EarlierPoolRecord;
   const journal = { id, document_number, title: "Lightyear Sell: 1.000000 MSFT", operation_type: "ENTRY", effective_date: day, registered: true, is_deleted: false, postings } as unknown as Journal;
-  return { books: { ...books, journals: [...books.journals!, journal], pool: [...books.pool!, event] }, sale };
+  return { books: { ...books, journals: [...books.journals!, journal], earlier: [...books.earlier!, event] }, sale };
 }
 
 export interface Part {
@@ -146,7 +148,8 @@ export function input({ source, from, through, readFrom = "2026-02-15", readTo =
   }
   const path = `/tmp/AccountStatement-LY-TESTACCT1-${from}_${through}_en.csv`, day = ({ item }: Twin) => String(item.time).slice(0, 10);
   files.set(path, lightyearStatementCsv(twinRows(twins.filter(twin => day(twin) >= from && day(twin) <= through && twin.item.bookedTime.slice(0, 10) <= readTo))));
-  return { file_path: path };
+  // The owner says when the file was exported: it shows what had settled by then.
+  return { file_path: path, statement_exported_on: readTo };
 }
 const sign = (from: string) => ({ complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: `OPEN-${from}` });
 /** The USD at Lightyear at the end of a day. */
@@ -156,14 +159,14 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
   let now: Books = { ...begin, text: "" };
   // A reading that starts too late is read again from the day that the tool names.
   let needed: string | undefined;
-  const given = () => input(needed === undefined ? part : { ...part, ...(part.source === "mcp" ? { readFrom: needed } : { from: needed }) }, rows, first), answers = new Map<number, string[]>();
+  const given = () => input(needed === undefined ? part : { ...part, ...(part.source === "mcp" ? { readFrom: needed } : { from: needed }) }, rows, first), answers = new Map<number, { question_id: string; books: string[] }>(), saved = () => JSON.stringify([factsOf("start"), factsOf("reading"), factsOf("answer"), factsOf("valuation"), factsOf("lots")]);
   for (let round = 0; round < 6; round++) {
     let isAgain = false;
-    const before = [now.env?.store.read()?.length ?? 0, now.env?.ledger.size ?? 0], confirmed = now.confirmed ?? 0;
+    const before = [saved(), now.env?.ledger.size ?? 0], confirmed = now.confirmed ?? 0;
     now.text = "";
     for (const name of order) {
       const env = tool(name, now);
-      const own_entries = answers.size ? { own_entries: [...answers].map(([journal_id, books]) => ({ journal_id, books })) } : {};
+      const own_entries = answers.size ? { own_entries: [...answers].map(([journal_id, answer]) => ({ journal_id, ...answer })) } : {};
       const args = name === "distributions" ? { ...given(), ...own_entries, ...part.more } : { ...own_entries, ...given(), ...part.more, ...(part.skip ? { skip_tickers: part.skip } : {}),
         ...(part.monthly ? { monthly_mixed: { ...sign(part.from), month: part.from.slice(0, 7) } } : {}),
         reporting_method: "efs_fair_value", ...(part.withoutLots ? {} : { cost_basis: { ...sign(part.from), method: begin.method, as_of: dayBefore(part.from), lots: begin.lots } }) };
@@ -171,7 +174,7 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
       // A saved answer is not given again. A new one is given at once, before anything else is decided.
       answers.clear();
       const asked = (dry.payload.needs_decision ?? []).filter(entry => entry.code === "lightyear_own_entry"), known = asked.filter(entry => part.own?.has(entry.journal_id!));
-      for (const { journal_id, rows: shown } of known) answers.set(journal_id!, part.own!.get(journal_id!)!.map(row => refsOf(row).find(ref => shown!.some(entry => entry.reference.includes(ref)))).filter(ref => ref !== undefined));
+      for (const { journal_id, question_id, rows: shown } of known) answers.set(journal_id!, { question_id: question_id!, books: part.own!.get(journal_id!)!.map(row => refsOf(row).find(ref => shown!.some(entry => entry.reference.includes(ref)))).filter(ref => ref !== undefined) });
       if (exec.payload.category === "plan_drift") throw new Error(`${name}: a plan is refused right after its own preview`);
       const said = JSON.stringify([dry.payload, exec.payload]);
       now = { ...now, env, text: now.text + said, log: (now.log ?? "") + said };
@@ -182,8 +185,9 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
       if (day && day !== needed) { needed = day; isAgain = true; }
       if (asOf && now.confirmed === (begin.confirmed ?? undefined)) now = await open(rows, part, now, asOf, first);
     }
-    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === confirmed && !answers.size && !isAgain) break;
+    if (round > 0 && saved() === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === confirmed && !answers.size && !isAgain) break;
   }
+  now.settled = await settled(now.env!, rows);
   if (process.env.LY_SEED) console.log(JSON.stringify(part), order.join(), content(now), [...now.text.matchAll(/"(?:error|skip_reason)":"[^"]{0,420}|FX review.{0,200}/g)].map(match => match[0]));
   return now;
 }
@@ -196,32 +200,40 @@ export async function open(rows: readonly Row[], part: Part, before: Books, as_o
     ({ payload } = await env.run({ ...args, dry_run: true }));
   }
   const done = payload.usd_amount === usd ? [(await env.run({ ...args, dry_run: false, plan_handle: payload.plan_handle })).payload] : [];
-  return { ...before, env, confirmed: (before.confirmed ?? 0) + 1, ...(done.length ? {} : { unopened: as_of }), text: before.text + JSON.stringify([payload, ...done]) };
+  return { ...before, env, settled: await settled(env, rows), confirmed: (before.confirmed ?? 0) + 1, ...(done.length ? {} : { unopened: as_of }), text: before.text + JSON.stringify([payload, ...done]) };
 }
 /** The USD held at the end of a part, at the rate of its last day: the next part starts there. */
 export async function revalue(rows: readonly Row[], part: Part, before: Books, usd: number, first: readonly Twin[] = []): Promise<Books> {
   const env = tool("revaluation", before), { dry, exec } = await env.book({ ...input(part, rows, first), mode: "revalue", as_of: part.through, expected_usd_holding: usd / 100 });
-  return { ...before, env, text: JSON.stringify([dry.payload, exec.payload]) };
+  return { ...before, env, settled: await settled(env, rows), text: JSON.stringify([dry.payload, exec.payload]) };
 }
 
 // ---- the books -------------------------------------------------------------------
-export const records = (books: Books) => books.env!.store.read() ?? [];
-export const events = (books: Books) => records(books).flatMap(record => record.record === "event" ? [record] : []);
+export const records = (books: Books) => books.env!.store.read();
+/** The valuations of the USD that the owner approved. */
+export const valuations = (_: Books) => factsOf("valuation");
 export const journals = (books: Books) => [...books.env!.ledger.values()].filter(journal => !foreign(journal.id));
 export const signed = (postings: ReadonlyArray<{ type?: string; amount?: number }> | undefined) => (postings ?? []).reduce((sum, { type, amount }) => sum + (type === "D" ? 1 : -1) * Math.round(amount! * 100), 0);
 export const onAccount = (books: Books, id: number) => signed(journals(books).flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === id)));
 export const sums = (books: Books) => JSON.stringify([1120, 1550, 8320, 8330, 8335, 8400, 8500, 8610].map(id => onAccount(books, id)));
-export const openings = (books: Books) => records(books).flatMap(record => record.record === "checkpoint" && record.kind === "opening" ? [record] : []).sort((a, b) => a.as_of.localeCompare(b.as_of));
-/** The pool from its latest opening on. A valuation of the same day comes after it. */
-export const held = (books: Books): Held => {
-  const from = openings(books).at(-1);
-  return records(books).filter(record => !from || record.ts > from.ts || (record.record === "checkpoint" && record.kind === "revaluation" && record.as_of === from.as_of)).reduce<Held>((sum, record) => record.record === "event" ? { usd: sum.usd + record.usd_cents, eur: sum.eur + record.eur_cents }
-    : record.kind === "revaluation" ? { ...sum, eur: sum.eur + record.fx_cents } : sum, { usd: from?.usd_cents ?? 0, eur: from?.eur_cents ?? 0 });
-};
+/** The confirmed start, when there is one. */
+export const openings = (_: Books) => factsOf("start");
+/** The USD and its EUR value as the tools work them out, and the conversions that need no entry. */
+export interface Settled { held: Held; free: ReadonlySet<string> }
+export async function settled(env: Env, rows: readonly Row[]): Promise<Settled> {
+  const { lightyear_account, broker_account } = account, scope = { lightyear_account, broker_account, broker_dimension_id: null };
+  const run = await openRun({ api: env.api as unknown as Parameters<typeof openRun>[0]["api"], scope, ecb: { fetch: env.fetch, today: () => TODAY, now: () => new Date(`${TODAY}T08:00:00Z`), cache: new Map() } });
+  if ("code" in run) return { held: EMPTY, free: new Set() };
+  const replay = run.replay(new Set()), { usd_cents: usd, eur_cents: eur } = replay.at("9999-12-31");
+  const isFree = (row: Row) => { if (row.kind !== "in" && row.kind !== "out") return false; const key = keyOf(row), value = run.coverage.of(key).state === "open" ? replay.of(key) : undefined; return value?.ok === true && value.eur === -row.eur && row.fee === 0; };
+  return { held: { usd, eur }, free: new Set(rows.filter(isFree).map(keyOf)) };
+}
+export const held = (books: Books): Held => books.settled!.held;
 /** Everything the books hold, without references: the two sources have their own. */
 export const content = (books: Books) => [
-  ...journals(books).map(journal => JSON.stringify([journal.effective_date, (journal.postings ?? []).map(({ accounts_id, type, amount }) => [accounts_id, type, amount]).sort()])),
-  ...events(books).map(event => JSON.stringify([event.kind, event.ts, event.usd_cents, event.eur_cents])),
+  ...journals(books).map(journal => JSON.stringify([journal.effective_date, journal.title, (journal.postings ?? []).map(({ accounts_id, type, amount }) => [accounts_id, type, amount]).sort()])),
+  JSON.stringify(held(books)),
+  ...(books.lots as Array<{ isin: string; acquired_on: string; quantity: string; carrying_cents: number }>).map(({ isin, acquired_on, quantity, carrying_cents }) => JSON.stringify([isin, acquired_on, Number(quantity), carrying_cents])),
 ].sort();
 export const same = (one: Books, other: Books) => JSON.stringify(content(one)) === JSON.stringify(content(other));
 /** Another id of the same Lightyear account. */
@@ -232,10 +244,12 @@ export const keyOf = (row: Row): string => parseAccountStatement(lightyearStatem
 export const sharedKeys = (rows: readonly Row[]) => rows.filter(row => row.kind !== "fund" && rows.some(other => other.id !== row.id && keyOf(other) === keyOf(row)));
 /** Its key, and the broker's reference that earlier versions wrote. */
 export const refsOf = (row: Row) => [keyOf(row), row.ref];
-/** How often a row is in the books, from either source: by its own entry or its pool event. */
+/** How often a row is in the books, from either source: in an entry of these tools, in one that the owner made, or as a conversion that needs none. */
 export const times = (books: Books, row: Row) => {
-  const refs = refsOf(row);
-  return Math.max(journals(books).filter(journal => refs.some(ref => journal.document_number === `LY:${ref}`)).length, events(books).filter(event => refs.includes(event.ref)).length);
+  const refs = refsOf(row), hashes = refs.map(memberHash), live = new Set([...books.env!.ledger.values()].filter(journal => !journal.is_deleted).map(journal => journal.id));
+  const isIn = (journal: Journal) => { const number = baseNumber(String(journal.document_number ?? "")), claim = claimOf(number); return !journal.is_deleted && (claim?.kind === "month" ? hashes.some(hash => claim.members.includes(hash)) : refs.some(ref => number === `LY:${ref}`)); };
+  const answers = factsOf("answer").filter(answer => live.has(answer.journal_id) && answer.books.some(key => refs.includes(key)));
+  return new Set([...journals(books).filter(isIn).map(journal => journal.id), ...answers.map(answer => answer.journal_id)]).size + (books.settled?.free.has(keyOf(row)) ? 1 : 0);
 };
 /** Whether the last answers of the tools name the row. */
 export const named = (books: Books, row: Row) => refsOf(row).some(ref => books.text.includes(ref));

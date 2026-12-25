@@ -1,9 +1,8 @@
-import type { OwnEntryAnswer, OwnEntryQuestion } from "./own-entries.js";
-import type { LyPosting, PendingPoolEvent } from "./projection-types.js";
+import type { EntryQuestion } from "./coverage.js";
+import type { LyPosting } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
-import { distributionWarning, isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
-import type { ExistingRefMatches } from "./journal-matching.js";
-import { fxReason, type DistributionFxProvenance } from "./fx.js";
+import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
+import type { DistributionFxProvenance } from "./fx.js";
 import { ecbProvenanceFingerprint } from "../fx/ecb-rates.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
 
@@ -21,8 +20,6 @@ export interface DistributionCommand {
   reviewProjection: PlanRecord;
   /** Canonical rate evidence for the fingerprint (exact ECB string and dates). */
   fxProvenance: PlanRecord | null;
-  /** A retained USD distribution logged into the USD pool at execute. */
-  poolEvent?: PendingPoolEvent;
 }
 
 export interface DistributionsProjection {
@@ -31,23 +28,20 @@ export interface DistributionsProjection {
   distributionsInOrder: LightyearDistribution[];
   newSet: Set<number>;
   duplicates: LightyearDistribution[];
-  /** row_index → candidate journal ids shown on review rows. */
-  reviewCandidates: ReadonlyMap<number, number[]>;
   warnings: string[];
   totalDistributions: number;
   bookableCount: number;
   reviewRequired: number;
-  /** Questions about entries made by hand, and the answers that this plan saves. */
-  ownEntries?: OwnEntryQuestion[];
-  ownAnswers?: OwnEntryAnswer[];
+  /** The entries that book the rows of `duplicates`. */
+  booked: ReadonlyMap<string, number[]>;
+  /** Questions about entries made by hand. */
+  ownEntries?: EntryQuestion[];
 }
 
 interface DistributionsProjectionParams {
   distributions: LightyearDistribution[];
-  existing: ExistingRefMatches;
-  /** References whose rows differ in content (findConflictedDistributionReferences). */
-  conflictedRefs: ReadonlySet<string>;
-  /** row_index → journal ids that may be a legacy booking of the row. */
+  /** Income that something books already: reference → journals. */
+  booked: ReadonlyMap<string, number[]>;
   seedWarnings: string[];
   broker_account: number;
   broker_dimension_id?: number;
@@ -57,8 +51,6 @@ interface DistributionsProjectionParams {
   reward_account: number;
   tax_account?: number;
   fee_account: number;
-  /** row_index → pool event for retained USD distributions that are logged. */
-  poolEvents?: ReadonlyMap<number, PendingPoolEvent>;
 }
 
 function canonicalFxProvenance(provenance: DistributionFxProvenance | null): PlanRecord | null {
@@ -101,114 +93,12 @@ function dropBookedReviewWarnings(warnings: string[], bookedRows: readonly Light
   }
 }
 
-export function distributionContentKey(d: LightyearDistribution): string {
-  return JSON.stringify([d.broker_reference ?? "", d.date, d.type, d.ticker, d.isin, d.currency, d.gross_amount, d.fee, d.net_amount, d.tax_amount]);
-}
-
-/**
- * References carried by several statement rows with differing content: they
- * cannot share one `LY:{ref}` journal, so none of their rows is auto-booked.
- * Same-reference rows with identical content collapse to one booking instead.
- */
-export function findConflictedDistributionReferences(rows: readonly LightyearDistribution[]): Set<string> {
-  const firstContentByRef = new Map<string, string>();
-  const conflictedRefs = new Set<string>();
-  for (const d of rows) {
-    const first = firstContentByRef.get(d.reference);
-    if (first === undefined) firstContentByRef.set(d.reference, distributionContentKey(d));
-    else if (first !== distributionContentKey(d)) conflictedRefs.add(d.reference);
-  }
-  return conflictedRefs;
-}
-
-/**
- * Reference-level classification and review routing shared by every
- * distributions path (plan-bound and zero-bookable).
- *
- * Every row of a conflicted reference goes to review (`reference_conflict`)
- * until the reference is cleared as a whole: every row date has exactly as
- * many journals for the reference as distinct rows, no journal for the
- * reference sits on another date, and no bare-reference journal sits a day
- * off any of its rows. A journal count cannot tell which row a journal books,
- * so a partial or misdated booking keeps all rows in review, naming the
- * reference's journals as candidates.
- * A row of a non-conflicted, already-booked reference is a duplicate whether
- * or not it is auto-bookable today (its FX review warning is dropped).
- */
-export function routeDistributionReviews(params: {
-  rows: readonly LightyearDistribution[];
-  existing: ExistingRefMatches;
-  conflictedRefs: ReadonlySet<string>;
-  warnings: string[];
-}): {
-  distributions: LightyearDistribution[];
-  alreadyBooked: (d: LightyearDistribution) => boolean;
-  reviewCandidates: Map<number, number[]>;
-} {
-  const { existing, conflictedRefs, warnings } = params;
-  const clearedConflictRefs = new Set<string>();
-  const conflictCandidates = new Map<number, number[]>();
-  for (const reference of conflictedRefs) {
-    const refRows = params.rows.filter(d => d.reference === reference);
-    const contentsByDate = new Map<string, Set<string>>();
-    for (const d of refRows) {
-      const contents = contentsByDate.get(d.date) ?? new Set<string>();
-      contents.add(distributionContentKey(d));
-      contentsByDate.set(d.date, contents);
-    }
-    const journalsByDate = existing.journalCountByRefDate.get(reference) ?? new Map<string, number>();
-    const cleared = !existing.issues?.has(reference) && journalsByDate.size > 0 &&
-      [...contentsByDate].every(([date, contents]) => journalsByDate.get(date) === contents.size) &&
-      [...journalsByDate.keys()].every(date => contentsByDate.has(date));
-    if (cleared) {
-      clearedConflictRefs.add(reference);
-      continue;
-    }
-    warnings.push(distributionWarning(reference, fxReason("reference_conflict", existing.issues?.get(reference))));
-    const ids = existing.idsByRef.get(reference) ?? [];
-    if (ids.length > 0) for (const d of refRows) conflictCandidates.set(d.row_index, ids);
-  }
-  const alreadyBooked = (d: LightyearDistribution) => existing.refs.has(d.reference) && !existing.issues?.has(d.reference) &&
-    (!conflictedRefs.has(d.reference) || clearedConflictRefs.has(d.reference));
-
-  const distributions = params.rows.map((d): LightyearDistribution => {
-    const issue = existing.issues?.get(d.reference);
-    if (conflictedRefs.has(d.reference)) return { ...d, fx_review_reason: fxReason("reference_conflict", issue) };
-    if (issue) {
-      conflictCandidates.set(d.row_index, existing.idsByRef.get(d.reference) ?? []);
-      return { ...d, fx_review_reason: fxReason("reference_journal_conflict", issue) };
-    }
-    if (existing.refs.has(d.reference)) return d;
-    return d;
-  });
-  const reviewCandidates = conflictCandidates;
-  for (const d of distributions) {
-    const reason = d.fx_review_reason;
-    const ids = reviewCandidates.get(d.row_index);
-    if (ids && reason && reason.code === "reference_journal_conflict") {
-      warnings.push(`${distributionWarning(d.reference, reason)} Candidate journal id(s): ${ids.join(", ")}.`);
-    } else if (reason?.code === "legacy_check_incomplete") {
-      warnings.push(distributionWarning(d.reference, reason));
-    }
-  }
-  dropBookedReviewWarnings(warnings, distributions.filter(d => !isBookableDistribution(d) && alreadyBooked(d)));
-  return { distributions, alreadyBooked, reviewCandidates };
-}
-
-export function distributionManualResult(
-  distribution: LightyearDistribution,
-  reviewCandidates?: ReadonlyMap<number, number[]>,
-): Record<string, unknown> {
-  const code = distribution.fx_review_reason?.code;
-  const candidates = code === "reference_conflict" ||
-      code === "reference_journal_conflict"
-    ? reviewCandidates?.get(distribution.row_index)
-    : distribution.candidate_journal_ids;
+export function distributionManualResult(distribution: LightyearDistribution): Record<string, unknown> {
   return {
     ...distributionSourceFields(distribution),
     status: "manual_review",
     review_reason: distribution.fx_review_reason,
-    ...(candidates ? { candidate_journal_ids: candidates } : {}),
+    ...(distribution.candidate_journal_ids ? { candidate_journal_ids: distribution.candidate_journal_ids } : {}),
   };
 }
 
@@ -238,14 +128,8 @@ export function distributionTitle({ ticker, isin, type }: Pick<LightyearDistribu
 }
 
 export function computeDistributionsProjection(params: DistributionsProjectionParams): DistributionsProjection {
-  const existingRefs = params.existing.refs;
-  const warnings: string[] = [...params.seedWarnings];
-  const { distributions, alreadyBooked, reviewCandidates } = routeDistributionReviews({
-    rows: params.distributions,
-    existing: params.existing,
-    conflictedRefs: params.conflictedRefs,
-    warnings,
-  });
+  const { distributions, booked } = params, warnings = [...params.seedWarnings], alreadyBooked = (d: LightyearDistribution) => booked.has(d.reference);
+  dropBookedReviewWarnings(warnings, distributions.filter(alreadyBooked));
   const bookable = distributions.filter(isBookableDistribution);
   const reviewed = distributions.filter(distribution => !isBookableDistribution(distribution) && !alreadyBooked(distribution));
 
@@ -257,7 +141,7 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
       if (alreadyBooked(d)) duplicates.push(d);
       continue;
     }
-    if (existingRefs.has(d.reference) || seenRefs.has(d.reference)) duplicates.push(d);
+    if (booked.has(d.reference) || seenRefs.has(d.reference)) duplicates.push(d);
     else { seenRefs.add(d.reference); newDist.push(d); }
   }
   const newSet = new Set(newDist.map(distribution => distribution.row_index));
@@ -266,7 +150,7 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
   const manualResults: Array<Record<string, unknown>> = [];
   for (const dist of distributions) {
     if (!isBookableDistribution(dist)) {
-      if (!alreadyBooked(dist)) manualResults.push(distributionManualResult(dist, reviewCandidates));
+      if (!alreadyBooked(dist)) manualResults.push(distributionManualResult(dist));
       continue;
     }
     if (!newSet.has(dist.row_index)) continue;
@@ -290,17 +174,15 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
         reference: dist.reference, ticker: dist.ticker, isin: dist.isin, date: dist.date,
         currency: dist.currency, gross_eur: grossEur, net_eur: netEur, tax_eur: taxEur, fee_eur: feeEur,
         fx_provenance: canonicalFxProvenance(dist.fx_provenance) ?? undefined,
-        usd_pool_logged: params.poolEvents?.has(dist.row_index) ? true : undefined,
       }) as PlanRecord,
       fxProvenance: canonicalFxProvenance(dist.fx_provenance),
-      ...(params.poolEvents?.has(dist.row_index) ? { poolEvent: params.poolEvents.get(dist.row_index)! } : {}),
     });
   }
 
   return {
     commands, manualResults,
     distributionsInOrder: distributions,
-    newSet, duplicates, reviewCandidates,
+    newSet, duplicates, booked,
     warnings,
     totalDistributions: distributions.length,
     bookableCount: bookable.length,

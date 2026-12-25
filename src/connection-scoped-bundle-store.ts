@@ -1,6 +1,5 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { statSync } from "fs";
-import { dirname, join } from "path";
+import { dirname } from "path";
 import {
   checkBundleRecordIdentity,
   bundleRecordIdentityCacheKey,
@@ -47,33 +46,6 @@ export interface ConditionalConnectionScopedBundleStore<T> extends ConnectionSco
   removeIf(keys: readonly string[], precondition: (own: readonly T[]) => boolean): boolean;
 }
 
-const previews = new AsyncLocalStorage<Map<object, unknown[]>>();
-/** Everything that `run` writes to a store stays in memory and is gone afterwards: a preview never changes saved state. */
-export const inPreview = <T>(run: () => Promise<T>): Promise<T> => previews.run(new Map(), run);
-/** The store, except that a preview reads its own writes and leaves the store alone. */
-export function previewable<T, S extends ConnectionScopedBundleStore<T>>(store: S, keyOf: (record: T) => string): S {
-  const drafts = () => previews.getStore();
-  const change = (records: readonly T[], drop: readonly string[], precondition?: (own: readonly T[]) => boolean): boolean => {
-    const own = (drafts()!.get(store) as T[] | undefined) ?? store.read();
-    if (own === null) throw new Error("The records require bundle storage.");
-    if (precondition && !precondition(own)) return false;
-    const gone = new Set([...drop, ...records.map(keyOf)]);
-    drafts()!.set(store, [...own.filter(record => !gone.has(keyOf(record))), ...new Map(records.map(record => [keyOf(record), record])).values()]);
-    return true;
-  };
-  const writes = store as Partial<ConditionalConnectionScopedBundleStore<T>>;
-  return {
-    ...store,
-    read: () => (drafts()?.get(store) as T[] | undefined) ?? store.read(),
-    reset: () => store.reset(),
-    upsert: (records: readonly T[]) => { if (drafts()) change(records, []); else store.upsert(records); },
-    remove: (keys: readonly string[]) => { if (drafts()) change([], keys); else store.remove(keys); },
-    ...(writes.upsertIf ? { upsertIf: (records: readonly T[], precondition: (own: readonly T[]) => boolean) => drafts() ? change(records, [], precondition) : writes.upsertIf!(records, precondition) } : {}),
-    ...(writes.removeIf ? { removeIf: (keys: readonly string[], precondition: (own: readonly T[]) => boolean) => drafts() ? change([], keys, precondition) : writes.removeIf!(keys, precondition) } : {}),
-    ...(writes.replace ? { replace: (records: readonly T[]) => { if (drafts()) drafts()!.set(store, [...records]); else writes.replace!(records); } } : {}),
-  };
-}
-
 type Persisted<T> = T & { connectionIdentity?: string };
 
 /**
@@ -91,8 +63,6 @@ function storeFileExists(path: string): boolean {
   }
 }
 
-const isTooLarge = (serialized: string) => Buffer.byteLength(serialized, "utf8") > MAX_JSON_INPUT_SIZE;
-
 export function createConnectionScopedBundleStore<T extends object>(options: {
   fileName: string;
   label: string;
@@ -102,8 +72,6 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
   besideRulesFile?: true;
   /** Rebind identity-bearing fields after ownership filtering, including on locked writes. */
   normalizeOwn?: (records: readonly T[]) => T[];
-  /** Which of this connection's records are history. They move to a file of their own (`<name>-archive-<n>.json`) when the store gets too large. */
-  isHistory?: (record: T, own: readonly T[]) => boolean;
 }): ConditionalConnectionScopedBundleStore<T> {
   let cache: { key: string; value: T[] } | undefined;
 
@@ -133,30 +101,15 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     const written = withBundleLock(dirname(path), () => {
       const next = mutate(storeFileExists(path) ? readPersisted(path) : []);
       if (next === null) return false;
-      let serialized = JSON.stringify(next, null, 2);
-      if (isTooLarge(serialized) && options.isHistory) {
-        const own = next.filter(ownRecord), history = new Set(own.filter(record => options.isHistory!(record, own)));
-        serialized = JSON.stringify(next.filter(record => !history.has(record)), null, 2);
-        if (history.size && !isTooLarge(serialized)) archive(dirname(path), [...history]);
-      }
-      if (isTooLarge(serialized)) {
-        throw new Error(`${options.fileName} would exceed the maximum size of ${MAX_JSON_INPUT_SIZE} bytes; not written.${options.isHistory ? " Start again on a later day: only records after the start line are needed." : ""}`);
+      const serialized = JSON.stringify(next, null, 2);
+      if (Buffer.byteLength(serialized, "utf8") > MAX_JSON_INPUT_SIZE) {
+        throw new Error(`${options.fileName} would exceed the maximum size of ${MAX_JSON_INPUT_SIZE} bytes; not written.`);
       }
       writePrivateFile(path, serialized);
       return true;
     });
     cache = undefined;
     return written;
-  }
-
-  /** Before the smaller store is written: after an interruption the records are in both files, never in none. */
-  function archive(folder: string, records: ReadonlyArray<Persisted<T>>): void {
-    for (let number = 1; ; number++) {
-      const path = join(folder, options.fileName.replace(/\.json$/, `-archive-${number}.json`));
-      if (storeFileExists(path)) continue;
-      writePrivateFile(path, JSON.stringify(records, null, 2));
-      return;
-    }
   }
 
   function merge(existing: Array<Persisted<T>>, records: readonly T[]): Array<Persisted<T>> {
@@ -175,7 +128,7 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     return existing.filter(accept).map(({ connectionIdentity: _identity, ...record }) => record as T);
   }
 
-  return previewable<T, ConditionalConnectionScopedBundleStore<T>>({
+  return {
     readOnly() {
       const path = resolveBundleStorePath(options.fileName, "readOnly", options.besideRulesFile);
       if (!path) return null;
@@ -212,5 +165,5 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     reset() {
       cache = undefined;
     },
-  }, options.keyOf);
+  };
 }

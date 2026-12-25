@@ -2,10 +2,23 @@ import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { distributionTitle } from "./distribution-projection.js";
 import { normalizedCurrency } from "./fx.js";
-import type { Movement } from "./own-entries.js";
 import { extractTrades, tradeCashEur, tradeReservedConversionRefs } from "./trade-extraction.js";
 import { extractPoolConversions } from "./trade-valuation.js";
 
+/** One movement of a reading. `usd` and `eur` are signed cents. */
+export interface Movement {
+  reference: string;
+  date: string;
+  /** `none`: never booked. `other`: these tools cannot book it, but an entry made by hand can. */
+  kind: "trade" | "income" | "conversion" | "other" | "valuation" | "none";
+  /** A trade of the EUR cash fund: booked only when the owner asks for it with skip_tickers "none", so it is never missing. */
+  is_cash_fund?: true;
+  title?: string;
+  usd?: number;
+  eur?: number;
+  /** The trade or income that takes this conversion with it. */
+  part_of?: string;
+}
 /** Every movement of a reading, with the cash it moves in signed cents. */
 export function movements(reading: readonly AccountStatementRow[]): Movement[] {
   const rows = reading.map((row, row_index) => ({ ...row, row_index }));

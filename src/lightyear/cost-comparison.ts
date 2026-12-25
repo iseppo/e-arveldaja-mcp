@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { dayAfter, dayBefore } from "../financial-period.js";
+import { wrapUntrustedOcr } from "../mcp-json.js";
 import { isStrictDate } from "../strict-date.js";
 import { resolveFrozenFxRange, type EcbRateDeps } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
@@ -119,7 +120,7 @@ async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[
     const [key, outcome] = missing;
     throw new CostBasisError(`The ECB rate for ${key.slice(4)} is not available${!outcome.ok && outcome.code === "ecb_rate_not_final" ? " yet. Choose an earlier day or try again later." : ". Try again later."}`);
   }
-  const income = extractDistributions(rows, tradeReservedConversionRefs(rows), { fxSource: "ecb", fxOutcomes: rates })
+  const income = extractDistributions(rows, tradeReservedConversionRefs(rows), { fxOutcomes: rates })
     .distributions.filter(row => row.currency === "USD");
   const unvalued = income.find(row => row.fx_review_reason);
   if (unvalued) throw new CostBasisError(`The USD income on ${unvalued.date} cannot be valued. ${unvalued.fx_review_reason!.message}` + REMEDY);
@@ -144,11 +145,15 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
     const simulated = await simulateLightyearBookings({
       rows, gainsRows: null, lightyearAccount: "COMPARISON", opening: { as_of, usd_cents: 0, eur_cents: 0, rate: "1" },
       accounts, period, frozen: pool.rates, reporting_method,
-      cost_basis: { method, as_of, reconciliation_id: "COMPARISON", lots: [], complete_statement_confirmed: true, balances_and_fees_reconciled: true },
+      opening_lots: { method, as_of, reconciliation_id: "COMPARISON", lots: [] },
     });
+    // Whatever booking would hold leaves the figures incomplete.
+    const [held] = simulated.reviews;
+    if (held || !simulated.trades.cost_basis) throw new CostBasisError(`The history cannot be calculated. ${wrapUntrustedOcr(held?.reference ?? "") ?? ""}: ${held?.reason ?? "The closing positions are not known."}`);
     const exchange = simulated.journals.flatMap(journal => journal.postings).filter(posting => posting.accounts_id === accounts.fx_account)
       .reduce((sum, posting) => sum + (posting.type === "D" ? -posting.amount_cents : posting.amount_cents), 0);
-    return { ...simulated.trades, pool: { usd: simulated.events.reduce((sum, event) => sum + event.usd_cents, 0), eur: simulated.events.reduce((sum, event) => sum + event.eur_cents, 0), exchange } };
+    const kept = simulated.replay.at(period.to);
+    return { ...simulated.trades, pool: { usd: kept.usd_cents, eur: kept.eur_cents, exchange } };
   };
   return { pool, run };
 }

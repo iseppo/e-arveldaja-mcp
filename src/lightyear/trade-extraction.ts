@@ -73,7 +73,6 @@ export type PoolTradeValuation =
     investment_eur_cents: number;
     /** relief − ECB value: > 0 realised loss, < 0 realised gain. */
     fx_eur_cents: number;
-    snapshot_digest: string;
   }
   | {
     kind: "sell_in";
@@ -83,7 +82,6 @@ export type PoolTradeValuation =
     fee_eur_cents: number;
     /** net + fee at ECB (agrees with the gross at ECB within 1 cent). */
     consideration_eur_cents: number;
-    snapshot_digest: string;
   };
 
 /** The fee part of a USD purchase, as its journal splits the purchase at the ECB rate. */

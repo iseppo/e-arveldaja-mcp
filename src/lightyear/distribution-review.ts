@@ -17,7 +17,6 @@ export function distributionsFingerprint(projection: DistributionsProjection, no
       title: command.title,
       postings: command.postings,
       fx_provenance: command.fxProvenance,
-      ...(command.poolEvent ? { usd_pool_event: { ts: command.poolEvent.ts, usd_cents: command.poolEvent.usd_cents, eur_cents: command.poolEvent.eur_cents } } : {}),
     })),
     manual_review: projection.manualResults.map(row => ({
       reference: row.reference,

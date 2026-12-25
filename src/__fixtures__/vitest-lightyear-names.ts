@@ -1,5 +1,8 @@
 import { beforeEach, vi } from "vitest";
-import { movementNames } from "./lightyear-names.js";
+import { coveredThrough, neededFrom } from "../lightyear/movement-list.js";
+import { completeThroughOf } from "../lightyear/settlement.js";
+import { startOf } from "../lightyear/start.js";
+import { anyStart, movementNames } from "./lightyear-names.js";
 
 /**
  * Most Lightyear tests name their movements with short broker references (OR-A1) in the statement, the journals and the
@@ -19,26 +22,48 @@ vi.mock("../lightyear/movement-key.js", async importOriginal => {
       return [...rows];
     },
     isMovementKey: (reference: string) => real.isMovementKey(reference) || (!movementNames.real && isBroker(reference)),
-    monthReference: (...args: Parameters<typeof real.monthReference>) => movementNames.real ? real.monthReference(...args) : `MONTH:${args[0]}:${args[1]}`,
     keyDay: (key: string) => real.isMovementKey(key) ? real.keyDay(key) : movementNames.days.get(key) ?? "",
   };
 });
-/** For them every movement is also after the start line, unless the pool records of the test hold one. */
-vi.mock("../lightyear/start-line.js", async importOriginal => {
-  const real = await importOriginal<typeof import("../lightyear/start-line.js")>();
+/** For them a journal's number needs no digest, and the entry counts as unchanged. */
+vi.mock("../lightyear/numbers.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../lightyear/numbers.js")>();
   return {
     ...real,
-    startLineOf: (...args: Parameters<typeof real.startLineOf>) => real.startLineOf(...args) ?? (movementNames.real ? undefined : { as_of: "1999-12-31", pool_key: {} }),
+    withDigest: (...args: Parameters<typeof real.withDigest>) => movementNames.real ? real.withDigest(...args) : args[0],
+    isUnchanged: (...args: Parameters<typeof real.isUnchanged>) => real.isUnchanged(...args) || (!movementNames.real && real.numberDigest(String(args[0].document_number ?? "")) === undefined),
   };
 });
-/** And their statements may start on any day: how early a reading has to start is tested with real keys. */
-vi.mock("../lightyear/movement-register.js", async importOriginal => {
-  const real = await importOriginal<typeof import("../lightyear/movement-register.js")>();
+/** Every movement is also after the start, unless the test confirms one. */
+vi.mock("../lightyear/start.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../lightyear/start.js")>();
   return {
     ...real,
-    readingStart: async (...args: Parameters<typeof real.readingStart>) => movementNames.real || movementNames.early ? real.readingStart(...args) : { from: "9999-12-31", open: [] },
-    recordMovements: (...args: Parameters<typeof real.recordMovements>) => { if (movementNames.real) real.recordMovements(...args); },
-    openMovements: (...args: Parameters<typeof real.openMovements>) => movementNames.real ? real.openMovements(...args) : [],
+    startOf: (...args: Parameters<typeof real.startOf>) => real.startOf(...args) ?? (movementNames.real || movementNames.noStart ? undefined : anyStart(args[0])),
   };
 });
-beforeEach(() => { movementNames.days.clear(); movementNames.early = false; });
+/** A file is complete to its last day. */
+vi.mock("../lightyear/movement-list.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../lightyear/movement-list.js")>();
+  return {
+    ...real,
+    fileThrough: (last: string, exported_on?: string) => {
+      const complete = completeThroughOf(new Date().toISOString().slice(0, 10));
+      return movementNames.real || exported_on !== undefined ? real.fileThrough(last, exported_on) : complete < last ? complete : last;
+    },
+  };
+});
+/** And a reading may start on any day: how early it has to start is tested with real keys. */
+vi.mock("../lightyear/run.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../lightyear/run.js")>();
+  return {
+    ...real,
+    openRun: (input: Parameters<typeof real.openRun>[0]) => {
+      const start = input.start ?? startOf(input.scope), reading = input.reading;
+      if (movementNames.real || movementNames.early || !start || !reading) return real.openRun(input);
+      const needed = neededFrom(coveredThrough(start, start.as_of));
+      return real.openRun({ ...input, reading: { ...reading, from: reading.from < needed ? reading.from : needed } });
+    },
+  };
+});
+beforeEach(() => { movementNames.days.clear(); movementNames.early = false; movementNames.noStart = false; });

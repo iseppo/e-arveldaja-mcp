@@ -4,9 +4,10 @@ import { readFileCapped } from "../bounded-read.js";
 import { book, content, conserved, files, forgetBooks, input, keyOf, named, open, start, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
 import { twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
-import { BANK_JOURNAL, poolOpening } from "../__fixtures__/lightyear-pool-harness.js";
-import { tradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
-import type { UsdPoolRecord } from "../lightyear/usd-pool.js";
+import { BANK_JOURNAL, POOL_KEY } from "../__fixtures__/lightyear-pool-harness.js";
+import { earlierTradeStore, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
+import { factsOf } from "../lightyear/account-facts.js";
+import { movementStore } from "../lightyear/movement-list.js";
 import type { Journal } from "../types/api.js";
 
 /** The examples of review round 10. As in round 9: every movement is in the books once, or the answer names it. */
@@ -90,20 +91,20 @@ describe("round 10: what an entry made by hand books", () => {
   });
   it("an answer holds only for the entry as the question showed it", async () => {
     const rows = [sap(1, "2026-03-10T09:00:00Z")], books = start("fifo", 0, [entry(8960, "2026-03-10", { 5000: 171, 1120: -171 }, { registered: false })]), env = tool("distributions", books);
-    const { payload } = await env.run({ ...input(MARCH, rows), dry_run: true }), asked = payload.needs_decision?.find(question => question.journal_id === 8960) as Record<string, unknown> | undefined;
+    const { payload } = await env.run({ ...input({ ...MARCH, from: "2026-02-15" }, rows), dry_run: true }), asked = payload.needs_decision?.find(question => question.journal_id === 8960) as Record<string, unknown> | undefined;
     expect(asked).toBeDefined();
     env.ledger.set(8960, entry(8960, "2026-03-10", { 5000: 171, 1550: 150, 8335: 1, 1120: -322 }, { registered: false }));
-    await env.book({ ...input(MARCH, rows), own_entries: [{ journal_id: 8960, books: [], ...(asked!.question_id === undefined ? {} : { question_id: asked!.question_id }) }] });
+    await env.book({ ...input({ ...MARCH, from: "2026-02-15" }, rows), own_entries: [{ journal_id: 8960, books: [], ...(asked!.question_id === undefined ? {} : { question_id: asked!.question_id }) }] });
     const after = await book(rows, MARCH, ["trades"], { ...books, env });
     expect(euros(after, 1120), after.text).toBe(-322);
   });
   it("an entry with a broker's reference made after the start was confirmed is asked about, also on the start day", async () => {
     const row = own(1, "2026-04-01T06:00:00Z", 800, twinIncome("2026-04-01T06:00:00Z", "Interest", "EUR", 8)), begin = start("fifo", null);
     const started = await open([row], { ...MARCH, through: "2026-04-30" }, { ...begin, unseen: 0 }, "2026-03-31");
-    started.env!.ledger.set(8960, entry(8960, "2026-03-31", { 1120: 8, 8400: -8 }, { document_number: `LY:${row.ref}` }));
+    started.env!.ledger.set(9960, entry(9960, "2026-03-31", { 1120: 8, 8400: -8 }, { document_number: `LY:${row.ref}` }));
     const after = await book([row], { ...APRIL, source: "mcp" }, ["distributions"], started);
     expect(euros(after, 1120), after.text).toBe(8);
-    expect(after.text).toContain("8960");
+    expect(after.text).toContain("9960");
   });
 });
 
@@ -116,12 +117,12 @@ describe("round 10: entries of these tools", () => {
     expect(euros(after, 1120), after.text).toBe(-322);
     expect(after.text).toContain("9500");
   });
-  it("a purchase in a monthly entry is not booked again after the trade history is lost", async () => {
+  it("a purchase in a monthly entry is not booked again after the list of movements is lost", async () => {
     const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-03-31T09:00:00Z", 17100, 10)]);
     now("2026-04-09");
     const first = await book(rows, { ...month("mcp", "03", 31), readTo: "2026-04-09" }, ["trades"], start("fifo", 0));
     expect(made(first).map(journal => lines(journal)[1120]), first.text).toEqual([-151]);
-    tradeHistory.replace([]);
+    movementStore.replace([]);
     now("2026-04-17");
     const after = await book(rows, month("csv", "03", 31), ["trades"], first);
     expect([-151, -322], after.text).toContain(euros(after, 1120));
@@ -134,19 +135,19 @@ describe("round 10: entries of these tools", () => {
     change(first, draft!.id!, { is_deleted: true });
     first.env!.ledger.set(9500, { ...structuredClone(draft!), id: 9500, registered: true });
     const started = await open(rows, MARCH, first, "2026-03-31"), env = tool("trades", started);
-    await env.book({ ...input({ ...APRIL, readFrom: "2026-04-01" }, rows), reporting_method: "efs_fair_value", cost_basis: { ...sign("NEW-1"), method: "fifo", as_of: "2026-03-31", lots: first.lots, adjustment_id: "ADJ-99" } });
+    await env.book({ ...input({ ...APRIL, readFrom: "2026-04-01" }, rows), reporting_method: "efs_fair_value", cost_basis: { ...sign("NEW-1"), method: "fifo", as_of: "2026-03-31", lots: first.lots } });
     const after = await book(rows, { ...APRIL, withoutLots: false }, ["trades"], { ...started, env });
     expect(live(after).map(journal => lines(journal)[1120]), after.text).toEqual([-151, -175]);
   });
-  it("a trade history that is full does not stop the bookings after a new start", async () => {
-    const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-04-15T09:00:00Z", 17500)]), first = await book(rows, MARCH, ["trades"], start("fifo", 0)), [row] = tradeHistory.read()!;
-    const many = (count: number) => Array.from({ length: count }, (_, index): TradeHistoryRow => ({ ...structuredClone(row!), journal_id: 100_000 + index, reference: row!.reference.replace("T090000", `T${String(100000 + index).slice(-6)}`).replace(/^OR-2026/, "OR-2025"), date: row!.date.replace("2026", "2025") }));
+  it("a full trade history of an earlier version does not stop the bookings after a new start", async () => {
+    const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-04-15T09:00:00Z", 17500)]), first = await book(rows, MARCH, ["trades"], start("fifo", 0)), row: EarlierTrade = { reference: "OR-20250310T100000-BUY-EUR-SAP-1", date: "2025-03-10", journal_id: 1, kind: "Buy", lightyear_account: "TESTACCT1" };
+    const many = (count: number) => Array.from({ length: count }, (_, index): EarlierTrade => ({ ...row, journal_id: 100_000 + index, reference: row.reference.replace("T100000", `T${String(100000 + index).slice(-6)}`) }));
     const size = JSON.stringify([row], null, 2).length + 60;
-    tradeHistory.upsert(many(Math.floor((1_048_576 - 1000) / size)));
-    const full = (() => { try { tradeHistory.upsert(many(3000)); return false; } catch { return true; } })();
+    earlierTradeStore.upsert(many(Math.floor((1_048_576 - 1000) / size)));
+    const full = (() => { try { earlierTradeStore.upsert(many(3000)); return false; } catch { return true; } })();
     expect(full).toBe(true);
-    let count = tradeHistory.read()!.length;
-    for (let step = 256; step >= 1; step = step === 1 ? 0 : Math.floor(step / 2)) for (;;) { try { tradeHistory.upsert(many(count + step)); count += step; } catch { break; } }
+    let count = earlierTradeStore.read()!.length;
+    for (let step = 256; step >= 1; step = step === 1 ? 0 : Math.floor(step / 2)) for (;;) { try { earlierTradeStore.upsert(many(count + step)); count += step; } catch { break; } }
     const started = await open(rows, MARCH, first, "2026-03-31"), after = await book(rows, APRIL, ["trades"], started);
     expect(made(after).map(journal => lines(journal)[1120]), after.text).toEqual([-151, -175]);
   }, 60_000);
@@ -179,6 +180,7 @@ describe("round 10: what a reading shows", () => {
     expect(started.unopened, started.text).toBeUndefined();
     now("2026-05-20");
     const after = await book(rows, { ...APRIL, source, ...(source === "csv" ? { from: "2026-03-18" } : {}) }, ["trades"], started, { first });
+    if (process.env.DBG) console.log(JSON.stringify(factsOf("start")), started.text.slice(0,3000), JSON.stringify(movementStore.read()));
     expect(named(after, rows[0]!), after.text).toBe(true);
   });
   it("a purchase of the day before the reading that settles inside it is not booked over the owner's entry", async () => {
@@ -213,9 +215,10 @@ describe("round 10: the start line and valuations", () => {
     for (const shown of ["2026-03-10", "2026-03-12"]) expect(text).toContain(shown);
   });
   it("the suggested start works on the day of a valuation without USD", async () => {
-    const checkpoint = { ...poolOpening(0, 0, "1.25", "2026-03-31"), kind: "revaluation", approved: undefined, start_line: undefined } as unknown as UsdPoolRecord;
-    const old = { ...poolOpening(0, 0, "1.25", "2026-02-28"), start_line: undefined } as unknown as UsdPoolRecord, rows = rowsOf([eurbuy("2026-04-10T09:00:00Z", 15100)]);
-    const after = await book(rows, { ...MARCH, through: "2026-04-30" }, ["trades"], { ...start("fifo", null), unseen: 0, pool: [old, checkpoint] });
+    const earlier = (as_of: string): EarlierPoolRecord => ({ record: "checkpoint", kind: "opening", as_of, ts: Date.parse(`${as_of}T23:59:59Z`) / 1000, usd_cents: 0, eur_cents: 0, pool_key: POOL_KEY });
+    const checkpoint = { ...earlier("2026-03-31"), kind: "revaluation" };
+    const old = earlier("2026-02-28"), rows = rowsOf([eurbuy("2026-04-10T09:00:00Z", 15100)]);
+    const after = await book(rows, { ...MARCH, through: "2026-04-30" }, ["trades"], { ...start("fifo", null), unseen: 0, earlier: [old, checkpoint] });
     expect(made(after), after.log).toHaveLength(1);
   });
 });
@@ -223,7 +226,7 @@ describe("round 10: the start line and valuations", () => {
 describe("round 10: smaller things", () => {
   it("a monthly run held by an entry near it asks about that entry", async () => {
     const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100)]), { payload } = await tool("trades", start("fifo", 0, [entry(8960, "2026-04-01", { 1550: 171, 1120: -171 })]))
-      .run({ ...input(MARCH, rows), monthly_mixed: { ...sign("M-1"), month: "2026-03" }, reporting_method: "efs_fair_value", dry_run: true });
+      .run({ ...input({ ...MARCH, from: "2026-02-15" }, rows), monthly_mixed: { ...sign("M-1"), month: "2026-03" }, reporting_method: "efs_fair_value", dry_run: true });
     expect(payload.needs_decision?.some(question => question.journal_id === 8960), JSON.stringify(payload)).toBe(true);
   });
   it("every purchase that is left out by ticker is named", async () => {

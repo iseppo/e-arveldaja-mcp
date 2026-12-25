@@ -35,6 +35,7 @@ export type FxReviewCode =
   | "micro_sale_carrying_value"
   | "pool_sell_gains_unmatched"
   | "pool_sell_proceeds_conflict"
+  | "cost_basis_unresolved"
   | "fx_revaluation_conflict"
   | FxFailureCode
   | "fx_rate_unbound"
@@ -77,6 +78,7 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   usd_pool_funded: "This USD trade moves the USD held at Lightyear. book_lightyear_trades values it from the ECB rate and the USD pool.",
   micro_sale_carrying_value: "Review the carrying value manually and supply verified opening holdings in cost_basis for fifo or weighted_average before booking a sale under the micro abridged cost method. Lightyear’s fee-exclusive gains statement cannot establish it. Later USD pool entries must wait for any unrecorded USD sale.",
   pool_sell_gains_unmatched: "This USD sale has no capital-gains row with the same date and time, ticker and quantity (or more than one), so its cost is unknown. It is not booked, and later USD that leaves waits for it. For FIFO or weighted average supply cost_basis with reconciled opening lots instead of a gains file. For the broker's cost supply the capital-gains statement that holds this sale (capital_gains_file) and repeat. Only if there is no such row, the owner books the sale by hand and answers own_entries, or confirm a new start line (book_lightyear_fx_revaluation, mode \"opening\") with as_of on or after its day and the USD that Lightyear showed then. These tools book nothing up to that day.",
+  cost_basis_unresolved: "The cost of this sale cannot be worked out from the confirmed positions.",
   fx_revaluation_conflict: "A journal with this revaluation's document number already exists but does not match the USD pool's checkpoint for the date; nothing is booked. Check the journal by hand.",
   ecb_rate_unavailable: "No ECB reference rate could be read for this day (no publication within 7 days, or the ECB data API did not answer); nothing is guessed. Retry the dry run later.",
   ecb_rate_not_final: "The ECB reference rate for this day is not final yet (today or later); retry the dry run on a later day.",

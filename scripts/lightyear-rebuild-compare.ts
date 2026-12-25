@@ -21,7 +21,8 @@ import { loadAllConfigs, loadDotenvFiles } from "../src/config.js";
 import { JournalsApi } from "../src/api/journals.api.js";
 import { ReferenceDataApi } from "../src/api/readonly.api.js";
 import { resolveEcbRate } from "../src/fx/ecb-rates.js";
-import { usdCentsToEurCents, lightyearAccountFromFileName, statementPeriodFromFileName, gainsAccountConflict } from "../src/lightyear/usd-pool.js";
+import { lightyearAccountFromFileName, statementPeriodFromFileName, gainsAccountConflict } from "../src/lightyear/file-names.js";
+import { usdCentsToEurCents } from "../src/lightyear/usd-pool.js";
 import {
   GetOnlyHttpClient,
   REBUILD_USAGE,

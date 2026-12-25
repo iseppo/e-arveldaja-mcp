@@ -1,12 +1,8 @@
-import { createHash } from "node:crypto";
 import { compareOrder, eventOrder, type PoolOrder } from "./pool-order.js";
 import { isCashEquivalentTicker } from "./csv.js";
 import type { UsdPoolResult } from "./usd-pool.js";
 
-/**
- * Statement side of the USD pool: one role per USD statement row, which depends on that row's own type only, and the
- * pure checks production (validateUsdPool, the trades valuation, the revaluation) and the read-only rebuild both run.
- */
+/** One role for each USD row of a statement, which depends on that row's own type only. */
 
 /** One role per USD statement row (`row_index`). */
 export type PoolRole =
@@ -89,29 +85,6 @@ export function statementOrder(event: StatementPoolEvent): PoolOrder | null {
   return event.ts === null ? null : eventOrder(event.ref, event.ts, event.usd ?? (event.role === "buy_relief" || event.role === "conversion_out" ? -1 : 1));
 }
 
-/**
- * Normalized source evidence of one pool event (review 2026-11-01 #2): the
- * timestamp and USD quantities of every USD statement row of `ref`, sorted by
- * content (row indexes differ between exports). Stored on the event when it is
- * logged; a later statement covering its day must reproduce it. Null when the
- * statement has no USD row of `ref` or an amount is not whole cents.
- */
-export function poolSourceDigest(rows: readonly PoolStatementRow[], ref: string): string | null {
-  const own: Array<Array<string | number | null>> = [];
-  for (const row of rows) {
-    if (row.reference !== ref || !isUsd(row.ccy)) continue;
-    const amounts = [row.gross_amount, row.fee, row.net_amount].map(value => {
-      const scaled = Math.round(value * 100);
-      return Number.isFinite(value) && Math.abs(value * 100 - scaled) < 1e-6 ? scaled : null;
-    });
-    if (amounts.some(value => value === null)) return null;
-    own.push([row.ts, row.type, row.ticker, String(row.quantity), ...amounts]);
-  }
-  if (own.length === 0) return null;
-  own.sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
-  return createHash("sha256").update(JSON.stringify([ref, own])).digest("hex");
-}
-
 /** Interval of pool history a check covers: rows ordered after `after` and before `until`. */
 export interface PoolInterval {
   after: PoolOrder;
@@ -145,43 +118,6 @@ export function checkSweeps(
     const gross = cents(row.gross_amount);
     if (row.price_per_share !== 1 || row.fee !== 0 || gross === null || gross !== cents(row.quantity) || gross !== cents(row.net_amount)) {
       return { ok: false, code: "usd_pool_fund_price_not_stable", detail: event.ref };
-    }
-  }
-  return { ok: true, value: undefined };
-}
-
-export interface CompletenessInput {
-  interval: PoolInterval;
-  /** Refs with a committed pool record. */
-  committedRefs: ReadonlySet<string>;
-  /** Refs this plan books, or holds together with everything after them. */
-  plannedRefs: ReadonlySet<string>;
-  /** Refs that already have a live `LY:<ref>` (or bare `<ref>`) journal. */
-  bookedRefs: ReadonlySet<string>;
-}
-
-/**
- * Completeness of the statement against the pool log:
- * - any unplaceable USD row blocks the whole pool for this statement;
- * - in the interval: an unsupported row, a booked sweep,
- *   or a pool-logged role that is neither committed nor planned is refused.
- */
-export function checkStatementCompleteness(events: readonly StatementPoolEvent[], input: CompletenessInput): UsdPoolResult<void> {
-  const unplaceable = events.find(event => event.role === "unplaceable");
-  if (unplaceable) return { ok: false, code: "usd_pool_row_unplaceable", detail: unplaceable.ref };
-  for (const event of events) {
-    if (!inInterval(event, input.interval) || input.plannedRefs.has(event.ref)) continue;
-    switch (event.role) {
-      case "unsupported": return { ok: false, code: "usd_pool_unsupported_event", detail: event.ref };
-      case "sweep":
-        if (input.bookedRefs.has(event.ref)) return { ok: false, code: "usd_pool_sweep_booked", detail: event.ref };
-        continue;
-      default:
-        if (input.committedRefs.has(event.ref)) continue;
-        return {
-          ok: false, code: "usd_pool_prerequisite_unbooked",
-          detail: input.bookedRefs.has(event.ref) ? `${event.ref} (booked outside the pool log)` : event.ref,
-        };
     }
   }
   return { ok: true, value: undefined };

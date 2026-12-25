@@ -18,8 +18,6 @@ import {
 import {
   fxOutcomeKey,
   replayFrozenFx,
-  resolveFrozenFxOutcomes,
-  type EcbRateDeps,
   type FrozenFxOutcomes,
 } from "../fx/ecb-rates.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -34,7 +32,6 @@ import {
   type CappedReferenceMatch,
 } from "./conversion-reservations.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
-import { tradeReservedConversionRefs } from "./trade-extraction.js";
 
 export interface LightyearDistribution {
   row_index: number;
@@ -67,11 +64,7 @@ export interface DistributionExtractionResult {
   ecbKeys: Set<string>;
 }
 
-export type LightyearFxSource = "statement" | "ecb";
-
 export interface DistributionExtractionOptions {
-  /** For currencies other than USD. USD income always goes into the USD pool at the ECB rate, whatever it is converted to later. */
-  fxSource?: LightyearFxSource;
   /** ECB outcomes to value with; absent on the first (key-collecting) pass. */
   fxOutcomes?: FrozenFxOutcomes;
 }
@@ -235,7 +228,7 @@ export function extractDistributions(
     const available = availableCandidates.get(distribution) ?? { count: 0, uniqueReference: null };
     // USD joins the pool. Other foreign income with no conversion candidate at all, not
     // even a reserved one, was kept. Both are valued at the ECB rate of the day.
-    if (distribution.currency === "USD" || (options.fxSource === "ecb" && rawProbe.count === 0 && available.count === 0)) {
+    if (distribution.currency === "USD" || (rawProbe.count === 0 && available.count === 0)) {
       valueAtEcbRate(distribution, sourceRowsByIndex.get(distribution.row_index)!, options.fxOutcomes, ecbKeys);
       continue;
     }
@@ -431,17 +424,4 @@ function valueAtEcbRate(
   distribution.fee_eur = feeEur;
   distribution.gross_eur = grossEur;
   distribution.fx_provenance = { ...outcome.rate };
-}
-
-/**
- * The statement's distributions: pass 1 collects the rate keys, pass 2 values the rows
- * (execute passes the plan's frozen outcomes and never fetches).
- */
-export async function extractLightyearDistributions(
-  rows: AccountStatementRow[], fxSource: LightyearFxSource, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes,
-): Promise<{ distributions: LightyearDistribution[]; warnings: string[]; fxOutcomes: FrozenFxOutcomes }> {
-  const reserved = tradeReservedConversionRefs(rows);
-  const fxOutcomes = frozen ?? await resolveFrozenFxOutcomes(extractDistributions(rows, reserved, { fxSource }).ecbKeys, ecb);
-  const extraction = extractDistributions(rows, reserved, { fxSource, fxOutcomes });
-  return { distributions: extraction.distributions, warnings: extraction.warnings, fxOutcomes };
 }

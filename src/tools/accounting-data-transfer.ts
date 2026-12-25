@@ -38,12 +38,11 @@ import { receiptAttachmentDigestStore, RECEIPT_ATTACHMENT_DIGEST_FILE } from "..
 import { camtReviewAcknowledgementStore, CAMT_REVIEW_ACKNOWLEDGEMENT_FILE } from "../camt/review-acknowledgement-store.js";
 import { limitedVatStore, LIMITED_VAT_STORE_FILE } from "../company-vat-status.js";
 import { LockBusyError } from "../file-lock.js";
-import { defaultUsdPoolStore, poolKeyId, rebindUsdPoolRecords, revaluationRecoveryTargets, usdPoolRecordKey, USD_POOL_STORE_FILE, UsdPoolRebindError, withUsdHistoryLock, type UsdPoolRecord } from "../lightyear/usd-pool.js";
-import { tradeAgainstPeriods, tradeHistory, validateTradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { accountFacts, factsOf, isAccountFact, type AccountFact } from "../lightyear/account-facts.js";
 import { costMethodPeriods, COST_METHOD_PERIODS_FILE, validateCostMethodPeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
-import { isMovementMonth, movementRegister, type MovementMonth } from "../lightyear/movement-register.js";
-import { isOwnEntryAnswer, ownEntryAnswers, type OwnEntryAnswer } from "../lightyear/own-entries.js";
-import { mixedEventsMatch } from "../lightyear/mixed-event-integrity.js";
+import { EARLIER_POOL_FILE, EARLIER_TRADES_FILE, earlierPoolStore, earlierTradeStore, isEarlierPoolRecord, isEarlierTrade, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
+import { withLightyearLock } from "../lightyear/history-lock.js";
+import { isMovementMonth, movementStore } from "../lightyear/movement-list.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -64,11 +63,12 @@ export const STATE_STORE_FILES = [
   RECEIPT_ATTACHMENT_DIGEST_FILE,
   CAMT_REVIEW_ACKNOWLEDGEMENT_FILE,
   LIMITED_VAT_STORE_FILE,
-  "lightyear-usd-pool.json",
-  "lightyear-trade-history.json",
+  EARLIER_POOL_FILE,
+  EARLIER_TRADES_FILE,
+  // Written in this order: what was read before the fact that it was read.
+  "lightyear-movement-list.json",
   COST_METHOD_PERIODS_FILE,
-  "lightyear-movements.json",
-  "lightyear-own-entries.json",
+  "lightyear-account.json",
 ] as const;
 export type StateStoreFile = typeof STATE_STORE_FILES[number];
 const STATE_STORE_LABELS: Record<StateStoreFile, string> = {
@@ -76,12 +76,17 @@ const STATE_STORE_LABELS: Record<StateStoreFile, string> = {
   "receipt-attachment-digests.json": "receipt attachment digests (receipt-attachment-digests.json)",
   "camt-review-acknowledgements.json": "CAMT review acknowledgements (camt-review-acknowledgements.json)",
   "limited-vat.json": "Limited-VAT settings (limited-vat.json)",
-  "lightyear-usd-pool.json": "Lightyear USD pool records",
-  "lightyear-trade-history.json": "Lightyear trade history",
+  "lightyear-usd-pool.json": "Lightyear USD records of versions up to 0.64",
+  "lightyear-trade-history.json": "Lightyear orders of versions up to 0.64",
+  "lightyear-movement-list.json": "Lightyear movements that were read",
   "lightyear-cost-method-periods.json": "Lightyear cost method periods",
-  "lightyear-movements.json": "Lightyear movements that were read",
-  "lightyear-own-entries.json": "the owner's answers about Lightyear entries made by hand",
+  "lightyear-account.json": "Lightyear start, answers and valuations",
 };
+/** They describe one calculation, so they are taken over together or not at all. */
+const LIGHTYEAR_FILES = ["lightyear-movement-list.json", COST_METHOD_PERIODS_FILE, "lightyear-account.json"] as const satisfies readonly StateStoreFile[];
+/** They are only read to propose a start, so another history never replaces them. */
+const EARLIER_FILES: readonly string[] = [EARLIER_POOL_FILE, EARLIER_TRADES_FILE];
+const isLightyearFile = (name: string) => (LIGHTYEAR_FILES as readonly string[]).includes(name);
 /** Minimal per-store record shape: the fields each store keys or reads by. */
 function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): boolean {
   switch (name) {
@@ -89,11 +94,11 @@ function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): b
     case "receipt-attachment-digests.json": return typeof r.sha256 === "string" && typeof r.entity_id === "number";
     case "camt-review-acknowledgements.json": return Object.keys(r).length > 0;
     case "limited-vat.json": return typeof r.key === "string" && typeof r.kind === "string";
-    case "lightyear-usd-pool.json": return r.record === "event" || r.record === "checkpoint";
-    case "lightyear-trade-history.json": return typeof r.reference === "string" && Array.isArray(r.postings);
+    case "lightyear-usd-pool.json": return isEarlierPoolRecord(r as unknown as EarlierPoolRecord);
+    case "lightyear-trade-history.json": return isEarlierTrade(r as unknown as EarlierTrade);
+    case "lightyear-movement-list.json": return isMovementMonth(r as unknown as Parameters<typeof isMovementMonth>[0]);
     case "lightyear-cost-method-periods.json": return typeof r.method === "string";
-    case "lightyear-movements.json": return isMovementMonth(r as unknown as MovementMonth);
-    case "lightyear-own-entries.json": return isOwnEntryAnswer(r as unknown as OwnEntryAnswer);
+    case "lightyear-account.json": return isAccountFact(r as unknown as AccountFact);
   }
 }
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -434,14 +439,7 @@ export interface ImportStateStorePlan {
   name: StateStoreFile;
   status: "new" | "identical" | "differs";
   action: "write" | "none" | "replace" | "held";
-  hold?: "state_store_exists" | "state_store_server_mismatch" | "usd_pool_identity_conflict" | "cost_method_conflict";
-  archive_file?: string;
-  retained_intents?: number;
-  conflict?: {
-    reason: UsdPoolRebindError["reason"] | "pending_attempt" | "checkpoint_conflict" | "target_mismatch" | "invalid_history";
-    source: "local" | "export" | "combined";
-    record_number?: number;
-  };
+  hold?: "state_store_exists" | "state_store_server_mismatch" | "lightyear_write_unfinished";
   imported_records: number;
   local_records: number;
 }
@@ -451,8 +449,8 @@ interface ImportPlan {
   rules: ImportRuleFilePlan[];
   state: ImportStateStorePlan[];
   ruleWrites: Array<{ rel: string; content: string }>;
-  stateWrites: Array<{ name: StateStoreFile; records: Record<string, unknown>[]; archive?: { file: string; content: string } }>;
-  costMethodNotes: string[];
+  stateWrites: Array<{ name: StateStoreFile; records: Record<string, unknown>[]}>;
+  lightyearNotes: string[];
 }
 
 export type ImportHoldCode = "rule_file_differs" | "rule_file_invalid" | NonNullable<ImportStateStorePlan["hold"]>;
@@ -531,13 +529,6 @@ function parseStateContent(name: StateStoreFile, content: string): Record<string
     }
     return stripStamp(value);
   });
-  if (name === "lightyear-trade-history.json") {
-    try {
-      validateTradeHistory(rows as unknown as TradeHistoryRow[]);
-    } catch {
-      throw new TransferRefusal("import_file_invalid", "Invalid Lightyear trade history. Check the original company export.");
-    }
-  }
   if (name === COST_METHOD_PERIODS_FILE) {
     try {
       validateCostMethodPeriods(rows as unknown as CostMethodPeriod[]);
@@ -577,166 +568,22 @@ export function parseCompanyDataExport(text: string): CompanyDataExportFile {
   return parsed.data;
 }
 
-/** A reviewed replacement selects one clean history, never a union of
- * competing ledgers. Outstanding journal attempts must still be recovered. */
-function planUsdPool(
-  plan: ImportPlan, local: Record<string, unknown>[], incoming: Record<string, unknown>[], replace: boolean,
-): void {
-  const name = USD_POOL_STORE_FILE;
-  const base = { name, imported_records: incoming.length, local_records: local.length } as const;
-  const identity = getBundleRecordIdentity().stableIdentity;
-  type Conflict = NonNullable<ImportStateStorePlan["conflict"]>;
-  const hold = (conflict: Conflict) => {
-    plan.state.push({ ...base, status: local.length ? "differs" : "new", action: "held", hold: "usd_pool_identity_conflict", conflict });
-  };
-  const invalid = (source: Conflict["source"], error: unknown, index?: number) => hold(error instanceof UsdPoolRebindError
-    ? { source, reason: error.reason, record_number: (index ?? error.recordIndex) + 1 }
-    : { source, reason: "invalid_history" });
-  const own = local as unknown as UsdPoolRecord[];
-  let imported: UsdPoolRecord[];
-  try {
-    imported = rebindUsdPoolRecords(incoming as unknown as UsdPoolRecord[], identity);
-  } catch (error) {
-    return invalid("export", error);
+/** Holds the Lightyear records together when one of them cannot be taken over. */
+function holdLightyear(plan: ImportPlan): void {
+  const stores = plan.state.filter(store => isLightyearFile(store.name));
+  if (!stores.some(store => store.action !== "none")) return;
+  const open = factsOf("unfinished").length;
+  if (open) {
+    plan.lightyearNotes.push("The Lightyear records are held, because e-arveldaja gave no clear answer to an earlier Lightyear entry of this computer. Repeat the preview of book_lightyear_trades until it says that the entry was found or the owner has confirmed that it is missing, then import again.");
+  } else if (stores.some(store => store.hold === "state_store_exists")) {
+    plan.lightyearNotes.push("This computer already has Lightyear records of this company. The movements that were read, the cost method and the confirmed start belong together, so all of them stay as they are. Naming one of them in replace_state_stores replaces all of them with the export's.");
   }
-  const records = imported.map(row => ({ ...row }));
-  let current: UsdPoolRecord[] | undefined;
-  try {
-    current = identity.startsWith("company:") ? rebindUsdPoolRecords(own, identity) : own;
-  } catch (error) {
-    // A conflicting destination cannot even be read by the booking store.
-    // Allow recovery only from a separately reviewed, non-empty replacement.
-    if (!replace || !records.length) return invalid("local", error);
-  }
-  const byKey = new Map(imported.map(row => [usdPoolRecordKey(row), row]));
-  let retained = 0;
-  try {
-    const previous: UsdPoolRecord[] = [];
-    for (const [index, row] of own.entries()) {
-      let normalized: UsdPoolRecord;
-      try {
-        // Even stores still scoped to an individual key must rebind any
-        // pending attempt before comparing it with the incoming history.
-        normalized = !current || (row.record === "event" && row.state === "intent")
-          ? rebindUsdPoolRecords([row], identity)[0]!
-          : current[index]!;
-      } catch (error) {
-        return invalid("local", error, index);
-      }
-      previous.push(normalized);
-      if (row.record !== "event" || row.state !== "intent") continue;
-      const intent = normalized;
-      const key = usdPoolRecordKey(intent);
-      const existing = byKey.get(key);
-      if (existing) {
-        if (canonicalPlanJson(existing) !== canonicalPlanJson(intent)) return hold({ source: "local", reason: "pending_attempt", record_number: index + 1 });
-        continue;
-      }
-      byKey.set(key, intent);
-      records.push({ ...intent });
-      retained++;
-    }
-    // All incoming and retained USD rows now share the destination identity.
-    // Booking requires one broker target per Lightyear account.
-    const targets = new Map<string, string>();
-    for (const [index, { pool_key }] of records.entries()) {
-      const target = poolKeyId(pool_key);
-      const prior = targets.get(pool_key.lightyear_account);
-      if (prior !== undefined && prior !== target) {
-        return hold(index < imported.length
-          ? { source: "export", reason: "target_mismatch", record_number: index + 1 }
-          : { source: "combined", reason: "target_mismatch" });
-      }
-      targets.set(pool_key.lightyear_account, target);
-    }
-    if (!revaluationRecoveryTargets(records, previous)) return hold({ source: "combined", reason: "checkpoint_conflict" });
-  } catch (error) {
-    return invalid("combined", error);
-  }
-  if (!local.length) {
-    if (records.length) plan.stateWrites.push({ name, records });
-    plan.state.push({ ...base, status: records.length ? "new" : "identical", action: records.length ? "write" : "none" });
-    return;
-  }
-  // Compare the effective replacement, including retained intents, so
-  // retrying a completed transfer does not create a second archive.
-  if (current && canonicalPlanJson(current) === canonicalPlanJson(records)) {
-    plan.state.push({ ...base, status: "identical", action: "none", ...(retained ? { retained_intents: retained } : {}) });
-    return;
-  }
-  if (!replace) {
-    plan.state.push({ ...base, status: "differs", action: "held", hold: "state_store_exists" });
-    return;
-  }
-  const content = JSON.stringify(local, null, 2);
-  const file = `lightyear-usd-pool.archive-${sha256(content)}.json`;
-  plan.state.push({ ...base, status: "differs", action: "replace", archive_file: file, retained_intents: retained });
-  plan.stateWrites.push({ name, records, archive: { file, content } });
-}
-
-function usdPoolNotes(plan: ImportPlan): string[] {
-  const store = plan.state.find(s => s.name === USD_POOL_STORE_FILE);
-  if (store?.conflict) {
-    const { source, reason, record_number } = store.conflict;
-    const problem = {
-      multiple_histories: "Multiple histories describe one account. Verify which history agrees with the journals.",
-      duplicate_record: "Two records share a key. Verify the source history before exporting again.",
-      invalid_pool_key: "The account identity is invalid. Check the broker account and dimension.",
-      invalid_trade_title: "The trade title conflicts with the USD record. Verify the journal, trade type and reporting method.",
-      checkpoint_mismatch: "The checkpoint belongs to a different account. Check the event and checkpoint together.",
-      pending_attempt: "A pending journal attempt differs from the export. Verify the journal and recover the attempt first.",
-      checkpoint_conflict: "A pending revaluation conflicts with a checkpoint. Verify the journal ID, date and postings before recovery.",
-      invalid_history: "The history could not be validated. Check the source records before retrying.",
-      target_mismatch: "One Lightyear account maps to different broker targets. Reconcile the account, dimension and pending journal attempts before importing.",
-    }[reason];
-    const remedy = source === "local" && (reason === "multiple_histories" || reason === "duplicate_record")
-      ? " Preview a verified export containing non-empty USD history with lightyear-usd-pool.json in replace_state_stores."
-      : "";
-    return [`Lightyear USD pool held. ${problem} Check ${source} history${record_number ? ` record ${record_number}` : ""}.${remedy}`];
-  }
-  return store?.archive_file
-    ? [`The replacement saves this company's previous USD pool records to a private archive in the rules directory (${store.archive_file}). It retains ${store.retained_intents} additional pending journal attempts for recovery. Check the selected history before approving.`]
-    : [];
-}
-
-/** Trades and the saved cost method must agree after the import, or every later sale would be held. Returns the notes for the owner. */
-function holdCostMethodConflicts(dir: string, plan: ImportPlan, doc: CompanyDataExportFile): string[] {
-  const names = ["lightyear-trade-history.json", USD_POOL_STORE_FILE] as const;
-  const status = (name: StateStoreFile) => plan.state.find(s => s.name === name)?.status;
-  const written = (name: StateStoreFile) => plan.stateWrites.find(w => w.name === name)?.records;
-  const exported = (name: StateStoreFile) => {
-    const file = doc.files.find(f => f.path === name);
-    return file ? parseStateContent(name, file.content) : [];
-  };
-  const local = (name: StateStoreFile) => readOwnStateRecords(dir, name).own;
-  const ordered = (periods: Record<string, unknown>[]) => [...periods as unknown as CostMethodPeriod[]].sort((a, b) => (a.from ?? "").localeCompare(b.from ?? ""));
-  const against = (periods: Record<string, unknown>[], [history, pool]: Record<string, unknown>[][], own: Record<string, unknown>[]) =>
-    tradeAgainstPeriods(ordered(periods), history as unknown as TradeHistoryRow[], pool as unknown as UsdPoolRecord[], ordered(own));
-  const here = local(COST_METHOD_PERIODS_FILE);
-  const there = exported(COST_METHOD_PERIODS_FILE);
-  const notes: string[] = [];
-  const arriving = written(COST_METHOD_PERIODS_FILE);
-  if (arriving) {
-    const trade = against(arriving, names.map(name => written(name) || status(name) === "identical" ? [] : local(name)), here);
-    if (!trade) return [];
-    holdStore(plan, COST_METHOD_PERIODS_FILE, "cost_method_conflict");
-    notes.push(`The export's Lightyear cost method does not fit this computer's own trades, so it is held. ${trade} Settle with the owner which entry is wrong before importing.`);
-  }
-  if (status(COST_METHOD_PERIODS_FILE) === "identical") return notes;
-  const trade = against(here, names.map(name => written(name) ?? []), there);
-  if (!trade) return notes;
-  for (const name of names) if (written(name)) holdStore(plan, name, "cost_method_conflict");
-  notes.push(`The export's Lightyear trades do not fit the cost method saved on this computer, so they are held. ${trade} ` + (arriving ? "" : there.length
-    ? `If the owner confirms the export's method, preview again with ${COST_METHOD_PERIODS_FILE} in replace_state_stores.`
-    : "This export has no saved method. Book one statement with trades on the other computer with this version, export again and preview with " +
-      `${COST_METHOD_PERIODS_FILE} in replace_state_stores. Or save the same method here with book_lightyear_trades (earlier_gains_method and, for a change, capital_gains_method_change), then repeat the preview.`));
-  return notes;
+  const hold = open ? "lightyear_write_unfinished" : stores.find(store => store.hold)?.hold;
+  if (hold) for (const store of stores) if (store.action !== "none") holdStore(plan, store.name, hold);
 }
 
 function holdStore(plan: ImportPlan, name: StateStoreFile, hold: ImportStateStorePlan["hold"]): void {
   const store = plan.state.find(s => s.name === name)!;
-  delete store.archive_file;
-  delete store.retained_intents;
   Object.assign(store, { action: "held", hold });
   plan.stateWrites = plan.stateWrites.filter(w => w.name !== name);
 }
@@ -749,8 +596,11 @@ function buildImportPlan(
   serverMismatch: boolean,
   legacy: ReturnType<typeof pendingLegacyRules>,
 ): ImportPlan {
-  const plan: ImportPlan = { rules: [], state: [], ruleWrites: [], stateWrites: [], costMethodNotes: [] };
-  for (const file of doc.files) {
+  const plan: ImportPlan = { rules: [], state: [], ruleWrites: [], stateWrites: [], lightyearNotes: [] };
+  const names = new Set(doc.files.map(file => file.path)), replacesLightyear = LIGHTYEAR_FILES.some(name => replaceStateStores.has(name));
+  // A Lightyear file that the export does not have is an empty one.
+  const missing = LIGHTYEAR_FILES.some(name => names.has(name)) ? LIGHTYEAR_FILES.filter(name => !names.has(name)).map(path => ({ path, kind: "state" as const, content: "[]" })) : [];
+  for (const file of [...doc.files, ...missing]) {
     if (file.kind === "rule") {
       if (file.path === "index.md" || file.path === "log.md") {
         plan.rules.push({ path: file.path, status: "skipped", action: "none" });
@@ -818,10 +668,6 @@ function buildImportPlan(
           : { ...base, status: local.length === 0 ? "new" : "differs", action: "held", hold: "state_store_server_mismatch" });
         continue;
       }
-      if (name === USD_POOL_STORE_FILE) {
-        planUsdPool(plan, local, imported, replaceStateStores.has(name));
-        continue;
-      }
       if (local.length === 0) {
         if (imported.length === 0) plan.state.push({ ...base, status: "identical", action: "none" });
         else {
@@ -834,7 +680,7 @@ function buildImportPlan(
         plan.state.push({ ...base, status: "identical", action: "none" });
         continue;
       }
-      if (replaceStateStores.has(name)) {
+      if (replaceStateStores.has(name) || (replacesLightyear && isLightyearFile(name))) {
         plan.state.push({ ...base, status: "differs", action: "replace" });
         plan.stateWrites.push({ name, records: imported });
       } else {
@@ -842,25 +688,9 @@ function buildImportPlan(
       }
     }
   }
-  const historyName = "lightyear-trade-history.json";
-  // The method describes the trades it was exported with, never a different local history.
-  const periods = plan.state.find(s => s.name === COST_METHOD_PERIODS_FILE);
-  const history = plan.state.find(s => s.name === historyName);
-  if (periods?.action === "write" && (history ? history.action === "held" : readOwnStateRecords(dir, historyName).own.length)) {
-    holdStore(plan, COST_METHOD_PERIODS_FILE, "state_store_exists");
-  }
-  plan.costMethodNotes = holdCostMethodConflicts(dir, plan, doc);
-  if (plan.stateWrites.some(w => w.name === USD_POOL_STORE_FILE || w.name === historyName)) {
-    const resulting = (name: StateStoreFile) => plan.stateWrites.find(w => w.name === name)?.records ?? readOwnStateRecords(dir, name).own;
-    try {
-      const history = validateTradeHistory(resulting(historyName) as unknown as TradeHistoryRow[]);
-      if (!mixedEventsMatch(resulting(USD_POOL_STORE_FILE) as unknown as UsdPoolRecord[], history)) {
-        throw new Error("Missing or altered monthly USD events.");
-      }
-    } catch {
-      throw new TransferRefusal("trade_history_conflict", "Monthly trade history and USD movements do not match. Reconcile both stores and import them together.");
-    }
-  }
+  holdLightyear(plan);
+  const order = (name: StateStoreFile) => STATE_STORE_FILES.indexOf(name);
+  plan.stateWrites.sort((a, b) => order(a.name) - order(b.name));
   return plan;
 }
 
@@ -884,11 +714,7 @@ function resetStateCaches(): void {
   receiptAttachmentDigestStore.reset();
   camtReviewAcknowledgementStore.reset();
   limitedVatStore.reset();
-  defaultUsdPoolStore.reset();
-  tradeHistory.reset();
-  costMethodPeriods.reset();
-  movementRegister.reset();
-  ownEntryAnswers.reset();
+  for (const store of [earlierPoolStore, earlierTradeStore, movementStore, costMethodPeriods, accountFacts]) store.reset();
 }
 
 interface ImportArgs {
@@ -932,8 +758,9 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   const stateNames = new Set(doc.files.filter(f => f.kind === "state").map(f => f.path));
   const applyRuleFiles = [...new Set(args.apply_rule_files ?? [])].sort();
   const replaceStateStores = [...new Set(args.replace_state_stores ?? [])].sort();
-  if (replaceStateStores.includes("lightyear-trade-history.json")) {
-    return refuse("trade_history_conflict", "Lightyear trade history can only be imported into an empty store. Reconcile existing bookings before migration.");
+  const earlier = replaceStateStores.find(name => EARLIER_FILES.includes(name));
+  if (earlier) {
+    return refuse("earlier_records_kept", `${earlier} holds records of an earlier version. They are only read to propose a start for the Lightyear bookings, so they can only be imported when this computer has none.`);
   }
   const unknownRule = applyRuleFiles.find(rel => !ruleNames.has(rel));
   if (unknownRule) return refuse("unknown_file", `apply_rule_files names ${JSON.stringify(unknownRule)}, which is not a rule file in this export.`);
@@ -962,11 +789,8 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   };
   const touchedRules = [...ruleNames].filter(rel => rel !== "index.md" && rel !== "log.md");
   const touchedState = [...stateNames] as StateStoreFile[];
-  if (stateNames.has(USD_POOL_STORE_FILE) || stateNames.has("lightyear-trade-history.json") || stateNames.has(COST_METHOD_PERIODS_FILE)) {
-    for (const name of [USD_POOL_STORE_FILE, "lightyear-trade-history.json", COST_METHOD_PERIODS_FILE] as const) {
-      if (!touchedState.includes(name)) touchedState.push(name);
-    }
-  }
+  const touchesLightyear = touchedState.some(name => isLightyearFile(name) || EARLIER_FILES.includes(name));
+  if (touchesLightyear) touchedState.push(...LIGHTYEAR_FILES.filter(name => !stateNames.has(name)));
   // Read once per locked pass. A first rule write migrates all legacy
   // concepts, so even an edit to a different legacy rule needs a new review.
   const localSnapshot = () => {
@@ -1046,11 +870,11 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         ...(plan.legacyMigration ? { legacy_migration: plan.legacyMigration } : {}) },
       held,
       ...(truncated ? { diffs_truncated: true as const } : {}),
-      notes: [...notes, ...usdPoolNotes(plan), ...plan.costMethodNotes, ...(plan.legacyMigration ? [
+      notes: [...notes, ...plan.lightyearNotes, ...(plan.legacyMigration ? [
         `Before importing, migrate the local legacy rules into the active bundle (${plan.legacyMigration.concept_count} concept files). ` +
         (plan.legacyMigration.archive_if_absent ? "The original will be renamed with a .migrated suffix if possible." : "A .migrated archive already exists, so the original will remain in place."),
       ] : [])],
-      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. A rule file the rule reader would reject (rule_file_invalid, see its problem) is never written. For state_store_exists, replace_state_stores replaces this company's records except Lightyear trade history, which requires an empty destination. For cost_method_conflict follow the note. It cannot override a server mismatch, conflicting USD history in the export or a conflict with a pending journal attempt. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
+      next_step_summary: "Show the owner all proposed writes, migrations and holds. To replace a differing rule, name it in apply_rule_files. A rule file the rule reader would reject (rule_file_invalid, see its problem) is never written. For state_store_exists, replace_state_stores replaces this company's records. For Lightyear records follow the note. It cannot override a server mismatch or an unfinished Lightyear entry. Preview any changes again. Only after approval, call again with the same file_path, apply_rule_files and replace_state_stores, execute: true and this plan_handle.",
     };
     return respond(payload);
   }
@@ -1083,15 +907,14 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         writeImportedRuleFiles(bundle, plan.ruleWrites, plan.ruleWrites.map(w => `imported ${w.rel} (company data import)`));
       }
       for (const write of plan.stateWrites) {
-        if (write.archive) writePrivateFile(resolve(bundle.dir, write.archive.file), write.archive.content);
         writeStateStore(bundle.dir, write.name, write.records);
       }
       return { plan };
     });
     // Booking holds this lock across the live reads and the subsequent
     // intent write. Revalidate the snapshot only after that sequence ends.
-    outcome = [USD_POOL_STORE_FILE, "lightyear-trade-history.json", COST_METHOD_PERIODS_FILE].some(name => touchedState.includes(name as StateStoreFile))
-      ? await withUsdHistoryLock(getBundleRecordIdentity().stableIdentity, async () => apply())
+    outcome = touchesLightyear
+      ? await withLightyearLock(getBundleRecordIdentity().stableIdentity, async () => apply())
       : apply();
   } catch (error) {
     resetStateCaches();
@@ -1125,7 +948,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
     status: nothing ? "nothing_to_import" : "imported",
     written,
     held: heldOf(plan),
-    notes: [...notes, ...usdPoolNotes(plan), "Imported state records were restamped to this connection. Nothing was changed in e-arveldaja."],
+    notes: [...notes, ...plan.lightyearNotes, "Imported state records were restamped to this connection. Nothing was changed in e-arveldaja."],
   };
   return respond(payload);
 }
@@ -1136,7 +959,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
 
 export function registerAccountingDataTransferTool(server: McpServer, api: ApiContext, runtimeSafetyContext: RuntimeSafetyContext): void {
   registerTool(server, "accounting_data_transfer",
-    "Move this company's local MCP data (saved booking and annual-report rules, plus local state: statement balances, receipt digests, CAMT acknowledgements, limited-VAT settings, Lightyear USD pool) to another machine or a new API key. " +
+    "Move this company's local MCP data (saved booking and annual-report rules, plus local state: statement balances, receipt digests, CAMT acknowledgements, limited-VAT settings, Lightyear start, movements and cost method) to another machine or a new API key. " +
     "export = write one .json file (new file only, 0600; no credentials). import = dry run (per file new / identical / differs, row-level rule diffs, state record counts) → owner approval → execute:true + plan_handle. " +
     "Refused for another company (company_mismatch). Existing state is never overwritten unless named in replace_state_stores; a differing rule file is written only when named in apply_rule_files. Nothing is changed in e-arveldaja.",
     {

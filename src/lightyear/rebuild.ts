@@ -1,42 +1,28 @@
 /**
- * Read-only Lightyear year rebuild (plan Q5): every journal the Lightyear tools
- * would create for a period from one statement + one capital-gains file,
- * starting from an in-memory pool opening, and a comparison with the books.
- *
- * The simulation runs the production planners (`extractLightyearDistributions`,
- * `planLightyearDistributions`, `planLightyearTrades` — the same code
- * `book_lightyear_distributions` / `book_lightyear_trades` run) against an
- * in-memory ledger and an in-memory pool store. It never writes: no API
- * mutation, no pool store file, no plan handle, no audit entry.
+ * What the Lightyear tools would book for a period from one statement and one capital-gains file, from an asserted start, and a
+ * comparison with the books. The planners are those of the booking tools, over journals that exist only in memory. Nothing is
+ * written: no journal, no saved record, no plan.
  */
 import { HttpClient } from "../http-client.js";
 import type { Config } from "../config.js";
-import type { ApiContext } from "../tools/crud-tools.js";
 import type { Account, AccountDimension, Journal, Posting } from "../types/api.js";
 import { validatePostingDimensions } from "../account-validation.js";
+import { dayAfter } from "../financial-period.js";
 import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
-import { endOfDaySeconds } from "./pool-order.js";
-import {
-  canonicalPoolPostings,
-  isEurJournal,
-  usdCentsToEurCents,
-  usdPoolRecordKey,
-  type PoolKey,
-  type PoolPosting,
-  type UsdPoolCheckpoint,
-  type UsdPoolEvent,
-  type UsdPoolRecord,
-  type UsdPoolStore,
-} from "./usd-pool.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
-import { extractLightyearDistributions } from "./distribution-extraction.js";
+import type { StartFact } from "./account-facts.js";
+import type { ReportingMethod } from "./cost-basis.js";
 import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
-import { planLightyearDistributions } from "./distribution-planner.js";
+import { incomeOf, planLightyearDistributions } from "./distribution-planner.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
+import { canonicalPoolPostings, isEurJournal, type PoolPosting } from "./journal-evidence.js";
+import { baseNumber, withDigest } from "./numbers.js";
+import type { Opening } from "./positions.js";
+import type { LyPosting } from "./projection-types.js";
+import type { Replay } from "./replay.js";
+import { runOver } from "./run.js";
 import { planLightyearTrades } from "./trade-planner.js";
-import type { PendingPoolEvent } from "./projection-types.js";
 import type { TradesProjection } from "./trade-projection.js";
-import type { CostBasisInput } from "./cost-basis.js";
-import type { MonthlySummary } from "./monthly-buys.js";
+import { usdCentsToEurCents } from "./usd-pool.js";
 
 /** HTTP client that refuses every non-GET request before it is sent. */
 export class GetOnlyHttpClient extends HttpClient {
@@ -81,9 +67,7 @@ export interface ProposedJournal {
   document_number: string;
   date: string;
   source: "distribution" | "trade";
-  /** The pool record this journal (or journal-free record) carries, if any. */
-  pool_kind?: UsdPoolEvent["kind"];
-  /** True for a journal-free pool conversion: recorded in the pool, no journal. */
+  /** An exchange without a fee or a difference: it needs no journal. */
   journal_free: boolean;
   postings: PoolPosting[];
 }
@@ -137,8 +121,6 @@ export interface SimulateParams {
   statementPeriod?: { from: string; to: string } | null;
 }
 
-const CONNECTION = "lightyear-rebuild";
-
 function rowDay(row: AccountStatementRow): string | null {
   const ts = lightyearTimestampSeconds(row.date);
   return ts === null ? null : new Date(ts * 1000).toISOString().slice(0, 10);
@@ -146,43 +128,6 @@ function rowDay(row: AccountStatementRow): string | null {
 
 function cents(amount: number): number {
   return Math.round(amount * 100);
-}
-
-/** An in-memory pool store: the rebuild never touches the bundle file. */
-function memoryStore(initial: UsdPoolRecord[]): UsdPoolStore & { records: () => UsdPoolRecord[] } {
-  let records = initial.map(record => structuredClone(record));
-  return {
-    simulated: true,
-    records: () => records,
-    read: () => records.map(record => structuredClone(record)),
-    upsert(next) {
-      const keys = new Set(next.map(usdPoolRecordKey));
-      records = [...records.filter(record => !keys.has(usdPoolRecordKey(record))), ...next.map(record => structuredClone(record))];
-    },
-    remove(keys) {
-      const drop = new Set(keys);
-      records = records.filter(record => !drop.has(usdPoolRecordKey(record)));
-    },
-    reset() {},
-  };
-}
-
-/** A read-only in-memory journals API over the simulated ledger. */
-function memoryApi(ledger: Map<number, Journal>): ApiContext {
-  const refuse = async () => { throw new Error("Read-only rebuild: no API call."); };
-  const journals = {
-    connectionFingerprint: CONNECTION,
-    invalidateListCache: () => {},
-    listAll: async () => [...ledger.values()].map(journal => structuredClone(journal)),
-    listAllWithPostings: async () => [...ledger.values()].map(journal => structuredClone(journal)),
-    get: async (id: number) => {
-      const journal = ledger.get(id);
-      if (!journal) throw new Error(`journal ${id} not in the simulated ledger`);
-      return structuredClone(journal);
-    },
-    create: refuse,
-  };
-  return { journals, readonly: { getAccounts: refuse, getAccountDimensions: refuse } } as unknown as ApiContext;
 }
 
 export interface SimulateBookingsParams {
@@ -196,107 +141,62 @@ export interface SimulateBookingsParams {
   /** Rates already resolved for every day the pool needs: nothing is fetched. */
   frozen?: FrozenFxOutcomes;
   chart?: SimulateParams["chart"];
-  /** Own position ledger instead of broker gains, as in book_lightyear_trades. */
-  cost_basis?: CostBasisInput;
-  reporting_method?: MonthlySummary["reporting_method"];
+  /** Confirmed positions instead of the broker's gains, as in book_lightyear_trades. */
+  opening_lots?: Opening;
+  reporting_method?: ReportingMethod;
 }
 
-/** Run the booking planners over `rows` from an in-memory pool opening; nothing is persisted. */
-export async function simulateLightyearBookings(params: SimulateBookingsParams): Promise<{
-  journals: ProposedJournal[]; reviews: RebuildReview[]; warnings: string[]; events: UsdPoolEvent[]; trades: TradesProjection;
-}> {
-  const { accounts, opening, rows } = params;
-  const key: PoolKey = {
-    connection_fingerprint: CONNECTION, lightyear_account: params.lightyearAccount.toUpperCase(),
-    broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id ?? null, currency: "USD",
+/** The booking planners over `rows` from an asserted start. Income first, as the owner books it, then trades and conversions beside it. */
+export async function simulateLightyearBookings(params: SimulateBookingsParams): Promise<{ journals: ProposedJournal[]; reviews: RebuildReview[]; warnings: string[]; replay: Replay; trades: TradesProjection }> {
+  const { accounts, opening, rows } = params, ledger: Journal[] = [], journals: ProposedJournal[] = [], reviews: RebuildReview[] = [], warnings: string[] = [];
+  const start: StartFact = {
+    kind: "start", lightyear_account: params.lightyearAccount.toUpperCase(), broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id ?? null,
+    as_of: opening.as_of, usd_cents: opening.usd_cents, eur_cents: opening.eur_cents, basis: "ecb", rate: opening.rate, rate_date: opening.as_of, last_journal_id: 0, seen_from: dayAfter(opening.as_of), before: [],
   };
-  const openingRecord: UsdPoolCheckpoint = {
-    record: "checkpoint", pool_key: key, kind: "opening", start_line: true, as_of: opening.as_of, ts: endOfDaySeconds(opening.as_of),
-    usd_cents: opening.usd_cents, eur_cents: opening.eur_cents, fx_cents: 0, journal_id: null, document_number: null,
-    rate: opening.rate, rate_date: opening.as_of, approved: true, postings: [], recorded_at: "rebuild",
-  };
-  const store = memoryStore([openingRecord]);
-  const ledger = new Map<number, Journal>();
-  const api = memoryApi(ledger);
-  const journals: ProposedJournal[] = [];
-  const reviews: RebuildReview[] = [];
-  const warnings: string[] = [];
-  type Command = { reference: string; date: string; postings: Array<{ accounts_id: number; accounts_dimensions_id?: number; type: "D" | "C"; amount: number }>; poolEvent?: PendingPoolEvent };
-  // As the booking tools: every posting of the projection is validated against
-  // the chart first (a unique dimension is auto-filled); any error refuses the
-  // whole projection, so nothing of it is applied.
-  const applyProjection = (source: ProposedJournal["source"], commands: readonly Command[]) => {
-    if (params.chart) {
-      const chart = params.chart;
-      const failures = commands.map(command => ({
-        command, errors: validatePostingDimensions(command.postings as Posting[], chart.accounts, chart.dimensions),
-      })).filter(entry => entry.errors.length > 0);
-      if (failures.length > 0) {
-        for (const { command, errors } of failures) {
-          reviews.push({ reference: command.reference, source, status: "account_validation_failed", reason: errors.join("; ") });
-        }
-        warnings.push(`${source}: account validation failed for ${failures.length} of ${commands.length} command(s); the booking tool refuses the whole run, so none is applied.`);
-        return;
-      }
+  const look = () => runOver({ start, rows, through: params.period.to, journals: ledger, ...(params.frozen ? { frozen: params.frozen } : {}), ...(params.ecb ? { ecb: params.ecb } : {}) });
+  type Command = { reference: string; date: string; title: string; postings: LyPosting[] };
+  // As the booking tools: every posting is checked against the chart first (an account's only dimension is filled in). Any error refuses them all.
+  const book = (source: ProposedJournal["source"], commands: readonly Command[]) => {
+    const { chart } = params, failures = !chart ? [] : commands.flatMap(command => { const errors = validatePostingDimensions(command.postings as Posting[], chart.accounts, chart.dimensions); return errors.length ? [{ command, errors }] : []; });
+    for (const { command, errors } of failures) reviews.push({ reference: command.reference, source, status: "account_validation_failed", reason: errors.join("; ") });
+    if (failures.length) { warnings.push(`${source}: account validation failed for ${failures.length} of ${commands.length} command(s); the booking tool refuses the whole run, so none is applied.`); return; }
+    for (const { reference, date, title, postings } of commands) {
+      ledger.push({ id: ledger.length + 1, title, document_number: withDigest(`LY:${reference}`, date, postings, () => true), effective_date: date, registered: true, is_deleted: false, postings: postings.map(posting => ({ ...posting })) } as Journal);
+      journals.push({ document_number: `LY:${reference}`, date, source, journal_free: false, postings: canonicalPoolPostings(postings) });
     }
-    for (const command of commands) apply(source, command);
   };
 
-  const apply = (source: ProposedJournal["source"], command: Command) => {
-    const postings = canonicalPoolPostings(command.postings);
-    const event = command.poolEvent;
-    if (event?.source_evidence || event?.covered_by) {
-      store.upsert([{ ...event, postings: [], state: "committed", journal_id: null, recorded_at: "rebuild" }]);
-      journals.push({ document_number: event.document_number ?? `LY:${command.reference}`, date: command.date, source, pool_kind: event.kind, journal_free: true, postings: [] });
-      return;
-    }
-    const id = ledger.size + 1;
-    const documentNumber = `LY:${command.reference}`;
-    ledger.set(id, {
-      id, document_number: documentNumber, effective_date: command.date, registered: true, is_deleted: false,
-      postings: command.postings.map(posting => ({ ...posting })),
-    } as Journal);
-    if (event) store.upsert([{ ...event, postings, effective_date: command.date, state: "committed", journal_id: id, recorded_at: "rebuild" }]);
-    journals.push({ document_number: documentNumber, date: command.date, source, ...(event ? { pool_kind: event.kind } : {}), journal_free: false, postings });
-  };
-
-  // 1. Distributions (retained USD at the ECB rate), as book_lightyear_distributions fx_source "ecb".
-  const extracted = await extractLightyearDistributions(rows, "ecb", params.ecb, params.frozen);
-  const { projection: distributions } = await planLightyearDistributions({
-    api, store, poolKey: key, rows, distributions: extracted.distributions, warnings: extracted.warnings, chart: [],
+  const first = await look(), period = { from: dayAfter(opening.as_of), to: params.period.to };
+  const { distributions, warnings: valued } = await incomeOf(first, period, params.ecb, params.frozen);
+  const income = planLightyearDistributions({
+    run: first, distributions, warnings: valued,
     accounts: {
-      broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id, income_account: accounts.income_account,
+      broker_account: accounts.broker_account, ...(accounts.broker_dimension_id === undefined ? {} : { broker_dimension_id: accounts.broker_dimension_id }), income_account: accounts.income_account,
       interest_account: accounts.interest_account, fund_distribution_account: accounts.fund_distribution_account,
-      reward_account: accounts.reward_account, tax_account: accounts.tax_account, fee_account: accounts.distribution_fee_account,
+      reward_account: accounts.reward_account, ...(accounts.tax_account === undefined ? {} : { tax_account: accounts.tax_account }), fee_account: accounts.distribution_fee_account,
     },
   });
-  applyProjection("distribution", distributions.commands);
-  for (const row of distributions.manualResults) {
-    reviews.push({ reference: String(row.reference ?? ""), source: "distribution", status: String(row.status ?? "review"), ...(row.review_reason !== undefined ? { reason: JSON.stringify(row.review_reason) } : {}) });
-  }
-  warnings.push(...distributions.warnings);
+  book("distribution", income.commands);
+  for (const row of income.manualResults) reviews.push({ reference: String(row.reference ?? ""), source: "distribution", status: String(row.status ?? "review"), ...(row.review_reason !== undefined ? { reason: JSON.stringify(row.review_reason) } : {}) });
+  warnings.push(...income.warnings);
 
-  // 2. Trades and conversions, as book_lightyear_trades with the default skip list.
-  const skipSet = KNOWN_CASH_EQUIVALENT_TICKERS;
-  const { projection: trades } = await planLightyearTrades({
-    api, store, rows, gainsRows: params.gainsRows, cost_basis: params.cost_basis, reporting_method: params.reporting_method, skipSet, poolKey: key, period: params.period, ecb: params.ecb, frozen: params.frozen,
+  const trades = planLightyearTrades({
+    run: await look(), period, gainsRows: params.gainsRows, ...(params.opening_lots ? { opening: params.opening_lots } : {}), ...(params.reporting_method ? { reporting_method: params.reporting_method } : {}), skipSet: KNOWN_CASH_EQUIVALENT_TICKERS,
     accounts: {
-      investment_account: accounts.investment_account, investment_dimension_id: accounts.investment_dimension_id,
-      broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id,
+      investment_account: accounts.investment_account, ...(accounts.investment_dimension_id === undefined ? {} : { investment_dimension_id: accounts.investment_dimension_id }),
+      broker_account: accounts.broker_account, ...(accounts.broker_dimension_id === undefined ? {} : { broker_dimension_id: accounts.broker_dimension_id }),
       gainAccount: accounts.gain_account, lossAccount: accounts.loss_account, feeAccount: accounts.trade_fee_account, fxAccount: accounts.fx_account,
     },
   });
-  applyProjection("trade", trades.commands);
-  for (const row of trades.planned) {
-    if (row.kind !== "result") continue;
-    const result = row.row;
-    if (result.status === "would_create" || result.status === "would_record") continue;
-    reviews.push({ reference: result.reference, source: "trade", status: result.status, ...(result.skip_reason !== undefined ? { reason: result.skip_reason } : {}) });
+  book("trade", trades.commands);
+  for (const entry of trades.planned) {
+    if (entry.kind !== "result") continue;
+    const { reference, date, status, skip_reason } = entry.row;
+    if (status === "no_entry_needed") journals.push({ document_number: `LY:${reference}`, date, source: "trade", journal_free: true, postings: [] });
+    else reviews.push({ reference, source: "trade", status, ...(skip_reason !== undefined ? { reason: skip_reason } : {}) });
   }
   warnings.push(...trades.warnings);
-
-  const events = store.records().filter((record): record is UsdPoolEvent => record.record === "event" && record.state === "committed");
-  return { journals, reviews, warnings, events, trades };
+  return { journals, reviews, warnings, replay: (await look()).replay(new Set()), trades };
 }
 
 /** Simulate one period of Lightyear bookings; see the module comment. */
@@ -323,7 +223,7 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
   // Rows never prove where the export ends: without a declared period the end is unknown, so a gap.
   const coversReplay = Boolean(params.statementPeriod) && coverageFrom <= replayFrom && coverageTo >= params.to;
 
-  const { journals, reviews, warnings, events } = await simulateLightyearBookings({
+  const { journals, reviews, warnings, replay } = await simulateLightyearBookings({
     rows, gainsRows, lightyearAccount: params.lightyearAccount, opening, accounts, period, ecb: params.ecb, chart: params.chart,
   });
 
@@ -340,14 +240,12 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
     warnings.push(`USD pool [usd_pool_statement_gap]: the statement covers ${params.statementPeriod ? `${coverageFrom}..${coverageTo}` : `${coverageFrom}.. with no declared end`}, not every day from ${replayFrom} through ${params.to}; no month-end USD holding is reported.`);
   }
   const monthEnds = !coversReplay ? [] : monthEndDays.map((day): RebuildMonthEnd => {
-    const until = endOfDaySeconds(day);
-    const state = events.filter(event => event.ts <= until)
-      .reduce((sum, event) => ({ usd: sum.usd + event.usd_cents, eur: sum.eur + event.eur_cents }), { usd: opening.usd_cents, eur: opening.eur_cents });
+    const state = replay.at(day);
     const outcome = replayFrozenFx(rates, "USD", day);
-    const value = outcome.ok ? usdCentsToEurCents(state.usd, outcome.rate.rate) : null;
+    const value = outcome.ok ? usdCentsToEurCents(state.usd_cents, outcome.rate.rate) : null;
     return {
-      month: day.slice(0, 7), as_of: day, usd_cents: state.usd, eur_cents: state.eur,
-      ecb_rate: outcome.ok ? outcome.rate.rate : null, ecb_value_cents: value, unrealised_cents: value === null ? null : value - state.eur,
+      month: day.slice(0, 7), as_of: day, usd_cents: state.usd_cents, eur_cents: state.eur_cents,
+      ecb_rate: outcome.ok ? outcome.rate.rate : null, ecb_value_cents: value, unrealised_cents: value === null ? null : value - state.eur_cents,
     };
   });
 
@@ -426,8 +324,8 @@ export function compareWithBooks(
   for (const journal of liveJournals) {
     const number = journal.document_number?.trim();
     if (journal.is_deleted || !number?.startsWith("LY:MONTH:")) continue;
-    const month = number.slice(-7);
-    if (!/^\d{4}-\d{2}$/.test(month) || (month >= scope.from.slice(0, 7) && month <= scope.to.slice(0, 7))) {
+    const month = /^LY:MONTH:[^:]*:(\d{4}-\d{2})/.exec(number)?.[1];
+    if (month === undefined || (month >= scope.from.slice(0, 7) && month <= scope.to.slice(0, 7))) {
       throw new Error("Per-trade comparison cannot reconcile monthly Lightyear journals. Compare the archived monthly summary with the statement and ledger before drawing conclusions about missing trades.");
     }
   }
@@ -460,7 +358,8 @@ export function compareWithBooks(
       entry.books_cents += signed(posting);
       if (journal.registered !== true) entry.books_draft_cents += signed(posting);
     }
-    if (journal.document_number) booksByNumber.set(journal.document_number, [...(booksByNumber.get(journal.document_number) ?? []), journal]);
+    const number = journal.document_number && baseNumber(journal.document_number);
+    if (number) booksByNumber.set(number, [...(booksByNumber.get(number) ?? []), journal]);
   }
   const byRef: CompareResult["byRef"] = { matched_equal: [], matched_different: [], proposed_only: [], books_only: [] };
   for (const journal of proposed.filter(entry => inRange(entry.date))) {
@@ -592,7 +491,7 @@ export function renderRebuildReport(meta: { args: RebuildArgs; opening: RebuildO
   const fxYear = [...fxByMonth.values()].reduce((sum, value) => sum + value, 0);
   const counts = new Map<string, number>();
   for (const journal of sim.journals) {
-    const kind = journal.journal_free ? "journal_free_conversion" : journal.pool_kind ?? (journal.source === "distribution" ? "distribution" : "trade_1to1");
+    const kind = journal.journal_free ? "conversion_without_entry" : journal.source;
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
   }
   const reviews = sim.reviews.map(review => ({ ...review, reference: SAFE_REF.test(review.reference) ? review.reference : "<unsafe>", reason: review.reason === undefined ? undefined : "(see tool dry run)" }));

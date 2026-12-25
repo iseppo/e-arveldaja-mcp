@@ -1,166 +1,55 @@
-import type { ApiContext } from "../tools/crud-tools.js";
-import { checkDistributionCheckpoints, eventJournalGuidance, poolFrontier, poolKeyId, poolRecordsFor, statementReferences, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
-import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
-import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
-import type { PendingPoolEvent } from "./projection-types.js";
-import { fxReason, moneyToSafeCents, type FxReviewReason } from "./fx.js";
-import { loadPoolRecords, poolHoldsForOrdinaryRows, statementEventHold } from "./pool-records.js";
-import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
-import { toPoolStatementRows } from "./statement-events.js";
-import { poolSourceDigest } from "./pool-statement.js";
-import type { OwnEntryAnswer } from "./own-entries.js";
-import type { RowOutcomes } from "./books.js";
-import type { Account, Journal, Posting } from "../types/api.js";
-import { validatePostingDimensions } from "../account-validation.js";
-import { HttpError } from "../http-client.js";
-import {
-  computeDistributionsProjection,
-  distributionContentKey,
-  distributionPostings,
-  findConflictedDistributionReferences,
-  type DistributionsProjection,
-} from "./distribution-projection.js";
-import { BookingGuard } from "../booking-guard.js";
-import {
-  checkExistingReferences,
-  resolveExistingRefs,
-} from "./journal-matching.js";
+import { resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { extractDistributions, isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
+import { computeDistributionsProjection, type DistributionsProjection } from "./distribution-projection.js";
+import { fxReason, type FxReviewReason } from "./fx.js";
+import type { Run } from "./run.js";
+import { tradeReservedConversionRefs } from "./trade-extraction.js";
+import { wrapUntrustedOcr } from "../mcp-json.js";
 
 /**
- * Pool routing for retained USD distributions valued at the ECB rate (C3).
- * A row dated after the opening is logged as `distribution_in` unless a later
- * state-dependent record (buy relief, checkpoint) is already committed — then
- * it is a review (`usd_pool_backdated_event`); a row on or before an approved
- * opening is a review too (`usd_pool_before_opening`): the opening already
- * holds its USD, and a new journal for it would leave books and pool apart.
- * The frontier check runs first; there is no exemption. Without a pool key
- * (`usd_pool_account_unknown`) or store (`usd_pool_unavailable`) the rows are
- * reviews: a retained USD distribution is never booked without its pool log.
+ * The income of some days, in EUR. Income converted on its own has the EUR of that conversion, the rest the ECB rate of its day.
+ * The rates of the run come first. An execute passes the approved `frozen` ones and never fetches.
  */
-async function routeDistributionPool(params: {
-  api: ApiContext;
-  journals: readonly Journal[];
-  store: UsdPoolStore;
-  key: PoolKey | null;
-  rows: readonly AccountStatementRow[];
-  distributions: LightyearDistribution[];
-}): Promise<{ distributions: LightyearDistribution[]; poolEvents: Map<number, PendingPoolEvent> }> {
-  const poolEvents = new Map<number, PendingPoolEvent>();
-  const candidates = params.distributions.filter(d =>
-    d.currency === "USD" && d.fx_provenance?.source === "ecb" && isBookableDistribution(d));
-  if (candidates.length === 0) return { distributions: params.distributions, poolEvents };
-  const review = new Map<number, FxReviewReason>();
-  const key = params.key;
-  const loaded = key === null ? { ok: false as const, code: "usd_pool_account_unknown" as const } : await loadPoolRecords(params.api, params.store, key);
-  if (!loaded.ok || key === null) {
-    const guidance = "eventJournalIssue" in loaded || "deletedCheckpointId" in loaded ? loaded.detail : undefined;
-    for (const d of candidates) review.set(d.row_index, fxReason(loaded.ok ? "usd_pool_account_unknown" : loaded.code, guidance));
-  } else {
-    const view = poolRecordsFor(loaded.records, key);
-    const frontier = poolFrontier(loaded.records.filter(record => poolKeyId(record.pool_key) === poolKeyId(key)));
-    const openingOrder = view.opening ? checkpointOrder("opening", view.opening.as_of) : null;
-    const rowsByIndex = new Map(params.rows.map(row => [row.row_index, row]));
-    const poolRows = toPoolStatementRows(params.rows);
-    const failure = await checkDistributionCheckpoints(params.api, key, view, params.journals);
-    const logged = statementReferences(loaded.records);
-    for (const d of candidates) {
-      const ts = lightyearTimestampSeconds(rowsByIndex.get(d.row_index)?.date ?? "");
-      if (ts === null) { review.set(d.row_index, fxReason("invalid_date")); continue; }
-      const order = eventOrder(d.reference, ts, moneyToSafeCents(d.net_amount) ?? 1);
-      if (frontier !== null && compareOrder(order, frontier.order) <= 0) {
-        const beforeOpening = openingOrder !== null && compareOrder(order, openingOrder) <= 0;
-        const id = logged.get(d.reference)?.journal_id;
-        review.set(d.row_index, fxReason(beforeOpening ? "usd_pool_before_opening" : "usd_pool_backdated_event",
-          !beforeOpening && id != null ? eventJournalGuidance(id) : undefined));
-        continue;
-      }
-      // A distribution inflow is already recorded even when no later
-      // relief or checkpoint exists and its journal dropped out of the list.
-      const prior = logged.get(d.reference);
-      if (prior) {
-        review.set(d.row_index, statementEventHold(prior));
-        continue;
-      }
-      if (failure) {
-        review.set(d.row_index, fxReason(failure.code, failure.deletedCheckpointId !== undefined ? failure.detail : undefined));
-        continue;
-      }
-      const usdCents = moneyToSafeCents(d.net_amount);
-      const eurCents = moneyToSafeCents(d.net_eur ?? Number.NaN);
-      if (usdCents === null || eurCents === null) { review.set(d.row_index, fxReason("distribution_amount_conflict")); continue; }
-      const sourceDigest = poolSourceDigest(poolRows, d.reference);
-      if (sourceDigest === null) { review.set(d.row_index, fxReason("usd_pool_source_unbound")); continue; }
-      poolEvents.set(d.row_index, {
-        record: "event", pool_key: key, ref: d.reference, ts, kind: "distribution_in",
-        usd_cents: usdCents, eur_cents: eurCents, document_number: `LY:${d.reference}`, journal_broker_net_cents: eurCents,
-        source_digest: sourceDigest,
-      });
-    }
-  }
+export async function incomeOf(run: Pick<Run, "rows" | "odd" | "since" | "rates">, period: { from: string; to: string }, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes): Promise<{ distributions: LightyearDistribution[]; warnings: string[]; fxOutcomes: FrozenFxOutcomes }> {
+  const rows = [...run.rows, ...run.odd.map((row, index) => ({ ...row, row_index: run.rows.length + index }))], reserved = tradeReservedConversionRefs(rows), odd = new Set(run.odd.map((_, index) => run.rows.length + index));
+  const isMeant = (row: LightyearDistribution) => odd.has(row.row_index) || (row.date > run.since && row.date >= period.from && row.date <= period.to);
+  const first = extractDistributions(rows, reserved), needed = new Set(first.distributions.filter(isMeant).map(row => `${row.currency}:${row.date}`));
+  const fxOutcomes = frozen ?? { ...run.rates, ...await resolveFrozenFxOutcomes([...first.ecbKeys].filter(key => needed.has(key) && !(key in run.rates)), ecb) };
+  const { distributions, warnings } = extractDistributions(rows, reserved, { fxOutcomes }), reviewed = distributions.filter(row => row.fx_review_reason !== null);
   return {
-    distributions: params.distributions.map(d => review.has(d.row_index) ? { ...d, fx_review_reason: review.get(d.row_index)! } : d),
-    poolEvents,
+    // Without a name nothing can recognise it next time.
+    distributions: distributions.filter(isMeant).map(row => row.reference.trim() === "" ? { ...row, fx_review_reason: fxReason("reference_missing") } : row),
+    warnings: warnings.filter((_, index) => isMeant(reviewed[index]!)), fxOutcomes,
   };
 }
 
-/** Inputs of one distributions run after the statement is read (shared by book_lightyear_distributions and the Q5 rebuild). */
+/** Inputs of one income run after the statement is read (shared by book_lightyear_distributions and the rebuild). */
 export interface LightyearDistributionsPlanInput {
-  api: ApiContext;
-  store: UsdPoolStore;
-  poolKey: PoolKey | null;
-  rows: AccountStatementRow[];
+  run: Run;
+  /** The income of the days to book, valued. */
   distributions: LightyearDistribution[];
   warnings: string[];
-  /** The chart, for accounts with one dimension. */
-  chart: Account[];
-  /** Leaves out income that is booked in another way, and holds what an entry made by hand may book (books.ts). */
-  withoutBooked?: (distributions: LightyearDistribution[], journals: readonly Journal[]) => Promise<{ distributions: LightyearDistribution[]; warnings: string[]; outcomes?: RowOutcomes; answers?: OwnEntryAnswer[]; read?: readonly Journal[] }>;
   accounts: {
     broker_account: number; broker_dimension_id?: number; income_account: number; interest_account: number;
     fund_distribution_account: number; reward_account: number; tax_account?: number; fee_account: number;
   };
 }
 
-/** The distributions projection of one run: existing-journal checks, USD-pool routing, journals. */
-export async function planLightyearDistributions(input: LightyearDistributionsPlanInput): Promise<{ projection: DistributionsProjection; guard: BookingGuard }> {
-  const { api, rows, accounts } = input;
-  const guard = await BookingGuard.load(api);
-  const checked = await input.withoutBooked?.(input.distributions, guard.journals), { distributions: own, warnings } = checked ?? { distributions: input.distributions, warnings: [] };
-  const existing = resolveExistingRefs(guard.journals, own.map(d => ({ reference: d.reference, date: d.date })));
-  const distinct = new Map(own.filter(d => existing.refs.has(d.reference))
-    .map(d => [JSON.stringify([d.reference, distributionContentKey(d)]), d]));
-  // The booking fills an account's only dimension (validateProjectedPostings), so
-  // the expected postings get the same fill before they are compared. Without the
-  // chart the comparison stays as strict as before (unfilled postings only).
-  const dimensions = distinct.size > 0 && input.chart.length > 0
-    ? await api.readonly.getAccountDimensions().catch((error: unknown) => { if (error instanceof HttpError) return []; throw error; })
-    : [];
-  existing.issues = await checkExistingReferences(api, guard.journals, existing, [...distinct.values()].map(d => {
-    if (!isBookableDistribution(d)) return { reference: d.reference, date: d.date, cash: d.net_eur };
-    const filled = distributionPostings(d, accounts);
-    // Called only for its sole-dimension fill of `filled`; its errors are deliberately
-    // ignored here: validateProjectedPostings reports them when the journal is booked.
-    validatePostingDimensions(filled as Posting[], input.chart, dimensions);
-    return { reference: d.reference, date: d.date, cash: d.net_eur, postings: distributionPostings(d, accounts), filled_postings: filled };
-  }), accounts);
-  // Even conflicting earlier bookings reserve the reference and never route into the pool.
-  const unbooked = own.filter(d => !existing.refs.has(d.reference));
-  const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked });
-  const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(pool.distributions
-    .filter(d => !pool.poolEvents.has(d.row_index) && isBookableDistribution(d))
-    .map(d => d.reference)));
-  const routedByIndex = new Map(pool.distributions.map(d => {
-    const hold = ordinaryHolds.get(d.reference);
-    return [d.row_index, hold ? { ...d, fx_review_reason: hold } : d];
-  }));
-  const distributions = own.map(d => routedByIndex.get(d.row_index) ?? d);
-  const conflictedRefs = findConflictedDistributionReferences(distributions);
-  const projection = computeDistributionsProjection({
-    distributions, existing, conflictedRefs,
-    seedWarnings: [...input.warnings, ...warnings],
-    ...accounts, poolEvents: pool.poolEvents,
+/** Income to book. What comes in has a value of its own, so it never waits for what is before it. */
+export function planLightyearDistributions({ run, distributions, warnings, accounts }: LightyearDistributionsPlanInput): DistributionsProjection {
+  const { coverage } = run, booked = new Map<string, number[]>(), notes: string[] = [];
+  const rows = distributions.map((row): LightyearDistribution => {
+    const state = row.reference.trim() === "" ? undefined : coverage.of(row.reference);
+    if (state?.state === "booked") { booked.set(row.reference, state.ids); return row; }
+    if (state?.state !== "disputed") return row;
+    const reason: FxReviewReason = { ...fxReason(state.asked ? "lightyear_own_entry" : "reference_journal_conflict"), message: state.message };
+    return { ...row, fx_review_reason: reason, ...(state.ids.length ? { candidate_journal_ids: state.ids } : {}) };
   });
-  if (checked?.outcomes?.questions.length) projection.ownEntries = checked.outcomes.questions;
-  if (checked?.answers?.length) projection.ownAnswers = checked.answers;
-  return { projection, guard };
+  const replay = run.replay(new Set(rows.filter(row => !booked.has(row.reference) && isBookableDistribution(row)).map(row => row.reference)));
+  const checked = rows.map((row): LightyearDistribution => { const valued = booked.has(row.reference) || !isBookableDistribution(row) ? undefined : replay.of(row.reference); return valued?.ok === false ? { ...row, fx_review_reason: valued.reason } : row; });
+  const disputed = checked.filter(row => row.fx_review_reason && ["lightyear_own_entry", "reference_journal_conflict"].includes(row.fx_review_reason.code));
+  if (disputed.length) notes.push(`${disputed.length} row(s) are held: ${[...new Set(disputed.map(row => `${wrapUntrustedOcr(row.reference)}: ${row.fx_review_reason!.message}`))].slice(0, 5).join(" ")}`);
+  const projection = computeDistributionsProjection({ distributions: checked, booked, seedWarnings: [...warnings, ...notes, ...coverage.notes], ...accounts });
+  if (coverage.questions.length) projection.ownEntries = coverage.questions;
+  return projection;
 }

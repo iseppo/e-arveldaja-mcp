@@ -22,11 +22,8 @@ export const memberHash = (key: string) => createHash("sha256").update(key).dige
 export const MONTH_NUMBER = /^LY:MONTH:([A-Za-z0-9]+):(\d{4}-\d{2})(?: \d+((?: [0-9a-f]{12})+))?$/;
 /** The reference of a monthly journal: readable first, then a hash of each movement in it, so that the journal itself says what it books. */
 export const monthReference = (account: string, month: string, keys: readonly string[]) => `MONTH:${account}:${month} ${[keys.length, ...keys.map(memberHash)].join(" ")}`;
-/** Whether a monthly journal has the number that its movements give. Versions up to 0.64 wrote only the account and the month. */
-export const isMonthNumber = (number: string, account: string, month: string, keys: readonly string[]) => [`LY:MONTH:${account}:${month}`, `LY:${monthReference(account, month, keys)}`].includes(number);
-/** References that journals of orders and conversions may carry. */
+/** The reference that journals of orders carry. */
 export const ORDER_REFERENCE = /^OR-[A-Z0-9][A-Z0-9._+:/-]{0,95}$/;
-export const CONVERSION_REFERENCE = /^CN-[A-Z0-9][A-Z0-9._+:/-]{0,95}$/;
 
 /** Statement clock (DD/MM/YYYY HH:MM:SS) as YYYYMMDDTHHMMSS. */
 function clock(date: string): string | undefined {

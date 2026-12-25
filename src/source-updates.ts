@@ -1,9 +1,10 @@
 import { isLhvIban } from "./lhv/lhv-tip.js";
 import { todayInTallinn } from "./local-date.js";
 import { effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory } from "./accounting-rules.js";
+import { factsOf, type StartFact } from "./lightyear/account-facts.js";
+import { earlierPoolStore, earlierTrades } from "./lightyear/earlier-records.js";
+import { coveredThrough, neededFrom } from "./lightyear/movement-list.js";
 import { completeThroughOf } from "./lightyear/settlement.js";
-import { tradeHistory } from "./lightyear/trade-history.js";
-import { defaultUsdPoolStore } from "./lightyear/usd-pool.js";
 import { readStatementBalances } from "./statement-balance-store.js";
 import type { ApiContext } from "./tools/crud/shared.js";
 import { wiseIdentifiedDimensionIds } from "./wise/bank-account-identity.js";
@@ -32,20 +33,12 @@ export interface LhvSourceAccount {
 
 export interface LightyearSourceAccount {
   lightyear_account: string;
-  /** Date of the newest Lightyear booking this server recorded for the account. */
-  booked_through?: string;
-  /** Whether that newest booking was a monthly journal or a per-trade entry. */
-  last_booking_style?: "monthly" | "per_trade";
-  /**
-   * Monthly frequency for the next period (the recorded setting, else the last booking style): the first full
-   * calendar month after `booked_through`, when all of that month can already be booked (a week after its end, UTC).
-   */
+  /** The last day whose movements these tools have read completely, or the confirmed start. */
+  read_through?: string;
+  /** The first day the next reading has to show: some days before `read_through`, because movements can appear late. Absent when nothing after `read_through` can be booked yet. */
+  read_from?: string;
+  /** With a monthly booking frequency: the first month after `read_through` that can already be booked. */
   next_closed_month?: string;
-  /**
-   * Per-trade frequency for the next period: `booked_through` itself, since that day can have later fills (what is booked is
-   * recognised), or the day after a monthly journal. Absent when nothing from that day on can be booked yet.
-   */
-  next_from?: string;
 }
 
 interface SourceUpdateBase {
@@ -92,18 +85,13 @@ function addMonths(month: string, months: number): string {
   return d.toISOString().slice(0, 7);
 }
 
-/** Broker dimensions the Lightyear USD pool is keyed to (best-effort evidence). */
+/** The broker dimensions of the confirmed Lightyear accounts. It is optional evidence: the IBAN range and the names still apply without it. */
 function lightyearBrokerDimensions(): Set<number> {
-  const ids = new Set<number>();
-  try {
-    for (const record of defaultUsdPoolStore.read() ?? []) {
-      const id = record.pool_key?.broker_dimension_id;
-      if (typeof id === "number") ids.add(id);
-    }
-  } catch {
-    // optional evidence; the IBAN range and names still apply
-  }
-  return ids;
+  return new Set(lightyearStarts().flatMap(start => start.broker_dimension_id ?? []));
+}
+
+function lightyearStarts(): StartFact[] {
+  try { return factsOf("start"); } catch { return []; }
 }
 
 function lhvAccounts(
@@ -150,53 +138,23 @@ function recordedFrequency(account: string, month: string): "monthly" | "per_tra
   try {
     return effectiveLightyearBookingFrequency(getLightyearBookingFrequencyHistory(account), month)?.frequency;
   } catch {
-    return undefined; // optional evidence; the last booking style still applies
+    return undefined; // optional evidence; the dates still apply
   }
 }
 
 /** `todayUtc`: Lightyear dates and the booking tools' closed-period rules are UTC. */
 function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): LightyearSourceAccount[] {
-  const accounts = new Set(fileAccounts.filter(account => LIGHTYEAR_ACCOUNT.test(account)));
-  const latest = new Map<string, { date: string; style: "monthly" | "per_trade" }>();
-  try {
-    tradeHistory.reset(); // another process may have booked since the last read
-    for (const row of tradeHistory.read() ?? []) {
-      const account = row.lightyear_account;
-      if (account === undefined || !LIGHTYEAR_ACCOUNT.test(account)) continue;
-      accounts.add(account);
-      // Income is always booked separately; an unresolved attempt (no journal) books nothing.
-      if (row.kind === "Distribution" || row.journal_id === null) continue;
-      const known = latest.get(account);
-      const style = row.kind === "Mixed" || row.kind === "Monthly" ? "monthly" : "per_trade";
-      if (known === undefined || row.date > known.date) latest.set(account, { date: row.date, style });
-    }
-  } catch {
-    latest.clear(); // dates are optional; detection still uses the other evidence
-  }
-  try {
-    for (const record of defaultUsdPoolStore.read() ?? []) {
-      const account = record.pool_key?.lightyear_account;
-      if (typeof account === "string" && LIGHTYEAR_ACCOUNT.test(account)) accounts.add(account);
-    }
-  } catch {
-    // optional evidence
-  }
+  const starts = lightyearStarts(), found = [...fileAccounts, ...starts.map(start => start.lightyear_account), ...earlierTrades().flatMap(row => row.lightyear_account ?? [])];
+  try { found.push(...(earlierPoolStore.readOnly() ?? []).map(row => row.pool_key.lightyear_account)); } catch { /* optional evidence */ }
   const complete = completeThroughOf(todayUtc), lastClosedMonth = addMonths(addDays(complete, 1).slice(0, 7), -1);
-  return [...accounts].sort().map(lightyear_account => {
-    const booked = latest.get(lightyear_account);
-    if (booked === undefined) return { lightyear_account };
-    const nextDay = addDays(booked.date, 1);
-    // A recorded change applies from a full month; a partly booked month is finished with its old style.
-    const recorded = nextDay.endsWith("-01") ? recordedFrequency(lightyear_account, nextDay.slice(0, 7)) : undefined;
-    const style = recorded ?? booked.style;
-    const next = nextDay.endsWith("-01") ? nextDay.slice(0, 7) : addMonths(booked.date.slice(0, 7), 1);
-    const from = booked.style === "per_trade" ? booked.date : nextDay;
+  return [...new Set(found.filter(account => LIGHTYEAR_ACCOUNT.test(account)))].sort().map(lightyear_account => {
+    const start = starts.find(row => row.lightyear_account === lightyear_account);
+    if (!start) return { lightyear_account };
+    const read_through = coveredThrough(start, start.as_of), next = addDays(read_through, 1).slice(0, 7);
     return {
-      lightyear_account,
-      booked_through: booked.date,
-      last_booking_style: booked.style,
-      ...(style === "monthly" && next <= lastClosedMonth ? { next_closed_month: next } : {}),
-      ...(style === "per_trade" && from <= complete ? { next_from: from } : {}),
+      lightyear_account, read_through,
+      ...(read_through < complete ? { read_from: neededFrom(read_through) } : {}),
+      ...(next <= lastClosedMonth && recordedFrequency(lightyear_account, next) === "monthly" ? { next_closed_month: next } : {}),
     };
   });
 }

@@ -22,6 +22,12 @@ export interface Positions {
   notes: string[];
 }
 
+/** Do two openings hold the same? The names of the lots are not compared: a file and Lightyear itself named the orders differently before. */
+export const samePositions = (a: readonly Lot[], b: readonly Lot[], method: Opening["method"]) => {
+  const text = (lots: readonly Lot[]) => { const held = new Map<string, string[]>(); for (const lot of lots) held.set(lot.isin, [...held.get(lot.isin) ?? [], JSON.stringify([decimal(units(lot.quantity)), lot.carrying_cents, method === "fifo" ? lot.acquired_on : ""])]); return JSON.stringify([...held].sort(([x], [y]) => x < y ? -1 : 1)); };
+  return text(a) === text(b);
+};
+
 const quantityOf = (row: AccountStatementRow) => row.quantity_text ?? String(row.quantity), name = (reference: string) => wrapUntrustedOcr("LY:" + reference) ?? "", euros = (cents: number) => (cents / 100).toFixed(2);
 
 export function replayPositions(input: {

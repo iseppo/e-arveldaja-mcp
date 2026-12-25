@@ -31,6 +31,8 @@ export interface Run {
   covered: string;
   /** Movements from two weeks before the start up to `covered`: those of this reading in its order, then the others. */
   rows: AccountStatementRow[];
+  /** Rows of this reading without a name or a day. They cannot be kept, so they are only shown. */
+  odd: AccountStatementRow[];
   /** Rows of this reading after `covered`. */
   later: AccountStatementRow[];
   /** Movements that appeared on a day that was known already. */
@@ -59,6 +61,8 @@ export async function openRun(input: {
   not_booked?: readonly string[];
   frozen?: FrozenFxOutcomes;
   ecb?: EcbRateDeps;
+  /** The day of a new valuation, whose rate is needed as well. */
+  valuation?: string;
   /** Another start, to look at the books before it is confirmed. */
   start?: StartFact;
 }): Promise<Run | RunFailure> {
@@ -80,10 +84,40 @@ export async function openRun(input: {
     ...await brokerJournals(api, journals, scope, start), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId }) => accountId)),
   });
 
-  const pool = statementPool([...rows, ...odd.map((row, index) => ({ ...row, row_index: rows.length + index }))]), after = pool.events.filter(event => event.ts === null || statementDayOf(event.ts) > since);
+  const parts = await valuedRun({ start, rows, odd, coverage, valuations, ...(input.valuation === undefined ? {} : { valuation: input.valuation }), ratesOf: days => ratesOf(scope, days, input.frozen, input.ecb) });
+  return {
+    ...parts, scope, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, isCovered,
+    save: (facts = []) => {
+      saveMovements(scope, list, since, covered);
+      const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
+      accountFacts.upsert([...used, ...coverage.answers, ...facts]);
+      removeFacts([...coverage.replaced, ...done]);
+    },
+  };
+}
+
+/**
+ * The same for a history that is only looked at, over journals that need not exist: nothing is read from the company's books or its
+ * saved records, and nothing is saved.
+ */
+export async function runOver(input: { start: StartFact; rows: readonly AccountStatementRow[]; through: string; journals: readonly Journal[]; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps }): Promise<Run> {
+  const { start, journals } = input, since = start.as_of, scope: AccountScope = { lightyear_account: start.lightyear_account, broker_account: start.broker_account, broker_dimension_id: start.broker_dimension_id };
+  const reading: Reading = { rows: input.rows, from: neededFrom(since), through: input.through }, { list } = withReading(new Map(), reading, since, since);
+  const rows = rowsOfList(list, reading, input.through), odd = input.rows.filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date))), isCovered = () => true;
+  const coverage = coverageOf({ scope, start, covered: input.through, list, known: movements(rows), isCovered, valuations: [], saved: [], journals: [...journals], unread: [], banks: new Set() });
+  const parts = await valuedRun({ start, rows, odd, coverage, valuations: [], ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
+  return { ...parts, scope, start, since, covered: input.through, rows, odd, later: [], added: [], coverage, journals, isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
+}
+
+/** What the USD is worth in EUR at every step after the start. */
+async function valuedRun({ start, rows, odd, coverage, valuations, valuation: newDay, ratesOf: load }: {
+  start: StartFact; rows: AccountStatementRow[]; odd: AccountStatementRow[]; coverage: Coverage; valuations: ReadonlyArray<{ day: string }>; valuation?: string;
+  ratesOf(days: string[]): Promise<FrozenFxOutcomes>;
+}): Promise<Pick<Run, "rates" | "replay">> {
+  const since = start.as_of, pool = statementPool([...rows, ...odd.map((row, index) => ({ ...row, row_index: rows.length + index }))]), after = pool.events.filter(event => event.ts === null || statementDayOf(event.ts) > since);
   const days = after.flatMap(event => event.ts !== null && ["distribution_in", "sell_in", "buy_relief"].includes(event.role) ? [statementDayOf(event.ts)] : []);
   const valued = [...coverage.movements.values()].filter(row => row.kind === "valuation" && (coverage.of(row.reference).state !== "open" || valuations.some(fact => fact.day === row.date)));
-  const rates = await ratesOf(scope, [...days, ...valued.map(row => row.date)], input.frozen, input.ecb);
+  const rates = await load([...days, ...valued.map(row => row.date), ...(newDay === undefined ? [] : [newDay])]);
   const conversions = new Map(extractPoolConversions(rows).map(conversion => [conversion.reference, conversion]));
   const rateOn = (day: string) => { const outcome = replayFrozenFx(rates, "USD", day); return outcome.ok ? outcome.rate.rate : undefined; };
   const valuationStep = (day: string): UsdStep => { const rate = rateOn(day); return { key: VALUATION + day, date: day, order: { ts: endOfDaySeconds(day), rank: 2, ref: day }, usd: 0, cash: 0, ...(rate === undefined ? {} : { value: { rate } }) }; };
@@ -113,17 +147,11 @@ export async function openRun(input: {
   for (const row of valued) steps.set(row.reference, valuationStep(row.date));
 
   return {
-    scope, start, since, covered, rows, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, isCovered, rates,
+    rates,
     replay: (planned, held = new Map(), valuation) => replayUsd({
       start, coverage, planned: valuation === undefined ? planned : new Set([...planned, VALUATION + valuation]),
       steps: [...steps.values(), ...(valuation === undefined || steps.has(VALUATION + valuation) ? [] : [valuationStep(valuation)])].map(step => held.has(step.key) ? { ...step, held: held.get(step.key)! } : step),
     }),
-    save: (facts = []) => {
-      saveMovements(scope, list, since, covered);
-      const used = Object.values(rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
-      accountFacts.upsert([...used, ...coverage.answers, ...facts]);
-      removeFacts([...coverage.replaced, ...done]);
-    },
   };
 }
 

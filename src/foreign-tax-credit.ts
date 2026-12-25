@@ -127,7 +127,7 @@ const KIND_BY_TYPE: Partial<Record<AccountStatementRow["type"], IncomeKind>> = {
 export function foreignIncomeFromLightyear(rows: readonly AccountStatementRow[]): ForeignIncomeRow[] {
   const income = rows.filter(row => KIND_BY_TYPE[row.type] !== undefined);
   // Without outcomes nothing is fetched: a row that only lacks its rate is fine, any other reason is a fault in the row.
-  const { distributions } = extractDistributions(income, new Set(), { fxSource: "ecb" });
+  const { distributions } = extractDistributions(income, new Set());
   return distributions.map(row => {
     const reason = row.fx_review_reason;
     return {

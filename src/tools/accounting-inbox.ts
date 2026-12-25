@@ -14,7 +14,7 @@ import { currentToolProfile, isGuidedProfile, isProfileUnavailableBlocker, isToo
 import { parseCSV, parseCSVLine } from "../csv.js";
 import { receiptInboxReviewItem } from "../receipts/presenter.js";
 import { EXPECTED_STATEMENT_HEADERS, LIGHTYEAR_MAX_CSV_SIZE, REQUIRED_GAINS_HEADERS } from "../lightyear/csv.js";
-import { lightyearAccountFromFileName } from "../lightyear/usd-pool.js";
+import { lightyearAccountFromFileName } from "../lightyear/file-names.js";
 import { uniqueActivePostingDimensions } from "../wise/preflight.js";
 import { arrayAt, isRecord, numberAt, recordAt, stringArrayAt, stringAt } from "../record-utils.js";
 import { batch, mutate, readOnly } from "../annotations.js";

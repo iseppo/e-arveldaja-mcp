@@ -4,7 +4,7 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
-import { monthEnd } from "./monthly-buys.js";
+import { monthEnd } from "./monthly-mixed.js";
 import { keyed } from "./movement-key.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
 import { statementPool } from "./statement-events.js";
@@ -298,7 +298,7 @@ function readActivity(input: unknown) {
         "Local references. Check the account, cash, positions and late settlements.",
         data.month === undefined ? "Window for per-trade entries or income. A monthly draft needs a closed month." +
           (before ? ` ${before} item(s) filled before the window booked inside it; they are checked against existing entries like the others.` : "")
-          : eligible ? "For the monthly trade draft verify opening holdings and each FX link."
+          : eligible ? "One monthly entry can be made of this month's trades and conversions."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
           : to > settled ? `A movement can take up to ${SETTLES_WITHIN} days to appear. Book this month from ${completeFrom(to)} on.`
           : "No securities trades and no separate conversions for a monthly draft.",

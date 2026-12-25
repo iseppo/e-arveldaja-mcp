@@ -32,7 +32,3 @@ export function compareOrder(a: PoolOrder, b: PoolOrder): number {
 export function eventOrder(ref: string, ts: number, usd: number): PoolOrder {
   return { ts, rank: usd < 0 ? 1 : 0, usd: Math.abs(usd), ref };
 }
-
-export function checkpointOrder(kind: "opening" | "revaluation", asOf: string): PoolOrder {
-  return { ts: endOfDaySeconds(asOf), rank: 2, ref: `${kind}:${asOf}` };
-}

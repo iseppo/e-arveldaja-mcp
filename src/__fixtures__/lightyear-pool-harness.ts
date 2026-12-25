@@ -1,16 +1,14 @@
 import { vi, type Mock } from "vitest";
 import { createTestRuntimeSafetyContext } from "./runtime-safety.js";
 import { parseToolPayload } from "./mcp-response.js";
-import { memoryUsdPoolStore } from "./usd-pool-store.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { Journal } from "../types/api.js";
 import type { EcbFetch, EcbFetchResponse, EcbRateDeps } from "../fx/ecb-rates.js";
-import { endOfDaySeconds } from "../lightyear/pool-order.js";
-import { type PoolKey, type UsdPoolCheckpoint, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
-import { lightyearTimestampSeconds } from "../lightyear/csv.js";
+import { addUtcDays } from "../date-utils.js";
+import { accountFacts, type AccountFact, type StartFact } from "../lightyear/account-facts.js";
+import { earlierPoolStore, type EarlierPoolRecord } from "../lightyear/earlier-records.js";
+import { movementStore } from "../lightyear/movement-list.js";
 import { registerLightyearTools } from "../tools/lightyear-investments.js";
-import { poolSourceDigest } from "../lightyear/pool-statement.js";
-import { parseLightyearRowsForTest } from "./lightyear-rows.js";
 
 /**
  * Offline harness for the USD-pool Lightyear tools (synthetic data only).
@@ -20,7 +18,7 @@ import { parseLightyearRowsForTest } from "./lightyear-rows.js";
  */
 export const POOL_CONNECTION = "lightyear-pool-harness-connection";
 export const POOL_STATEMENT_PATH = "/tmp/AccountStatement-LY-TESTACCT1-2026-01-01_2026-10-30_en.csv";
-export const POOL_KEY: PoolKey = { connection_fingerprint: POOL_CONNECTION, lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null, currency: "USD" };
+export const POOL_KEY = { connection_fingerprint: POOL_CONNECTION, lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null as number | null, currency: "USD" };
 const ECB_HEADER = "KEY,FREQ,CURRENCY,CURRENCY_DENOM,EXR_TYPE,EXR_SUFFIX,TIME_PERIOD,OBS_VALUE,OBS_STATUS";
 
 export function ecbResponse(body: string, status = 200): EcbFetchResponse {
@@ -42,36 +40,12 @@ export function rateFetch(fallback = "1.1225", rates: Record<string, string> = {
   }) as FetchMock;
 }
 
-/** Effective date of every {@link poolJournal}; {@link poolDistribution} records it as the approved date. */
+/** Effective date of every {@link poolJournal}. */
 export const FIXTURE_JOURNAL_DATE = "2026-01-01";
 
-/** Placeholder source digest for a logged event whose day the test statement does not cover. */
-export const FIXTURE_SOURCE_DIGEST = "fixture-source-digest";
-
-/** The source digest the tools log for `ref` from synthetic statement CSV rows; {@link FIXTURE_SOURCE_DIGEST} when the rows lack it. */
-export function sourceDigestOf(rows: readonly string[][], ref: string): string {
-  return poolSourceDigest(parseLightyearRowsForTest(rows).map(row => ({ ...row, ts: lightyearTimestampSeconds(row.date) })), ref) ?? FIXTURE_SOURCE_DIGEST;
-}
-
-export function poolOpening(usd: number, eur: number, rate: string, asOf = "2025-12-31", key: PoolKey = POOL_KEY): UsdPoolCheckpoint {
-  return {
-    record: "checkpoint", pool_key: key, kind: "opening", as_of: asOf, ts: endOfDaySeconds(asOf),
-    usd_cents: usd, eur_cents: eur, fx_cents: 0, journal_id: null, document_number: null,
-    rate, rate_date: asOf, start_line: true, approved: true, postings: [], recorded_at: "t",
-  };
-}
-
-/** A committed distribution_in event (statement time `iso`, read as UTC like the statement clock); postings as {@link poolJournal}. */
-export function poolDistribution(ref: string, iso: string, usd: number, eur: number, journalId: number, incomeAccount = 8320, sourceDigest = FIXTURE_SOURCE_DIGEST): UsdPoolEvent {
-  return {
-    record: "event", pool_key: POOL_KEY, ref, ts: Date.parse(iso) / 1000, kind: "distribution_in", usd_cents: usd, eur_cents: eur,
-    document_number: `LY:${ref}`, journal_id: journalId, journal_broker_net_cents: eur, state: "committed", source_digest: sourceDigest, effective_date: FIXTURE_JOURNAL_DATE,
-    postings: [
-      { accounts_id: 1120, accounts_dimensions_id: null, type: "D", amount_cents: eur },
-      { accounts_id: incomeAccount, accounts_dimensions_id: null, type: "C", amount_cents: eur },
-    ],
-    recorded_at: "t",
-  };
+/** The confirmed start of the test account. */
+export function poolOpening(usd: number, eur: number, rate: string, asOf = "2025-12-31", { lightyear_account, broker_account, broker_dimension_id }: Pick<StartFact, "lightyear_account" | "broker_account" | "broker_dimension_id"> = POOL_KEY): StartFact {
+  return { kind: "start", lightyear_account, broker_account, broker_dimension_id, as_of: asOf, usd_cents: usd, eur_cents: eur, basis: "ecb", rate, rate_date: asOf, last_journal_id: 0, seen_from: addUtcDays(asOf, 1), before: [] };
 }
 
 export function poolJournal(id: number, ref: string, eurCents: number, incomeAccount = 8320): Journal {
@@ -91,6 +65,10 @@ export interface CreatedJournal { document_number?: string; postings?: Array<{ a
 
 type ToolResult = { content: Array<{ text: string }>; isError?: boolean };
 
+/** The saved facts of the test company. Handing it to the next tool keeps them; without it a tool starts with no records. */
+export interface FactStore { readonly records: AccountFact[]; read(): AccountFact[] }
+const factStore: FactStore = { get records() { return factStore.read(); }, read: () => { accountFacts.reset(); return accountFacts.read() ?? []; } };
+
 export interface PoolToolEnv<P> {
   api: {
     readonly: { getAccounts: Mock; getAccountDimensions: Mock; getBankAccounts: Mock };
@@ -108,7 +86,7 @@ export interface PoolToolEnv<P> {
   created: CreatedJournal[];
   fetch: FetchMock;
   ecbCache: NonNullable<EcbRateDeps["cache"]>;
-  store: ReturnType<typeof memoryUsdPoolStore>;
+  store: FactStore;
   context: ReturnType<typeof createTestRuntimeSafetyContext>;
   run: (args?: Record<string, unknown>) => Promise<{ result: ToolResult; payload: P }>;
   /** The answer of a preview as it stands. */
@@ -116,7 +94,7 @@ export interface PoolToolEnv<P> {
   book: (args?: Record<string, unknown>) => Promise<{ dry: { result: ToolResult; payload: P }; exec: { result: ToolResult; payload: P } }>;
 }
 
-export function setupPoolTool<P>(toolName: string, defaults: Record<string, unknown>, options: { fetch?: FetchMock; pool?: UsdPoolRecord[]; journals?: Journal[]; store?: ReturnType<typeof memoryUsdPoolStore>; bareList?: true } = {}): PoolToolEnv<P> {
+export function setupPoolTool<P>(toolName: string, defaults: Record<string, unknown>, options: { fetch?: FetchMock; pool?: AccountFact[]; earlier?: EarlierPoolRecord[]; journals?: Journal[]; store?: FactStore; bareList?: true } = {}): PoolToolEnv<P> {
   const server = { registerTool: vi.fn() };
   const ledger = new Map<number, Journal>([BANK_JOURNAL, ...(options.journals ?? [])].map(j => [j.id!, structuredClone(j)]));
   const created: CreatedJournal[] = [];
@@ -144,11 +122,16 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
   };
   const fetch = options.fetch ?? rateFetch();
   const ecbCache: NonNullable<EcbRateDeps["cache"]> = new Map();
-  const store = options.store ?? memoryUsdPoolStore(options.pool ?? []);
+  if (!options.store) {
+    for (const saved of [accountFacts, movementStore]) { saved.reset(); if (saved.read()?.length) saved.replace([]); }
+    // The owner saw the entries up to the start that were there.
+    const seen = (start: StartFact) => Math.max(0, ...(options.journals ?? []).filter(journal => journal.effective_date <= start.as_of).map(journal => journal.id!));
+    if (options.pool?.length) accountFacts.upsert(options.pool.map(fact => fact.kind === "start" && !fact.last_journal_id ? { ...fact, last_journal_id: seen(fact) } : fact));
+    if (options.earlier?.length) earlierPoolStore.upsert(options.earlier);
+  }
   const context = createTestRuntimeSafetyContext();
   registerLightyearTools(server as unknown as Parameters<typeof registerLightyearTools>[0], api as unknown as ApiContext, context, {
     ecb: { fetch, today: () => "2026-10-31", now: () => new Date("2026-10-31T08:00:00Z"), cache: ecbCache },
-    usdPoolStore: store,
   });
   const registration = server.registerTool.mock.calls.find(call => call[0] === toolName);
   if (!registration) throw new Error(`${toolName} not registered`);
@@ -163,5 +146,5 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
     return { dry, exec };
   };
   const text = async (args: Record<string, unknown> = {}) => (await handler({ ...defaults, ...args })).content.map(part => part.text).join("\n");
-  return { text, api, ledger, create, created, fetch, ecbCache, store, context, run, book };
+  return { text, api, ledger, create, created, fetch, ecbCache, store: factStore, context, run, book };
 }

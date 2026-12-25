@@ -9,7 +9,7 @@ import { canonicalPoolPostings, journalBrokerNetCents } from "./journal-evidence
 import { dayOf, type MovementList } from "./movement-list.js";
 import { keyDay, memberHash } from "./movement-key.js";
 import { claimOf, isUnchanged, type IsCovered } from "./numbers.js";
-import { isBankTransfer, isNear, type Movement } from "./own-entries.js";
+import type { Movement } from "./movements.js";
 
 /**
  * Whether a movement is booked. This is the only place that decides it, for every tool, warning and refusal, from the movements
@@ -73,7 +73,7 @@ export const entryDigest = (journal: Journal): string => sha([journal.id, journa
   .map(({ accounts_id, accounts_dimensions_id, type, amount, base_amount, cl_currencies_id }) => [accounts_id, accounts_dimensions_id ?? null, type, amount, base_amount ?? null, cl_currencies_id ?? null].join("|")).sort()]);
 
 /** The journals on the broker account. `unread`: their postings could not be read. The list of e-arveldaja carries the postings, so a journal is seldom read alone. */
-export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: StartFact): Promise<{ journals: Journal[]; unread: Journal[] }> {
+export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: Pick<StartFact, "as_of" | "last_journal_id">): Promise<{ journals: Journal[]; unread: Journal[] }> {
   const journals: Journal[] = [], unread: Journal[] = [];
   const isOn = (journal: Journal) => journal.postings!.some(posting => posting.is_deleted !== true && posting.accounts_id === scope.broker_account && (scope.broker_dimension_id === null || posting.accounts_dimensions_id === scope.broker_dimension_id));
   const rows = listed.filter(journal => !journal.is_deleted && typeof journal.id === "number" && journal.effective_date && (journal.id > start.last_journal_id || journal.effective_date.slice(0, 10) > addUtcDays(start.as_of, -7)));
@@ -88,6 +88,16 @@ export async function brokerJournals(api: ApiContext, listed: readonly Journal[]
   const byId = (a: Journal, b: Journal) => a.id! - b.id!;
   return { journals: journals.sort(byId), unread: unread.sort(byId) };
 }
+
+/** An entry can book a movement dated up to two months before it (a monthly entry) or a week after it. */
+const OWN_ENTRY_DAYS = { before: 62, after: 7 };
+const isNear = (row: { date: string }, entry: { date: string }) => {
+  const days = (Date.parse(row.date) - Date.parse(entry.date)) / 86_400_000;
+  return days >= -OWN_ENTRY_DAYS.before && days <= OWN_ENTRY_DAYS.after;
+};
+/** A confirmed bank row between the broker account and bank accounts: the bank shows that it is a deposit or a withdrawal. */
+const isBankTransfer = (journal: Journal, broker_account: number | undefined, banks: ReadonlySet<number>) => journal.operation_type === "TRANSACTION" &&
+  (journal.postings ?? []).every(({ accounts_id, is_deleted }) => is_deleted === true || accounts_id === broker_account || banks.has(accounts_id));
 
 interface Entry { journal: Journal; id: number; date: string; digest: string; eur?: number; /** Movements that its number, or an older answer, names. */ named: string[]; /** Its number says that these tools made it. */ ours: boolean }
 
