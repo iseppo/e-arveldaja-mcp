@@ -116,7 +116,7 @@ export interface PoolToolEnv<P> {
   book: (args?: Record<string, unknown>) => Promise<{ dry: { result: ToolResult; payload: P }; exec: { result: ToolResult; payload: P } }>;
 }
 
-export function setupPoolTool<P>(toolName: string, defaults: Record<string, unknown>, options: { fetch?: FetchMock; pool?: UsdPoolRecord[]; journals?: Journal[]; store?: ReturnType<typeof memoryUsdPoolStore> } = {}): PoolToolEnv<P> {
+export function setupPoolTool<P>(toolName: string, defaults: Record<string, unknown>, options: { fetch?: FetchMock; pool?: UsdPoolRecord[]; journals?: Journal[]; store?: ReturnType<typeof memoryUsdPoolStore>; bareList?: true } = {}): PoolToolEnv<P> {
   const server = { registerTool: vi.fn() };
   const ledger = new Map<number, Journal>([BANK_JOURNAL, ...(options.journals ?? [])].map(j => [j.id!, structuredClone(j)]));
   const created: CreatedJournal[] = [];
@@ -135,7 +135,8 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
     journals: {
       connectionFingerprint: POOL_CONNECTION,
       invalidateListCache: vi.fn(),
-      listAll: vi.fn(async (): Promise<Journal[]> => [...ledger.values()]),
+      // e-arveldaja lists journals without their postings. Most tests hold a ledger that is kinder than that.
+      listAll: vi.fn(async (): Promise<Journal[]> => [...ledger.values()].map(({ postings, ...journal }) => (options.bareList ? journal : { ...journal, postings }) as Journal)),
       listAllWithPostings: vi.fn(async (): Promise<Journal[]> => [...ledger.values()]),
       get: vi.fn(async (id: number): Promise<Journal> => ledger.get(id)!),
       create,

@@ -36,10 +36,11 @@ import { withUsdPoolLock } from "../lightyear/usd-pool.js";
 import * as usdPool from "../lightyear/usd-pool.js";
 import { LockBusyError } from "../file-lock.js";
 import * as rules from "../accounting-rules.js";
-import { defaultUsdPoolStore, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent } from "../lightyear/usd-pool.js";
+import { defaultUsdPoolStore, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import { recordCompanyIdentity, resetCompanyIdentityState } from "../company-identity.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Client } from "../types/api.js";
+import { tradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -599,6 +600,19 @@ describe("accounting_data_transfer export → import", () => {
     expect(other.state_stores).toContainEqual(expect.objectContaining({ name: methods, action: "held" }));
     expect(other.will_write.state_stores).not.toContain(methods);
     expect(readFileSync(path, "utf8")).toContain("OR-LOCAL");
+  });
+
+  it("takes the Lightyear records of version 0.64 with a later start line (review round 10)", async () => {
+    useMachine("a", "fp-a");
+    const old = (JSON.parse(readFileSync(new URL("../__fixtures__/lightyear-books-0-64.json", import.meta.url), "utf8")) as Record<string, { pool: UsdPoolRecord[]; history: TradeHistoryRow[] }>).monthly!;
+    const pool_key = { ...old.pool[0]!.pool_key, connection_fingerprint: getBundleRecordIdentity().stableIdentity }, opening = old.pool.find(record => record.record === "checkpoint") as UsdPoolCheckpoint;
+    tradeHistory.upsert(old.history);
+    defaultUsdPoolStore.upsert([...old.pool.map(record => ({ ...record, pool_key })), { ...opening, pool_key, start_line: true, as_of: "2026-03-31", ts: endOfDaySeconds("2026-03-31"), usd_cents: 80000, eur_cents: 72000 }]);
+    const file_path = await exportFrom(ACME);
+    useMachine("b", "fp-b");
+    tradeHistory.reset();
+    const { result, text } = await dryRun(ACME, { file_path });
+    expect(result.isError, text).toBeFalsy();
   });
 
   it("round-trips rules, the USD pool and limited-VAT settings into a fresh config dir under a new API key", async () => {
