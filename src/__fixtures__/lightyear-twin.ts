@@ -1,6 +1,7 @@
 /**
  * One synthetic movement written both ways: as the rows of the statement CSV and as an item of Lightyear MCP listActivity.
- * Times are UTC in both. The CSV prints rates with five decimals, MCP gives them unrounded.
+ * Times are UTC in both, also in summer. MCP gives the rate with five decimals. The CSV prints it on the leg paid, and
+ * 1 / rate cut off after five decimals on the leg received.
  */
 const SECURITIES = {
   AMD: { type: "COMMON_STOCK", currency: "USD", symbol: "AMD", isin: "US0079031078" },
@@ -37,10 +38,10 @@ export function twinPlan(orders: readonly Twin[], bookedTime: string): Twin {
   };
 }
 /** `paid` leaves in `from`, fee included; `received` arrives in the other currency. */
-export function twinConversion(time: string, from: "EUR" | "USD", paid: number, received: number, fee = 0, bookedTime = time): Twin {
-  const to = from === "EUR" ? "USD" : "EUR", rate = received / (paid - fee), ref = `CN-${time.replace(/\D/g, "")}`;
+export function twinConversion(time: string, from: "EUR" | "USD", paid: number, received: number, fee = 0, bookedTime = time, rate = Number((received / (paid - fee)).toFixed(5))): Twin {
+  const to = from === "EUR" ? "USD" : "EUR", ref = `CN-${time.replace(/\D/g, "")}`;
   const source = [csvTime(time), ref, from, "", "Conversion", "", from, "", printed(-paid), rate.toFixed(5), printed(fee), printed(fee - paid), "0"];
-  const target = [csvTime(time), ref, to, "", "Conversion", "", to, "", printed(received), (1 / rate).toFixed(5), "0", printed(received), "0"];
+  const target = [csvTime(time), ref, to, "", "Conversion", "", to, "", printed(received), (Math.floor(1e5 / rate) / 1e5).toFixed(5), "0", printed(received), "0"];
   return {
     rows: [source, target],
     item: { type: "CONVERSION", state: "COMPLETE", time, bookedTime, amount: money(received, to),

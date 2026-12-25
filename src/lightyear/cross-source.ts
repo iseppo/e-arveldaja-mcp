@@ -234,6 +234,7 @@ export async function contentBookedReferences(params: {
   journals: readonly Journal[];
   target: { broker_account: number; broker_dimension_id?: number };
   trades: ReadonlyArray<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string; brokerCents?: number }>;
+  ownReferences?: ReadonlySet<string>;
 }): Promise<Set<string>> {
   const commands = params.trades.filter(t => t.brokerCents !== undefined).map(t => ({
     reference: t.reference, date: t.date, ticker: t.ticker, tradeType: t.side,
@@ -242,7 +243,7 @@ export async function contentBookedReferences(params: {
       type: t.brokerCents! < 0 ? "C" as const : "D" as const, amount: Math.abs(t.brokerCents!) / 100 }],
   }) as unknown as TradeCommand);
   if (!commands.length) return new Set();
-  const outcome = await crossSourceTradeCheck({ api: params.api, journals: params.journals, commands, target: params.target, contentOnly: true });
+  const outcome = await crossSourceTradeCheck({ api: params.api, journals: params.journals, commands, target: params.target, contentOnly: true, ownReferences: params.ownReferences });
   return new Set(outcome.duplicates.keys());
 }
 
@@ -337,6 +338,43 @@ export async function frequencyJournals(params: {
 
 const NON_INCOME_REF = /^LY:(?:OR|CN|DT|WL|MONTH)[-:]/;
 
+type IncomeNames = { type?: string; ticker?: string; isin?: string };
+/** Whether an income journal of this tool names the row's instrument. */
+function namesIncome(title: string, row: IncomeNames): boolean {
+  const ticker = (value: string) => value.trim().toUpperCase().split(/[.:\s]/)[0];
+  const named = /^Lightyear tulu: (.*)$/.exec(title.trim())?.[1];
+  if (named === undefined) return false;
+  if (row.isin && named.includes(`(${row.isin})`)) return true;
+  if (row.ticker) return ticker(named) === ticker(row.ticker);
+  return named === (row.type === "Reward" ? "boonus" : "intress");
+}
+
+/** Live journals of the other source for income of this day and instrument, with the broker cash each moves (absent when unreadable). */
+export async function otherSourceIncome(params: {
+  api: ApiContext;
+  journals: readonly Journal[];
+  row: { reference: string; date: string } & IncomeNames;
+  target: { broker_account: number; broker_dimension_id?: number };
+}): Promise<Array<{ id: number; reference: string; cents?: number }>> {
+  const found: Array<{ id: number; reference: string; cents?: number }> = [];
+  for (const journal of params.journals) {
+    const number = String(journal.document_number ?? "").trim(), title = String(journal.title ?? "");
+    if (journal.is_deleted || typeof journal.id !== "number" || journal.effective_date?.slice(0, 10) !== params.row.date || !number.startsWith("LY:") ||
+        NON_INCOME_REF.test(number) || isMcpReference(number) === isMcpReference(params.row.reference)) continue;
+    // A title changed by hand does not say which income it is.
+    if (title.startsWith("Lightyear tulu: ") && !namesIncome(title, params.row)) continue;
+    const entry: { id: number; reference: string; cents?: number } = { id: journal.id, reference: plainReference(journal) };
+    try {
+      const detail = journal.postings?.length ? journal : await params.api.journals.get(journal.id);
+      if (detail.postings?.length) entry.cents = brokerCents(detail.postings, detail, params.target);
+    } catch (error) {
+      if (!(error instanceof HttpError || error instanceof CostBasisError)) throw error;
+    }
+    found.push(entry);
+  }
+  return found;
+}
+
 /**
  * Income rows that the other Lightyear source may already have booked: a live
  * `LY:` income journal of the other source (CSV `LY:IN-…` vs MCP
@@ -357,7 +395,6 @@ export async function crossSourceDistributionHolds(params: {
   const result = new Map<number, number[]>();
   let budget = FETCH_BUDGET;
   const cache = new Map<number, Journal | null>();
-  const ticker = (value: string) => value.trim().toUpperCase().split(/[.:\s]/)[0];
   for (const row of params.rows) {
     if (!row.bookable || row.net_eur === null) continue;
     const mcp = isMcpReference(row.reference);
@@ -365,13 +402,6 @@ export async function crossSourceDistributionHolds(params: {
     const from = shiftDay(`${month}-01`, -LIGHTYEAR_INCOME_MONTH_PAD_DAYS);
     const nextMonth = shiftDay(`${month}-01`, 32).slice(0, 7) + "-01"; // 32: past any month end, not a window
     const through = shiftDay(nextMonth, LIGHTYEAR_INCOME_MONTH_PAD_DAYS - 1); // the month end plus the pad
-    const sameInstrument = (title: string): boolean => {
-      const named = /^Lightyear tulu: (.*)$/.exec(title.trim())?.[1];
-      if (named === undefined) return false;
-      if (row.isin && named.includes(`(${row.isin})`)) return true;
-      if (row.ticker) return ticker(named) === ticker(row.ticker);
-      return named === (row.type === "Reward" ? "boonus" : "intress");
-    };
     const near = params.journals.filter(j => {
       if (j.is_deleted || typeof j.id !== "number" || !j.effective_date) return false;
       const number = String(j.document_number ?? "").trim();
@@ -381,7 +411,7 @@ export async function crossSourceDistributionHolds(params: {
     });
     const ids: number[] = [];
     for (const journal of near) {
-      if (sameInstrument(String(journal.title ?? ""))) { ids.push(journal.id!); continue; }
+      if (namesIncome(String(journal.title ?? ""), row)) { ids.push(journal.id!); continue; }
       let detail = cache.get(journal.id!);
       if (detail === undefined) {
         detail = journal.postings?.length ? journal : null;

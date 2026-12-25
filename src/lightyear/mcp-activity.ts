@@ -5,11 +5,11 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { monthEnd } from "./monthly-buys.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents, resolveFxPair } from "./fx.js";
 import { classifyLightyearStatementPool } from "./statement-events.js";
 import { extractDistributions } from "./distribution-extraction.js";
-import { extractTrades, tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { extractTrades, FUNDING_WINDOW_SECONDS, tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
+import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { CostBasisError } from "./cost-basis.js";
 import { getStatementRowCashDelta } from "./statement-cash.js";
 
@@ -37,8 +37,8 @@ const fullActivitySchema = z.object({
   reconciled: z.literal(true).optional().describe("For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings."),
 }).strict();
 export const activitySchema = fullActivitySchema.partial({ account_id: true, booked_through: true, pages: true }).extend({
-  page_files: z.array(z.string().min(1).max(4096)).min(1).max(MAX_PAGES).optional()
-    .describe("Instead of pages: absolute paths of .json files, each one unchanged listActivity response, in page order. Preferred when the host can save a response to a file."),
+  page_files: z.array(z.object({ page: z.number().int().nonnegative(), path: z.string().min(1).max(4096) }).strict()).min(1).max(MAX_PAGES).optional()
+    .describe("Instead of pages: the page number asked for and the absolute path of a .json file with that unchanged listActivity response. Preferred when the host can save a response to a file."),
   activity_ref: z.string().regex(ACTIVITY_REF).optional()
     .describe("From an earlier answer today: reuses the pages already passed. Omit account_id and booked_through. Add only the next pages, if any. from/through or month may name a later part of the same reading."),
 }).strict();
@@ -281,7 +281,9 @@ function readActivity(input: unknown) {
         requireEvidence(!security && !d.waivedFee && src !== ccy && debit > fee && fee >= 0 &&
           cents(d.toAmount,ccy) === amount && amount > 0 && Math.abs((debit-fee)*d.rate-amount) <= 0.51 * (1 + d.rate) + debit*0.0000051);
         add("CN","Conversion",-debit,fee-debit,fee,{ccy:src,ticker:src,fx_rate:d.rate});
-        add("CN","Conversion",amount,amount,0,{ticker:ccy,fx_rate:1/d.rate});
+        // The CSV cuts 1 / rate off after five decimals, and fees are valued with it. Where that does not give the dealt amounts to the cent, the exact rate stays.
+        const printed = Math.floor(1e5 / d.rate + 1e-6) / 1e5, [eur, foreign] = src === "EUR" ? [debit - fee, amount] : [amount, debit - fee];
+        add("CN","Conversion",amount,amount,0,{ticker:ccy,fx_rate:resolveFxPair(eur / 100, foreign / 100, [d.rate, printed]).ok ? printed : 1 / d.rate});
       } else if (i.type === "INTEREST" || i.type === "DIVIDEND") {
         const d = income.parse(i.details), gross = cents(d.grossAmount,ccy);
         const tax = d.taxAmount ? cents(d.taxAmount,ccy) : 0, fee = d.fee ? cents(d.fee,ccy) : 0;
@@ -307,7 +309,8 @@ function readActivity(input: unknown) {
   }
   const trades = extractTrades(rows,{fundingTickers:KNOWN_CASH_EQUIVALENT_TICKERS}).trades.filter(t=>!t.cash_equivalent);
   const context = renumbered([...earlyRows, ...rows]);
-  const passing = new Set(classifyLightyearStatementPool(context, KNOWN_CASH_EQUIVALENT_TICKERS).events.filter(e => e.role === "pass_through").map(e => e.ref));
+  const { events } = classifyLightyearStatementPool(context, KNOWN_CASH_EQUIVALENT_TICKERS);
+  const passing = new Set(events.filter(e => e.role === "pass_through").map(e => e.ref));
   // A conversion and its trade settle on different days. One that settled in this period without its trade in
   // the pages would look like a conversion of its own.
   const alone = earlyRows.filter(r => r.type === "Conversion" && settledInside.has(r.reference) && !passing.has(r.reference)).map(r => parseLightyearDate(r.date)).sort()[0];
@@ -329,10 +332,13 @@ function readActivity(input: unknown) {
   const settled = addUtcDays(data.booked_through, -SETTLEMENT_DAYS);
   const paired = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS)).distributions
     .filter(d => d.fx_provenance?.source === "statement_conversion");
+  // Farther apart a pair holds only while nothing nearer appears, so a recent one waits too.
+  const near = ([index, ...others]: number[]) => others.every(other =>
+    Math.abs(lightyearTimestampSeconds(rows[other]!.date)! - lightyearTimestampSeconds(rows[index!]!.date)!) <= FUNDING_WINDOW_SECONDS);
   const converted = new Set([
-    ...trades.filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason).flatMap(t => [t.reference, t.conversion_ref]),
-    ...paired.flatMap(d => [d.reference, ...(d.fx_provenance?.source === "statement_conversion" ? d.fx_provenance.conversion_row_indexes.map(index => rows[index]!.reference) : [])]),
-  ]);
+    ...trades.filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason).map(t => [t.row_index, ...t.conversion_row_indexes]),
+    ...paired.map(d => [d.row_index, ...(d.fx_provenance?.source === "statement_conversion" ? d.fx_provenance.conversion_row_indexes : [])]),
+  ].filter(near).flat().map(index => rows[index]!.reference));
   const held = new Set(rows.filter(r => (r.ccy !== "EUR" || r.type === "Conversion") && !isFund(r) &&
     parseLightyearDate(r.date) > settled && !converted.has(r.reference)).map(r => r.reference));
   // Held rows last, so that the bookable part keeps its row numbers.
@@ -341,9 +347,10 @@ function readActivity(input: unknown) {
   const perTradeRows = all.slice(0, kept.length);
   const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
     reason: `A currency conversion can take up to ${SETTLEMENT_DAYS} days to appear, so it is not known yet whether this amount stayed in USD. Book it from ${addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)} on, with a period that includes its day.` }));
+  const soldUsd = new Set(events.filter(e => e.role === "conversion_out").map(e => e.ref));
   // Trades and USD movements pair and book by the statement rules. What cannot be proved is held there.
-  const eligible = data.month !== undefined && currentCoverage && trades.length > 0 && !held.size;
-  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyForeign, earlyCash, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || rows.some(r => soldUsd.has(r.reference))) && !held.size;
+  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, earlyForeign, earlyCash, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),
@@ -355,7 +362,7 @@ function readActivity(input: unknown) {
           : eligible ? "For the monthly trade draft verify opening holdings and each FX link."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
           : held.size ? `${perTradeHeld.length} USD movement(s) of the last ${SETTLEMENT_DAYS} days may still get a currency conversion. Book this month from ${perTradeHeld.map(r => addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)).sort().at(-1)} on.`
-          : "No securities trades for a monthly draft.",
+          : "No securities trades and no separate conversions for a monthly draft.",
         ...(rows.some(r => ["Interest", "Dividend", "Distribution", "Reward"].includes(r.type))
           ? ["Book income separately with book_lightyear_distributions, before the trades."] : []),
       ].join(" ") } };
@@ -376,7 +383,7 @@ export function activityFailure(input: unknown): { code: string; reason: string 
 export const activityHelp = "Use complete unfiltered listActivity pages from the selected account. Include all settlements through today UTC for a draft. Check page order, timestamps, instruments, cash and fees.";
 
 /** Pages passed today, per company, so that later calls need not carry them again. In memory only. */
-const readings = new Map<string, { scope: string; data: ActivityInput; read_from: string }>();
+const readings = new Map<string, { scope: string; data: ActivityInput; read_from: string; open: boolean }>();
 const MAX_READINGS = 8;
 type LoadedActivity = { input: ActivityInput; activity_ref: string } | { failure: { code: string; reason: string } };
 
@@ -400,7 +407,7 @@ async function loadActivity(raw: unknown, scope: string, readFile: (path: string
   if (page_files) {
     try {
       added = [];
-      for (const path of page_files) added.push({ page: known.length + added.length, response: JSON.parse(await readFile(path)) as unknown });
+      for (const { page, path } of page_files) added.push({ page, response: JSON.parse(await readFile(path)) as unknown });
     } catch {
       return fail("activity_file_unreadable", "A page file could not be read. Use absolute paths of .json files in an allowed folder, each holding one unchanged listActivity response.");
     }
@@ -416,7 +423,7 @@ async function loadActivity(raw: unknown, scope: string, readFile: (path: string
   const input = complete.data;
   const readFrom = firstDay(input);
   if (readFrom === undefined) return fail("activity_window_invalid", "Pass either month or both from and through (YYYY-MM-DD, from on or before through).");
-  const ref = "LYA-" + digest(canonicalPlanJson([scope, input.account_id, input.booked_through, readFrom, input.pages.map(p => digest(JSON.stringify(p.response)))])).slice(0, 32);
+  const ref = "LYA-" + digest(canonicalPlanJson([scope, input.account_id, input.booked_through, readFrom, input.month ?? [input.from, input.through], input.pages.map(p => digest(JSON.stringify(p.response)))])).slice(0, 32);
   const open = pageSchema.safeParse(input.pages.at(-1)!.response);
   let missing: ActivityCheckError | undefined;
   try {
@@ -429,9 +436,13 @@ async function loadActivity(raw: unknown, scope: string, readFile: (path: string
     }
     missing = error;
   }
+  if (activity_ref) {
+    readings.delete(activity_ref);
+    // Another period of a complete reading has a reference of its own, and the earlier one stays.
+    if (!earlier!.open) readings.set(activity_ref, earlier!);
+  }
   readings.delete(ref);
-  readings.set(ref, { scope, data: input, read_from: readFrom });
-  if (activity_ref && activity_ref !== ref) readings.delete(activity_ref);
+  readings.set(ref, { scope, data: input, read_from: readFrom, open: missing !== undefined });
   while (readings.size > MAX_READINGS) readings.delete(readings.keys().next().value!);
   if (missing) return fail(missing.code, `${missing.message} Repeat this call with activity_ref ${ref} and only the new pages (page numbers go on). The ${input.pages.length} page(s) passed so far are kept.`);
   return { activity_ref: ref, input: { ...input, read_from: readFrom } };

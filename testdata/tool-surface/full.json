@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 262284,
+    "toolsListBytes": 263199,
     "descriptionsBytes": 37495,
-    "inputSchemasBytes": 188039,
+    "inputSchemasBytes": 188954,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 14982
+      "bytes": 15177
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 13107,
@@ -6149,11 +6149,26 @@
                 "type": "string"
               },
               "page_files": {
-                "description": "Instead of pages: absolute paths of .json files, each one unchanged listActivity response, in page order. Preferred when the host can save a response to a file.",
+                "description": "Instead of pages: the page number asked for and the absolute path of a .json file with that unchanged listActivity response. Preferred when the host can save a response to a file.",
                 "items": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
+                  "additionalProperties": false,
+                  "properties": {
+                    "page": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "path": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "page",
+                    "path"
+                  ],
+                  "type": "object"
                 },
                 "maxItems": 200,
                 "minItems": 1,
@@ -6471,7 +6486,7 @@
                 "description": "mcp_activity read from 2020-01-01 only: compute the first opening lots instead of typing them. Replaces lots and balances_and_fees_reconciled.",
                 "properties": {
                   "confirmed_opening": {
-                    "description": "opening_sha256 of the computed holdings, after the owner confirmed them. Without it only the holdings are returned.",
+                    "description": "opening_confirmation from the answer with the holdings, after the owner confirmed them. Without it only the holdings are returned.",
                     "pattern": "^[a-f0-9]{64}$",
                     "type": "string"
                   },
@@ -6630,11 +6645,26 @@
                 "type": "string"
               },
               "page_files": {
-                "description": "Instead of pages: absolute paths of .json files, each one unchanged listActivity response, in page order. Preferred when the host can save a response to a file.",
+                "description": "Instead of pages: the page number asked for and the absolute path of a .json file with that unchanged listActivity response. Preferred when the host can save a response to a file.",
                 "items": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
+                  "additionalProperties": false,
+                  "properties": {
+                    "page": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "path": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "page",
+                    "path"
+                  ],
+                  "type": "object"
                 },
                 "maxItems": 200,
                 "minItems": 1,
@@ -6908,11 +6938,26 @@
                 "type": "string"
               },
               "page_files": {
-                "description": "Instead of pages: absolute paths of .json files, each one unchanged listActivity response, in page order. Preferred when the host can save a response to a file.",
+                "description": "Instead of pages: the page number asked for and the absolute path of a .json file with that unchanged listActivity response. Preferred when the host can save a response to a file.",
                 "items": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
+                  "additionalProperties": false,
+                  "properties": {
+                    "page": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "path": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "page",
+                    "path"
+                  ],
+                  "type": "object"
                 },
                 "maxItems": 200,
                 "minItems": 1,
@@ -7084,11 +7129,26 @@
                 "type": "string"
               },
               "page_files": {
-                "description": "Instead of pages: absolute paths of .json files, each one unchanged listActivity response, in page order. Preferred when the host can save a response to a file.",
+                "description": "Instead of pages: the page number asked for and the absolute path of a .json file with that unchanged listActivity response. Preferred when the host can save a response to a file.",
                 "items": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
+                  "additionalProperties": false,
+                  "properties": {
+                    "page": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "path": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "page",
+                    "path"
+                  ],
+                  "type": "object"
                 },
                 "maxItems": 200,
                 "minItems": 1,
@@ -7308,11 +7368,26 @@
                 "type": "string"
               },
               "page_files": {
-                "description": "Instead of pages: absolute paths of .json files, each one unchanged listActivity response, in page order. Preferred when the host can save a response to a file.",
+                "description": "Instead of pages: the page number asked for and the absolute path of a .json file with that unchanged listActivity response. Preferred when the host can save a response to a file.",
                 "items": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
+                  "additionalProperties": false,
+                  "properties": {
+                    "page": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "path": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "page",
+                    "path"
+                  ],
+                  "type": "object"
                 },
                 "maxItems": 200,
                 "minItems": 1,

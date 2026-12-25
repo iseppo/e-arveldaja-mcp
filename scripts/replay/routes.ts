@@ -515,7 +515,7 @@ const monthlyInspection = refined(inspectionBase.extend({
 const openingQuestion = refined(z.strictObject({
   status: z.literal("opening_confirmation_required"), mutation_occurred: z.literal(false),
   method: z.enum(["fifo", "weighted_average"]), as_of: z.string(), reconciliation_id: z.string(),
-  opening_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  opening_confirmation: z.string().regex(/^[a-f0-9]{64}$/),
   holdings: z.array(z.strictObject({ isin: z.string(), ticker: z.string(), quantity: z.string(), carrying_eur: z.number() })),
   total_carrying_eur: z.number(),
   splits: z.array(z.strictObject({ isin: z.string(), first_day: z.string(), new_shares: z.number(), old_shares: z.number() })).optional(),
