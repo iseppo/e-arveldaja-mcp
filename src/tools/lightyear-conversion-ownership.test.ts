@@ -479,6 +479,19 @@ it.each((["csv", "mcp"] as const).flatMap(first => [34, 50].map(price => [first,
   expect(text(payload)).not.toMatch(/not booked by this run/);
 });
 
+it("round 6: a sale that an older version booked with an earlier conversion keeps it", async () => {
+  const sale = user.sale.twin!, twins = [twinIncome(MORNING, "Dividend", "USD", 40, 6), twinConversion(NEXT, "USD", 34, 27.2), sale];
+  const old: Journal = { id: 5, document_number: `LY:${sale.rows[0]![1]}`, title: "Lightyear Sell", effective_date: "2026-03-10", registered: true, is_deleted: false,
+    postings: [{ accounts_id: 1120, type: "D", amount: 27.2 }, { accounts_id: 1550, type: "C", amount: 27.2 }] };
+  for (const name of ["trades", "distributions"] as const) {
+    const env = tool(name); env.ledger.set(5, old);
+    const { dry, exec } = await env.book(args(name, "csv", twins, false)), shown = text(dry.payload, exec.payload);
+    expect(env.created, shown).toHaveLength(0);
+    expect(shown).not.toMatch(/not booked by this run/);
+    if (name === "distributions") expect(shown).toMatch(/lightyear_conversion_claimed.*journal\(s\) 5/);
+  }
+});
+
 it.each([[27.2, false], [29, true]])("round 6: a purchase booked before with EUR %d on the broker account: its conversion is listed: %s", async (amount, listed) => {
   const twins = [twinConversion("2026-03-10T09:00:00Z", "EUR", 27.2, 34), twinOrder("2026-03-10T09:00:15Z", "Buy", "AMD", 1, 34)];
   const env = tool("trades");
