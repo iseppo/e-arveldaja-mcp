@@ -1,0 +1,93 @@
+import type { Journal } from "../types/api.js";
+import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
+import { wrapUntrustedOcr } from "../mcp-json.js";
+import { isStrictDate } from "../strict-date.js";
+import { isUnchanged, type IsCovered } from "./numbers.js";
+
+/**
+ * The small facts about one Lightyear account in the books that nothing else shows. Everything else (what is booked, the EUR value
+ * of the USD, the lots) is worked out in every run from these facts, the movements that were read (movement-list.ts) and the journals.
+ */
+export interface AccountScope { lightyear_account: string; broker_account: number; broker_dimension_id: number | null }
+type Method = "fifo" | "weighted_average";
+export interface SavedLot { isin: string; reference: string; acquired_on: string; quantity: string; carrying_cents: number }
+
+/** The end of a day at which the owner has confirmed what Lightyear held. These tools never book a movement up to it. */
+export interface StartFact extends AccountScope {
+  kind: "start"; as_of: string; usd_cents: number; eur_cents: number;
+  /** Where the EUR value comes from. */
+  basis: "ecb" | "carried" | "owner"; rate: string; rate_date: string;
+  /** The highest journal id at that time. A later journal dated up to the start is asked about. */
+  last_journal_id: number;
+  /** Movements from `seen_from` up to the start that the owner saw. Another one that appears later is held. */
+  seen_from: string; before: string[];
+}
+/** The owner's confirmed positions at the end of a day, from the start on. */
+export interface LotsFact extends AccountScope { kind: "lots"; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[] }
+/** Up to this day everything has been read, and nothing can appear any more. */
+export interface ReadingFact extends AccountScope { kind: "reading"; covered_through: string }
+/** A valuation of the USD that the owner approved, with a journal or without. */
+export interface ValuationFact extends AccountScope { kind: "valuation"; day: string; has_journal: boolean }
+/** The ECB rate (USD for 1 EUR) that these tools used for a day. */
+export interface RateFact extends AccountScope { kind: "rate"; day: string; rate: string; rate_date: string }
+/** The cost of a sale from Lightyear's report, which cannot be worked out here. */
+export interface SaleCostFact extends AccountScope { kind: "sale_cost"; key: string; day: string; method: Method; cost_cents: number }
+/** A journal that was sent and of which nobody knows yet whether e-arveldaja has it. */
+export interface UnfinishedFact extends AccountScope { kind: "unfinished"; number: string; date: string; at: string }
+/** What the owner said that an entry made by hand books. `digest`: the entry as the owner saw it. `shown`: the movements shown with it. */
+export interface AnswerFact extends AccountScope { kind: "answer"; journal_id: number; date: string; digest: string; books: string[]; shown: string[] }
+export type AccountFact = StartFact | LotsFact | ReadingFact | ValuationFact | RateFact | SaleCostFact | UnfinishedFact | AnswerFact;
+
+const cents = (value: unknown) => Number.isSafeInteger(value), keys = (value: unknown) => Array.isArray(value) && value.every(key => typeof key === "string"), method = (value: unknown) => value === "fifo" || value === "weighted_average";
+const rate = (row: { rate: unknown; rate_date: unknown }) => typeof row.rate === "string" && /^\d+(\.\d+)?$/.test(row.rate) && isStrictDate(row.rate_date as string);
+export function isAccountFact(row: AccountFact): boolean {
+  if (typeof row.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(row.lightyear_account) || !cents(row.broker_account) || (row.broker_dimension_id !== null && !cents(row.broker_dimension_id))) return false;
+  switch (row.kind) {
+    case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) && ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before);
+    case "lots": return isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) && row.lots.every(lot => typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && /^\d+(\.\d+)?$/.test(lot.quantity) && cents(lot.carrying_cents));
+    case "reading": return isStrictDate(row.covered_through);
+    case "valuation": return isStrictDate(row.day) && typeof row.has_journal === "boolean";
+    case "rate": return isStrictDate(row.day) && rate(row);
+    case "sale_cost": return typeof row.key === "string" && isStrictDate(row.day) && method(row.method) && cents(row.cost_cents);
+    case "unfinished": return typeof row.number === "string" && isStrictDate(row.date) && typeof row.at === "string";
+    case "answer": return cents(row.journal_id) && isStrictDate(row.date) && /^[a-f0-9]{64}$/.test(row.digest) && keys(row.books) && keys(row.shown);
+    default: return false;
+  }
+}
+const nameOf = (row: AccountFact) => row.kind === "valuation" || row.kind === "rate" ? row.day : row.kind === "sale_cost" ? row.key : row.kind === "unfinished" ? row.number : row.kind === "answer" ? String(row.journal_id) : "";
+export const factKey = (row: AccountFact) => [row.lightyear_account, row.broker_account, row.broker_dimension_id, row.kind, nameOf(row)].join("|");
+export const accountFacts = createConnectionScopedBundleStore<AccountFact>({
+  besideRulesFile: true,
+  fileName: "lightyear-account.json", label: "Lightyear start, answers and valuations",
+  keyOf: factKey, maxEntries: Number.MAX_SAFE_INTEGER,
+  normalizeOwn: rows => {
+    if (!rows.every(isAccountFact) || new Set(rows.map(factKey)).size !== rows.length) throw new Error("Invalid Lightyear account facts.");
+    return [...rows];
+  },
+});
+
+export const isOfAccount = (row: AccountScope, scope: AccountScope) => row.lightyear_account === scope.lightyear_account && row.broker_account === scope.broker_account && row.broker_dimension_id === scope.broker_dimension_id;
+type OfKind<K extends AccountFact["kind"]> = Extract<AccountFact, { kind: K }>;
+/** The facts of one kind, freshly read. All accounts without `scope`. */
+export function factsOf<K extends AccountFact["kind"]>(kind: K, scope?: AccountScope): Array<OfKind<K>> {
+  accountFacts.reset();
+  return (accountFacts.read() ?? []).filter((row): row is OfKind<K> => row.kind === kind && (scope === undefined || isOfAccount(row, scope)));
+}
+
+/** Before the journal is sent. Throws when it cannot be saved, and then nothing may be sent. */
+export const beginWrite = (scope: AccountScope, number: string, date: string) => accountFacts.upsert([{ ...scope, kind: "unfinished", number, date, at: new Date().toISOString() }]);
+/** The journal is there, or e-arveldaja has refused it. */
+export const endWrite = (scope: AccountScope, number: string) => accountFacts.remove([factKey({ ...scope, kind: "unfinished", number, date: "", at: "" })]);
+/**
+ * Writes with an unknown outcome, compared with the journals as they are now. One that is found is finished. An empty answer of
+ * e-arveldaja proves nothing: then the owner has to look, and `gone` names the numbers that the owner did not find.
+ */
+export function openWrites(journals: readonly Journal[], isCovered: IsCovered, gone: readonly string[] = []): UnfinishedFact[] {
+  const open = factsOf("unfinished"), live = new Map(journals.flatMap(journal => journal.is_deleted ? [] : [[String(journal.document_number ?? "").trim(), journal] as const]));
+  const done = open.filter(write => { const journal = live.get(write.number); return journal ? isUnchanged(journal, isCovered) || gone.includes(write.number) : gone.includes(write.number); });
+  if (done.length) accountFacts.remove(done.map(factKey));
+  return open.filter(write => !done.includes(write));
+}
+export const openWritesText = (open: readonly UnfinishedFact[]) => `Nothing is booked, because e-arveldaja gave no clear answer to ${open.length} earlier entr${open.length === 1 ? "y" : "ies"} of these tools: ` +
+  `${open.map(write => `${wrapUntrustedOcr(write.number)} dated ${write.date}, sent ${write.at.slice(0, 16).replace("T", " ")} UTC`).join("; ")}. ` +
+  "Repeat this preview in a few minutes: when e-arveldaja shows the entry, the bookings go on by themselves. If the owner has looked and the entry is not there, pass its number in not_booked.";
