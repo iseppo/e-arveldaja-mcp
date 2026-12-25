@@ -203,10 +203,10 @@ export function indexJournalsByDay(allJournals: readonly Journal[]): JournalDayI
   return index;
 }
 
-function journalsNear(index: JournalDayIndex, date: string): Journal[] {
+function journalsNear(index: JournalDayIndex, date: string, after = LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS): Journal[] {
   const day = utcDayNumber(date);
   const near: Journal[] = [];
-  for (let offset = -LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS; offset <= LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS; offset++) {
+  for (let offset = -LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS; offset <= after; offset++) {
     near.push(...(index.get(day + offset) ?? []));
   }
   return near;
@@ -217,8 +217,8 @@ function journalDocumentNumber(journal: Journal): string {
 }
 
 /**
- * Journals numbered with a row's bare reference, dated within ±1 day of the
- * row but not on it (e.g. booked on the settlement day), that no exact
+ * Journals numbered with a row's bare reference, dated within ±1 day (or up to
+ * `after` days later) of the row but not on it (e.g. booked on the settlement day), that no exact
  * reference match claims. The exact-date raw-ref match misses them, so the
  * row would otherwise be booked again. `check` selects the rows to look at
  * (every row not already booked); needs no API reads.
@@ -229,13 +229,14 @@ export function findOwnRefDateMismatches<T extends { reference: string; date: st
   key: (row: T) => K,
   check: (row: T) => boolean,
   claimedJournalIds: ReadonlySet<number>,
+  after = LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS,
 ): Map<K, number[]> {
   const result = new Map<K, number[]>();
   for (const row of rows) {
     // A blank reference names no journal (it is `reference_missing`): never
     // compare it with the blank document number of an unrelated journal.
     if (row.reference.trim() === "" || !check(row)) continue;
-    const ids = journalsNear(index, row.date)
+    const ids = journalsNear(index, row.date, after)
       .filter(journal => journal.effective_date !== row.date &&
         !claimedJournalIds.has(journal.id!) &&
         journalDocumentNumber(journal) === row.reference)

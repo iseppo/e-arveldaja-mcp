@@ -2,10 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "../http-client.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal } from "../types/api.js";
-import { bookedByOtherSource, dayRule, frequencyJournals, holdTradeCommands } from "./cross-source.js";
+import { dayRule, frequencyJournals, holdTradeCommands } from "./cross-source.js";
 import { parseLightyearRowsForTest } from "../__fixtures__/lightyear-rows.js";
-import { twinOrder } from "../__fixtures__/lightyear-twin.js";
+import { twinConversion, twinIncome, twinOrder } from "../__fixtures__/lightyear-twin.js";
 import type { TradeHistoryRow } from "./trade-history.js";
+import type { UsdPoolRecord } from "./usd-pool.js";
 import type { TradesProjection } from "./trade-projection.js";
 import type { TradeCommand } from "./trade-projection.js";
 
@@ -22,17 +23,48 @@ describe("Lightyear cross-source checks", () => {
   const rule = (journals: Journal[], read = api(async () => { throw new Error("unused"); }), current: "csv" | "mcp" = "mcp", isTransfer = async () => false) =>
     dayRule({ api: read, journals, history: [], records: [], scope: { lightyear_account: "ACCT1", ...target }, current, reading: [], isTransfer });
 
+  const found = async (journals: Journal[], rows: string[][], records: UsdPoolRecord[] = [], readFrom?: string) => {
+    const { outcomes } = dayRule({ api: api(async () => { throw new Error("unused"); }), journals, history: [], records, scope: { lightyear_account: "ACCT1", ...target }, current: "mcp",
+      reading: parseLightyearRowsForTest(rows), readFrom, isTransfer: async () => false });
+    const { of } = await outcomes();
+    return [...new Set(rows.map(row => row[1]!))].map(reference => { const outcome = of(reference); return outcome.state === "booked" ? [outcome.by, outcome.id] : outcome.state; });
+  };
+  const order = (reference: string, price = 101) => twinOrder("2026-03-10T09:00:00Z", "Buy", "SAP", 1, price, 0, "2026-03-10T09:00:00Z").rows.map(([date, , ...rest]) => [date!, reference, ...rest] as string[]);
+
   it("recognises a row of the other source by one journal of that day, side, quantity, security and amount", async () => {
-    const row = (reference: string, eur = -10100, usd?: number) => ({ reference, date: "2026-03-10", title: "Lightyear Buy: 1.000000 SAP", eur, usd });
-    const booked = (id: number, document_number: string, eur: number | undefined = -10100, date = "2026-03-10", usd?: number) => ({ id, document_number, date, title: "Lightyear Buy: 1.000000 SAP [efs_fair_value]", eur: async () => eur, usd });
-    const found = async (...given: Parameters<typeof bookedByOtherSource>) => [...await bookedByOtherSource(...given)];
-    expect(await found([booked(1, "LY:OR-A"), booked(2, "OR-B")], [row("OR-MCP-A"), row("OR-MCP-B")])).toEqual([["OR-MCP-A", 1], ["OR-MCP-B", 2]]);
+    expect(await found([twin(1, "LY:OR-A"), twin(2, "OR-B")], [...order("OR-MCP-A"), ...order("OR-MCP-B")])).toEqual([["other_source", 1], ["other_source", 2]]);
     // One journal covers one row, and between equal rows nothing shows which one.
-    expect(await found([booked(1, "LY:OR-A")], [row("OR-MCP-A"), row("OR-MCP-B")])).toEqual([]);
-    expect(await found([booked(1, "LY:OR-A")], [row("OR-MCP-A"), row("OR-MCP-B", -10400)])).toEqual([["OR-MCP-A", 1]]);
-    expect(await found([booked(1, "LY:OR-MCP-B"), booked(2, "LY:OR-A", -10100, "2026-03-11"), { ...booked(3, "LY:OR-C"), eur: async () => undefined }], [row("OR-MCP-A")])).toEqual([]);
-    // An amount that stayed in USD is compared in USD.
-    expect(await found([booked(1, "LY:OR-A", -9000, "2026-03-10", -11000)], [{ ...row("OR-MCP-A", undefined, -11000), eur: undefined }])).toEqual([["OR-MCP-A", 1]]);
+    expect(await found([twin(1, "LY:OR-A")], [...order("OR-MCP-A"), ...order("OR-MCP-B")])).toEqual(["held", "held"]);
+    expect(await found([twin(1, "LY:OR-A")], [...order("OR-MCP-A"), ...order("OR-MCP-B", 104)])).toEqual([["other_source", 1], "held"]);
+    // A journal that names a row is that row's, on whatever day. The other row stays unbooked.
+    expect(await found([twin(1, "LY:OR-MCP-B"), twin(2, "LY:OR-A", "2026-03-11")], [...order("OR-MCP-A"), ...order("OR-MCP-B")])).toEqual(["open", ["reference", 1]]);
+    // Without the rest of the day only the own reference counts.
+    expect(await found([twin(1, "LY:OR-A")], order("OR-MCP-A"), [], "2026-03-11")).toEqual(["open"]);
+  });
+
+  const income = (reference: string, ccy: "EUR" | "USD", amount: number, at = "2026-03-10T09:00:00Z") => twinIncome(at, "Interest", ccy, amount).rows.map(([date, , ...rest]) => [date!, reference, ...rest] as string[]);
+  const interest = (id: number, number: string, eur: number) => ({ ...twin(id, number, "2026-03-10", [{ accounts_id: 1120, type: "D", amount: eur }, { accounts_id: 8400, type: "C", amount: eur }]), title: "Lightyear tulu: intress" });
+
+  it("does not take the entry of a USD payment for a EUR payment of the same value", async () => {
+    const rows = [...income("IN-MCP-USD", "USD", 10), ...income("IN-MCP-EUR", "EUR", 8, "2026-03-10T10:00:00Z")];
+    // Nothing shows whose entry it is.
+    expect(await found([interest(1, "LY:IN-A", 8)], rows)).toEqual(["held", "held"]);
+    expect(await found([interest(1, "LY:IN-A", 8), interest(2, "LY:IN-B", 8)], rows)).toEqual([["other_source", 2], ["other_source", 1]]);
+    // The USD pool shows it, also when the USD row itself is not recognised by its content.
+    const key = { connection_fingerprint: "x", lightyear_account: "ACCT1", broker_account: 1120, broker_dimension_id: null, currency: "USD" };
+    const record = { record: "event", state: "committed", pool_key: key, ref: "IN-A", journal_id: 1, usd_cents: 1000, eur_cents: 800, ts: 0, effective_date: "2026-03-10" } as unknown as UsdPoolRecord;
+    expect(await found([interest(1, "LY:IN-A", 8)], rows, [record])).toEqual([["other_source", 1], "held"]);
+  });
+
+  it("recognises the conversion that an earlier version booked with a trade, by its cents", async () => {
+    const buy = twinOrder("2026-03-10T09:00:00Z", "Buy", "AMD", 1, 100, 0).rows.map(([date, , ...rest]) => [date!, "OR-MCP-A", ...rest] as string[]);
+    const conversion = (reference: string, eur = 80) => twinConversion("2026-03-10T08:59:55Z", "EUR", eur, 100).rows.map(([date, , ...rest]) => [date!, reference, ...rest] as string[]);
+    const old = (eur: number) => ({ ...twin(1, "LY:OR-A", "2026-03-10", [{ accounts_id: 1120, type: "C", amount: eur }, { accounts_id: 1550, type: "D", amount: eur }]), title: "Lightyear Buy: 1.000000 AMD (USD FX 0.8) [efs_fair_value]" });
+    expect(await found([old(80)], [...buy, ...conversion("CN-MCP-A")])).toEqual([["other_source", 1], ["together", 1]]);
+    // One cent more, and nothing shows that the entry holds the conversion.
+    expect(await found([old(80.01)], [...buy, ...conversion("CN-MCP-A")])).toEqual([["other_source", 1], "held"]);
+    // Two equal conversions: one of them is booked, and nothing shows which one.
+    expect(await found([old(80)], [...buy, ...conversion("CN-MCP-A"), ...conversion("CN-MCP-B")])).toEqual([["other_source", 1], "held", "held"]);
   });
 
   it("reads a journal without listed postings only when it decides a day, and once", async () => {
@@ -61,11 +93,11 @@ describe("Lightyear cross-source checks", () => {
     const month = twin(5, "LY:MONTH:ACCT1:2026-03", "2026-03-31"), order = { reference: "OR-A", date: "2026-03-10", tradeType: "Buy", quantity: 1, ticker: "SAP", postings: [[1120, null, "C", 10100], [1550, null, "D", 10100]] };
     const history = [{ kind: "Mixed", reference: "MONTH:ACCT1:2026-03", date: "2026-03-31", journal_id: 5, postings: [], mixed_summary: { lightyear_account: "ACCT1", rows: [order] } }] as unknown as TradeHistoryRow[];
     const reading = (quantity: number, price: number) => parseLightyearRowsForTest(twinOrder("2026-03-10T09:00:00Z", "Buy", "SAP", quantity, price).rows.map(([date, , ...rest]) => [date!, "OR-MCP-A", ...rest]));
-    const booked = (journals: Journal[], quantity: number, price = 101) => dayRule({ api: api(async () => { throw new Error("unused"); }), journals, history, records: [], scope: { lightyear_account: "ACCT1", ...target }, current: "mcp", reading: reading(quantity, price), isTransfer: async () => false }).booked();
-    expect((await booked([month], 1)).get("OR-MCP-A")).toBe(5);
-    expect((await booked([month], 2, 50.5)).size).toBe(0);
-    expect((await booked([month], 1, 104)).size).toBe(0);
-    expect((await booked([{ ...month, is_deleted: true }], 1)).size).toBe(0);
+    const booked = (journals: Journal[], quantity: number, price = 101) => dayRule({ api: api(async () => { throw new Error("unused"); }), journals, history, records: [], scope: { lightyear_account: "ACCT1", ...target }, current: "mcp", reading: reading(quantity, price), isTransfer: async () => false }).outcomes().then(({ of }) => of("OR-MCP-A"));
+    expect(await booked([month], 1)).toEqual({ state: "booked", by: "other_source", id: 5 });
+    expect(await booked([month], 2, 50.5)).toMatchObject({ state: "held", ids: [5] });
+    expect(await booked([month], 1, 104)).toMatchObject({ state: "held" });
+    expect(await booked([{ ...month, is_deleted: true }], 1)).toEqual({ state: "open" });
   });
 
   it("names the monthly journal of a day, whatever its source", async () => {

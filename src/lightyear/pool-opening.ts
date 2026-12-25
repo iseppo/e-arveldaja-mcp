@@ -1,15 +1,14 @@
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal } from "../types/api.js";
 import { addUtcDays } from "../date-utils.js";
-import { matchJournalsByRef } from "./journal-matching.js";
+import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { DayRule } from "./cross-source.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { canonicalPoolPostings, isEurJournal, journalBrokerNetCents } from "./journal-evidence.js";
-import { historyGap, SETTLEMENT_DAYS, type UsdMove } from "./mcp-activity.js";
+import { HISTORY_FROM, historyGap, SETTLEMENT_DAYS, type UsdMove } from "./mcp-activity.js";
 import { checkpointOrder, compareOrder, endOfDaySeconds, statementDayOf } from "./pool-order.js";
 import { checkSweeps, LOGGED_POOL_ROLES, poolSourceDigest, statementOrder, type PoolRole, type StatementPoolEvent } from "./pool-statement.js";
 import { statementPool } from "./statement-events.js";
-import { bookedRefs, type TradeHistoryRow } from "./trade-history.js";
 import { poolFrontier, poolKeyId, poolRecordsFor, poolStateAtEnd, validateUsdPool, type PoolKey, type UsdPoolCheckpoint, type UsdPoolEvent, type UsdPoolRecord, type UsdPoolStore, type ValidateUsdPoolParams } from "./usd-pool.js";
 
 /**
@@ -40,6 +39,8 @@ export interface PoolOpeningPlan {
   adopted: UsdPoolEvent[];
   /** Booked income whose EUR value cannot be taken over, and why. */
   not_adopted: string[];
+  /** Movements up to `as_of` that changed the EUR value of the USD, but are not in the pool records. */
+  unexplained: string[];
   balance?: BalanceCheck;
 }
 
@@ -58,8 +59,7 @@ export interface PoolOpeningInput {
   key: PoolKey;
   records: readonly UsdPoolRecord[];
   journals: readonly Journal[];
-  history: readonly TradeHistoryRow[];
-  days: DayRule | undefined;
+  days: Pick<DayRule, "outcomes">;
   /** Rows of this run, and everything that was read. */
   rows: readonly AccountStatementRow[];
   reading: readonly AccountStatementRow[];
@@ -77,7 +77,7 @@ export interface PoolOpeningInput {
 }
 
 /** From an empty account: it starts with a deposit, and no cash and no holding ever falls below zero. */
-function isWholeHistory(rows: readonly AccountStatementRow[]): boolean {
+export function isWholeHistory(rows: readonly AccountStatementRow[]): boolean {
   const first = rows.reduce<string | undefined>((min, row) => { const day = parseLightyearDate(row.date); return min === undefined || day < min ? day : min; }, undefined);
   if (first === undefined || !rows.some(row => row.type === "Deposit" && parseLightyearDate(row.date) === first) || historyGap(rows) !== undefined) return false;
   const held = new Map<string, number>();
@@ -147,20 +147,14 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
     // A checkpoint proves the USD before it, but a statement that shows those days again is compared with the whole log.
     return after(inRun.has(event.ref) ? opening : base, order) ? [{ ...event, order, day: statementDayOf(order.ts) }] : [];
   });
-  const saved = bookedRefs(input.history, input.journals);
-  const journals = new Set(matchJournalsByRef(input.journals, open.map(event => ({ reference: event.ref, date: event.day }))).map(match => match.reference));
-  const { adopted, not_adopted } = await bookedIncome(input, open, ref => logged.has(ref) || saved.has(ref) || journals.has(ref)), taken = new Set(adopted.map(event => event.ref));
-  let last: string | undefined;
-  for (const event of open) {
-    if (taken.has(event.ref)) continue;
-    if (last !== undefined && event.day <= last) continue;
-    const other = logged.has(event.ref) || saved.has(event.ref) || journals.has(event.ref) ? undefined : (await input.days?.closed(event.day, false))?.state;
-    if (logged.has(event.ref) || saved.has(event.ref) || journals.has(event.ref) || other === "other" || other === "both") last = event.day;
-  }
-  const outflow = view.events.filter(event => event.usd_cents < 0).at(-1);
+  const outcomes = await input.days.outcomes(), isBooked = (ref: string) => logged.has(ref) || ["booked", "broken"].includes(outcomes.of(ref).state);
+  const { adopted, not_adopted } = await bookedIncome(input, open, isBooked), taken = new Set(adopted.map(event => event.ref));
+  const last = open.filter(event => !taken.has(event.ref) && isBooked(event.ref)).map(event => event.day).sort().at(-1);
+  // Income depends on nothing before it, so it stays in the pool behind a new opening. Everything else that is logged lies before one.
+  const recent = view.events.filter(event => event.kind !== "distribution_in").at(-1);
   let as_of: string;
   if (last !== undefined) {
-    as_of = [last, ...(base ? [base.as_of] : []), ...(outflow ? [statementDayOf(outflow.ts)] : []),
+    as_of = [last, ...(base ? [base.as_of] : []), ...(recent ? [statementDayOf(recent.ts)] : []),
       // A month's journal stands on its last day.
       ...view.events.flatMap(event => event.mixed_title && event.effective_date ? [event.effective_date] : [])].sort().at(-1)!;
     // The run's period may start later. Without USD in between, the pool starts where the period does.
@@ -170,7 +164,7 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
     const first = [...view.events.map(event => event.ts), ...adopted.map(event => event.ts), ...open.filter(event => inRun.has(event.ref)).map(event => event.order.ts)].sort((a, b) => a - b)[0];
     if (first === undefined) return undefined;
     as_of = addUtcDays(statementDayOf(first), -1);
-  } else return adopted.length ? { kind: "adopt", as_of: opening.as_of, recorded: null, statement_usd_cents: null, adopted, not_adopted } : undefined;
+  } else return adopted.length ? { kind: "adopt", as_of: opening.as_of, recorded: null, statement_usd_cents: null, adopted, not_adopted, unexplained: [] } : undefined;
 
   const until = checkpointOrder("opening", as_of), whole = input.mayStartAccount && isWholeHistory(input.reading);
   /** USD of the statement after a checkpoint, or from the empty account, to the end of `as_of`. */
@@ -183,8 +177,10 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
   const checkpoint = view.checkpoints.filter(record => record.as_of <= as_of).at(-1);
   const covered = checkpoint && (checkpoint.as_of === as_of || (input.readFrom !== null ? input.readFrom <= addUtcDays(checkpoint.as_of, 1)
     : statement.events.some(event => event.ts !== null && event.ts <= checkpoint.ts)));
-  const change = covered ? moved(checkpoint) : whole ? moved(undefined) : null;
-  const total = change === null ? null : change + (covered ? checkpoint.usd_cents : 0), statement_usd_cents = total !== null && total < 0 ? null : total;
+  // Read from before the account could exist, the statement is better evidence than an earlier checkpoint. A file can start later than its first deposit shows.
+  const all = whole && input.readFrom !== null && input.readFrom <= HISTORY_FROM;
+  const change = covered && !all ? moved(checkpoint) : whole ? moved(undefined) : null;
+  const total = change === null ? null : change + (covered && !all ? checkpoint.usd_cents : 0), statement_usd_cents = total !== null && total < 0 ? null : total;
 
   // What the log holds, with every journal behind it checked again.
   let recorded: PoolOpeningPlan["recorded"] = null;
@@ -197,9 +193,12 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
     if (!old.ok) return undefined;
     recorded = poolStateAtEnd(old.value);
   }
-  const plan = { kind: last !== undefined ? "transition" as const : "start" as const, as_of, recorded, statement_usd_cents, adopted: adopted.filter(event => event.ts > until.ts), not_adopted };
+  // What earlier versions booked as one entry left the EUR value of the other USD as it was. Any other movement changed it, even when the USD is the same again.
+  const unexplained = open.filter(event => event.day <= as_of && after(base, event.order) && !taken.has(event.ref) && !outcomes.settled.has(event.ref))
+    .map(event => `${wrapUntrustedOcr(event.ref)} (${event.day} ${MOVES[event.role] ?? "movement"} ${money(event.usd ?? 0, "USD")}, ${isBooked(event.ref) ? "with an entry of its own" : "not booked"})`);
+  const plan = { kind: last !== undefined ? "transition" as const : "start" as const, as_of, recorded, statement_usd_cents, adopted: adopted.filter(event => event.ts > until.ts), not_adopted, unexplained };
   const { usd_cents, eur_cents } = recorded ?? { usd_cents: 0, eur_cents: 0 };
-  if (statement_usd_cents !== usd_cents || (usd_cents === 0 && eur_cents !== 0)) return plan;
+  if (statement_usd_cents !== usd_cents || (usd_cents === 0 && eur_cents !== 0) || (usd_cents !== 0 && unexplained.length)) return plan;
   const balance = covered || input.balance === "owner" ? undefined : checkBalance(statement.events, input);
   if (balance && balance.state !== "same") return { ...plan, balance };
   return { ...plan, ...(balance ? { balance } : {}), checkpoint: { ...zeroOpening(key, as_of), usd_cents, eur_cents, ...(usd_cents ? { basis: "carried" as const } : {}) } };
@@ -229,6 +228,7 @@ export function openingInstruction(plan: PoolOpeningPlan): string {
   return (differs ? `${differs}the` : "The") + ` owner confirms the USD held at Lightyear at the end of ${as_of} once: run book_lightyear_fx_revaluation with mode "opening" and as_of ${as_of}, then repeat this preview.` +
     (usd === null ? " This reading does not show that balance. Read from the account's first day, or pass the balance that Lightyear shows as expected_usd_holding." : ` The statement shows ${money(usd, "USD")}.`) +
     (recorded ? ` The earlier records hold ${money(recorded.usd_cents, "USD")} at ${money(recorded.eur_cents, "EUR")}.` : "") +
+    (recorded?.usd_cents && plan.unexplained.length ? ` These movements are not in them, so their EUR value is not carried over by itself: ${plan.unexplained.slice(0, 10).join("; ")}${plan.unexplained.length > 10 ? `; and ${plan.unexplained.length - 10} more` : ""}.` : "") +
     (plan.not_adopted.length ? ` Not taken over from the books: ${plan.not_adopted.slice(0, 10).join(" ")}` : "") + unfinishedMonth(plan);
 }
 

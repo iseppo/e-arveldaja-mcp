@@ -87,7 +87,7 @@ describe("books made by 0.64.0", () => {
   });
 
   it("after a start in the middle of a month, the month goes on as it began", () => {
-    const plan = { kind: "transition" as const, as_of: "2026-03-11", recorded: null, statement_usd_cents: 0, adopted: [], not_adopted: [] };
+    const plan = { kind: "transition" as const, as_of: "2026-03-11", recorded: null, statement_usd_cents: 0, adopted: [], not_adopted: [], unexplained: [] };
     expect(openingInstruction(plan)).toMatch(/Finish 2026-03 with one journal per trade\.$/);
     expect(openingInstruction({ ...plan, as_of: "2026-03-31" })).not.toMatch(/Finish/);
   });
@@ -188,7 +188,7 @@ describe("income that has an entry but is missing from the USD pool", () => {
     expect(events(after).filter(event => event.ref === INCOME.ref)).toEqual([expect.objectContaining({ kind: "distribution_in", usd_cents: 8000, eur_cents: 6450, journal_id: 700 })]);
     expect(events(after)).toHaveLength(5);
     expect(after.log).toContain("2026-04-08 80.00 USD at 64.50 EUR (entry 700)");
-    expect(conserved(after, rows, undefined, 0, { lots: false })).toEqual([]);
+    expect(conserved(after, [{ ...INCOME, entered: 6450 }, ...APRIL], undefined, undefined, { lots: false })).toEqual([]);
     expect(journals(after).filter(journal => journal.document_number === `LY:${INCOME.ref}`)).toHaveLength(1);
   });
   it("enters a pool that has its opening already", async () => {

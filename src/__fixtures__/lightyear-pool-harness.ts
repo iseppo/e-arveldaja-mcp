@@ -111,6 +111,8 @@ export interface PoolToolEnv<P> {
   store: ReturnType<typeof memoryUsdPoolStore>;
   context: ReturnType<typeof createTestRuntimeSafetyContext>;
   run: (args?: Record<string, unknown>) => Promise<{ result: ToolResult; payload: P }>;
+  /** The answer of a preview as it stands. */
+  text: (args?: Record<string, unknown>) => Promise<string>;
   book: (args?: Record<string, unknown>) => Promise<{ dry: { result: ToolResult; payload: P }; exec: { result: ToolResult; payload: P } }>;
 }
 
@@ -157,5 +159,6 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
     const exec = await run({ ...args, dry_run: false, plan_handle: (dry.payload as { plan_handle?: string }).plan_handle });
     return { dry, exec };
   };
-  return { api, ledger, create, created, fetch, ecbCache, store, context, run, book };
+  const text = async (args: Record<string, unknown> = {}) => (await handler({ ...defaults, ...args })).content.map(part => part.text).join("\n");
+  return { text, api, ledger, create, created, fetch, ecbCache, store, context, run, book };
 }

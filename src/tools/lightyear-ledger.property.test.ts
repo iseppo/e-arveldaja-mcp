@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import {
   book, byHand, conserved, dayAfter, dayBefore, deposit, EMPTY, events, files, forgetBooks, held, journals, MARCH_FIRST, MARCH_LAST, NOISE, OLD_BOOKS, oldBooks, onAccount, open, records, revalue, same, signed, start, sums, times, TODAY,
-  type Books, type Method, type Part,
+  withLaterSale, type Books, type Method, type Part,
 } from "../__fixtures__/lightyear-books.js";
 import { usdAfter } from "../__fixtures__/lightyear-ledger-model.js";
+import { over, seeds } from "../__fixtures__/lightyear-seeds.js";
 import { history, MARCH, movement, sameSecondOrders, specs, type Row } from "../__fixtures__/lightyear-moves.js";
 
 /**
@@ -75,7 +76,7 @@ async function broken(rows: Row[], split: string, opening: number | null, method
   }
   // A security left out of a run holds what comes after it.
   const skipped = await book(rows, { ...CSV, withoutLots: true, skip: "MSFT" }, FORWARD, begin(), first);
-  found.push(...conserved(skipped, rows, before, 0, { lots: false, skip: true }).map(name => `8 left out: ${name}`));
+  found.push(...conserved(skipped, rows, before, undefined, { lots: false, skip: true }).map(name => `8 left out: ${name}`));
   if (!payable) return found;
   await check("5 monthly", run({ ...CSV, monthly: true }, FORWARD, begin()), (one, other) => sums(one) === sums(other) && JSON.stringify(held(one)) === JSON.stringify(held(other)));
   // The period split at a day, also with a change of source there, and with a reading that starts too late.
@@ -97,29 +98,18 @@ async function broken(rows: Row[], split: string, opening: number | null, method
   return found;
 }
 
-/** Read a week after the split, then once more when everything has settled. */
+/** Read on the day of the split, one or three days after it, or a week, when what settles late is still hidden. Then once more when everything has settled, from the day that the first answer names. */
 async function inTwoReadings(rows: Row[], split: string, begin: Books, read: Partial<Part>, first: Parameters<typeof book>[4]): Promise<Books> {
-  let readTo = split;
-  for (let wait = 0; wait < 7; wait++) readTo = dayAfter(readTo);
+  let readTo = split, from = split;
+  for (let wait = [0, 1, 3, 7][rows.length % 4]!; wait > 0; wait--) readTo = dayAfter(readTo);
   now(readTo);
-  const one = await book(rows, { ...MCP, ...read, through: dayBefore(split), readTo }, FORWARD, begin, first);
+  const part: Part = { ...MCP, ...read, through: dayBefore(split), readTo };
+  let one = await book(rows, part, FORWARD, begin, first);
+  const end = /End the period on (\d{4}-\d\d-\d\d)/.exec(one.text)?.[1];
+  if (end) { from = dayAfter(end); one = await book(rows, { ...part, through: end }, FORWARD, one, first); }
   now(TODAY);
-  return book(rows, { ...MCP, ...read, from: split }, FORWARD, one, first);
-}
-
-const only = process.env.LY_SEED, seeds = only ? [Number(only)] : Array.from({ length: Number(process.env.LY_SEEDS ?? 60) }, (_, index) => index + Number(process.env.LY_FROM ?? 1));
-const report = (rows: readonly Row[]) => rows.map(row => `  ${row.at} ${row.kind} USD ${row.usd} EUR ${row.eur} settled ${row.twin.item.bookedTime.slice(0, 10)}`).join("\n");
-async function over(check: (seed: number) => Promise<{ rows: Row[]; found: string[] } | undefined>): Promise<void> {
-  const failures: string[] = [], counts = new Map<string, number>();
-  let used = 0;
-  for (const seed of seeds) {
-    const result = await check(seed);
-    if (!result) continue;
-    used++;
-    for (const name of result.found) counts.set(name, (counts.get(name) ?? 0) + 1);
-    if (result.found.length) failures.push(`seed ${seed}: ${result.found.join(", ")}\n${report(result.rows)}`);
-  }
-  expect(failures, `${failures.length} of ${used} histories: ${JSON.stringify([...counts].sort())}\n${failures.slice(0, 5).join("\n")}`).toEqual([]);
+  const two = await book(rows, { ...MCP, ...read, from }, FORWARD, one, first), start = /period that starts on or before (\d{4}-\d\d-\d\d)/.exec(two.text)?.[1];
+  return start ? book(rows, { ...MCP, ...read, from: start }, FORWARD, two, first) : two;
 }
 
 it(`keeps the invariants of the USD ledger over ${seeds.length} random histories`, () => over(async seed => {
@@ -130,14 +120,16 @@ it(`keeps the invariants of the USD ledger over ${seeds.length} random histories
 /** Books of 0.64.0 go on with a random April. Their journals stay, and from the new start of the pool the same holds as above. */
 it(`keeps them in books that 0.64.0 made, over ${seeds.length} random histories`, () => over(async seed => {
   const names = Object.keys(OLD_BOOKS), name = names[seed % names.length]!, old = OLD_BOOKS[name]!;
-  const march = old.specs.map((spec, index) => movement({ ...spec, id: index + 1 })), april = specs(seed).map(spec => movement({ ...spec, id: spec.id + 100, at: spec.at.replace("2026-03", "2026-04") }));
+  // Some of them also hold a sale after everything that 0.64.0 left out of its log.
+  const more = Math.floor(seed / names.length) % 3 < 2 && ["cents", "half", "kept", "midnight"].includes(name), begin = () => more ? withLaterSale(oldBooks(name)).books : oldBooks(name);
+  const march = [...old.specs.map((spec, index) => movement({ ...spec, id: index + 1 })), ...(more ? [withLaterSale(oldBooks(name)).sale] : [])], april = specs(seed).map(spec => movement({ ...spec, id: spec.id + 100, at: spec.at.replace("2026-03", "2026-04") }));
   if (sameSecondOrders(april)) return undefined;
   const rows = [...march, ...april], found: string[] = [], whole: Part = { source: "csv", from: MARCH_FIRST, through: old.through ?? MARCH_LAST };
   const usd = usdAfter(march, old.opening ?? 0).usd, { payable } = usdAfter(april, usd);
   const results: Books[] = [];
   for (const source of ["csv", "mcp"] as const) {
     if (source === "mcp" && twins(rows)) continue;
-    let books = oldBooks(name);
+    let books = begin();
     // What 0.64.0 held as a whole is booked first, as the owner would.
     if (!books.journals!.length) { books = await book(march, whole, FORWARD, books); books = { ...books, journals: journals(books) }; }
     const made = structuredClone(books.journals!), from = dayAfter(whole.through);
@@ -147,13 +139,13 @@ it(`keeps them in books that 0.64.0 made, over ${seeds.length} random histories`
       books = asOf ? await revalue(rows, whole, await open(rows, whole, closed, asOf), usd) : closed;
       if (!records(books).some(record => record.record === "checkpoint" && record.kind === "revaluation")) { found.push(`${source}: March does not close`); continue; }
     }
-    const asked = books.confirmed ?? 0, state = books.env ? held(books) : EMPTY, broker = books.env ? onAccount(books, 1120) : signed(made.flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === 1120)));
+    const asked = books.confirmed ?? 0, state = books.env ? held(books) : EMPTY, on = (id: number) => books.env ? onAccount(books, id) : signed(made.flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === id)));
     const after = await book(rows, { source, from, through: "2026-04-30" }, seed % 3 ? FORWARD : BACK, books, { changed: true });
     // The owner is asked at most once: to confirm the balance, or to state it for a file.
     if ((after.confirmed ?? 0) + (source === "csv" && after.balance ? 1 : 0) > 1) found.push(`${source}: more than one confirmation (${asked} before April)`);
     // MCP has its own references. Its books are compared with those of the CSV below.
     if (source === "csv") {
-      found.push(...conserved(after, april, state, broker, { lots: false }));
+      found.push(...conserved(after, rows.filter(row => day(row) >= from), state, { broker: on(1120), fx: on(8500) }, { lots: false }));
       if (payable && april.some(row => row.kind !== "fund" && times(after, row) === 0)) found.push("1 not booked although payable");
     }
     if (made.some(journal => JSON.stringify(after.env!.ledger.get(journal.id!)) !== JSON.stringify(journal))) found.push(`${source}: a journal of 0.64.0 changed`);

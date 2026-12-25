@@ -183,7 +183,7 @@ export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
   usd_pool_checkpoint_missing: "The USD pool has no approved opening checkpoint yet; run book_lightyear_fx_revaluation with mode \"opening\" first.",
   usd_pool_chain_broken: "A journal the USD pool's history depends on was edited, deleted or no longer matches the pool log, so the carrying value cannot be proven.",
   usd_pool_month_not_effective: "These USD movements are booked together at month end. Choose that month-end date or a later date for the USD valuation.",
-  usd_pool_backdated_event: "A later buy relief, USD→EUR conversion or checkpoint is already committed in the USD pool; booking this earlier event would change it. Nothing is booked.",
+  usd_pool_backdated_event: "A later buy relief, USD→EUR conversion or checkpoint is already committed in the USD pool; booking this earlier event would change it. Nothing is booked. To go on, book it by hand (create_journal, document_number LY: followed by its reference). Then start the USD pool again after the later movements: run book_lightyear_fx_revaluation with mode \"opening\", the same statement and their last day as as_of.",
   usd_pool_uncertain_outcome: "An earlier pool booking has an uncertain outcome (intent without commit). Check the journal and preview again using the original account and statement.",
   usd_pool_event_mismatch: "The recorded USD pool journal is missing or no longer matches the approved entry.",
   usd_pool_event_unregistered: "A journal logged in the USD pool is still an unregistered draft; confirm it before revaluing.",

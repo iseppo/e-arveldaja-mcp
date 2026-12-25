@@ -204,8 +204,10 @@ describe("income that an older version booked at the EUR of its conversion", () 
       expect(env.created, shown).toHaveLength(0);
       expect(events(env)).toEqual([]);
       if (name === "trades") {
-        expect(shown).toMatch(/usd_pool_before_opening.*1 conversion\(s\) between EUR and USD up to the start of the USD pool have no entry of their own/);
-        for (const twin of [conversion, user.sale.twin]) expect(shown).toContain(twin.rows[0]![1]);
+        // The cents prove that the conversion is in the entry. The sale is in no entry.
+        expect(shown).toContain("usd_pool_before_opening");
+        expect(shown).toContain(user.sale.twin.rows[0]![1]);
+        expect(shown).not.toContain("have no entry of their own");
       }
     }
   });
@@ -309,16 +311,18 @@ describe("round 5, BLOCKER 2: a late settlement counts as booked only by a journ
 });
 
 it("round 5, BLOCKER 4: a journal made by hand on the day of a conversion stops the monthly journal from MCP", async () => {
-  const ledger = new Map([[50, { id: 50, title: "valuutakahjum", document_number: "KD-15", effective_date: "2026-03-10", registered: true, is_deleted: false,
-    postings: [{ accounts_id: 8500, type: "D", amount: 3.4 }, { accounts_id: 1120, type: "C", amount: 3.4 }] } as Journal]]);
-  const conversion = twinConversion(NEXT, "USD", 34, 27.2), env = tool("trades", { store: tool("trades").store, ledger } as unknown as Env);
-  const { dry } = await env.book(args("trades", "mcp", [conversion], true));
-  expect(env.created, text(dry.payload)).toHaveLength(0);
-  expect(events(env)).toEqual([]);
-  expect(text(dry.payload)).toMatch(/On 2026-03-10 journal\(s\) 50 on the Lightyear broker account has no Lightyear reference/);
-  // On a day without a movement of the month it stops nothing.
-  const other = tool("trades", { store: tool("trades").store, ledger: new Map([[50, { ...ledger.get(50)!, effective_date: "2026-03-11" }]]) } as unknown as Env);
-  expect((await other.book(args("trades", "mcp", [conversion], true))).exec.payload.created).toBe(1);
+  const month = async (effective_date: string, amount: number) => {
+    ledger.freshBooks();
+    const journal = { id: 50, title: "valuutakahjum", document_number: "KD-15", effective_date, registered: true, is_deleted: false,
+      postings: [{ accounts_id: 8500, type: "D", amount }, { accounts_id: 1120, type: "C", amount }] } as Journal;
+    const env = tool("trades", { store: tool("trades").store, ledger: new Map([[50, journal]]) } as unknown as Env);
+    const { dry } = await env.book(args("trades", "mcp", [twinConversion(NEXT, "USD", 34, 27.2)], true));
+    return { created: env.created.length, events: events(env).length, shown: text(dry.payload) };
+  };
+  expect(await month("2026-03-10", 3.5)).toMatchObject({ created: 0, events: 0, shown: expect.stringMatching(/On 2026-03-10 journal\(s\) 50 on the Lightyear broker account has no Lightyear reference/) });
+  // On a day without a movement of the month it stops nothing, unless it moves the same amount.
+  expect(await month("2026-03-11", 3.5)).toMatchObject({ created: 1 });
+  for (const day of ["2026-03-10", "2026-03-11", "2026-03-17"]) expect(await month(day, 3.4)).toMatchObject({ created: 0, events: 0, shown: expect.stringMatching(/Journal 50 \(.* moves the same amount on the broker account.*partly booked by hand/) });
 });
 
 /** March booked from one source, then April from MCP with everything read since March. */
@@ -331,7 +335,7 @@ it.each(["csv", "mcp"] as const)("round 6, MAJOR 2: a conversion that settled af
   expect(events(march)).toEqual([expect.objectContaining({ kind: "buy_relief", usd_cents: -3400 })]);
   const { payload } = await tool("trades", march).run(nextFrom([purchase, conversion, twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 100)], first));
   // After a CSV its day is closed, and April goes on. MCP asks for a period that holds that day.
-  expect(text(payload)).toMatch(first === "csv" ? /2026-03-31 Conversion 34\.00 USD: 2026-03-31 belongs to the Account Statement CSV.*Book this day from the Account Statement CSV/ : /2026-03-31 Conversion 34\.00 USD: dated before 2026-04-01, settled inside this period and not booked yet.*starts on or before 2026-03-31/);
+  expect(text(payload)).toMatch(first === "csv" ? /\(2026-03-31 Conversion 34\.00 USD\): 2026-03-31 belongs to the Account Statement CSV.*Book this day from the Account Statement CSV/ : /\(2026-03-31 Conversion 34\.00 USD\): dated before 2026-04-01, settled inside this period and not booked yet.*starts on or before 2026-03-31/);
   expect(payload.new_entries).toBe(first === "csv" ? 1 : undefined);
 });
 
@@ -341,6 +345,6 @@ it("round 5, MAJOR 2: a conversion that settled after the CSV kept its income in
   expect(events(march)).toEqual([expect.objectContaining({ kind: "distribution_in" })]);
   const twins = [interest, conversion, twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 100)];
   const { payload } = await tool("trades", march).run(nextFrom(twins, "csv"));
-  expect(text(payload)).toMatch(/2026-03-31 Conversion -34\.00 USD: 2026-03-31 belongs to the Account Statement CSV.*Book this day from the Account Statement CSV/);
+  expect(text(payload)).toMatch(/\(2026-03-31 Conversion -34\.00 USD\): 2026-03-31 belongs to the Account Statement CSV.*Book this day from the Account Statement CSV/);
   expect(payload.new_entries).toBe(1);
 });

@@ -30,7 +30,8 @@ export interface LightyearBooking {
 export interface BookingScope {
   /** Lightyear account code. Undefined when the statement does not name it. */
   lightyear_account: string | undefined;
-  broker_account: number;
+  /** Undefined when it is not known: then a journal of any account counts. */
+  broker_account: number | undefined;
   broker_dimension_id?: number;
 }
 
@@ -44,7 +45,7 @@ const OTHER_OPERATIONS: ReadonlySet<string> = new Set(["TRANSACTION", "INITIAL",
 /** Whether postings touch the broker account (and its dimension) of the scope. Undefined without postings. */
 export function onBroker(postings: ReadonlyArray<{ accounts_id: number; accounts_dimensions_id?: number | null; is_deleted?: boolean }> | undefined, scope: BookingScope): boolean | undefined {
   if (!postings?.length) return undefined;
-  return postings.some(posting => posting.is_deleted !== true && posting.accounts_id === scope.broker_account &&
+  return postings.some(posting => posting.is_deleted !== true && (scope.broker_account === undefined || posting.accounts_id === scope.broker_account) &&
     (scope.broker_dimension_id === undefined || posting.accounts_dimensions_id === scope.broker_dimension_id));
 }
 
@@ -77,7 +78,7 @@ export function lightyearBookings(journals: readonly Journal[], history: readonl
   for (const record of records) {
     if (record.record !== "event" || (record.journal_id !== null && (known.has(record.journal_id) || !live.has(record.journal_id)))) continue;
     const key = record.pool_key;
-    if (key.broker_account !== scope.broker_account || (scope.broker_dimension_id !== undefined && key.broker_dimension_id !== scope.broker_dimension_id)) {
+    if ((scope.broker_account !== undefined && key.broker_account !== scope.broker_account) || (scope.broker_dimension_id !== undefined && key.broker_dimension_id !== scope.broker_dimension_id)) {
       if (record.journal_id !== null) known.add(record.journal_id);
       continue;
     }
