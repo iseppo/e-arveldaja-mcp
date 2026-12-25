@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
-import { setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { poolOpening, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { resetAccountingRulesCache, saveLightyearBookingFrequency } from "../accounting-rules.js";
 import { parseActivity } from "../lightyear/mcp-activity.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
@@ -60,7 +60,7 @@ const tradeArgs = {
   fx_account: 8500, lightyear_account: ACCOUNT,
 };
 const distributionArgs = { file_path: undefined, broker_account: 1120, income_account: 8330, tax_account: 8610, lightyear_account: ACCOUNT };
-const trades = (journals: Journal[] = []) => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", tradeArgs, { journals });
+const trades = (journals: Journal[] = [], pool = [poolOpening(0, 0, "1.1", "2026-02-28")]) => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", tradeArgs, { journals, pool });
 const distributions = (journals: Journal[] = []) => setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions", distributionArgs, { journals });
 type Payload = Record<string, unknown> & { category?: string; error?: string; error_code?: string };
 
@@ -171,12 +171,12 @@ describe("cost_basis windows and fills dated before the window", () => {
     const conv = { ...conversion("2026-03-10T14:33:31Z", 92, 101), bookedTime: "2026-03-12T03:00:00Z" };
     const income = { ...dividend("2026-03-10T08:00:00Z", 10, 1.5), bookedTime: "2026-03-11T08:00:00Z" };
     const w1 = await tool.book({ mcp_activity: activity([usdBuy, conv], { from: "2026-03-01", through: "2026-03-10" }), ...fifo("W1", "2026-02-28") });
-    expect(w1.exec.payload.created, JSON.stringify(w1.dry.payload)).toBe(1);
+    expect(w1.exec.payload.created, JSON.stringify(w1.dry.payload)).toBe(tool.created.length);
     for (const journal of tool.ledger.values()) journal.registered = true;
     const w2 = await tool.book({ mcp_activity: activity([usdBuy, conv, income, order("2026-03-15T10:00:00Z", "BUY", 50, 0)], { from: "2026-03-11", through: "2026-03-19" }),
       ...fifo("W2", "2026-03-10", w1.exec.payload.cost_basis!.closing_lots) });
     expect(w2.exec.payload.created, JSON.stringify(w2.dry.payload)).toBe(1);
-    expect((tool.created[1] as { effective_date?: string }).effective_date).toBe("2026-03-15");
+    expect((tool.created.at(-1) as { effective_date?: string }).effective_date).toBe("2026-03-15");
   });
 
   it("MAJOR-2.3: a fill booked inside the previous month's MCP monthly journal counts as booked in a per-trade cost_basis window", async () => {

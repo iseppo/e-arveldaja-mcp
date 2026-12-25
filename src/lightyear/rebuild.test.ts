@@ -9,7 +9,7 @@ import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolDistribution, poolJournal, sourceDigestOf, poolOpening, rateFetch, setupPoolTool, type FetchMock } from "../__fixtures__/lightyear-pool-harness.js";
 import type { Account, AccountDimension, Journal } from "../types/api.js";
 import type { LightyearTradesPayload } from "../tools/lightyear-investments.js";
-import { canonicalPoolPostings, defaultUsdPoolStore, type UsdPoolRecord } from "./usd-pool.js";
+import { canonicalPoolPostings, defaultUsdPoolStore } from "./usd-pool.js";
 import { GetOnlyHttpClient, compareWithBooks, parseRebuildArgs, renderRebuildReport, safeDocumentNumber, simulateLightyearYear, type ProposedJournal, type RebuildAccounts, type RebuildOpening } from "./rebuild.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -46,10 +46,6 @@ const convOut = (ts: string, ref: string, usdGross: string, usdFee: string, eur:
     [ts, ref, "", "", "Conversion", "0", "EUR", "0", eur, String(Number(usdNet) / Number(eur)), "0", eur, "0"],
   ];
 };
-const convIn = (ts: string, ref: string, usd: string, eurGross: string): string[][] => [
-  [ts, ref, "", "", "Conversion", "0", "EUR", "0", `-${eurGross}`, String(Number(usd) / Number(eurGross)), "0", `-${eurGross}`, "0"],
-  [ts, ref, "", "", "Conversion", "0", "USD", "0", usd, String(Number(eurGross) / Number(usd)), "0", usd, "0"],
-];
 const fundSell = (ts: string, ref: string, usd: string, price = "1", fee = "0"): string[] =>
   [ts, ref, "ICSUSSDP", "IE00B44QSF52", "Sell", usd, "USD", price, usd, "0", fee, (Number(usd) - Number(fee)).toFixed(2), "0"];
 const gainsCsv = (rows: string[][]) => `${GAINS_HEADER}\n${rows.map(row => row.map(value => `"${value}"`).join(",")).join("\n")}\n`;
@@ -262,39 +258,27 @@ describe("simulateLightyearYear (plan Q5)", () => {
 
   describe("refusal parity: the rebuild stops where the trades dry run reviews", () => {
     const opening = { as_of: "2025-12-31", usd_cents: 10000, eur_cents: 9000, rate: "1.1111111111" };
-    const MIXED_DIVIDEND = ["19/10/2026 14:43:49", "DD-TESTPMX", "AMD", "US0079031078", "Dividend", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"];
-    const cases: Array<[string, string[][], string[], { pool?: UsdPoolRecord[]; journals?: Journal[] }]> = [
+    const cases: Array<[string, string[][], string[]]> = [
       ["unsupported USD deposit", [
         ["01/05/2026 10:00:00", "DT-TESTPDEP", "", "", "Deposit", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"],
         buy("02/05/2026 10:00:00", "OR-TESTPDB", "50.00"),
-      ], ["OR-TESTPDB"], {}],
+      ], ["OR-TESTPDB"]],
       ["malformed conversion", (() => {
         const both = convOut("12/04/2026 20:35:07", "CN-TESTPMC", "100.00", "0.70", "85.00");
         both[1]![8] = "85.60"; both[1]![10] = "0.60";
         return [...both, buy("20/04/2026 10:00:00", "OR-TESTPMB", "10.00")];
-      })(), ["CN-TESTPMC", "OR-TESTPMB"], {}],
-      ["non-par sweep", [fundSell("19/10/2026 14:43:15", "OR-TESTPNS", "100.00", "1.0001"), buy("19/10/2026 14:43:49", "OR-TESTPNB", "100.00")], ["OR-TESTPNB"], {}],
+      })(), ["CN-TESTPMC", "OR-TESTPMB"]],
+      ["non-par sweep", [fundSell("19/10/2026 14:43:15", "OR-TESTPNS", "100.00", "1.0001"), buy("19/10/2026 14:43:49", "OR-TESTPNB", "100.00")], ["OR-TESTPNB"]],
       ["unplaceable row", [
         ["01/10/2026 25:00:00", "WL-TESTPUN", "", "", "Withdrawal", "0", "USD", "0", "-50.00", "0", "0", "-50.00", "0"],
         buy("19/10/2026 14:43:49", "OR-TESTPUB", "100.00"),
-      ], ["OR-TESTPUB"], {}],
-      ["ambiguous pairing", [
-        buy("19/10/2026 10:00:25", "OR-TESTPAB1", "100.00"), buy("19/10/2026 10:00:30", "OR-TESTPAB2", "100.00"),
-        ...convIn("19/10/2026 10:00:10", "CN-TESTPAC1", "100.00", "90.00"), ...convIn("19/10/2026 10:00:20", "CN-TESTPAC2", "100.00", "80.00"),
-      ], ["OR-TESTPAB1", "OR-TESTPAB2"], {}],
-      ["mixed second", [
-        MIXED_DIVIDEND,
-        buy("19/10/2026 14:43:49", "OR-TESTPMXB", "50.00"),
-      ], ["OR-TESTPMXB"], {
-        pool: [poolDistribution("DD-TESTPMX", "2026-10-19T14:43:49Z", 10000, 8909, 601, undefined, sourceDigestOf([MIXED_DIVIDEND], "DD-TESTPMX"))],
-        journals: [poolJournal(601, "DD-TESTPMX", 8909)],
-      }],
+      ], ["OR-TESTPUB"]],
     ];
 
-    it.each(cases)("%s", async (_label, rows, refs, extra) => {
+    it.each(cases)("%s", async (_label, rows, refs) => {
       mockedReadFileCapped.mockResolvedValue(Buffer.from(lightyearStatementCsv(rows), "utf8"));
       const dry = await setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", TOOL_ACCOUNTS, {
-        pool: [poolOpening(10000, 9000, "1.1111111111"), ...(extra.pool ?? [])], journals: extra.journals ?? [],
+        pool: [poolOpening(10000, 9000, "1.1111111111")],
       }).run({ dry_run: true });
       const sim = await simulate(rows, opening);
       for (const ref of refs) {

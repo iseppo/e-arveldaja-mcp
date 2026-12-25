@@ -3,11 +3,7 @@ import { USD_POOL_REVIEW_MESSAGES, type UsdPoolReviewCode } from "./usd-pool.js"
 import { roundMoney } from "../money.js";
 import type { AccountStatementRow } from "./csv.js";
 
-// Known Lightyear cash-sweep / cash-equivalent instruments. Lightyear's capital
-// gains report does not cover these, so we book buy/sell only for EUR-denominated
-// sweeps where proceeds equal cost basis 1:1. Non-EUR sweeps (e.g. ICSUSSDP in USD)
-// would need a proper cost-basis source to avoid FX drift on the investment account.
-export const KNOWN_CASH_EQUIVALENT_TICKERS = new Set(["BRICEKSP", "ICSUSSDP"]);
+export { isCashEquivalentTicker, KNOWN_CASH_EQUIVALENT_TICKERS } from "./csv.js";
 
 export type FxRateOrientation = "eur_per_foreign" | "foreign_per_eur";
 
@@ -32,7 +28,6 @@ export type FxReviewCode =
   | "reference_journal_conflict"
   | "possible_existing_journal"
   | "lightyear_other_source_day"
-  | "lightyear_conversion_claimed"
   | "lightyear_mcp_unsupported"
   | "reference_journal_date_mismatch"
   | "legacy_check_incomplete"
@@ -77,14 +72,13 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   reference_journal_conflict: "A journal claims this reference but its date or postings do not agree or could not be verified. Reconcile it before proceeding. No new journal was created for this row.",
   reference_conflict: "Several statement rows share this reference with differing content; none is booked automatically. Book each row by hand with create_journal on its statement date, with document_number LY: followed by the reference (e.g. LY:RW-ABC123). The rows count as booked once every row date has exactly one such journal per differing row and no journal for the reference sits on another date.",
   lightyear_other_source_day: "Not booked, because this source may not book this day.",
-  lightyear_conversion_claimed: "Not booked. Another booking has, or may have, the currency conversion that belongs here. Compare the named journal with the movements of that day together with the owner. If this row is missing in the books, book it by hand with create_journal and document_number LY: followed by its reference.",
-  lightyear_mcp_unsupported: "A currency conversion can take up to 7 days to appear in Lightyear MCP activity, so it is not known yet whether this income stayed in USD. Not booked. Book it 7 days after its date with a period that includes that day.",
+  lightyear_mcp_unsupported: "Not booked yet. A movement can take up to 7 days to appear in Lightyear MCP activity, and USD movements are booked in the order of their time. Book it 7 days after its date with a period that includes that day.",
   possible_existing_journal: "A journal without this Lightyear reference already debits the broker account with the same net amount on or next to this date; it may be a legacy booking of this row. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
   reference_journal_date_mismatch: "A journal numbered with this row's bare Lightyear reference exists within a day of the row's date but not on it (e.g. on the settlement day); it may be this row's booking. Its amounts are not checked. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
   legacy_check_incomplete: "The legacy-booking check for this row could not verify all journal amounts or exceeded its request budget. An existing booking under another document number cannot be ruled out. Not booked automatically — check the broker account for this date and amount, or rerun with a shorter statement.",
   portfolio_arithmetic_overflow: "The portfolio arithmetic exceeds the supported exact bounds.",
   portfolio_missing_position: "This sale exceeds the holdings shown for this security. Check opening quantities and missing purchases before relying on this estimate.",
-  usd_pool_funded: "This USD trade is settled through the USD held at Lightyear (a sale kept in USD, or a buy paid partly or fully from USD already there); book_lightyear_trades values it from the ECB rate and the USD pool.",
+  usd_pool_funded: "This USD trade moves the USD held at Lightyear. book_lightyear_trades values it from the ECB rate and the USD pool.",
   micro_sale_carrying_value: "Review the carrying value manually and supply verified opening holdings in cost_basis for fifo or weighted_average before booking a sale under the micro abridged cost method. Lightyear’s fee-exclusive gains statement cannot establish it. Later USD pool entries must wait for any unrecorded USD sale.",
   pool_sell_gains_unmatched: "This USD sale kept in USD has no capital-gains row with the same date and time, ticker and quantity (or more than one), so its cost basis is unknown; it is not booked, and every later USD pool booking waits for it. If using calculated FIFO or weighted average, supply reconciled cost_basis instead of a gains file. For the broker's cost: First supply the capital-gains statement that holds this sale's row (capital_gains_file) and re-run. Only if no such row exists: book the sale by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" with the same capital_gains_file, dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
   fx_revaluation_conflict: "A journal with this revaluation's document number already exists but does not match the USD pool's checkpoint for the date; nothing is booked. Check the journal by hand.",
@@ -108,10 +102,6 @@ export interface StatementConversionFxProvenance {
 export type EcbFxProvenance = EcbRateRecord;
 
 export type DistributionFxProvenance = StatementConversionFxProvenance | EcbFxProvenance;
-
-export function isCashEquivalentTicker(ticker: string): boolean {
-  return KNOWN_CASH_EQUIVALENT_TICKERS.has(ticker);
-}
 
 export const MIN_FX_RATE = 1e-4;
 

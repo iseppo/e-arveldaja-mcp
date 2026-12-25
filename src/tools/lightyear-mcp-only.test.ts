@@ -265,7 +265,7 @@ describe("what is not known yet, or lies before the period", () => {
   it("says which day to read from when an earlier conversion shows no trade", async () => {
     const conversion = twinConversion("2026-03-31T19:00:00Z", "EUR", 160.8, 201, 0, "2026-04-02T03:00:00Z");
     const result = await tool<LightyearTradesPayload>("trades").run(input("mcp", [conversion], "2026-04-01", "2026-04-30"));
-    expect(JSON.stringify(result.payload)).toMatch(/activity_read_earlier.*from 2026-03-28/);
+    expect(JSON.stringify(result.payload)).toMatch(/starts on or before 2026-03-31/);
   });
 });
 
@@ -407,16 +407,14 @@ describe("income and a conversion of the same day and amount", () => {
   const conversion = twinConversion("2026-03-10T08:00:00Z", "USD", 34, 27.2);
   const income = twinIncome("2026-03-10T09:00:00Z", "Dividend", "USD", 40, 6);
 
-  it.each(both)("does not value income by a conversion that came before it (%s)", async source => {
-    const distributions = tool<LightyearDistributionsPayload>("distributions");
-    const { exec } = await distributions.book(input(source, [conversion, income], ...MARCH));
-    // 34 USD at the ECB rate 1.20, not the 27.20 of the earlier conversion.
-    expect(exec.payload.new_entries, JSON.stringify(exec.payload)).toBe(1);
-    expect(distributions.created[0]!.postings).toContainEqual(expect.objectContaining({ accounts_id: 1120, amount: 28.33 }));
-    const after = [twinConversion("2026-03-10T10:00:00Z", "USD", 34, 27.2), income];
-    const paired = tool<LightyearDistributionsPayload>("distributions");
-    await paired.book(input(source, after, ...MARCH));
-    expect(paired.created[0]!.postings).toContainEqual(expect.objectContaining({ accounts_id: 1120, amount: 27.2 }));
+  it.each(both)("values income at the ECB rate, whatever conversion comes before or after it (%s)", async source => {
+    for (const other of [conversion, twinConversion("2026-03-10T10:00:00Z", "USD", 34, 27.2)]) {
+      const distributions = tool<LightyearDistributionsPayload>("distributions");
+      const { exec } = await distributions.book(input(source, [other, income], ...MARCH));
+      // 34 USD at the ECB rate 1.20, not the 27.20 of the conversion.
+      expect(exec.payload.new_entries, JSON.stringify(exec.payload)).toBe(1);
+      expect(distributions.created[0]!.postings).toContainEqual(expect.objectContaining({ accounts_id: 1120, amount: 28.33 }));
+    }
   });
 
   it("keeps the pair of a booking made before the times were compared", async () => {
@@ -484,13 +482,13 @@ describe("a possible split next to a late settlement", () => {
   });
 });
 
-describe("a conversion hours away from its only possible purchase", () => {
+describe("USD movements that may still have an earlier one to come", () => {
   const first = twinOrder("2026-10-28T14:00:00Z", "Buy", "AMD", 1, 100, 0, "2026-10-29T06:00:00Z");
   const conversion = twinConversion("2026-10-28T18:00:00Z", "EUR", 85, 100, 0, "2026-10-29T07:00:00Z");
   const second = twinOrder("2026-10-28T18:00:01Z", "Buy", "AMD", 1, 100, 0, "2026-10-30T06:00:00Z");
   const window = ["2026-03-01", "2026-10-28"] as const;
 
-  it("waits until later purchases can no longer appear, then belongs to the nearer one", async () => {
+  it("wait until everything of their time has appeared, and are then booked in their order", async () => {
     const early = tool<LightyearTradesPayload>("trades");
     const before = await early.run(readOn("2026-10-29", input("mcp", [first, conversion], ...window)));
     expect(before.payload.created, JSON.stringify(before.payload)).toBe(0);
@@ -498,13 +496,13 @@ describe("a conversion hours away from its only possible purchase", () => {
     const later = tool<LightyearTradesPayload>("trades", early);
     const { dry, exec } = await later.book(readOn("2026-11-10", input("mcp", [first, conversion, second], ...window)));
     expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(2);
-    expect(events(later)).toEqual([expect.objectContaining({ kind: "buy_relief", usd_cents: -10000 })]);
+    expect(events(later).map(event => [event.kind, event.usd_cents, event.eur_cents])).toEqual([["buy_relief", -10000, -8000], ["conversion_in", 10000, 8500], ["buy_relief", -10000, -8050]]);
   });
 
-  it("does not wait when the purchase follows its conversion within a minute", async () => {
+  it("wait also when a purchase follows a conversion within a minute", async () => {
     const { payload } = await tool<LightyearTradesPayload>("trades").run(readOn("2026-10-30", input("mcp", [conversion, second], ...window)));
-    expect(payload.mcp_held ?? []).toEqual([]);
-    expect(payload.created).toBe(1);
+    expect(payload.mcp_held).toHaveLength(2);
+    expect(payload.created).toBe(0);
   });
 });
 
@@ -574,40 +572,33 @@ describe("what the owner confirmed is what is used", () => {
 });
 
 describe("the same amounts from both sources", () => {
-  it("values the trade fee with the rate precision that the CSV prints", async () => {
-    // 1 / 1.16054 = 0.8616678: times 3 USD that is 2.59, with the printed 0.86166 it is 2.58.
+  it("books a purchase, its conversion and both fees alike", async () => {
     const twins = [twinConversion("2026-03-12T14:59:58Z", "EUR", 89.05, 103, 0.3, undefined, 1.16054), twinOrder("2026-03-12T15:00:00Z", "Buy", "AMD", 1, 100, 3)];
     const results = [];
     for (const source of both) {
       freshCompany();
       const trades = tool<LightyearTradesPayload>("trades");
       const { dry, exec } = await trades.book(input(source, twins, ...MARCH));
-      expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
+      expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(2);
       results.push(trades.created.map(({ title, postings }: { title?: string; postings?: unknown }) => ({ title, postings })));
     }
     expect(results[1]).toEqual(results[0]);
-    expect(JSON.stringify(results[0])).toContain('"amount":2.58');
+    // The fee of 3 USD at the ECB rate 1.10, and the fee of the conversion.
+    expect(results[0]!.map(({ postings }) => (postings as Array<{ accounts_id: number; amount: number }>).filter(posting => posting.accounts_id === 8335).map(posting => posting.amount))).toEqual([[0.3], [2.73]]);
   });
 
-  it.each(both)("gives income its conversion although other income came after that conversion (%s)", async source => {
-    const twins = [twinIncome("2026-03-10T08:00:00Z", "Dividend", "USD", 10), twinConversion("2026-03-10T09:59:58Z", "USD", 10, 8), twinIncome("2026-03-10T13:00:00Z", "Interest", "USD", 10)];
-    const income = tool<LightyearDistributionsPayload>("distributions");
-    const { dry, exec } = await income.book(input(source, twins, ...MARCH));
-    expect(exec.payload.new_entries, JSON.stringify(dry.payload)).toBe(2);
-    const net = income.created.map(journal => journal.postings!.find(posting => posting.accounts_id === 1120)!.amount).sort();
-    expect(net).toEqual([8, 8.33]); // the dividend as converted, the interest at the ECB rate 1.20
-  });
-
-  it.each(["income", "trades"] as const)("books converted income beside a monthly trade journal (%s first)", async order => {
+  it("books converted income beside a monthly trade journal, the income first", async () => {
     const twins = [twinIncome("2026-03-10T09:00:00Z", "Dividend", "USD", 40, 6), twinConversion("2026-03-10T09:30:00Z", "USD", 34, 27.2), twinOrder("2026-03-20T10:00:00Z", "Buy", "SAP", 1, 50)];
     for (const source of both) {
       freshCompany();
       const args = asMonth(input(source, twins, ...MARCH), "2026-03");
       let last: PoolToolEnv<unknown> | undefined;
-      for (const step of order === "income" ? ["distributions", "trades"] as const : ["trades", "distributions"] as const) {
-        const env = tool<Payload>(step, last);
+      for (const step of ["trades", "distributions", "trades"] as const) {
+        const env = tool<Payload>(step, last), first = !last;
         const { dry, exec } = await env.book(step === "trades" ? { ...args, ...monthly("2026-03", "2026-02-28") } : args);
-        expect(env.created, `${source} ${step} ${JSON.stringify([dry.payload, exec.payload])}`).toHaveLength(1);
+        expect(env.created, `${source} ${step} ${JSON.stringify([dry.payload, exec.payload])}`).toHaveLength(first ? 0 : 1);
+        // The month's trades name the income they wait for.
+        if (first) expect(dry.payload.error).toMatch(/first held row is.*IN-.*of 2026-03-10.*book it with these tools first/s);
         last = env;
       }
     }

@@ -37,7 +37,7 @@ const NO_STATEMENT = { events: [], rows: [] };
 /** Statement events with a role (row_index by position); sweep rows are priced at exactly 1.00. */
 function statementOf(events: Array<{ ref: string; ts: number; role: StatementPoolEvent["role"] }>) {
   return {
-    events: events.map((event, row_index) => ({ ...event, row_index })),
+    events: events.map((event, row_index) => ({ ...event, row_index, usd: event.role === "sweep" ? 0 : event.role === "buy_relief" ? -100 : 100 })),
     rows: events.map((event, row_index) => ({
       row_index, reference: event.ref, ts: event.ts, type: event.role === "sweep" ? "Sell" : "Dividend", ticker: "ICSUSSDP", ccy: "USD",
       quantity: 1, price_per_share: 1, gross_amount: 1, fee: 0, net_amount: 1, fx_rate: 0,
@@ -103,7 +103,7 @@ function poolApi(journals: Journal[]) {
   return api as typeof api & ApiContext;
 }
 
-const UNTIL = eventOrder("OR-BUY", ts("2026-10-19", "14:43:49"));
+const UNTIL = eventOrder("OR-BUY", ts("2026-10-19", "14:43:49"), -1);
 
 it.each(["committed", "intent"] as const)("reserves a %s reference across account keys", state => {
   const existing = event("DD-1", "2026-10-02", "distribution_in", 130, 116, 2);
@@ -156,7 +156,7 @@ describe("USD pool identity and helpers", () => {
       { ref: "B2", ts: ts("2026-10-02"), usd_delta_cents: -100, eur: "relief" },
     ])).toEqual([
       { ref: "B1", ok: false, code: "ecb_rate_unavailable" },
-      { ref: "B2", ok: false, code: "usd_pool_prerequisite_failed" },
+      { ref: "B2", ok: false, code: "usd_pool_prerequisite_failed", first: "B1" },
     ]);
   });
 
@@ -170,8 +170,8 @@ describe("USD pool identity and helpers", () => {
     expect(poolFrontier(records)?.record).toMatchObject({ ref: "B-2" });
     // A checkpoint closes its day: an event in the day's last second (23:59:59) orders before it.
     const lastSecond = Date.parse("2026-10-20T23:59:59Z") / 1000;
-    expect(compareOrder(eventOrder("D-LAST", lastSecond), checkpointOrder("revaluation", "2026-10-20"))).toBeLessThan(0);
-    expect(compareOrder(eventOrder("D-NEXT", lastSecond + 1), checkpointOrder("revaluation", "2026-10-20"))).toBeGreaterThan(0);
+    expect(compareOrder(eventOrder("D-LAST", lastSecond, 1), checkpointOrder("revaluation", "2026-10-20"))).toBeLessThan(0);
+    expect(compareOrder(eventOrder("D-NEXT", lastSecond + 1, 1), checkpointOrder("revaluation", "2026-10-20"))).toBeGreaterThan(0);
   });
 
   it("a later committed sell_in (fixed-EUR inflow) does not move the frontier: an earlier revaluation is not backdated (plan Q3)", () => {
@@ -214,7 +214,7 @@ describe("validateUsdPool", () => {
   it("a journal-backed record without its approved effective date never validates (review r2 #2)", async () => {
     // The Apr 1 USD100 / €80 distribution logged without a date, its journal moved to Jun 1: an April buy must not
     // relieve €127.50 from it.
-    const april = eventOrder("OR-APR", ts("2026-04-20"));
+    const april = eventOrder("OR-APR", ts("2026-04-20"), -1);
     const { effective_date: _omitted, ...undated } = event("DD-APR", "2026-04-01", "distribution_in", 10000, 8000, 1);
     for (const day of ["2026-06-01", "2026-04-01"]) {
       expect(await base([opening(10000, 9000, "2026-03-31"), undated], [journal(1, "LY:DD-APR", 8000, { effective_date: day })], { until: april, newRecords: [april] }))
@@ -231,7 +231,7 @@ describe("validateUsdPool", () => {
 
   it("an interleaved later distribution does not block an earlier buy, and is excluded from its state", async () => {
     const records = [opening(10000, 9000), event("D-1", "2026-10-01", "distribution_in", 10000, 8000, 1), event("D-30", "2026-10-30", "distribution_in", 10000, 10000, 2)];
-    const until = eventOrder("OR-19", ts("2026-10-19"));
+    const until = eventOrder("OR-19", ts("2026-10-19"), -1);
     const result = await validateUsdPool({
       api: poolApi([journal(1, "LY:D-1", 8000), journal(2, "LY:D-30", 10000)]), store: memoryUsdPoolStore(records), key: KEY,
       until, newRecords: [until], statement: NO_STATEMENT, requireRegistered: false,
@@ -548,7 +548,7 @@ describe("recoverUsdPoolIntents — checkpoint write failure (review wpc 2)", ()
     expect(store.records.filter(r => r.record === "event")).toMatchObject([{ state: "intent", kind: "revaluation", journal_id: 5 }]);
     expect((await recoverUsdPoolIntents(api, store, KEY)).ok).toBe(true);
     expect(store.records.filter(r => r.record === "event")).toHaveLength(0);
-    const until = eventOrder("OR-LATER", ts("2026-10-20"));
+    const until = eventOrder("OR-LATER", ts("2026-10-20"), -1);
     const validated = await validateUsdPool({ api, store, key: KEY, until, newRecords: [until], statement: NO_STATEMENT, requireRegistered: false });
     expect(validated.ok).toBe(true);
     if (!validated.ok) return;
@@ -640,7 +640,7 @@ describe("validateUsdPool — journal-free conversion_out evidence (plan §2, r1
     source_digest: poolSourceDigest(covering().rows, "CN-FREE")!, recorded_at: "t", ...overrides,
   });
   const covering = (usdGross = -0.37) => ({
-    events: [{ ref: "CN-FREE", row_index: 1, ts: CN_TS, role: "conversion_out" as const }],
+    events: [{ ref: "CN-FREE", row_index: 1, ts: CN_TS, role: "conversion_out" as const, usd: Math.round(usdGross * 100) }],
     rows: [
       { row_index: 0, reference: "CN-FREE", ts: CN_TS, type: "Conversion", ticker: "", ccy: "EUR", quantity: 0, price_per_share: 0, gross_amount: 0.31, fee: 0, net_amount: 0.31, fx_rate: 1.19 },
       { row_index: 1, reference: "CN-FREE", ts: CN_TS, type: "Conversion", ticker: "", ccy: "USD", quantity: 0, price_per_share: 0, gross_amount: usdGross, fee: 0, net_amount: usdGross, fx_rate: 0.84 },

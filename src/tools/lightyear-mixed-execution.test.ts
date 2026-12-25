@@ -58,11 +58,7 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
     const journal = tool.ledger.get(9001)!;
     journal.registered = mode !== "draft";
     if (mode === "edited") journal.title = "Replaced";
-    const convert = (date: string, ref: string) => [
-      [date, ref, "", "", "Conversion", "0", "EUR", "0", "-100", "1.2", "0", "-100", "0"],
-      [date, ref, "", "", "Conversion", "0", "USD", "0", "120", "0.833333", "0", "120", "0"],
-    ];
-    load(...convert("10/01/2026 10:00:00", "CN-START"), first, dollar, ...convert("01/03/2026 10:00:00", "CN-BARRIER"));
+    load(["10/01/2026 10:00:00", "DP-START", "", "", "Deposit", "0", "USD", "0", "120", "0", "0", "120", "0"], first, dollar, ["01/03/2026 10:00:00", "DP-BARRIER", "", "", "Deposit", "0", "USD", "0", "120", "0", "0", "120", "0"]);
     const fx = setupPoolTool<LightyearFxRevaluationPayload>("book_lightyear_fx_revaluation", {
       file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-01-01_2026-03-31_en.csv", broker_account: 1120,
     }, { journals: mode === "missing" ? [] : mode === "duplicate" ? [journal, { ...journal, id: 9002 }] : [journal],

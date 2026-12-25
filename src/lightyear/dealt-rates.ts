@@ -3,7 +3,7 @@ import { conversionRowsByReference } from "./conversion-reservations.js";
 import { normalizedCurrency, resolveFxPair, validateConversionAmounts } from "./fx.js";
 
 /** The EUR and the foreign leg of a two-row conversion. */
-export function conversionLegs(rows: readonly AccountStatementRow[]): { eur: AccountStatementRow; foreign: AccountStatementRow } | undefined {
+function conversionLegs(rows: readonly AccountStatementRow[]): { eur: AccountStatementRow; foreign: AccountStatementRow } | undefined {
   const eur = rows.find(row => normalizedCurrency(row.ccy) === "EUR");
   const foreign = rows.find(row => normalizedCurrency(row.ccy) !== "EUR");
   return rows.length === 2 && eur && foreign && rows.every(row => row.type === "Conversion") && validateConversionAmounts(eur, foreign) === null &&
@@ -13,7 +13,7 @@ export function conversionLegs(rows: readonly AccountStatementRow[]): { eur: Acc
 /**
  * The printed rate has five decimals and the amounts two, so on a large conversion they disagree by more than the cent
  * booking allows. Within that printed precision the rate is taken from the dealt amounts. A larger difference stays and
- * is refused. The comparison and the opening use this for both sources, booking only for Lightyear MCP activity.
+ * is refused. Used for both sources, also when a conversion is booked: its amounts move the USD pool, not its rate.
  * `count`: the conversions this concerns, also when an earlier call already changed them.
  */
 export function withDealtRates(rows: AccountStatementRow[]): { rows: AccountStatementRow[]; count: number } {

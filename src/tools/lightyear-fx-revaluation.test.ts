@@ -88,12 +88,14 @@ function journal(id: number, documentNumber: string, brokerNetCents: number, reg
 
 // Pool after C3 + C4: 100.00 USD / 88.97 EUR.
 const POOL: UsdPoolRecord[] = [
-  opening(10000, 8900, "1.1236"),
+  opening(10000, 8814, "1.13456"),
   poolEvent("IN-TESTFUND01", "2026-10-01T10:00:00Z", "distribution_in", 775, 686, 501),
   poolEvent("DD-TESTNVDA01", "2026-10-02T10:00:00Z", "distribution_in", 130, 116, 502),
-  poolEvent("OR-TESTBUY001", "2026-10-19T14:43:49Z", "buy_relief", -905, -805, 503, -35796),
+  // EUR 349.91 in, of which the fee of 1.22 is an expense.
+  poolEvent("CN-TESTFUND1", "2026-10-19T14:43:48Z", "conversion_in", 39095, 34869, 500, -122),
+  poolEvent("OR-TESTBUY001", "2026-10-19T14:43:49Z", "buy_relief", -40000, -35588, 503),
 ];
-const JOURNALS = [journal(501, "LY:IN-TESTFUND01", 686), journal(502, "LY:DD-TESTNVDA01", 116), journal(503, "LY:OR-TESTBUY001", -35796)];
+const JOURNALS = [journal(500, "LY:CN-TESTFUND1", -122), journal(501, "LY:IN-TESTFUND01", 686), journal(502, "LY:DD-TESTNVDA01", 116), journal(503, "LY:OR-TESTBUY001", -35588)];
 
 interface CreatedJournal { document_number?: string; postings?: Array<{ accounts_id: number; type: string; amount: number }> }
 
@@ -344,12 +346,12 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
   });
 
   it("an unregistered (draft) pool journal blocks: usd_pool_event_unregistered", async () => {
-    const dry = await setup({ journals: [journal(501, "LY:IN-TESTFUND01", 686), journal(502, "LY:DD-TESTNVDA01", 116), journal(503, "LY:OR-TESTBUY001", -35796, false)] }).run({ dry_run: true });
+    const dry = await setup({ journals: [JOURNALS[0]!, journal(501, "LY:IN-TESTFUND01", 686), journal(502, "LY:DD-TESTNVDA01", 116), journal(503, "LY:OR-TESTBUY001", -35588, false)] }).run({ dry_run: true });
     expect(dry.payload.review_reason?.code).toBe("usd_pool_event_unregistered");
   });
 
   it("an edited pool journal → usd_pool_event_mismatch", async () => {
-    const dry = await setup({ journals: [journal(501, "LY:IN-TESTFUND01", 600), journal(502, "LY:DD-TESTNVDA01", 116), journal(503, "LY:OR-TESTBUY001", -35796)] }).run({ dry_run: true });
+    const dry = await setup({ journals: [JOURNALS[0]!, journal(501, "LY:IN-TESTFUND01", 600), journal(502, "LY:DD-TESTNVDA01", 116), journal(503, "LY:OR-TESTBUY001", -35588)] }).run({ dry_run: true });
     expect(dry.payload.review_reason?.code).toBe("usd_pool_event_mismatch");
     expect(dry.payload.review_reason?.detail).toMatch(/Journal 501.*get_journal.*accounting_data_transfer/);
   });
@@ -478,7 +480,7 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
 
     it("replays the statement to as_of, values it at the ECB rate and stores the approved opening", async () => {
       mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(OPENING_ROWS), "utf8"));
-      const env = setup({ pool: [], rate: "1.1236" });
+      const env = setup({ pool: [], journals: [], rate: "1.1236" });
       const { dry, exec } = await env.book({ mode: "opening", as_of: "2026-09-30", expected_usd_holding: undefined });
       expect(dry.payload).toMatchObject({ status: "would_store_opening", usd_amount: 100, target_eur: 89, replay: { usd_cents: 10000, cash_cents: 4000, fund_units_cents: 6000 } });
       expect(dry.payload.note).toContain("empty USD position");
@@ -533,7 +535,7 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
 
     it("a replay that goes negative is unproven", async () => {
       mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(ROWS), "utf8"));
-      const dry = await setup({ pool: [] }).run({ dry_run: true, mode: "opening", as_of: "2026-10-30" });
+      const dry = await setup({ pool: [], journals: [] }).run({ dry_run: true, mode: "opening", as_of: "2026-10-30", expected_usd_holding: undefined });
       expect(dry.payload.review_reason?.code).toBe("usd_pool_opening_replay_unproven");
     });
   });

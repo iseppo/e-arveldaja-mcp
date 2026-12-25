@@ -8,6 +8,7 @@ import { loadPoolRecords, poolHoldsForOrdinaryRows, statementEventHold } from ".
 import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { toPoolStatementRows } from "./statement-events.js";
 import { poolSourceDigest } from "./pool-statement.js";
+import type { PoolOpeningPlan } from "./pool-opening.js";
 import type { Account, Journal, Posting } from "../types/api.js";
 import { validatePostingDimensions } from "../account-validation.js";
 import { HttpError } from "../http-client.js";
@@ -46,6 +47,7 @@ async function routeDistributionPool(params: {
   rows: readonly AccountStatementRow[];
   distributions: LightyearDistribution[];
   inLock: boolean;
+  poolOpening?: LightyearDistributionsPlanInput["poolOpening"];
 }): Promise<{ distributions: LightyearDistribution[]; poolEvents: Map<number, PendingPoolEvent> }> {
   const poolEvents = new Map<number, PendingPoolEvent>();
   const candidates = params.distributions.filter(d =>
@@ -65,10 +67,13 @@ async function routeDistributionPool(params: {
     const poolRows = toPoolStatementRows(params.rows);
     const failure = await checkDistributionCheckpoints(params.api, key, view, params.journals);
     const logged = statementReferences(loaded.records);
+    // Up to this day an earlier version booked the USD. The new start of the pool will hold it.
+    const plan = await params.poolOpening?.(params.journals), earlier = plan?.kind === "transition" ? plan.as_of : "";
     for (const d of candidates) {
       const ts = lightyearTimestampSeconds(rowsByIndex.get(d.row_index)?.date ?? "");
       if (ts === null) { review.set(d.row_index, fxReason("invalid_date")); continue; }
-      const order = eventOrder(d.reference, ts);
+      const order = eventOrder(d.reference, ts, 1);
+      if (!logged.has(d.reference) && d.date <= earlier) { review.set(d.row_index, fxReason("usd_pool_before_opening")); continue; }
       if (frontier !== null && compareOrder(order, frontier.order) <= 0) {
         const beforeOpening = openingOrder !== null && compareOrder(order, openingOrder) <= 0;
         const id = logged.get(d.reference)?.journal_id;
@@ -114,6 +119,8 @@ export interface LightyearDistributionsPlanInput {
   distributions: LightyearDistribution[];
   warnings: string[];
   inLock: boolean;
+  /** Where the USD pool starts, when it has to start anew. */
+  poolOpening?: (journals: readonly Journal[]) => Promise<PoolOpeningPlan | undefined>;
   /** The chart, for the legacy-booking check. */
   chart: Account[];
   /** Turns income of days this source may not book into review rows, and leaves out what the other source booked (day-source.ts). */
@@ -148,7 +155,7 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   }), accounts);
   // Even conflicting earlier bookings reserve the reference and never route into the pool.
   const unbooked = own.filter(d => !existing.refs.has(d.reference));
-  const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
+  const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock, poolOpening: input.poolOpening });
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(pool.distributions
     .filter(d => !pool.poolEvents.has(d.row_index) && isBookableDistribution(d))
     .map(d => d.reference)));

@@ -134,7 +134,8 @@ describe("book_lightyear_trades — USD→EUR conversions relieve the pool (plan
       const env = tradesTool({ pool: [opening(20018, 17101)] });
       const { dry } = await env.book();
       expect(resultFor(dry.payload, ref)?.status).toBe("skipped");
-      expect(reviewCode(dry.payload, ref)).toBe("conversion_tax_conflict");
+      expect(reviewCode(dry.payload, ref)).toBe(paired ? "usd_pool_prerequisite_failed" : "conversion_tax_conflict");
+      if (paired) expect(resultFor(dry.payload, ref)!.skip_reason).toMatch(/first held row is[^]*LY:CN-PAIRED/);
       expect(env.create).not.toHaveBeenCalled();
       expect(poolEvents(env)).toEqual([]);
     },
@@ -220,14 +221,13 @@ describe("book_lightyear_trades — USD→EUR conversions relieve the pool (plan
     expect(poolEvents(env)[0]).toMatchObject({ journal_id: 9001, journal_broker_net_cents: 0 });
   });
 
-  it("fees on both legs are conversion_fee_conflict; the later pool buy stops", async () => {
+  it("fees on both legs hold the conversion; the later pool buy stops", async () => {
     const both = convOut("12/04/2026 20:35:07", "CN-TESTQ4FF", "200.18", "0.70", "170.12");
     both[1]![8] = "170.72"; both[1]![10] = "0.60";
     load([...both, buy("20/04/2026 10:00:00", "OR-TESTQ4FB", "50.00")]);
     const env = tradesTool({ pool: [opening(30000, 26000)] });
     const dry = await env.run({ dry_run: true });
-    expect(reviewCode(dry.payload, "CN-TESTQ4FF")).toMatch(/^conversion_(fee|amount)_conflict$/);
-    expect(resultFor(dry.payload, "CN-TESTQ4FF")).toMatchObject({ status: "skipped" });
+    expect(resultFor(dry.payload, "CN-TESTQ4FF")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/amounts|fees?/) });
     expect(reviewCode(dry.payload, "OR-TESTQ4FB")).toBe("usd_pool_prerequisite_failed");
   });
 
@@ -235,28 +235,29 @@ describe("book_lightyear_trades — USD→EUR conversions relieve the pool (plan
     load([...convOut("12/04/2026 20:35:07", "CN-TESTQ4BIG", "300.00", "0", "255.00"), buy("20/04/2026 10:00:00", "OR-TESTQ4AFT", "1.00")]);
     const env = tradesTool({ pool: [opening(20000, 17000)] });
     const { dry } = await env.book();
-    expect(reviewCode(dry.payload, "CN-TESTQ4BIG")).toBe("usd_pool_insufficient");
+    expect(resultFor(dry.payload, "CN-TESTQ4BIG")!.skip_reason).toMatch(/holds less USD than/);
     expect(reviewCode(dry.payload, "OR-TESTQ4AFT")).toBe("usd_pool_prerequisite_failed");
     expect(env.create).not.toHaveBeenCalled();
   });
 
-  it("T-FC9: a conflicting same-reference copy of an unpaired conversion holds it and every later pool command", async () => {
+  it("T-FC9: a conflicting same-reference copy of a conversion holds it and every later pool command", async () => {
     const rows = convOut("12/04/2026 20:35:07", "CN-TESTQ4DUP", "100.00", "0", "85.00");
     const copy = [...rows[0]!]; copy[8] = "-101.00"; copy[11] = "-101.00";
     load([...rows, copy, buy("20/04/2026 10:00:00", "OR-TESTQ4DB", "10.00")]);
     const env = tradesTool({ pool: [opening(20000, 17000)] });
     const { dry } = await env.book();
-    expect(resultFor(dry.payload, "CN-TESTQ4DUP")).toMatchObject({ status: "skipped" });
+    expect(dry.payload.warnings!.join(" ")).toMatch(/cannot book: [^]*CN-TESTQ4DUP/);
     expect(reviewCode(dry.payload, "OR-TESTQ4DB")).toBe("usd_pool_prerequisite_failed");
     expect(env.create).not.toHaveBeenCalled();
   });
 
-  it("a hand-booked LY:CN journal with no pool record is usd_pool_prerequisite_unbooked for the later buy", async () => {
+  it("a hand-booked LY:CN journal with no pool record: the pool starts again after its day", async () => {
     load([...convOut("12/04/2026 20:35:07", "CN-TESTQ4HB", "100.00", "0", "85.00"), buy("20/04/2026 10:00:00", "OR-TESTQ4HBB", "10.00")]);
     const handBooked: Journal = { id: 801, document_number: "LY:CN-TESTQ4HB", effective_date: "2026-04-12", registered: true, is_deleted: false, postings: [] };
     const dry = await tradesTool({ pool: [opening(20000, 17000)], journals: [handBooked] }).run({ dry_run: true });
     expect(resultFor(dry.payload, "CN-TESTQ4HB")).toBeUndefined();
-    expect(reviewCode(dry.payload, "OR-TESTQ4HBB")).toBe("usd_pool_prerequisite_unbooked");
+    expect(reviewCode(dry.payload, "OR-TESTQ4HBB")).toBe("usd_pool_checkpoint_missing");
+    expect(dry.payload.needs_decision![0]).toMatchObject({ as_of: "2026-04-12" });
   });
 
   it("a journal edited to 30.00 / 30.00 (same broker net) is seen at readback: partial_execution", async () => {
@@ -417,9 +418,10 @@ describe("book_lightyear_trades — USD→EUR conversions relieve the pool (plan
       rows.push(...convIn(ts, `CN-TESTPS${index}`, usd, (Number(usd) * 0.85).toFixed(2)), buy(ts, `OR-TESTPS${index}`, usd));
     }
     load(rows);
-    const dry = await tradesTool().run({ dry_run: true });
-    expect(dry.result.isError).toBeFalsy();
+    const dry = await tradesTool({ pool: [opening(0, 0, "2025-12-31")] }).run({ dry_run: true });
+    expect(dry.result.isError, JSON.stringify(dry.payload).slice(0, 2000)).toBeFalsy();
     expect(dry.payload.results.filter(row => row.status === "would_create")).toHaveLength(300);
+    expect(dry.payload.results.filter(row => row.status === "would_record")).toHaveLength(300);
     expect(dry.payload.plan_handle).toEqual(expect.any(String));
   });
 });

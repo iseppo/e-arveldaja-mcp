@@ -6,18 +6,16 @@ import { addUtcDays } from "../date-utils.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { monthEnd } from "./monthly-buys.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
-import { classifyLightyearStatementPool } from "./statement-events.js";
-import { extractDistributions } from "./distribution-extraction.js";
-import { extractTrades, FUNDING_WINDOW_SECONDS, tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
-import { conversionInOrder } from "./conversion-reservations.js";
+import { statementPool } from "./statement-events.js";
+import { extractTrades } from "./trade-extraction.js";
 import { withDealtRates } from "./dealt-rates.js";
-import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { CostBasisError } from "./cost-basis.js";
 import { getStatementRowCashDelta } from "./statement-cash.js";
 
 const MAX_PAGES = 200;
 const PAGE_SIZE = 50;
-/** Days in which a currency conversion can still settle and only then appear in listActivity. */
+/** Days in which a movement can still settle and only then appear in listActivity. */
 const SETTLEMENT_DAYS = 7;
 /** Before Lightyear took its first customers: a reading from here leaves nothing out at the beginning. */
 export const HISTORY_FROM = "2020-01-01";
@@ -176,7 +174,7 @@ function readActivity(input: unknown) {
   const earlyOrders: Array<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string }> = [];
   /** Month form: income dated before the month but booked in it (not in this month's income; see book_lightyear_distributions). */
   const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number; ticker: string; isin: string }> = [];
-  /** Movements in another currency dated before the period: context for pairing, never booked from this period. */
+  /** Movements in another currency dated before the period: context for the USD pool, never booked from this period. */
   const earlyRows: AccountStatementRow[] = [];
   /** EUR movements before the period that are not in `rows`, as far as they can be read. Only compared with the books, never booked from here. */
   const comparedRows: AccountStatementRow[] = [];
@@ -313,47 +311,25 @@ function readActivity(input: unknown) {
   }
   // Before anything pairs or values: every use of the activity sees the same rates.
   for (const list of [rows, earlyRows]) list.splice(0, list.length, ...withDealtRates(list).rows);
-  const trades = extractTrades(rows,{fundingTickers:KNOWN_CASH_EQUIVALENT_TICKERS}).trades.filter(t=>!t.cash_equivalent);
-  const context = renumbered([...earlyRows, ...rows]);
-  const { events } = classifyLightyearStatementPool(context, KNOWN_CASH_EQUIVALENT_TICKERS);
-  const passing = new Set(events.filter(e => e.role === "pass_through").map(e => e.ref));
-  // A conversion and its trade settle on different days. One that settled in this period without its trade in
-  // the pages would look like a conversion of its own.
-  const alone = earlyRows.filter(r => r.type === "Conversion" && settledInside.has(r.reference) && !passing.has(r.reference)).map(r => parseLightyearDate(r.date)).sort()[0];
-  if (alone !== undefined && alone < readFrom) {
-    throw new ActivityCheckError("activity_read_earlier", `A currency conversion of ${alone} settled after ${readFrom}, and the pages do not show what it belongs to. ` +
-      `Read all pages again: listActivity with from ${addUtcDays(alone, -3)}, to ${data.booked_through}, size ${PAGE_SIZE}, and pass read_from ${addUtcDays(alone, -3)} with the same period.`);
-  }
+  const trades = extractTrades(rows).trades.filter(t=>!t.cash_equivalent);
+  const exchanged = statementPool(rows).events.some(e => e.role === "conversion_in" || e.role === "conversion_out");
   const isOrderRow = (r: AccountStatementRow) => r.type === "Buy" || r.type === "Sell";
   const isFund = (r: AccountStatementRow) => isOrderRow(r) && KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker);
   const once = (list: AccountStatementRow[]) => list.filter((r, i) => list.findIndex(o => o.reference === r.reference) === i);
   /** Dated before the period, settled in it and not shown to be booked with something else. They need a period of their own. */
   const earlyForeign = earlyRows.filter(r => settledInside.has(r.reference) && !isFund(r) &&
-    (r.type === "Conversion" ? !passing.has(r.reference) : data.month === undefined));
-  // USD without a conversion of its own counts as kept at Lightyear. For a recent movement that is not known yet.
+    (r.type === "Conversion" || data.month === undefined));
+  // USD is booked in the order of its time. A movement of an earlier day may not have settled yet.
   const settled = addUtcDays(data.booked_through, -SETTLEMENT_DAYS);
-  const paired = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS)).distributions
-    .filter(d => d.fx_provenance?.source === "statement_conversion");
-  // Farther apart a pair holds only while nothing nearer appears, so a recent one waits too.
-  const time = (index: number) => lightyearTimestampSeconds(rows[index]!.date)!;
-  // In the wrong order it may belong to a later movement that is not in the pages yet.
-  const near = ([index, ...conversion]: number[]) => conversion.every(leg => Math.abs(time(leg) - time(index!)) <= FUNDING_WINDOW_SECONDS &&
-    conversionInOrder(rows[index!]!.type, time(index!), time(leg)));
-  const converted = new Set([
-    ...trades.filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason).map(t => [t.row_index, ...t.conversion_row_indexes]),
-    ...paired.map(d => [d.row_index, ...(d.fx_provenance?.source === "statement_conversion" ? d.fx_provenance.conversion_row_indexes : [])]),
-  ].filter(near).flat().map(index => rows[index]!.reference));
   const held = new Set(rows.filter(r => (r.ccy !== "EUR" || r.type === "Conversion") && !isFund(r) &&
-    parseLightyearDate(r.date) > settled && !converted.has(r.reference)).map(r => r.reference));
+    parseLightyearDate(r.date) > settled).map(r => r.reference));
   // Held rows last, so that the bookable part keeps its row numbers.
   const kept = rows.filter(r => !held.has(r.reference));
   const all = renumbered([...kept, ...rows.filter(r => held.has(r.reference))]);
   const perTradeRows = all.slice(0, kept.length);
   const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
-    reason: `A currency conversion can take up to ${SETTLEMENT_DAYS} days to appear, so it is not known yet whether this amount stayed in USD. Book it from ${addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)} on, with a period that includes its day.` }));
-  const soldUsd = new Set(events.filter(e => e.role === "conversion_out").map(e => e.ref));
-  // Trades and USD movements pair and book by the statement rules. What cannot be proved is held there.
-  const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || rows.some(r => soldUsd.has(r.reference))) && !held.size;
+    reason: `USD is booked in the order of its time, and an earlier movement can take up to ${SETTLEMENT_DAYS} days to appear. Book it from ${addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)} on, with a period that includes its day.` }));
+  const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || exchanged) && !held.size;
   return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, settledInside: settledInside as ReadonlySet<string>, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
@@ -365,7 +341,7 @@ function readActivity(input: unknown) {
           (before ? ` ${before} item(s) filled before the window booked inside it; they are checked against existing entries like the others.` : "")
           : eligible ? "For the monthly trade draft verify opening holdings and each FX link."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
-          : held.size ? `${perTradeHeld.length} USD movement(s) of the last ${SETTLEMENT_DAYS} days may still get a currency conversion. Book this month from ${perTradeHeld.map(r => addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)).sort().at(-1)} on.`
+          : held.size ? `${perTradeHeld.length} movement(s) in a foreign currency are from the last ${SETTLEMENT_DAYS} days, and an earlier one may still appear. Book this month from ${perTradeHeld.map(r => addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)).sort().at(-1)} on.`
           : "No securities trades and no separate conversions for a monthly draft.",
         ...(rows.some(r => ["Interest", "Dividend", "Distribution", "Reward"].includes(r.type))
           ? ["Book income separately with book_lightyear_distributions, before the trades."] : []),
@@ -456,7 +432,7 @@ async function loadActivity(raw: unknown, scope: string, readFile: (path: string
  * Whether rows read from an account's start can be its whole history: from an empty account no currency may
  * ever be below zero at the end of a day. Interest is the exception: Lightyear can date it days after the money was there. A sale beyond the holding is the split guard's question (cost-comparison.ts).
  */
-function historyGap(rows: readonly AccountStatementRow[]): string | undefined {
+export function historyGap(rows: readonly AccountStatementRow[]): string | undefined {
   const days = new Map<string, AccountStatementRow[]>();
   for (const row of rows) {
     const day = parseLightyearDate(row.date);

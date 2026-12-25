@@ -1397,22 +1397,21 @@ describe("read-only comparison of the cost methods", () => {
     expect(/does not show share splits/.test(JSON.stringify(payload))).toBe(refused);
   });
 
-  it("accepts one second only for one conversion and one purchase", async () => {
+  it("pays the purchases of one second from the conversion of that second and the USD held before", async () => {
     const usd = [...conversion("09/02/2025 09:00:00", "CN-0", "-80", "100")];
-    const small = (ref: string) => ["10/02/2025 10:00:00", ref, "AMD", isin, "Buy", "1", "USD", "75", "75", "0", "0", "75", "0"];
     const second = conversion("10/02/2025 10:00:00", "CN-1", "-180", "200", "1.11111", "0.9");
-    expect(JSON.stringify((await run([...usd, ...second, small("OR-1"), small("OR-2")])).payload)).toMatch(/same second on 2025-02-10/);
-    const large = small("OR-1").map(v => v === "75" ? "150" : v);
-    expect((await run([...usd, ...second, large])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 150, closing_carrying_eur: 130 });
+    // 300 USD at 260 EUR, of which 150 pay the purchase.
+    const purchase = ["10/02/2025 10:00:00", "OR-1", "AMD", isin, "Buy", "1", "USD", "150", "150", "0", "0", "150", "0"];
+    expect((await run([...usd, ...second, purchase])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 150, closing_carrying_eur: 130 });
   });
 
-  it("pays a purchase from the USD held before when the conversion of the same amount came later", async () => {
+  it("pays a purchase at the average of the USD held at its time", async () => {
     const purchase = ["10/02/2025 10:00:00", "OR-1", "AMD", isin, "Buy", "1", "USD", "50", "50", "0", "0", "50", "0"];
     const later = conversion("10/02/2025 15:00:00", "CN-1", "-45", "50", "1.11111", "0.9");
     const before = conversion("09/02/2025 09:00:00", "CN-0", "-80", "100");
     expect((await run([...before, purchase, ...later])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 85 });
     const earlier = conversion("10/02/2025 09:59:00", "CN-1", "-45", "50", "1.11111", "0.9");
-    expect((await run([...before, ...earlier, purchase])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 80 });
+    expect((await run([...before, ...earlier, purchase])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 83.33 });
   });
 
   it("takes only a complete conversion with a matching rate into the USD balance", async () => {
@@ -1426,26 +1425,27 @@ describe("read-only comparison of the cost methods", () => {
     }
   });
 
-  it("keeps the cent by which a conversion exceeds its purchase", async () => {
+  it("leaves the cent by which a conversion exceeds its purchase in the kept USD", async () => {
     const purchase = ["10/02/2025 10:00:30", "OR-1", "AMD", isin, "Buy", "1", "USD", "100", "100", "0", "0", "100", "0"];
     const rows = [...conversion("09/02/2025 09:00:00", "CN-0", "-80", "100"), ...conversion("10/02/2025 10:00:00", "CN-1", "-80.01", "100.01"), purchase];
     const { payload } = await run(rows);
-    expect(payload.usd_kept_at_lightyear, JSON.stringify(payload)).toMatchObject({ closing_usd: 100.01, closing_carrying_eur: 80.01, exchange_result_eur: 0.01 });
+    expect(payload.usd_kept_at_lightyear, JSON.stringify(payload)).toMatchObject({ closing_usd: 100.01, closing_carrying_eur: 80.01, exchange_result_eur: 0 });
   });
 
   it("takes the cent a conversion lacks from the kept USD, with its EUR value", async () => {
     const purchase = (when: string, ref: string, usd: string) => [when, ref, "AMD", isin, "Buy", "1", "USD", usd, usd, "0", "0", usd, "0"];
     const { payload } = await run([...conversion("01/02/2025 09:00:00", "CN-0", "-80", "100"), ...conversion("02/02/2025 09:00:00", "CN-1", "-79.99", "99.99"),
       purchase("02/02/2025 10:00:00", "OR-1", "100"), purchase("03/02/2025 10:00:00", "OR-2", "99.99")]);
-    expect(payload.usd_kept_at_lightyear, JSON.stringify(payload)).toMatchObject({ closing_usd: 0, closing_carrying_eur: 0, exchange_result_eur: -0.01 });
+    expect(payload.usd_kept_at_lightyear, JSON.stringify(payload)).toMatchObject({ closing_usd: 0, closing_carrying_eur: 0, exchange_result_eur: 0 });
   });
 
-  it("counts income as kept USD when the conversion of the same amount came before it", async () => {
+  it("takes a conversion into EUR from the average of the USD held at its time", async () => {
     const rows = (hour: string) => [order("2025-01-10", "Buy", 1, 100), ...conversion("01/02/2025 09:00:00", "CN-0", "-85", "100", "1.1764706", "0.85"),
       ...conversion("03/02/2025 09:00:00", "CN-1", "81", "-100", "1.2345679", "0.81"), cash(`03/02/2025 ${hour}:00:00`, "DD-1", "Dividend", "100", true)];
     // The conversion took the 100 USD bought for 85.00; the later income stays at its ECB value.
     expect((await run(rows("15"))).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 80, exchange_result_eur: -4 });
-    expect((await run(rows("08"))).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 85 });
+    // Income that came first is part of the average: 200 USD at 165.00.
+    expect((await run(rows("08"))).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 82.5, exchange_result_eur: -1.5 });
   });
 
   it("refuses a conversion into EUR whose printed rate does not match its amounts", async () => {
@@ -1494,19 +1494,20 @@ describe("read-only comparison of the cost methods", () => {
     expect(down).toHaveBeenCalledTimes(1);
   });
 
-  it("takes USD arriving and leaving in one second only when the order is certain", async () => {
+  it("takes USD arriving in a second before what leaves in it", async () => {
     const sameSecond = [...conversion("10/02/2025 10:00:00", "CN-1", "-100", "125"), usdPurchase("10/02/2025 10:00:00")];
     const certain = (await run(sameSecond)).payload;
     expect(certain.usd_kept_at_lightyear, JSON.stringify(certain)).toMatchObject({ closing_usd: 24, closing_carrying_eur: 19.2 });
+    // 325 USD at 260 EUR, of which 101 leave.
     const { payload } = await run([...conversion("09/02/2025 10:00:00", "CN-0", "-160", "200"), ...sameSecond]);
-    expect(JSON.stringify(payload)).toMatch(/same second on 2025-02-10/);
+    expect(payload.usd_kept_at_lightyear, JSON.stringify(payload)).toMatchObject({ closing_usd: 224, closing_carrying_eur: 179.2 });
   });
 
   it("accepts a printed conversion rate only within its own rounding", async () => {
     const paid = (inverse: string) => run([...conversion("10/02/2025 09:59:00", "CN-1", "-2850.63", "3109.03", "1.09065", inverse),
       ["10/02/2025 10:00:00", "OR-USD", "AMD", isin, "Buy", "1", "USD", "3108.03", "3109.03", "0", "1", "3108.03", "0"]]);
     const { payload } = await paid("0.91688");
-    expect(payload.total_carrying_amount, JSON.stringify(payload)).toMatchObject({ fifo_eur: 2850.63 });
+    expect(payload.total_carrying_amount, JSON.stringify(payload)).toMatchObject({ fifo_eur: 2487.22 });
     expect(payload.conversions_with_rounded_rate).toBe(1);
     expect(JSON.stringify((await paid("0.91700")).payload)).toMatch(/2025-02-10.*rates contradict/);
   });
@@ -1558,7 +1559,7 @@ describe("read-only comparison of the cost methods", () => {
       of_which_comparative_year_result_eur: -50, of_which_earlier_years_eur: -50 });
   });
 
-  it("refuses a foreign purchase that its conversion does not cover after the fee", async () => {
+  it("refuses a foreign purchase that the USD held after the fee does not cover", async () => {
     const usd = (fee: number) => [
       ["10/02/2025 09:59:00", "CN-1", "", "", "Conversion", "", "EUR", "", "-79.20", fee ? "1.25" : "1.262626", "0", "-79.20", "0"],
       ["10/02/2025 09:59:00", "CN-1", "", "", "Conversion", "", "USD", "", "100", fee ? "0.8" : "0.792", String(fee), String(100 - fee), "0"],
@@ -1568,7 +1569,7 @@ describe("read-only comparison of the cost methods", () => {
     expect(covered.payload.total_carrying_amount, JSON.stringify(covered.payload)).toBeDefined();
     const partly = await run(usd(1));
     expect(partly.result.isError, JSON.stringify(partly.payload)).toBe(true);
-    expect(JSON.stringify(partly.payload)).toMatch(/2025-02-10.*conversion/);
+    expect(JSON.stringify(partly.payload)).toMatch(/takes out more USD than it shows arriving/);
   });
 
   it("does not take an unrelated deposit for the conversion that paid a purchase", async () => {

@@ -30,11 +30,9 @@ import {
 } from "./usd-pool.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
 import { extractLightyearDistributions } from "./distribution-extraction.js";
-import { lightyearFundingTickers } from "./trade-extraction.js";
 import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
 import { planLightyearDistributions } from "./distribution-planner.js";
 import { planLightyearTrades } from "./trade-planner.js";
-import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import type { PendingPoolEvent } from "./projection-types.js";
 import type { TradesProjection } from "./trade-projection.js";
 import type { CostBasisInput } from "./cost-basis.js";
@@ -201,8 +199,6 @@ export interface SimulateBookingsParams {
   /** Own position ledger instead of broker gains, as in book_lightyear_trades. */
   cost_basis?: CostBasisInput;
   reporting_method?: MonthlySummary["reporting_method"];
-  /** EUR→USD conversions no trade claims, at their dealt EUR amount. Booking does not support them. */
-  conversionsIn?: Array<{ reference: string; date: string; ts: number; usd_cents: number; eur_cents: number }>;
 }
 
 /** Run the booking planners over `rows` from an in-memory pool opening; nothing is persisted. */
@@ -280,20 +276,10 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
   }
   warnings.push(...distributions.warnings);
 
-  const poolRows = toPoolStatementRows(rows);
-  for (const { reference, date, ts, usd_cents, eur_cents } of params.conversionsIn ?? []) {
-    apply("trade", { reference, date, postings: [
-      { accounts_id: accounts.broker_account, accounts_dimensions_id: accounts.broker_dimension_id, type: "D", amount: eur_cents / 100 },
-      { accounts_id: accounts.broker_account, accounts_dimensions_id: accounts.broker_dimension_id, type: "C", amount: eur_cents / 100 },
-    ], poolEvent: withPoolSource({ record: "event", pool_key: key, ref: reference, ts, kind: "conversion_in", usd_cents, eur_cents,
-      document_number: `LY:${reference}`, journal_broker_net_cents: 0 }, poolRows) });
-  }
-
   // 2. Trades and conversions, as book_lightyear_trades with the default skip list.
   const skipSet = KNOWN_CASH_EQUIVALENT_TICKERS;
   const { projection: trades } = await planLightyearTrades({
-    api, store, rows, gainsRows: params.gainsRows, cost_basis: params.cost_basis, reporting_method: params.reporting_method, skipSet, fundingTickers: lightyearFundingTickers(skipSet), poolKey: key, period: params.period, ecb: params.ecb, frozen: params.frozen, inLock: true,
-    conversionsIn: new Set(params.conversionsIn?.map(conversion => conversion.reference)),
+    api, store, rows, gainsRows: params.gainsRows, cost_basis: params.cost_basis, reporting_method: params.reporting_method, skipSet, poolKey: key, period: params.period, ecb: params.ecb, frozen: params.frozen, inLock: true,
     accounts: {
       investment_account: accounts.investment_account, investment_dimension_id: accounts.investment_dimension_id,
       broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id,

@@ -21,10 +21,9 @@ const mockedResolveFileInput = vi.mocked(resolveFileInput);
 
 const TRADE_ACCOUNTS = { investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
 
-/** EUR→USD conversion with no trade (an `unsupported` pool row): 180.00 EUR → 200.00 USD. */
+/** A USD deposit has no EUR amount (an `unsupported` pool row). */
 const BLOCKING = [
-  ["10/02/2026 10:00:00", "CN-TESTBLOCK", "", "", "Conversion", "0", "EUR", "0", "-180.00", "1.111111", "0", "-180.00", "0"],
-  ["10/02/2026 10:00:00", "CN-TESTBLOCK", "", "", "Conversion", "0", "USD", "0", "200.00", "0.9", "0", "200.00", "0"],
+  ["10/02/2026 10:00:00", "DP-TESTBLOCK", "", "", "Deposit", "0", "USD", "0", "200.00", "0", "0", "200.00", "0"],
 ];
 /** A later USD→EUR conversion with no trade (`conversion_out`): 50.00 USD → 45.00 EUR. */
 const LATER = [
@@ -32,10 +31,10 @@ const LATER = [
   ["20/03/2026 10:00:00", "CN-TESTLATER", "", "", "Conversion", "0", "EUR", "0", "45.00", "1.111111", "0", "45.00", "0"],
 ];
 
-/** The owner's hand booking of the blocking conversion (inside the broker account). */
+/** The owner's hand booking of the blocking deposit. */
 const HAND_BOOKED: Journal = {
-  id: 801, document_number: "LY:CN-TESTBLOCK", effective_date: "2026-02-10", registered: true, is_deleted: false,
-  postings: [{ accounts_id: 1120, type: "D", amount: 180 }, { accounts_id: 1120, type: "C", amount: 180 }],
+  id: 801, document_number: "LY:DP-TESTBLOCK", effective_date: "2026-02-10", registered: true, is_deleted: false,
+  postings: [{ accounts_id: 1120, type: "D", amount: 180 }, { accounts_id: 1020, type: "C", amount: 180 }],
 };
 
 function reviewCode(payload: LightyearTradesPayload, reference: string): string | undefined {
@@ -85,10 +84,10 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
   it("a hand-booked LY: journal alone does not clear the barrier, and the review says how to unblock", async () => {
     const { trades } = tools();
     const dry = await trades.run({ dry_run: true });
-    expect(resultFor(dry.payload, "CN-TESTBLOCK")).toBeUndefined();
-    expect(reviewCode(dry.payload, "CN-TESTLATER")).toBe("usd_pool_unsupported_event");
+    expect(resultFor(dry.payload, "DP-TESTBLOCK")).toBeUndefined();
+    expect(reviewCode(dry.payload, "CN-TESTLATER")).toBe("usd_pool_prerequisite_failed");
     const warning = (dry.payload.warnings ?? []).find(text => text.includes("CN-TESTLATER"))!;
-    expect(warning).toContain("booking it by hand alone does not clear it");
+    expect(warning).toMatch(/first held row is[^]*LY:DP-TESTBLOCK[^]*To unblock: book this movement by hand/);
     expect(warning).toContain("re-open the pool with book_lightyear_fx_revaluation mode \"opening\"");
     expect(trades.create).not.toHaveBeenCalled();
   });
@@ -98,7 +97,7 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     const reopen = await revaluation.book({ mode: "opening", as_of: "2026-02-10" });
     expect(reopen.dry.payload).toMatchObject({ status: "would_store_opening", usd_amount: 200 });
     expect(reopen.dry.payload.note).toContain("It replaces the opening of 2025-12-31, past the blocking row <<UNTRUSTED_OCR_START:");
-    expect(reopen.dry.payload.note).toMatch(/CN-TESTBLOCK\n?<<UNTRUSTED_OCR_END:[0-9a-f]+>> \(usd_pool_unsupported_event\)/);
+    expect(reopen.dry.payload.note).toMatch(/DP-TESTBLOCK\n?<<UNTRUSTED_OCR_END:[0-9a-f]+>> \(usd_pool_unsupported_event\)/);
     expect(reopen.exec.payload.status).toBe("opening_stored");
     expect(openings(store.records)).toEqual(["2025-12-31", "2026-02-10"]);
 
@@ -115,7 +114,7 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     const dry = await revaluation.run({ mode: "opening", as_of: "2026-02-10", dry_run: true });
     expect(dry.payload.status).toBe("would_store_opening");
     expect(openings(store.records)).toEqual(["2025-12-31"]);
-    expect(reviewCode((await trades.run({ dry_run: true })).payload, "CN-TESTLATER")).toBe("usd_pool_unsupported_event");
+    expect(reviewCode((await trades.run({ dry_run: true })).payload, "CN-TESTLATER")).toBe("usd_pool_prerequisite_failed");
   });
 
   it("a re-opening dated before the blocked row is refused: the pool is not blocked up to that day", async () => {
@@ -124,7 +123,7 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     expect(refused.payload).toMatchObject({ status: "review", review_reason: { code: "usd_pool_opening_exists", detail: expect.stringContaining("not_blocked") } });
     expect(refused.payload.plan_handle).toBeUndefined();
     expect(openings(store.records)).toEqual(["2025-12-31"]);
-    expect(reviewCode((await trades.run({ dry_run: true })).payload, "CN-TESTLATER")).toBe("usd_pool_unsupported_event");
+    expect(reviewCode((await trades.run({ dry_run: true })).payload, "CN-TESTLATER")).toBe("usd_pool_prerequisite_failed");
   });
 
   it("a re-opening of a pool that is not blocked is refused, with no plan handle", async () => {
@@ -154,12 +153,6 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     const warning = (blocked.payload.warnings ?? []).find(text => text.includes("OR-TESTSELL1"))!;
     expect(warning).toContain("First supply the capital-gains statement");
     expect(reviewCode(blocked.payload, "CN-TESTLATER")).toBe("usd_pool_prerequisite_failed");
-    // The owner books the sale by hand; that alone does not clear the pool.
-    trades.ledger.set(802, {
-      id: 802, document_number: "LY:OR-TESTSELL1", effective_date: "2026-02-10", registered: true, is_deleted: false,
-      postings: [{ accounts_id: 1120, type: "D", amount: 90 }, { accounts_id: 1550, type: "C", amount: 90 }],
-    });
-    expect(reviewCode((await trades.run({ dry_run: true, capital_gains_file: GAINS_PATH })).payload, "CN-TESTLATER")).toBe("usd_pool_prerequisite_unbooked");
     // Without the gains file nothing proves the sale unmatched: not a barrier.
     const unproven = await revaluation.run({ mode: "opening", as_of: "2026-02-10", dry_run: true });
     expect(unproven.payload.review_reason).toMatchObject({ code: "usd_pool_opening_exists", detail: expect.stringContaining("capital_gains_file") });
@@ -217,7 +210,8 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     const { store, revaluation } = tools();
     const dry = await revaluation.run({ mode: "opening", as_of: "2026-02-10", dry_run: true });
     expect(dry.payload.status).toBe("would_store_opening");
-    store.upsert([poolDistribution("DD-TESTMAR01", "2026-03-01T10:00:00Z", 100, 89, 901)]);
+// Income logged later stays in the pool; what left the pool was valued from the old opening.
+    store.upsert([{ ...poolDistribution("OR-TESTMAR01", "2026-03-01T10:00:00Z", -100, -89, 901), kind: "buy_relief" }]);
     const exec = await revaluation.run({ mode: "opening", as_of: "2026-02-10", dry_run: false, plan_handle: dry.payload.plan_handle });
     expect(exec.result.isError).toBe(true);
     expect(exec.result.content[0]!.text).toContain("plan_drift");
@@ -233,7 +227,7 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     expect(refused.payload.plan_handle).toBeUndefined();
   });
 
-  it("a pool row booked by hand outside the pool log is a re-openable barrier (no gains file needed)", async () => {
+  it("a pool row booked by hand outside the pool log: the pool starts again after its day (no gains file needed)", async () => {
     statementRows = [SELL, ...LATER];
     const handBookedSale: Journal = {
       id: 802, document_number: "LY:OR-TESTSELL1", effective_date: "2026-02-10", registered: true, is_deleted: false,
@@ -243,27 +237,11 @@ describe("USD pool barrier: re-opening after a row the pool cannot book (Fable M
     const trades = setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", TRADE_ACCOUNTS, { store, journals: [handBookedSale] });
     const revaluation = setupPoolTool<LightyearFxRevaluationPayload>("book_lightyear_fx_revaluation", { broker_account: 1120 }, { store, journals: [handBookedSale] });
     const blocked = await trades.run({ dry_run: true });
-    expect(reviewCode(blocked.payload, "CN-TESTLATER")).toBe("usd_pool_prerequisite_unbooked");
-    const warning = (blocked.payload.warnings ?? []).find(text => text.includes("CN-TESTLATER"))!;
-    expect(warning).toContain("it can no longer be logged");
+    expect(blocked.payload.needs_decision![0]).toMatchObject({ as_of: "2026-02-10", statement_usd: 100, recorded_usd: 0 });
     const reopen = await revaluation.book({ mode: "opening", as_of: "2026-02-10" });
-    expect(reopen.dry.payload.note).toMatch(/OR-TESTSELL1\n?<<UNTRUSTED_OCR_END:[0-9a-f]+>> \(usd_pool_prerequisite_unbooked\)/);
+expect(reopen.dry.payload.note).toContain("The USD pool starts again at the end of 2026-02-10");
     expect(reopen.exec.payload.status).toBe("opening_stored");
     const { dry } = await trades.book();
     expect(resultFor(dry.payload, "CN-TESTLATER")).toMatchObject({ status: "would_create", pool: { kind: "conversion_out" } });
-  });
-
-  it("an ambiguously paired group is a re-openable barrier", async () => {
-    // Two same-second USD buys and two same-second EUR→USD conversions of the same amount: no unique pairing.
-    const conv = (ref: string): string[][] => [
-      ["10/02/2026 10:00:00", ref, "", "", "Conversion", "0", "EUR", "0", "-90.00", "1.111111", "0", "-90.00", "0"],
-      ["10/02/2026 10:00:00", ref, "", "", "Conversion", "0", "USD", "0", "100.00", "0.9", "0", "100.00", "0"],
-    ];
-    const buyRow = (ref: string): string[] => ["10/02/2026 10:00:00", ref, "NVDA", "US67066G1040", "Buy", "1", "USD", "100", "100.00", "0", "0", "100.00", "0"];
-    statementRows = [...conv("CN-TESTAMB1"), ...conv("CN-TESTAMB2"), buyRow("OR-TESTAMB1"), buyRow("OR-TESTAMB2"), ...LATER];
-    const { revaluation } = tools();
-    const dry = await revaluation.run({ mode: "opening", as_of: "2026-02-10", dry_run: true });
-    expect(dry.payload.status).toBe("would_store_opening");
-    expect(dry.payload.note).toContain("(usd_pool_pairing_ambiguous)");
   });
 });

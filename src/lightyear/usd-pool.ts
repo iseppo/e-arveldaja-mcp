@@ -1,4 +1,4 @@
-import { compareOrder, eventOrder, type PoolOrder } from "./pool-order.js";
+import { compareOrder, eventOrder, statementDayOf, type PoolOrder } from "./pool-order.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { tmpdir } from "node:os";
@@ -11,7 +11,6 @@ import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal } from "../types/api.js";
 import { checkJournalDetail, listedJournalConflicts, type JournalCheck, type JournalExpectation, type PoolPosting } from "./journal-evidence.js";
 import {
-  checkMixedSeconds,
   checkStatementCompleteness,
   checkSweeps,
   poolSourceDigest,
@@ -65,6 +64,8 @@ export interface UsdPoolCheckpoint {
   rate_date: string;
   /** Opening checkpoints only: stored through a reviewed plan (owner approval). */
   approved?: true;
+  /** An opening that keeps the EUR value the earlier records gave this USD, instead of the ECB value of the day. */
+  basis?: "carried";
   /** Canonical postings of the revaluation journal ([] for an opening or a journal-free checkpoint). */
   postings?: PoolPosting[];
   /** Approved effective date of the revaluation journal; readback, recovery and validation require it. */
@@ -98,7 +99,7 @@ export interface UsdPoolEvent {
   checkpoint?: UsdPoolCheckpoint;
   /** Canonical postings of the approved command ([] for a journal-free event). Required (r2: no legacy records). */
   postings?: PoolPosting[];
-  /** Journal-free conversion_out only: the proof captured at approval (plan §2, r1 #5). */
+  /** Journal-free conversions only: the proof captured at approval (plan §2, r1 #5). */
   source_evidence?: ConversionEvidence;
   evidence_digest?: string;
   /** Approved effective date of the journal (YYYY-MM-DD); readback, recovery and validation require it. */
@@ -127,7 +128,9 @@ export interface ConversionEvidence {
   date_string: string;
   /** Both legs, sorted by currency. */
   legs: ConversionLegEvidence[];
+  /** Replayed state before a conversion out of the pool. Zero for one into it, which does not depend on the state. */
   state_before: { usd_cents: number; eur_cents: number };
+  /** EUR leaving the pool; negative for a conversion into it. */
   relief_eur_cents: number;
   fee_eur_cents: 0;
   fx_eur_cents: 0;
@@ -167,9 +170,8 @@ export type UsdPoolReviewCode =
   | "usd_pool_fund_price_not_stable"
   | "usd_pool_opening_replay_unproven"
   | "usd_pool_opening_exists"
+  | "usd_pool_opening_day"
   | "usd_pool_before_opening"
-  | "usd_pool_pairing_ambiguous"
-  | "usd_pool_ambiguous_order"
   | "usd_pool_row_unplaceable"
   | "usd_pool_source_changed"
   | "usd_pool_source_unbound";
@@ -185,21 +187,20 @@ export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
   usd_pool_uncertain_outcome: "An earlier pool booking has an uncertain outcome (intent without commit). Check the journal and preview again using the original account and statement.",
   usd_pool_event_mismatch: "The recorded USD pool journal is missing or no longer matches the approved entry.",
   usd_pool_event_unregistered: "A journal logged in the USD pool is still an unregistered draft; confirm it before revaluing.",
-  usd_pool_prerequisite_unbooked: "A USD pool event on the statement (a retained USD distribution, a USD sale kept in USD, a buy paid from USD at Lightyear or a USD→EUR conversion) is not logged in the USD pool yet. If it is not booked at all, book it with these tools first. If the detail says it was booked outside the pool log (by hand), it can no longer be logged, and this and every later pool booking is refused: to unblock, keep that hand booking and then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
-  usd_pool_unsupported_event: "The statement holds a USD movement this tool does not book into the pool (a EUR→USD conversion with no trade, a USD deposit, withdrawal or fee, or a distribution whose conversion is reserved by a trade); this and every later pool booking is refused — booking it by hand alone does not clear it. To unblock: book this movement by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
+  usd_pool_prerequisite_unbooked: "A USD pool event on the statement (a retained USD distribution, a USD sale, a USD purchase or a conversion between EUR and USD) is not logged in the USD pool yet. If it is not booked at all, book it with these tools first. If the detail says it was booked outside the pool log (by hand), it can no longer be logged, and this and every later pool booking is refused: to unblock, keep that hand booking and then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
+  usd_pool_unsupported_event: "The statement holds a USD movement without a EUR amount to book (a USD deposit, withdrawal or fee, or a conversion that is not between EUR and USD with both of its rows); it and every later USD booking are held. To unblock: book this movement by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
   usd_pool_sweep_booked: "A cash-fund sweep row was booked as a journal that moves the broker account; the pool cannot be replayed, and this and every later pool booking is refused. Delete or correct that journal if it is wrong; otherwise then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
   usd_pool_insufficient: "The USD pool holds less USD than this buy or conversion takes from it.",
   usd_pool_prerequisite_failed: "An earlier USD pool command in this plan is not bookable, so later pool commands are not booked either.",
   usd_pool_validation_unavailable: "The USD pool journals could not be read completely; nothing is accepted.",
   usd_pool_checkpoint_after_date: "The USD pool already has a checkpoint after this date; revaluation is never back-dated.",
-  usd_pool_statement_gap: "The statement does not cover the whole interval since the last USD pool checkpoint.",
+  usd_pool_statement_gap: "The reading does not cover every day since the last USD pool checkpoint. Use one that starts by the day after it. Or first value the USD at the end of the day before this one starts (book_lightyear_fx_revaluation), with a statement that covers that time.",
   usd_pool_quantity_mismatch: "The replayed USD pool quantity differs from the holding Lightyear shows for this date; nothing is booked.",
   usd_pool_fund_price_not_stable: "An ICSUSSDP row is not priced at exactly 1.00, so its units cannot be valued as USD cash.",
   usd_pool_opening_replay_unproven: "Replaying the statement drives USD cash or ICSUSSDP units negative, so it does not start from an empty USD position.",
-  usd_pool_opening_exists: "The USD pool already has an opening, and it is not blocked by a statement row it cannot book before the end of this day (or it holds a record dated after this day), so the opening cannot be replaced. A new opening is accepted only past such a blocking row (an unsupported or ambiguously paired row, an ambiguous second, a row without an exact fingerprint, or a USD sale kept in USD without its capital-gains row — pass capital_gains_file to prove that one) and after every record the pool holds.",
-  usd_pool_before_opening: "This USD pool row is dated on or before the USD pool's approved opening, which already holds its effect; a new journal for it now would leave books and pool apart. Nothing is booked — book such rows before storing the opening, or correct them by hand.",
-  usd_pool_pairing_ambiguous: "Same-day USD trades and conversions of the same amount cannot be paired one to one without guessing; none of them is booked, and this and every later pool booking is refused — booking them by hand alone does not clear it. To unblock: book each of them by hand (create_journal, document_number LY: followed by its reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
-  usd_pool_ambiguous_order: "One statement second holds both USD arriving in the pool and USD leaving it; the statement's 1-second resolution does not prove their order, so this and every later pool booking is refused. To unblock: book these movements by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after that second's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
+  usd_pool_opening_exists: "The USD pool already has an opening, and it is not blocked by a statement row it cannot book before the end of this day (or it holds a record dated after this day), so the opening cannot be replaced. A new opening is accepted only past such a blocking row (an unsupported row, a row without an exact fingerprint, or a USD sale without its capital-gains row — pass capital_gains_file to prove that one) and after every record the pool holds.",
+  usd_pool_opening_day: "The USD pool has to start again on another day than as_of.",
+  usd_pool_before_opening: "This USD movement is dated on or before the day the USD pool starts, so the starting balance already holds its USD. It is not booked here. If the books do not hold it yet, book it by hand (create_journal, document_number LY: followed by its reference).",
   usd_pool_source_changed: "The statement now shows a USD pool row already logged in the USD pool with another time, role or USD amount than when it was logged; this and every later pool booking is refused until the difference is reviewed.",
   usd_pool_source_unbound: "The statement rows of this USD pool row cannot be fingerprinted exactly (an amount is not a whole number of cents), so a later statement could not be checked against it; it is not booked, and this and every later pool booking is refused — booking it by hand alone does not clear it. To unblock: book this movement by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand). If that opening reports usd_pool_opening_replay_unproven because the same amount is finer than a cent, the statement cannot be replayed: ask Lightyear for a corrected statement.",
   usd_pool_row_unplaceable: "A USD row of the statement has no valid date and time, so its place in the USD pool's history is unknown; no pool booking or revaluation is made from this statement.",
@@ -414,14 +415,14 @@ export async function withUsdPoolLock<T>(key: PoolKey, store: UsdPoolStore, fn: 
 
 function orderOf(record: UsdPoolRecord): PoolOrder {
   return record.record === "checkpoint"
-    ? { ts: record.ts, rank: 1, ref: `${record.kind}:${record.as_of}` }
-    : { ts: record.ts, rank: 0, ref: record.ref };
+    ? { ts: record.ts, rank: 2, ref: `${record.kind}:${record.as_of}` }
+    : eventOrder(record.ref, record.ts, record.usd_cents);
 }
 
 /**
  * The append-only history frontier: the latest committed STATE-DEPENDENT record
- * (buy relief, conversion out or checkpoint). A distribution_in or sell_in is
- * state-independent (ECB × USD) and does not advance it.
+ * (buy relief, conversion out or checkpoint). USD arriving has a EUR value of its
+ * own and does not advance it.
  */
 export function poolFrontier(records: readonly UsdPoolRecord[]): { order: PoolOrder; record: UsdPoolRecord } | null {
   let best: { order: PoolOrder; record: UsdPoolRecord } | null = null;
@@ -537,7 +538,7 @@ export function conversionLegsFromRows(
 }
 
 /**
- * The journal-free conversion_out evidence contract (plan §2, conditions 1–6),
+ * The journal-free conversion evidence contract (plan §2, conditions 1–6),
  * checked against the replayed state before the event. `statementCovers` says
  * whether this run's statement covers the event's day (condition 4).
  */
@@ -547,21 +548,23 @@ function journalFreeEventProven(
   statement: { rows: readonly PoolStatementRow[]; covers: (ts: number) => boolean },
   liveNumbers: ReadonlySet<string | null | undefined>,
 ): boolean {
-  const evidence = event.source_evidence;
-  if (event.kind !== "conversion_out" || !evidence || typeof event.evidence_digest !== "string") return false;
+  const evidence = event.source_evidence, out = event.kind === "conversion_out";
+  if ((!out && event.kind !== "conversion_in") || !evidence || typeof event.evidence_digest !== "string") return false;
   // 1. digest
   if (conversionEvidenceDigest(evidence) !== event.evidence_digest) return false;
-  // 2. leg arithmetic; the USD leg leaves without a fee and the EUR net is the relief
+  // 2. leg arithmetic: no fee, and the EUR leg is exactly what the pool gives or gets
   const eurLeg = evidence.legs.find(leg => leg.ccy === "EUR");
   const usdLeg = evidence.legs.find(leg => leg.ccy === "USD");
   if (evidence.legs.length !== 2 || !eurLeg || !usdLeg) return false;
-  if (!evidence.legs.every(leg => Math.abs(leg.gross_cents) - leg.fee_cents === Math.abs(leg.net_cents))) return false;
-  if (usdLeg.fee_cents !== 0 || usdLeg.gross_cents >= 0 || eurLeg.fee_cents !== 0 || eurLeg.net_cents !== evidence.relief_eur_cents) return false;
-  if (evidence.fee_eur_cents !== 0 || evidence.fx_eur_cents !== 0) return false;
+  if (!evidence.legs.every(leg => leg.fee_cents === 0 && leg.gross_cents === leg.net_cents)) return false;
+  if (out ? usdLeg.net_cents >= 0 : usdLeg.net_cents <= 0) return false;
+  if (eurLeg.net_cents !== evidence.relief_eur_cents || evidence.fee_eur_cents !== 0 || evidence.fx_eur_cents !== 0) return false;
   // 3. state before = the replay, and its relief recomputes
-  if (evidence.state_before.usd_cents !== replayed.usd_cents || evidence.state_before.eur_cents !== replayed.eur_cents) return false;
-  const relief = relieveCents(evidence.state_before, -usdLeg.gross_cents);
-  if (!relief.ok || relief.value !== evidence.relief_eur_cents) return false;
+  if (out) {
+    if (evidence.state_before.usd_cents !== replayed.usd_cents || evidence.state_before.eur_cents !== replayed.eur_cents) return false;
+    const relief = relieveCents(evidence.state_before, -usdLeg.net_cents);
+    if (!relief.ok || relief.value !== evidence.relief_eur_cents) return false;
+  } else if (evidence.relief_eur_cents >= 0) return false;
   // 4. the statement, when it covers the day, still shows the same legs
   if (statement.covers(evidence.ts)) {
     const legs = conversionLegsFromRows(statement.rows, evidence.ref);
@@ -571,7 +574,7 @@ function journalFreeEventProven(
   if (liveNumbers.has(`LY:${evidence.ref}`)) return false;
   // 6. the event applies exactly the deltas the evidence implies
   return event.ref === evidence.ref && event.ts === evidence.ts && event.document_number === `LY:${evidence.ref}`
-    && event.usd_cents === usdLeg.gross_cents && event.eur_cents === -evidence.relief_eur_cents
+    && event.usd_cents === usdLeg.net_cents && event.eur_cents === -evidence.relief_eur_cents
     && event.journal_broker_net_cents === 0 && event.journal_id === null
     && Array.isArray(event.postings) && event.postings.length === 0;
 }
@@ -935,7 +938,7 @@ export interface ValidateUsdPoolParams {
    * (from the file name) says which days it covers; without it, the span of its rows.
    */
   statement: { events: readonly StatementPoolEvent[]; rows: readonly PoolStatementRow[]; period?: { from: string; to: string } | null };
-  /** Refs this plan itself books (not yet committed). */
+  /** Refs this plan books, or holds together with everything after them. */
   plannedRefs?: ReadonlySet<string>;
   requireRegistered: boolean;
 }
@@ -950,11 +953,6 @@ function checkpointDigestFields(c: UsdPoolCheckpoint) {
 
 function eventDigestFields(e: UsdPoolEvent) {
   return [e.kind, e.ref, e.ts, e.usd_cents, e.eur_cents, e.journal_id, e.document_number, e.journal_broker_net_cents, e.postings ?? null, e.evidence_digest ?? null, e.source_digest ?? null, e.effective_date ?? null];
-}
-
-/** Statement day of a pool timestamp (statement clock read as UTC). */
-function statementDayOf(ts: number): string {
-  return new Date(ts * 1000).toISOString().slice(0, 10);
 }
 
 function statementCoverage(statement: ValidateUsdPoolParams["statement"]): (ts: number) => boolean {
@@ -983,7 +981,7 @@ function checkpointValueRecomputes(checkpoint: UsdPoolCheckpoint): boolean {
  * 2. events after the latest checkpoint: live, same number and broker net
  *    (usd_pool_event_mismatch), registered when required;
  * 3. completeness against the statement (pool-statement.ts: unplaceable rows,
- *    ambiguous pairing, mixed seconds, unsupported rows, sweeps at 1.00 and
+ *    unsupported rows, sweeps at 1.00 and
  *    unbooked, every pool-logged role committed or planned).
  * Call inside {@link withUsdPoolLock} after {@link recoverUsdPoolIntents}.
  */
@@ -1019,7 +1017,7 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
   }
   const reader = new JournalReader(api, liveJournals);
 
-  if (!checkpointValueRecomputes(opening) || !Array.isArray(opening.postings) || opening.postings.length !== 0) {
+  if ((opening.basis !== "carried" && !checkpointValueRecomputes(opening)) || !Array.isArray(opening.postings) || opening.postings.length !== 0) {
     return { ok: false, code: "usd_pool_chain_broken", detail: `opening:${opening.as_of}` };
   }
   const liveNumbers = new Set(liveJournals.filter(j => j.is_deleted !== true).map(j => j.document_number));
@@ -1043,7 +1041,7 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
       if (record.record === "event" && record.mixed_title && record.effective_date && record.effective_date > latestMonthlyDate) {
         latestMonthlyDate = record.effective_date;
       }
-      if (latestMonthlyDate && until.rank === 1 && latestMonthlyDate > statementDayOf(until.ts)) {
+      if (latestMonthlyDate && until.rank === 2 && latestMonthlyDate > statementDayOf(until.ts)) {
         return { ok: false, code: "usd_pool_month_not_effective", detail: latestMonthlyDate };
       }
       if (record.record === "checkpoint" && latestMonthlyDate > record.as_of) {
@@ -1055,7 +1053,7 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
           return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number };
         }
         if (record.journal_id === null || record.source_evidence !== undefined) {
-          // A journal-free conversion_out stands only on its evidence; evidence never rides on a journal-backed event.
+          // A journal-free conversion stands only on its evidence; evidence never rides on a journal-backed event.
           if (!journalFreeEventProven(record, { usd_cents: usd, eur_cents: eur }, { rows: params.statement.rows, covers }, liveNumbers)) {
             return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number };
           }
@@ -1103,7 +1101,7 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
 
   // Every logged event the statement covers still shows its time, role and USD amounts (review 2026-11-01 #2).
   for (const event of view.events) {
-    if (!covers(event.ts)) continue;
+    if (compareOrder(orderOf(event), openingOrder) <= 0 || !covers(event.ts)) continue;
     const own = params.statement.events.filter(row => row.ref === event.ref);
     if (own.length === 0 || own.some(row => row.ts !== event.ts || row.role !== event.kind)
       || (event.kind !== "revaluation" && poolSourceDigest(params.statement.rows, event.ref) !== event.source_digest)) {
@@ -1119,8 +1117,6 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
     interval, committedRefs: new Set(view.events.map(e => e.ref)), plannedRefs: params.plannedRefs ?? new Set(), bookedRefs,
   });
   if (!complete.ok) return complete;
-  const mixed = checkMixedSeconds(events, openingOrder);
-  if (mixed !== null && compareOrder(eventOrder("", mixed), until) < 0) return { ok: false, code: "usd_pool_ambiguous_order", detail: String(mixed) };
   const sweeps = checkSweeps(events, rows, interval);
   if (!sweeps.ok) return sweeps;
 
@@ -1146,14 +1142,14 @@ export function poolStateBefore(snapshot: UsdPoolSnapshot, order: PoolOrder): { 
 
 /** Pool state after every validated record (the snapshot's end). */
 export function poolStateAtEnd(snapshot: UsdPoolSnapshot): { usd_cents: number; eur_cents: number } {
-  return poolStateBefore(snapshot, { ts: Number.MAX_SAFE_INTEGER, rank: 1, ref: "￿" });
+  return poolStateBefore(snapshot, { ts: Number.MAX_SAFE_INTEGER, rank: 2, ref: "￿" });
 }
 
 // ---- provisional projection -------------------------------------------------------
 
 /**
- * One pool command of a plan: an inflow adds a fixed EUR value (sell_in,
- * distribution_in at ECB), an outflow relieves at average carrying value
+ * One pool command of a plan: an inflow adds a fixed EUR value (a sale or income
+ * at ECB, a conversion at its EUR amount), an outflow relieves at average carrying value
  * (buy_relief, conversion_out).
  */
 export interface PoolCommand {
@@ -1168,35 +1164,36 @@ export interface PoolCommand {
 
 export type ProjectedPoolCommand =
   | { ref: string; ok: true; eur_delta_cents: number; relief_eur_cents: number | null; state_before: { usd_cents: number; eur_cents: number } }
-  | { ref: string; ok: false; code: string };
+  /** `first`: the held row that this one waits for. */
+  | { ref: string; ok: false; code: string; first?: string };
 
 /**
- * Walk the plan's pool commands in (ts, ref) order; each one starts from the
+ * Walk the plan's pool commands in the pool's order ({@link compareOrder}); each one starts from the
  * provisional state the previous one left (committed events before it plus
  * this plan's earlier commands). The first failing command stops every later
  * one (usd_pool_prerequisite_failed); a command blocked on its own keeps its code.
  */
 export function projectPool(snapshot: UsdPoolSnapshot, commands: readonly PoolCommand[]): ProjectedPoolCommand[] {
-  const ordered = [...commands].sort((a, b) => compareOrder(eventOrder(a.ref, a.ts), eventOrder(b.ref, b.ts)));
+  const ordered = [...commands].sort((a, b) => compareOrder(eventOrder(a.ref, a.ts, a.usd_delta_cents), eventOrder(b.ref, b.ts, b.usd_delta_cents)));
   const out: ProjectedPoolCommand[] = [];
   let plannedUsd = 0;
   let plannedEur = 0;
-  let failed = false;
+  let failed: string | undefined;
   for (const command of ordered) {
     if (command.blocked !== undefined) {
-      failed = true;
+      failed ??= command.ref;
       out.push({ ref: command.ref, ok: false, code: command.blocked });
       continue;
     }
-    if (failed) { out.push({ ref: command.ref, ok: false, code: "usd_pool_prerequisite_failed" }); continue; }
-    const committed = poolStateBefore(snapshot, eventOrder(command.ref, command.ts));
+    if (failed !== undefined) { out.push({ ref: command.ref, ok: false, code: "usd_pool_prerequisite_failed", first: failed }); continue; }
+    const committed = poolStateBefore(snapshot, eventOrder(command.ref, command.ts, command.usd_delta_cents));
     const state = { usd_cents: committed.usd_cents + plannedUsd, eur_cents: committed.eur_cents + plannedEur };
     let eurDelta: number;
     let relief: number | null = null;
     if (command.eur === "relief") {
       const relieved = relieveCents(state, -command.usd_delta_cents);
       if (!relieved.ok) {
-        failed = true;
+        failed = command.ref;
         out.push({ ref: command.ref, ok: false, code: relieved.code });
         continue;
       }
@@ -1204,7 +1201,7 @@ export function projectPool(snapshot: UsdPoolSnapshot, commands: readonly PoolCo
       eurDelta = -relief;
     } else {
       if (!Number.isSafeInteger(command.usd_delta_cents) || command.usd_delta_cents <= 0 || !Number.isSafeInteger(command.eur.fixed)) {
-        failed = true;
+        failed = command.ref;
         out.push({ ref: command.ref, ok: false, code: "trade_amount_conflict" });
         continue;
       }

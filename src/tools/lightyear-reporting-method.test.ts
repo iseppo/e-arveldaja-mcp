@@ -38,26 +38,29 @@ describe("Lightyear explicit purchase fee policy", () => {
     const env = tool();
     const args = { monthly_register: true, reporting_method };
     const { dry, exec } = await env.book(args);
-    expect(dry.payload.created).toBe(4);
-    expect(exec.payload.created).toBe(4);
+    expect(dry.payload.created).toBe(6);
+    expect(exec.payload.created).toBe(6);
     const cost = reporting_method === micro;
     expect(exec.payload.fee_policy).toMatchObject({ trade_fee: cost ? "capitalized" : "expensed", fx_conversion_fee: "expensed" });
     const posting = (account: number, amount: number, type = "D") => ({ accounts_id: account, amount, type });
     const fee = (amount: number) => cost ? [] : [posting(8335, amount)];
-    const usd = [posting(1550, cost ? 80 : 79.2), ...fee(0.8)];
+    const usd = [posting(1550, cost ? 80 : 79.2), ...fee(0.8)], conversionFee = [posting(8335, 0.3), posting(1120, 0.3, "C")];
     const sorted = (rows: object[]) => [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     expect(env.created.map(j => sorted(j.postings!))).toEqual([
       [posting(1550, cost ? 100 : 99), ...fee(1), posting(1120, 100, "C")],
-      [...usd, posting(8335, 0.3), posting(1120, 80.3, "C")],
-      [...usd, posting(8500, 10), posting(1120, 90, "C")],
-      [...usd, posting(8335, 0.3), posting(8500, 2), posting(1120, 82.3, "C")],
+      conversionFee,
+      // 100 of 220 USD at 188, 100 of 120 at 102.55, then all 100 at 81.09.
+      [...usd, posting(8500, 5.45), posting(1120, 85.45, "C")],
+      [...usd, posting(8500, 5.46), posting(1120, 85.46, "C")],
+      conversionFee,
+      [...usd, posting(8500, 1.09), posting(1120, 81.09, "C")],
     ].map(sorted));
-    expect(tradeHistory.read()?.map(r => [r.reporting_method, r.journal_id])).toEqual([9001, 9002, 9003, 9004].map(id => [reporting_method, id]));
-    expect(env.store.records.filter(r => r.record === "event")).toMatchObject([
-      { reporting_method, usd_cents: -10000, eur_cents: -9000 }, { reporting_method, usd_cents: -2000, eur_cents: -1800 },
+    expect(tradeHistory.read()?.map(r => [r.reporting_method, r.journal_id])).toEqual([9001, 9003, 9004, 9006].map(id => [reporting_method, id]));
+    expect(env.store.records.flatMap(r => r.record === "event" ? [[r.usd_cents, r.eur_cents, r.kind === "buy_relief" ? r.reporting_method : null]] : [])).toEqual([
+      [10000, 8000, null], [-10000, -8545, reporting_method], [-10000, -8546, reporting_method], [8000, 6400, null], [-10000, -8109, reporting_method],
     ]);
     expect((await env.run(args)).payload.duplicates_skipped).toBe(4);
-    expect(env.create).toHaveBeenCalledTimes(4);
+    expect(env.create).toHaveBeenCalledTimes(6);
   });
 
   it.each(["EUR", "USD"])("retains %s purchase treatment after rename and blocks fallback and fee-exclusive sales", async currency => {

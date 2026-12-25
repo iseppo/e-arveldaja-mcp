@@ -26,7 +26,7 @@ export function mixedEventsMatch(records: readonly UsdPoolRecord[], history: rea
       if (!row.pool) continue;
       const event = events.get(row.reference);
       const ts = lightyearTimestampSeconds(row.date.split("-").reverse().join("/") + " " + row.time);
-      const kind = row.tradeType === "Buy" ? "buy_relief" : row.tradeType === "Sell" ? "sell_in" : "conversion_out";
+      const kind = row.tradeType === "Buy" ? "buy_relief" : row.tradeType === "Sell" ? "sell_in" : row.pool.usd_cents > 0 ? "conversion_in" : "conversion_out";
       if (!event || otherRefs.has(row.reference) || event.kind !== kind || event.ts !== ts ||
           !h.journal_id || event.journal_id !== h.journal_id || event.state !== "committed" ||
           event.pool_key.lightyear_account !== summary.lightyear_account || event.effective_date !== h.date ||

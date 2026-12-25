@@ -82,32 +82,32 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       const env = tradesTool({ pool: [poolOpening(20000, 18000, "1.1111111111")], fetch: rateFetch("1.25") });
       const { dry, exec } = await env.book();
       expect(resultFor(dry.payload, "OR-TESTORPH1")).toMatchObject({ status: "skipped" });
-      expect(reviewCode(dry.payload, "OR-TESTORPH1")).toBe("invalid_conversion_pair");
+      expect(resultFor(dry.payload, "OR-TESTORPH1")!.skip_reason).toMatch(/first held row is[^]*LY:CN-TESTORPH1/);
       expect(resultFor(dry.payload, "OR-TESTORPH1")!.pool).toBeUndefined();
       expect(exec.payload.created ?? 0).toBe(0);
       expect(env.create).not.toHaveBeenCalled();
       expect(poolEvents(env)).toEqual([]);
     });
 
-    it("a USD-only leg hours earlier the same day also holds the buy (no N:1 link, still no pool fallback)", async () => {
+    it("a USD-only leg hours earlier the same day also holds the buy ", async () => {
       statementRows = [usdLegIn("14/04/2026 08:00:00", "CN-TESTORPH2", "80.00", "72.00"), BUY];
       const env = tradesTool({ pool: [poolOpening(20000, 18000, "1.1111111111")], fetch: rateFetch("1.25") });
       const dry = await env.run({ dry_run: true });
       expect(resultFor(dry.payload, "OR-TESTORPH1")).toMatchObject({ status: "skipped" });
-      expect(reviewCode(dry.payload, "OR-TESTORPH1")).toBe("invalid_conversion_pair");
+      expect(resultFor(dry.payload, "OR-TESTORPH1")!.skip_reason).toMatch(/first held row is[^]*LY:CN-TESTORPH2/);
       expect(dry.payload.created ?? 0).toBe(0);
     });
 
-    it("control: with the USD leg restored the buy is a €90 1:1 investment and the pool is unchanged", async () => {
+    it("control: with the USD leg restored the buy is valued at ECB and leaves the pool", async () => {
       statementRows = [EUR_LEG, USD_LEG, BUY];
       const env = tradesTool({ pool: [poolOpening(20000, 18000, "1.1111111111")], fetch: rateFetch("1.25") });
       await env.book();
-      expect(journal(env, "OR-TESTORPH1")).toEqual([{ accounts_id: 1550, type: "D", amount: 90 }, { accounts_id: 1120, type: "C", amount: 90 }]);
-      expect(poolEvents(env)).toEqual([]);
+      expect(journal(env, "OR-TESTORPH1")).toEqual([{ accounts_id: 1550, type: "D", amount: 80 }, { accounts_id: 8500, type: "D", amount: 10 }, { accounts_id: 1120, type: "C", amount: 90 }]);
+      expect(poolEvents(env)).toMatchObject([{ kind: "conversion_in", usd_cents: 10000, eur_cents: 9000 }, { kind: "buy_relief", usd_cents: -10000, eur_cents: -9000 }]);
     });
   });
 
-  describe("#2 an intrinsic conversion error is a projection barrier; only usd_pool_funded is valued", () => {
+  describe("#2 an intrinsic conversion error is a projection barrier; it is never valued", () => {
     const BUY = buy("15/04/2026 10:00:10", "OR-TESTNERR1", "100.00");
     const LATER = buy("20/04/2026 10:00:00", "OR-TESTNERR2", "10.00");
 
@@ -116,14 +116,14 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       const env = tradesTool({ pool: [poolOpening(10000, 9000, "1.1111111111")], fetch: rateFetch("1.25") });
       const { dry, exec } = await env.book();
       expect(resultFor(dry.payload, "OR-TESTNERR1")).toMatchObject({ status: "skipped" });
-      expect(reviewCode(dry.payload, "OR-TESTNERR1")).toBe("invalid_conversion_pair");
+      expect(resultFor(dry.payload, "OR-TESTNERR1")!.skip_reason).toMatch(/first held row is[^]*LY:CN-TESTNERR1/);
       expect(resultFor(dry.payload, "OR-TESTNERR2")).toMatchObject({ status: "skipped" });
       expect(exec.payload.created ?? 0).toBe(0);
       expect(env.create).not.toHaveBeenCalled();
       expect(poolEvents(env)).toEqual([]);
     });
 
-    it("same numbers with both legs but fees on both (an N:1 conversion that cannot be valued): held, the later pool buy stops", async () => {
+    it("same numbers with both legs but fees on both (a conversion that cannot be valued): held, the later pool buy stops", async () => {
       statementRows = [
         ["15/04/2026 10:00:00", "CN-TESTNERR1", "", "", "Conversion", "0", "EUR", "0", "-64.00", "1.25", "0.50", "-64.50", "0"],
         ["15/04/2026 10:00:00", "CN-TESTNERR1", "", "", "Conversion", "0", "USD", "0", "80.00", "0.8", "0.10", "79.90", "0"],
@@ -132,7 +132,7 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       const env = tradesTool({ pool: [poolOpening(10000, 9000, "1.1111111111")], fetch: rateFetch("1.25") });
       const { dry, exec } = await env.book();
       expect(resultFor(dry.payload, "OR-TESTNERR1")).toMatchObject({ status: "skipped" });
-      expect(reviewCode(dry.payload, "OR-TESTNERR1")).toMatch(/^(conversion_(fee|amount)_conflict|invalid_conversion_pair)$/);
+      expect(reviewCode(dry.payload, "OR-TESTNERR1")).toBe("usd_pool_prerequisite_failed");
       expect(reviewCode(dry.payload, "OR-TESTNERR2")).toBe("usd_pool_prerequisite_failed");
       expect(exec.payload.created ?? 0).toBe(0);
       expect(poolEvents(env)).toEqual([]);

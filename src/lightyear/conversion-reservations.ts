@@ -1,4 +1,4 @@
-import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { isStrictDate } from "../strict-date.js";
 import {
   agreesToCent,
@@ -59,8 +59,7 @@ interface ConversionCandidateIndex {
   evidenceByReference: Map<string, AccountStatementRow[]>;
 }
 
-/** The cent by which a conversion and the income it exchanged may differ. */
-export function hasExactCandidateResidual(left: number, right: number): boolean {
+function hasExactCandidateResidual(left: number, right: number): boolean {
   if (!Number.isFinite(left) || !Number.isFinite(right)) return false;
   const residual = Math.abs(Math.abs(left) - Math.abs(right));
   return Number.isFinite(residual) && residual <= strictCandidateResidualTolerance(left, right);
@@ -342,7 +341,6 @@ function addReferenceToBucket(
   index.buckets.set(key, references);
 }
 
-/** Conversions that can still be used. One the books gave to a movement (`used_by`) or that is held (`held_by`) is never a candidate. */
 export function buildConversionCandidateIndex(
   rows: AccountStatementRow[],
   excludedReferences: ReadonlySet<string> = new Set(),
@@ -352,7 +350,7 @@ export function buildConversionCandidateIndex(
     evidenceByReference: new Map(),
   };
   for (const row of rows) {
-    if (row.type !== "Conversion" || row.used_by !== undefined || row.held_by !== undefined || excludedReferences.has(row.reference)) continue;
+    if (row.type !== "Conversion" || excludedReferences.has(row.reference)) continue;
     const day = statementDay(row.date);
     const currency = normalizedCurrency(row.ccy);
     const amount = Math.abs(row.gross_amount);
@@ -383,32 +381,17 @@ function referenceHasExactCandidateEvidence(
   });
 }
 
-/** When the last leg of a conversion was made. Null when a leg has no readable time: that proves nothing. */
-export function conversionTime(conversion: readonly AccountStatementRow[]): number | null {
-  const times = conversion.map(row => lightyearTimestampSeconds(row.date));
-  return times.length && times.every(time => time !== null) ? Math.max(...times) : null;
-}
-
-/**
- * One order for every check: money is exchanged at or before the purchase it pays for, and a sale or income arrives
- * at or before the conversion of its proceeds. A time that cannot be read proves nothing.
- */
-export function conversionInOrder(type: AccountStatementRow["type"], at: number | null, exchanged: number | null): boolean {
-  return at === null || exchanged === null || (type === "Buy" ? exchanged <= at : exchanged >= at);
-}
-
 export function probeCappedReferences(
   index: ConversionCandidateIndex,
   day: string,
   currency: string,
   amount: number,
-  possible: (reference: string) => boolean = () => true,
 ): CappedReferenceMatch {
   let first: string | null = null;
   for (const key of candidateProbeKeys(day, currency, amount)) {
     for (const reference of index.buckets.get(key) ?? []) {
       if (!referenceHasExactCandidateEvidence(index, reference, day, currency, amount)) continue;
-      if (reference === first || !possible(reference)) continue;
+      if (reference === first) continue;
       if (first === null) {
         first = reference;
         continue;
@@ -446,11 +429,8 @@ export function countCappedDistributionOwners(
   candidateRows: readonly AccountStatementRow[],
   distributionIndex: DistributionCandidateIndex,
   sourceRowsByIndex: ReadonlyMap<number, AccountStatementRow>,
-  /** Income that is booked with another conversion or without one, or held. */
-  settled: ReadonlySet<string> = new Set(),
 ): 0 | 1 | 2 {
   let first: LightyearDistribution | null = null;
-  const converted = conversionTime(candidateRows);
   for (const row of candidateRows) {
     const day = statementDay(row.date);
     const currency = normalizedCurrency(row.ccy);
@@ -466,8 +446,6 @@ export function countCappedDistributionOwners(
           !hasExactCandidateResidual(distribution.net_amount, amount)
         ) continue;
         if (distribution === first) continue;
-        if (settled.has(source.reference)) continue;
-        if (!conversionInOrder(source.type, lightyearTimestampSeconds(source.date), converted)) continue;
         if (first === null) {
           first = distribution;
           continue;
@@ -487,18 +465,8 @@ export function collectTradeReservedConversionRefs(
   const reserved = new Set<string>();
   const processedStrictProbes = new Set<string>();
   const processedLegacyProbes = new Set<string>();
-  // Equal amounts of one day share a probe, so the earliest sale and the latest purchase decide which conversions are in order.
-  const times = new Map<string, { Sell: number; Buy: number }>();
-  const amountKey = (trade: AccountStatementRow) => `${rawStatementDatePrefix(trade.date)}|${normalizedCurrency(trade.ccy)}|${tradeConversionAmountCcy(trade)}`;
   for (const trade of rows) {
-    if ((trade.type !== "Buy" && trade.type !== "Sell") || trade.kept_usd) continue;
-    const key = amountKey(trade), known = times.get(key) ?? { Sell: Infinity, Buy: -Infinity }, at = lightyearTimestampSeconds(trade.date);
-    if (trade.type === "Sell") known.Sell = Math.min(known.Sell, at ?? -Infinity);
-    else known.Buy = Math.max(known.Buy, at ?? Infinity);
-    times.set(key, known);
-  }
-  for (const trade of rows) {
-    if ((trade.type !== "Buy" && trade.type !== "Sell") || trade.kept_usd) continue;
+    if (trade.type !== "Buy" && trade.type !== "Sell") continue;
     const day = statementDay(trade.date);
     // The conversion is built around the cash that moves in the trade currency:
     // the gross for a buy and the net for a sell, since the fee sits inside the
@@ -506,8 +474,6 @@ export function collectTradeReservedConversionRefs(
     // statement never contains.
     const conversionAmount = tradeConversionAmountCcy(trade);
     const currency = normalizedCurrency(trade.ccy);
-    const time = times.get(amountKey(trade))!;
-    const inOrder = (row: AccountStatementRow) => { const at = lightyearTimestampSeconds(row.date); return at === null || time.Sell <= at || time.Buy >= at; };
 
     if (day !== null && isFinitePositive(conversionAmount) && currency !== "EUR") {
       const wildcardCurrency = currency === "";
@@ -527,7 +493,7 @@ export function collectTradeReservedConversionRefs(
               rowCurrency !== "" &&
               rowCurrency !== "EUR" &&
               (wildcardCurrency || rowCurrency === currency) &&
-              hasExactCandidateResidual(row.gross_amount, conversionAmount) && inOrder(row);
+              hasExactCandidateResidual(row.gross_amount, conversionAmount);
           },
           reference => reserveAndPruneTradeReference(reference, reserved, indexes.strictH17, indexes.legacyH16),
           strictTradeReservationBounds(conversionAmount),
@@ -552,7 +518,7 @@ export function collectTradeReservedConversionRefs(
           LEGACY_CENT_MATCH_TOLERANCE,
           row => rawStatementDatePrefix(row.date) === datePrefix &&
             normalizedCurrency(row.ccy) === currency &&
-            agreesToCent(Math.abs(row.gross_amount), conversionAmount) && inOrder(row),
+            agreesToCent(Math.abs(row.gross_amount), conversionAmount),
           reference => reserveAndPruneTradeReference(reference, reserved, indexes.strictH17, indexes.legacyH16),
           undefined,
           () => incrementTradeReservationDiagnostic(diagnostics, "legacy_candidate_visits"),

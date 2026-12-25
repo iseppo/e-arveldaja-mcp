@@ -251,8 +251,8 @@ describe("Lightyear history across methods, periods and transaction types", () =
     expect(before.created).toHaveLength(1);
     after.ledger.set(9001, { ...before.ledger.get(9001)!, registered: true });
     load(distributionFirst ? first : dividend, ...legs);
-    const dry = await after.run(distributionFirst ? tradesArgs : {});
-    expect(dry.payload.plan_handle).toBeUndefined();
+    const { dry } = await after.book(distributionFirst ? tradesArgs : {});
+    expect(dry.payload.results?.filter(row => row.status !== "manual_review") ?? []).toEqual([]);
     expect(after.created).toHaveLength(0);
   });
 });

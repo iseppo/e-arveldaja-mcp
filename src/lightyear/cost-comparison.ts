@@ -5,16 +5,16 @@ import { resolveFrozenFxRange, type EcbRateDeps } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, lotsDigest, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
-import { conversionLegs, withDealtRates } from "./dealt-rates.js";
+import { withDealtRates } from "./dealt-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, resolveFxPair } from "./fx.js";
-import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
-import { checkMixedSeconds, type StatementPoolEvent } from "./pool-statement.js";
-import { simulateLightyearBookings, type RebuildAccounts, type SimulateBookingsParams } from "./rebuild.js";
-import { getStatementRowCashDelta, openingReplayRows } from "./statement-cash.js";
-import { classifyLightyearStatementPool } from "./statement-events.js";
-import { extractTrades, lightyearFundingTickers, tradeReservedConversionRefsWithFunding, type InvestmentTrade } from "./trade-extraction.js";
-import { relieveCents, replayUsdOpening } from "./usd-pool.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
+import { LOGGED_POOL_ROLES, type StatementPoolEvent } from "./pool-statement.js";
+import { simulateLightyearBookings, type RebuildAccounts } from "./rebuild.js";
+import { openingReplayRows } from "./statement-cash.js";
+import { statementPool } from "./statement-events.js";
+import { extractTrades, tradeReservedConversionRefs, type InvestmentTrade } from "./trade-extraction.js";
+import { extractPoolConversions } from "./trade-valuation.js";
+import { replayUsdOpening } from "./usd-pool.js";
 
 export const costComparisonSchema = z.object({
   to: costBasisSchema.shape.method.describe("The method considered instead of the current one."),
@@ -29,7 +29,6 @@ type Year = { from: string; to: string };
 type FinancialYear = Year & { source: string };
 
 const skip = KNOWN_CASH_EQUIVALENT_TICKERS;
-const fundingTickers = lightyearFundingTickers(skip);
 /** Any distinct numbers: the simulated postings are discarded. Only carrying amounts and results are read. */
 const accounts: RebuildAccounts = {
   investment_account: 1, broker_account: 2, gain_account: 3, loss_account: 4, trade_fee_account: 5, fx_account: 6,
@@ -93,65 +92,21 @@ function refuseUnexplainedSplit(rows: AccountStatementRow[], printed: ReadonlyMa
   }
 }
 
-/** Everything the simulated USD pool needs from outside the statement, or the earliest reason it cannot be valued. */
+/** The ECB rates and the closing balance of the kept USD, or the earliest reason it cannot be valued. */
 async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[], ecb: EcbRateDeps | undefined) {
-  const { events } = classifyLightyearStatementPool(rows, fundingTickers);
+  const { events } = statementPool(rows);
   const byIndex = new Map(rows.map(row => [row.row_index, row]));
   const day = (event: StatementPoolEvent) => parseLightyearDate(byIndex.get(event.row_index)!.date);
-  const cents = (row: AccountStatementRow) => moneyToSafeCents(getStatementRowCashDelta(row)!.amount) ?? Number.NaN;
-  const problems: Array<{ date: string; message: string }> = [];
-  /** The cent by which a trade and its own conversion may differ, as booking allows: it enters or leaves the kept USD with the trade. */
-  const fundingCents: PoolMovement[] = [];
-  for (const trade of trades) {
-    const what = `The statement alone does not give the EUR amount of the ${trade.type === "Buy" ? "purchase" : "sale"} on ${trade.date}. `;
-    if (trade.fx_review_reason && trade.fx_review_reason.code !== "usd_pool_funded") problems.push({ date: trade.date, message: what + trade.fx_review_reason.message });
-    else if (!trade.pool && normalizedCurrency(trade.ccy) !== "EUR") {
-      // The extractor pairs a purchase with the conversion's gross amount. Here the conversion must settle the trade, to the cent booking allows.
-      const order = byIndex.get(trade.row_index)!;
-      const conversion = rows.filter(row => trade.conversion_row_indexes.includes(row.row_index) && normalizedCurrency(row.ccy) !== "EUR");
-      const difference = cents(order) + conversion.reduce((sum, row) => sum + cents(row), 0);
-      if (!(Math.abs(difference) <= 1)) problems.push({ date: trade.date, message: what + "Its currency conversion after the fee does not equal the amount of the trade." });
-      else if (difference && normalizedCurrency(trade.ccy) === "USD") {
-        const eur = rows.find(row => trade.conversion_row_indexes.includes(row.row_index) && normalizedCurrency(row.ccy) === "EUR")!;
-        fundingCents.push({ ref: trade.reference, ts: lightyearTimestampSeconds(order.date)!, usd_cents: difference, eur_cents: Math.round(difference * Math.abs(cents(eur) / cents(conversion[0]!))) });
-      }
-    }
-  }
-  const conversionsIn: NonNullable<SimulateBookingsParams["conversionsIn"]> = [];
-  for (const event of events) {
-    const row = byIndex.get(event.row_index)!;
-    const legs = row.type === "Conversion" ? conversionLegs(rows.filter(other => other.reference === row.reference)) : undefined;
-    // The source leg converts what is left after its fee. A fee on the receiving leg is taken afterwards.
-    const dealt = (leg: AccountStatementRow) => Math.abs(leg.net_amount < 0 ? leg.net_amount : leg.gross_amount);
-    const rateFits = !!legs && resolveFxPair(dealt(legs.eur), dealt(legs.foreign), [legs.eur.fx_rate, legs.foreign.fx_rate].filter(rate => rate > 0)).ok;
-    const usd_cents = legs ? moneyToSafeCents(legs.foreign.net_amount) : null;
-    const eur_cents = legs ? moneyToSafeCents(-legs.eur.net_amount) : null;
-    if (event.role === "unsupported" && legs && rateFits && legs.foreign.fee === 0 && usd_cents !== null && usd_cents > 0 && eur_cents !== null && eur_cents > 0 && event.ts !== null) {
-      conversionsIn.push({ reference: row.reference, date: day(event), ts: event.ts, usd_cents, eur_cents });
-    } else if (event.role === "unsupported" || (event.role === "conversion_out" && !rateFits) || event.role === "pairing_ambiguous" || event.role === "unplaceable") {
-      problems.push({ date: day(event), message: `The USD movement on ${day(event)} (${row.type}) cannot be valued: ` + (event.role === "unsupported" || event.role === "conversion_out"
-        ? "the statement does not show its EUR amount reliably." : event.role === "unplaceable" ? "it has no valid date and time." : "it matches more than one trade or conversion.") });
-    }
-  }
-  const cash = openingReplayRows(rows);
-  const replay = (until: number) => replayUsdOpening(cash, until, skip);
-  const second = (ts: number) => events.filter(event => event.ts === ts);
-  const usdOut = (event: StatementPoolEvent) => event.role === "buy_relief" || event.role === "conversion_out" ? Math.abs(moneyToSafeCents(byIndex.get(event.row_index)!.gross_amount)!) : 0;
-  // One purchase in the same second as one conversion is in order only when the USD held before could not have paid it.
-  const mixed = checkMixedSeconds(events, checkpointOrder("opening", "1970-01-01"));
-  const unordered = [...(mixed === null ? [] : [mixed]), ...conversionsIn.map(conversion => conversion.ts).filter(ts => {
-    const together = second(ts).filter(event => event.role !== "pass_through" && event.role !== "sweep");
-    const out = together.reduce((sum, event) => sum + usdOut(event), 0);
-    const before = replay(ts - 1);
-    return out > 0 && !(together.length === 2 && before.ok && before.value.usd_cents < out);
-  })];
-  for (const ts of unordered) {
-    const date = day(second(ts)[0]!);
-    problems.push({ date, message: `USD both arrives and leaves in the same second on ${date}, and the statement does not show in which order.` });
-  }
+  const problems = [
+    ...trades.flatMap(trade => trade.fx_review_reason && trade.fx_review_reason.code !== "usd_pool_funded"
+      ? [{ date: trade.date, message: `The statement alone does not give the EUR amount of the ${trade.type === "Buy" ? "purchase" : "sale"} on ${trade.date}. ${trade.fx_review_reason.message}` }] : []),
+    ...extractPoolConversions(rows).flatMap(({ date, review_reason }) => review_reason ? [{ date, message: `The currency conversion on ${date} cannot be valued. ${review_reason.message}` }] : []),
+    ...events.flatMap(event => event.role === "unsupported" || event.role === "unplaceable"
+      ? [{ date: day(event), message: `The USD movement on ${day(event)} (${byIndex.get(event.row_index)!.type}) cannot be valued: ${event.role === "unsupported" ? "the statement does not show its EUR amount." : "it has no valid date and time."}` }] : []),
+  ];
   if (problems.length) throw new CostBasisError(problems.sort((a, b) => a.date.localeCompare(b.date))[0]!.message + REMEDY);
 
-  const closing = replay(Number.MAX_SAFE_INTEGER);
+  const closing = replayUsdOpening(openingReplayRows(rows), Number.MAX_SAFE_INTEGER, skip);
   if (!closing.ok) {
     throw new CostBasisError(closing.code === "usd_pool_fund_price_not_stable" ? "A USD cash fund row is not priced at exactly 1.00." + REMEDY
       : "The statement takes out more USD than it shows arriving, so it does not start with an empty USD balance. Use a statement from the first purchase.");
@@ -164,29 +119,11 @@ async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[
     const [key, outcome] = missing;
     throw new CostBasisError(`The ECB rate for ${key.slice(4)} is not available${!outcome.ok && outcome.code === "ecb_rate_not_final" ? " yet. Choose an earlier day or try again later." : ". Try again later."}`);
   }
-  const income = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, fundingTickers), { fxSource: "ecb", fxOutcomes: rates })
+  const income = extractDistributions(rows, tradeReservedConversionRefs(rows), { fxSource: "ecb", fxOutcomes: rates })
     .distributions.filter(row => row.currency === "USD");
   const unvalued = income.find(row => row.fx_review_reason);
   if (unvalued) throw new CostBasisError(`The USD income on ${unvalued.date} cannot be valued. ${unvalued.fx_review_reason!.message}` + REMEDY);
-  return { rates, conversionsIn, closingUsdCents: closing.value.usd_cents, fundingCents, used: Object.keys(rates).length > 0 || conversionsIn.length > 0 || fundingCents.length > 0 };
-}
-
-interface PoolMovement { ref: string; ts: number; usd_cents: number; eur_cents: number }
-
-/** The kept USD after the simulated movements and the funding cents, in order. USD leaves at the average carrying amount of its moment. */
-function keptUsd(events: readonly PoolMovement[], fundingCents: readonly PoolMovement[], exchange: number) {
-  const kept = { usd: 0, eur: 0, exchange };
-  const order = (movement: PoolMovement) => eventOrder(movement.ref, movement.ts);
-  for (const movement of [...events, ...fundingCents].sort((a, b) => compareOrder(order(a), order(b)))) {
-    const relief = movement.usd_cents < 0 ? relieveCents({ usd_cents: kept.usd, eur_cents: kept.eur }, -movement.usd_cents) : undefined;
-    if (relief && !relief.ok) throw new CostBasisError("The kept USD does not cover a payment to the cent." + REMEDY);
-    const eur = relief ? -relief.value : movement.eur_cents;
-    kept.usd += movement.usd_cents;
-    kept.eur += eur;
-    // The simulation knows only its own movements, so what the cents change is an exchange difference.
-    kept.exchange += fundingCents.includes(movement) ? eur : eur - movement.eur_cents;
-  }
-  return kept;
+  return { rates, closingUsdCents: closing.value.usd_cents, used: events.some(event => LOGGED_POOL_ROLES.has(event.role)) };
 }
 
 /** Integer cents per method, and new minus current. */
@@ -197,7 +134,7 @@ function compared(cents: Record<CostMethod, number>, to: CostMethod) {
 
 /** The booking engine over a whole history from an empty account. Undefined without securities trades. */
 async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: Options["reporting_method"], ecb: EcbRateDeps | undefined) {
-  const trades = extractTrades(rows, { fundingTickers }).trades.filter(t => !skip.has(t.ticker));
+  const trades = extractTrades(rows).trades.filter(t => !skip.has(t.ticker));
   if (!trades.length) return undefined;
   const first = [...trades].sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime))[0]!;
   if (first.type === "Sell") throw new CostBasisError(`The history starts with a sale (${first.date}), so earlier purchases are missing. Use a statement from the first purchase.`);
@@ -206,12 +143,12 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
   const run = async (method: CostMethod) => {
     const simulated = await simulateLightyearBookings({
       rows, gainsRows: null, lightyearAccount: "COMPARISON", opening: { as_of, usd_cents: 0, eur_cents: 0, rate: "1" },
-      accounts, period, frozen: pool.rates, conversionsIn: pool.conversionsIn, reporting_method,
+      accounts, period, frozen: pool.rates, reporting_method,
       cost_basis: { method, as_of, reconciliation_id: "COMPARISON", lots: [], complete_statement_confirmed: true, balances_and_fees_reconciled: true },
     });
     const exchange = simulated.journals.flatMap(journal => journal.postings).filter(posting => posting.accounts_id === accounts.fx_account)
       .reduce((sum, posting) => sum + (posting.type === "D" ? -posting.amount_cents : posting.amount_cents), 0);
-    return { ...simulated.trades, pool: keptUsd(simulated.events, pool.fundingCents, exchange) };
+    return { ...simulated.trades, pool: { usd: simulated.events.reduce((sum, event) => sum + event.usd_cents, 0), eur: simulated.events.reduce((sum, event) => sum + event.eur_cents, 0), exchange } };
   };
   return { pool, run };
 }

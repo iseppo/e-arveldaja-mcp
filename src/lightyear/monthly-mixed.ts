@@ -7,10 +7,10 @@ import { MAX_UNTRUSTED_TEXT_CHARS } from "../mcp-json.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { PlanRecord } from "../plan-store.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, tradeConversionAmountCcy } from "./fx.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents } from "./fx.js";
 import { canonicalPoolPostings, type PoolPosting } from "./journal-evidence.js";
 import { monthEnd, type MonthlySummary } from "./monthly-buys.js";
-import { extractTrades, lightyearFundingTickers, tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
+import { extractTrades, tradeReservedConversionRefs } from "./trade-extraction.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import type { LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { TradeCommand, TradesProjection } from "./trade-projection.js";
@@ -122,9 +122,8 @@ export function groupMonthlyMixed(
     return "Provide the matching original account statement for exactly one full calendar month.";
   }
   if (!projection.commands.length || projection.duplicates.length || projection.planned.some(r => r.kind !== "command")) return unsafe;
-  const fundingTickers = lightyearFundingTickers(KNOWN_CASH_EQUIVALENT_TICKERS);
-  const trades = extractTrades(rows, { fundingTickers }).trades;
-  const distributed = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, fundingTickers)).consumedConversionRefs;
+  const { trades } = extractTrades(rows);
+  const distributed = extractDistributions(rows, tradeReservedConversionRefs(rows)).consumedConversionRefs;
   const byRef = new Map<string, AccountStatementRow>();
   const conversions = new Map<string, AccountStatementRow[]>();
   const separate_csv_records: number[] = [];
@@ -153,11 +152,7 @@ export function groupMonthlyMixed(
     const legs = linked ? conversions.get(linked) : undefined;
     if (linked && (!legs || legs.length !== 2 || legs[0]!.date !== legs[1]!.date || !conversions.delete(linked))) return unsafe;
     const row = conversion ? legs?.find(r => r.ccy === "USD") : byRef.get(reference);
-    if (mcp && !poolEvent && row?.ccy === "USD") {
-      const usd = legs?.find(r => r.ccy === "USD");
-      if (!usd || !legs?.some(r => r.ccy === "EUR") ||
-          moneyToSafeCents(Math.abs(usd.gross_amount)) !== moneyToSafeCents(tradeConversionAmountCcy(row))) return unsafe;
-    }
+    if (!poolEvent && row?.ccy === "USD") return unsafe;
     if (!row || command.date !== parseLightyearDate(row.date) || row.type !== tradeType ||
         (!conversion && (!byRef.delete(reference) || command.reporting_method !== reporting_method)) ||
         command.postings.some(p => { const c = moneyToSafeCents(p.amount); return c === null || c / 100 !== p.amount; })) return unsafe;

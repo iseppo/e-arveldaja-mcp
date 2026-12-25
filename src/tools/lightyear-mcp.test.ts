@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { poolOpening, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { activityFailure, parseActivity } from "../lightyear/mcp-activity.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
@@ -28,7 +28,7 @@ const args = {
   lightyear_account:"TESTACCT1", reporting_method:"efs_micro_abridged_cost",
   monthly_mixed:{ ...sign, month:"2026-02" }, cost_basis:{ ...sign, method:"fifo", as_of:"2026-01-31", lots:[] },
 };
-const trades = () => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", args);
+const trades = (pool = [poolOpening(0, 0, "1.25", "2026-01-31")]) => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", args, { pool });
 describe("host supplied Lightyear activity", () => {
   it("holds unexplained order or conversion tax and pending prior orders", () => {
     const taxed = { ...conversion, details: { ...conversion.details, taxAmount: amount(1) } };
@@ -88,7 +88,7 @@ describe("host supplied Lightyear activity", () => {
     expect(tool.create).not.toHaveBeenCalled();
   });
 
-  it.each(["2026-02-28T02:00:00Z", "2026-02-28T14:00:00Z"])("pairs the only same-amount conversion before a purchase of the day, at %s, as the CSV does", async when => {
+  it.each(["2026-02-28T02:00:00Z", "2026-02-28T14:00:00Z"])("books a purchase with the conversion of its day before it, at %s", async when => {
     const mcp_activity = activity([fill("USD"), { ...conversion, time: when }], "USD");
     expect(parseActivity(mcp_activity)?.evidence.eligible_for_mixed_draft).toBe(true);
     expect((await trades().run({ mcp_activity })).payload.plan_handle).toBeDefined();
@@ -110,7 +110,7 @@ describe("host supplied Lightyear activity", () => {
     const {dry, exec} = await tool.book({mcp_activity});
     expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
     expect(exec.payload.mixed_summary,JSON.stringify(exec.payload)).toMatchObject({source:"lightyear_mcp",journal_id:9001});
-    expect(exec.payload.cost_basis?.closing_lots[0]?.carrying_cents).toBe(ccy === "EUR" ? 10100 : 8080);
+    expect(exec.payload.cost_basis?.closing_lots[0]?.carrying_cents).toBe(ccy === "EUR" ? 10100 : 8998);
     expect((await tool.run({mcp_activity})).payload.plan_handle).toBeUndefined();
     expect(tool.created).toHaveLength(1);
   });
@@ -149,9 +149,9 @@ describe("host supplied Lightyear activity", () => {
     const parser = setupPoolTool<{mcp_activity:NonNullable<ReturnType<typeof parseActivity>>["evidence"]}>("parse_lightyear_statement",{file_path:undefined});
     const result = await parser.run({mcp_activity});
     expect(result.payload.mcp_activity).toMatchObject({trade_count:1,eligible_for_mixed_draft:true});
-    const refused = await trades().run({mcp_activity});
+    const refused = await trades([]).run({mcp_activity});
     expect(refused.payload.plan_handle).toBeUndefined();
-    expect(JSON.stringify(refused.payload)).toContain("USD pool starting balance");
+    expect(JSON.stringify(refused.payload)).toContain("The owner confirms the USD held at Lightyear");
   });
 
   it("rejects missing pages, inconsistent money, unsupported movements, repeats and file mixing", async () => {

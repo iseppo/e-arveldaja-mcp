@@ -1,11 +1,9 @@
 import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
 import { classifyStatementPool, poolSourceDigest, type PoolStatementRow } from "./pool-statement.js";
 import type { PendingPoolEvent } from "./projection-types.js";
-import { extractTrades, tradeReservedConversionRefsWithFunding, type TradeExtractionResult } from "./trade-extraction.js";
-import { extractDistributions, type DistributionExtractionResult } from "./distribution-extraction.js";
 import { isMcpReference } from "./day-source.js";
 import type { StatementPoolEvent, UsdPoolRecord } from "./usd-pool.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
+import { normalizedCurrency } from "./fx.js";
 
 export function toPoolStatementRows(rows: readonly AccountStatementRow[]): PoolStatementRow[] {
   return rows.map((row): PoolStatementRow => ({
@@ -25,38 +23,10 @@ export function withPoolSource(event: PendingPoolEvent, rows: readonly PoolState
   return digest === null ? event : { ...event, source_digest: digest };
 }
 
-/**
- * Pool roles of the statement's USD rows (plan Q2, pool-statement.ts): one
- * role per USD row, from the trade extraction's order-independent pairing and
- * the distribution extraction. `rows` carries every USD row the pool checks see.
- */
-export function statementPoolEvents(
-  rows: readonly AccountStatementRow[],
-  trades: TradeExtractionResult,
-  distributions: DistributionExtractionResult,
-  fundingTickers: ReadonlySet<string>,
-  conversionsIn?: ReadonlySet<string>,
-): { events: StatementPoolEvent[]; rows: PoolStatementRow[] } {
-  const poolRows = toPoolStatementRows(rows);
-  const convertedDistributionRows = new Set(distributions.distributions
-    .filter(d => d.fx_provenance?.source === "statement_conversion").map(d => d.row_index));
-  const events = classifyStatementPool(poolRows, {
-    pairing: trades.poolPairing,
-    fundTickers: new Set([...fundingTickers, ...KNOWN_CASH_EQUIVALENT_TICKERS]),
-    distributionConversions: distributions.consumedConversionRefs,
-    retainedDistributionRows: distributions.unconvertedRowIndexes,
-    convertedDistributionRows,
-    conversionsIn,
-  });
-  // USD rows plus both legs of every conversion (journal-free evidence compares the EUR leg too).
-  return { events, rows: poolRows.filter(row => normalizedCurrency(row.ccy) === "USD" || row.type === "Conversion") };
-}
-
-/** Pool roles of a whole statement as the pool-dependent tools see them (trade + distribution extraction). */
-export function classifyLightyearStatementPool(rows: AccountStatementRow[], fundingTickers: ReadonlySet<string>): { events: StatementPoolEvent[]; rows: PoolStatementRow[]; trades: TradeExtractionResult } {
-  const trades = extractTrades(rows, { fundingTickers });
-  const distributions = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, fundingTickers));
-  return { ...statementPoolEvents(rows, trades, distributions, fundingTickers), trades };
+/** Pool roles of the statement's USD rows, and the rows that the pool checks see: USD rows and both legs of every conversion. */
+export function statementPool(rows: readonly AccountStatementRow[]): { events: StatementPoolEvent[]; rows: PoolStatementRow[] } {
+  const poolRows = toPoolStatementRows(rows).filter(row => normalizedCurrency(row.ccy) === "USD" || row.type === "Conversion");
+  return { events: classifyStatementPool(poolRows), rows: poolRows };
 }
 
 /**

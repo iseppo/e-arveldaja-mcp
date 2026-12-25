@@ -176,7 +176,7 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     expect(events.every(event => event.pool_key.lightyear_account === "TESTACCT1" && event.pool_key.broker_account === 1120)).toBe(true);
   });
 
-  it("only the unconverted dividend is valued by ECB and logged; the statement-converted one logs nothing", async () => {
+  it("values every USD dividend by ECB and logs it, also one that is exchanged later that day", async () => {
     loadStatement([
       ["02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "USD", "0", "-85.00", "0.9", "0", "-85.00", "0"],
       ["02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"],
@@ -186,9 +186,9 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     const env = setup();
     const dry = await env.run({ fx_source: "ecb", dry_run: true });
     const sources = dry.payload.results.map(row => provenanceOf(row).source);
-    expect(sources).toEqual(["statement_conversion", "ecb"]);
+    expect(sources).toEqual(["ecb", "ecb"]);
     await env.run({ fx_source: "ecb", dry_run: false, plan_handle: dry.payload.plan_handle });
-    expect(env.store.records.map(record => record.record === "event" ? record.ref : null)).toEqual(["DD-TESTNVDA01"]);
+    expect(env.store.records.map(record => record.record === "event" ? record.ref : null)).toEqual(["DD-TESTCONV01", "DD-TESTNVDA01"]);
   });
 
   it("takes Friday's rate for a Sunday dividend and keeps rate_date apart from requested_date", async () => {
@@ -214,7 +214,7 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     expect(env.fetch).not.toHaveBeenCalled();
   });
 
-  it("an ambiguous conversion candidate stays invalid_conversion_pair under ecb", async () => {
+  it("two equal conversions of a dividend do not hold it", async () => {
     loadStatement([
       ["02/10/2026 12:00:00", "CN-TESTAMB01", "", "", "Conversion", "0", "USD", "0", "-85.00", "0.9", "0", "-85.00", "0"],
       ["02/10/2026 12:00:00", "CN-TESTAMB01", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"],
@@ -224,8 +224,8 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     ]);
     const env = setup();
     const dry = await env.run({ fx_source: "ecb", dry_run: true });
-    expect(dry.payload.results[0]).toMatchObject({ review_reason: { code: "invalid_conversion_pair" }, fx_provenance: null });
-    expect(env.fetch).not.toHaveBeenCalled();
+    expect(dry.payload).toMatchObject({ bookable_distributions: 1, review_required: 0 });
+    expect(dry.payload.results[0]).toMatchObject({ net_eur: 75.72, fx_provenance: { source: "ecb" } });
   });
 
   it("execute succeeds from the frozen plan while the ECB source throws on any call", async () => {
@@ -288,13 +288,11 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     expect(env.created.map(journal => journal.postings?.find(posting => posting.type === "C")?.accounts_id)).toEqual([8320, 8320]);
   });
 
-  it("the default fx_source leaves a retained USD dividend in review and fetches nothing", async () => {
+  it("values a USD dividend by ECB without fx_source too", async () => {
     loadStatement([NVDA_DIVIDEND]);
     const env = setup();
     const dry = await env.run({ dry_run: true });
-    expect(dry.payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "invalid_conversion_pair" } });
-    expect(dry.payload.results[0]!.fx_rate_text).toBeUndefined();
-    expect(env.fetch).not.toHaveBeenCalled();
+    expect(dry.payload.results[0]).toMatchObject({ net_eur: 1.16, fx_rate_text: "1.1225 USD/EUR ECB 2026-10-02" });
   });
 
   it("review wpc 3: without a resolvable Lightyear account a retained 100 USD / €80 distribution is a review, nothing booked", async () => {
@@ -328,8 +326,10 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     journals.push(await env.api.journals.get(9001));
     const path = "/tmp/" + name;
     mockedResolveFileInput.mockResolvedValue({ path });
+    let plan_handle: string | undefined;
     for (const dry_run of [true, false]) {
-      const { payload } = await env.run({ file_path: path, dry_run });
+      const { payload } = await env.run({ file_path: path, dry_run, plan_handle });
+      ({ plan_handle } = payload);
       expect(payload.blocked_journal_ids).toEqual([9001]);
       expect(payload.next_actions).toBeUndefined();
     }

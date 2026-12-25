@@ -7,12 +7,13 @@ import {
   type TradeIntrinsicReadiness,
 } from "./trade-extraction.js";
 import { roundMoney } from "../money.js";
+import { wrapUntrustedOcr } from "../mcp-json.js";
 import { compareExact, exactAbsDifference, exactAbsDifferenceAtMost, exactDecimal, exactEuroAmount, multiplyExact } from "../money-cents.js";
 import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency, type FxReviewCode } from "./fx.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
-import type { UsdPoolOpeningDecision } from "./pool-barrier.js";
-import { conversionEvidenceDigest, eventJournalGuidance, type ConversionEvidence, type PoolKey } from "./usd-pool.js";
+import type { UsdPoolOpeningDecision } from "./pool-opening.js";
+import { conversionEvidenceDigest, eventJournalGuidance, type ConversionEvidence, type PoolKey, type UsdPoolCheckpoint } from "./usd-pool.js";
 import type { PoolConversion } from "./trade-valuation.js";
 import { isStrictDate } from "../strict-date.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -289,14 +290,14 @@ export interface TradeResultRow {
 
 /** USD-pool evidence of a trades-run row (references wrapped at output). */
 export interface TradeResultPool {
-  kind: "sell_in" | "buy_relief" | "conversion_out";
-  /** The N:1 conversion of a buy, or the conversion itself (conversion_out). */
+  kind: "sell_in" | "buy_relief" | "conversion_out" | "conversion_in";
+  /** The conversion itself. Null for a trade. */
   conversion_reference: string | null;
   /** USD entering (> 0) or leaving (< 0) the pool. */
   pool_usd: number;
-  /** EUR entering the pool (sell at ECB) or relieved from it (buy, conversion). */
+  /** EUR entering the pool (a sale at ECB, a conversion at its EUR amount without the fee) or relieved from it. */
   pool_eur: number;
-  /** Buys: the pool part at the ECB rate. */
+  /** Buys: the purchase at the ECB rate. */
   pool_ecb_eur?: number;
   /** Buys and conversions: the carrying value relieved. */
   relief_eur?: number;
@@ -358,6 +359,8 @@ export interface TradesProjection {
   suppressedWarnings?: LightyearSuppressedWarnings;
   /** Rows waiting for the USD pool opening, aggregated into one owner decision. */
   usdPoolOpening?: UsdPoolOpeningDecision;
+  /** The start of the USD pool that this plan stores before its first booking. */
+  poolOpening?: UsdPoolCheckpoint;
   /** The recorded booking frequency of the touched months (tool payload only). */
   bookingFrequency?: Record<string, unknown>;
   /** Lightyear MCP rows held from per-trade booking (tool payload only). */
@@ -388,7 +391,7 @@ interface TradesProjectionParams {
   fxAccount?: number;
   /** C4: pool the funded buys relieve. */
   poolKey?: PoolKey | null;
-  /** Q4: unbooked conversion_out conversions, valued (or reviewed) by valuePoolTrades. */
+  /** Unbooked conversions between EUR and USD, valued (or reviewed) by valuePoolTrades. */
   conversions?: PoolConversion[];
 }
 
@@ -462,23 +465,29 @@ function dateMismatchReason(params: TradesProjectionParams, ref: string) {
   };
 }
 
+/** A planned row with its place in the pool's order: time, USD arriving before USD leaving, reference. */
+interface PlacedRow { ts: number; rank: 0 | 1; ref: string; row: PlannedTradeRow }
+
+/** Of one second, USD purchases come last: the USD that pays them arrives first. */
+const leavesPool = (trade: InvestmentTrade) => trade.type === "Buy" && trade.pool !== undefined ? 1 : 0;
+
 /**
- * Planned rows of the run's conversion_out conversions (plan Q4): D fee, ±FX,
- * one broker line `EUR net − relief`. Fee 0 and FX 0 books no journal: a
- * journal-free event carrying its statement evidence.
+ * Planned rows of the run's conversions between EUR and USD: D fee, ±FX, one
+ * broker line (EUR cash and pool value together). Without a fee and FX there is
+ * no journal: a journal-free event carrying its statement evidence.
  */
 function conversionPlannedRows(
   params: TradesProjectionParams,
   warnings: string[],
   duplicates: Array<{ reference: string; ticker: string; date: string }>,
-): Array<{ ts: number; ref: string; row: PlannedTradeRow }> {
-  const rows: Array<{ ts: number; ref: string; row: PlannedTradeRow }> = [];
+): PlacedRow[] {
+  const rows: PlacedRow[] = [];
   const brokerDim = params.broker_dimension_id ? { accounts_dimensions_id: params.broker_dimension_id } : {};
   const cents = (value: number) => value / 100;
   for (const conversion of params.conversions ?? []) {
     if (conversion.recorded) { duplicates.push({ reference: conversion.reference, ticker: "", date: conversion.date }); continue; }
     const base = { reference: conversion.reference, ticker: "", type: "Conversion", date: conversion.date };
-    const push = (row: PlannedTradeRow) => rows.push({ ts: conversion.ts, ref: conversion.reference, row });
+    const push = (row: PlannedTradeRow) => rows.push({ ts: conversion.ts, rank: conversion.usd_cents < 0 ? 1 : 0, ref: conversion.reference, row });
     const ownIds = params.ownRefCandidates?.get(conversion.reference);
     if (ownIds) {
       const reason = dateMismatchReason(params, conversion.reference);
@@ -493,6 +502,7 @@ function conversionPlannedRows(
       push({ kind: "result", row: { ...base, eur_amount: 0, status: "skipped", skip_reason: reason.message } });
       continue;
     }
+    const into = conversion.usd_cents > 0, kind = into ? "conversion_in" as const : "conversion_out" as const;
     const postings: LyPosting[] = [];
     if (conversion.fee_eur_cents > 0) postings.push({ accounts_id: params.feeAccount, type: "D", amount: cents(conversion.fee_eur_cents) });
     if (valuation.fx_eur_cents > 0) postings.push({ accounts_id: params.fxAccount, type: "D", amount: cents(valuation.fx_eur_cents) });
@@ -503,7 +513,7 @@ function conversionPlannedRows(
     const evidence: ConversionEvidence | undefined = journalFree
       ? {
         ref: conversion.reference, ts: conversion.ts, date_string: conversion.datetime, legs: conversion.legs,
-        state_before: valuation.state_before, relief_eur_cents: valuation.relief_eur_cents, fee_eur_cents: 0, fx_eur_cents: 0,
+        state_before: into ? { usd_cents: 0, eur_cents: 0 } : valuation.state_before, relief_eur_cents: -valuation.pool_eur_cents, fee_eur_cents: 0, fx_eur_cents: 0,
       }
       : undefined;
     const evidenceDigest = evidence ? conversionEvidenceDigest(evidence) : undefined;
@@ -511,30 +521,32 @@ function conversionPlannedRows(
       ? undefined
       : { account: params.fxAccount, amount: cents(Math.abs(valuation.fx_eur_cents)), kind: valuation.fx_eur_cents > 0 ? "loss" as const : "gain" as const };
     const resultRow: TradeResultRow = {
-      ...base, eur_amount: cents(conversion.eur_net_cents), status: journalFree ? "would_record" : "would_create",
+      ...base, eur_amount: cents(Math.abs(conversion.eur_cents)), status: journalFree ? "would_record" : "would_create",
       pool: {
-        kind: "conversion_out", conversion_reference: conversion.reference,
-        pool_usd: -cents(conversion.usd_gross_cents), pool_eur: -cents(valuation.relief_eur_cents), relief_eur: cents(valuation.relief_eur_cents),
+        kind, conversion_reference: conversion.reference,
+        pool_usd: cents(conversion.usd_cents), pool_eur: cents(valuation.pool_eur_cents), ...(into ? {} : { relief_eur: cents(-valuation.pool_eur_cents) }),
       },
       ...(fxResult ? { fx_result: fxResult } : {}),
     };
     const poolRecord = stripUndefinedDeep({
-      kind: "conversion_out", usd_cents: -conversion.usd_gross_cents, eur_net_cents: conversion.eur_net_cents,
-      fee_eur_cents: conversion.fee_eur_cents, relief_eur_cents: valuation.relief_eur_cents, fx_eur_cents: valuation.fx_eur_cents,
+      kind, usd_cents: conversion.usd_cents, eur_cents: conversion.eur_cents,
+      fee_eur_cents: conversion.fee_eur_cents, pool_eur_cents: valuation.pool_eur_cents, fx_eur_cents: valuation.fx_eur_cents,
       broker_net_cents: valuation.broker_net_cents, pool_snapshot_digest: valuation.snapshot_digest, evidence_digest: evidenceDigest,
     }) as PlanRecord;
-    const usdText = cents(conversion.usd_gross_cents).toFixed(2);
+    const usdText = `${cents(Math.abs(conversion.usd_cents)).toFixed(2)} USD`, eurText = `${cents(Math.abs(conversion.eur_cents)).toFixed(2)} EUR`;
     const command: TradeCommand = {
       reference: conversion.reference, date: conversion.date, ticker: "", tradeType: "Conversion",
-      title: `Lightyear Conversion: ${usdText} USD → ${cents(conversion.eur_net_cents).toFixed(2)} EUR (USD-st, kursivahe ${cents(-valuation.fx_eur_cents)} EUR)`,
+      title: into ? `Lightyear Conversion: ${eurText} → ${usdText} (USD-sse)`
+        : `Lightyear Conversion: ${usdText} → ${eurText} (USD-st, kursivahe ${cents(-valuation.fx_eur_cents)} EUR)`,
       postings, resultRow,
-      auditSummary: `Lightyear USD→EUR conversion: ${usdText} USD relieved at ${cents(valuation.relief_eur_cents)} EUR, FX ${cents(-valuation.fx_eur_cents)} EUR`,
+      auditSummary: into ? `Lightyear EUR→USD conversion: ${usdText} kept at ${cents(valuation.pool_eur_cents)} EUR`
+        : `Lightyear USD→EUR conversion: ${usdText} relieved at ${cents(-valuation.pool_eur_cents)} EUR, FX ${cents(-valuation.fx_eur_cents)} EUR`,
       auditDetails: { effective_date: conversion.date, type: "Conversion", pool: poolRecord, postings: postings.map(p => ({ accounts_id: p.accounts_id, type: p.type, amount: p.amount })) },
-      reviewProjection: stripUndefinedDeep({ ...base, eur_amount: cents(conversion.eur_net_cents), journal_free: journalFree || undefined, pool: poolRecord }) as PlanRecord,
+      reviewProjection: stripUndefinedDeep({ ...base, eur_amount: resultRow.eur_amount, journal_free: journalFree || undefined, pool: poolRecord }) as PlanRecord,
       pool: poolRecord,
       poolEvent: {
-        record: "event", pool_key: params.poolKey, ref: conversion.reference, ts: conversion.ts, kind: "conversion_out",
-        usd_cents: -conversion.usd_gross_cents, eur_cents: -valuation.relief_eur_cents,
+        record: "event", pool_key: params.poolKey, ref: conversion.reference, ts: conversion.ts, kind,
+        usd_cents: conversion.usd_cents, eur_cents: valuation.pool_eur_cents,
         document_number: `LY:${conversion.reference}`, journal_broker_net_cents: valuation.broker_net_cents,
         ...(evidence ? { source_evidence: evidence, evidence_digest: evidenceDigest } : {}),
       },
@@ -542,30 +554,6 @@ function conversionPlannedRows(
     push({ kind: "command", command });
   }
   return rows;
-}
-
-/**
- * Insert the conversion rows into the trade rows in statement (ts, ref) order.
- * `planned` holds one row per `newTrades` entry, in their (date, time) order.
- */
-function mergeConversionRows(planned: PlannedTradeRow[], newTrades: readonly InvestmentTrade[], conversions: Array<{ ts: number; ref: string; row: PlannedTradeRow }>): void {
-  if (conversions.length === 0) return;
-  if (planned.length !== newTrades.length) throw new Error("trades projection: one planned row per trade expected");
-  let lastTs = Number.NEGATIVE_INFINITY;
-  const keyed = planned.map((row, index) => {
-    const trade = newTrades[index]!;
-    lastTs = lightyearTimestampSeconds(trade.datetime) ?? lastTs;
-    return { ts: lastTs, ref: trade.reference, row };
-  });
-  const pending = [...conversions].sort((a, b) => a.ts - b.ts || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
-  const merged: PlannedTradeRow[] = [];
-  let next = 0;
-  for (const entry of keyed) {
-    while (next < pending.length && (pending[next]!.ts < entry.ts || (pending[next]!.ts === entry.ts && pending[next]!.ref < entry.ref))) merged.push(pending[next++]!.row);
-    merged.push(entry.row);
-  }
-  while (next < pending.length) merged.push(pending[next++]!.row);
-  planned.splice(0, planned.length, ...merged);
 }
 
 export function computeTradesProjection(params: TradesProjectionParams): TradesProjection {
@@ -606,9 +594,9 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       duplicates.push({ reference: t.reference, ticker: t.ticker, date: t.date });
     }
   }
-  // Within one second, commands follow the reference — the (ts, ref) order the USD pool projection
-  // values in — so execution and the conversion merge below use that same order (review 2026-11-01 #5).
-  newTrades.sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime) ||
+  // Within one second, commands follow the order the USD pool projection values in, so execution and
+  // the conversion merge below use that same order (review 2026-11-01 #5).
+  newTrades.sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime) || leavesPool(a) - leavesPool(b) ||
     (a.reference < b.reference ? -1 : a.reference > b.reference ? 1 : 0));
 
   const planned: PlannedTradeRow[] = [];
@@ -724,17 +712,14 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         planned.push({ kind: "command", command: commands[commands.length - 1]! });
         continue;
       }
-      // Buy (generalised C4): D investment / D trade fee / D conversion fee / ±FX / C broker =
-      // EUR cash out (dealt conversion incl. its fee) + pool relief.
+      // Buy: D investment / D trade fee at ECB / ±FX / C broker = pool relief.
       postings.push({ accounts_id: investment_account, ...investmentDim, type: "D", amount: cents(capitalize ? valuation.total_eur_cents : valuation.investment_eur_cents) });
       params.ledger?.book(trade, postings[0]!.amount);
       if (!capitalize && valuation.fee_eur_cents > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: cents(valuation.fee_eur_cents) });
-      if (valuation.fx_fee_eur_cents > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: cents(valuation.fx_fee_eur_cents) });
       if (valuation.fx_eur_cents > 0) postings.push({ accounts_id: params.fxAccount, type: "D", amount: cents(valuation.fx_eur_cents) });
       if (valuation.fx_eur_cents < 0) postings.push({ accounts_id: params.fxAccount, type: "C", amount: cents(-valuation.fx_eur_cents) });
-      postings.push({ accounts_id: broker_account, ...brokerDim, type: "C", amount: cents(valuation.broker_credit_cents) });
-      const fxInfo = trade.fx_rate ? ` (${trade.ccy} FX ${trade.fx_rate})` : "";
-      const title = `Lightyear Buy: ${trade.quantity.toFixed(6)} ${trade.ticker}${fxInfo} + ${poolUsd.toFixed(2)} ${trade.ccy} USD-st`;
+      postings.push({ accounts_id: broker_account, ...brokerDim, type: "C", amount: cents(valuation.relief_eur_cents) });
+      const title = `Lightyear Buy: ${trade.quantity.toFixed(6)} ${trade.ticker} (${poolUsd.toFixed(2)} ${trade.ccy} USD-st, ECB ${ecb.rate})`;
       const fxResult = valuation.fx_eur_cents === 0
         ? undefined
         : { account: params.fxAccount, amount: cents(Math.abs(valuation.fx_eur_cents)), kind: valuation.fx_eur_cents > 0 ? "loss" as const : "gain" as const };
@@ -743,10 +728,10 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         eur_amount: cents(valuation.total_eur_cents), status: "would_create",
         pool: {
           kind: "buy_relief",
-          conversion_reference: pool.conversion_ref,
+          conversion_reference: null,
           pool_usd: -poolUsd,
           pool_eur: -cents(valuation.relief_eur_cents),
-          pool_ecb_eur: cents(valuation.pool_ecb_eur_cents),
+          pool_ecb_eur: cents(valuation.total_eur_cents),
           relief_eur: cents(valuation.relief_eur_cents),
           ecb,
           fx_rate_text: fxRateText,
@@ -755,7 +740,6 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       };
       const poolRecord = {
         kind: "buy_relief",
-        conversion_reference: pool.conversion_ref,
         usd_cents: -pool.pool_usd_cents,
         relief_eur_cents: valuation.relief_eur_cents,
         fx_eur_cents: valuation.fx_eur_cents,
@@ -780,7 +764,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
           record: "event", pool_key: params.poolKey, ref: trade.reference, ts: pool.ts, kind: "buy_relief",
           ...(params.reporting_method ? { reporting_method: params.reporting_method } : {}),
           usd_cents: -pool.pool_usd_cents, eur_cents: -valuation.relief_eur_cents,
-          document_number: `LY:${trade.reference}`, journal_broker_net_cents: -valuation.broker_credit_cents,
+          document_number: `LY:${trade.reference}`, journal_broker_net_cents: -valuation.relief_eur_cents,
         },
       });
       planned.push({ kind: "command", command: commands[commands.length - 1]! });
@@ -926,16 +910,27 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     planned.push({ kind: "command", command: commands[commands.length - 1]! });
   }
 
-  mergeConversionRows(planned, newTrades, conversionPlannedRows(params, warnings, duplicates));
+  const conversionRows = conversionPlannedRows(params, warnings, duplicates);
+  if (conversionRows.length) {
+    if (planned.length !== newTrades.length) throw new Error("trades projection: one planned row per trade expected");
+    let lastTs = Number.NEGATIVE_INFINITY;
+    const placed = planned.map((row, index): PlacedRow => {
+      const trade = newTrades[index]!;
+      lastTs = lightyearTimestampSeconds(trade.datetime) ?? lastTs;
+      return { ts: lastTs, rank: leavesPool(trade), ref: trade.reference, row };
+    });
+    planned.splice(0, planned.length, ...[...placed, ...conversionRows]
+      .sort((a, b) => a.ts - b.ts || a.rank - b.rank || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0)).map(entry => entry.row));
+  }
   if (params.ledger) {
     const hold = planned.find(entry => entry.kind === "result");
     if (hold?.kind === "result") {
-      throw new CostBasisError("Resolve the held statement event before carrying positions forward. " + (hold.row.skip_reason ?? "Review the statement."));
+      throw new CostBasisError(`${wrapUntrustedOcr("LY:" + hold.row.reference)} (${hold.row.type}, ${hold.row.date}) is held, so positions cannot be carried past it. ${hold.row.skip_reason ?? "Review the statement."}`);
     }
   }
   commands.splice(0, commands.length, ...planned.flatMap(row => row.kind === "command" ? [row.command] : []));
 
-  const linked = new Map(newTrades.map(t => [t.reference, t.conversion_ref ?? t.pool?.conversion_ref]));
+  const linked = new Map(newTrades.map(t => [t.reference, t.conversion_ref]));
   for (const command of commands) {
     const conversion = linked.get(command.reference);
     if (command.tradeType !== "Conversion" && conversion) {

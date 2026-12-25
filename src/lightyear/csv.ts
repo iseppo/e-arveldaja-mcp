@@ -2,6 +2,16 @@ import { isStrictDate } from "../strict-date.js";
 import { parseCSV } from "../csv.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 
+// Known Lightyear cash-sweep / cash-equivalent instruments. Lightyear's capital
+// gains report does not cover these, so we book buy/sell only for EUR-denominated
+// sweeps where proceeds equal cost basis 1:1. Non-EUR sweeps (e.g. ICSUSSDP in USD)
+// would need a proper cost-basis source to avoid FX drift on the investment account.
+export const KNOWN_CASH_EQUIVALENT_TICKERS = new Set(["BRICEKSP", "ICSUSSDP"]);
+
+export function isCashEquivalentTicker(ticker: string): boolean {
+  return KNOWN_CASH_EQUIVALENT_TICKERS.has(ticker);
+}
+
 export const LIGHTYEAR_MAX_CSV_SIZE = 10 * 1024 * 1024; // 10 MB
 
 export const EXPECTED_STATEMENT_HEADERS = ["Date", "Reference", "Ticker", "ISIN", "Type", "Quantity", "CCY", "Price/share", "Gross Amount", "FX Rate", "Fee", "Net Amt.", "Tax Amt."];
@@ -24,12 +34,6 @@ export interface AccountStatementRow {
   fee: number;
   net_amount: number;
   tax_amount: number;
-  /** Set by the server on both rows of a conversion that is already booked: the movement that used it, or the conversion itself (booked-conversions.ts). No other movement gets it. */
-  used_by?: string;
-  /** Set by the server: the USD pool log says that this movement kept its USD, so no conversion belongs to it. */
-  kept_usd?: true;
-  /** Set by the server: held, because another booking has or may have the conversion (booked-conversions.ts). Says which one. */
-  held_by?: string;
   /** Set by the server: `fx_rate` was taken from the dealt amounts, because the printed rate is too short for them (dealt-rates.ts). */
   rate_from_amounts?: true;
 }

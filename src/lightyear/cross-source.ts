@@ -7,8 +7,8 @@ import { dayDecision, isMcpReference, lightyearBookings, onBroker, SOURCE_NAMES,
 import type { AccountStatementRow } from "./csv.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { distributionTitle } from "./distribution-projection.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
-import { extractTrades, tradeCashEur, tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
+import { normalizedCurrency } from "./fx.js";
+import { extractTrades, tradeCashEur, tradeReservedConversionRefs } from "./trade-extraction.js";
 import type { TradeHistoryRow } from "./trade-history.js";
 import type { TradesProjection } from "./trade-projection.js";
 import type { UsdPoolRecord } from "./usd-pool.js";
@@ -147,11 +147,11 @@ function monthOrders(history: readonly TradeHistoryRow[], live: ReadonlyMap<numb
   });
 }
 
-/** Orders and income of a reading with the cash they move, paired as if nothing were booked yet. */
+/** Orders and income of a reading with the cash they move. */
 export function movements(reading: readonly AccountStatementRow[]): NamedRow[] {
-  const rows = reading.map(({ used_by: _used, held_by: _held, kept_usd: _kept, ...row }, row_index) => ({ ...row, row_index }));
-  const extraction = extractTrades(rows, { fundingTickers: KNOWN_CASH_EQUIVALENT_TICKERS });
-  const income = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS, extraction)).distributions;
+  const rows = reading.map((row, row_index) => ({ ...row, row_index }));
+  const extraction = extractTrades(rows);
+  const income = extractDistributions(rows, tradeReservedConversionRefs(rows, extraction)).distributions;
   const cents = (amount: number | null) => amount === null ? undefined : Math.round(amount * 100);
   return [
     ...extraction.trades.map(trade => ({ reference: trade.reference, date: trade.date, title: `Lightyear ${trade.type}: ${trade.quantity.toFixed(6)} ${trade.ticker}`, eur: cents(tradeCashEur(trade)),

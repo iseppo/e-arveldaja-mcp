@@ -120,7 +120,7 @@ function poolTotals(env: { store: { records: unknown[] } }, openingUsd = 0, open
   return poolEvents(env).reduce((sum, event) => ({ usd: sum.usd + event.usd_cents, eur: sum.eur + event.eur_cents }), { usd: openingUsd, eur: openingEur });
 }
 
-describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (plan Q3)", () => {
+describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", () => {
   const method = { reporting_method: "efs_fair_value" };
   function methodBuy() {
     load([buy("16/03/2026 14:16:27", "OR-TESTLATE", "60")]);
@@ -483,7 +483,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     ));
   });
 
-  it("examples 1–3: a sell at a loss, then two N:1 buys draining the pool, to the cent", async () => {
+  it("examples 1–3: a sell at a loss, two conversions and two buys draining the pool, to the cent", async () => {
     load([
       sell("16/03/2026 14:16:27", "OR-TESTQ3S1", "636.70", "0.64"),
       ...convIn("16/03/2026 14:48:24", "CN-TESTQ3C2", "1438.90", "1257.52", "4.39"),
@@ -498,8 +498,8 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
       pool: { kind: "sell_in", pool_usd: 636.06, pool_eur: 554.16, ecb: { rate: "1.1478" } },
     });
     expect(resultFor(dry.payload, "OR-TESTQ3B2")).toMatchObject({
-      status: "would_create", pool: { kind: "buy_relief", pool_usd: -536.3, pool_ecb_eur: 467.24, relief_eur: 467.25 },
-      fx_result: { account: 8500, amount: 0.01, kind: "loss" },
+      status: "would_create", pool: { kind: "buy_relief", pool_usd: -1975.2, pool_ecb_eur: 1720.86, relief_eur: 1720.4 },
+      fx_result: { account: 8500, amount: 0.46, kind: "gain" },
     });
     expect(exec.result.isError).toBeFalsy();
     expect(journal(env, "OR-TESTQ3S1")).toEqual([
@@ -508,23 +508,21 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
       { accounts_id: 8335, type: "D", amount: 55.58 },
       { accounts_id: 1550, type: "C", amount: 610.3 },
     ]);
+    // 1975.20 of 636.06 + 1438.90 USD, at 554.16 + 1253.13: the conversions keep their fees.
+    expect(journal(env, "CN-TESTQ3C2")).toEqual([{ accounts_id: 8335, type: "D", amount: 4.39 }, { accounts_id: 1120, type: "C", amount: 4.39 }]);
     expect(journal(env, "OR-TESTQ3B2")).toEqual([
-      { accounts_id: 1550, type: "D", amount: 1719.5 },
+      { accounts_id: 1550, type: "D", amount: 1719.99 },
       { accounts_id: 8335, type: "D", amount: 0.87 },
-      { accounts_id: 8335, type: "D", amount: 4.39 },
-      { accounts_id: 8500, type: "D", amount: 0.01 },
-      { accounts_id: 1120, type: "C", amount: 1724.77 },
+      { accounts_id: 8500, type: "C", amount: 0.46 },
+      { accounts_id: 1120, type: "C", amount: 1720.4 },
     ]);
-    expect(journal(env, "OR-TESTQ3B3")).toEqual([
-      { accounts_id: 1550, type: "D", amount: 435.09 },
-      { accounts_id: 8335, type: "D", amount: 0.44 },
-      { accounts_id: 8335, type: "D", amount: 1.22 },
-      { accounts_id: 1120, type: "C", amount: 436.75 },
-    ]);
+    expect(journal(env, "CN-TESTQ3C3")).toEqual([{ accounts_id: 8335, type: "D", amount: 1.22 }, { accounts_id: 1120, type: "C", amount: 1.22 }]);
     expect(poolEvents(env).map(event => [event.ref, event.kind, event.usd_cents, event.eur_cents, event.state])).toEqual([
       ["OR-TESTQ3S1", "sell_in", 63606, 55416, "committed"],
-      ["OR-TESTQ3B2", "buy_relief", -53630, -46725, "committed"],
-      ["OR-TESTQ3B3", "buy_relief", -9976, -8691, "committed"],
+      ["CN-TESTQ3C2", "conversion_in", 143890, 125313, "committed"],
+      ["OR-TESTQ3B2", "buy_relief", -197520, -172040, "committed"],
+      ["CN-TESTQ3C3", "conversion_in", 40024, 34862, "committed"],
+      ["OR-TESTQ3B3", "buy_relief", -50000, -43551, "committed"],
     ]);
     expect(poolTotals(env)).toEqual({ usd: 0, eur: 0 });
   });
@@ -579,7 +577,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(poolTotals(env)).toEqual({ usd: 19980, eur: 17023 });
   });
 
-  it("example 6: an N:1 buy paid partly from retained dividend cash", async () => {
+  it("example 6: a buy paid from a conversion and retained dividend cash", async () => {
     load([
       ["12/06/2026 10:00:00", "DD-TESTQ3D6", "AMD", "US0079031078", "Dividend", "0", "USD", "0", "0.70", "0", "0", "0.60", "0.10"],
       ...convIn("12/06/2026 13:49:05", "CN-TESTQ3C6", "98.84", "85.74", "0.30"),
@@ -592,10 +590,10 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     });
     await env.book();
     expect(journal(env, "OR-TESTQ3B6")).toEqual([
-      { accounts_id: 1550, type: "D", amount: 85.87 },
+      { accounts_id: 1550, type: "D", amount: 85.88 },
       { accounts_id: 8335, type: "D", amount: 0.09 },
-      { accounts_id: 8335, type: "D", amount: 0.3 },
-      { accounts_id: 1120, type: "C", amount: 86.26 },
+      { accounts_id: 8500, type: "C", amount: 0.01 },
+      { accounts_id: 1120, type: "C", amount: 85.96 },
     ]);
     expect(poolTotals(env)).toEqual({ usd: 0, eur: 0 });
   });
@@ -663,11 +661,12 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     const tool = fcTool();
     const dry = await tool.run();
     expect(dry.payload.created).toBe(0);
-    expect(reviewCode(dry.payload, "OR-REVERSE")).toBe("conversion_amount_conflict");
+    expect(reviewCode(dry.payload, "OR-REVERSE")).toBe("usd_pool_prerequisite_failed");
+    expect(resultFor(dry.payload, "OR-REVERSE")!.skip_reason).toMatch(/first held row is[^]*LY:CN-REVERSE/);
   });
 
-  it.each(["valid", "nonreciprocal", "missing", "fractional", "tax", "fee", "contradiction", "different_time", "different_day"])(
-    "values a USD balance buy with a rounding-invariant small conversion (%s)", async mode => {
+  it.each(["valid", "nonreciprocal", "missing", "different_day", "contradiction", "fee", "fractional", "tax", "different_time"])(
+    "a conversion of one cent moves the pool by its amounts, whatever its rounded rate says (%s)", async mode => {
       const ts = "20/04/2026 10:00:00";
       const legs = convIn(ts, "CN-TINY", "0.01", "0.01");
       legs[0]![9] = "1.12070";
@@ -681,17 +680,14 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
       if (mode === "different_time") legs[0]![0] = "20/04/2026 09:59:59";
       if (mode === "different_day") legs[0]![0] = legs[1]![0] = "19/04/2026 23:59:59";
       load([buy(mode === "different_day" ? "20/04/2026 00:00:01" : ts, "OR-TINY", "100.01", "0.10"), ...legs]);
-      const env = fcTool();
-      const dry = await env.run({ dry_run: true });
-      if (mode === "valid") {
-        expect(dry.payload.created).toBe(1);
-        const { exec } = await env.book();
-        expect(exec.payload.created).toBe(1);
-        expect(poolTotals(env, 10000, 9000)).toEqual({ usd: 0, eur: 0 });
-        expect(journal(env, "OR-TINY")).toContainEqual({ accounts_id: 1120, type: "C", amount: 90.01 });
-      } else {
+      const env = fcTool(), { dry } = await env.book();
+      if (["fractional", "tax", "different_time"].includes(mode)) {
         expect(dry.payload.created).toBe(0);
         expect(env.create).not.toHaveBeenCalled();
+      } else {
+        expect(poolTotals(env, 10000, 9000)).toEqual({ usd: 0, eur: 0 });
+        expect(journal(env, "OR-TINY")).toContainEqual({ accounts_id: 1120, type: "C", amount: 90.01 });
+        expect(journal(env, "CN-TINY")).toEqual(mode === "fee" ? [{ accounts_id: 8335, type: "D", amount: 0.01 }, { accounts_id: 1120, type: "C", amount: 0.01 }] : undefined);
       }
     });
 
@@ -784,7 +780,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(dist.store.records).toEqual([OPENING]);
     const trades = await fcTool({ store: memoryUsdPoolStore(structuredClone(dist.store.records) as UsdPoolRecord[]) }).run({ dry_run: true });
     expect(resultFor(trades.payload, "OR-TESTFCB")).toMatchObject({ status: "skipped" });
-    expect(reviewCode(trades.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_unbooked");
+    expect(resultFor(trades.payload, "OR-TESTFCB")!.skip_reason).toMatch(/first held row is[^]*LY:DD-TESTSRCU/);
   });
 
   it("a pool buy whose statement amounts cannot be fingerprinted is a review and stops later pool commands (review r2 #1)", async () => {
@@ -897,7 +893,8 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     load([S, B], [S_GAIN]);
     const dry = await fcTool({ pool: [poolOpening(10000, 9000, "1.1111111111", "2026-04-10")] }).run({ ...withGains, dry_run: true });
     expect(reviewCode(dry.payload, "OR-TESTFCS")).toBe("usd_pool_before_opening");
-    expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_failed");
+    // Its USD is in the opening of that day, so it keeps nothing waiting: 100 USD are too few for 150.
+    expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_insufficient");
   });
 
   const committedRelief = (ref: string, iso: string, usd: number, eur: number, journalId: number): { event: UsdPoolEvent; journal: Journal } => ({
@@ -1464,23 +1461,16 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys (pl
     expect(poolEvents(env)).toEqual([]);
   });
 
-  it("mixed second (Codex r1 #2) with a real sell: +100 USD (€80) and a 50 USD buy in one second are refused, and every later spend", async () => {
+  it("a sale and a purchase of the same second: the sale comes first", async () => {
     const mixedSell = sell("10/04/2026 10:00:00", "OR-TESTMXS", "100.00", "0");
     const mixedGain = gain("10/04/2026 10:00:00", "70.00", "80.00");
-    load([mixedSell, buy("10/04/2026 10:00:00", "OR-TESTMXB1", "50.00"), buy("20/04/2026 10:00:00", "OR-TESTMXB2", "10.00")], [mixedGain]);
-    const env = fcTool();
-    const dry = await env.run({ ...withGains, dry_run: true });
-    // Neither €45 (buy first, from 100 / €90) nor €42.50 (sell first, from 200 / €170) is produced.
-    expect(reviewCode(dry.payload, "OR-TESTMXS")).toBe("usd_pool_ambiguous_order");
-    expect(reviewCode(dry.payload, "OR-TESTMXB1")).toBe("usd_pool_ambiguous_order");
-    expect(reviewCode(dry.payload, "OR-TESTMXB2")).toBe("usd_pool_ambiguous_order");
-    expect(dry.payload.results.some(row => row.pool?.relief_eur !== undefined)).toBe(false);
-    // Control: the buy one second later relieves €42.50 and leaves 150 USD / €127.50.
-    load([mixedSell, buy("10/04/2026 10:00:01", "OR-TESTMXB1", "50.00")], [mixedGain]);
-    const control = fcTool();
-    const { dry: controlDry } = await control.book(withGains);
-    expect(resultFor(controlDry.payload, "OR-TESTMXB1")).toMatchObject({ pool: { relief_eur: 42.5 } });
-    expect(poolTotals(control, 10000, 9000)).toEqual({ usd: 15000, eur: 12750 });
+    // The same as with a purchase one second later: 50 of 200 USD at 170.
+    for (const time of ["10:00:00", "10:00:01"]) {
+      load([buy(`10/04/2026 ${time}`, "OR-TESTMXB1", "50.00"), mixedSell], [mixedGain]);
+      const env = fcTool(), { dry } = await env.book(withGains);
+      expect(resultFor(dry.payload, "OR-TESTMXB1")).toMatchObject({ pool: { relief_eur: 42.5 } });
+      expect(poolTotals(env, 10000, 9000)).toEqual({ usd: 15000, eur: 12750 });
+    }
   });
 
   it("T-FC7: 200 random sell/buy sequences book balanced cents, never take the pool negative, and close it at zero", async () => {

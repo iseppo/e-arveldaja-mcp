@@ -1,4 +1,4 @@
-import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import {
   agreesToCent,
   boundedIeeeNoise,
@@ -7,7 +7,6 @@ import {
   hasExactRoundedMoneyBalance,
   isFiniteNonNegative,
   isFinitePositive,
-  KNOWN_CASH_EQUIVALENT_TICKERS,
   MAX_UNAMBIGUOUS_MONEY_CENTS,
   moneyToSafeCents,
   normalizedCurrency,
@@ -28,17 +27,14 @@ import { roundMoney } from "../money.js";
 import {
   buildConversionCandidateIndex,
   buildDistributionCandidateIndex,
-  conversionInOrder,
   conversionRowsByReference,
-  conversionTime,
   countCappedDistributionOwners,
   probeCappedReferences,
   statementDay,
   type CappedReferenceMatch,
 } from "./conversion-reservations.js";
-import { bookedConversionUsers } from "./conversion-facts.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
-import { tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
+import { tradeReservedConversionRefs } from "./trade-extraction.js";
 
 export interface LightyearDistribution {
   row_index: number;
@@ -68,13 +64,12 @@ export interface DistributionExtractionResult {
   consumedConversionRefs: Set<string>;
   /** `"<CCY>:<day>"` keys of rows valued (or to be valued) at the ECB rate. */
   ecbKeys: Set<string>;
-  /** row_index of foreign rows with no conversion candidate on the statement (retained in that currency). */
-  unconvertedRowIndexes: Set<number>;
 }
 
 export type LightyearFxSource = "statement" | "ecb";
 
 export interface DistributionExtractionOptions {
+  /** For currencies other than USD. USD income always goes into the USD pool at the ECB rate, whatever it is converted to later. */
   fxSource?: LightyearFxSource;
   /** ECB outcomes to value with; absent on the first (key-collecting) pass. */
   fxOutcomes?: FrozenFxOutcomes;
@@ -154,11 +149,9 @@ export function extractDistributions(
   options: DistributionExtractionOptions = {},
 ): DistributionExtractionResult {
   const ecbKeys = new Set<string>();
-  const unconvertedRowIndexes = new Set<number>();
   const sourceRows = rows.filter(r => r.type === "Distribution" || r.type === "Dividend" || r.type === "Interest" || r.type === "Reward");
   const sourceRowsByIndex = new Map(sourceRows.map(row => [row.row_index, row]));
   const conversions = conversionRowsByReference(rows);
-  const conversionTimes = new Map([...conversions].map(([reference, legs]) => [reference, conversionTime(legs)]));
   const distributions: LightyearDistribution[] = sourceRows.map(row => ({
     row_index: row.row_index,
     date: statementDay(row.date) ?? parseLightyearDate(row.date),
@@ -181,10 +174,6 @@ export function extractDistributions(
 
   const rawCandidateIndex = buildConversionCandidateIndex(rows);
   const availableCandidateIndex = buildConversionCandidateIndex(rows, tradeReservedConversionRefs);
-  /** Conversions that booked income used, by the books. They are not in the candidate indexes. */
-  const users = bookedConversionUsers(rows);
-  const income = new Set(sourceRows.map(row => row.reference));
-  const claims = new Map([...users].flatMap(([conversion, user]) => income.has(user) ? [[user, conversion] as const] : []));
   const rawCandidates = new Map<LightyearDistribution, CappedReferenceMatch>();
   const availableCandidates = new Map<LightyearDistribution, CappedReferenceMatch>();
   for (const distribution of distributions) {
@@ -193,26 +182,17 @@ export function extractDistributions(
     const nominalFailure = day === null
       ? fxReason("invalid_date")
       : nominalDistributionFailure(source, distribution.currency);
-    const canProbe = !source.kept_usd && day !== null && distribution.currency !== "" && distribution.currency !== "EUR" && isFinitePositive(distribution.net_amount);
-    const received = lightyearTimestampSeconds(source.date);
-    /** A conversion before the income cannot have converted it. */
-    const possible = (reference: string): boolean => conversionInOrder(source.type, received, conversionTimes.get(reference) ?? null);
-    const claimed = claims.get(source.reference);
-    const raw = claimed !== undefined ? { count: 1 as const, uniqueReference: claimed } : canProbe
-      ? probeCappedReferences(rawCandidateIndex, day, distribution.currency, distribution.net_amount, possible)
+    const canProbe = day !== null && distribution.currency !== "" && distribution.currency !== "EUR" && isFinitePositive(distribution.net_amount);
+    const raw = canProbe
+      ? probeCappedReferences(rawCandidateIndex, day, distribution.currency, distribution.net_amount)
       : { count: 0 as const, uniqueReference: null };
-    const available = claimed !== undefined ? raw : canProbe
-      ? probeCappedReferences(availableCandidateIndex, day, distribution.currency, distribution.net_amount, possible)
+    const available = canProbe
+      ? probeCappedReferences(availableCandidateIndex, day, distribution.currency, distribution.net_amount)
       : { count: 0 as const, uniqueReference: null };
     rawCandidates.set(distribution, raw);
     availableCandidates.set(distribution, available);
     if (nominalFailure) {
       distribution.fx_review_reason = nominalFailure;
-      continue;
-    }
-    if (source.held_by !== undefined) {
-      rawCandidates.set(distribution, { count: 2, uniqueReference: null });
-      distribution.fx_review_reason = fxReason("lightyear_conversion_claimed", source.held_by);
       continue;
     }
     if (distribution.currency === "EUR") {
@@ -246,18 +226,14 @@ export function extractDistributions(
   const distributionCandidateIndex = buildDistributionCandidateIndex(distributions, sourceRowsByIndex);
   const ownerCounts = new Map<string, 0 | 1 | 2>();
 
-  const consumedConversionRefs = new Set<string>(claims.values());
-  const settled = new Set([...claims.keys(), ...sourceRows.flatMap(row => row.kept_usd || row.held_by !== undefined ? [row.reference] : [])]);
+  const consumedConversionRefs = new Set<string>();
   for (const distribution of distributions) {
     const rawProbe = rawCandidates.get(distribution) ?? { count: 0, uniqueReference: null };
-    if (distribution.currency !== "EUR" && distribution.currency !== "" && rawProbe.count === 0) {
-      unconvertedRowIndexes.add(distribution.row_index);
-    }
     if (distribution.fx_review_reason || distribution.currency === "EUR") continue;
     const available = availableCandidates.get(distribution) ?? { count: 0, uniqueReference: null };
-    // A retained foreign distribution (no conversion candidate at all, not
-    // even a reserved one) is valued at the ECB rate of its statement day.
-    if (options.fxSource === "ecb" && rawProbe.count === 0 && available.count === 0) {
+    // USD joins the pool. Other foreign income with no conversion candidate at all, not
+    // even a reserved one, was kept. Both are valued at the ECB rate of the day.
+    if (distribution.currency === "USD" || (options.fxSource === "ecb" && rawProbe.count === 0 && available.count === 0)) {
       valueAtEcbRate(distribution, sourceRowsByIndex.get(distribution.row_index)!, options.fxOutcomes, ecbKeys);
       continue;
     }
@@ -269,7 +245,7 @@ export function extractDistributions(
     const candidateRows = conversions.get(reference) ?? [];
     let ownerCount = ownerCounts.get(reference);
     if (ownerCount === undefined) {
-      ownerCount = users.has(reference) ? 1 : countCappedDistributionOwners(candidateRows, distributionCandidateIndex, sourceRowsByIndex, settled);
+      ownerCount = countCappedDistributionOwners(candidateRows, distributionCandidateIndex, sourceRowsByIndex);
       ownerCounts.set(reference, ownerCount);
     }
     if (ownerCount !== 1) {
@@ -392,7 +368,7 @@ export function extractDistributions(
         raw.count === 1 ? raw.uniqueReference ?? undefined : undefined,
       );
     });
-  return { distributions, warnings, consumedConversionRefs, ecbKeys, unconvertedRowIndexes };
+  return { distributions, warnings, consumedConversionRefs, ecbKeys };
 }
 
 /**
@@ -456,17 +432,14 @@ function valueAtEcbRate(
 }
 
 /**
- * The statement's distributions; with fx_source=ecb pass 1 collects the rate keys, pass 2 values the rows
+ * The statement's distributions: pass 1 collects the rate keys, pass 2 values the rows
  * (execute passes the plan's frozen outcomes and never fetches).
  */
 export async function extractLightyearDistributions(
   rows: AccountStatementRow[], fxSource: LightyearFxSource, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes,
 ): Promise<{ distributions: LightyearDistribution[]; warnings: string[]; fxOutcomes: FrozenFxOutcomes }> {
-  const reserved = tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS);
-  let fxOutcomes: FrozenFxOutcomes = {};
-  if (fxSource === "ecb") {
-    fxOutcomes = frozen ?? await resolveFrozenFxOutcomes(extractDistributions(rows, reserved, { fxSource }).ecbKeys, ecb);
-  }
-  const extraction = extractDistributions(rows, reserved, fxSource === "ecb" ? { fxSource, fxOutcomes } : {});
+  const reserved = tradeReservedConversionRefs(rows);
+  const fxOutcomes = frozen ?? await resolveFrozenFxOutcomes(extractDistributions(rows, reserved, { fxSource }).ecbKeys, ecb);
+  const extraction = extractDistributions(rows, reserved, { fxSource, fxOutcomes });
   return { distributions: extraction.distributions, warnings: extraction.warnings, fxOutcomes };
 }
