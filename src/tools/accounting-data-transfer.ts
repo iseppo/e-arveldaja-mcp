@@ -41,6 +41,8 @@ import { LockBusyError } from "../file-lock.js";
 import { defaultUsdPoolStore, poolKeyId, rebindUsdPoolRecords, revaluationRecoveryTargets, usdPoolRecordKey, USD_POOL_STORE_FILE, UsdPoolRebindError, withUsdHistoryLock, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import { tradeAgainstPeriods, tradeHistory, validateTradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import { costMethodPeriods, COST_METHOD_PERIODS_FILE, validateCostMethodPeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
+import { isMovementMonth, movementRegister, type MovementMonth } from "../lightyear/movement-register.js";
+import { isOwnEntryAnswer, ownEntryAnswers, type OwnEntryAnswer } from "../lightyear/own-entries.js";
 import { mixedEventsMatch } from "../lightyear/mixed-event-integrity.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
@@ -65,6 +67,8 @@ export const STATE_STORE_FILES = [
   "lightyear-usd-pool.json",
   "lightyear-trade-history.json",
   COST_METHOD_PERIODS_FILE,
+  "lightyear-movements.json",
+  "lightyear-own-entries.json",
 ] as const;
 export type StateStoreFile = typeof STATE_STORE_FILES[number];
 const STATE_STORE_LABELS: Record<StateStoreFile, string> = {
@@ -75,6 +79,8 @@ const STATE_STORE_LABELS: Record<StateStoreFile, string> = {
   "lightyear-usd-pool.json": "Lightyear USD pool records",
   "lightyear-trade-history.json": "Lightyear trade history",
   "lightyear-cost-method-periods.json": "Lightyear cost method periods",
+  "lightyear-movements.json": "Lightyear movements that were read",
+  "lightyear-own-entries.json": "the owner's answers about Lightyear entries made by hand",
 };
 /** Minimal per-store record shape: the fields each store keys or reads by. */
 function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): boolean {
@@ -86,6 +92,8 @@ function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): b
     case "lightyear-usd-pool.json": return r.record === "event" || r.record === "checkpoint";
     case "lightyear-trade-history.json": return typeof r.reference === "string" && Array.isArray(r.postings);
     case "lightyear-cost-method-periods.json": return typeof r.method === "string";
+    case "lightyear-movements.json": return isMovementMonth(r as unknown as MovementMonth);
+    case "lightyear-own-entries.json": return isOwnEntryAnswer(r as unknown as OwnEntryAnswer);
   }
 }
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -879,6 +887,8 @@ function resetStateCaches(): void {
   defaultUsdPoolStore.reset();
   tradeHistory.reset();
   costMethodPeriods.reset();
+  movementRegister.reset();
+  ownEntryAnswers.reset();
 }
 
 interface ImportArgs {

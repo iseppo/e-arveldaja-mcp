@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { movementRegister, type MovementMonth } from "../lightyear/movement-register.js";
+import { ownEntryAnswers, type OwnEntryAnswer } from "../lightyear/own-entries.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
@@ -94,7 +97,7 @@ function usdOpening(): UsdPoolCheckpoint {
     record: "checkpoint", kind: "opening", as_of: "2026-01-01", ts: endOfDaySeconds("2026-01-01"),
     pool_key: { connection_fingerprint: getBundleRecordIdentity().stableIdentity, lightyear_account: "ABC", broker_account: 1020, broker_dimension_id: 5, currency: "USD" },
     usd_cents: 10000, eur_cents: 9600, fx_cents: 0, rate: "1.04167", rate_date: "2025-12-31",
-    journal_id: null, document_number: null, approved: true, postings: [], recorded_at: "2026-01-02T00:00:00Z",
+    journal_id: null, document_number: null, approved: true, start_line: true, postings: [], recorded_at: "2026-01-02T00:00:00Z",
   };
 }
 const limitedStatus = { kind: "status", key: "company_vat_status", status: "limited", effective_from: "2026-01-01", set_at: "2026-01-02T00:00:00.000Z", vat_number: "EE100000001" } as unknown as LimitedVatStoreRecord;
@@ -252,6 +255,30 @@ describe("accounting_data_transfer export → import", () => {
     expect(defaultUsdPoolStore.read()).toEqual([]);
   });
 
+  it("moves the open Lightyear movements and the owner's answers, and refuses damaged ones", async () => {
+    useMachine("a", "fp-a");
+    const opening = usdOpening(), key = "IN-20260105T090000-INTEREST-USD";
+    const month: MovementMonth = { lightyear_account: "ABC", broker_account: 1020, broker_dimension_id: 5, month: "2026-01", through: "2026-01-20", rows: { [key]: "2026-01-05", "OR-20260106T090000-BUY-EUR-SAP-1": "2026-01-06" } };
+    const answer: OwnEntryAnswer = { journal_id: 700, date: "2026-01-05", digest: "a".repeat(64), books: [{ key, date: "2026-01-05" }], shown: [key] };
+    const covered: UsdPoolEvent = { record: "event", kind: "distribution_in", pool_key: opening.pool_key, ts: Date.parse("2026-01-05T09:00:00Z") / 1000, ref: key, usd_cents: 100, eur_cents: 90, journal_broker_net_cents: 90,
+      journal_id: null, document_number: `LY:${key}`, covered_by: [700], state: "committed", recorded_at: "2026-01-30T00:00:00Z", source_digest: "0".repeat(64), postings: [] };
+    defaultUsdPoolStore.upsert([opening, covered]);
+    movementRegister.upsert([month]);
+    ownEntryAnswers.upsert([answer]);
+    const file_path = await exportFrom(ACME);
+    useMachine("b", "fp-b");
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const { plan_handle } = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect((await tool.call({ mode: "import", file_path, execute: true, plan_handle })).result.isError).toBeFalsy();
+    expect([movementRegister.read(), ownEntryAnswers.read()]).toEqual([[month], [answer]]);
+    expect(defaultUsdPoolStore.read()).toContainEqual(expect.objectContaining({ ref: key, covered_by: [700] }));
+    const doc = JSON.parse(readFileSync(file_path, "utf8")) as CompanyDataExportFile;
+    for (const [name, damaged] of [["lightyear-movements.json", { ...month, rows: { [key]: "soon" } }], ["lightyear-own-entries.json", { ...answer, digest: "" }]] as const) {
+      writeFileSync(file_path, JSON.stringify({ ...doc, files: doc.files.map(file => file.path === name ? { ...file, content: JSON.stringify([damaged]) } : file) }));
+      expect((await dryRun(ACME, { file_path })).text, name).not.toContain("plan_handle:");
+    }
+  });
+
   it("retains unresolved USD intents and their nested checkpoint after rotation", async () => {
     useMachine("a", "fp-old");
     const opening = usdOpening();
@@ -355,9 +382,11 @@ describe("accounting_data_transfer export → import", () => {
     const { tool, text } = await dryRun(ACME, { file_path });
     const { plan_handle } = parseToolPayload<AccountingDataImportPreviewPayload>(text);
     const execute = () => tool.call({ mode: "import", file_path, execute: true, plan_handle });
+    // Another call, so it does not hold the lock of the booking.
+    const elsewhere = AsyncLocalStorage.snapshot();
     let result!: ReturnType<typeof execute>;
     await withUsdPoolLock(local.pool_key, defaultUsdPoolStore, async () => {
-      result = execute();
+      result = elsewhere(execute);
       await new Promise(resolve => setTimeout(resolve, 100));
       defaultUsdPoolStore.upsert([local]);
     });

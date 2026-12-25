@@ -129,17 +129,11 @@ describe("buildSourceUpdates", () => {
       provider: "lightyear", mcp_tools: ["listAccounts", "listActivity"], workflow: "lightyear-booking", workflow_source: "lightyear_mcp",
       accounts: [{ lightyear_account: "ABC123" }],
     })]);
-    // Booked from the CSV (the file may end mid-day): the next window starts on the last booked day, overlapping it.
+    // The next window starts on the last booked day, because more can have been filled on it.
     tradeHistory.upsert([buyRow("2026-09-10"), buyRow("2026-10-20")]);
     const [csv] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     expect(csv!.accounts).toEqual([{
       lightyear_account: "EXAMPLE", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-20",
-    }]);
-    // Booked from Lightyear MCP (closed days only): the day after.
-    tradeHistory.upsert([{ ...buyRow("2026-10-22"), reference: "OR-MCP-0123456789ABCDEF" }]);
-    const [ly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
-    expect(ly!.accounts).toEqual([{
-      lightyear_account: "EXAMPLE", booked_through: "2026-10-22", last_booking_style: "per_trade", next_from: "2026-10-23",
     }]);
     // Monthly style: the next closed month, never a per-trade start day.
     const read = vi.spyOn(tradeHistory, "read").mockReturnValue([buyRow("2026-10-20"), buyRow("2026-10-31", "Mixed")] as never);
@@ -151,21 +145,22 @@ describe("buildSourceUpdates", () => {
   });
 
   it("uses UTC dates for Lightyear: no closed month or window that the booking tools would still refuse", async () => {
-    // 00:30 on 1 April in Tallinn is still 31 March UTC: March has not ended for Lightyear.
-    const midnight = new Date("2026-03-31T21:30:00Z");
+    // 00:30 on 8 April in Tallinn is still 7 April UTC: not all of March can be booked yet.
+    const midnight = new Date("2026-04-07T21:30:00Z");
     const read = vi.spyOn(tradeHistory, "read").mockReturnValue([buyRow("2026-02-28", "Mixed")] as never);
     const [monthly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, midnight))!;
-    // Booked from MCP through yesterday UTC: nothing closed to book yet, so no next_from.
-    read.mockReturnValue([{ ...buyRow("2026-12-13"), reference: "OR-MCP-0123456789ABCDEF" }] as never);
+    const [next] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, new Date("2026-04-08T00:30:00Z")))!;
+    expect(next!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-02-28", last_booking_style: "monthly", next_closed_month: "2026-03" }]);
+    // Nothing after 6 December can be booked on 14 December, so no next_from.
+    read.mockReturnValue([buyRow("2026-12-07")] as never);
     const [upToDate] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     read.mockRestore();
     expect(monthly!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-02-28", last_booking_style: "monthly" }]);
-    expect(upToDate!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-12-13", last_booking_style: "per_trade" }]);
+    expect(upToDate!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-12-07", last_booking_style: "per_trade" }]);
   });
 
-  it("keeps a same-day CSV overlap, skips unresolved attempts and follows a recorded frequency change", async () => {
-    const mcp = { ...buyRow("2026-10-20"), reference: "OR-MCP-0123456789ABCDEF" };
-    const read = vi.spyOn(tradeHistory, "read").mockReturnValue([mcp, buyRow("2026-10-20"), { ...buyRow("2026-10-25"), journal_id: null }] as never);
+  it("starts on the last booked day, skips unresolved attempts and follows a recorded frequency change", async () => {
+    const read = vi.spyOn(tradeHistory, "read").mockReturnValue([buyRow("2026-10-20"), { ...buyRow("2026-10-25"), journal_id: null }] as never);
     const [tie] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     // Monthly through October, per trade recorded from November: the next period is per trade.
     saveLightyearBookingFrequency({ lightyear_account: "EXAMPLE", frequency: "monthly", effective_from: "2026-10-01" });

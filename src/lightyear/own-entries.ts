@@ -51,17 +51,14 @@ export const isNear = (row: { date: string }, entry: { date: string }) => {
   return days >= -OWN_ENTRY_DAYS.before && days <= OWN_ENTRY_DAYS.after;
 };
 
+export const isOwnEntryAnswer = (row: OwnEntryAnswer) => Number.isSafeInteger(row.journal_id) && typeof row.date === "string" && typeof row.digest === "string" && /^[a-f0-9]{64}$/.test(row.digest) &&
+  Array.isArray(row.books) && row.books.every(book => typeof book?.key === "string" && typeof book.date === "string") && Array.isArray(row.shown) && row.shown.every(key => typeof key === "string");
 export const ownEntryAnswers = createConnectionScopedBundleStore<OwnEntryAnswer>({
   besideRulesFile: true,
   fileName: "lightyear-own-entries.json", label: "Lightyear answers about entries made by hand",
   keyOf: row => String(row.journal_id), maxEntries: Number.MAX_SAFE_INTEGER,
   normalizeOwn: rows => {
-    const seen = new Set<number>();
-    for (const row of rows) {
-      if (!Number.isSafeInteger(row.journal_id) || seen.has(row.journal_id) || typeof row.digest !== "string" || !/^[a-f0-9]{64}$/.test(row.digest) || !Array.isArray(row.books) ||
-          typeof row.date !== "string" || row.books.some(book => typeof book?.key !== "string" || typeof book.date !== "string") || !Array.isArray(row.shown) || row.shown.some(key => typeof key !== "string")) throw new Error("Invalid Lightyear answers about entries made by hand.");
-      seen.add(row.journal_id);
-    }
+    if (!rows.every(isOwnEntryAnswer) || new Set(rows.map(row => row.journal_id)).size !== rows.length) throw new Error("Invalid Lightyear answers about entries made by hand.");
     return [...rows];
   },
 });

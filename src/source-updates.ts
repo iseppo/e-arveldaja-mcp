@@ -1,6 +1,7 @@
 import { isLhvIban } from "./lhv/lhv-tip.js";
 import { todayInTallinn } from "./local-date.js";
 import { effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory } from "./accounting-rules.js";
+import { completeThroughOf } from "./lightyear/settlement.js";
 import { tradeHistory } from "./lightyear/trade-history.js";
 import { defaultUsdPoolStore } from "./lightyear/usd-pool.js";
 import { readStatementBalances } from "./statement-balance-store.js";
@@ -37,13 +38,12 @@ export interface LightyearSourceAccount {
   last_booking_style?: "monthly" | "per_trade";
   /**
    * Monthly frequency for the next period (the recorded setting, else the last booking style): the first full
-   * calendar month after `booked_through`, when that month has already ended (UTC).
+   * calendar month after `booked_through`, when all of that month can already be booked (a week after its end, UTC).
    */
   next_closed_month?: string;
   /**
-   * Per-trade frequency for the next period: the day after `booked_through`, or `booked_through` itself when that
-   * per-trade booking came from the Account Statement CSV (the file may lack that day's later fills), so the window overlaps it; the duplicate
-   * check handles the overlap. Absent when that day is today UTC or later (nothing closed to book yet).
+   * Per-trade frequency for the next period: `booked_through` itself, since that day can have later fills (what is booked is
+   * recognised), or the day after a monthly journal. Absent when nothing from that day on can be booked yet.
    */
   next_from?: string;
 }
@@ -70,8 +70,8 @@ const WISE_TEXT = {
   message_et: "Wise viimase 90 päeva tegevust saab lugeda Wise MCP kaudu (kui see on ühendatud) ülevaatuseks ning soovi korral teha kontrollitud tasudeta EUR maksetest ja muus valuutas kaardimaksetest (EUR-is maha läinud summas) kinnitamata pangatehingute mustandid. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
 };
 const LIGHTYEAR_TEXT = {
-  message: "Lightyear activity can be read through the Lightyear MCP (when connected). Trades are booked per trade (through yesterday) or as one journal per closed month, as the company has chosen; income and money kept in USD too. Dollar movements of the last week can be held until they have settled. No CSV is needed.",
-  message_et: "Lightyeari tegevust saab lugeda Lightyear MCP kaudu (kui see on ühendatud). Tehingud kirjendatakse ettevõtte valiku järgi kas tehinghaaval (kuni eilseni) või ühe kandena iga lõppenud kuu kohta; samuti tulud ja USD-s hoitav raha. Viimase nädala dollariliikumised võivad oodata, kuni need on arveldatud. CSV-d pole vaja.",
+  message: "Lightyear activity can be read through the Lightyear MCP (when connected). Trades are booked per trade or as one journal per closed month, as the company has chosen; income and money kept in USD too. Everything can be booked once it is older than a week, because Lightyear shows some movements only after a few days. No CSV is needed.",
+  message_et: "Lightyeari tegevust saab lugeda Lightyear MCP kaudu (kui see on ühendatud). Tehingud kirjendatakse ettevõtte valiku järgi kas tehinghaaval või ühe kandena iga lõppenud kuu kohta; samuti tulud ja USD-s hoitav raha. Kirjendada saab kõike, mis on vanem kui nädal, sest osa liikumisi näitab Lightyear alles mõne päeva pärast. CSV-d pole vaja.",
 };
 
 const IBAN = /^EE\d{18}$/;
@@ -181,8 +181,7 @@ function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): L
   } catch {
     // optional evidence
   }
-  const lastClosedMonth = addMonths(todayUtc.slice(0, 7), -1);
-  const yesterdayUtc = addDays(todayUtc, -1);
+  const complete = completeThroughOf(todayUtc), lastClosedMonth = addMonths(addDays(complete, 1).slice(0, 7), -1);
   return [...accounts].sort().map(lightyear_account => {
     const booked = latest.get(lightyear_account);
     if (booked === undefined) return { lightyear_account };
@@ -197,7 +196,7 @@ function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): L
       booked_through: booked.date,
       last_booking_style: booked.style,
       ...(style === "monthly" && next <= lastClosedMonth ? { next_closed_month: next } : {}),
-      ...(style === "per_trade" && from <= yesterdayUtc ? { next_from: from } : {}),
+      ...(style === "per_trade" && from <= complete ? { next_from: from } : {}),
     };
   });
 }

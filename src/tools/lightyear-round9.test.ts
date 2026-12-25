@@ -76,6 +76,13 @@ describe("review 9, first part", () => {
     for (const row of [...early, ...late]) expect(named(april, row) || events(april).some(event => event.ref.includes(row.ref)), `${row.kind}: ${april.text.slice(0, 3000)}`).toBe(true);
     expect(live(april).filter(journal => lines(journal)[1120] === 8).length).toBeLessThanOrEqual(1);
   });
+  it("5: without its saved start line, an installation asks for one after the last entry of these tools", async () => {
+    const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-03-20T09:00:00Z", 17100)]);
+    const first = await book(rows, { ...MARCH, through: "2026-03-15" }, BOTH, start("fifo", 0)), kept = made(first);
+    expect(kept, first.text).toHaveLength(1);
+    const lost = { ...start("fifo", null), journals: kept }, { payload } = await tool("trades", lost).run({ ...input(MARCH, rows), reporting_method: "efs_fair_value", dry_run: true });
+    expect([payload.category, payload.error]).toEqual(["lightyear_start_line_missing", expect.stringContaining("as_of 2026-03-10")]);
+  });
   it("5: another account id in a new installation books nothing again", async () => {
     const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100, 2)]);
     const first = await book(rows, { ...MARCH, source: "mcp", through: "2026-03-10" }, BOTH, start("fifo", 0));
