@@ -470,9 +470,9 @@ const PROMPT_DEFINITIONS = [
   {
     name: "lightyear-booking",
     slug: "lightyear-booking",
-    description: "Book Lightyear investment trades and distributions into e-arveldaja journals. Use connected Lightyear activity for eligible monthly trades or original CSV exports.",
+    description: "Book Lightyear investment trades and distributions into e-arveldaja journals. Use connected Lightyear activity or original CSV exports.",
     argsSchema: {
-      source: z.enum(["auto", "lightyear_mcp", "csv_file"]).optional().describe("Default auto uses authorised connected activity for monthly trades unless a file is supplied."),
+      source: z.enum(["auto", "lightyear_mcp", "csv_file"]).optional().describe("Default auto uses authorised connected activity unless a file is supplied."),
       month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional().describe("Closed calendar month YYYY-MM for the Lightyear import."),
       file_path: optionalAbsolutePath("Absolute path to Lightyear AccountStatement CSV file"),
       file_ref: optionalFileReference("Statement file reference from the accounting inbox"),

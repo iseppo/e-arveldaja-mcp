@@ -422,7 +422,7 @@ const WORKFLOWS: WorkflowGuide[] = [
     id: "lightyear-booking",
     prompt: "lightyear-booking",
     title: "Lightyear Booking",
-    summary: "Use connected Lightyear activity for eligible monthly trades or CSV exports for trades and income after dry-run review.",
+    summary: "Use connected Lightyear activity or CSV exports for trades and income after dry-run review.",
     when_to_use: ["Lightyear account statement", "investment trades", "dividends", "capital gains", "broker CSV"],
     required_inputs: ["Connected Lightyear MCP activity or Lightyear AccountStatement CSV (one complete calendar month for a monthly journal)", "investment account", "broker cash account", "reconciled opening holdings for MCP and calculated FIFO or weighted average, or Capital Gains CSV exported with the company's method", "booking accounts"],
     primary_tools: ["parse_lightyear_statement", "parse_lightyear_capital_gains", "lightyear_portfolio_summary", "book_lightyear_trades", "book_lightyear_distributions", "book_lightyear_fx_revaluation"],
@@ -433,7 +433,7 @@ const WORKFLOWS: WorkflowGuide[] = [
     next_actions: [{
       tool: "parse_lightyear_statement",
       args: { file_path: "<absolute Lightyear AccountStatement CSV path>" },
-      why: "For authorised monthly trades without a file, use lightyear-booking with listAccounts and listActivity, passing mcp_activity instead of file_path. Otherwise parse the statement first so trades, distributions, FX warnings, and skipped entries are visible before booking.",
+      why: "Without a file, use lightyear-booking with listAccounts and listActivity, passing mcp_activity instead of file_path. Otherwise parse the statement first so trades, distributions, FX warnings, and skipped entries are visible before booking.",
     }],
     keywords: ["lightyear", "investment", "investments", "trades", "dividend", "dividends", "distribution", "capital gains", "broker", "portfolio", "csv"],
   },
@@ -695,12 +695,11 @@ export function registerWorkflowRecommendationTools(
       const connected = selected.id === "lightyear-booking" && !/csv|file|fail|statement|väljavõt|offline/.test(request);
       const lightyearReview = connected && / (?:view|review|show|check|list|vaata|näita|kontrolli|saldo|balance)/.test(request)
         && !/ (?:book|import|draft|kirjenda|koondkan|raamatupidamis|mustand)/.test(request);
-      const lightyearAuto = connected && !/dividend|intress|interest|distribution/.test(request);
       const best: WorkflowGuide = lightyearReview ? {
         ...selected, title: "Review Lightyear activity or balances", summary: "Use the connected Lightyear account for a read-only check.",
         prompt_arguments: { source: "lightyear_mcp" }, required_inputs: ["authorised Lightyear account"],
         primary_tools: [], next_actions: [], risk_policy: { default_mode: "read_only", interrupt_when: ["ambiguous account"] },
-      } : lightyearAuto ? { ...selected, next_actions: [] } : selected;
+      } : connected ? { ...selected, next_actions: [] } : selected;
       return toolResponse({
         action: "recommended",
         entity: "workflow",
@@ -724,9 +723,9 @@ export function registerWorkflowRecommendationTools(
               recommendation: "Use listAccounts and the requested read-only balance or activity tools. No draft or ledger accounts needed.",
               why: "Only the requested account data is needed.",
               approval_required: false,
-            }] : lightyearAuto ? [{
+            }] : connected ? [{
               kind: "review_item",
-              label: "Choose the Lightyear account and month",
+              label: "Choose the Lightyear account and period",
               recommendation: "Use lightyear-booking with source=auto. For authorised connected imports read listAccounts and all listActivity pages, then pass mcp_activity to parse_lightyear_statement.",
               why: "Check coverage before asking for a missing statement.",
               approval_required: false,

@@ -101,7 +101,7 @@ describe("P01/P03-P08 rendered business instructions", () => {
     const ly = render("lightyear-booking", "standard");
     expect(ly).toContain("final trade preview");
     expect(ly).toContain("TSD lisa 7");
-    expect(ly).toContain("60 seconds");
+    expect(ly).toContain("is paid from USD kept at Lightyear");
   });
   it("keeps the approved effects consistent with the guided profile", () => {
     const receipts = render("receipt-batch", "guided");

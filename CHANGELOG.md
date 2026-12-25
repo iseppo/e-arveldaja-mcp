@@ -2,9 +2,23 @@
 
 ## [Unreleased]
 
+**With Lightyear connected, you no longer need to download any file for the bookkeeping of your trades and income.** Before, the assistant asked for the account statement (CSV) for purchases paid from dollars kept at Lightyear, for dollar dividends and interest, and for comparing FIFO and weighted average. Now it reads all of this from the Lightyear connection and books it with the same amounts and accounts. The CSV files work as before.
+
+Details: `mcp_activity` works in `parse_lightyear_statement`, `book_lightyear_trades`, `book_lightyear_distributions` (`fx_source: "ecb"` for dollars), `book_lightyear_fx_revaluation` and `lightyear_portfolio_summary` with `compare_cost_methods`. Dollar movements of the last seven days are held until their conversion can have settled. The assistant can pass Lightyear's answers as files (`page_files`) and reuse them during the day (`activity_ref`). If a page is missing or the reading starts too late, the refusal names the call to make. Investment plan purchases, foreign shares traded as depositary receipts and amounts whose fraction of a cent Lightyear cut off are accepted too.
+
+**You no longer have to type your opening holdings.** The assistant computes them from the whole Lightyear history and shows them. Nothing is booked until you confirm them. If a security's price jumped as in a share split, it asks you for the ratio and never guesses.
+
+Details: `cost_basis.opening_from_history`, with `splits`, `no_split_isins` and `confirmed_opening`. An incomplete history is refused. If your books show other values, give those as `lots`.
+
+**A trade or payment already booked from one source is not booked again from the other.** This now also covers dollars kept at Lightyear and conversions. If the assistant cannot be sure, it holds the row and names the entry to compare.
+
+**A dividend is no longer paired with a conversion made earlier the same day.** Dollars exchanged before the dividend arrived cannot come from it. Such a dividend is now treated as dollars kept at Lightyear. Entries already booked do not change.
+
+Details: applies when both times are known. The method comparison follows the same rule instead of refusing.
+
 **You can now compare FIFO and weighted average even if you buy US shares with dollars kept at Lightyear.** Before, the comparison refused as soon as one purchase or sale used dollars from the account, which is the ordinary case for US shares. Now the dollars are valued as in booking: with European Central Bank rates and their average carrying amount. The result says so, and shows the exchange gain or loss separately from the gains on securities. The figures may differ from your books if the past was booked differently.
 
-Details: `compare_cost_methods` runs the booking engine over an in-memory USD balance that starts empty, and changes no bookkeeping, USD or trade history data. ECB rates are requested by the year, not by the day. EUR to USD conversions without a purchase count at their actual euro amount. When a conversion's printed rate differs from its amounts only by rounding, the amounts are used (`conversions_with_rounded_rate`). It still refuses a USD movement without a euro amount, a conversion dated after the purchase it would pay or before the income it would settle, a conversion whose printed rate does not match its amounts, an unclear order within one second, a statement that does not start with an empty USD balance and a missing ECB rate, also when the ECB data lacks a day on which it normally publishes one, and names the day where it can. Booking has not changed.
+Details: `compare_cost_methods` runs the booking engine over an in-memory USD balance that starts empty, and changes no bookkeeping, USD or trade history data. ECB rates are requested by the year, not by the day. EUR to USD conversions without a purchase count at their actual euro amount. When a conversion's printed rate differs from its amounts only by rounding, the amounts are used (`conversions_with_rounded_rate`). It still refuses a USD movement without a euro amount, a conversion dated after the purchase it would pay, a conversion whose printed rate does not match its amounts, an unclear order within one second, a statement that does not start with an empty USD balance and a missing ECB rate, also when the ECB data lacks a day on which it normally publishes one, and names the day where it can. Booking has not changed.
 
 **The comparison can take share splits into account.** Lightyear's account statement does not show splits, so the comparison could not follow shares bought before one. Tell the assistant the day and the ratio. If a price changes to about half or double between two trades while you hold the shares, or more is sold than held, the assistant names the security and asks. It never assumes a split.
 
