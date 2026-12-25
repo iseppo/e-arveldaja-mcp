@@ -177,14 +177,14 @@ import {
   type LightyearBookingFrequency, type LightyearBookingFrequencyEntry, type SaveLightyearBookingFrequencyResult,
 } from "../accounting-rules.js";
 import { activityHelp, activitySchema, openActivity, wholeHistory, type LightyearActivity } from "../lightyear/mcp-activity.js";
-import { checkMcpAccountBinding } from "../lightyear/mcp-account-binding.js";
+import { checkMcpAccountBinding, type McpAccountBindingIssue } from "../lightyear/mcp-account-binding.js";
 import { verifyMixedHistory } from "../lightyear/verify-mixed-history.js";
 import { dayBefore } from "../financial-period.js";
 import { groupMonthlyBuys, monthEnd, monthlyBuysSchema, monthlySummary, type MonthlySummary } from "../lightyear/monthly-buys.js";
 import { inspectMonthlyDuplicate, monthlyTitlesMatch, readMonthlyJournal } from "../lightyear/monthly-inspection.js";
 import { reserveMonthlyEvents } from "../lightyear/monthly-mixed-events.js";
 import { savePeriods } from "../lightyear/cost-method-periods.js";
-import { bindPriorHistory, duplicateMethodWarnings, planCostMethod, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, monthlyMembers, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, withDeletedJournals, type CostMethodPlan, type MethodDecision, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { bindPriorHistory, duplicateMethodWarnings, planCostMethod, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, monthlyFills, monthlyMembers, type MonthlyFill, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, withDeletedJournals, type CostMethodPlan, type MethodDecision, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
@@ -609,15 +609,22 @@ function unknownTypesWarning(rows: readonly AccountStatementRow[]): string | und
 }
 
 /**
- * The broker dimension the journals actually post to: the passed id, or the
+ * The dimension the journals actually post to: the passed id, or the
  * account's only dimension that posting validation auto-fills. Keys the MCP
  * account binding, so a run that omits the dimension is the same target.
  */
-async function resolvedBrokerDimension(api: ApiContext, brokerAccount: number, brokerDimensionId: number | undefined): Promise<number | null> {
-  const posting: LyPosting = { accounts_id: brokerAccount, ...(brokerDimensionId !== undefined ? { accounts_dimensions_id: brokerDimensionId } : {}), type: "D", amount: 0 };
+async function resolvedDimension(api: ApiContext, account: number, dimensionId: number | undefined): Promise<number | null> {
+  const posting: LyPosting = { accounts_id: account, ...(dimensionId !== undefined ? { accounts_dimensions_id: dimensionId } : {}), type: "D", amount: 0 };
   const [accounts, dimensions] = await Promise.all([api.readonly.getAccounts(), api.readonly.getAccountDimensions()]);
   validatePostingDimensions([posting], accounts, dimensions);
   return posting.accounts_dimensions_id ?? null;
+}
+
+/** Checks the MCP account binding; with `persist` it is also saved. */
+type McpAccountBinder = (persist: boolean) => McpAccountBindingIssue | undefined;
+async function mcpAccountBinder(api: ApiContext, target: { lightyear_account: string; broker_account: number; broker_dimension_id?: number }, digest: string, rebind: boolean): Promise<McpAccountBinder> {
+  const resolved = { ...target, broker_dimension_id: await resolvedDimension(api, target.broker_account, target.broker_dimension_id) };
+  return persist => checkMcpAccountBinding(resolved, digest, rebind, persist);
 }
 
 function planErrorResult(category: string, message: string) {
@@ -771,6 +778,8 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
   costMethod?: { plan: CostMethodPlan; decision: MethodDecision };
   /** Last check before the method is saved and before each POST, on the journal list just read for it. */
   stillAllowed?: () => Promise<boolean>;
+  /** Saves which Lightyear account the MCP references come from. Called after every check, directly before the first write. */
+  bindAccount?: McpAccountBinder;
   /** Document-number key; default LY:{reference}. */
   docKey?: (command: C) => DocKey;
 }): Promise<{ executionReport: PlanExecutionReport; createdByIndex: LightyearCreatedByIndex } | null> {
@@ -846,6 +855,11 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
         return { outcome: "failed", error_code: "usd_pool_source_unbound", mutation_occurred: false };
       }
       if (poolEvent && params.pool) {
+        const binding = poolEvent.source_evidence && params.bindAccount?.(true);
+        if (binding) {
+          createdByIndex.set(index, { status: "failed" });
+          return { outcome: "failed", error_code: binding.code, mutation_occurred: false };
+        }
         // Journal-free conversions commit in one step. All other events
         // must reserve a fresh intent before the first external write.
         try {
@@ -870,6 +884,13 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
       const historyUnavailable = new Error("Lightyear reference history could not be verified before creation");
       const reservation = { reference: command.reference, date: command.date, postings, journal_id: null };
       const reservationFailed = new Error("Unable to reserve Lightyear journal");
+      let reservationCode = "lightyear_reservation_failed";
+      const bindOrFail = () => {
+        const binding = params.bindAccount?.(true);
+        if (!binding) return;
+        reservationCode = binding.code;
+        throw reservationFailed;
+      };
       const tradeChanged = new Error("Lightyear orders changed before creation");
       const refs = orderRefs(command);
       let monthlyEvents: ReturnType<typeof reserveMonthlyEvents> | undefined;
@@ -911,6 +932,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
               // Pool intents already reserve the reference. Persist the owner's
               // method separately so a pool replacement cannot erase it.
               if (poolEvent) {
+                bindOrFail();
                 if (methodPoolBuy) {
                   try { trade = reserveTrade(command, postings); } catch { throw reservationFailed; }
                   if (!trade) throw reservationFailed;
@@ -926,6 +948,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
               }
               if (hold?.code === "usd_pool_unavailable") throw historyUnavailable;
               if (hold) throw historyChanged;
+              bindOrFail();
               try {
                 reserved = journalReservations.upsertIf([reservation], rows => !rows.some(row => refs.has(row.reference)));
                 if (reserved && (params.tool === "book_lightyear_trades" || command.conversion_reference)) trade = reserveTrade(command, postings);
@@ -958,7 +981,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
         if (error === reservationFailed) {
           if (poolEvent && params.pool) dropPoolIntent(params.pool, poolEvent);
           createdByIndex.set(index, { status: "failed" });
-          return { outcome: "failed", error_code: "lightyear_reservation_failed", mutation_occurred: false };
+          return { outcome: "failed", error_code: reservationCode, mutation_occurred: false };
         }
         if (error === historyChanged || error === historyUnavailable) {
           createdByIndex.set(index, { status: "failed" });
@@ -1760,6 +1783,7 @@ export function registerLightyearTools(
     const journals = await api.journals.listAll();
     const booked = new Set(journals.filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim().replace(/^LY:/, "")));
     for (const record of usdPoolStore.read() ?? []) if (record.record === "event" && record.state === "committed") booked.add(record.ref);
+    for (const row of context) if (row.booked_with_conversion !== undefined) booked.add(row.booked_with_conversion);
     try {
       tradeHistory.reset();
       for (const [reference, members] of monthlyMembers(tradeHistory.read() ?? [])) if (booked.has(reference)) for (const member of members) booked.add(member);
@@ -1783,7 +1807,6 @@ export function registerLightyearTools(
       date_from: z.string().optional().describe("Only include entries from this date (YYYY-MM-DD)"),
       date_to: z.string().optional().describe("Only include entries up to this date (YYYY-MM-DD)"),
       include_rows: z.boolean().optional().describe("Include individual trade/distribution rows (default false — summary only)"),
-    for (const row of context) if (row.booked_with_conversion !== undefined) booked.add(row.booked_with_conversion);
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Short Lightyear account code (e.g. CHZELUU). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it."),
     },
     { ...readOnly, openWorldHint: true, title: "Parse Lightyear Account Statement" },
@@ -2255,16 +2278,22 @@ export function registerLightyearTools(
           if (as_of !== dayBefore(activity.period.from)) throw new CostBasisError(`as_of must be ${dayBefore(activity.period.from)}, the day before the period.`);
           const { confirmed_opening, ...splits } = opening_from_history;
           const opening = await openingFromHistory(wholeHistory(activity, activityInput, as_of), activity.rows, { ...splits, method, reporting_method }, deps.ecb);
-          // The owner confirmed these holdings for this company, account, day and method, and not for another one.
+          // The owner confirmed these holdings for this company, account, day and method, and for these accounts in the books.
+          const inBooks = {
+            investment_account, investment_dimension_id: await resolvedDimension(api, investment_account, investment_dimension_id),
+            broker_account, broker_dimension_id: await resolvedDimension(api, broker_account, broker_dimension_id),
+          };
+          const named = (account: number, dimension: number | null) => account + (dimension === null ? "" : ` (dimension ${dimension})`);
           const opening_confirmation = sha256(stripUndefinedDeep([String(api.journals.connectionFingerprint), lightyear_account!.toUpperCase(), activity.period.account_digest,
-            as_of, method, reporting_method, reconciliation_id, splits, opening.opening_sha256]));
+            as_of, method, reporting_method, reconciliation_id, splits, opening.opening_sha256, inBooks]));
           if (confirmed_opening !== opening_confirmation) {
             return { content: [{ type: "text", text: toMcpJson({
               status: "opening_confirmation_required", mutation_occurred: false, method, as_of, reconciliation_id,
               opening_confirmation, holdings: opening.holdings.map(holding => ({ ...holding, ticker: wrapUntrustedOcr(holding.ticker) ?? "" })), total_carrying_eur: opening.total_carrying_eur,
-              ...splits,
+              ...splits, ...inBooks,
               ...(confirmed_opening ? { warning: "The holdings, or what they are used for, are not what was confirmed before." } : {}),
-              next_action: `Show the owner these holdings at the end of ${as_of}. Compare the quantities with Lightyear and the total with the investment account in the books (compute_account_balance, date_to ${as_of}). ` +
+              next_action: `Show the owner these holdings at the end of ${as_of}. Compare the quantities with Lightyear and the total with investment account ${named(investment_account, inBooks.investment_dimension_id)} in the books (compute_account_balance, date_to ${as_of}). ` +
+                `Purchases and sales will go through broker account ${named(broker_account, inBooks.broker_dimension_id)}. ` +
                 "They can differ if earlier trades were booked in another way (other fee treatment, other exchange rates, a revaluation): then use the books' values as lots. " +
                 "When the owner confirms, repeat this call with opening_from_history.confirmed_opening = opening_confirmation. Nothing is booked yet.",
             }) }] };
@@ -2324,12 +2353,11 @@ export function registerLightyearTools(
       if (rebind_mcp_account_id !== undefined && !activity) {
         return planErrorResult("lightyear_activity_review", "rebind_mcp_account_id applies only with mcp_activity.");
       }
-      /** MCP references derive from account_id: bind it to the Lightyear account and broker target (persist on execute). */
-      const accountBindingIssue = async (persist: boolean) => {
-        if (!activity) return undefined;
-        const issue = checkMcpAccountBinding({ lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id: await resolvedBrokerDimension(api, broker_account, broker_dimension_id) },
-          activity.evidence.account_digest, rebind_mcp_account_id === true, persist);
-        return issue ? planErrorResult(issue.code, issue.message) : undefined;
+      /** MCP references derive from account_id: bind it to the Lightyear account and broker target. Saved only with the first write. */
+      const bindAccount = activity && await mcpAccountBinder(api, { lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id }, activity.evidence.account_digest, rebind_mcp_account_id === true);
+      const accountBindingIssue = () => {
+        const issue = bindAccount?.(false);
+        return issue && planErrorResult(issue.code, issue.message);
       };
       const fundingTickers = lightyearFundingTickers(skipSet);
 
@@ -2370,6 +2398,7 @@ export function registerLightyearTools(
         }
         const monthlySources = new Map<string, "mcp" | "csv">();
         let members = new Map<string, Set<string>>();
+        let fills = new Map<string, MonthlyFill[]>();
         let historyRows: TradeHistoryRow[] | undefined;
         try {
           tradeHistory.reset();
@@ -2379,9 +2408,11 @@ export function registerLightyearTools(
             if (row.kind === "Mixed") monthlySources.set(row.reference, row.mixed_summary?.source === "lightyear_mcp" ? "mcp" : "csv");
           }
           members = monthlyMembers(historyRows);
+          fills = monthlyFills(historyRows);
         } catch {
           monthlySources.clear(); // unknown source: month-edge rows are held
           members = new Map();
+          fills = new Map();
         }
         // Source switch CSV -> MCP: both sources date fills in UTC, but a CSV
         // downloaded before its last day ended lacks that day's later fills,
@@ -2481,12 +2512,18 @@ export function registerLightyearTools(
           // A monthly journal of the fill's month covers it when it came from
           // MCP and its saved rows hold this order (a fill can settle after
           // that month was read). One from the CSV (or unknown) may come
-          // from a file downloaded before the last day ended, so it covers only
-          // fills before the last day. Cash-fund sweeps are not booked.
+          // from a file downloaded before the last day ended, so a fill of the
+          // last day must be in its saved rows: under its logged name, or as
+          // the one row with the same second, side, security and quantity.
+          // Cash-fund sweeps are not booked.
           const names = loggedNames(activity, frequencyAccount);
           const covered = (o: typeof activity.earlyOrders[number]) => {
             if (!frequencyAccount || !numbers.has("LY:" + monthRef(o))) return false;
-            return monthlySources.get(monthRef(o)) === "mcp" ? !!members.get(monthRef(o))?.has(o.reference) : o.date !== monthEnd(o.date.slice(0, 7));
+            if (monthlySources.get(monthRef(o)) === "mcp") return !!members.get(monthRef(o))?.has(o.reference);
+            if (o.date !== monthEnd(o.date.slice(0, 7)) || members.get(monthRef(o))?.has(names.get(o.reference) ?? o.reference)) return true;
+            const same = (fill: MonthlyFill, order: typeof o) => fill.ts === order.ts && fill.side === order.side && fill.isin !== "" && fill.isin === order.isin && fill.quantity === order.quantity;
+            const saved = (fills.get(monthRef(o)) ?? []).filter(fill => same(fill, o));
+            return saved.length === 1 && activity.earlyOrders.filter(order => same(saved[0]!, order)).length === 1;
           };
           const open = activity.earlyOrders.filter(o => !skipSet.has(o.ticker) && !numbers.has("LY:" + (names.get(o.reference) ?? o.reference)) && !covered(o));
           const byContent = await contentBookedReferences({ api, journals: guard.journals, target, ownReferences: new Set(names.values()),
@@ -2734,7 +2771,7 @@ export function registerLightyearTools(
           : [];
 
       if (isDryRun) {
-        const bindingIssue = await accountBindingIssue(false);
+        const bindingIssue = accountBindingIssue();
         if (bindingIssue) return bindingIssue;
         const built = await buildTradesProjection().catch(error => error instanceof CostBasisError
           ? { error: planErrorResult("lightyear_cost_basis_review", error.message) } : previewLockFailure(error));
@@ -2834,7 +2871,7 @@ export function registerLightyearTools(
       if (typeof storedFingerprint !== "string" || storedFingerprint !== fingerprint(projection, register)) {
         return planErrorResult("plan_drift", "The reviewed Lightyear trade plan no longer matches the current ledger, source and USD pool.");
       }
-      const bindingIssue = await accountBindingIssue(true);
+      const bindingIssue = accountBindingIssue();
       if (bindingIssue) return bindingIssue;
 
       const guard = await BookingGuard.load(api);
@@ -2846,6 +2883,7 @@ export function registerLightyearTools(
         category: LIGHTYEAR_TRADE_CREATE_CATEGORY,
         tool: "book_lightyear_trades",
         auditDetails: command => command.auditDetails,
+        ...(bindAccount ? { bindAccount } : {}),
         ...(projection.costMethod ? { costMethod: { plan: projection.costMethod, decision } } : {}),
         ...(projection.costMethod?.periods.some(period => period.from) ? { stillAllowed: async () => {
           if (await movedYearStart(api, projection.costMethod, projection.methodChange, false)) return false;
@@ -2955,15 +2993,14 @@ export function registerLightyearTools(
       if (rebind_mcp_account_id !== undefined && !activity) {
         return planErrorResult("lightyear_activity_review", "rebind_mcp_account_id applies only with mcp_activity.");
       }
-      /** MCP references derive from account_id: bind it to the Lightyear account and broker target (persist on execute). */
-      const accountBindingIssue = async (persist: boolean) => {
-        if (!activity) return undefined;
-        const issue = checkMcpAccountBinding({ lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id: await resolvedBrokerDimension(api, broker_account, broker_dimension_id) },
-          activity.evidence.account_digest, rebind_mcp_account_id === true, persist);
-        return issue ? planErrorResult(issue.code, issue.message) : undefined;
+      /** MCP references derive from account_id: bind it to the Lightyear account and broker target. Saved only with the first write. */
+      const bindAccount = activity && await mcpAccountBinder(api, { lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id }, activity.evidence.account_digest, rebind_mcp_account_id === true);
+      const accountBindingIssue = () => {
+        const issue = bindAccount?.(false);
+        return issue && planErrorResult(issue.code, issue.message);
       };
       {
-        const bindingIssue = await accountBindingIssue(false);
+        const bindingIssue = accountBindingIssue();
         if (bindingIssue) return bindingIssue;
         const early = activity && await unbookedEarly(activity, lightyear_account!.toUpperCase(), row => !["Buy", "Sell", "Conversion"].includes(row.type), { broker_account, broker_dimension_id });
         if (early) return planErrorResult("lightyear_activity_review", early);
@@ -2980,7 +3017,11 @@ export function registerLightyearTools(
         distributions: LightyearDistribution[];
         warnings: string[];
         fxOutcomes: FrozenFxOutcomes;
+        /** The journal list this reading was compared with, read at most once. */
+        journals: () => Promise<Journal[]>;
       }> => {
+        let listed: Promise<Journal[]> | undefined;
+        const journals = () => listed ??= api.journals.listAll();
         if (activity) {
           const rows = await asBooked(activity.perTradeRows, lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, true, journals);
           const extracted = await extractLightyearDistributions(rows, fxSource, deps.ecb, frozen);
@@ -3008,6 +3049,7 @@ export function registerLightyearTools(
         distributions: LightyearDistribution[],
         warnings: string[],
         snapshot: FileInputSnapshot | undefined,
+        list: () => Promise<Journal[]>,
       ) => {
         const journals = distributions.length === 0 ? [] : await list();
         const lookups = distributions.map(d => ({ reference: d.reference, date: d.date }));
@@ -3017,11 +3059,7 @@ export function registerLightyearTools(
         existing.issues = await checkExistingReferences(api, journals, existing,
           [...distinct.values()].map(d => ({ reference: d.reference, date: d.date, cash: null })), { broker_account, broker_dimension_id });
         const conflictedRefs = findConflictedDistributionReferences(distributions);
-        /** The journal list this reading was compared with, read at most once. */
-        journals: () => Promise<Journal[]>;
         const ownRefCandidates = findDistributionOwnRefMismatches(indexJournalsByDay(journals), distributions, existing, conflictedRefs);
-        let listed: Promise<Journal[]> | undefined;
-        const journals = () => listed ??= api.journals.listAll();
         const routed = routeDistributionReviews({
           rows: distributions, existing, conflictedRefs, ownRefCandidates,
           legacyCandidates: new Map(), incompleteRows: new Set(), warnings: outWarnings,
@@ -3049,7 +3087,6 @@ export function registerLightyearTools(
             duplicates_skipped: booked.length,
             results,
             ...(outWarnings.length > 0 && { warnings: outWarnings }),
-        list: () => Promise<Journal[]>,
             ...(pending.length > 0
               ? draftConfirmationFields(results, { reason: "Confirm Lightyear distribution journals booked by book_lightyear_distributions.", pendingDuplicates: pending })
               : {
@@ -3239,7 +3276,7 @@ export function registerLightyearTools(
         if (storedPoolKey !== null && (planned.poolKey === null || poolKeyId(planned.poolKey) !== poolKeyId(storedPoolKey))) {
           return planErrorResult("plan_drift", "The USD pool this plan logs into changed since it was reviewed.");
         }
-        const bindingIssue = await accountBindingIssue(true);
+        const bindingIssue = accountBindingIssue();
         if (bindingIssue) return bindingIssue;
         const poolNotes: string[] = [];
         const execution = await executeLightyearJournalCommands<DistributionCommand>({
@@ -3249,6 +3286,7 @@ export function registerLightyearTools(
           tool: "book_lightyear_distributions",
           auditDetails: command => ({ effective_date: command.date, ...command.sourceFields, postings: command.postings.map(posting => ({ ...posting })) }),
           ...(storedPoolKey !== null ? { pool: { key: storedPoolKey, store: usdPoolStore, eventOf: command => command.poolEvent, notes: poolNotes } } : {}),
+          ...(bindAccount ? { bindAccount } : {}),
         });
         if (!execution) return consumedLockError();
         return {
@@ -3321,13 +3359,13 @@ export function registerLightyearTools(
       }
       if (accountErrors.length > 0) return toolError({ error: "Account validation failed", details: accountErrors });
 
+      const bindAccount = activity && await mcpAccountBinder(api, { lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id }, activity.evidence.account_digest, false);
       const evaluate = async (bindings: readonly unknown[], frozen: FrozenFxOutcomes | undefined, inLock: boolean) => {
         const snapshot = statementSource && await readCsvSnapshot(statementSource, FILE_REFERENCE_OPERATIONS.lightyearStatement, runtimeSafetyContext, bindings[0]);
         let rows: AccountStatementRow[];
         let period: { from: string; to: string } | null;
         if (activity) {
-          const binding = checkMcpAccountBinding({ lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id: await resolvedBrokerDimension(api, broker_account, broker_dimension_id) },
-            activity.evidence.account_digest, false, inLock);
+          const binding = bindAccount!(false);
           if (binding) return { error: planErrorResult(binding.code, binding.message) } as const;
           try {
             ({ rows, period } = operation === "opening" ? wholeHistory(activity, activityInput!, as_of) : { rows: activity.perTradeRows, period: activity.period });
@@ -3682,6 +3720,8 @@ export function registerLightyearTools(
         }
         const { evaluation } = result;
         if (evaluation.kind === "opening" || evaluation.kind === "checkpoint_only") {
+          const binding = bindAccount?.(true);
+          if (binding) return planErrorResult(binding.code, binding.message);
           try {
             usdPoolStore.upsert([{ ...evaluation.checkpoint, recorded_at: new Date().toISOString() }]);
             } catch {
@@ -3701,6 +3741,7 @@ export function registerLightyearTools(
           auditDetails: command => ({ effective_date: command.date, document_number: evaluation.event.document_number, postings: command.postings.map(p => ({ ...p })) }),
           pool: { key: storedKey, store: usdPoolStore, eventOf: () => evaluation.event, notes },
           docKey: () => docKey,
+          ...(bindAccount ? { bindAccount } : {}),
         });
         if (!execution) return consumedLockError();
         const { executionReport, createdByIndex } = execution;

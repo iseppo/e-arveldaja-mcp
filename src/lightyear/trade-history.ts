@@ -11,6 +11,7 @@ import type { Journal } from "../types/api.js";
 import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./monthly-buys.js";
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
 import type { PoolPosting, UsdPoolRecord, UsdPoolStore } from "./usd-pool.js";
+import { lightyearTimestampSeconds } from "./csv.js";
 import { isMcpReference } from "./cross-source.js";
 import { mixedRefs, mixedTitle, validMixed, type MixedMonth, type MixedSummary } from "./monthly-mixed.js";
 import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, methodChangeSchema, type CostBasisSummary, type CostMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
@@ -89,6 +90,18 @@ export function monthlyMembers(rows: readonly TradeHistoryRow[]): Map<string, Se
   const members = new Map<string, Set<string>>();
   for (const row of rows) if (row.kind === "Mixed" || row.kind === "Monthly") members.set(row.reference, new Set(historyRefs(row)));
   return members;
+}
+
+export interface MonthlyFill { ts: number | null; side: "Buy" | "Sell"; isin: string; quantity: number }
+
+/** Orders inside each saved monthly journal by content, for a source that names them differently. `ts` is the second of the fill. */
+export function monthlyFills(rows: readonly TradeHistoryRow[]): Map<string, MonthlyFill[]> {
+  return new Map(rows.flatMap((row): Array<[string, MonthlyFill[]]> => {
+    if (row.kind === "Monthly") return [[row.reference, (row.monthly_summary?.rows ?? []).map(({ datetime, isin, quantity }) => ({ ts: lightyearTimestampSeconds(datetime), side: "Buy", isin, quantity }))]];
+    if (row.kind !== "Mixed") return [];
+    return [[row.reference, (row.mixed_summary?.rows ?? []).flatMap(({ tradeType, date, time, isin, quantity }) =>
+      tradeType === "Conversion" ? [] : [{ ts: Date.parse(`${date}T${time}Z`) / 1000, side: tradeType, isin, quantity }])]];
+  }));
 }
 
 function rowCostBasis(row: TradeHistoryRow): OrderCostBasis | undefined {

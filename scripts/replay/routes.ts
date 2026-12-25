@@ -520,6 +520,7 @@ const openingQuestion = refined(z.strictObject({
   total_carrying_eur: z.number(),
   splits: z.array(z.strictObject({ isin: z.string(), first_day: z.string(), new_shares: z.number(), old_shares: z.number() })).optional(),
   no_split_isins: z.array(z.string()).optional(),
+  investment_account: z.number(), investment_dimension_id: z.number().nullable(), broker_account: z.number(), broker_dimension_id: z.number().nullable(),
   warning: z.string().optional(),
   next_action: z.string(),
 }), payload => Math.round(payload.holdings.reduce((sum, holding) => sum + holding.carrying_eur, 0) * 100) === Math.round(payload.total_carrying_eur * 100) ? []
