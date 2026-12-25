@@ -629,6 +629,7 @@ export function tradeHistoryHold(
     }
   }
   const methods = new Map(history.filter(h => (h.kind === "Buy" || h.kind === "Sell") && h.journal_id).map(h => [h.journal_id, h.reporting_method]));
+  const recorded = new Set(history.map(h => h.journal_id)), stated: Array<{ kind: string; method: TradeHistoryRow["reporting_method"]; date: string | undefined }> = [];
   const claimed = history.filter(h => historyRefs(h).some(ref => creating.has(ref)));
   if (claimed.length) {
     return overlap + " Already recorded: " + claimed.map(h => sandboxExternalText("LY:" + h.reference) +
@@ -671,10 +672,11 @@ export function tradeHistoryHold(
   for (const j of journals) {
     if (j.is_deleted) continue;
     const number = String(j.document_number ?? "").trim();
-    const explicit = /^Lightyear (?:Buy|Sell): .* \[(efs_micro_abridged_cost|efs_fair_value)\]$/.exec(j.title ?? "");
-    if (explicit && (!j.id || methods.get(j.id) !== explicit[1])) return missing;
-    // From 0.65 on the number names the movements, so such a journal stands without this file.
-    if (/^LY:MONTH:\S+$/i.test(number) && (!j.id || known.get(number.slice(3)) !== j.id)) return missing;
+    // An entry that is not in this file, such as after a loss of it, states its kind and method in its title.
+    const [, kind, , method] = /^Lightyear (?:(Buy|Sell): .* \[|\d{4}-\d{2} (EUR buys|trades) \(\d+\) )(efs_micro_abridged_cost|efs_fair_value)\b/.exec(j.title ?? "") ?? [];
+    if (kind && (!j.id || (methods.has(j.id) && methods.get(j.id) !== method))) return missing;
+    if (/^LY:MONTH:\S+$/i.test(number) && (!j.id || !method || (known.get(number.slice(3)) ?? j.id) !== j.id)) return missing;
+    if (method && !recorded.has(j.id!)) stated.push({ kind: kind ?? "Buy", method: method as TradeClaim["reporting_method"], date: j.effective_date?.slice(0, 10) });
     if (/^Lightyear \d{4}-\d{2} (?:EUR buys|trades) /.test(j.title ?? "") && !/^LY:MONTH:/.test(number)) return missing;
     if ((mixed ? creating : linked).has(number.replace(/^LY:/i, ""))) return overlap;
     if ((mixed || basis) && isOrder(number) && (afterOpening(j.id, j.effective_date?.slice(0, 10)) ||
@@ -714,6 +716,11 @@ export function tradeHistoryHold(
   for (const row of history) {
     if (row.kind === "Buy" && conflicts(row.reference, row.reporting_method)) return policy;
     const hold = checkPrior(row.kind, row.reporting_method, row.date);
+    if (hold) return hold;
+  }
+  for (const entry of stated) {
+    if (entry.kind === "Sell" && members.some(m => m.tradeType === "Buy" && (!entry.date || m.date <= entry.date))) return "An earlier or same-day purchase may change the disposal booked on " + entry.date + ". Reconcile the order of trades and recalculate the affected sales before booking.";
+    const hold = checkPrior(entry.kind, entry.method, entry.date);
     if (hold) return hold;
   }
   if (monthly || mixed || orders.length || duplicates.size || linked.size) {

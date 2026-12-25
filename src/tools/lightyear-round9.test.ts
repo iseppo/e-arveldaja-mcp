@@ -6,6 +6,7 @@ import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.j
 import { twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { poolOpening, POOL_KEY } from "../__fixtures__/lightyear-pool-harness.js";
 import { conversionEvidenceDigest, type ConversionEvidence, type UsdPoolRecord } from "../lightyear/usd-pool.js";
+import { tradeHistory } from "../lightyear/trade-history.js";
 import type { Journal } from "../types/api.js";
 
 /**
@@ -297,4 +298,46 @@ it("a period that is too long is cut at a day that is complete, not at the day b
   const after = await book(rowsOf([eurbuy("2026-03-11T09:00:00Z", 15100)]), { source: "mcp", from: "2026-03-01", through: "2026-03-11", readTo: "2026-03-12" }, ["trades"], start("fifo", 0));
   expect(made(after), after.text).toEqual([]);
   expect(after.text).toContain("End the period on 2026-03-04");
+});
+
+describe("what only the journals of the books show", () => {
+  const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-03-20T09:00:00Z", 17100)]);
+  it.each(SOURCES)("a monthly entry names its movements, also when this computer has lost its records of it (%s)", async source => {
+    const month: Part = { source, from: "2026-03-01", through: "2026-03-31", monthly: true, ...(source === "mcp" ? { month: "2026-03" } : {}) };
+    const first = await book(rows, month, ["trades"], start("fifo", 0));
+    expect(made(first), first.text).toHaveLength(1);
+    tradeHistory.reset();
+    tradeHistory.replace([]);
+    expect(tradeHistory.read()).toEqual([]);
+    const after = await book(rows, { ...MARCH, source }, ["trades"], first);
+    expect(made(after), after.text).toHaveLength(1);
+    expect(after.text).toContain('"duplicates_skipped":2');
+  });
+  it.each(["per trade", "monthly"].flatMap(kind => SOURCES.flatMap(source => [true, false].map(withoutLots => [kind, source, withoutLots] as const))))("an installation that lost all its records goes on after a new start line (%s, %s, without lots %s)", async (kind, source, withoutLots) => {
+    const all = [...rows, ...rowsOf([into("2026-03-21T09:00:00Z"), eurbuy("2026-04-10T09:00:00Z", 15300)], 5)];
+    const march: Part = { source, from: "2026-03-01", through: "2026-03-31", withoutLots, ...(kind === "monthly" ? { monthly: true, withoutLots: false, ...(source === "mcp" ? { month: "2026-03" } : {}) } : {}) };
+    const first = await book(all, march, ["trades"], start("fifo", 0)), kept = live(first);
+    expect(made(first).length, first.text).toBeGreaterThan(0);
+    const after = await book(all, { ...APRIL, source, withoutLots }, ["trades"], { ...start("fifo", null, kept), unseen: 0 });
+    expect(live(after).filter(journal => journal.effective_date! > "2026-04"), after.text).toHaveLength(1);
+    expect(live(after)).toHaveLength(kept.length + 1);
+  });
+  it.each(SOURCES)("a second entry with the same number is asked about, and nothing near it is booked before the answer (%s)", async source => {
+    const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-03-12T09:00:00Z", 17100)]);
+    const first = await book(rows.slice(0, 1), { ...MARCH, source }, ["trades"], start("fifo", 0)), [entry] = made(first);
+    first.env!.ledger.set(9960, { ...structuredClone(entry!), id: 9960 });
+    const twice = await book(rows, { ...MARCH, source }, ["trades"], first);
+    expect(twice.text).toContain("9960");
+    expect(twice.text).toContain("lightyear_own_entry");
+    expect(live(twice).filter(journal => journal.document_number === `LY:${keyOf(rows[1]!)}`)).toEqual([]);
+  });
+  it.each(SOURCES)("an entry that changed after the answer is asked about again (%s)", async source => {
+    // Not booked in this run, so the entry could still hold it.
+    const both = await book(rows.slice(0, 1), { ...MARCH, source, own: new Map([[8960, []]]), skip: "SAP" }, ["trades"], start("fifo", 0, [hand("2026-03-10", { 1550: 5, 1120: -5 })]));
+    expect(made(both), both.text).toEqual([]);
+    change(both, 8960, hand("2026-03-10", { 1550: 151, 1120: -151 }));
+    const after = await book(rows.slice(0, 1), { ...MARCH, source }, ["trades"], both);
+    expect(made(after), after.text).toEqual([]);
+    expect(after.text).toContain("lightyear_own_entry");
+  });
 });
