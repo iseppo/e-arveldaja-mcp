@@ -150,7 +150,8 @@ export async function rowOutcomes(input: OutcomeInput): Promise<RowOutcomes> {
       settled.add(row.reference).add(conversion.reference);
       matched.add(row.reference);
     }
-    pairs = pairs.filter(pair => !group.includes(pair) && !matched.has(pair.row.reference) && !used.has(pair.entry));
+    // The entry that a row names is in use from the start, but only by that row.
+    pairs = pairs.filter(pair => !group.includes(pair) && !matched.has(pair.row.reference) && !outcomes.has(pair.conversion.reference) && !taken.some(other => other.entry === pair.entry));
   }
 
   // 3. Journals of the other source, by day, title and amount.

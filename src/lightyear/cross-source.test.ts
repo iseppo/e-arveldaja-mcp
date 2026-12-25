@@ -67,6 +67,15 @@ describe("Lightyear cross-source checks", () => {
     expect(await found([old(80)], [...buy, ...conversion("CN-MCP-A"), ...conversion("CN-MCP-B")])).toEqual([["other_source", 1], "held", "held"]);
   });
 
+  it("recognises the conversion of every trade whose own journal is named", async () => {
+    const pair = (name: string, usd: number, eur: number) => [
+      ...twinOrder("2026-03-10T09:00:00Z", "Buy", "AMD", 1, usd, 0).rows.map(([date, , ...rest]) => [date!, `OR-MCP-${name}`, ...rest] as string[]),
+      ...twinConversion("2026-03-10T08:59:55Z", "EUR", eur, usd).rows.map(([date, , ...rest]) => [date!, `CN-MCP-${name}`, ...rest] as string[])];
+    const old = (id: number, name: string, eur: number) => ({ ...twin(id, `LY:OR-MCP-${name}`, "2026-03-10", [{ accounts_id: 1120, type: "C", amount: eur }, { accounts_id: 1550, type: "D", amount: eur }]), title: "Lightyear Buy: 1.000000 AMD (USD FX 0.8) [efs_fair_value]" });
+    expect(await found([old(1, "A", 80), old(2, "B", 88), old(3, "C", 96)], [...pair("A", 100, 80), ...pair("B", 110, 88), ...pair("C", 120, 96)]))
+      .toEqual([["reference", 1], ["together", 1], ["reference", 2], ["together", 2], ["reference", 3], ["together", 3]]);
+  });
+
   it("reads a journal without listed postings only when it decides a day, and once", async () => {
     const get = vi.fn(async (id: number) => twin(id, "LY:OR-A", "2026-03-10", [{ accounts_id: id === 1 ? 1999 : 1120, type: "C", amount: 5 }]));
     const read = { journals: { get } } as unknown as ApiContext;
