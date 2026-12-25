@@ -6,12 +6,10 @@ import { describe, expect, it } from "vitest";
 import { moduleFiles } from "../../scripts/architecture-ast.js";
 import { assertConstantBoundary, CONSTANT_BOUNDARIES, movedSite, rewrittenModuleSource, type ConstantBoundary, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
 import { createWorld, LHV_A } from "../__fixtures__/bank-scenario-world.js";
-import { twinConversion, twinOrder, twinPages } from "../__fixtures__/lightyear-twin.js";
 import type { AccountStatementRow } from "../lightyear/csv.js";
 import * as tradeExtraction from "../lightyear/trade-extraction.js";
 
 type TradeExtraction = typeof import("../lightyear/trade-extraction.js");
-type McpActivity = typeof import("../lightyear/mcp-activity.js");
 type BalanceCheck = typeof import("../statement-balance-check.js");
 type TradeProjection = typeof import("../lightyear/trade-projection.js");
 
@@ -39,56 +37,36 @@ function rows(fields: string[][]): AccountStatementRow[] {
   }));
 }
 
-/** A EUR→USD conversion (both legs) at `time`. */
+/** A EUR→GBP conversion (both legs) at `time`. */
 const conversion = (ref: string, time: string, eur: string, usd: string, rate: string, inverse: string) => [
   [`${SYNTHETIC_DAY} ${time}`, ref, "", "", "Conversion", "0", "EUR", "0", `-${eur}`, rate, "0", `-${eur}`, "0"],
-  [`${SYNTHETIC_DAY} ${time}`, ref, "", "", "Conversion", "0", "USD", "0", usd, inverse, "0", usd, "0"],
+  [`${SYNTHETIC_DAY} ${time}`, ref, "", "", "Conversion", "0", "GBP", "0", usd, inverse, "0", usd, "0"],
 ];
-const usdBuy = (ref: string, time: string, quantity: string, price: string, gross: string, fee = "0", net = gross) =>
-  [`${SYNTHETIC_DAY} ${time}`, ref, "NVDA", "US67066G1040", "Buy", quantity, "USD", price, gross, "0", fee, net, "0"];
+const gbpBuy = (ref: string, time: string, quantity: string, price: string, gross: string, fee = "0", net = gross) =>
+  [`${SYNTHETIC_DAY} ${time}`, ref, "NVDA", "US67066G1040", "Buy", quantity, "GBP", price, gross, "0", fee, net, "0"];
 
-const tradeDecision = (module: TradeExtraction, statement: string[][], options: Parameters<TradeExtraction["extractTrades"]>[1] = {}) =>
-  module.extractTrades(rows(statement), options).trades.filter(trade => trade.ccy === "USD" && !trade.cash_equivalent).map(trade => ({
+const tradeDecision = (module: TradeExtraction, statement: string[][]) =>
+  module.extractTrades(rows(statement)).trades.filter(trade => trade.ccy === "GBP" && !trade.cash_equivalent).map(trade => ({
     reference: trade.reference,
     conversion_ref: trade.conversion_ref ?? null,
-    pool: trade.pool ? { kind: trade.pool.kind, conversion_ref: trade.pool.conversion_ref } : null,
     review: trade.fx_review_reason?.code ?? null,
   })).sort((a, b) => a.reference.localeCompare(b.reference));
 
 // --------------------------------------------- statement trade↔conversion pairing
-// Two $50 buys at 10:00:00 and 10:05:00 and one €45 → $50 conversion `offset`
+// Two £50 buys at 10:00:00 and 10:05:00 and one €45 → £50 conversion `offset`
 // seconds from the first buy (Astra's example): a multi-candidate group.
 // Money moves in order: a conversion after the trade (positive offset) can only belong to a sale, so there both are sales, the second at 09:55:00.
 const mirrored = (row: string[]) => row.map((value, index) => index === 4 && value === "Buy" ? "Sell" : [8, 11].includes(index) && row[4] === "Conversion" ? (value.startsWith("-") ? value.slice(1) : `-${value}`) : value);
 const pairingStatement = (offset: number) => offset > 0 ? [
   ...conversion("CN-SYNPAIR1", clock(TEN + offset), "45.00", "50.00", "1.111111", "0.9"),
-  usdBuy("OR-SYNPAIR01", clock(TEN), "0.25", "200", "50.00"),
-  usdBuy("OR-SYNPAIR02", clock(TEN - 300), "0.25", "200", "50.00"),
+  gbpBuy("OR-SYNPAIR01", clock(TEN), "0.25", "200", "50.00"),
+  gbpBuy("OR-SYNPAIR02", clock(TEN - 300), "0.25", "200", "50.00"),
 ].map(mirrored) : [
   ...conversion("CN-SYNPAIR1", clock(TEN + offset), "45.00", "50.00", "1.111111", "0.9"),
-  usdBuy("OR-SYNPAIR01", clock(TEN), "0.25", "200", "50.00"),
-  usdBuy("OR-SYNPAIR02", clock(TEN + 300), "0.25", "200", "50.00"),
+  gbpBuy("OR-SYNPAIR01", clock(TEN), "0.25", "200", "50.00"),
+  gbpBuy("OR-SYNPAIR02", clock(TEN + 300), "0.25", "200", "50.00"),
 ];
 
-// ------------------------------------------------- smaller conversion (pool relief)
-// The worked funded buy (lightyear-funded-trades.test.ts): a $9.05 sweep sell, a
-// €349.91 → $390.95 conversion at 14:43:48 and a $400 buy `−offset` seconds
-// later; multi adds a second such conversion 30 s after the first.
-const FUNDING_SELL = [`${SYNTHETIC_DAY} 14:43:15`, "OR-SYNSWEEP1", "ICSUSSDP", "IE00B44QSF52", "Sell", "9.05", "USD", "1", "9.05", "0", "0", "9.05", "0"];
-const FUNDING = 14 * 3600 + 43 * 60 + 48;
-const fundingConversion = (ref: string, seconds: number) => [
-  [`${SYNTHETIC_DAY} ${clock(seconds)}`, ref, "", "", "Conversion", "0", "EUR", "0", "-349.91", "1.121196", "1.22", "-348.69", "0"],
-  [`${SYNTHETIC_DAY} ${clock(seconds)}`, ref, "", "", "Conversion", "0", "USD", "0", "390.95", "0.891904", "0", "390.95", "0"],
-];
-const fundedStatement = (offset: number, group: "single" | "multi") => [
-  FUNDING_SELL,
-  ...fundingConversion("CN-SYNFUND1", FUNDING),
-  ...(group === "multi" ? fundingConversion("CN-SYNFUND2", FUNDING + 30) : []),
-  usdBuy("OR-SYNBUY001", clock(FUNDING - offset), "2", "199.80", "400.00", "0.40", "399.60"),
-];
-const FUNDING_TICKERS = { fundingTickers: new Set(["ICSUSSDP"]) };
-
-// ------------------------------------------------------------ MCP eligibility
 // ------------------------------------------------- closing-balance tolerance
 // One bank dimension with EUR 170.00 booked; the statement closes `offset` away.
 async function balanceDecision(module: BalanceCheck, offset: number) {
@@ -114,13 +92,13 @@ async function balanceDecision(module: BalanceCheck, offset: number) {
 }
 
 // ------------------------------------------- exact-identity proceeds bound (1 %)
-// The real 13 July BRK.B sale (tools/lightyear-investments.test.ts): $2,067.12 net,
+// The 13 July BRK.B sale (tools/lightyear-investments.test.ts) in GBP, because USD sales take their ECB value: 2,067.12 net,
 // converted to EUR 1,803.66 plus the EUR 7.23 conversion fee; its one gains row
 // carries the exact statement time. The row's proceeds are moved one cent at a time.
 const BRK_STATEMENT = [
   ["13/07/2026 13:45:19", "CN-ANZLU3KFE8", "EUR", "", "Conversion", "", "EUR", "", "1803.66", "1.14206", "", "1803.66", ""],
-  ["13/07/2026 13:45:19", "CN-ANZLU3KFE8", "USD", "", "Conversion", "", "USD", "", "-2067.12", "0.87561", "7.23", "-2059.89", ""],
-  ["13/07/2026 13:41:07", "OR-FA2LM3FYJQ", "BRK.B", "US0846707026", "Sell", "4.143531051", "USD", "499.130000000", "2068.16", "", "1.04", "2067.12", ""],
+  ["13/07/2026 13:45:19", "CN-ANZLU3KFE8", "GBP", "", "Conversion", "", "GBP", "", "-2067.12", "0.87561", "7.23", "-2059.89", ""],
+  ["13/07/2026 13:41:07", "OR-FA2LM3FYJQ", "BRK.B", "US0846707026", "Sell", "4.143531051", "GBP", "499.130000000", "2068.16", "", "1.04", "2067.12", ""],
 ];
 const identityDecision = (module: TradeProjection, cents: number) => {
   const { extractTrades } = tradeExtraction;
@@ -134,52 +112,27 @@ const identityDecision = (module: TradeProjection, cents: number) => {
 
 // The stated decisions.
 const PAIRED = [
-  { reference: "OR-SYNPAIR01", conversion_ref: "CN-SYNPAIR1", pool: null, review: null },
-  { reference: "OR-SYNPAIR02", conversion_ref: null, pool: null, review: "invalid_conversion_pair" },
+  { reference: "OR-SYNPAIR01", conversion_ref: "CN-SYNPAIR1", review: null },
+  { reference: "OR-SYNPAIR02", conversion_ref: null, review: "invalid_conversion_pair" },
 ];
 const AMBIGUOUS = [
-  { reference: "OR-SYNPAIR01", conversion_ref: null, pool: null, review: "invalid_conversion_pair" },
-  { reference: "OR-SYNPAIR02", conversion_ref: null, pool: null, review: "invalid_conversion_pair" },
+  { reference: "OR-SYNPAIR01", conversion_ref: null, review: "invalid_conversion_pair" },
+  { reference: "OR-SYNPAIR02", conversion_ref: null, review: "invalid_conversion_pair" },
 ];
-const relief = (conversion: string | null) => [{ reference: "OR-SYNBUY001", conversion_ref: conversion, pool: { kind: "buy_relief", conversion_ref: conversion }, review: "usd_pool_funded" }];
-const FUNDED_AMBIGUOUS = [{ reference: "OR-SYNBUY001", conversion_ref: null, pool: null, review: "invalid_conversion_pair" }];
 const WITHIN = { within_tolerance: true, warnings: 0 };
 const BREACH = { within_tolerance: false, warnings: 1 };
 
-const tradeProbes = (name: string, statement: (offset: number) => string[][], group: "single" | "multi", stated: Record<number, unknown>, options: Parameters<TradeExtraction["extractTrades"]>[1] = {}): Array<ConstantProbe<TradeExtraction>> =>
+const tradeProbes = (name: string, statement: (offset: number) => string[][], group: "single" | "multi", stated: Record<number, unknown>): Array<ConstantProbe<TradeExtraction>> =>
   Object.entries(stated).map(([offset, expected]) => ({
     id: `${name} ${group} ${Number(offset) > 0 ? "+" : ""}${offset} s`, offset: Number(offset), group, expected,
-    run: module => tradeDecision(module, statement(Number(offset)), options),
+    run: module => tradeDecision(module, statement(Number(offset))),
   }));
 
 describe("S8 constant boundaries (Astra EV #7)", () => {
   it("lightyear_statement_pairing: a same-amount group pairs only through edges within ±60 s", async () => {
     const reach = await assertConstantBoundary("lightyear_statement_pairing",
-      tradeProbes("two $50 trades, one $50 conversion", pairingStatement, "multi", { [-61]: AMBIGUOUS, [-60]: PAIRED, 60: PAIRED, 61: AMBIGUOUS }));
+      tradeProbes("two £50 trades, one £50 conversion", pairingStatement, "multi", { [-61]: AMBIGUOUS, [-60]: PAIRED, 60: PAIRED, 61: AMBIGUOUS }));
     expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative multi", "positive multi"]);
-  });
-
-  it("lightyear_smaller_conversion: a buy links the one smaller conversion of [buy − 60 s, buy]", async () => {
-    const reach = await assertConstantBoundary("lightyear_smaller_conversion", [
-      // The one-sided upper bound (conversion after the buy) is stated too: outside at +1 s.
-      ...tradeProbes("funded buy", offset => fundedStatement(offset, "single"), "single",
-        { [-61]: relief(null), [-60]: relief("CN-SYNFUND1"), 0: relief("CN-SYNFUND1"), 1: relief(null) }, FUNDING_TICKERS),
-      ...tradeProbes("funded buy, a second conversion 30 s later", offset => fundedStatement(offset, "multi"), "multi",
-        { [-61]: relief("CN-SYNFUND2"), [-60]: FUNDED_AMBIGUOUS, 0: relief("CN-SYNFUND1"), 1: relief(null) }, FUNDING_TICKERS),
-    ]);
-    expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "negative multi"]);
-  });
-
-  it("lightyear_mcp_recent_pair: a recent USD trade and its only conversion wait unless they are within 60 s in their order", async () => {
-    const probes: Array<ConstantProbe<McpActivity>> = [[-61, 2], [-60, 0], [60, 0], [61, 2]].map(([offset, held]) => ({
-      // Money is exchanged before a purchase and after a sale. The wrong order waits at any distance (lightyear-mcp-only-round2.test.ts, B2).
-      id: `recent USD ${offset! < 0 ? "purchase" : "sale"}, conversion ${offset} s`, offset: offset!, group: "single", expected: { held },
-      run: (module: McpActivity) => ({ held: module.parseActivity({ account_id: "acct-example", month: "2026-02", booked_through: "2026-03-02",
-        pages: twinPages([twinOrder("2026-02-27T17:00:00Z", offset! < 0 ? "Buy" : "Sell", "AMD", 1, 100),
-          offset! < 0 ? twinConversion(`2026-02-27T${clock(17 * 3600 + offset!)}Z`, "EUR", 80, 100) : twinConversion(`2026-02-27T${clock(17 * 3600 + offset!)}Z`, "USD", 100, 80)]) })?.perTradeHeld.length }),
-    }));
-    const reach = await assertConstantBoundary("lightyear_mcp_recent_pair", probes);
-    expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "positive single"]);
   });
 
   it("lightyear_identity_proceeds: an FX sell takes its exact-identity gains row only within 1 % of the row's proceeds (Astra EV2 D)", async () => {
@@ -212,7 +165,7 @@ describe("S8 constant boundaries (Astra EV #7)", () => {
     await expect(assertConstantBoundary("lightyear_statement_pairing",
       tradeProbes("misstated", pairingStatement, "multi", { [-61]: PAIRED, [-60]: PAIRED, 60: PAIRED, 61: AMBIGUOUS }))).rejects.toThrow(/stated/);
     // Probes that never reach the site (a one-trade group pairs at any distance): the rewritten site changes nothing.
-    const single = (offset: number) => [...conversion("CN-SYNPAIR1", clock(TEN + offset), "45.00", "50.00", "1.111111", "0.9"), usdBuy("OR-SYNPAIR01", clock(TEN), "0.25", "200", "50.00")];
+    const single = (offset: number) => [...conversion("CN-SYNPAIR1", clock(TEN + offset), "45.00", "50.00", "1.111111", "0.9"), gbpBuy("OR-SYNPAIR01", clock(TEN), "0.25", "200", "50.00")];
     const unreached: Array<ConstantProbe<TradeExtraction>> = [
       ...tradeProbes("inside", pairingStatement, "multi", { [-60]: PAIRED, 60: PAIRED }),
       ...[-61, 61].map(offset => ({ id: `one trade ${offset}`, offset, group: "multi" as const, expected: "outside",

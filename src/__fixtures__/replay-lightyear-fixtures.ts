@@ -68,6 +68,18 @@ async function dryRun(tool: string, defaults: Record<string, unknown>, options: 
   return decodeAnswer((await env.run({ ...args, dry_run: true })).result);
 }
 
+/** A dry run while the ECB does not answer: USD income stays without a value. */
+async function runWithoutRates(env: PoolEnv, args: Record<string, unknown>): Promise<unknown> {
+  const answer = env.fetch.getMockImplementation()!;
+  env.ecbCache.clear();
+  env.fetch.mockRejectedValue(new Error("network down"));
+  try {
+    return decodeAnswer((await env.run({ ...args, dry_run: true })).result);
+  } finally {
+    env.fetch.mockImplementation(answer);
+  }
+}
+
 /** Runs `body` with a fresh accounting-rules bundle (booking frequency, trade history) and restores the environment. */
 async function withRulesBundle<T>(body: () => Promise<T>): Promise<T> {
   const previous = process.env.EARVELDAJA_RULES_DIR;
@@ -88,13 +100,16 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     const distributions = (name: string, payload: unknown) => out.push({ route: "book_lightyear_distributions", name, payload });
 
     // A mixed month under the micro-entity cost model from a pool opening, on a broker dimension: EUR buys, a
-    // sale from reconciled lots, a USD buy with its 1:1 conversion and a cash-fund sweep kept apart.
+    // sale from reconciled lots, a GBP buy with its 1:1 conversion, USD bought and spent, and a cash-fund sweep kept apart.
     const mixedFile = statementFile(folder, "2026-02-01_2026-02-28", [
       row("10/02/2026 11:15:16", "OR-FIRST", "AMD", "US0079031078", "Buy", "1", "EUR", "10", "10.50", "", "0.50", "10", "0"),
       row("11/02/2026 10:00:00", "OR-CASH", "BRICEKSP", "IE000GWTNRJ7", "Buy", "1", "EUR", "1", "1", "", "0", "1", "0"),
       row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "EUR", "0", "-50.50", "1.188119", "0", "-50.50", "0"),
       row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "USD", "0", "60", "0.841667", "0", "60", "0"),
       row("12/02/2026 15:00:01", "OR-USD", "NVDA", "US67066G1040", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
+      row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "EUR", "0", "-58.20", "0.859107", "0", "-58.20", "0"),
+      row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "GBP", "0", "50", "1.164", "0", "50", "0"),
+      row("13/02/2026 15:00:01", "OR-GBP", "SHEL", "GB00BP6MXD84", "Buy", "1", "GBP", "49.50", "50", "", "0.50", "49.50", "0"),
       row("18/02/2026 12:15:16", "OR-USDPOOL", "AMD", "US0079031078", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
       row("20/02/2026 12:00:00", "OR-SALE", "SAP", "DE0007164600", "Sell", "1", "EUR", "40", "40", "", "0", "40", "0"),
     ]);
@@ -168,8 +183,14 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       { ...TRADE_ACCOUNTS, file_path: fundedFile }, { pool: workedPool, journals: workedJournals }));
     trades("USD rows waiting for the pool opening", await dryRun("book_lightyear_trades",
       { ...TRADE_ACCOUNTS, file_path: fundedFile, broker_dimension_id: 77 }, { pool: [], journals: workedJournals }, {}, withBrokerDimension));
-    trades("pool opening blocked by a hand-booked pool row", await dryRun("book_lightyear_trades",
-      { ...TRADE_ACCOUNTS, file_path: fundedFile }, { pool: [], journals: [poolJournal(502, "DD-TESTNVDA01", 116)] }));
+    // The purchase was booked by hand, so the pool holds USD that the statement no longer shows, and a later conversion waits.
+    const handBooked: Journal = { id: 503, document_number: "LY:OR-TESTBUY001", effective_date: "2026-10-19", registered: true, is_deleted: false,
+      postings: [{ accounts_id: 1550, type: "D", amount: 356.35 }, { accounts_id: 1120, type: "C", amount: 356.35 }] };
+    trades("a new pool opening after a hand-booked purchase", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, file_path: statementFile(folder, "2026-09-01_2026-10-30", [...fundedRows,
+        row("20/10/2026 10:00:00", "CN-TESTLATER1", "", "", "Conversion", "0", "EUR", "0", "-89.19", "1.121201", "0", "-89.19", "0"),
+        row("20/10/2026 10:00:00", "CN-TESTLATER1", "", "", "Conversion", "0", "USD", "0", "100.00", "0.8919", "0", "100.00", "0")]) },
+      { pool: workedPool, journals: [...workedJournals, handBooked] }));
     // Rerun after booking the funded buy: the earlier draft is listed as pending, or held when its current
     // detail differs (postings, no postings, registered since listing).
     const dimensionKey = { ...POOL_KEY, broker_dimension_id: 77 };
@@ -327,8 +348,8 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       return id === 9002 ? { ...journal, postings: journal.postings!.map(p => ({ ...p, cl_currencies_id: "EUR", base_amount: p.amount })) } : journal;
     });
     distributions("rerun: earlier drafts pending", decodeAnswer((await income.run({ ...incomeArgs, dry_run: true })).result));
-    const unvaluedArgs = { broker_dimension_id: 77, file_path: statementFile(folder, "2026-09-01_2026-10-30", distributionRows), dry_run: true };
-    distributions("rerun unvalued: earlier drafts pending", decodeAnswer((await income.run(unvaluedArgs)).result));
+    const unvaluedArgs = { broker_dimension_id: 77, file_path: statementFile(folder, "2026-09-01_2026-10-30", distributionRows) };
+    distributions("rerun unvalued: earlier drafts pending", await runWithoutRates(income, unvaluedArgs));
     income.api.journals.get.mockImplementation(async (id: number) => {
       const journal = await listed(id);
       if (id === 9001) return { ...journal, postings: [] };
@@ -337,13 +358,13 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     const logged = income.store.records.find(record => record.record === "event" && record.ref === "DD-TESTNVDA01")!;
     income.store.upsert([{ ...logged, state: "intent" } as typeof logged]);
     distributions("rerun: earlier drafts held", decodeAnswer((await income.run({ ...incomeArgs, dry_run: true })).result));
-    // The same held drafts when the USD rows are not valued (no ECB source, the EUR row left out): nothing bookable, so the
+    // The same held drafts when the USD rows are not valued (no ECB rate, the EUR row left out): nothing bookable, so the
     // zero-bookable answer lists them, blocked with their history guidance and recorded journal (likewise pending above and
     // registered since listing below).
-    distributions("rerun unvalued: earlier drafts held", decodeAnswer((await income.run(unvaluedArgs)).result));
+    distributions("rerun unvalued: earlier drafts held", await runWithoutRates(income, unvaluedArgs));
     income.api.journals.get.mockImplementation(async (id: number) => ({ ...await listed(id), registered: true }));
     distributions("rerun: drafts registered since listing", decodeAnswer((await income.run({ ...incomeArgs, dry_run: true })).result));
-    distributions("rerun unvalued: drafts registered since listing", decodeAnswer((await income.run(unvaluedArgs)).result));
+    distributions("rerun unvalued: drafts registered since listing", await runWithoutRates(income, unvaluedArgs));
     // Journals that claim the statement references but do not agree: every row to review, with warnings.
     const conflictFile = statementFile(folder, "2026-09-01_2026-10-30", incomeRows);
     distributions("conflicting earlier journals", await dryRun("book_lightyear_distributions", { ...DISTRIBUTION_ACCOUNTS, file_path: conflictFile },
@@ -352,16 +373,16 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
         { id: 601, document_number: "LY:DD-TESTEUR01", effective_date: "2026-10-03", registered: false, is_deleted: false, postings: [] },
         { id: 602, document_number: "LY:DD-TESTEUR01", effective_date: "2026-10-03", registered: false, is_deleted: false, postings: [] },
       ] }, { fx_source: "ecb" }));
-    // A USD dividend converted 1:1 on the statement (statement rate) beside one valued by the ECB.
+    // A GBP dividend converted 1:1 on the statement (statement rate) beside a USD one valued by the ECB.
     const convertedFile = statementFile(folder, "2026-10-01_2026-10-31", [
-      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "USD", "0", "-85.00", "0.9", "0", "-85.00", "0"),
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "GBP", "0", "-85.00", "0.9", "0", "-85.00", "0"),
       row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"),
-      row("02/10/2026 09:00:00", "DD-TESTCONV01", "USCO", "US0000000001", "Dividend", "0", "USD", "0", "100.00", "0", "0", "85.00", "15.00"),
+      row("02/10/2026 09:00:00", "DD-TESTCONV01", "GBCO", "GB0000000009", "Dividend", "0", "GBP", "0", "100.00", "0", "0", "85.00", "15.00"),
       distributionRows[1]!,
     ]);
     distributions("statement-converted and ECB-valued dividends", await dryRun("book_lightyear_distributions", { ...DISTRIBUTION_ACCOUNTS, file_path: convertedFile },
       { pool: [poolOpening(0, 0, "1.1225", "2026-09-30")] }, { fx_source: "ecb" }));
-    // No bookable row (USD income without a statement conversion), each reference already claimed by an earlier
+    // No bookable row (USD income without an ECB rate), each reference already claimed by an earlier
     // draft listed without postings: the zero-bookable answer (no plan) listing them, one registered since listing (its
     // detail read), the other still without postings.
     const unconvertedFile = statementFile(folder, "2026-10-01_2026-10-31", distributionRows);
@@ -374,20 +395,20 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     ] });
     const claimedDetail = claimed.api.journals.get.getMockImplementation()!;
     claimed.api.journals.get.mockImplementation(async (id: number) => ({ ...await claimedDetail(id), ...id === 701 ? { registered: true } : {} }));
-    distributions("no bookable row, earlier drafts listed", decodeAnswer((await claimed.run({ dry_run: true })).result));
-    // Review rows of both valuations: a statement-converted USD dividend and an ECB-valued one, each claimed by earlier
+    distributions("no bookable row, earlier drafts listed", await runWithoutRates(claimed, {}));
+    // Review rows of both valuations: a statement-converted GBP dividend and an ECB-valued USD one, each claimed by earlier
     // drafts of its reference dated on another day (reference_journal_date_mismatch), so nothing is bookable. The drafts
     // are listed blocked (their date is not the statement's): one with its title and postings, one registered since
     // listing, one without postings.
     const reviewFile = statementFile(folder, "2026-10-01_2026-10-31", [
-      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "USD", "0", "-85.00", "0.9", "0", "-85.00", "0"),
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "GBP", "0", "-85.00", "0.9", "0", "-85.00", "0"),
       row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"),
-      row("02/10/2026 09:00:00", "DD-TESTCONV01", "USCO", "US0000000001", "Dividend", "0", "USD", "0", "100.00", "0", "0", "85.00", "15.00"),
+      row("02/10/2026 09:00:00", "DD-TESTCONV01", "GBCO", "GB0000000009", "Dividend", "0", "GBP", "0", "100.00", "0", "0", "85.00", "15.00"),
       distributionRows[1]!,
     ]);
     const lateDrafts: Journal[] = [
       { ...draft(711, "DD-TESTCONV01", "2026-10-05", [{ accounts_id: 1120, accounts_dimensions_id: 77, type: "D", amount: 76.5, cl_currencies_id: "EUR", base_amount: 76.5 },
-        { accounts_id: 8330, type: "C", amount: 76.5, cl_currencies_id: "EUR", base_amount: 76.5 }]), title: "Lightyear dividend USCO" },
+        { accounts_id: 8330, type: "C", amount: 76.5, cl_currencies_id: "EUR", base_amount: 76.5 }]), title: "Lightyear dividend GBCO" },
       draft(712, "DD-TESTNVDA01", "2026-10-06", []),
       draft(713, "DD-TESTNVDA01", "2026-10-07", []),
     ];
@@ -398,9 +419,9 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     distributions("review rows of both valuations, late drafts blocked", decodeAnswer((await late.run({ fx_source: "ecb", dry_run: true })).result));
     // The same review rows beside a bookable EUR dividend: the plan-issuing answer with a statement-converted review row.
     const reviewWithBookable = statementFile(folder, "2026-10-01_2026-10-31", [
-      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "USD", "0", "-85.00", "0.9", "0", "-85.00", "0"),
+      row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "GBP", "0", "-85.00", "0.9", "0", "-85.00", "0"),
       row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"),
-      row("02/10/2026 09:00:00", "DD-TESTCONV01", "USCO", "US0000000001", "Dividend", "0", "USD", "0", "100.00", "0", "0", "85.00", "15.00"),
+      row("02/10/2026 09:00:00", "DD-TESTCONV01", "GBCO", "GB0000000009", "Dividend", "0", "GBP", "0", "100.00", "0", "0", "85.00", "15.00"),
       row("03/10/2026 10:00:00", "DD-TESTEUR02", "SAP", "DE0007164600", "Dividend", "0", "EUR", "0", "5", "", "0", "5", "0"),
     ]);
     distributions("statement-converted review row beside a bookable dividend", await dryRun("book_lightyear_distributions",
@@ -412,7 +433,7 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       row("04/10/2026 10:00:00", "DD-TESTZERO1", "SAP", "DE0007164600", "Dividend", "0", "EUR", "0", "5", "", "0", "4", "0.5"),
     ]);
     distributions("no bookable row, review rows with a candidate journal", await dryRun("book_lightyear_distributions",
-      { ...DISTRIBUTION_ACCOUNTS, file_path: unbookableFile }, { journals: [{ id: 731, document_number: "LY:DD-TESTNVDA01", effective_date: "2026-10-03",
+      { ...DISTRIBUTION_ACCOUNTS, file_path: unbookableFile }, { fetch: vi.fn().mockRejectedValue(new Error("network down")), journals: [{ id: 731, document_number: "LY:DD-TESTNVDA01", effective_date: "2026-10-03",
         registered: true, is_deleted: false, postings: [{ accounts_id: 1120, type: "D", amount: 1.16 }, { accounts_id: 8330, type: "C", amount: 1.16 }] }] }));
     const eurIncomeFile = statementFile(folder, "2024-02-01_2024-02-29", [
       row("15/02/2024 10:00:00", "DD-ONE", "AMD", "US0079031078", "Dividend", "0", "EUR", "0", "10", "", "0", "10", "0"),

@@ -1175,7 +1175,7 @@ const LightyearPendingDuplicateJournalSchema = z.strictObject({
 });
 
 const TradeResultPoolSchema = z.strictObject({
-  kind: z.enum(["sell_in", "buy_relief", "conversion_out"]),
+  kind: z.enum(["sell_in", "buy_relief", "conversion_out", "conversion_in"]),
   conversion_reference: z.string().nullable(),
   pool_usd: z.number(),
   pool_eur: z.number(),
@@ -1294,19 +1294,16 @@ const UsdPoolOpeningDecisionSchema = z.strictObject({
   title: z.literal("USD pool starting balance (one-time setup)"),
   rows_waiting: z.number(),
   earliest_waiting_date: z.string(),
-  suggested_as_of: z.string().nullable(),
-  suggested_as_of_rule: z.string(),
-  blocked_after_suggested_as_of: z.strictObject({
-  code: z.enum(["usd_pool_checkpoint_missing", "invalid_net_amount", "missing_rate", "invalid_rate", "contradictory_rate", "ambiguous_orientation", "ambiguous_rate", "invalid_conversion_pair", "conversion_amount_conflict", "conversion_tax_conflict", "conversion_fee_conflict", "trade_amount_conflict", "trade_fee_unresolved", "distribution_currency_missing", "distribution_amount_conflict", "invalid_date", "reference_conflict", "reference_missing", "reference_journal_conflict", "possible_existing_journal", "lightyear_other_source_day", "lightyear_conversion_claimed", "lightyear_mcp_unsupported", "reference_journal_date_mismatch", "legacy_check_incomplete", "portfolio_arithmetic_overflow", "portfolio_missing_position", "usd_pool_funded", "micro_sale_carrying_value", "pool_sell_gains_unmatched", "pool_sell_proceeds_conflict", "fx_revaluation_conflict", "ecb_rate_unavailable", "ecb_rate_not_final", "ecb_response_invalid", "fx_rate_unbound", "usd_pool_unavailable", "usd_pool_account_unknown", "usd_pool_target_mismatch", "usd_pool_chain_broken", "usd_pool_month_not_effective", "usd_pool_backdated_event", "usd_pool_uncertain_outcome", "usd_pool_event_mismatch", "usd_pool_event_unregistered", "usd_pool_prerequisite_unbooked", "usd_pool_unsupported_event", "usd_pool_sweep_booked", "usd_pool_insufficient", "usd_pool_prerequisite_failed", "usd_pool_validation_unavailable", "usd_pool_checkpoint_after_date", "usd_pool_statement_gap", "usd_pool_quantity_mismatch", "usd_pool_fund_price_not_stable", "usd_pool_opening_replay_unproven", "usd_pool_opening_exists", "usd_pool_before_opening", "usd_pool_pairing_ambiguous", "usd_pool_ambiguous_order", "usd_pool_row_unplaceable", "usd_pool_source_changed", "usd_pool_source_unbound"]),
-  date: z.string(),
-}).optional(),
-  file_requirement: z.string(),
+  as_of: z.string(),
+  statement_usd: z.number().nullable(),
+  recorded_usd: z.number().optional(),
+  recorded_eur: z.number().optional(),
   meaning: z.string(),
   next_action: z.strictObject({
   tool: z.literal("book_lightyear_fx_revaluation"),
   args: z.strictObject({
   mode: z.literal("opening"),
-  as_of: z.string().optional(),
+  as_of: z.string(),
   broker_account: z.number(),
   broker_dimension_id: z.number().optional(),
   dry_run: z.literal(true),

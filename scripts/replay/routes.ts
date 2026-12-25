@@ -418,7 +418,7 @@ const TRADE_VALUATION = { cost_basis: z.number().optional(), gain_loss: z.number
  * upstream_detail come only from createdByIndex):
  *  - would_create: a command's resultRow (computeTradesProjection, conversionPlannedRows, groupMonthlyBuys,
  *    groupMonthlyMixed) plus cost_basis_detail when the command carries reconciled lots;
- *  - would_record: a journal-free conversion_out (conversionPlannedRows: no fee and no FX, so no fx_result);
+ *  - would_record: a journal-free conversion (conversionPlannedRows: no fee and no FX, so no fx_result);
  *  - skipped: a projection hold (skip_reason, candidate_journal_ids on a reference mismatch), a row of a day that belongs to
  *    the other source (closedDayRows, src/lightyear/trade-planner.ts), or a hold keeping the command's valuation
  *    (src/lightyear/cross-source.ts holdTradeCommands; it refuses pool commands and reconciled lots);
@@ -430,7 +430,7 @@ export const lightyearTradeRowSchema = z.union([
   // src/lightyear/trade-projection.ts:449,477-481: a conversion's base row has ticker "", and its pool names the conversion
   // and the relief only (no ECB comparison, which the sell and buy branches add).
   z.strictObject({ ...ROW_BASE, ticker: z.literal(""), status: z.literal("would_record"),
-    pool: tradeResultPoolSchema.omit({ pool_ecb_eur: true, ecb: true, fx_rate_text: true }).extend({ kind: z.literal("conversion_out"), conversion_reference: z.string(), relief_eur: z.number() }) }),
+    pool: tradeResultPoolSchema.omit({ pool_ecb_eur: true, ecb: true, fx_rate_text: true }).extend({ kind: z.enum(["conversion_in", "conversion_out"]), conversion_reference: z.string() }) }),
   z.strictObject({ ...ROW_BASE, status: z.literal("skipped"), skip_reason: z.string(), candidate_journal_ids: z.array(z.number()).optional(), ...TRADE_VALUATION }),
   z.strictObject({ ...ROW_BASE, status: z.literal("duplicate"), journal_id: z.number(), skip_reason: z.string() }),
 ]);

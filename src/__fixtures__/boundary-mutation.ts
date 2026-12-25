@@ -298,27 +298,11 @@ export const CONSTANT_BOUNDARIES = {
     harness: "reporting/year-check/vat.test.ts",
   },
   lightyear_statement_pairing: {
-    module: "lightyear/trade-extraction.ts", constant: "FUNDING_WINDOW_SECONDS", value: 60, unit: "seconds",
-    site: "Math.abs(ts - convTs) <= FUNDING_WINDOW_SECONDS",
-    decision: "statement trade↔conversion pairing: a same-day same-amount group pairs through its edges within ±60 s (CLAUDE.md, assignOneToOne)",
+    module: "lightyear/trade-extraction.ts", constant: "PAIRING_WINDOW_SECONDS", value: 60, unit: "seconds",
+    site: "Math.abs(ts - convTs) <= PAIRING_WINDOW_SECONDS",
+    decision: "trade↔conversion pairing in another currency than EUR and USD: a same-day same-amount group pairs through its edges within ±60 s (CLAUDE.md, assignOneToOne)",
     sides: ["negative", "positive"], groups: ["multi"],
     scope: "a group of one trade and one conversion pairs at any distance (the site is never read), so only multi-candidate groups have this boundary",
-    harness: "scenario/constant-boundary-probes.test.ts",
-  },
-  lightyear_smaller_conversion: {
-    module: "lightyear/trade-extraction.ts", constant: "FUNDING_WINDOW_SECONDS", value: 60, unit: "seconds",
-    site: "conversion.ts >= ts - FUNDING_WINDOW_SECONDS",
-    decision: "USD pool buy relief: a buy links the one smaller EUR→USD conversion in [buy − 60 s, buy] (poolTradePass)",
-    sides: ["negative"], groups: ["single", "multi"],
-    scope: "the window is one-sided: a conversion after the buy is outside at any distance (the `conversion.ts <= ts` bound, probed at 0 and +1 s as stated decisions)",
-    harness: "scenario/constant-boundary-probes.test.ts",
-  },
-  lightyear_mcp_recent_pair: {
-    module: "lightyear/mcp-activity.ts", constant: "FUNDING_WINDOW_SECONDS", definedIn: "lightyear/trade-extraction.ts", value: 60, unit: "seconds",
-    site: "Math.abs(time(leg) - time(index!)) <= FUNDING_WINDOW_SECONDS",
-    decision: "MCP activity: within SETTLEMENT_DAYS a USD trade and its only conversion are booked only when they are at most 60 s apart and in order (conversion before a purchase, after a sale), else both are held",
-    sides: ["negative", "positive"], groups: ["single"],
-    scope: "a same-amount group of several trades or conversions is decided by the statement pairing site first (lightyear_statement_pairing), which already asks for 60 s",
     harness: "scenario/constant-boundary-probes.test.ts",
   },
   lightyear_identity_proceeds: {
@@ -1023,7 +1007,6 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   MAX_MONTH_CANDIDATES: "budget", MAX_POOL_JOURNAL_READS: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   MAX_PAYMENT_LINK_READS: "budget", PENDING_DUPLICATE_DETAIL_LIMIT: "budget", PAYROLL_LINK_READ_LIMIT: "budget",
   // display (13)
-  OTHER_TOOL_SHOWN: "display",
   MAX_CANDIDATE_INVOICES: "display",
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
