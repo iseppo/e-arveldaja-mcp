@@ -6,6 +6,7 @@ import { AVERAGE_COST_TITLE } from "./cost-basis.js";
 import { checkJournalDetail, type PoolPosting } from "./journal-evidence.js";
 import { mixedTitle } from "./monthly-mixed.js";
 import { monthlyTitle } from "./monthly-buys.js";
+import { entryDigest, type OwnEntryAnswer } from "./own-entries.js";
 import { statementDayOf } from "./pool-order.js";
 import { provenDeleted, samePortfolio, tradeHistory, type TradeHistoryRow } from "./trade-history.js";
 import { poolKeyId, usdPoolRecordKey, withUsdPoolLock, type UsdPoolEvent, type UsdPoolRecord, type UsdPoolStore } from "./usd-pool.js";
@@ -21,6 +22,8 @@ interface Entry {
   ts?: number;
   row?: TradeHistoryRow;
   events: UsdPoolEvent[];
+  /** Entries made by hand that hold these movements. */
+  covered_by?: number[];
 }
 /** What leaves the USD pool, and a valuation, depend on every earlier movement. Income, sales and conversions into it do not. */
 const DEPENDS: ReadonlySet<string> = new Set(["buy_relief", "conversion_out", "revaluation"]);
@@ -49,8 +52,10 @@ function entriesOf({ history, records }: { history: readonly TradeHistoryRow[]; 
   }
   for (const record of records) {
     // A valuation has its own way back (usd-pool.ts).
-    if (record.record !== "event" || record.kind === "revaluation" || record.journal_id === null || (account !== undefined && record.pool_key.lightyear_account !== account)) continue;
-    const entry = entries.get(record.journal_id) ?? { id: record.journal_id, date: record.effective_date ?? statementDayOf(record.ts), events: [] };
+    if (record.record !== "event" || record.kind === "revaluation" || (account !== undefined && record.pool_key.lightyear_account !== account)) continue;
+    const id = record.covered_by?.[0] ?? record.journal_id;
+    if (id === null) continue;
+    const entry: Entry = entries.get(id) ?? { id, date: record.effective_date ?? statementDayOf(record.ts), events: [], ...(record.covered_by ? { covered_by: record.covered_by } : {}) };
     entry.events.push(record);
     entry.ts = Math.min(entry.ts ?? record.ts, record.ts);
     entries.set(entry.id, entry);
@@ -58,17 +63,32 @@ function entriesOf({ history, records }: { history: readonly TradeHistoryRow[]; 
   return [...entries.values()].sort((a, b) => a.date.localeCompare(b.date) || (a.ts ?? 0) - (b.ts ?? 0) || a.id - b.id);
 }
 
-export async function releaseDeleted(account: string | undefined, since: string, pool: UsdPoolStore, list: () => Promise<readonly Journal[]>, get: (id: number) => Promise<Journal>): Promise<{ notes: string[]; holds: string[] }> {
+export async function releaseDeleted(account: string | undefined, since: string, pool: UsdPoolStore, list: () => Promise<readonly Journal[]>, get: (id: number) => Promise<Journal>, answered: () => readonly OwnEntryAnswer[]): Promise<{ notes: string[]; holds: string[] }> {
   const notes: string[] = [], holds: string[] = [], saved = read(pool);
   if (!saved) return { notes, holds };
   // What lies before the start line is history.
   let standing = entriesOf(saved, account).filter(entry => entry.date > since), records = saved.records;
   if (!standing.length) return { notes, holds };
-  const journals = await list(), listed = new Set(journals.flatMap(journal => journal.is_deleted ? [] : [journal.id]));
+  const journals = await list(), byId = new Map(journals.map(journal => [journal.id, journal])), listed = new Set(journals.flatMap(journal => journal.is_deleted ? [] : [journal.id]));
+  /** Every movement is still covered by exactly the entries whose EUR were compared with it, and those are unchanged. */
+  const stands = async ({ events }: Entry): Promise<boolean> => {
+    const answers = answered();
+    for (const { ref, covered_by } of events) {
+      const about = answers.filter(answer => answer.books.some(({ key }) => key === ref));
+      if (about.length !== covered_by!.length || about.some(({ journal_id }) => !covered_by!.includes(journal_id))) return false;
+      for (const { journal_id, digest } of about) {
+        if (!listed.has(journal_id)) return !await provenDeleted(journal_id, get);
+        // An entry that cannot be read now is not proven to have changed.
+        const journal = byId.get(journal_id)?.postings?.length ? byId.get(journal_id) : await get(journal_id).catch(() => undefined);
+        if (journal && entryDigest(journal) !== digest) return false;
+      }
+    }
+    return true;
+  };
   // The latest first: once it is withdrawn, nothing depends on the one before it.
   for (const entry of [...standing].reverse()) {
-    if (listed.has(entry.id) || !await provenDeleted(entry.id, get)) continue;
-    const name = `The entry of ${nameOf(entry)} (journal ${entry.id}) was deleted in e-arveldaja`;
+    if (entry.covered_by ? await stands(entry) : listed.has(entry.id) || !await provenDeleted(entry.id, get)) continue;
+    const name = entry.covered_by ? `The owner's answer about entry ${entry.covered_by.join(", ")} (${nameOf(entry)}) does not hold any more, because the entry or the answer changed` : `The entry of ${nameOf(entry)} (journal ${entry.id}) was deleted in e-arveldaja`;
     const change = (apply: (now: Entry) => void) => {
       const guarded = async () => {
         // Only unchanged records may go: another run keeps its new claim.
@@ -81,7 +101,7 @@ export async function releaseDeleted(account: string | undefined, since: string,
     };
 
     // The same entry made again takes its place.
-    const again = journals.filter(journal => !journal.is_deleted && journal.document_number?.trim() === numberOf(entry));
+    const again = entry.covered_by ? [] : journals.filter(journal => !journal.is_deleted && journal.document_number?.trim() === numberOf(entry));
     if (again.length) {
       const id = again[0]!.id!, detail = again.length > 1 ? undefined : await get(id).catch(() => undefined), title = titleOf(entry);
       // The title of a sale names the cost method.
@@ -104,7 +124,7 @@ export async function releaseDeleted(account: string | undefined, since: string,
     const names = [...new Set(dependents)];
     if (names.length) {
       holds.push(`${name}, but later entries were calculated from it: ${names.slice(0, 20).join(", ")}${names.length > 20 ? ` and ${names.length - 20} more` : ""}. ` +
-        `Show the owner. Either enter the same journal again with the same number, title and postings, or delete those entries too and book them all again.`);
+        `Show the owner. ${entry.covered_by ? "Either restore the entry and the answer" : "Either enter the same journal again with the same number, title and postings"}, or delete those entries too and book them all again.`);
       continue;
     }
     if (await change(({ row, events }) => {

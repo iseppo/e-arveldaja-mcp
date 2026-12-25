@@ -105,6 +105,8 @@ export interface UsdPoolEvent {
   /** Journal-free conversions only: the proof captured at approval (plan §2, r1 #5). */
   source_evidence?: ConversionEvidence;
   evidence_digest?: string;
+  /** The entries made by hand that book it, as the owner said. It has no journal of these tools (covered-movements.ts). */
+  covered_by?: number[];
   /** Approved effective date of the journal (YYYY-MM-DD); readback, recovery and validation require it. */
   effective_date?: string;
   /** Normalized source rows at logging (poolSourceDigest): a later statement covering the day must reproduce them. */
@@ -1073,6 +1075,13 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
         if (record.kind !== "revaluation" && typeof record.source_digest !== "string") {
           return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number };
         }
+        if (record.covered_by) {
+          // Its entries and the owner's answer were checked when the run started (deleted-entries.ts).
+          usd += record.usd_cents;
+          eur += record.eur_cents;
+          eventsSinceBase.push(record);
+          continue;
+        }
         if (record.journal_id === null || record.source_evidence !== undefined) {
           // A journal-free conversion stands only on its evidence; evidence never rides on a journal-backed event.
           if (!journalFreeEventProven(record, { usd_cents: usd, eur_cents: eur }, { rows: params.statement.rows, covers }, liveNumbers)) {
@@ -1207,7 +1216,8 @@ export function projectPool(snapshot: UsdPoolSnapshot, commands: readonly PoolCo
       out.push({ ref: command.ref, ok: false, code: command.blocked });
       continue;
     }
-    if (failed !== undefined) { out.push({ ref: command.ref, ok: false, code: "usd_pool_prerequisite_failed", first: failed }); continue; }
+    // What comes in has its own EUR value, whatever is missing before it.
+    if (failed !== undefined && command.eur === "relief") { out.push({ ref: command.ref, ok: false, code: "usd_pool_prerequisite_failed", first: failed }); continue; }
     const committed = poolStateBefore(snapshot, eventOrder(command.ref, command.ts, command.usd_delta_cents));
     const state = { usd_cents: committed.usd_cents + plannedUsd, eur_cents: committed.eur_cents + plannedEur };
     let eurDelta: number;

@@ -4,7 +4,7 @@ import type { MonthlySummary } from "./monthly-buys.js";
 import { CostBasisLedger, CostBasisError, type CostBasisInput, type CostMethod } from "./cost-basis.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, statementReferences, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
-import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
+import { parseLightyearDate, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
 import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
   computeTradesProjection,
@@ -25,6 +25,7 @@ import { statementPool, toPoolStatementRows, withPoolSource } from "./statement-
 import { extractDistributions } from "./distribution-extraction.js";
 import { statementDay } from "./conversion-reservations.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
+import { coveredDays, coveredMovements } from "./covered-movements.js";
 import { OwnerStop } from "./own-entries.js";
 import type { Books, RowOutcomes } from "./books.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -104,8 +105,10 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     }
   }
   const listed = input.wholeMonth ? [] : listedRows([...trades, ...statementConversions], outcomes), isListed = new Set(listed.map(row => row.reference));
-  if (ledger && listed.length) {
-    const last = listed.at(-1)!;
+  // An order of the owner's own changes the positions. A conversion does not.
+  const orders = listed.filter(row => row.status !== "duplicate" || row.type !== "Conversion");
+  if (ledger && orders.length) {
+    const last = orders.at(-1)!;
     throw new CostBasisError(`${last.skip_reason} Positions cannot be carried past an order that is not booked here. Start the period after ${last.date}, with opening lots as of that day.`);
   }
   trades = trades.filter(trade => !isListed.has(trade.reference));
@@ -155,8 +158,11 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
       readiness.held.set(trade.reference, "micro_sale_carrying_value");
     }
   }
-  const fxOutcomes = frozen ?? (poolTrades.length > 0
-    ? await resolveFrozenFxOutcomes(new Set(poolTrades.map(t => fxOutcomeKey("USD", t.date))), input.ecb)
+  // The USD of entries made by hand, up to the end of the period: also what lies before it.
+  const readRows = input.reading?.rows ?? rows, rowDays = rows.map(row => parseLightyearDate(row.date)).sort(), from = input.period?.from ?? rowDays[0] ?? "", through = input.period?.to ?? rowDays.at(-1) ?? "";
+  const ownDays = outcomes.answers.length ? coveredDays(readRows, outcomes, through) : [];
+  const fxOutcomes = frozen ?? (poolTrades.length + ownDays.length > 0
+    ? await resolveFrozenFxOutcomes(new Set([...poolTrades.map(t => t.date), ...ownDays].map(day => fxOutcomeKey("USD", day))), input.ecb)
     : {});
   // The timestamp identifies a candidate, but only the frozen ECB valuation
   // lets us corroborate its EUR proceeds. A rejected inflow cannot fund a buy.
@@ -176,11 +182,29 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     ...(input.reading?.rows ?? rows).flatMap(({ reference }) => { const outcome = outcomes.of(reference); return outcome.state === "held" ? [[reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: outcome.message }] as const] : []; }),
     ...extraction.trades.filter(t => t.pool && skipSet.has(t.ticker)).map(t => [t.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: `skip_tickers leaves out ${wrapUntrustedOcr(t.ticker)}, which was traded for USD. Book it as well: take it out of skip_tickers.` }] as const),
   ]);
-  await valuePoolTrades({
+  const value = (more: { trades: InvestmentTrade[]; conversions: PoolConversion[]; leftOut: ReadonlyMap<string, FxReviewReason> }) => valuePoolTrades({
     verifyMixedHistory: input.verifyMixedHistory,
-    api, store: input.store, key: input.poolKey, rows: input.reading?.rows ?? rows, pool: poolTrades, fxOutcomes, held: readiness.held,
-    period: input.reading?.period ?? input.period, covered: input.reading !== undefined, conversions, heldConversions, leftOut,
+    api, store: input.store, key: input.poolKey, rows: readRows, pool: [...poolTrades, ...more.trades], fxOutcomes, held: readiness.held,
+    period: input.reading?.period ?? input.period, covered: input.reading !== undefined, conversions: [...conversions, ...more.conversions], heldConversions, leftOut: new Map([...leftOut, ...more.leftOut]),
   });
+  const own = () => coveredMovements({ reading: readRows, outcomes, records: input.store.read() ?? [], from, through, fxOutcomes });
+  let covered = outcomes.answers.length ? own() : undefined;
+  if (covered && covered.trades.length + covered.conversions.length > 0) {
+    if (input.wholeMonth) throw new CostBasisError(`Entries made by hand book USD movements that the USD pool does not hold yet (${[...covered.trades, ...covered.conversions].slice(0, 3).map(row => wrapUntrustedOcr(row.reference)).join(", ")}). Run book_lightyear_trades for those days with one journal per trade first.`);
+    // First with all of them, to compare them with their entries. The rows of this run are valued again below.
+    const kept = [...poolTrades, ...conversions].map(row => ({ row, before: structuredClone(row) }));
+    await value(covered);
+    const wrong = covered.differences();
+    if (wrong.size) {
+      for (const { row, before } of kept) { for (const name of Object.keys(row)) delete (row as unknown as Record<string, unknown>)[name]; Object.assign(row, before); }
+      const again = own(), stays = (row: { reference: string }) => !wrong.has(row.reference);
+      again.trades.splice(0, again.trades.length, ...again.trades.filter(stays));
+      again.conversions.splice(0, again.conversions.length, ...again.conversions.filter(stays));
+      covered = { ...again, leftOut: new Map([...again.leftOut, ...wrong]) };
+      await value(covered);
+    }
+  } else await value({ trades: [], conversions: [], leftOut: covered?.leftOut ?? new Map() });
+  if (covered) gainsWarnings.push(...new Set([...covered.notes, ...[...covered.leftOut.values()].map(reason => reason.message)]));
   const poolRefs = new Set(poolTrades.map(t => t.reference));
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(trades
     .filter(t => !existingRefs.has(t.reference) && !poolRefs.has(t.reference) && t.fx_review_reason === null)
@@ -228,16 +252,18 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const otherBooked = resolveExistingRefs(guard.journals, other.map(row => ({ reference: row.reference, date: statementDay(row.date) ?? "" }))).refs;
   const unbookable = other.filter(row => !otherBooked.has(row.reference) && !["booked", "broken", "none"].includes(outcomes.of(row.reference).state) && !isListed.has(row.reference));
   if (unbookable.length) gainsWarnings.push(`${unbookable.length} movement(s) that these tools cannot book: ${unbookable.slice(0, 10).map(row => `${wrapUntrustedOcr(row.reference)} (${row.type}, ${row.date.slice(0, 10)})`).join(", ")}. Check them with the owner and book them by hand (create_journal, document_number LY: followed by the reference).`);
+  const coveredRows = covered && input.poolKey ? covered.rows(input.poolKey) : [];
   const projection = computeTradesProjection({
     trades, gainsMap, existingRefs, ownRefCandidates, loggedIds, reporting_method: input.reporting_method, gains_method: input.gains_method, ledger,
     seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings],
     gainsRows,
-    ...input.accounts, poolKey: input.poolKey, conversions,
+    ...input.accounts, poolKey: input.poolKey, conversions, ...(coveredRows.length ? { covered: coveredRows } : {}),
   });
   projection.suppressedWarnings = suppressedWarnings;
+  const enters = new Set(coveredRows.flatMap(({ row }) => row.kind === "command" ? [row.command.reference] : []));
   if (listed.length) {
     const date = (entry: TradesProjection["planned"][number]) => entry.kind === "command" ? entry.command.date : entry.row.date;
-    projection.planned = [...listed.map(row => ({ kind: "result" as const, row })), ...projection.planned].sort((a, b) => date(a).localeCompare(date(b)));
+    projection.planned = [...listed.filter(row => !enters.has(row.reference)).map(row => ({ kind: "result" as const, row })), ...projection.planned].sort((a, b) => date(a).localeCompare(date(b)));
     projection.totalTrades += listed.filter(row => row.type !== "Conversion").length;
     const open = listed.filter(row => row.status !== "duplicate");
     const own = (row: TradeResultRow) => { const outcome = outcomes.of(row.reference); return outcome.state === "held" ? outcome.own : undefined; };
@@ -249,7 +275,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   if (outcomes.questions.length) projection.ownEntries = outcomes.questions;
   const answers = await days?.answers();
   if (answers?.length) projection.ownAnswers = answers;
-  const poolRows = toPoolStatementRows(rows);
+  const poolRows = toPoolStatementRows(readRows);
   for (const command of projection.commands) if (command.poolEvent) command.poolEvent = withPoolSource(command.poolEvent, poolRows);
   return { projection, fxOutcomes, guard };
 }

@@ -368,6 +368,8 @@ export interface TradesProjection {
 }
 
 interface TradesProjectionParams {
+  /** USD movements that entries made by hand book: they only enter the USD pool. */
+  covered?: readonly PlacedRow[];
   /** Cost method of the broker gains report the sales use. */
   gains_method?: CostMethod;
   ledger?: CostBasisLedger;
@@ -466,7 +468,7 @@ function dateMismatchReason(params: TradesProjectionParams, ref: string) {
 }
 
 /** A planned row with its place in the pool's order. */
-interface PlacedRow { order: PoolOrder; row: PlannedTradeRow }
+export interface PlacedRow { order: PoolOrder; row: PlannedTradeRow }
 
 const usdOf = ({ type, pool }: InvestmentTrade) => pool === undefined ? 0 : type === "Buy" ? -pool.pool_usd_cents : pool.pool_usd_cents;
 
@@ -909,7 +911,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     planned.push({ kind: "command", command: commands[commands.length - 1]! });
   }
 
-  const conversionRows = conversionPlannedRows(params, warnings, duplicates);
+  const conversionRows = [...conversionPlannedRows(params, warnings, duplicates), ...(params.covered ?? [])];
   if (conversionRows.length) {
     if (planned.length !== newTrades.length) throw new Error("trades projection: one planned row per trade expected");
     let lastTs = Number.NEGATIVE_INFINITY;

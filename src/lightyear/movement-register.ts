@@ -54,7 +54,7 @@ function bookedIn(books: { journals: readonly Journal[]; history: readonly Trade
     for (const hash of MONTH_NUMBER.exec(number)?.[3]?.trim().split(" ") ?? []) hashes.add(hash);
   }
   for (const row of books.history) if (row.journal_id !== null && live.has(row.journal_id)) for (const ref of historyRefs(row)) names.add(ref);
-  for (const record of books.records) if (record.record === "event" && record.state === "committed" && (record.journal_id === null || live.has(record.journal_id))) names.add(record.ref);
+  for (const record of books.records) if (record.record === "event" && record.state === "committed" && !record.covered_by && (record.journal_id === null || live.has(record.journal_id))) names.add(record.ref);
   for (const answer of books.answers) {
     const journal = live.get(answer.journal_id);
     if (journal && (!journal.postings?.length || entryDigest(journal) === answer.digest)) for (const book of answer.books) names.add(book.key);

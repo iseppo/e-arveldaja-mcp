@@ -157,7 +157,7 @@ export function booksOf(params: {
       }
     }
     for (const record of params.records) {
-      if (record.record !== "event" || record.state !== "committed" || !inScope(record, scope)) continue;
+      if (record.record !== "event" || record.state !== "committed" || !inScope(record, scope) || record.covered_by) continue;
       const { journal_id: id } = record;
       if (id !== null) claimed.add(id);
       set(earlier.get(record.ref) ?? record.ref, id === null || byId.has(id) ? { state: "booked", by: "pool", id } : { state: "broken", id });

@@ -245,7 +245,7 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
   const apply = (source: ProposedJournal["source"], command: Command) => {
     const postings = canonicalPoolPostings(command.postings);
     const event = command.poolEvent;
-    if (event?.source_evidence) {
+    if (event?.source_evidence || event?.covered_by) {
       store.upsert([{ ...event, postings: [], state: "committed", journal_id: null, recorded_at: "rebuild" }]);
       journals.push({ document_number: event.document_number ?? `LY:${command.reference}`, date: command.date, source, pool_kind: event.kind, journal_free: true, postings: [] });
       return;

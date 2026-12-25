@@ -299,7 +299,9 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
   it("an unbooked retained distribution before the buy → usd_pool_prerequisite_unbooked", async () => {
     loadStatement([...DISTRIBUTIONS, FUNDING_SELL, ...CONVERSION, FUNDED_BUY]);
     const dry = await setup({ pool: [opening(10000, 8900, "1.1236")] }).run({ dry_run: true });
-    for (const ref of ["CN-TESTFUND1", "OR-TESTBUY001"]) {
+    // The conversion has its own EUR value. Only the purchase depends on what came before.
+    expect(reviewCode(dry.payload, "CN-TESTFUND1")).toBeUndefined();
+    for (const ref of ["OR-TESTBUY001"]) {
       expect(reviewCode(dry.payload, ref)).toBe("usd_pool_prerequisite_failed");
       expect(resultFor(dry.payload, ref)!.skip_reason).toMatch(/first held row is[^]*LY:IN-TESTFUND01[^]*2026-10-01/);
     }
