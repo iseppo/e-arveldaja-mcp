@@ -1808,7 +1808,7 @@ export function registerLightyearTools(
       tradeHistory.reset();
       history = tradeHistory.read() ?? [];
     } catch { /* unreadable history: the journals decide */ }
-    return unlistedConversions({ ...check, reading, history, records, days: daysOf(account, target, current, check.journals, activity ? coveredRows(activity) : rows), from: activity?.period.from,
+    return unlistedConversions({ ...check, reading, history, cents: journal => journalBrokerCents(api, journal, target), records, days: daysOf(account, target, current, check.journals, activity ? coveredRows(activity) : rows), from: activity?.period.from,
       opening: key ? poolRecordsFor(records, key).opening?.as_of : undefined, inScope: reference => !early.has(reference) || activity!.settledInside.has(reference),
       reported: new Set([...check.reported, ...(activity?.perTradeHeld.map(row => row.reference) ?? [])]) });
   };

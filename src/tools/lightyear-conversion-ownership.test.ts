@@ -453,6 +453,42 @@ describe.each(["csv", "mcp"] as const)("round 5: every conversion of the reading
   });
 });
 
+/** March booked from one source, then April from MCP with everything read since March. */
+const nextFrom = (twins: readonly Twin[], first: "csv" | "mcp") => ({ ...args("trades", "mcp", twins, false), ...(first === "csv" ? { source_switch_boundary_confirmed: true } : {}),
+  mcp_activity: { account_id: "acct-example", booked_through: TODAY, reconciled: true, from: "2026-04-01", through: "2026-04-30", read_from: "2026-03-01", pages: twinPages(twins) } });
+
+it.each(["csv", "mcp"] as const)("round 6, MAJOR 2: a conversion that settled after its purchase was paid from the pool is listed (first %s)", async first => {
+  const purchase = twinOrder("2026-03-31T09:00:15Z", "Buy", "AMD", 1, 34), conversion = twinConversion("2026-03-31T09:00:00Z", "EUR", 27.2, 34, 0, "2026-04-01T09:00:00Z");
+  const march = tool("trades"); await march.book(args("trades", first, [purchase], false));
+  expect(events(march)).toEqual([expect.objectContaining({ kind: "buy_relief", usd_cents: -3400 })]);
+  const { payload } = await tool("trades", march).run(nextFrom([purchase, conversion, twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 100)], first));
+  expect(text(payload)).toMatch(/2026-03-31 09:00:00 UTC: (?:-27.20 EUR, 34.00 USD|34.00 USD, -27.20 EUR)/);
+  expect(payload.new_entries).toBe(1);
+});
+
+it.each((["csv", "mcp"] as const).flatMap(first => [34, 50].map(price => [first, price] as const)))("round 6: a conversion that its booked purchase shows is not listed (first %s, USD %d with USD 34 exchanged)", async (first, price) => {
+  const twins = [twinConversion("2026-03-31T09:00:00Z", "EUR", 27.2, 34, 0, "2026-04-01T09:00:00Z"), twinOrder("2026-03-31T09:00:15Z", "Buy", "AMD", 1, price)];
+  const march = tool("trades"), { dry, exec } = await march.book(args("trades", first, twins, false));
+  expect(march.created, text(dry.payload, exec.payload)).toHaveLength(1);
+  expect(events(march).map(event => event.usd_cents)).toEqual(price === 34 ? [] : [-1600]);
+  // Without the saved orders, the entry and the pool log are the only evidence.
+  process.env.EARVELDAJA_RULES_DIR = join(mkdtempSync(join(tmpdir(), "ly-owner-")), "accounting-rules");
+  resetAccountingRulesCache();
+  expect(history()).toEqual([]);
+  const { payload } = await tool("trades", march).run(nextFrom([...twins, twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 100)], first));
+  expect(text(payload)).not.toMatch(/not booked by this run/);
+});
+
+it.each([[27.2, false], [29, true]])("round 6: a purchase booked before with EUR %d on the broker account: its conversion is listed: %s", async (amount, listed) => {
+  const twins = [twinConversion("2026-03-10T09:00:00Z", "EUR", 27.2, 34), twinOrder("2026-03-10T09:00:15Z", "Buy", "AMD", 1, 34)];
+  const env = tool("trades");
+  env.ledger.set(5, { id: 5, document_number: `LY:${twins[1]!.rows[0]![1]}`, title: "Lightyear Buy: 1.000000 AMD", effective_date: "2026-03-10", registered: true, is_deleted: false,
+    postings: [{ accounts_id: 1550, type: "D", amount }, { accounts_id: 1120, type: "C", amount }] });
+  const { payload } = await env.run(args("trades", "csv", twins, false));
+  if (listed) expect(text(payload)).toMatch(/34.00 USD.*already booked \(journal 5\), but its entry does not show this conversion/);
+  else expect(text(payload)).not.toMatch(/not booked by this run/);
+});
+
 it("round 5, MAJOR 2: a conversion that settled after the CSV kept its income in USD is listed", async () => {
   const interest = twinIncome("2026-03-31T09:00:00Z", "Interest", "USD", 34), conversion = twinConversion("2026-03-31T09:00:15Z", "USD", 34, 27.2, 0, "2026-04-01T09:00:00Z");
   const march = tool("distributions"); await march.book(args("distributions", "csv", [interest], false));

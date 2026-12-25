@@ -81,6 +81,12 @@ export function poolJournal(id: number, ref: string, eurCents: number, incomeAcc
   };
 }
 
+/** A bank payment that has nothing to do with Lightyear and, as most bank journals, no document number. In every test ledger. */
+export const BANK_JOURNAL: Journal = {
+  id: 8999, document_number: null, title: "Kontoriteenus", operation_type: "TRANSACTION", effective_date: "2026-03-10", registered: true, is_deleted: false,
+  postings: [{ accounts_id: 5000, type: "D", amount: 12.5 }, { accounts_id: 1020, type: "C", amount: 12.5 }],
+};
+
 export interface CreatedJournal { document_number?: string; postings?: Array<{ accounts_id: number; type: string; amount: number; accounts_dimensions_id?: number }> }
 
 type ToolResult = { content: Array<{ text: string }>; isError?: boolean };
@@ -110,7 +116,7 @@ export interface PoolToolEnv<P> {
 
 export function setupPoolTool<P>(toolName: string, defaults: Record<string, unknown>, options: { fetch?: FetchMock; pool?: UsdPoolRecord[]; journals?: Journal[]; store?: ReturnType<typeof memoryUsdPoolStore> } = {}): PoolToolEnv<P> {
   const server = { registerTool: vi.fn() };
-  const ledger = new Map<number, Journal>((options.journals ?? []).map(j => [j.id!, structuredClone(j)]));
+  const ledger = new Map<number, Journal>([BANK_JOURNAL, ...(options.journals ?? [])].map(j => [j.id!, structuredClone(j)]));
   const created: CreatedJournal[] = [];
   const create: PoolToolEnv<P>["create"] = vi.fn(async (payload: CreatedJournal) => {
     created.push(payload);

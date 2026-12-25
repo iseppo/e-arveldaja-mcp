@@ -7,7 +7,7 @@ import { readFileCapped } from "../bounded-read.js";
 import { HttpError } from "../http-client.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
-import { POOL_KEY, poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { BANK_JOURNAL, POOL_KEY, poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { compareCostMethods } from "../lightyear/cost-comparison.js";
@@ -53,6 +53,8 @@ const basis = (method: string, as_of: string, lots: unknown[], extra: object = {
 const withoutPeriods = () => costMethodPeriods.remove(storedPeriods().map(period => period.from ?? ""));
 const since = (from: string, method = "weighted_average", { reason, comparatives_considered } = change) => ({ method, from, reason, comparatives_considered });
 const fifo = { method: "fifo", from: null };
+/** Everything in the ledger but the unrelated bank journal. */
+const entries = (tool: Env) => [...tool.ledger.values()].filter(journal => journal.id !== BANK_JOURNAL.id);
 const register = (tool: Env) => { for (const j of tool.ledger.values()) j.registered = true; };
 const text = (r: { payload: unknown }) => JSON.stringify(r.payload);
 const ok = async (run: Promise<{ exec: { payload: Payload } }>, created = 1) => {
@@ -146,7 +148,7 @@ describe("contradicting or incomplete evidence of the method", () => {
     load([trade("2026-01-12", "Sell")]);
     const january = await ok(tool.book({ file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("4", 20000)]) }));
     register(tool);
-    const [booked] = [...tool.ledger.values()];
+    const [booked] = entries(tool);
     load([trade("2026-04-10", "Sell")]);
     const april = (method: string, extra: object) => tool.run({ file_path: file("2026-04-01", "2026-04-30"),
       cost_basis: basis(method, "2026-03-31", method === "fifo" ? [lot("3", 15000)] : january.cost_basis!.closing_lots, extra) });
@@ -311,7 +313,7 @@ describe("change of cost method at the start of a financial year", () => {
     const dry = await tool.run(januaryChange());
     expect(dry.payload.plan_handle, text(dry)).toBeDefined();
     if (review === 1) tool.api.journals.listAllWithPostings.mockImplementationOnce(async () => {
-      const reviewed = [...tool.ledger.values()];
+      const reviewed = entries(tool);
       tool.ledger.set(1, after);
       return reviewed;
     });
@@ -467,7 +469,7 @@ describe("cost method of Lightyear's gains report", () => {
     await ok(tool.book(sell("2026-03-10", AVERAGE)));
     expect(tradeHistory.read()).toMatchObject([{ kind: "Sell", gains_method: "weighted_average" }]);
     register(tool);
-    expect([...tool.ledger.values()][0]!.title).toBe("Lightyear Sell: 1.000000 AMD kasum/kahjum +50 EUR (kaalutud keskmine)");
+    expect(entries(tool)[0]!.title).toBe("Lightyear Sell: 1.000000 AMD kasum/kahjum +50 EUR (kaalutud keskmine)");
     for (const journalOnly of [false, true]) {
       if (journalOnly) { tradeHistory.remove(["OR-2026-03-10"]); withoutPeriods(); }
       load([trade("2026-04-10", "Sell")]);
@@ -498,7 +500,7 @@ describe("cost method of Lightyear's gains report", () => {
     const tool = env();
     await ok(tool.book(sell("2026-03-10", FIFO)));
     register(tool);
-    expect([...tool.ledger.values()][0]!.title).toBe("Lightyear Sell: 1.000000 AMD kasum/kahjum +50 EUR");
+    expect(entries(tool)[0]!.title).toBe("Lightyear Sell: 1.000000 AMD kasum/kahjum +50 EUR");
     refusedNamingBoth(await tool.run(sell("2026-04-10", AVERAGE)));
   });
 
@@ -724,7 +726,7 @@ describe("cost method per sale day, over all evidence", () => {
     const tool = env();
     createsWithoutAnswer(tool);
     await tool.book(run("2026-01-12", AVERAGE));
-    expect(tool.ledger.size).toBe(0);
+    expect(entries(tool)).toHaveLength(0);
     expect(storedPeriods()).toEqual([{ method: "weighted_average", from: null }]);
     const february = run("2026-02-10", FIFO);
     const refused = await tool.run(february);
@@ -745,7 +747,7 @@ describe("cost method per sale day, over all evidence", () => {
     const upsert = vi.spyOn(tradeHistory, "upsert").mockImplementation(() => { throw new Error("disk full"); });
     await tool.book(run("2026-03-10", AVERAGE));
     upsert.mockRestore();
-    const [[id, draft]] = [...tool.ledger] as [[number, Journal]];
+    const draft = entries(tool)[0]!, id = draft.id!;
     expect(journalReservations.read()).toMatchObject([{ reference: "OR-2026-03-10", journal_id: id }]);
     draft.is_deleted = true;
     tool.ledger.set(55, { ...draft, id: 55, is_deleted: false });
@@ -1069,7 +1071,7 @@ describe("the saved method against the books, checked again before every write",
     const tool = env();
     load([trade("2026-01-12", "Sell")]);
     await ok(tool.book(calculated ? { file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("2", 10000)]) } : sale("2026-01-12", AVERAGE)));
-    const [[id, draft]] = [...tool.ledger] as [[number, Journal]];
+    const draft = entries(tool)[0]!, id = draft.id!;
     tool.ledger.delete(id);
     tool.ledger.set(19, { ...draft, id: 19, registered: true });
     tool.api.journals.get.mockImplementation(async asked => asked === id ? { ...draft, is_deleted: true } : tool.ledger.get(asked)!);
@@ -1083,7 +1085,7 @@ describe("the saved method against the books, checked again before every write",
     const args = sale("2026-01-12", FIFO);
     if (usd) load([["12/01/2026 10:00:00", "OR-2026-01-12", "AMD", isin, "Sell", "1", "USD", "125", "125", "0", "0", "125", "0"]], gains("2026-01-12"));
     await ok(tool.book(args));
-    const [[id, draft]] = [...tool.ledger] as [[number, Journal]];
+    const draft = entries(tool)[0]!, id = draft.id!;
     tool.ledger.delete(id);
     tool.ledger.set(19, { ...draft, id: 19, registered: true });
     tool.api.journals.get.mockImplementation(async asked => asked === id ? { ...draft, is_deleted: true } : tool.ledger.get(asked)!);

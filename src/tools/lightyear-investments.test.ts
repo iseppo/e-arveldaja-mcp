@@ -21,6 +21,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import { toolMetadataText } from "../__fixtures__/tool-metadata.js";
 import { firstText } from "../__fixtures__/mcp-result.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import { BANK_JOURNAL } from "../__fixtures__/lightyear-pool-harness.js";
 import type { Journal } from "../types/api.js";
 
 const { registerLightyearTools } = lightyearInvestments;
@@ -270,7 +271,8 @@ function h16LegacyCrossKindRows(trades: string[][] = [[
 // Keep a live draft ledger so the production create path can re-list and
 // verify the actual journal detail before suggesting confirmation.
 function draftLedger(journals: unknown[], createImpl?: ReturnType<typeof vi.fn>) {
-  const drafts = new Map<number, object>();
+  // With an unrelated bank journal, as in every real ledger.
+  const drafts = new Map<number, object>([[BANK_JOURNAL.id!, BANK_JOURNAL]]);
   return {
     listAll: vi.fn(async () => [...journals, ...drafts.values()]),
     get: vi.fn(async (id: number) => drafts.get(id)),

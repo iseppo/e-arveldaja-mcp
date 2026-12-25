@@ -34,12 +34,16 @@ export interface ConversionCheck {
   history: readonly TradeHistoryRow[];
   records: readonly UsdPoolRecord[];
   days: DayRule;
+  /** Signed EUR cents a journal moves on the broker account. Undefined when unreadable. */
+  cents: (journal: Journal) => Promise<number | undefined>;
 }
 
 /**
  * The last check of a run: every conversion that was read is booked, held or listed. It compares the reading with the books
- * and the answer, whatever tickers were skipped and whatever role the planners gave a conversion. What is left over comes
- * back as warnings with the reference, day, amounts and what to do. It never books anything.
+ * and the answer, whatever tickers were skipped and whatever role the planners gave a conversion. A conversion counts by its
+ * own reference, its facts or a saved claim. Pairing alone proves nothing about a movement that was booked before: its entry
+ * must show this conversion, by the EUR it moved or the USD it took from the pool beside it. What is left over comes back as
+ * warnings with the reference, day, amounts and what to do. It never books anything.
  */
 export async function unlistedConversions(check: ConversionCheck): Promise<string[]> {
   const conversions = new Map<string, AccountStatementRow[]>();
@@ -47,33 +51,56 @@ export async function unlistedConversions(check: ConversionCheck): Promise<strin
   if (!conversions.size) return [];
   const live = new Set(check.journals.flatMap(journal => journal.is_deleted ? [] : [journal.id]));
   const isLive = (id: number | null) => id === null || live.has(id);
-  const known = new Set([...check.reported, ...check.journals.flatMap(journal => journal.is_deleted ? [] : [String(journal.document_number ?? "").trim().replace(/^LY:/, "")])]);
+  /** What the books hold, with the journals of it. Most bank journals have no document number: a blank one names nothing. */
+  const booked = new Map<string, Set<number>>();
+  const book = (reference: string | null | undefined, id: number | null | undefined) => {
+    const name = String(reference ?? "").trim().replace(/^LY:/, "");
+    if (name) booked.set(name, new Set([...(booked.get(name) ?? []), ...(typeof id === "number" ? [id] : [])]));
+  };
+  for (const journal of check.journals) if (!journal.is_deleted) book(journal.document_number, journal.id);
   const facts = new Set<string>();
   for (const row of check.history) if (isLive(row.journal_id)) {
     for (const member of [row, ...(row.mixed_summary?.rows ?? []), ...(row.monthly_summary?.rows ?? [])]) {
-      known.add(member.reference);
-      if ("conversion_reference" in member && member.conversion_reference) known.add(member.conversion_reference);
+      book(member.reference, row.journal_id);
+      if ("conversion_reference" in member) book(member.conversion_reference, row.journal_id);
     }
     for (const value of Object.values(row.conversion_facts ?? {})) facts.add(value);
   }
-  for (const record of check.records) if (record.record === "event" && isLive(record.journal_id)) known.add(record.ref);
+  const events = check.records.flatMap(record => record.record === "event" && isLive(record.journal_id) ? [record] : []);
+  for (const event of events) book(event.ref, event.journal_id);
 
-  const factsOf = new Map(statementConversions(check.reading).map(conversion => [conversion.reference, conversion.facts]));
+  const read = new Map(statementConversions(check.reading).map(conversion => [conversion.reference, conversion]));
+  const gross = new Map(check.reading.map(row => [row.reference, Math.round(Math.abs(row.gross_amount) * 100)]));
   const users = conversionUsers(check.reading, KNOWN_CASH_EQUIVALENT_TICKERS);
-  const open = [...conversions].filter(([reference, legs]) => !known.has(reference) && !check.warnings.some(warning => warning.includes(reference)) && !facts.has(factsOf.get(reference) ?? "") && !legs.some(leg => leg.used_by !== undefined) && !known.has(users.get(reference) ?? ""));
+  const open = [...conversions].filter(([reference, legs]) => {
+    const user = users.get(reference);
+    return !check.reported.has(reference) && !booked.has(reference) && !check.warnings.some(warning => warning.includes(reference)) && !facts.has(read.get(reference)?.facts ?? "") &&
+      !legs.some(leg => leg.used_by !== undefined) && !(user && check.reported.has(user) && !booked.has(user));
+  });
   const elsewhere = open.length ? await check.days.booked() : new Map<string, number>();
+  const journals = new Map(check.journals.map(journal => [journal.id, journal]));
+  /** Whether an entry of the movement shows that it used this conversion. */
+  const shown = async (reference: string, ids: ReadonlySet<number>, user: string) => {
+    const conversion = read.get(reference);
+    if (!conversion) return false;
+    const rest = gross.get(user)! - Math.round(Math.abs(conversion.foreign) * 100);
+    if (events.some(event => event.kind === "buy_relief" && rest > 0 && event.usd_cents === -rest && (event.ref === user || (event.journal_id !== null && ids.has(event.journal_id))))) return true;
+    for (const id of ids) if (journals.has(id) && await check.cents(journals.get(id)!) === conversion.eur) return true;
+    return false;
+  };
 
   const groups = new Map<string, string[]>(), others: string[] = [];
   for (const [reference, legs] of open) {
     const leg = legs[0]!, day = statementDay(leg.date) ?? "", user = users.get(reference), intoEur = legs.some(({ ccy, gross_amount }) => ccy !== "EUR" && gross_amount < 0);
-    if (elsewhere.has(user ?? "") || (!user && check.opening !== undefined && day <= check.opening)) continue;
+    const entry = user ? booked.get(user) ?? (elsewhere.has(user) ? new Set([elsewhere.get(user)!]) : undefined) : undefined;
+    if ((user && entry && await shown(reference, entry, user)) || (!user && check.opening !== undefined && day <= check.opening)) continue;
     const item = `${reference} ${day} ${leg.date.slice(-8)} UTC: ${legs.map(({ gross_amount, ccy }) => `${gross_amount.toFixed(2)} ${ccy}`).join(", ")}`;
-    const heldBy = legs.find(({ held_by }) => held_by !== undefined)?.held_by, closed = heldBy === undefined && factsOf.has(reference) ? await check.days.closed(day) : undefined;
-    const reason = heldBy ?? (factsOf.has(reference) ? closed?.message : "Its time, currencies or amounts cannot be read as one conversion between EUR and another currency. Check the statement.");
-    if (reason === undefined && user) { others.push(item); continue; }
+    const heldBy = legs.find(({ held_by }) => held_by !== undefined)?.held_by, closed = heldBy === undefined && read.has(reference) ? await check.days.closed(day) : undefined;
+    const reason = heldBy ?? (read.has(reference) ? closed?.message : "Its time, currencies or amounts cannot be read as one conversion between EUR and another currency. Check the statement.");
+    if (reason === undefined && user && !entry) { others.push(item); continue; }
     const byHand = "To book it by hand, use create_journal and document_number LY: followed by its reference.";
     const advice = reason
-      ?? (check.from !== undefined && day < check.from ? `It is dated before this period. Use a period that starts on or before ${day}.`
+      ?? (entry ? `The movement with this amount is already booked${entry.size ? ` (journal ${[...entry].sort((a, b) => a - b).join(", ")})` : ""}, but its entry does not show this conversion. Compare that entry with the trades and income of that day. ${byHand}`        : check.from !== undefined && day < check.from ? `It is dated before this period. Use a period that starts on or before ${day}.`
         : !intoEur ? `It belongs to no purchase in this reading. Read it together with what it paid for. ${byHand}`
         : user === null ? `More than one movement or conversion of that day has this amount, so nothing shows what it belongs to. Compare it with the trades and income of that day. ${byHand}`
         : check.tool === "income" ? "It belongs to no income. Book it with book_lightyear_trades."
