@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, content, events, files, forgetBooks, held, input, journals, moveBooks, named, oldBooks, onAccount, open, OTHER_ID, start, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
+import { book, content, events, files, forgetBooks, held, input, journals, keyOf, moveBooks, named, oldBooks, onAccount, open, OTHER_ID, start, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
-import { twinDeposit, twinIncome, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { poolOpening, POOL_KEY } from "../__fixtures__/lightyear-pool-harness.js";
 import { conversionEvidenceDigest, type ConversionEvidence, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import type { Journal } from "../types/api.js";
@@ -245,5 +245,29 @@ describe("the review of the redesign", () => {
     expect(content(after).length).toBeGreaterThan(0);
     expect(whole(after, 1120)).toBe(-80);
     expect(held(after)).toEqual({ usd: 0, eur: 0 });
+  });
+  it.each(SOURCES)("9: two movements with one name are booked by hand, and the answer closes both (%s)", async source => {
+    const rows = rowsOf([interest("2026-03-10T09:00:00Z", 800), interest("2026-03-10T09:00:00Z", 900)]), part = { ...MARCH, source }, waiting = await book(rows, part, BOTH, start("fifo", 0));
+    expect(made(waiting), waiting.text).toEqual([]);
+    expect(waiting.text).toContain("own_entries");
+    const entries = [hand("2026-03-10", { 1120: 8, 8400: -8 }), hand("2026-03-10", { 1120: 9, 8400: -9 }, { id: 8961, document_number: "KD-8" })];
+    const after = await book(rows, { ...part, own: new Map([[8960, rows], [8961, rows]]) }, BOTH, start("fifo", 0, entries));
+    expect(made(after), after.text).toEqual([]);
+    expect(whole(after, 1120)).toBe(17);
+    const later = await book([...rows, ...rowsOf([eurbuy("2026-04-10T09:00:00Z", 15100)], 5)], { ...APRIL, source }, ["trades"], after);
+    expect(made(later), later.text).toHaveLength(1);
+    expect(later.text).not.toContain("It has to start on");
+  });
+  it.each(SOURCES)("9: two orders of one security in one second are booked by hand, and the next period goes on after them (%s)", async source => {
+    const at = "2026-03-10T09:00:00Z", twins = [1, 2].map(count => { const twin = twinOrder(at, "Buy", "SAP", count, 149 + count); twin.rows[0]![1] += String(count); return twin; });
+    const rows = twins.map((twin, index): Row => ({ ...rowsOf([eurbuy(at, 15000)], index + 1)[0]!, twin })), next = rowsOf([eurbuy("2026-04-10T09:00:00Z", 15100)], 5);
+    const part = { ...MARCH, source, withoutLots: false }, waiting = await book(rows, part, ["trades"], start("fifo", 0));
+    expect(made(waiting), waiting.text).toEqual([]);
+    expect(waiting.text).toContain("own_entries");
+    const entries = [hand("2026-03-10", { 1550: 150, 1120: -150 }), hand("2026-03-10", { 1550: 302, 1120: -302 }, { id: 8961, document_number: "KD-8" })], begin = start("fifo", 0, entries);
+    const lots = [...begin.lots, { isin: twins[0]!.rows[0]![3]!, reference: "SAP-MARCH", acquired_on: "2026-03-10", quantity: "3", carrying_cents: 45200 }];
+    const after = await book([...rows, ...next], { ...APRIL, source, withoutLots: false, more: { own_entries: rows.map((row, index) => ({ journal_id: 8960 + index, books: [keyOf(row)] })) } }, ["trades"], { ...begin, lots });
+    expect(made(after), after.text).toHaveLength(1);
+    expect(whole(after, 1120)).toBe(-150 - 302 - 151);
   });
 });

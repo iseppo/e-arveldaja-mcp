@@ -3060,8 +3060,8 @@ export function registerLightyearTools(
         const pendingDuplicates = await loadPendingDuplicateJournals(api, planned.guard.journals, projection.duplicates, usdPoolStore, { key: poolKey }).catch(previewLockFailure);
         if ("error" in pendingDuplicates) return pendingDuplicates.error;
         const logsPool = projection.commands.some(command => command.poolEvent !== undefined);
-        // Only income of days that the other source booked: nothing to approve.
-        const nothing = !projection.commands.length && !projection.ownAnswers && projection.manualResults.some(row => (row.review_reason as { code?: string } | null)?.code?.match(/^lightyear_(?:other_source_day|own_entry)$/));
+        // Only income that waits for an answer: nothing to approve.
+        const nothing = !projection.commands.length && !projection.ownAnswers && projection.manualResults.some(row => (row.review_reason as { code?: string } | null)?.code?.match(/^lightyear_own_entry$/));
         const planHandleIssued = nothing ? undefined : runtimeSafetyContext.planStore.issue(
           LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN,
           buildLightyearExecutionPlanInput({

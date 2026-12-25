@@ -189,7 +189,7 @@ export class CostBasisLedger {
           refs.has(row.reference) || !validStatementOrder(row)) {
         throw new CostBasisError("Check order identity, price, quantity and fees on statement row " + (row.row_index + 2) + ". Include every security trade exactly once.");
       }
-      if (seconds.has(key)) throw new CostBasisError("Orders in the same security share a timestamp. Reconcile their actual execution order.");
+      if (seconds.has(key)) throw new CostBasisError("Two orders in one security have the same second, so Lightyear does not show which came first. The owner books them by hand in their order and names them in own_entries. Start the next period after that day, with cost_basis lots that include them.");
       seconds.add(key);
       refs.add(row.reference);
       const quantity = decimal(units(row.quantity_text ?? String(row.quantity)));

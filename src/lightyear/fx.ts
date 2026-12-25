@@ -26,7 +26,6 @@ export type FxReviewCode =
   | "reference_conflict"
   | "reference_missing"
   | "reference_journal_conflict"
-  | "lightyear_other_source_day"
   | "lightyear_own_entry"
   | "lightyear_mcp_unsupported"
   | "legacy_check_incomplete"
@@ -69,16 +68,15 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   invalid_date: "The statement date is not a valid calendar day.",
   reference_missing: "This statement row has an empty Reference, so it has no LY: document number for duplicate detection; it is not booked automatically. Check the row against the original export (a re-export may carry the reference). Book it by hand with create_journal on its statement date only after confirming it is not already booked.",
   reference_journal_conflict: "A journal claims this reference but its date or postings do not agree or could not be verified. Reconcile it before proceeding. No new journal was created for this row.",
-  reference_conflict: "Several statement rows share this reference with differing content; none is booked automatically. Book each row by hand with create_journal on its statement date, with document_number LY: followed by the reference (e.g. LY:RW-ABC123). The rows count as booked once every row date has exactly one such journal per differing row and no journal for the reference sits on another date.",
-  lightyear_other_source_day: "Not booked, because this source may not book this day.",
+  reference_conflict: "Several movements of the reading have this name but differ, so they cannot be told apart and none is booked. The owner books them by hand on their day. Repeat the preview then and name this reference in own_entries for each of those entries.",
   lightyear_own_entry: "An entry made by hand may already book this row. See needs_decision.",
-  lightyear_mcp_unsupported: "Not booked yet. A movement can take up to 7 days to appear in Lightyear MCP activity, and USD movements are booked in the order of their time. Book it 7 days after its date with a period that includes that day.",
+  lightyear_mcp_unsupported: "Not booked yet. A movement can take up to 7 days to appear at Lightyear. Repeat this when 7 full days have passed, with a period that includes that day.",
   legacy_check_incomplete: "An entry made by hand may already book this row, but it could not be read. Repeat later.",
   portfolio_arithmetic_overflow: "The portfolio arithmetic exceeds the supported exact bounds.",
   portfolio_missing_position: "This sale exceeds the holdings shown for this security. Check opening quantities and missing purchases before relying on this estimate.",
   usd_pool_funded: "This USD trade moves the USD held at Lightyear. book_lightyear_trades values it from the ECB rate and the USD pool.",
   micro_sale_carrying_value: "Review the carrying value manually and supply verified opening holdings in cost_basis for fifo or weighted_average before booking a sale under the micro abridged cost method. Lightyear’s fee-exclusive gains statement cannot establish it. Later USD pool entries must wait for any unrecorded USD sale.",
-  pool_sell_gains_unmatched: "This USD sale kept in USD has no capital-gains row with the same date and time, ticker and quantity (or more than one), so its cost basis is unknown; it is not booked, and every later USD pool booking waits for it. If using calculated FIFO or weighted average, supply reconciled cost_basis instead of a gains file. For the broker's cost: First supply the capital-gains statement that holds this sale's row (capital_gains_file) and re-run. Only if no such row exists: book the sale by hand (create_journal, document_number LY: followed by the reference), then re-open the pool with book_lightyear_fx_revaluation mode \"opening\" with the same capital_gains_file, dated on or after this row's day and after every record the pool already holds. Rows dated on or before the new opening are then no longer booked by these tools, and the pool's carrying value restarts at that day's ECB value (book any difference to the books by hand).",
+  pool_sell_gains_unmatched: "This USD sale has no capital-gains row with the same date and time, ticker and quantity (or more than one), so its cost is unknown. It is not booked, and later USD that leaves waits for it. For FIFO or weighted average supply cost_basis with reconciled opening lots instead of a gains file. For the broker's cost supply the capital-gains statement that holds this sale (capital_gains_file) and repeat. Only if there is no such row, the owner books the sale by hand and answers own_entries, or confirm a new start line (book_lightyear_fx_revaluation, mode \"opening\") with as_of on or after its day and the USD that Lightyear showed then. These tools book nothing up to that day.",
   fx_revaluation_conflict: "A journal with this revaluation's document number already exists but does not match the USD pool's checkpoint for the date; nothing is booked. Check the journal by hand.",
   ecb_rate_unavailable: "No ECB reference rate could be read for this day (no publication within 7 days, or the ECB data API did not answer); nothing is guessed. Retry the dry run later.",
   ecb_rate_not_final: "The ECB reference rate for this day is not final yet (today or later); retry the dry run on a later day.",
