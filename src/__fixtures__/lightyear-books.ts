@@ -152,8 +152,11 @@ export const usdOn = (rows: readonly Row[], before: Pick<Books, "usd" | "unseen"
 /** Runs both tools until neither has anything new. Every draft is confirmed before the next call, and a starting balance that the tools ask for. */
 export async function book(rows: readonly Row[], part: Part, order: Order, begin: Books, { first = [] as readonly Twin[] } = {}): Promise<Books> {
   let now: Books = { ...begin, text: "" };
-  const given = () => input(part, rows, first), answers = new Map<number, string[]>();
+  // A reading that starts too late is read again from the day that the tool names.
+  let needed: string | undefined;
+  const given = () => input(needed === undefined ? part : { ...part, ...(part.source === "mcp" ? { readFrom: needed } : { from: needed }) }, rows, first), answers = new Map<number, string[]>();
   for (let round = 0; round < 6; round++) {
+    let isAgain = false;
     const before = [now.env?.store.read()?.length ?? 0, now.env?.ledger.size ?? 0], confirmed = now.confirmed ?? 0;
     now.text = "";
     for (const name of order) {
@@ -173,9 +176,11 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
       // Once everything is booked, positions cannot start from the same opening again.
       if (name === "trades") now = { ...now, refused: !!error && !/contains earlier bookings|overlaps an earlier booking/.test(error), lots: dry.payload.cost_basis?.closing_lots ?? now.lots };
       const asOf = error && /mode "opening" and as_of (\d{4}-\d\d-\d\d)/.exec(error)?.[1];
+      const day = error && /It has to start on (\d{4}-\d\d-\d\d) or earlier/.exec(error)?.[1];
+      if (day && day !== needed) { needed = day; isAgain = true; }
       if (asOf && now.confirmed === (begin.confirmed ?? undefined)) now = await open(rows, part, now, asOf, first);
     }
-    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === confirmed && !answers.size) break;
+    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === confirmed && !answers.size && !isAgain) break;
   }
   if (process.env.LY_SEED) console.log(JSON.stringify(part), order.join(), content(now), [...now.text.matchAll(/"(?:error|skip_reason)":"[^"]{0,420}|FX review.{0,200}/g)].map(match => match[0]));
   return now;

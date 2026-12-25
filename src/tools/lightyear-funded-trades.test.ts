@@ -1,3 +1,4 @@
+import { needEarlyReading } from "../__fixtures__/lightyear-names.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
@@ -340,20 +341,15 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it("a deleted buy stays held on backdated retries with its original journal and repair steps", async () => {
+  it("a buy whose journal was deleted is booked again when nothing was calculated from it", async () => {
     loadStatement(oneDollarBuy(1));
     const env = setup({ pool: [opening(300, 100, "3")] });
     await env.book();
     env.ledger.get(9001)!.is_deleted = true;
-    const before = structuredClone(env.store.records);
-    const { dry, exec } = await env.book();
-    for (const { payload } of [dry, exec]) {
-      expect(reviewCode(payload, "OR-TESTB1")).toBe("usd_pool_backdated_event");
-      expect(resultFor(payload, "OR-TESTB1")?.skip_reason).toMatch(/Journal 9001.*get_journal.*accounting_data_transfer/);
-      expect(payload.next_actions).toBeUndefined();
-    }
-    expect(env.create).toHaveBeenCalledOnce();
-    expect(env.store.records).toEqual(before);
+    const { dry } = await env.book();
+    expect(dry.payload.warnings?.join(" ")).toMatch(/OR-TESTB1[\s\S]*journal 9001\) was deleted.*booked again/);
+    expect(env.create).toHaveBeenCalledTimes(2);
+    expect(env.store.records.flatMap(record => record.record === "event" ? [[record.ref, record.journal_id, record.state]] : [])).toEqual([["OR-TESTB1", 9002, "committed"]]);
   });
 
   it("a pool event booked between dry run and execute → plan_drift, nothing created", async () => {
@@ -418,10 +414,11 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
     }
   });
 
-  it("review wpc 3: a statement that does not reach back to the checkpoint is usd_pool_statement_gap", async () => {
+  it("review wpc 3: a statement that does not reach back to the checkpoint is refused", async () => {
     // Opening 100 USD / €90 on 2026-09-30; an unlogged 100 USD / €80 distribution on Oct 1 sits outside a
     // shorter Oct 15–30 statement holding only a 100 USD fund-paid buy. Valued from the pool alone the buy
     // would relieve €90 (not €85) and book a €10 FX loss at ECB 1.25 (not €5): it must stay in review.
+    needEarlyReading();
     const rows = [
       ["19/10/2026 14:43:15", "OR-TESTSWGAP", "ICSUSSDP", "IE00B44QSF52", "Sell", "100", "USD", "1", "100.00", "0", "0", "100.00", "0"],
       ["19/10/2026 14:43:49", "OR-TESTBUYGAP", "NVDA", "US67066G1040", "Buy", "0.5", "USD", "200", "100.00", "0", "0", "100.00", "0"],
@@ -431,8 +428,7 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
     loadStatement(rows);
     const env = setup({ pool: [opening(10000, 9000, "1.1111111111")], fetch: rateFetch("1.25") });
     const dry = await env.run({ file_path: short, dry_run: true });
-    expect(reviewCode(dry.payload, "OR-TESTBUYGAP")).toBe("usd_pool_statement_gap");
-    expect(resultFor(dry.payload, "OR-TESTBUYGAP")).toMatchObject({ status: "skipped" });
+    expect(dry.payload).toMatchObject({ category: "lightyear_reading_start" });
     // The full statement shows the unlogged distribution and blocks on it instead.
     mockedResolveFileInput.mockResolvedValue({ path: STATEMENT_PATH });
     loadStatement([["01/10/2026 10:00:00", "DD-TESTUNLOG", "NVDA", "US67066G1040", "Dividend", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"], ...rows]);

@@ -1,4 +1,4 @@
-import { CONVERSION_REFERENCE, ORDER_REFERENCE } from "./movement-key.js";
+import { CONVERSION_REFERENCE, isMonthNumber, monthReference, ORDER_REFERENCE } from "./movement-key.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -80,7 +80,7 @@ export function validMixed(summary: MixedSummary, postings: PoolPosting[]): bool
   if (!monthlyMixedSchema.safeParse({ month, reconciliation_id, complete_statement_confirmed, balances_and_fees_reconciled }).success ||
       !parseStrictMonth(month) || !/^[A-Z0-9]{3,32}$/.test(lightyear_account) || !/^[a-f0-9]{64}$/.test(summary.statement_sha256) ||
       !["efs_micro_abridged_cost", "efs_fair_value"].includes(reporting_method) ||
-      summary.document_number !== "LY:MONTH:" + lightyear_account + ":" + month || !Array.isArray(summary.rows)) return false;
+      !Array.isArray(summary.rows) || !isMonthNumber(summary.document_number, lightyear_account, month, summary.rows.map(row => row.reference))) return false;
   if (summary.source === undefined ? summary.account_digest !== undefined :
     summary.source !== "lightyear_mcp" || !/^[a-f0-9]{64}$/.test(summary.account_digest ?? "")) return false;
   for (const r of summary.rows) {
@@ -176,7 +176,7 @@ export function groupMonthlyMixed(
   if (byRef.size || conversions.size) return unsafe;
   // Only USD exchanged without a fee or a difference: there is nothing to put in a journal. Each movement is recorded in the USD pool.
   if (projection.commands.every(command => command.tradeType === "Conversion" && command.poolEvent && !command.postings.length)) return undefined;
-  const reference = "MONTH:" + account + ":" + month;
+  const reference = monthReference(account, month, members.map(member => member.reference));
   const summary: MixedSummary = {
     ...parsed.data, lightyear_account: account, statement_sha256: digest, document_number: "LY:" + reference,
     ...(mcp ? { source: "lightyear_mcp" as const, account_digest: mcp.account_digest } : {}),

@@ -18,6 +18,12 @@ export const isMovementKey = (reference: string) => /^(?:OR|CN|IN|RW|DT|WL)-\d{8
 export const keyDay = (key: string) => `${key.slice(3, 7)}-${key.slice(7, 9)}-${key.slice(9, 11)}`;
 /** What a monthly journal carries for each of its movements: its document number has no room for the keys. */
 export const memberHash = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 12);
+/** A monthly journal: its account, month and, from 0.65 on, a hash of each movement. */
+export const MONTH_NUMBER = /^LY:MONTH:([A-Za-z0-9]+):(\d{4}-\d{2})(?: \d+((?: [0-9a-f]{12})+))?$/;
+/** The reference of a monthly journal: readable first, then a hash of each movement in it, so that the journal itself says what it books. */
+export const monthReference = (account: string, month: string, keys: readonly string[]) => `MONTH:${account}:${month} ${[keys.length, ...keys.map(memberHash)].join(" ")}`;
+/** Whether a monthly journal has the number that its movements give. Versions up to 0.64 wrote only the account and the month. */
+export const isMonthNumber = (number: string, account: string, month: string, keys: readonly string[]) => [`LY:MONTH:${account}:${month}`, `LY:${monthReference(account, month, keys)}`].includes(number);
 /** References that journals of orders and conversions may carry. */
 export const ORDER_REFERENCE = /^OR-[A-Z0-9][A-Z0-9._+:/-]{0,95}$/;
 export const CONVERSION_REFERENCE = /^CN-[A-Z0-9][A-Z0-9._+:/-]{0,95}$/;

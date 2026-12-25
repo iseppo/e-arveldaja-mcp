@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -562,9 +563,11 @@ describe("withUsdPoolLock", () => {
     const store = createUsdPoolStore();
     const reset = vi.spyOn(store, "reset");
     const order: string[] = [];
+    // Another booking, not one inside the import.
+    const elsewhere = AsyncLocalStorage.snapshot();
     let booking!: Promise<void>;
     await withUsdHistoryLock(identity, async () => {
-      booking = withUsdPoolLock({ ...KEY, connection_fingerprint: identity }, store, async () => { order.push("booking"); });
+      booking = elsewhere(() => withUsdPoolLock({ ...KEY, connection_fingerprint: identity }, store, async () => { order.push("booking"); }));
       await withUsdHistoryLock("company:another-server", async () => { order.push("other"); });
       await new Promise(resolve => setTimeout(resolve, 60));
       expect(reset).not.toHaveBeenCalled();

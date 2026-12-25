@@ -1,3 +1,4 @@
+import { needEarlyReading } from "../__fixtures__/lightyear-names.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -397,14 +398,13 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(exec.payload.next_actions).toBeUndefined();
   });
 
-  it.each(["renamed", "unlisted", "deleted"])("retains a logged USD sale even when the journal is %s", async mode => {
+  it.each(["renamed", "unlisted"])("retains a logged USD sale even when the journal is %s", async mode => {
     const env = usdSale();
     await env.book(withGains);
     const original = env.ledger.get(9001)!;
     original.registered = true;
     if (mode === "renamed") original.document_number = "other";
     if (mode === "unlisted") env.api.journals.listAll.mockResolvedValue([]);
-    if (mode === "deleted") original.is_deleted = true;
     const { dry, exec } = await env.book(withGains);
     expect(env.create).toHaveBeenCalledOnce();
     expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
@@ -883,12 +883,12 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(env.created.map(entry => entry.document_number)).toEqual(["LY:OR-TESTORDA", "LY:OR-TESTORDB"]);
   });
 
-  it("T-FC3: a file name without account and period belongs to the only start line, but proves no period, so a pool sell is a review", async () => {
+  it("T-FC3: a file name without account and period belongs to the only start line, but proves no period, so its first row is its start", async () => {
+    needEarlyReading();
     load([S, B], [S_GAIN]);
     const env = fcTool();
     const { dry, exec } = await env.book({ ...withGains, file_path: "/tmp/statement.csv" });
-    expect(reviewCode(dry.payload, "OR-TESTFCS")).toBe("usd_pool_statement_gap");
-    expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_statement_gap");
+    expect(dry.payload).toMatchObject({ category: "lightyear_reading_start" });
     expect(exec.payload.created ?? 0).toBe(0);
     expect(env.create).not.toHaveBeenCalled();
     expect(env.store.records).toEqual([OPENING]);

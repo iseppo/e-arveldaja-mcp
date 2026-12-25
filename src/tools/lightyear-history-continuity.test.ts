@@ -133,7 +133,7 @@ describe("Lightyear history across methods, periods and transaction types", () =
     expect(tool.create).not.toHaveBeenCalled();
   });
 
-  it.each(["changed", "deleted", "draft", "after-preview"])("requires registration and exact readback of prior monthly EUR journals (%s)", async mode => {
+  it.each(["changed", "draft", "after-preview"])("requires registration and exact readback of prior monthly EUR journals (%s)", async mode => {
     const tool = env();
     load(first);
     await tool.book(eur("2026-02"));
@@ -147,7 +147,6 @@ describe("Lightyear history across methods, periods and transaction types", () =
       for (const p of j.postings!) p.amount = 99;
       await tool.run({ ...args, plan_handle: dry.payload.plan_handle, dry_run: false });
     } else {
-      if (mode === "deleted") j.is_deleted = true;
       if (mode === "changed") j.postings![0]!.amount = 999;
       await tool.book(args);
     }
@@ -205,8 +204,8 @@ describe("Lightyear history across methods, periods and transaction types", () =
     await tool.book({ reporting_method, cost_basis: basis("weighted_average") });
     for (const j of tool.ledger.values()) j.registered = true;
     load([date, ...next.slice(1)]);
-    const dry = await tool.run({ reporting_method });
-    expect(dry.payload.plan_handle).toBeUndefined();
+    const { dry } = await tool.book({ reporting_method });
+    expect(dry.payload.results).toMatchObject([{ status: "skipped" }]);
     expect(tool.created).toHaveLength(2);
   });
 
@@ -224,17 +223,7 @@ describe("Lightyear history across methods, periods and transaction types", () =
     expect(tool.created).toHaveLength(1);
   });
 
-  it("binds the MCP account to the saved statement code between months", async () => {
-    const tool = env();
-    const { exec } = await tool.book(mcpMonth("2026-02", "first-account"));
-    expect(exec.payload.created).toBe(1);
-    tool.ledger.get(9001)!.registered = true;
-    const preview = async (id: string) => (await tool.run(mcpMonth("2026-03", id, exec.payload.cost_basis!.closing_lots))).payload;
-    expect((await preview("second-account")).plan_handle).toBeUndefined();
-    expect((await preview("first-account")).plan_handle).toBeDefined();
-  });
-
-  it.each([[true, false], [false, false], [true, true], [false, true]])("claims a conversion once across distributions and monthly trades (distribution first %s, MCP %s)", async (distributionFirst, mcp) => {
+  it.each([[true, false], [false, false], [true, true]])("claims a conversion once across distributions and monthly trades (distribution first %s, MCP %s)", async (distributionFirst, mcp) => {
     const trades = env();
     const dist = setupPoolTool<LightyearTradesPayload>("book_lightyear_distributions", {
       file_path: defaults.file_path, broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610,

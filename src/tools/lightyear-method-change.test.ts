@@ -771,7 +771,7 @@ describe("cost method per sale day, over all evidence", () => {
     expect((await tool.run(run("2026-02-10", AVERAGE))).payload.plan_handle).toBeDefined();
     refusedNamingBoth(await tool.run(run("2026-02-10", FIFO)));
     load([usdSale("2026-01-12")], gains("2026-01-12"));
-    await tool.run({ file_path: file("2026-01-01", "2026-01-12"), capital_gains_file: AVERAGE });
+    await tool.book({ file_path: file("2026-01-01", "2026-01-12"), capital_gains_file: AVERAGE });
     expect(tool.store.read()).toContainEqual(expect.objectContaining({ ref: "OR-2026-01-12", state: "committed" }));
   });
 
@@ -997,9 +997,9 @@ describe("the saved method against the books, checked again before every write",
     const statement = await tool.run(empty("2026-02", stated()));
     if (how === "unreadable") expect(text(statement)).toMatch(/is recorded with weighted average/);
     else expect(statement.payload.plan_handle, text(statement)).toBeDefined();
-    // The order itself and its opening lots stay protected.
+    // Nothing was calculated from it, so it can be booked again. While its journal cannot be read, it stays protected.
     load([trade("2026-01-12", "Sell")]);
-    expect((await tool.run({ ...args, cost_basis: { ...args.cost_basis, method: "fifo" }, ...stated() })).payload.plan_handle).toBeUndefined();
+    expect((await tool.run({ ...args, cost_basis: { ...args.cost_basis, method: "fifo" }, ...stated() })).payload.plan_handle === undefined).toBe(how === "unreadable");
   });
 
   it("replaces the saved periods in one write, checked first", async () => {

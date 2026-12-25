@@ -1,3 +1,4 @@
+import { needEarlyReading } from "../__fixtures__/lightyear-names.js";
 import { sourceDigestOf } from "../__fixtures__/lightyear-pool-harness.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
@@ -309,12 +310,12 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     const env = setup();
     await env.book();
     env.ledger.get(9001)!.registered = true;
+    needEarlyReading();
     const late = "/tmp/AccountStatement-LY-TESTACCT1-2026-10-05_2026-10-30_en.csv";
     mockedResolveFileInput.mockResolvedValue({ path: late });
     const retry = await env.run({ dry_run: true, file_path: late });
-    expect(retry.payload).toMatchObject({ status: "review", review_reason: { code: "usd_pool_statement_gap" } });
+    expect(retry.payload).toMatchObject({ category: "lightyear_reading_start" });
     expect(retry.payload.blocked_journal_ids).toBeUndefined();
-    expect(retry.payload.note).toContain("Resolve the review");
     expect(retry.payload.plan_handle).toBeUndefined();
     expect(env.created).toHaveLength(1);
   });
@@ -374,11 +375,12 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     expect(dry.payload.review_reason?.code).toBe("usd_pool_checkpoint_after_date");
   });
 
-  it("a statement that starts after the last checkpoint → usd_pool_statement_gap", async () => {
+  it("a statement that starts after the last checkpoint is refused", async () => {
+    needEarlyReading();
     const late = "/tmp/AccountStatement-LY-TESTACCT1-2026-10-05_2026-10-30_en.csv";
     mockedResolveFileInput.mockResolvedValue({ path: late });
     const dry = await setup().run({ dry_run: true, file_path: late });
-    expect(dry.payload.review_reason?.code).toBe("usd_pool_statement_gap");
+    expect(dry.payload).toMatchObject({ category: "lightyear_reading_start" });
   });
 
   it("an unbooked retained distribution in the interval → usd_pool_prerequisite_unbooked", async () => {

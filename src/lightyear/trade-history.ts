@@ -8,6 +8,7 @@ import { sandboxExternalText } from "../external-text-renderer.js";
 import { isStrictDate } from "../strict-date.js";
 import { mixedEventsMatch } from "./mixed-event-integrity.js";
 import type { Journal } from "../types/api.js";
+import { isMonthNumber } from "./movement-key.js";
 import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./monthly-buys.js";
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
 import type { PoolPosting, UsdPoolRecord, UsdPoolStore } from "./usd-pool.js";
@@ -54,6 +55,7 @@ function validMonthly(row: TradeHistoryRow): boolean {
       fx_rate: 0, fee: r.fee_eur, net_amount: r.consideration_eur, tax_amount: 0,
     })),
   );
+  if (typeof replay !== "string" && isMonthNumber(summary.document_number, lightyear_account, month, summary.rows.map(r => r.reference))) replay.document_number = summary.document_number;
   if (summary.transition) {
     if (typeof replay === "string" || !summary.prior_orders_sha256 || !/^[a-f0-9]{64}$/.test(summary.prior_orders_sha256)) return false;
     replay.prior_orders_sha256 = summary.prior_orders_sha256;
@@ -190,41 +192,6 @@ export async function provenDeleted(id: number, get: (id: number) => Promise<Jou
   }
 }
 
-/** Free per-trade claims whose journal RIK proves deleted: a GET answering
- * 404 / 409 "No such object.", or a readback with is_deleted. A read error, a
- * pooled (USD) order and any monthly, mixed, linked, checkpoint or cost_basis row
- * keep their claim, so the history hold still fails closed: a cost_basis row is
- * part of a reconciled position ledger even when the checkpoint sits on a later
- * row of its batch. Returns one note per freed row. */
-export async function releaseDeletedTradeClaims(
-  commands: readonly TradeClaim[], pool: UsdPoolStore, get: (id: number) => Promise<Journal>,
-): Promise<string[]> {
-  const creating = new Set(commands.flatMap(command => [...orderRefs(command)]));
-  if (!creating.size) return [];
-  let history: TradeHistoryRow[] | null;
-  let records;
-  try {
-    tradeHistory.reset();
-    history = tradeHistory.read();
-    pool.reset();
-    records = pool.read();
-  } catch {
-    return [];
-  }
-  if (!history || !records) return [];
-  const pooled = new Set(records.flatMap(record => record.record === "event" ? [record.ref] : []));
-  const notes: string[] = [];
-  for (const row of history) {
-    if ((row.kind !== "Buy" && row.kind !== "Sell") || row.journal_id === null || row.monthly_summary || row.mixed_summary ||
-        row.conversion_reference || row.position_checkpoint || row.cost_basis || pooled.has(row.reference) || !creating.has(row.reference)) continue;
-    if (!await provenDeleted(row.journal_id, get)) continue;
-    // Only the unchanged row may go: a concurrent rebooking keeps its new claim.
-    if (!tradeHistory.removeIf([row.reference], own => own.some(saved => isDeepStrictEqual(saved, row)))) continue;
-    notes.push(`Released the local Lightyear history row for ${sandboxExternalText("LY:" + row.reference)}: its journal ${row.journal_id} was deleted in e-arveldaja, so the order can be booked again.`);
-  }
-  return notes;
-}
-
 export const POOL_HISTORY_UNAVAILABLE = "Lightyear USD pool history is unavailable. Restore the company history and repeat the preview.";
 const overlap = "A Lightyear order or month overlaps an earlier booking or unresolved attempt. Reconcile the original statement, journal and saved history. Do not book a partial month.";
 const missing = "Lightyear trade history is incomplete. Restore the original company's rules bundle and reconcile monthly journals before booking.";
@@ -256,7 +223,7 @@ export async function transitionEvidence(
       const listed = result[i]!;
       if (listed.is_deleted) continue;
       const number = String(listed.document_number ?? "").trim();
-      const priorGroup = monthly && number.startsWith("LY:MONTH:" + monthly.lightyear_account + ":") && number < monthly.document_number;
+      const priorGroup = monthly && number.startsWith("LY:MONTH:" + monthly.lightyear_account + ":") && number.slice(0, `LY:MONTH:${monthly.lightyear_account}:2026-01`.length) < `LY:MONTH:${monthly.lightyear_account}:${monthly.month}`;
       const needsDetail = verifyHistory && (/^LY:MONTH:/i.test(number) || isOrder(number));
       if (!needsDetail && !priorGroup && (!monthly || !isOrder(number) || listed.effective_date?.slice(0, 7) >= monthly.month || listed.postings?.length)) continue;
       if (!listed.id) return null;
@@ -706,7 +673,8 @@ export function tradeHistoryHold(
     const number = String(j.document_number ?? "").trim();
     const explicit = /^Lightyear (?:Buy|Sell): .* \[(efs_micro_abridged_cost|efs_fair_value)\]$/.exec(j.title ?? "");
     if (explicit && (!j.id || methods.get(j.id) !== explicit[1])) return missing;
-    if (/^LY:MONTH:/i.test(number) && (!j.id || known.get(number.slice(3)) !== j.id)) return missing;
+    // From 0.65 on the number names the movements, so such a journal stands without this file.
+    if (/^LY:MONTH:\S+$/i.test(number) && (!j.id || known.get(number.slice(3)) !== j.id)) return missing;
     if (/^Lightyear \d{4}-\d{2} (?:EUR buys|trades) /.test(j.title ?? "") && !/^LY:MONTH:/.test(number)) return missing;
     if ((mixed ? creating : linked).has(number.replace(/^LY:/i, ""))) return overlap;
     if ((mixed || basis) && isOrder(number) && (afterOpening(j.id, j.effective_date?.slice(0, 10)) ||

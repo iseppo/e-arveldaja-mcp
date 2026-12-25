@@ -276,15 +276,15 @@ describe("Lightyear per-trade journal deleted in e-arveldaja", () => {
     expect(env.created.map(j => j.document_number)).toEqual(["LY:OR-ONE", "LY:OR-TWO"]);
     env.ledger.delete(9001);
     failRead(env, new HttpError("timeout", "network", "GET", "/journals/9001"));
-    const held = (await env.run({ dry_run: true })).payload as unknown as { category?: string; error?: string };
-    expect(held.category).toBe("lightyear_trade_history_review");
-    expect(held.error).toMatch(/OR-ONE[^,]*\(journal 9001\)/);
+    const held = (await env.run({ dry_run: true })).payload as unknown as { created: number; results: unknown };
+    expect(held.created).toBe(0);
+    expect(JSON.stringify(held.results)).toMatch(/OR-ONE.*journal 9001/);
     expect(tradeHistory.read()?.map(row => row.reference)).toEqual(["OR-ONE", "OR-TWO"]);
 
     failRead(env, new HttpError("conflict", 409, "GET", "/journals/9001", { upstream_not_found: true }));
     const dry = (await env.run({ dry_run: true })).payload;
     expect(dry.plan_handle).toBeDefined();
-    expect(dry.warnings?.join(" ")).toMatch(/OR-ONE[\s\S]*journal 9001 was deleted/);
+    expect(dry.warnings?.join(" ")).toMatch(/OR-ONE[\s\S]*journal 9001\) was deleted/);
     // Only the execution frees it.
     expect(tradeHistory.read()?.map(row => row.reference)).toEqual(["OR-ONE", "OR-TWO"]);
     await env.run({ dry_run: false, plan_handle: dry.plan_handle });

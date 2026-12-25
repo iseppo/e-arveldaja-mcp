@@ -19,6 +19,7 @@ vi.mock("../lightyear/movement-key.js", async importOriginal => {
       return [...rows];
     },
     isMovementKey: (reference: string) => real.isMovementKey(reference) || (!movementNames.real && isBroker(reference)),
+    monthReference: (...args: Parameters<typeof real.monthReference>) => movementNames.real ? real.monthReference(...args) : `MONTH:${args[0]}:${args[1]}`,
     keyDay: (key: string) => real.isMovementKey(key) ? real.keyDay(key) : movementNames.days.get(key) ?? "",
   };
 });
@@ -30,4 +31,14 @@ vi.mock("../lightyear/start-line.js", async importOriginal => {
     startLineOf: (...args: Parameters<typeof real.startLineOf>) => real.startLineOf(...args) ?? (movementNames.real ? undefined : { as_of: "1999-12-31", pool_key: {} }),
   };
 });
-beforeEach(() => { movementNames.days.clear(); });
+/** And their statements may start on any day: how early a reading has to start is tested with real keys. */
+vi.mock("../lightyear/movement-register.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../lightyear/movement-register.js")>();
+  return {
+    ...real,
+    readingStart: async (...args: Parameters<typeof real.readingStart>) => movementNames.real || movementNames.early ? real.readingStart(...args) : { from: "9999-12-31", open: [] },
+    recordMovements: (...args: Parameters<typeof real.recordMovements>) => { if (movementNames.real) real.recordMovements(...args); },
+    openMovements: (...args: Parameters<typeof real.openMovements>) => movementNames.real ? real.openMovements(...args) : [],
+  };
+});
+beforeEach(() => { movementNames.days.clear(); movementNames.early = false; });

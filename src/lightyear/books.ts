@@ -9,7 +9,7 @@ import { extractDistributions } from "./distribution-extraction.js";
 import { distributionTitle } from "./distribution-projection.js";
 import { normalizedCurrency } from "./fx.js";
 import { monthEnd } from "./monthly-buys.js";
-import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
+import { isMovementKey, keyDay, memberHash, MONTH_NUMBER } from "./movement-key.js";
 import { entryDigest, firstQuestions, isNear, ownEntryMessage, ownEntryOf, ownEntryQuestion, type GivenAnswer, type Movement, type OwnEntry, type OwnEntryAnswer, type OwnEntryQuestion } from "./own-entries.js";
 import { extractTrades, tradeCashEur, tradeReservedConversionRefs } from "./trade-extraction.js";
 import { extractPoolConversions } from "./trade-valuation.js";
@@ -29,7 +29,7 @@ import type { UsdPoolRecord } from "./usd-pool.js";
  */
 export type RowOutcome =
   | { state: "booked"; by: "key" | "month" | "pool" | "earlier" | "owner"; id: number | null }
-  | { state: "broken"; id: number }
+  | { state: "broken"; id: number; message?: string }
   | { state: "held"; ids: number[]; message: string; own: "asked" | "unread" }
   | { state: "none" }
   | { state: "open" };
@@ -76,7 +76,6 @@ export function onBroker(postings: Journal["postings"] | undefined, scope: BookS
 const inScope = ({ pool_key: key }: UsdPoolRecord, scope: BookScope) => (scope.broker_account === undefined || key.broker_account === scope.broker_account) &&
   (scope.broker_dimension_id === undefined || key.broker_dimension_id === scope.broker_dimension_id) && (scope.lightyear_account === undefined || key.lightyear_account === scope.lightyear_account);
 const numberOf = (journal: Journal) => String(journal.document_number ?? "").trim();
-const MONTH = /^LY:MONTH:([A-Za-z0-9]+):(\d{4}-\d{2})(?: \d+((?: [0-9a-f]{12})+))?$/;
 
 /**
  * The books compared with one reading. The journals themselves say what they book: the key in the document number, or a hash of
@@ -110,8 +109,9 @@ export function booksOf(params: {
     }
     return journal?.postings ? journal : undefined;
   };
+  const alive = new Set(params.journals.flatMap(journal => journal.is_deleted ? [] : [journal.id]));
   const live = params.journals.filter(journal => !journal.is_deleted && typeof journal.id === "number" && onBroker(journal.postings, scope) !== false);
-  const months = live.flatMap(journal => { const [, , month] = MONTH.exec(numberOf(journal)) ?? []; return month ? [{ id: journal.id!, month }] : []; });
+  const months = live.flatMap(journal => { const [, , month] = MONTH_NUMBER.exec(numberOf(journal)) ?? []; return month ? [{ id: journal.id!, month }] : []; });
   let outcomes: Promise<RowOutcomes> | undefined;
   const answers: OwnEntryAnswer[] = [];
 
@@ -128,7 +128,7 @@ export function booksOf(params: {
     const byKey = new Map<string, number[]>(), claimed = new Set<number>(), stray: Journal[] = [];
     for (const journal of [...live].sort((a, b) => a.id! - b.id!)) {
       const number = numberOf(journal), key = number.startsWith("LY:") ? number.slice(3) : undefined;
-      const members = MONTH.exec(number)?.[3]?.trim().split(" ");
+      const members = MONTH_NUMBER.exec(number)?.[3]?.trim().split(" ");
       for (const member of members ?? []) { const found = hashes.get(member); if (found) set(found, { state: "booked", by: "month", id: journal.id! }); }
       if (members || number.startsWith("LY-FX:")) { claimed.add(journal.id!); continue; }
       if (key !== undefined && isMovementKey(key)) {
@@ -145,7 +145,11 @@ export function booksOf(params: {
       if (row !== undefined && (key !== undefined || present.get(row)?.date === journal.effective_date?.slice(0, 10))) { claimed.add(journal.id!); set(row, { state: "booked", by: "earlier", id: journal.id! }); }
     }
     for (const { reference, journal_id: id, conversion_reference, mixed_summary, monthly_summary } of params.history) {
-      if (id === null || !byId.has(id)) continue;
+      if (id === null) continue;
+      if (!byId.has(id)) {
+        if (!alive.has(id)) set(earlier.get(reference) ?? reference, { state: "broken", id, message: `Its entry, journal ${id}, is not in e-arveldaja any more, or could not be read.` });
+        continue;
+      }
       claimed.add(id);
       const members = mixed_summary?.rows ?? monthly_summary?.rows;
       for (const member of (members ?? [{ reference, conversion_reference }]) as ReadonlyArray<{ reference: string; conversion_reference?: string }>) {
@@ -235,7 +239,7 @@ export function booksOf(params: {
 const nextDay = (day: string) => new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
 
 /** A monthly journal that names its movements and is not closed at the end of `day`. */
-export const monthOf = (journals: readonly Journal[], day: string) => journals.find(journal => !journal.is_deleted && MONTH.exec(numberOf(journal))?.[3] && MONTH.exec(numberOf(journal))![2] === day.slice(0, 7) && day < monthEnd(day.slice(0, 7)))?.id;
+export const monthOf = (journals: readonly Journal[], day: string) => journals.find(journal => !journal.is_deleted && MONTH_NUMBER.exec(numberOf(journal))?.[3] && MONTH_NUMBER.exec(numberOf(journal))![2] === day.slice(0, 7) && day < monthEnd(day.slice(0, 7)))?.id;
 
 /** Signed EUR cents that the journal moves on the broker account. Undefined when it is not in EUR. */
 export function brokerCents(journal: Journal, scope: Pick<BookScope, "broker_account" | "broker_dimension_id">): number | undefined {

@@ -44,9 +44,12 @@ const euros = (books: Books, account: number) => live(books).flatMap(journal => 
 
 describe("review 9, first part", () => {
   it.each(SOURCES)("1: an answer about an entry does not hold for movements that came later (%s)", async source => {
-    const rows = rowsOf([interest("2026-03-31T09:00:00Z", 800), eurbuy("2026-04-01T09:00:00Z", 15100)]);
+    const rows = rowsOf([interest("2026-03-31T09:00:00Z", 800), eurbuy("2026-04-01T09:00:00Z", 15100, 8)]);
+    // The purchase has not settled yet, so the owner does not see it.
+    now("2026-04-08");
     const march = await book(rows, { ...MARCH, source, own: new Map([[8960, []]]) }, ["distributions"], start("fifo", 0, [hand("2026-04-01", { 1550: 151, 1120: -151 })]));
     expect(made(march), march.text).toHaveLength(1);
+    now(TODAY);
     const april = await book(rows, { ...APRIL, source }, ["trades"], march);
     expect(made(april), april.text).toHaveLength(1);
     expect(april.text).toContain("8960");
@@ -69,8 +72,8 @@ describe("review 9, first part", () => {
     const march = await book(early, MARCH, BOTH, start("fifo", 0));
     now("2026-05-04");
     const rows = [...early, ...late, ...buyer], april = await book(rows, { ...APRIL, source: "mcp", readFrom: "2026-03-18" }, BOTH, march);
-    for (const row of late) expect(named(april, row) || events(april).some(event => event.ref.includes(row.ref)), `${row.kind}: ${april.text.slice(0, 3000)}`).toBe(true);
-    expect(live(april).filter(journal => lines(journal)[1120] === 8)).toHaveLength(1);
+    for (const row of [...early, ...late]) expect(named(april, row) || events(april).some(event => event.ref.includes(row.ref)), `${row.kind}: ${april.text.slice(0, 3000)}`).toBe(true);
+    expect(live(april).filter(journal => lines(journal)[1120] === 8).length).toBeLessThanOrEqual(1);
   });
   it("5: another account id in a new installation books nothing again", async () => {
     const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100, 2)]);

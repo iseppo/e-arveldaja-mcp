@@ -183,6 +183,8 @@ export async function valuePoolTrades(params: {
   /** Unbooked conversions; held ones carry their code in `heldConversions`. */
   conversions: PoolConversion[];
   heldConversions: ReadonlyMap<string, FxReviewCode>;
+  /** The caller has checked that the reading starts early enough (movement-register.ts). */
+  covered?: boolean;
   /** Why the plan leaves out other rows of the statement, by reference. */
   leftOut: ReadonlyMap<string, FxReviewReason>;
 }): Promise<void> {
@@ -249,7 +251,7 @@ export async function valuePoolTrades(params: {
     snapshot = validated.value;
     // The statement must cover the whole interval from the last checkpoint through the last pool command.
     const lastDay = open.reduce((latest, subject) => subject.date > latest ? subject.date : latest, open[0]!.date);
-    if (!statementCoversPoolSince(params.period, params.rows, snapshot.base, lastDay)) return reviewAll("usd_pool_statement_gap");
+    if (!params.covered && !statementCoversPoolSince(params.period, params.rows, snapshot.base, lastDay)) return reviewAll("usd_pool_statement_gap");
   }
 
   type Prepared = { trade: InvestmentTrade; ecb: EcbRateRecord | null; ecbCents: number | null; feeCents: number | null };

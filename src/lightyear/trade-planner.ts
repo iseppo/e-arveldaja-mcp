@@ -65,7 +65,7 @@ function listedRows(rows: ReadonlyArray<InvestmentTrade | PoolConversion>, outco
   return rows.flatMap((row): TradeResultRow[] => {
     const outcome = outcomes.of(row.reference);
     const base = { reference: row.reference, ticker: "ticker" in row ? row.ticker : "", type: "ticker" in row ? row.type : "Conversion", date: row.date, eur_amount: 0 };
-    return outcome.state === "held" ? [{ ...base, status: "skipped", skip_reason: outcome.message, candidate_journal_ids: outcome.ids }]
+    return outcome.state === "broken" && outcome.message ? [{ ...base, status: "skipped", skip_reason: outcome.message, candidate_journal_ids: [outcome.id] }] : outcome.state === "held" ? [{ ...base, status: "skipped", skip_reason: outcome.message, candidate_journal_ids: outcome.ids }]
       : outcome.state === "booked" && ["month", "earlier", "owner"].includes(outcome.by) ? [{ ...base, status: "duplicate", ...(outcome.id === null ? {} : { journal_id: outcome.id }), skip_reason: other(outcome.id, outcome.by) }] : [];
   }).sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -179,7 +179,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   await valuePoolTrades({
     verifyMixedHistory: input.verifyMixedHistory,
     api, store: input.store, key: input.poolKey, rows: input.reading?.rows ?? rows, pool: poolTrades, fxOutcomes, held: readiness.held,
-    period: input.reading?.period ?? input.period, conversions, heldConversions, leftOut,
+    period: input.reading?.period ?? input.period, covered: input.reading !== undefined, conversions, heldConversions, leftOut,
   });
   const poolRefs = new Set(poolTrades.map(t => t.reference));
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(trades
@@ -244,7 +244,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     const asked = open.filter(row => own(row) === "asked"), unread = open.filter(row => own(row) === "unread"), closed = open.filter(row => !own(row));
     if (asked.length) projection.warnings.push(`${asked.length} movement(s) wait for the owner's answer about entries made by hand. See needs_decision.`);
     if (unread.length) projection.warnings.push(`${unread.length} movement(s) are held: ${[...new Set(unread.map(row => row.skip_reason))].slice(0, 5).join(" ")}`);
-    if (closed.length) projection.warnings.push(`${closed.length} movement(s) on days that this source may not book were not recognised as booked: ${[...new Set(closed.map(row => row.skip_reason))].slice(0, 5).join(" ")}`);
+    if (closed.length) projection.warnings.push(`${closed.length} movement(s) cannot be booked again yet: ${[...new Set(closed.map(row => row.skip_reason))].slice(0, 5).join(" ")}`);
   }
   if (outcomes.questions.length) projection.ownEntries = outcomes.questions;
   const answers = await days?.answers();

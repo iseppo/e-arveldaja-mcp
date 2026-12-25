@@ -1,4 +1,4 @@
-import { ORDER_REFERENCE } from "./movement-key.js";
+import { monthReference, ORDER_REFERENCE } from "./movement-key.js";
 import { z } from "zod";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
@@ -90,7 +90,7 @@ export function monthlySummary(
   }
   if (!buys.length || exactCents(total / 100) !== total) return "No safe monthly total can be calculated.";
   const summary: MonthlySummary = {
-    ...policy.data, lightyear_account: account, statement_sha256: digest, document_number: `LY:MONTH:${account}:${month}`,
+    ...policy.data, lightyear_account: account, statement_sha256: digest, document_number: `LY:${monthReference(account, month, buys.map(buy => buy.reference))}`,
     rows: buys, cash_eur: total / 100, fee_eur: fees / 100, consideration_eur: (total - fees) / 100,
     cost_basis_eur: (capitalize ? total : total - fees) / 100,
   };
