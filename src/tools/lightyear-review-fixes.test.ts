@@ -3,7 +3,6 @@ import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
-import { mcpAccountBindings } from "../lightyear/mcp-account-binding.js";
 import type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
@@ -32,7 +31,7 @@ const afterDays = <T extends typeof buy | typeof dividend>(item: T, days: number
 };
 function window(item: unknown, account_id: string) {
   return { account_id, from: "2026-03-01", through: "2026-03-19", booked_through: new Date().toISOString().slice(0, 10), reconciled: true,
-    pages: [{ page: 0, response: { hasMore: false, items: [item],
+    pages: [{ page: 0, response: { hasMore: false, items: [item].flat(),
       instruments: { asset: { type: "COMMON_STOCK", currency: "EUR", symbol: "AMD", isin: "US0079031078" } } } }] };
 }
 const tradeArgs = { file_path: undefined, investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330,
@@ -46,75 +45,20 @@ beforeEach(() => {
   vi.mocked(resolveFileInput).mockImplementation(async input => ({ path: input }));
 });
 
-describe("Lightyear MCP account id binding (L-M1)", () => {
+describe("the Lightyear account id says nothing about what is booked", () => {
   it.each([
     ["trades", "book_lightyear_trades", tradeArgs, buy],
     ["income", "book_lightyear_distributions", incomeArgs, dividend],
-  ] as const)("%s: same id is a duplicate, another spelling is refused, an owner re-bind books only later days", async (_label, toolName, args, item) => {
+  ] as const)("%s: the same movement read under another id is a duplicate, a later one is booked", async (_label, toolName, args, item) => {
     const tool = setupPoolTool<Trades & Income>(toolName, args);
-    const first = await tool.book({ mcp_activity: window(item, "acct-example") });
-    expect(first.exec.payload.new_entries, JSON.stringify(first.exec.payload)).toBe(1);
+    await tool.book({ mcp_activity: window(item, "acct-example") });
     expect(tool.created).toHaveLength(1);
     tool.ledger.get(9001)!.registered = true;
-    expect(mcpAccountBindings.read()).toEqual([expect.objectContaining({ lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null })]);
-
-    const same = await tool.run({ mcp_activity: window(item, "acct-example") });
-    expect(same.payload).toMatchObject({ new_entries: 0, duplicates_skipped: 1 });
-
-    for (const spelling of ["ACCT-EXAMPLE", "acct_example"]) {
-      const other = await tool.run({ mcp_activity: window(item, spelling) });
-      expect(other.result.isError).toBe(true);
-      expect(other.payload.category).toBe("mcp_account_id_mismatch");
-      expect(other.payload.error).toContain("Nothing is written");
+    for (const id of ["acct-example", " acct-example ", "ACCT-EXAMPLE", "other"]) {
+      expect((await tool.run({ mcp_activity: window(item, id) })).payload, id).toMatchObject({ new_entries: 0, duplicates_skipped: 1 });
     }
-    expect(tool.created).toHaveLength(1);
-
-    const rebound = await tool.book({ mcp_activity: window(item, "ACCT-EXAMPLE"), rebind_mcp_account_id: true });
-    expect(rebound.exec.result.isError, JSON.stringify(rebound.exec.payload)).toBeFalsy();
-    // The references of the new id show nothing about what is booked under the old one.
-    expect(tool.created).toHaveLength(1);
-    expect(JSON.stringify(rebound.dry.payload)).toMatch(/journal(?:\(s\))? 9001/i);
-    await tool.book({ mcp_activity: window(afterDays(item, 1), "ACCT-EXAMPLE"), rebind_mcp_account_id: true });
-    expect(tool.created).toHaveLength(2);
-    // The new id is now the bound one; the old spelling is refused.
-    expect((await tool.run({ mcp_activity: window(item, "ACCT-EXAMPLE") })).payload.category).toBeUndefined();
-    expect((await tool.run({ mcp_activity: window(item, "acct-example") })).payload.category).toBe("mcp_account_id_mismatch");
-  });
-
-  it("refuses on execute when another spelling was bound after the dry run", async () => {
-    const tool = setupPoolTool<Trades>("book_lightyear_trades", tradeArgs);
-    const dry = await tool.run({ mcp_activity: window(buy, "acct-example") });
-    expect(dry.payload.plan_handle).toBeDefined();
-    const other = setupPoolTool<Trades>("book_lightyear_trades", tradeArgs);
-    await other.book({ mcp_activity: window({ ...buy, time: "2026-03-11T10:00:00Z", bookedTime: "2026-03-11T10:00:00Z",
-      details: { ...buy.details, fillTime: "2026-03-11T10:00:00Z" } }, "ACCT-EXAMPLE") });
-    expect(other.created).toHaveLength(1);
-    const exec = await tool.run({ mcp_activity: window(buy, "acct-example"), dry_run: false, plan_handle: dry.payload.plan_handle });
-    expect(exec.payload.category).toBe("mcp_account_id_mismatch");
-    expect(tool.create).not.toHaveBeenCalled();
-  });
-
-  it("binds the resolved broker dimension, so omitting an auto-filled dimension does not bypass the check", async () => {
-    const tool = setupPoolTool<Trades>("book_lightyear_trades", tradeArgs);
-    const accounts = (await tool.api.readonly.getAccounts()) as Array<{ id: number }>;
-    tool.api.readonly.getAccounts.mockResolvedValue(accounts.map(a => a.id === 1120 ? { ...a, allows_dimensions: true } : a));
-    tool.api.readonly.getAccountDimensions.mockResolvedValue([{ id: 77, accounts_id: 1120, title_est: "Lightyear", is_deleted: false }]);
-    const first = await tool.book({ mcp_activity: window(buy, "acct-example"), broker_dimension_id: 77 });
-    expect(first.exec.payload.new_entries, JSON.stringify(first.exec.payload)).toBe(1);
-    expect(mcpAccountBindings.read()).toEqual([expect.objectContaining({ broker_account: 1120, broker_dimension_id: 77 })]);
-    const omitted = await tool.run({ mcp_activity: window(buy, "ACCT-EXAMPLE") });
-    expect(omitted.payload.category).toBe("mcp_account_id_mismatch");
-    expect(tool.created).toHaveLength(1);
-  });
-
-  it("trims the account id and refuses rebind without MCP activity", async () => {
-    const tool = setupPoolTool<Trades>("book_lightyear_trades", tradeArgs);
-    await tool.book({ mcp_activity: window(buy, "acct-example") });
-    tool.ledger.get(9001)!.registered = true;
-    expect((await tool.run({ mcp_activity: window(buy, " acct-example ") })).payload).toMatchObject({ duplicates_skipped: 1 });
-    vi.mocked(readFileCapped).mockResolvedValue(Buffer.from(lightyearStatementCsv([])));
-    const csv = await tool.run({ file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-03-01_2026-03-31_en.csv", rebind_mcp_account_id: true });
-    expect(csv.payload.category).toBe("lightyear_activity_review");
+    const later = await tool.book({ mcp_activity: window([item, afterDays(item, 1)], "other") });
+    expect(tool.created, JSON.stringify(later.dry.payload)).toHaveLength(2);
   });
 });
 

@@ -8,7 +8,7 @@ import { resetAccountingRulesCache } from "../accounting-rules.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "../__fixtures__/lightyear-pool-harness.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
-import { mcpAccountBindings } from "../lightyear/mcp-account-binding.js";
+import { useMovementKeys } from "../__fixtures__/lightyear-names.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -19,6 +19,7 @@ vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
+useMovementKeys();
 const TODAY = "2026-10-31";
 const ORIGINAL_RULES_DIR = process.env.EARVELDAJA_RULES_DIR;
 const files = new Map<string, string>();
@@ -99,7 +100,7 @@ describe("B3: the confirmed opening belongs to its accounts", () => {
     const twins = [twinDeposit("2025-01-02T09:00:00Z", 5000), twinOrder("2026-01-10T10:00:00Z", "Buy", "SAP", 1, 100), twinOrder("2026-03-10T10:00:00Z", "Sell", "SAP", 1, 120)];
     const call = (opening_from_history: object, over: object = {}) => ({ ...input("mcp", twins, ...MARCH, "2020-01-01"), reporting_method: "efs_micro_abridged_cost",
       cost_basis: { method: "fifo", as_of: "2026-02-28", reconciliation_id: "OPEN", complete_statement_confirmed: true, opening_from_history }, ...over });
-    const trades = tool<Payload>("trades", undefined, false);
+    const trades = tool<Payload>("trades");
     const asked = (await trades.run(call({}))).payload;
     expect(asked, JSON.stringify(asked)).toMatchObject({ status: "opening_confirmation_required", investment_account: 1550, investment_dimension_id: null, broker_account: 1120, broker_dimension_id: null });
     expect(String(asked.next_action)).toContain("investment account 1550");
@@ -164,42 +165,6 @@ describe("a printed inverse rate that is cut off by a whole last decimal", () =>
   });
 });
 
-describe("B5: a refused run does not remember the Lightyear account", () => {
-  const bound = () => { mcpAccountBindings.reset(); return mcpAccountBindings.read() ?? []; };
-
-  it("not after a USD opening whose history changed", async () => {
-    const twins = [twinDeposit("2025-01-02T09:00:00Z", 5000), twinConversion("2025-02-10T10:00:00Z", "EUR", 401, 500, 1)];
-    const args = (all: readonly Twin[]) => ({ ...input("mcp", all, ...MARCH, "2020-01-01"), mode: "opening", as_of: "2026-02-28" });
-    const opening = tool<Payload>("revaluation", undefined, false);
-    const dry = await opening.run(args(twins));
-    const exec = await opening.run({ ...args([...twins, twinDeposit("2026-02-10T09:00:00Z", 1000)]), dry_run: false, plan_handle: dry.payload.plan_handle });
-    expect(exec.payload.category, JSON.stringify(exec.payload)).toBe("plan_drift");
-    expect(bound()).toEqual([]);
-    const again = await opening.run(args(twins));
-    expect((await opening.run({ ...args(twins), dry_run: false, plan_handle: again.payload.plan_handle })).payload.status).toBe("opening_stored");
-    expect(bound()).toHaveLength(1);
-  });
-
-  it.each(["trades", "distributions"] as const)("not when the entry appeared in the books meanwhile (%s)", async name => {
-    const twins = name === "trades" ? [twinOrder("2026-03-10T10:00:00Z", "Buy", "SAP", 1, 100)] : [twinIncome("2026-03-10T10:00:00Z", "Dividend", "EUR", 10)];
-    const env = tool<Payload & { results: Array<{ reference: string }> }>(name);
-    const args = input("mcp", twins, ...MARCH);
-    const dry = await env.run(args);
-    expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
-    const reference = /(?:OR|IN)-MCP-[A-F0-9]{32}/.exec(JSON.stringify(dry.payload))![0];
-    // The journal arrives after the plan was compared with the books, before the first entry is made.
-    let reads = 0;
-    const list = env.api.journals.listAll;
-    env.api.journals.listAll = vi.fn(async (...given: Parameters<typeof list>) => {
-      if (reads++ === 2) env.ledger.set(77, { id: 77, document_number: `LY:${reference}`, title: "Lightyear", effective_date: "2026-03-10", registered: true, is_deleted: false, postings: [] });
-      return list(...given);
-    }) as typeof list;
-    const exec = await env.run({ ...args, dry_run: false, plan_handle: dry.payload.plan_handle });
-    expect(env.created, JSON.stringify(exec.payload)).toHaveLength(0);
-    expect(bound()).toEqual([]);
-  });
-});
-
 describe("B6 and B7: monthly entries", () => {
   it.each(both)("a month whose only movement needs no entry is recorded without one (%s)", async source => {
     const trades = tool<LightyearTradesPayload>("trades");
@@ -218,11 +183,11 @@ describe("B6 and B7: monthly entries", () => {
     const april = twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 50);
     const missing = twinOrder("2026-03-31T17:00:00Z", "Buy", "SAP", 3, 100, 1, "2026-04-02T07:00:01Z");
     const lots = march.dry.payload.cost_basis!.closing_lots;
-    const next = (twins: readonly Twin[]) => ({ ...month(input("mcp", twins, "2026-04-01", "2026-04-30", "2026-03-31"), "2026-04"), source_switch_boundary_confirmed: true, reporting_method: "efs_micro_abridged_cost",
+    const next = (twins: readonly Twin[]) => ({ ...month(input("mcp", twins, "2026-04-01", "2026-04-30", "2026-03-31"), "2026-04"), reporting_method: "efs_micro_abridged_cost",
       monthly_mixed: { ...sign, month: "2026-04" }, cost_basis: { ...sign, method: "fifo", as_of: "2026-03-31", lots } });
     const refused = await tool<Payload>("trades", trades).run(next([late, missing, april]));
-    expect(refused.payload.category, JSON.stringify(refused.payload)).toBe("lightyear_booking_frequency_mismatch");
-    expect(String(refused.payload.error)).toMatch(/2026-03-31 belongs to the Account Statement CSV: journal\(s\) 9001/);
+    expect(refused.payload.category, JSON.stringify(refused.payload)).toBe("lightyear_cost_basis_review");
+    expect(String(refused.payload.error)).toMatch(/2026-03-31 Buy SAP 300\.00 EUR.*Book them first/s);
     const second = tool<LightyearTradesPayload>("trades", trades);
     const { dry, exec } = await second.book(next([late, april]));
     expect(exec.payload.mixed_summary, JSON.stringify([dry.payload, exec.payload])).toMatchObject({ month: "2026-04" });
