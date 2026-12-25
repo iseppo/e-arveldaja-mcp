@@ -209,6 +209,21 @@ describe("a change of source", () => {
   });
 });
 
+describe("USD income in an entry made by hand", () => {
+  const rows = rowsOf([{ at: "2026-03-12T10:00:00Z", kind: "income", usd: 3000 }, { at: "2026-03-12T11:00:00Z", kind: "eurincome", usd: 2400 }, { at: "2026-03-20T11:00:00Z", kind: "buy", usd: 2000 }]);
+  const entry = (amount: number): Journal => ({ id: 8960, document_number: `LY:${rows[0]!.ref}`, title: "Tulud", effective_date: "2026-03-12", registered: true, is_deleted: false,
+    postings: [{ accounts_id: 1120, type: "D", amount }, { accounts_id: 8400, type: "C", amount }] });
+  it("enters the USD pool at the amount of the entry only when the entry books nothing else", async () => {
+    const both = await book(rows, { ...MARCH, own: new Map([[8960, rows.slice(0, 2)]]) }, BOTH, start("fifo", 100000, [entry(48)]));
+    expect(events(both).filter(event => event.eur_cents === 4800)).toEqual([]);
+    expect(both.log).toContain("also books other movements");
+    // A purchase after it: the pool starts again behind the entry, with the USD that Lightyear shows.
+    expect(openings(both).at(-1)).toMatchObject({ as_of: "2026-03-12", usd_cents: 103000 });
+    const alone = await book(rows, { ...MARCH, own: new Map([[8960, rows.slice(0, 1)]]) }, BOTH, start("fifo", 100000, [entry(24)]));
+    expect(events(alone)).toMatchObject([{ ref: rows[0]!.ref, usd_cents: 3000, eur_cents: 2400 }, { kind: "buy_relief" }]);
+  });
+});
+
 describe("smaller findings of round 8", () => {
   it("asks about the earliest twenty entries first and says how many are left", async () => {
     const days = Array.from({ length: 25 }, (_, index) => `2026-03-${String(index + 1).padStart(2, "0")}`), rows = rowsOf(days.map(day => ({ at: `${day}T09:00:00Z`, kind: "eurbuy" as const, usd: 10000 })));

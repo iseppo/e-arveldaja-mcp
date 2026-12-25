@@ -94,7 +94,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const guard = await BookingGuard.load(api);
   const days = input.days?.(guard.journals);
   if (days) await input.begin?.(days);
-  const outcomes: RowOutcomes = await days?.outcomes() ?? { of: () => ({ state: "open" }), settled: new Set(), questions: [], answered: new Set() };
+  const outcomes: RowOutcomes = await days?.outcomes() ?? { of: () => ({ state: "open" }), settled: new Set(), shared: new Set(), questions: [], answered: new Set() };
   if (outcomes.issue) throw new OwnerStop("lightyear_own_entries", outcomes.issue);
   const isTogether = (reference: string) => { const outcome = outcomes.of(reference); return outcome.state === "booked" && (outcome.by === "together" || outcome.by === "month"); };
   let statementConversions = extractPoolConversions(rows).filter(conversion => !isTogether(conversion.reference));

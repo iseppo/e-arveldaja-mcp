@@ -2,7 +2,7 @@ import { afterEach, beforeEach, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import {
-  book, conserved, dayAfter, dayBefore, deposit, files, forgetBooks, held, input, journals, MARCH_FIRST, MARCH_LAST, mcpRef, named, open, openings, OTHER_ID, rateOf, records, revalue, same, start, times, TODAY, tool, usdOn,
+  book, conserved, dayAfter, dayBefore, deposit, events, files, forgetBooks, held, input, journals, MARCH_FIRST, MARCH_LAST, mcpRef, named, open, openings, OTHER_ID, rateOf, records, revalue, same, start, times, TODAY, tool, usdOn,
   type Books, type Method, type Part, type Source,
 } from "../__fixtures__/lightyear-books.js";
 import { usdAfter, valued } from "../__fixtures__/lightyear-ledger-model.js";
@@ -52,18 +52,24 @@ it(`an entry made by hand holds its rows until the owner has answered, over ${se
   const result = covered.every(row => row.kind === "income" || row.kind === "eurincome") ? 8400 : 1550;
   const hand = { id: 8960, document_number: [null, "KD-7", covered[0]!.ref, `LY:${covered[0]!.ref}`][Math.floor(seed / 4) % 4], title: "Käsitsi", operation_type: "ENTRY", effective_date: date, registered: true, is_deleted: false,
     postings: [{ accounts_id: 1120, type: broker < 0 ? "C" : "D", amount: Math.abs(broker) / 100 }, { accounts_id: result, type: broker < 0 ? "D" : "C", amount: Math.abs(broker) / 100 }] } as unknown as Journal;
-  const after = await book(rows, part, BOTH, begin([hand])), found = [...lost(after, rows), ...conserved(after, rows, before, undefined, { lots: false })];
-  for (const row of covered) if (times(after, row)) found.push(`${source}: ${row.kind} booked again beside an entry for ${covered.length} row(s)`);
-  if (!after.text.includes("8960")) found.push("the entry is not named");
+  // A Lightyear number names its row. With the amount of that one row there is nothing to ask. For the MCP it is a number of the statement file, so the days up to it are closed and named.
+  const isNumbered = covered[0]!.ref === hand.document_number?.replace("LY:", ""), isSettled = isNumbered && covered.length === 1 && source === "csv";
+  const after = await book(rows, part, BOTH, begin([hand])), pool = openings(after).at(-1)!, kept = rows.filter(row => !isSettled || !covered.includes(row)), found = lost(after, kept);
+  // The entry of one USD income enters the pool as it is. It has no line for the tax, so the sums of the accounts say nothing then.
+  const isTaken = (books: Books, row: Row) => events(books).some(event => event.journal_id === 8960 && event.ref === row.ref), isAgain = (books: Books, row: Row) => times(books, row) > (isTaken(books, row) ? 1 : 0) || journals(books).some(journal => journal.document_number === `LY:${row.ref}`);
+  if (!covered.some(row => isTaken(after, row))) found.push(...conserved(after, kept.filter(row => day(row) > pool.as_of), { usd: pool.usd_cents, eur: pool.eur_cents }, undefined, { lots: false }));
+  else if (!isSettled || covered[0]!.usd === 0) found.push("an entry that books more than an income is in the pool");
+  for (const row of covered) if (isAgain(after, row)) found.push(`${source}: ${row.kind} booked again beside an entry for ${covered.length} row(s)`);
+  if (!isSettled && !after.text.includes("8960")) found.push("the entry is not named");
   // The answer: these rows, or none of them. It is not asked again.
   const others = rows.filter(row => !covered.includes(row)), yes = await book(rows, { ...part, own: new Map([[8960, covered]]) }, BOTH, after), again = await book(rows, part, BOTH, yes);
-  if (covered.some(row => times(yes, row) || times(again, row))) found.push("booked again after the owner's answer");
+  if (covered.some(row => isAgain(yes, row) || isAgain(again, row))) found.push("booked again after the owner's answer");
   if (!same(yes, again)) found.push("another run changes something");
   if (/"code":"lightyear_own_entry"/.test(again.text)) found.push("asked again");
   found.push(...lost(yes, others).map(name => `after the answer: ${name}`));
-  if (covered.every(row => row.usd === 0) && others.some(row => times(yes, row) !== times(base, row))) found.push("the answer holds more than its rows");
+  if (!(isNumbered && source === "mcp") && covered.every(row => row.usd === 0) && others.some(row => times(yes, row) !== times(base, row))) found.push("the answer holds more than its rows");
   // A Lightyear number names its row, whatever the owner says about the others.
-  if (covered[0]!.ref === hand.document_number?.replace("LY:", "")) return { rows, found };
+  if (isNumbered) return { rows, found };
   const none = await book(rows, { ...part, own: new Map([[8960, []]]) }, BOTH, begin([hand]));
   if (!same(none, base)) found.push("not everything is booked beside an entry that books none of it");
   return { rows, found };

@@ -120,7 +120,7 @@ function checkBalance(events: readonly StatementPoolEvent[], { balance, readTo, 
 }
 
 /** Income that has a journal of its own but no pool record. */
-async function bookedIncome(input: PoolOpeningInput, events: ReadonlyArray<StatementPoolEvent & { order: ReturnType<typeof checkpointOrder>; day: string }>, isBooked: (ref: string) => boolean):
+async function bookedIncome(input: PoolOpeningInput, events: ReadonlyArray<StatementPoolEvent & { order: ReturnType<typeof checkpointOrder>; day: string }>, isBooked: (ref: string) => boolean, shared: ReadonlySet<number>):
   Promise<{ adopted: UsdPoolEvent[]; not_adopted: string[] }> {
   const { key } = input, adopted: UsdPoolEvent[] = [], not_adopted: string[] = [], statement = statementPool(input.reading);
   const frontier = poolFrontier(input.records.filter(record => poolKeyId(record.pool_key) === poolKeyId(key)));
@@ -129,6 +129,7 @@ async function bookedIncome(input: PoolOpeningInput, events: ReadonlyArray<State
     if (event.role !== "distribution_in" || !own.length) continue;
     const no = (why: string) => { not_adopted.push(`Income of ${event.day} (${own.length === 1 ? "entry" : "entries"} ${own.map(journal => journal.id).join(", ")}): ${why}`); };
     if (own.length > 1) { no("more than one entry has its number. Delete the wrong one."); continue; }
+    if (shared.has(own[0]!.id!)) { no("the entry was made by hand and also books other movements, or it is not known yet whether it does."); continue; }
     if (own[0]!.registered !== true) { no("the entry is a draft. Confirm it first."); continue; }
     // The average cost of what has left the pool since then would change.
     if (frontier && compareOrder(event.order, frontier.order) <= 0) { no("later movements are in the USD pool already."); continue; }
@@ -160,7 +161,7 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
     return after(inRun.has(event.ref) ? opening : base, order) ? [{ ...event, order, day: statementDayOf(order.ts) }] : [];
   });
   const outcomes = await input.days.outcomes(), isBooked = (ref: string) => logged.has(ref) || ["booked", "broken"].includes(outcomes.of(ref).state);
-  const { adopted, not_adopted } = await bookedIncome(input, open, isBooked), taken = new Set(adopted.map(event => event.ref));
+  const { adopted, not_adopted } = await bookedIncome(input, open, isBooked, outcomes.shared), taken = new Set(adopted.map(event => event.ref));
   const last = open.filter(event => !taken.has(event.ref) && isBooked(event.ref)).map(event => event.day).sort().at(-1);
   // Income depends on nothing before it, so it stays in the pool behind a new opening. Everything else that is logged lies before one.
   const recent = view.events.filter(event => event.kind !== "distribution_in").at(-1);

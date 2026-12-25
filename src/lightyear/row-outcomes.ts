@@ -30,6 +30,8 @@ export interface RowOutcomes {
   of(reference: string): RowOutcome;
   /** USD movements whose whole effect earlier versions booked: a trade or an income together with its conversion. */
   settled: ReadonlySet<string>;
+  /** Entries made by hand that book more than the row they name, or may do so: their amount is not that of the row. */
+  shared: ReadonlySet<number>;
   /** What the owner has to say about entries made by hand. */
   questions: OwnEntryQuestion[];
   /** Entries made by hand that the owner's answer explains. */
@@ -245,16 +247,18 @@ export async function rowOutcomes(input: OutcomeInput): Promise<RowOutcomes> {
   for (const row of rows) content.set(row.reference, (content.get(row.reference) ?? new Set()).add(identity(row)));
   const open = unique.filter(row => !outcomes.has(row.reference) && row.kind !== "other" && (row.usd !== undefined || row.eur !== undefined) && content.get(row.reference)!.size === 1), questions: OwnEntryQuestion[] = [];
   const holds = new Map<string, OwnEntry[]>();
+  const shared = new Set(input.answered.flatMap(({ entry, books }) => books.some(book => book.reference !== entry.reference) ? [entry.id] : []));
   for (const entry of open.length ? await input.own(open, reopened) : []) {
     const named = unique.find(row => row.reference === entry.reference);
     // Its amount is that of the one row it names.
     if (named && entry.eur !== undefined && named.cash === entry.eur) continue;
     const near = open.filter(row => row !== named && isNear(row, entry));
     if (!near.length) continue;
+    shared.add(entry.id);
     if (entry.digest !== undefined) questions.push(ownEntryQuestion(entry, near));
     for (const row of near) holds.set(row.reference, [...(holds.get(row.reference) ?? []), entry]);
   }
   for (const [reference, found] of holds) set(reference, { state: "held", own: found.some(entry => entry.digest !== undefined) ? "asked" : "unread", ids: found.map(entry => entry.id), message: found.slice(0, 3).map(ownEntryMessage).join(" ") });
   for (const row of unique) set(row.reference, { state: "open" });
-  return { of: reference => outcomes.get(reference) ?? { state: "open" }, settled, questions: firstQuestions(questions), answered: new Set(input.answered.flatMap(({ entry }) => reopened.has(entry.id) ? [] : [entry.id])), ...(issues.length ? { issue: issues.join(" ") } : {}) };
+  return { of: reference => outcomes.get(reference) ?? { state: "open" }, settled, shared, questions: firstQuestions(questions), answered: new Set(input.answered.flatMap(({ entry }) => reopened.has(entry.id) ? [] : [entry.id])), ...(issues.length ? { issue: issues.join(" ") } : {}) };
 }
