@@ -150,6 +150,16 @@ describe("books made by 0.64.0", () => {
     expect(openings(opened).at(-1)).toMatchObject({ as_of: "2026-03-12", usd_cents: 110002 });
   });
 
+  it("two unbooked conversions that cancel each other out in USD keep the old EUR value from being carried over by itself", async () => {
+    const old = rowsOf(OLD_BOOKS.half!.specs), april = rowsOf([{ at: "2026-04-09T10:00:00Z", kind: "buy", usd: 10000, fee: 100 }], 50);
+    const hidden = rowsOf([{ at: "2026-03-10T17:00:00Z", kind: "in", usd: 10000 }, { at: "2026-03-10T18:00:00Z", kind: "out", usd: 10000 }], 60);
+    const run = (rows: Row[]) => book(rows, { source: "mcp", from: "2026-04-01", through: "2026-04-30", readFrom: "2026-03-01" }, BOTH, oldBooks("half"), { changed: true });
+    const plain = await run([...old, ...april]), stopped = await run([...old, ...hidden, ...april]);
+    expect([plain.confirmed ?? 0, openings(plain).at(-1)?.basis], plain.text).toEqual([0, "carried"]);
+    expect([stopped.confirmed ?? 0, openings(stopped).at(-1)?.basis], stopped.text).toEqual([1, undefined]);
+    expect(stopped.log).toMatch(/EUR value is not carried over by itself: .*2026-03-10 conversion.*2026-03-10 conversion/i);
+  });
+
   it("reading the same file again names nothing that the old entries already hold", async () => {
     const after = await book(rowsOf(OLD_BOOKS.pairs!.specs), { ...MARCH, withoutLots: true }, BOTH, oldBooks("pairs"));
     expect(journals(after)).toHaveLength(2);

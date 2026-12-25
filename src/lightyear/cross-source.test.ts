@@ -67,6 +67,12 @@ describe("Lightyear cross-source checks", () => {
     expect(await found([old(80)], [...buy, ...conversion("CN-MCP-A"), ...conversion("CN-MCP-B")])).toEqual([["other_source", 1], "held", "held"]);
   });
 
+  it("does not take the entry of an income and its conversion for a EUR payment too", async () => {
+    const out = twinConversion("2026-03-10T09:00:15Z", "USD", 10, 8).rows.map(([date, , ...rest]) => [date!, "CN-MCP-A", ...rest] as string[]);
+    expect(await found([interest(1, "LY:IN-A", 8)], [...income("IN-MCP-USD", "USD", 10), ...out, ...income("IN-MCP-EUR", "EUR", 8, "2026-03-10T10:00:00Z")]))
+      .toEqual([["other_source", 1], ["together", 1], "held"]);
+  });
+
   it("recognises the conversion of every trade whose own journal is named", async () => {
     const pair = (name: string, usd: number, eur: number) => [
       ...twinOrder("2026-03-10T09:00:00Z", "Buy", "AMD", 1, usd, 0).rows.map(([date, , ...rest]) => [date!, `OR-MCP-${name}`, ...rest] as string[]),
