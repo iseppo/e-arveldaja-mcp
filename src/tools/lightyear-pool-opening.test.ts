@@ -40,7 +40,15 @@ const size = (books: Books) => [records(books).length, journals(books).length];
 const april = (source: Part["source"], more: Partial<Part> = {}): Part => ({ source, from: "2026-04-01", through: "2026-04-30", readFrom: "2026-02-15", ...more });
 
 describe("books made by 0.64.0", () => {
-  it.each(Object.keys(OLD_BOOKS))("%s: reading the same month again adds nothing", async name => {
+  it.each(["csv", "mcp"] as const)("a purchase whose conversion was before midnight was held, and is booked now (%s)", async source => {
+    const before = oldBooks("midnightHeld");
+    expect(before.journals).toEqual([]);
+    const after = await book(old("midnightHeld"), { source, from: "2026-03-01", through: "2026-03-31" }, BOTH, before);
+    expect(events(after).map(event => [event.kind, event.usd_cents]), after.text).toEqual([["conversion_in", 50000], ["buy_relief", -50000], ["buy_relief", -20000]]);
+    expect(openings(after)).toHaveLength(1);
+    expect(after.confirmed).toBeUndefined();
+  });
+  it.each(Object.keys(OLD_BOOKS).filter(name => name !== "midnightHeld"))("%s: reading the same month again adds nothing", async name => {
     const before = oldBooks(name), part: Part = { source: "csv", from: "2026-03-01", through: "2026-03-31", withoutLots: true };
     const after = await book(old(name), part, BOTH, before);
     expect(size(after), after.text).toEqual([before.pool!.length, before.journals!.length]);
@@ -59,6 +67,7 @@ describe("books made by 0.64.0", () => {
     monthly: { asked: false, csv: [["2026-03-31", 80000, 72000, "carried"]], mcp: [["2026-03-31", 80000, 72000, "carried"]] },
     // Everything is in the log: nothing changes.
     kept: { asked: false, csv: [], mcp: [] },
+    midnight: { asked: false, csv: [], mcp: [] },
   };
   it.each(Object.keys(OPENINGS).flatMap(name => (["csv", "mcp"] as const).map(source => [name, source] as const)))("%s: April goes on from %s with at most one confirmation", async (name, source) => {
     const rows = [...old(name), ...APRIL], before = oldBooks(name), opening = OLD_BOOKS[name]!.opening ?? 0;
