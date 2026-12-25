@@ -1,4 +1,4 @@
-import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import {
   agreesToCent,
   boundedIeeeNoise,
@@ -29,7 +29,9 @@ import {
   buildConversionCandidateIndex,
   buildDistributionCandidateIndex,
   conversionRowsByReference,
+  conversionTime,
   countCappedDistributionOwners,
+  incomeTime,
   probeCappedReferences,
   statementDay,
   type CappedReferenceMatch,
@@ -66,7 +68,7 @@ export interface DistributionExtractionResult {
   /** row_index of foreign rows with no conversion candidate on the statement (retained in that currency). */
   unconvertedRowIndexes: Set<number>;
   /** References of income whose only conversion of the same day and amount came first, so it converted something else. */
-  convertedTooEarly: Set<string>;
+  convertedTooEarly: Map<string, string[]>;
 }
 
 export type LightyearFxSource = "statement" | "ecb";
@@ -152,10 +154,11 @@ export function extractDistributions(
 ): DistributionExtractionResult {
   const ecbKeys = new Set<string>();
   const unconvertedRowIndexes = new Set<number>();
-  const convertedTooEarly = new Set<string>();
+  const convertedTooEarly = new Map<string, string[]>();
   const sourceRows = rows.filter(r => r.type === "Distribution" || r.type === "Dividend" || r.type === "Interest" || r.type === "Reward");
   const sourceRowsByIndex = new Map(sourceRows.map(row => [row.row_index, row]));
   const conversions = conversionRowsByReference(rows);
+  const conversionTimes = new Map([...conversions].map(([reference, legs]) => [reference, conversionTime(legs)]));
   const distributions: LightyearDistribution[] = sourceRows.map(row => ({
     row_index: row.row_index,
     date: statementDay(row.date) ?? parseLightyearDate(row.date),
@@ -187,21 +190,22 @@ export function extractDistributions(
       ? fxReason("invalid_date")
       : nominalDistributionFailure(source, distribution.currency);
     const canProbe = day !== null && distribution.currency !== "" && distribution.currency !== "EUR" && isFinitePositive(distribution.net_amount);
-    /** A conversion before the income cannot have converted it. Unknown times prove nothing. */
-    const after = (match: CappedReferenceMatch): CappedReferenceMatch => {
-      const received = lightyearTimestampSeconds(source.date);
-      if (match.count !== 1 || match.uniqueReference === null || received === null || source.booked_with_conversion) return match;
-      const times = (conversions.get(match.uniqueReference) ?? []).map(row => lightyearTimestampSeconds(row.date));
-      if (!times.length || !times.every(time => time !== null && time < received)) return match;
-      convertedTooEarly.add(source.reference);
-      return { count: 0, uniqueReference: null };
+    const tooEarly = new Set<string>();
+    const received = incomeTime(source);
+    /** A conversion before the income cannot have converted it. */
+    const possible = (reference: string): boolean => {
+      const converted = conversionTimes.get(reference) ?? null;
+      if (converted === null || received === null || converted >= received) return true;
+      tooEarly.add(reference);
+      return false;
     };
-    const raw = after(canProbe
-      ? probeCappedReferences(rawCandidateIndex, day, distribution.currency, distribution.net_amount)
-      : { count: 0 as const, uniqueReference: null });
-    const available = after(canProbe
-      ? probeCappedReferences(availableCandidateIndex, day, distribution.currency, distribution.net_amount)
-      : { count: 0 as const, uniqueReference: null });
+    const raw = canProbe
+      ? probeCappedReferences(rawCandidateIndex, day, distribution.currency, distribution.net_amount, possible)
+      : { count: 0 as const, uniqueReference: null };
+    const available = canProbe
+      ? probeCappedReferences(availableCandidateIndex, day, distribution.currency, distribution.net_amount, possible)
+      : { count: 0 as const, uniqueReference: null };
+    if (raw.count === 0 && tooEarly.size) convertedTooEarly.set(source.reference, [...tooEarly]);
     rawCandidates.set(distribution, raw);
     availableCandidates.set(distribution, available);
     if (nominalFailure) {

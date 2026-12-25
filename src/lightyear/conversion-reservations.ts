@@ -1,4 +1,4 @@
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { isStrictDate } from "../strict-date.js";
 import {
   agreesToCent,
@@ -381,17 +381,29 @@ function referenceHasExactCandidateEvidence(
   });
 }
 
+/** When the last leg of a conversion was made. Null when a leg has no readable time: that proves nothing. */
+export function conversionTime(conversion: readonly AccountStatementRow[]): number | null {
+  const times = conversion.map(row => lightyearTimestampSeconds(row.date));
+  return times.length && times.every(time => time !== null) ? Math.max(...times) : null;
+}
+
+/** From when a conversion can have converted this income. Null: any time (unknown, or booked with an earlier conversion). */
+export function incomeTime(income: AccountStatementRow): number | null {
+  return income.booked_with_conversion ? null : lightyearTimestampSeconds(income.date);
+}
+
 export function probeCappedReferences(
   index: ConversionCandidateIndex,
   day: string,
   currency: string,
   amount: number,
+  possible: (reference: string) => boolean = () => true,
 ): CappedReferenceMatch {
   let first: string | null = null;
   for (const key of candidateProbeKeys(day, currency, amount)) {
     for (const reference of index.buckets.get(key) ?? []) {
       if (!referenceHasExactCandidateEvidence(index, reference, day, currency, amount)) continue;
-      if (reference === first) continue;
+      if (reference === first || !possible(reference)) continue;
       if (first === null) {
         first = reference;
         continue;
@@ -431,6 +443,7 @@ export function countCappedDistributionOwners(
   sourceRowsByIndex: ReadonlyMap<number, AccountStatementRow>,
 ): 0 | 1 | 2 {
   let first: LightyearDistribution | null = null;
+  const converted = conversionTime(candidateRows);
   for (const row of candidateRows) {
     const day = statementDay(row.date);
     const currency = normalizedCurrency(row.ccy);
@@ -446,6 +459,8 @@ export function countCappedDistributionOwners(
           !hasExactCandidateResidual(distribution.net_amount, amount)
         ) continue;
         if (distribution === first) continue;
+        const received = incomeTime(source);
+        if (converted !== null && received !== null && converted < received) continue;
         if (first === null) {
           first = distribution;
           continue;
