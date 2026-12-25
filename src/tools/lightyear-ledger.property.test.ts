@@ -57,13 +57,15 @@ export function history(seed: number): Row[] {
     const conversion = kind === "in" || kind === "out", usd = conversion ? pick([5000, 5000, 3000]) : pick([5000, 5000, 5001, 4999, 8000]), fee = conversion ? pick([0, 0, 0.35]) : 0;
     const eur = kind === "out" ? Math.round((usd - fee * 100) / 1.25) : usd / 1.25;
     const twin = kind === "income" ? twinIncome(at, "Dividend", "USD", usd / 100, 0, settled) : kind === "in" ? twinConversion(at, "EUR", eur / 100 + fee, usd / 100, fee, settled)
-      : kind === "out" ? twinConversion(at, "USD", usd / 100, eur / 100, fee, settled) : twinOrder(at, kind === "buy" ? "Buy" : "Sell", "AMD", 1, usd / 100, 0, settled);
+      : kind === "out" ? twinConversion(at, "USD", usd / 100, eur / 100, fee, settled) : twinOrder(at, kind === "buy" ? "Buy" : "Sell", id % 2 ? "AMD" : "MSFT", 1, usd / 100, 0, settled);
     const ref = `${twin.rows[0]![1]}${id}`;
     twin.rows = twin.rows.map(row => row.map((value, index) => index === 1 ? ref : value));
     rows.push({ id, at, kind, usd, eur, settled: settled.slice(0, 10), twin, ref });
   }
   return rows.sort((a, b) => a.at.localeCompare(b.at));
 }
+/** The statement does not show the order of these: two orders of one security in one second. */
+const sameSecondOrders = (rows: readonly Row[]) => rows.some(row => rows.some(other => other.id < row.id && other.at === row.at && other.twin.rows[0]![2] === row.twin.rows[0]![2] && [row, other].every(({ kind }) => kind === "buy" || kind === "sell")));
 const RATES: Record<string, { usd: number; eur: number }> = { "2026-03-11": { usd: 6, eur: 5 } };
 const rate = (day: string) => RATES[day] ?? { usd: 5, eur: 4 };
 const OPENING = { usd: 1000000, eur: 900000 };
@@ -81,7 +83,7 @@ function tool(name: Name, before?: Env): Env {
       : { pool: [poolOpening(OPENING.usd, OPENING.eur, "1.111111", "2026-02-28")] }) });
 }
 const dayBefore = (day: string) => new Date(Date.parse(day) - 86400000).toISOString().slice(0, 10);
-const LOTS = [{ isin: "US0079031078", reference: "LOT-AMD", acquired_on: "2026-01-05", quantity: "100", carrying_cents: 300000 }];
+const LOTS = [["AMD", "US0079031078"], ["MSFT", "US5949181045"]].map(([name, isin]) => ({ isin, reference: `LOT-${name}`, acquired_on: "2026-01-05", quantity: "100", carrying_cents: 300000 }));
 interface Part { source: Source; from: string; through: string }
 interface Books { env?: Env; lots: unknown[]; text: string; refused?: boolean }
 
@@ -175,7 +177,7 @@ it(`keeps the invariants of the USD ledger over ${seeds.length} random histories
   let used = 0;
   for (const seed of seeds) {
     const rows = history(seed), model = modelLedger(rows, OPENING, rate);
-    if (unclearSecond(rows, model.roles) || (process.env.LY_NOIN && [...model.roles.values()].includes("conversion_in"))) continue;
+    if (sameSecondOrders(rows) || unclearSecond(rows, model.roles)) continue;
     used++;
     const found = await broken(rows, DAYS[1 + seed % 2]!);
     for (const name of found) counts.set(name, (counts.get(name) ?? 0) + 1);
