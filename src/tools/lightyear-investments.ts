@@ -171,6 +171,7 @@ import { costBasisArgument, costBasisSchema, CostBasisError, COST_METHOD_NAMES, 
 import { compareCostMethods, costComparisonSchema, openingFromHistory } from "../lightyear/cost-comparison.js";
 import { dayAfter } from "../financial-period.js";
 import { resolveFinancialYearContaining } from "./annual-report.js";
+import { unlistedConversions, type ConversionCheck } from "../lightyear/conversion-completeness.js";
 import { closedDays, dayRule, frequencyJournals, holdTradeCommands, journalBrokerCents, type ClosedDay, type DayRule } from "../lightyear/cross-source.js";
 import { isMcpReference, type LightyearSource } from "../lightyear/day-source.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
@@ -1780,6 +1781,21 @@ export function registerLightyearTools(
       cents: journal => journalBrokerCents(api, journal, target), closed: async day => (days ??= daysOf(account, target, current, await journals(), rows)).closed(day),
     });
   };
+  /** Conversions of the reading that neither the books nor this answer account for (conversion-completeness.ts). */
+  const leftOver = async ({ activity, rows, account, target, key, ...check }: Pick<ConversionCheck, "tool" | "reported" | "warnings" | "withoutPool" | "journals"> &
+    { activity: LightyearActivity | undefined; rows: AccountStatementRow[]; account: string | undefined; target: BrokerTarget; key: PoolKey | null }): Promise<string[]> => {
+    const current = activity ? "mcp" as const : "csv" as const, records = usdPoolStore.read() ?? [];
+    const reading = (activity ? await asBooked(allRows(activity), account, target, current, async () => check.journals) : rows).map((row, row_index) => ({ ...row, row_index }));
+    const early = new Set(activity?.earlyRows.map(row => row.reference));
+    let history: TradeHistoryRow[] = [];
+    try {
+      tradeHistory.reset();
+      history = tradeHistory.read() ?? [];
+    } catch { /* unreadable history: the journals decide */ }
+    return unlistedConversions({ ...check, reading, history, records, days: daysOf(account, target, current, check.journals, activity ? allRows(activity) : rows), from: activity?.period.from,
+      opening: key ? poolRecordsFor(records, key).opening?.as_of : undefined, inScope: reference => !early.has(reference) || activity!.settledInside.has(reference),
+      reported: new Set([...check.reported, ...(activity?.perTradeHeld.map(row => row.reference) ?? [])]) });
+  };
   /** Rows of closed days that are not recognised as booked, for a warning. */
   const listClosed = (rows: ReadonlyArray<{ date: string; name: string }>, closed: ReadonlyMap<string, ClosedDay>) =>
     [...new Set(rows.map(row => row.date))].map(date => `${rows.filter(row => row.date === date).map(row => row.name).join("; ")}: ${closed.get(date)!.message}`);
@@ -2616,6 +2632,8 @@ export function registerLightyearTools(
         const days = daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", guard.journals, activity ? allRows(activity) : rows);
         projection.warnings.push(...notes);
         if (unknownTypes) projection.warnings.push(unknownTypes);
+        projection.warnings.push(...await leftOver({ tool: "trades", activity, rows, account, target: { broker_account, broker_dimension_id }, key: keyResolution.key, journals: guard.journals, withoutPool: fundingTickers.size === 0, warnings: projection.warnings,
+          reported: new Set([...projection.planned.map(entry => entry.kind === "command" ? entry.command.reference : entry.row.reference), ...projection.duplicates.map(row => row.reference), ...(activity?.earlyOrders.map(order => order.reference) ?? [])]) }));
         if (monthlyMode) {
           // One journal covers the whole month, so no day of it may belong to the other source.
           const month = monthly_mixed?.month ?? monthly_eur_buys?.month;
@@ -3043,6 +3061,11 @@ export function registerLightyearTools(
         return { snapshot, rows, journals, account, ...extracted, warnings: unknownTypes ? [...extracted.warnings, unknownTypes] : extracted.warnings };
       };
 
+      /** Every income row is in the answer, so its conversion is accounted for. */
+      const unusedConversions = ({ account, rows, distributions, warnings }: Awaited<ReturnType<typeof readDistributions>>, journals: readonly Journal[], key: PoolKey | null) =>
+        leftOver({ tool: "income", activity, rows, account, target: { broker_account, broker_dimension_id }, key, journals, warnings, withoutPool: false,
+          reported: new Set([...distributions, ...(activity?.earlyIncome ?? [])].map(row => row.reference)) });
+
       // For zero-bookable statements there is nothing to create on either path,
       // so no plan is issued and no account gate runs — mirrors the historical
       // manual-review-only response, and needs no handle to "execute". Rows
@@ -3052,9 +3075,9 @@ export function registerLightyearTools(
         mode: "DRY_RUN" | "EXECUTED",
         read: Awaited<ReturnType<typeof readDistributions>>,
       ) => {
-        const { snapshot } = read, journals = read.distributions.length === 0 ? [] : await read.journals();
+        const { snapshot } = read, journals = read.distributions.length === 0 && !(activity ? allRows(activity) : read.rows).some(row => row.type === "Conversion") ? [] : await read.journals();
         const own = await withoutClosedDays(read.distributions, read, journals);
-        const { distributions } = own, warnings = [...read.warnings, ...own.warnings];
+        const { distributions } = own, warnings = [...read.warnings, ...own.warnings, ...await unusedConversions(read, journals, null)];
         const lookups = distributions.map(d => ({ reference: d.reference, date: d.date }));
         const outWarnings = [...warnings];
         const existing = resolveExistingRefs(journals, lookups);
@@ -3158,6 +3181,7 @@ export function registerLightyearTools(
         });
         const error = await reservationFailure(api, projection, isDryRun);
         if (error) return { error } as const;
+        projection.warnings.push(...await unusedConversions(read, guard.journals, keyResolution.key));
         bindConversionFacts(projection.commands, rows);
         // A corrected statement can change an order's type. Monthly member
         // references remain claimed even when no individual LY: journal exists.

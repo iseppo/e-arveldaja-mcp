@@ -1515,7 +1515,8 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload.new_entries).toBe(0);
     expect(payload.duplicates_skipped).toBe(0);
     expect(payload.results[0]).toMatchObject({ status: "manual_review", gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null, review_reason: { code } });
-    expect(payload.warnings).toHaveLength(1);
+    // A conversion that no row of the answer names is listed after the income's own warning.
+    expect(payload.warnings.filter((warning: string) => !warning.includes("currency conversion(s) not booked by this run"))).toHaveLength(1);
     expect(api.readonly.getAccounts).not.toHaveBeenCalled();
     expect(api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(api.journals.create).not.toHaveBeenCalled();
@@ -1669,7 +1670,8 @@ describe("H17 distribution currency and EUR provenance", () => {
     const payload = parseMcpResponse(result.content[0]!.text) as any;
     expect(payload).toMatchObject({ total_distributions: 1, bookable_distributions: 0, review_required: 1, new_entries: 0, duplicates_skipped: 0 });
     expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "invalid_date", message: "The statement date is not a valid calendar day." }, gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null });
-    expect(payload.warnings).toHaveLength(1);
+    // A conversion that no row of the answer names is listed after the income's own warning.
+    expect(payload.warnings.filter((warning: string) => !warning.includes("currency conversion(s) not booked by this run"))).toHaveLength(1);
     expect(api.readonly.getAccounts).not.toHaveBeenCalled();
     expect(api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(api.journals.create).not.toHaveBeenCalled();
@@ -2614,7 +2616,8 @@ describe("H17 distribution currency and EUR provenance", () => {
       status: "manual_review",
       review_reason: { code: "invalid_conversion_pair", message: H17_MESSAGES.invalid_conversion_pair },
     });
-    expect(payload.warnings).toHaveLength(1);
+    // A conversion that no row of the answer names is listed after the income's own warning.
+    expect(payload.warnings.filter((warning: string) => !warning.includes("currency conversion(s) not booked by this run"))).toHaveLength(1);
     expect(payload.warnings[0]).toContain(`distribution review [invalid_conversion_pair] ${H17_MESSAGES.invalid_conversion_pair}`);
     expect(payload.warnings[0]).toMatch(/^<<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nD\n<<UNTRUSTED_OCR_END:\1>>:/);
     expect(payload.warnings[0]).toMatch(/Conversion <<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nS\n<<UNTRUSTED_OCR_END:\1>>\.$/);

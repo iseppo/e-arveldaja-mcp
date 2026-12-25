@@ -2,7 +2,7 @@ import type { ValidateUsdPoolParams } from "./usd-pool.js";
 import type { MonthlySummary } from "./monthly-buys.js";
 import { CostBasisLedger, CostBasisError, type CostBasisInput, type CostMethod } from "./cost-basis.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, poolRecordsFor, statementReferences, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
+import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, statementReferences, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
 import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
@@ -25,7 +25,6 @@ import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
 import { closedDays as closedAmong, type ClosedDay, type DayRule } from "./cross-source.js";
 import type { Journal } from "../types/api.js";
-import { wrapUntrustedOcr } from "../mcp-json.js";
 
 /** Inputs of one trades run after its files are read (shared by book_lightyear_trades and the Q5 rebuild). */
 export interface LightyearTradesPlanInput {
@@ -224,12 +223,6 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     ...input.accounts, poolKey: input.poolKey, conversions,
   });
   projection.suppressedWarnings = suppressedWarnings;
-  // No purchase uses it, and the USD pool does not take it. Without a pool command nothing else would say so.
-  const opening = input.poolKey && poolRecordsFor(input.store.read() ?? [], input.poolKey).opening?.as_of;
-  for (const row of input.conversionsIn ? [] : found.unsupported) {
-    if (existingRefs.has(row.reference) || closed(row) || (opening && row.date <= opening)) continue;
-    projection.warnings.push(`${wrapUntrustedOcr(row.reference)}: this conversion of ${row.date} into another currency belongs to no purchase in this reading. It is not booked.`);
-  }
   if (listed.length) {
     const date = (entry: TradesProjection["planned"][number]) => entry.kind === "command" ? entry.command.date : entry.row.date;
     projection.planned = [...listed.map(row => ({ kind: "result" as const, row })), ...projection.planned].sort((a, b) => date(a).localeCompare(date(b)));

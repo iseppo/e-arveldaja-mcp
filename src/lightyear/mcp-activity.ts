@@ -354,7 +354,7 @@ function readActivity(input: unknown) {
   const soldUsd = new Set(events.filter(e => e.role === "conversion_out").map(e => e.ref));
   // Trades and USD movements pair and book by the statement rules. What cannot be proved is held there.
   const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || rows.some(r => soldUsd.has(r.reference))) && !held.size;
-  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, settledInside: settledInside as ReadonlySet<string>, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),

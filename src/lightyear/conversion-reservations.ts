@@ -488,7 +488,7 @@ export function collectTradeReservedConversionRefs(
   const processedStrictProbes = new Set<string>();
   const processedLegacyProbes = new Set<string>();
   for (const trade of rows) {
-    if ((trade.type !== "Buy" && trade.type !== "Sell") || trade.kept_usd) continue;
+    if ((trade.type !== "Buy" && trade.type !== "Sell") || trade.kept_usd || trade.held_by !== undefined) continue;
     const day = statementDay(trade.date);
     // The conversion is built around the cash that moves in the trade currency:
     // the gross for a buy and the net for a sell, since the fee sits inside the

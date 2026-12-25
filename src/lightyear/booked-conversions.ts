@@ -33,6 +33,19 @@ export interface BookedConversionOptions {
   closed: (day: string) => Promise<{ message: string } | undefined>;
 }
 
+/** What pairing gives each conversion: a movement, null when pairing itself holds it, nothing when it stands alone. */
+export function conversionUsers(rows: readonly AccountStatementRow[], fundingTickers: ReadonlySet<string>): Map<string, string | null> {
+  const now = [...rows], trades = extractTrades(now, { fundingTickers });
+  const income = extractDistributions(now, tradeReservedConversionRefsWithFunding(now, fundingTickers, trades));
+  const users = new Map<string, string | null>([...trades.poolPairing.conversions.keys()].map(reference => [reference, null]));
+  for (const trade of trades.trades) {
+    const reference = trade.conversion_ref ?? trade.pool?.conversion_ref;
+    if (reference) users.set(reference, trade.reference);
+  }
+  for (const row of income.distributions) if (row.fx_provenance?.source === "statement_conversion") users.set(row.fx_provenance.conversion_reference, row.reference);
+  return users;
+}
+
 /**
  * Decides before any pairing which conversions the books already gave away, and writes it on the rows:
  * - `used_by`: a booked conversion belongs to the movement that used it, or to itself.
@@ -89,18 +102,7 @@ export async function withBookedConversions(rows: AccountStatementRow[], options
     return used_by !== undefined || held_by !== undefined || kept.has(row.reference)
       ? { ...row, ...(used_by !== undefined ? { used_by } : {}), ...(held_by !== undefined ? { held_by } : {}), ...(kept.has(row.reference) ? { kept_usd: true as const } : {}) } : row;
   });
-  /** What pairing gives each conversion: a movement, null when pairing itself holds it, nothing when it stands alone. */
-  const pair = () => {
-    const now = marked(), trades = extractTrades(now, { fundingTickers: options.fundingTickers });
-    const income = extractDistributions(now, tradeReservedConversionRefsWithFunding(now, options.fundingTickers, trades));
-    const users = new Map<string, string | null>([...trades.poolPairing.conversions.keys()].map(reference => [reference, null]));
-    for (const trade of trades.trades) {
-      const reference = trade.conversion_ref ?? trade.pool?.conversion_ref;
-      if (reference) users.set(reference, trade.reference);
-    }
-    for (const row of income.distributions) if (row.fx_provenance?.source === "statement_conversion") users.set(row.fx_provenance.conversion_reference, row.reference);
-    return users;
-  };
+  const pair = () => conversionUsers(marked(), options.fundingTickers);
 
   // Bookings without a saved conversion. The journal is read only when something new, or nothing, would get a conversion that it can have used.
   let users = pair();
@@ -131,6 +133,18 @@ export async function withBookedConversions(rows: AccountStatementRow[], options
   const about = ({ foreign, currency, day: date, time }: StatementConversion) => `the conversion of ${Math.abs(foreign).toFixed(2)} ${currency} on ${date} at ${time} UTC`;
   for (const [reference, ids] of doubts) held.set(reference, `${name(ids)} may already include ${about(conversions.find(conversion => conversion.reference === reference)!)}, but do not show it.`);
 
+  // A sale whose conversion came before it, while income that is not booked yet can be the money that was exchanged. It waits
+  // for the income: once that is booked with the conversion, the sale keeps its USD.
+  users = pair();
+  for (const conversion of conversions) {
+    const sale = byReference.get(users.get(conversion.reference) ?? "");
+    if (sale?.type !== "Sell" || owners.has(conversion.reference) || bookings.has(sale.reference) || inOrder(sale, conversion) || await options.closed(conversion.day)) continue;
+    const taken = new Set(users.values());
+    const income = byDay.get(conversion.day)!.find(row => isIncome(row) && !bookings.has(row.reference) && !taken.has(row.reference) && fits(row, conversion) === 2 && inOrder(row, conversion));
+    if (income) held.set(sale.reference, `This sale came after ${about(conversion)}, which can belong to the ${income.type} of ${income.net_amount.toFixed(2)} ${normalizedCurrency(income.ccy)} at ${income.date.slice(-8)} UTC. That income is not booked yet. ` +
+      "Book that income first (book_lightyear_distributions with the same file or activity), then this sale.");
+  }
+
   // Something new that is left without a conversion, although it could have used one that another booking has or may have.
   users = pair();
   const paired = new Set(users.values());
@@ -139,7 +153,10 @@ export async function withBookedConversions(rows: AccountStatementRow[], options
     if (!free(row)) continue;
     const taken = conversions.flatMap(conversion => {
       const user = owners.get(conversion.reference) ?? users.get(conversion.reference) ?? undefined, ids = doubts.get(conversion.reference) ?? bookings.get(user ?? "")?.ids;
-      const fit = conversion.day === date && ids && (isTrade(row) || inOrder(row, conversion)) ? fits(row, conversion) : 0, owner = byReference.get(user ?? "");
+      const owner = byReference.get(user ?? "");
+      // Booked income that came before the conversion settles it for a sale after both. Otherwise trades are paired without the order.
+      const possible = inOrder(row, conversion) || (isTrade(row) && !(owner && isIncome(owner) && owners.has(conversion.reference) && inOrder(owner, conversion)));
+      const fit = conversion.day === date && ids && possible ? fits(row, conversion) : 0;
       return fit === 0 || (fit === 1 && owner && fits(owner, conversion) === 2) ? [] : [{ conversion, ids: ids! }];
     });
     if (taken.length && !await options.closed(date)) held.set(row.reference, `It could have used ${about(taken[0]!.conversion)}, which ${name([...new Set(taken.flatMap(({ ids }) => ids))])} already ${doubts.has(taken[0]!.conversion.reference) ? "may include" : "includes"}.`);
