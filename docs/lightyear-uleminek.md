@@ -7,15 +7,15 @@
 | Soov | Millised CSV-failid on vajalikud? |
 |---|---|
 | Saldo või tehingute vaatamine ühendatud kontol | Pole vaja |
-| Lõppenud kuu ostude ja müükide koondkanne kontrollitud algseisuga (FIFO või kaalutud keskmine) | Pole vaja, kui MCP andmed on täielikud ja iga USD tehinguga saab üheselt siduda täpselt vastava valuutavahetuse kuni 60 sekundi jooksul |
-| Ost varasema USD jäägi eest, müügist dollarite kontole jätmine, eraldi või ebaselge valuutavahetus | Kuu konto väljavõte. Varasemaid dollareid võib ostuks kasutada. |
+| Lõppenud kuu ostude ja müükide koondkanne kontrollitud algseisuga (FIFO või kaalutud keskmine) | Pole vaja, kui Lightyear on ühendatud ja MCP andmed on täielikud |
+| Ost varasema USD jäägi eest, müügist dollarite kontole jätmine või eraldi valuutavahetus | Pole vaja, kui Lightyear on ühendatud. Muidu kuu konto väljavõte. |
 | Dividendid, intressid, fondide väljamaksed või üksikkanded | Konto väljavõte |
 | Ühendus või osa andmeid puudub, tehinguliiki ei saa automaatselt töödelda | Konto väljavõte. Kui ka see tehingut ei selgita, jääb kanne kontrolli. |
 | Müügid, mille soetusmaksumus võetakse otse Lightyeari aruandest | Konto väljavõte ja sama konto ning perioodi kapitalitulu aruanne ettevõtte meetodiga (FIFO või kaalutud keskmine) |
 
 **Esimesel korral** kontrolli ettevõtte arvestusmeetodit ja perioodile eelneva päeva positsioone. Programmis arvutamiseks on vaja allesjäänud koguseid ja bilansilisi väärtusi eurodes. FIFO puhul on tarvis eraldi ostupartiisid, kaalutud keskmise puhul piisab koondseisust ISIN-i kohta. Puuduvad algandmed taasta varasematest väljavõtetest ja raamatupidamisest. Maakleri aruandest üksi ei piisa, kui ostutasud on soetusmaksumuses või väärtus on hiljem muutunud.
 
-**Kui kontol on varasemaid dollareid**, vajab programm USD algseisu esmakordseks seadmiseks konto väljavõtet konto avamisest kuni algseisu kuupäevani. Näiteks novembri arvestuse alustamisel võib see tähendada väljavõtet konto avamisest 31. oktoobrini ja eraldi novembrikuu faili. Hiljem piisab USD ümberhindluseks väljavõttest alates eelmisest kontrollitud seisust. Kui varem lahendamata jäänud USD müügi tõttu tuleb algseis uuesti seada, võib programm küsida erandina ka kapitalitulu aruannet.
+**Kui kontol on dollareid**, peab programm nende kohta üht jääki keskmise soetushinnaga. Kui andmed algavad konto esimesest sissemaksest ja dollareid alguses ei olnud, seab programm algseisu ise. Muul juhul näitab ta väljavõtte jääki ja küsib sinult üks kord kinnitust. Kui kasutasid programmi juba varem, jäävad senised kanded samaks ja uus arvestus algab viimasest kirjendatud päevast. Kui annad iga kuu eraldi faili, hinda enne järgmist kuud eelmise kuu lõpu dollarid ümber.
 
 Kui oled alustanud FIFO või kaalutud keskmisega partiiarvestust, jätka seda ka kuudel, kus ainult ostad. Vahepealsete kannete puudumisel või investeeringu konto või dimensiooni muutmisel kontrolli algseis uuesti ning säilita paranduse ja uue võrdluse eraldi viited.
 
@@ -71,7 +71,7 @@ Anna kaasa algne väljavõte. Vali tööriistas `book_lightyear_trades` kinnitat
 
 Ostuks võib kasutada varem kontol olnud dollareid kas täielikult või koos juurde vahetatud summaga. Kontrolli algsaldot dollarites, selle väärtust eurodes ja varasemaid liikumisi. Soetusmaksumuse meetodil on müükide jaoks vaja kontrollitud algpartiisid ja ostutasusid.
 
-Võrdle võimaluse korral ordereid ja tasusid ka Lightyeari MCP kaudu. Kontrolli sisse- ja väljamakseid ning rahaturufondide liikumisi eraldi. Dividendide ja muude väljamaksete eelvaate annab `book_lightyear_distributions`. Valuutavahetus võib juba sisalduda ostu või müügi kandes.
+Võrdle võimaluse korral ordereid ja tasusid ka Lightyeari MCP kaudu. Kontrolli sisse- ja väljamakseid ning rahaturufondide liikumisi eraldi. Dividendide ja muude väljamaksete eelvaate annab `book_lightyear_distributions`. Eurode ja dollarite vahetus kirjendatakse eraldi: kande saab vahetuse tasu, dollarid lähevad jääki. Kuni versioonini 0.64 võis vahetus sisalduda ostu või müügi kandes.
 
 ## FIFO või liikuv kaalutud keskmine
 
