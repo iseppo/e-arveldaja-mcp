@@ -103,9 +103,9 @@ describe("Lightyear cross-source checks", () => {
     expect(midMonth.holds.size).toBe(0);
   });
 
-  it("MINOR-4: holds a month-edge row only in the direction Tallinn time allows", async () => {
-    // Tallinn is ahead of UTC: a CSV row on the last day is never in the next
-    // month's MCP journal, an MCP row on day 01 never in the previous month's CSV journal.
+  it("MINOR-4: holds a month-edge row only against the previous MCP or the next CSV month", async () => {
+    // Both sources date trades in UTC; the margin is kept in one direction only: a CSV row on the last day is
+    // not held against the next MCP month, nor an MCP row on day 01 against the previous CSV month.
     const april = csvJournal(6, "2026-04-30", "Lightyear 2026-04 trades", -10100, "LY:MONTH:ACCT1:2026-04");
     const march = csvJournal(5, "2026-03-31", "Lightyear 2026-03 trades", -10100, "LY:MONTH:ACCT1:2026-03");
     const csvLastDay = await crossSourceTradeCheck({ api: unused, target, lightyearAccount: "ACCT1", journals: [april],

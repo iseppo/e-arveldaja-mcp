@@ -136,10 +136,11 @@ export async function crossSourceTradeCheck(params: {
         `The month ${month} already has a monthly Lightyear journal for this account (${monthIds.join(", ")}). Finish a month with one frequency; do not add individual entries to it.` });
       continue;
     }
-    // The CSV dates trades in Tallinn time, MCP activity in UTC, and Tallinn
-    // is ahead: a CSV row on day 01 can be in the previous month's MCP
-    // journal, an MCP row on the last day in the next month's CSV journal,
-    // when that journal came from the other (or an unknown) source.
+    // Both sources date trades in UTC. As a safety margin at the month edge, a
+    // CSV row on day 01 is still held against the previous month's MCP journal
+    // and an MCP row on the last day against the next month's CSV journal,
+    // when that journal came from the other (or an unknown) source: this
+    // check does not read which trades a monthly journal holds.
     const neighbour = source === "csv"
       ? (command.date.slice(8) === "01" ? shiftDay(command.date, -LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS).slice(0, 7) : undefined)
       : shiftDay(command.date, LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS).slice(0, 7) !== month
@@ -147,7 +148,7 @@ export async function crossSourceTradeCheck(params: {
     const neighbourIds = neighbour === undefined ? undefined : monthly.get(neighbour)?.filter(id => monthlySource.get(id) !== source);
     if (neighbourIds?.length) {
       outcome.holds.set(command.reference, { ids: neighbourIds, message:
-        `${command.date} is next to ${neighbour}, which is booked as one monthly Lightyear journal (${neighbourIds.join(", ")}). The CSV dates trades in Tallinn time and Lightyear MCP in UTC, so this trade may already be in that journal. Check it before booking this row.` });
+        `${command.date} is next to ${neighbour}, which is booked as one monthly Lightyear journal (${neighbourIds.join(", ")}). It came from the other (or an unknown) Lightyear source, and the two sources share no trade number, so this trade may already be in that journal. Check it before booking this row.` });
       continue;
     }
     if (command.tradeType === "Conversion") {
@@ -169,8 +170,8 @@ export async function crossSourceTradeCheck(params: {
   for (const { date, source, key, commands } of groups.values()) {
     const other = source === "mcp" ? CSV_ORDER_REF : MCP_ORDER_REF;
     const dayOf = (value: string) => Date.parse(`${value.slice(0, 10)}T00:00:00Z`) / 86_400_000;
-    // The two sources can date a trade near midnight differently: same and
-    // adjacent days are both candidates.
+    // Both sources date trades in UTC; the adjacent days are kept as a safety
+    // margin, so same and adjacent days are both candidates.
     const near = live.filter(j => !!j.effective_date && other.test(String(j.document_number ?? "").trim()) &&
       Math.abs(dayOf(j.effective_date) - dayOf(date)) <= LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS);
     if (!near.length) continue;
@@ -383,8 +384,8 @@ export async function otherSourceIncome(params: {
 /**
  * Income rows that the other Lightyear source may already have booked: a live
  * `LY:` income journal of the other source (CSV `LY:IN-…` vs MCP
- * `LY:IN-MCP-…`) in the row's calendar month (one day either side for
- * time-zone dating) that names the same instrument, moves the same net EUR
+ * `LY:IN-MCP-…`) in the row's calendar month (one day either side as
+ * a safety margin) that names the same instrument, moves the same net EUR
  * cash on the broker account, or cannot be read. Always a hold, never an
  * automatic skip: income titles carry no quantity to prove the match.
  */

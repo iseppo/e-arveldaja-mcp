@@ -158,11 +158,11 @@ export const EVIDENCE_POLICIES = {
   },
   lightyear_cross_source_trade: {
     value: 1, unit: "calendar_days",
-    question: "How far apart may the CSV and MCP sources date the same trade (near midnight)?",
+    question: "How far apart may the CSV and MCP sources date the same trade (safety margin; both use UTC)?",
   },
   lightyear_cross_source_income_month: {
     value: 1, unit: "calendar_days",
-    question: "How many days either side of an income row's calendar month may the other Lightyear source's income journal be dated (time-zone dating)?",
+    question: "How many days either side of an income row's calendar month may the other Lightyear source's income journal be dated (safety margin; both use UTC)?",
   },
 } satisfies Record<string, EvidencePolicy>;
 

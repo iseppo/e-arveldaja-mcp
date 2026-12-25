@@ -209,7 +209,7 @@ describe("the frequency check without and around the account", () => {
   it("MINOR-1: saving a frequency also checks journals dated after today's UTC month", async () => {
     const april = brokerJournal(104, "LY:OR-CSVAPR", "2026-04-01", "Lightyear Buy: 1.000000 SAP", -10100);
     const tool = setupPoolTool<Payload>("save_lightyear_booking_frequency", { broker_account: 1120, lightyear_account: ACCOUNT }, { journals: [april] });
-    // 00:30 on 1 April in Tallinn: the CSV already dates a trade 1 April while UTC is still in March.
+    // Still 31 March in UTC, but a journal is already dated 1 April (e.g. entered by hand in Tallinn time).
     vi.setSystemTime(new Date("2026-03-31T21:30:00Z"));
     const refused = await tool.run({ frequency: "monthly", effective_from: "2026-03-01" });
     expect(refused.payload.error_code, JSON.stringify(refused.payload)).toBe("lightyear_booking_frequency_partial_month");

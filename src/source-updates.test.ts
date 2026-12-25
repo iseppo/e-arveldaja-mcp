@@ -129,13 +129,13 @@ describe("buildSourceUpdates", () => {
       provider: "lightyear", mcp_tools: ["listAccounts", "listActivity"], workflow: "lightyear-booking", workflow_source: "lightyear_mcp",
       accounts: [{ lightyear_account: "ABC123" }],
     })]);
-    // Booked from the CSV (Tallinn dates): the next window starts on the last booked day, overlapping it.
+    // Booked from the CSV (the file may end mid-day): the next window starts on the last booked day, overlapping it.
     tradeHistory.upsert([buyRow("2026-09-10"), buyRow("2026-10-20")]);
     const [csv] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     expect(csv!.accounts).toEqual([{
       lightyear_account: "CHZELUU", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-20",
     }]);
-    // Booked from Lightyear MCP (UTC dates): the day after.
+    // Booked from Lightyear MCP (closed days only): the day after.
     tradeHistory.upsert([{ ...buyRow("2026-10-22"), reference: "OR-MCP-0123456789ABCDEF" }]);
     const [ly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     expect(ly!.accounts).toEqual([{

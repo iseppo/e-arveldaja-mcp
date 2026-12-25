@@ -453,7 +453,7 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     expect(tool.created).toHaveLength(1);
   });
 
-  it("single source: pure CSV monthly books a 1 Feb 00:30 Tallinn row after a CSV January", async () => {
+  it("single source: pure CSV monthly books a 1 Feb 00:30 row after a CSV January", async () => {
     const tool = trades();
     statementRows = [csvRow("31/01/2026 10:00:00", "OR-CSVJAN")];
     const january = await tool.book(csvMonth("2026-01", "2025-12-31"));
@@ -510,7 +510,8 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     const february = mcpMonth([order("2026-02-10T10:00:00Z", "BUY", 100, 1)], "2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots);
     const refused = await tool.run(february);
     expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_source_switch_boundary");
-    expect(String((refused.payload as Payload).error)).toContain("2026-01-31 between 22:00 and 24:00 UTC");
+    expect(String((refused.payload as Payload).error)).toContain("downloaded before 2026-01-31 ended (UTC)");
+    expect(String((refused.payload as Payload).error)).not.toContain("Tallinn");
     const dry = await tool.run({ ...february, source_switch_boundary_confirmed: true });
     expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
     // Bound into the plan: executing without the confirmation does not run the plan.
@@ -519,6 +520,21 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     expect(tool.created).toHaveLength(1);
     const { exec } = await tool.book({ ...february, source_switch_boundary_confirmed: true });
     expect(exec.payload.mixed_summary?.journal_id, JSON.stringify(exec.payload)).toBe(9002);
+  });
+
+  it("a CSV downloaded during its last day lacks a later fill of that day: the switch asks, and an overlapping window books it", async () => {
+    const tool = trades();
+    // The file ends on 31 January but was saved before the 18:00 fill, which also settled that day.
+    statementRows = [csvRow("31/01/2026 10:00:00", "OR-CSVJAN")];
+    await tool.book({ file_path: csvFile("2026-01") });
+    const later = order("2026-01-31T18:00:00Z", "BUY", 50, 1);
+    Object.assign(later.details, { filledQuantity: 2, averagePrice: amount(25) });
+    const items = [order("2026-01-31T10:00:00Z", "BUY", 100, 1), later, order("2026-02-10T10:00:00Z", "BUY", 70, 1)];
+    // Lightyear lists activity by the day it settled, so a read from 1 February does not return the 18:00 fill.
+    const next = await tool.run({ mcp_activity: activity(items.slice(2), { from: "2026-02-01", through: "2026-03-19" }) });
+    expect((next.payload as Payload).category, JSON.stringify(next.payload)).toBe("lightyear_source_switch_boundary");
+    const overlap = await tool.book({ mcp_activity: activity(items, { from: "2026-01-31", through: "2026-03-19" }) });
+    expect(overlap.exec.payload.created, JSON.stringify(overlap.dry.payload)).toBe(2);
   });
 
   it("MAJOR-2b: the first MCP window after CSV per-trade entries needs the confirmation unless it overlaps the CSV", async () => {

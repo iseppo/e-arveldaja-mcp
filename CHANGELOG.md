@@ -12,6 +12,10 @@ Details: `cost_basis.opening_from_history`, with `splits`, `no_split_isins` and 
 
 **A trade or payment already booked from one source is not booked again from the other.** This now also covers dollars kept at Lightyear and conversions. If the assistant cannot be sure, it holds the row, names the entry to compare and says how to go on. A dollar conversion that belongs to income booked from the other source is not booked again on its own.
 
+**The question after changing from the statement file to the Lightyear connection now gives the right reason.** It said that the file uses Estonian time. Both sources use UTC. The real reason is that a file downloaded before its last day ended lacks that day's later trades. The assistant now asks you to compare that whole day.
+
+Details: `lightyear_source_switch_boundary` still stops in the same cases; only the texts changed, also in the month-edge messages of `book_lightyear_trades`. For a trade of the last day that a file-based monthly entry may lack, the message now says to book it by hand if it is missing there.
+
 **A dividend is no longer paired with a conversion made earlier the same day.** Dollars exchanged before the dividend arrived cannot come from it. Such a dividend is now treated as dollars kept at Lightyear. Entries already booked do not change.
 
 Details: applies when both times are known, also when several incomes or conversions of the same amount fall on that day. The method comparison follows the same rule instead of refusing.

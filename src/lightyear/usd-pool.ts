@@ -51,7 +51,7 @@ export interface UsdPoolCheckpoint {
   record: "checkpoint";
   pool_key: PoolKey;
   kind: "opening" | "revaluation";
-  /** End of this day (Europe/Tallinn statement time). */
+  /** End of this day (statement time, UTC). */
   as_of: string;
   ts: number;
   usd_cents: number;

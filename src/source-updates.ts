@@ -43,7 +43,7 @@ export interface LightyearSourceAccount {
   next_closed_month?: string;
   /**
    * Per-trade frequency for the next period: the day after `booked_through`, or `booked_through` itself when that
-   * per-trade booking came from the Account Statement CSV (Tallinn dates), so the window overlaps it; the duplicate
+   * per-trade booking came from the Account Statement CSV (the file may lack that day's later fills), so the window overlaps it; the duplicate
    * check handles the overlap. Absent when that day is today UTC or later (nothing closed to book yet).
    */
   next_from?: string;
@@ -171,7 +171,7 @@ function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): L
       const style = row.kind === "Mixed" || row.kind === "Monthly" ? "monthly" : "per_trade";
       const csv = row.kind === "Mixed" ? row.mixed_summary?.source !== "lightyear_mcp" : row.kind === "Monthly" || !isMcpReference(row.reference);
       if (known === undefined || row.date > known.date) latest.set(account, { date: row.date, style, csv });
-      // Same day: a CSV booking there keeps the overlap (its Tallinn date can hide a later UTC fill).
+      // Same day: a CSV booking there keeps the overlap (the file may lack that day's later fills).
       else if (row.date === known.date && csv && !known.csv) latest.set(account, { ...known, csv: true });
     }
   } catch {

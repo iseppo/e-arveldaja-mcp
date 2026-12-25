@@ -106,6 +106,24 @@ describe("USD kept at Lightyear from MCP activity", () => {
     expect(JSON.stringify(repeated.payload)).not.toContain("usd_pool_source_changed");
   });
 
+  it.each([["csv", "mcp"], ["mcp", "csv"]] as Array<[Source, Source]>)("recognises trades near midnight, UTC and Tallinn, when %s is followed by %s", async (first, second) => {
+    // Midnight in Tallinn is 21:00 UTC in summer and 22:00 UTC in winter. Both sources date the fill in UTC.
+    // Purchases of one security on adjacent days would be held for review, so the days lie apart.
+    for (const [from, through, times] of [
+      ["2026-07-01", "2026-07-31", ["2026-07-14T20:59:30Z", "2026-07-14T21:00:30Z", "2026-07-20T23:59:30Z", "2026-07-23T00:00:30Z"]],
+      ["2026-03-01", "2026-03-31", ["2026-03-10T21:59:30Z", "2026-03-10T22:00:30Z", "2026-03-16T23:59:30Z", "2026-03-19T00:00:30Z"]],
+    ] as const) {
+      const buys = times.map((time, i) => twinOrder(time, "Buy", "SAP", i + 1, 100, 1));
+      const trades = tool<LightyearTradesPayload>("trades");
+      const booking = await trades.book(input(first, buys, from, through));
+      expect(booking.exec.payload.created, JSON.stringify(booking.dry.payload)).toBe(4);
+      expect(booked(trades.created).map(([date]) => date)).toEqual(times.map(time => time.slice(0, 10)));
+      const again = await tool<LightyearTradesPayload>("trades", trades).run(input(second, buys, from, through));
+      expect(again.payload, JSON.stringify(again.payload)).toMatchObject({ new_entries: 0, duplicates_skipped: 4 });
+      freshCompany();
+    }
+  });
+
   it("recognises a conversion that needed no journal, although the CSV rounds its rate", async () => {
     const small = [twinConversion("2026-03-13T10:00:00Z", "USD", 0.07, 0.06)];
     for (const [first, second] of [["csv", "mcp"], ["mcp", "csv"]] as Array<[Source, Source]>) {

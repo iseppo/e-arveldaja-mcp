@@ -143,7 +143,11 @@ const WINDOW_LITERAL_PATTERNS: RegExp[] = [
 /** file → the exact (trimmed) matching lines allowed there, each with its reason. */
 const ALLOWED: Record<string, string[]> = {
   // Month arithmetic: 32 days from the 1st always lands in the next month; the pad is LIGHTYEAR_INCOME_MONTH_PAD_DAYS.
-  "lightyear/cross-source.ts": ["const nextMonth = shiftDay(`${month}-01`, 32).slice(0, 7) + \"-01\"; // 32: past any month end, not a window"],
+  "lightyear/cross-source.ts": [
+    // The day after the last booked one, named in a refusal text; not a matching window.
+    'isMcpReference(first.reference) ? "Lightyear MCP activity" : "the Account Statement CSV"} with a period that starts on ${shiftDay(last, 1)}.`',
+    "const nextMonth = shiftDay(`${month}-01`, 32).slice(0, 7) + \"-01\"; // 32: past any month end, not a window",
+  ],
   // Wise activity visibility vs booking date (±1 day): an input-consistency check, not a duplicate window.
   "wise/activity.ts": ["Math.abs(Date.parse(day) - Date.parse(visible.slice(0, 10))) <= 86_400_000;"],
   // ±1 integer-euro amount buckets of the invoice index (close_amount lookup), not days.
