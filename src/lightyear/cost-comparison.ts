@@ -5,9 +5,10 @@ import { resolveFrozenFxRange, type EcbRateDeps } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, lotsDigest, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
-import { conversionRowsByReference } from "./conversion-reservations.js";
+import { conversionInOrder, conversionTime } from "./conversion-reservations.js";
+import { conversionLegs, withDealtRates } from "./dealt-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, resolveFxPair, validateConversionAmounts } from "./fx.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, resolveFxPair } from "./fx.js";
 import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { checkMixedSeconds, type StatementPoolEvent } from "./pool-statement.js";
 import { simulateLightyearBookings, type RebuildAccounts, type SimulateBookingsParams } from "./rebuild.js";
@@ -36,38 +37,6 @@ const accounts: RebuildAccounts = {
   income_account: 7, interest_account: 7, fund_distribution_account: 7, reward_account: 7, tax_account: 8, distribution_fee_account: 9,
 };
 const REMEDY = " The comparison is not available for this statement. Ask the accountant about the effect of a change.";
-
-/** The EUR and the foreign leg of a two-row conversion. */
-function conversionLegs(rows: readonly AccountStatementRow[]): { eur: AccountStatementRow; foreign: AccountStatementRow } | undefined {
-  const eur = rows.find(row => normalizedCurrency(row.ccy) === "EUR");
-  const foreign = rows.find(row => normalizedCurrency(row.ccy) !== "EUR");
-  return rows.length === 2 && eur && foreign && rows.every(row => row.type === "Conversion") && validateConversionAmounts(eur, foreign) === null &&
-    lightyearTimestampSeconds(eur.date) !== null && lightyearTimestampSeconds(eur.date) === lightyearTimestampSeconds(foreign.date) ? { eur, foreign } : undefined;
-}
-
-/**
- * The printed rate has five decimals and the amounts two, so on a large conversion they disagree by more than
- * the cent booking allows. The comparison needs only the dealt amounts: within that printed precision the rate
- * is taken from them. A larger difference stays and is refused.
- */
-function withDealtRates(rows: AccountStatementRow[]): { rows: AccountStatementRow[]; count: number } {
-  const dealt = new Map<AccountStatementRow, number>();
-  let count = 0;
-  for (const group of conversionRowsByReference(rows).values()) {
-    const legs = conversionLegs(group);
-    if (!legs) continue;
-    const eur = Math.abs(legs.eur.net_amount);
-    const foreign = Math.abs(legs.foreign.net_amount);
-    const printed = group.map(row => row.fx_rate).filter(rate => rate > 0);
-    const resolved = resolveFxPair(eur, foreign, printed);
-    if (resolved.ok || resolved.reason.code !== "contradictory_rate") continue;
-    const near = (from: number, to: number, rate: number) => Math.abs(from * rate - to) <= 0.01 + 0.01 * rate + 0.000005 * from;
-    if (!printed.every(rate => near(foreign, eur, rate) || near(eur, foreign, rate))) continue;
-    for (const row of group) dealt.set(row, eur / foreign);
-    count++;
-  }
-  return { rows: rows.map(row => dealt.has(row) ? { ...row, fx_rate: dealt.get(row)! } : row), count };
-}
 
 function checkSplits(splits: NonNullable<Options["splits"]>, through: string): void {
   const seen = new Set<string>();
@@ -148,8 +117,7 @@ async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[
         fundingCents.push({ ref: trade.reference, ts: lightyearTimestampSeconds(order.date)!, usd_cents: difference, eur_cents: Math.round(difference * Math.abs(cents(eur) / cents(conversion[0]!))) });
       }
       // The statement would show too little USD in between, or the USD held before could have paid instead.
-      const [at, exchanged] = [lightyearTimestampSeconds(order.date)!, lightyearTimestampSeconds(conversion[0]?.date ?? order.date)!];
-      if (trade.type === "Buy" ? exchanged > at : exchanged < at) {
+      if (!conversionInOrder(trade.type, lightyearTimestampSeconds(order.date), conversionTime(conversion))) {
         problems.push({ date: trade.date, message: what + `The currency conversion of the same amount is dated ${trade.type === "Buy" ? "after the purchase" : "before the sale"}, so the statement does not prove that they belong together.` });
       }
     }

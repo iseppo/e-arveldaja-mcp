@@ -355,6 +355,17 @@ function namesIncome(title: string, row: IncomeNames): boolean {
   return named === (row.type === "Reward" ? "boonus" : "intress");
 }
 
+/** Broker cash the journal moves; undefined when it cannot be read. */
+export async function journalBrokerCents(api: ApiContext, journal: Journal, target: { broker_account: number; broker_dimension_id?: number }): Promise<number | undefined> {
+  try {
+    const detail = journal.postings?.length ? journal : await api.journals.get(journal.id!);
+    return detail.postings?.length ? brokerCents(detail.postings, detail, target) : undefined;
+  } catch (error) {
+    if (!(error instanceof HttpError || error instanceof CostBasisError)) throw error;
+    return undefined;
+  }
+}
+
 /** Live journals of the other source for income of this day and instrument, with the broker cash each moves (absent when unreadable). */
 export async function otherSourceIncome(params: {
   api: ApiContext;
@@ -369,14 +380,8 @@ export async function otherSourceIncome(params: {
         NON_INCOME_REF.test(number) || isMcpReference(number) === isMcpReference(params.row.reference)) continue;
     // A title changed by hand does not say which income it is.
     if (title.startsWith("Lightyear tulu: ") && !namesIncome(title, params.row)) continue;
-    const entry: { id: number; reference: string; cents?: number } = { id: journal.id, reference: plainReference(journal) };
-    try {
-      const detail = journal.postings?.length ? journal : await params.api.journals.get(journal.id);
-      if (detail.postings?.length) entry.cents = brokerCents(detail.postings, detail, params.target);
-    } catch (error) {
-      if (!(error instanceof HttpError || error instanceof CostBasisError)) throw error;
-    }
-    found.push(entry);
+    const cents = await journalBrokerCents(params.api, journal, params.target);
+    found.push({ id: journal.id, reference: plainReference(journal), ...(cents === undefined ? {} : { cents }) });
   }
   return found;
 }

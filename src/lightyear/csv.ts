@@ -24,8 +24,10 @@ export interface AccountStatementRow {
   fee: number;
   net_amount: number;
   tax_amount: number;
-  /** Set by the server: income booked before v0.65.0 with a conversion of the same day and amount. Keeps that pair. */
-  booked_with_conversion?: true;
+  /** Set by the server: the conversion this booked income used, by the books (booked-conversions.ts). Keeps that pair. */
+  booked_with_conversion?: string;
+  /** Set by the server: `fx_rate` was taken from the dealt amounts, because the printed rate is too short for them (dealt-rates.ts). */
+  rate_from_amounts?: true;
 }
 
 export interface CapitalGainsRow {

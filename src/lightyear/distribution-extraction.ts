@@ -1,4 +1,4 @@
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import {
   agreesToCent,
   boundedIeeeNoise,
@@ -28,10 +28,10 @@ import { roundMoney } from "../money.js";
 import {
   buildConversionCandidateIndex,
   buildDistributionCandidateIndex,
+  conversionInOrder,
   conversionRowsByReference,
   conversionTime,
   countCappedDistributionOwners,
-  incomeTime,
   probeCappedReferences,
   statementDay,
   type CappedReferenceMatch,
@@ -67,8 +67,6 @@ export interface DistributionExtractionResult {
   ecbKeys: Set<string>;
   /** row_index of foreign rows with no conversion candidate on the statement (retained in that currency). */
   unconvertedRowIndexes: Set<number>;
-  /** References of income whose only conversion of the same day and amount came first, so it converted something else. */
-  convertedTooEarly: Map<string, string[]>;
 }
 
 export type LightyearFxSource = "statement" | "ecb";
@@ -154,7 +152,6 @@ export function extractDistributions(
 ): DistributionExtractionResult {
   const ecbKeys = new Set<string>();
   const unconvertedRowIndexes = new Set<number>();
-  const convertedTooEarly = new Map<string, string[]>();
   const sourceRows = rows.filter(r => r.type === "Distribution" || r.type === "Dividend" || r.type === "Interest" || r.type === "Reward");
   const sourceRowsByIndex = new Map(sourceRows.map(row => [row.row_index, row]));
   const conversions = conversionRowsByReference(rows);
@@ -181,6 +178,8 @@ export function extractDistributions(
 
   const rawCandidateIndex = buildConversionCandidateIndex(rows);
   const availableCandidateIndex = buildConversionCandidateIndex(rows, tradeReservedConversionRefs);
+  /** Conversions that booked income used, by the books. They are neither probed nor offered to other income. */
+  const claims = new Map(sourceRows.flatMap(row => row.booked_with_conversion !== undefined && conversions.has(row.booked_with_conversion) ? [[row.booked_with_conversion, row.row_index]] : []));
   const rawCandidates = new Map<LightyearDistribution, CappedReferenceMatch>();
   const availableCandidates = new Map<LightyearDistribution, CappedReferenceMatch>();
   for (const distribution of distributions) {
@@ -190,22 +189,17 @@ export function extractDistributions(
       ? fxReason("invalid_date")
       : nominalDistributionFailure(source, distribution.currency);
     const canProbe = day !== null && distribution.currency !== "" && distribution.currency !== "EUR" && isFinitePositive(distribution.net_amount);
-    const tooEarly = new Set<string>();
-    const received = incomeTime(source);
+    const received = lightyearTimestampSeconds(source.date);
     /** A conversion before the income cannot have converted it. */
-    const possible = (reference: string): boolean => {
-      const converted = conversionTimes.get(reference) ?? null;
-      if (converted === null || received === null || converted >= received) return true;
-      tooEarly.add(reference);
-      return false;
-    };
-    const raw = canProbe
+    const possible = (reference: string): boolean =>
+      !claims.has(reference) && conversionInOrder(source.type, received, conversionTimes.get(reference) ?? null);
+    const claimed = claims.get(source.booked_with_conversion ?? "") === source.row_index ? source.booked_with_conversion! : undefined;
+    const raw = claimed !== undefined ? { count: 1 as const, uniqueReference: claimed } : canProbe
       ? probeCappedReferences(rawCandidateIndex, day, distribution.currency, distribution.net_amount, possible)
       : { count: 0 as const, uniqueReference: null };
-    const available = canProbe
+    const available = claimed !== undefined ? raw : canProbe
       ? probeCappedReferences(availableCandidateIndex, day, distribution.currency, distribution.net_amount, possible)
       : { count: 0 as const, uniqueReference: null };
-    if (raw.count === 0 && tooEarly.size) convertedTooEarly.set(source.reference, [...tooEarly]);
     rawCandidates.set(distribution, raw);
     availableCandidates.set(distribution, available);
     if (nominalFailure) {
@@ -243,7 +237,7 @@ export function extractDistributions(
   const distributionCandidateIndex = buildDistributionCandidateIndex(distributions, sourceRowsByIndex);
   const ownerCounts = new Map<string, 0 | 1 | 2>();
 
-  const consumedConversionRefs = new Set<string>();
+  const consumedConversionRefs = new Set<string>(claims.keys());
   for (const distribution of distributions) {
     const rawProbe = rawCandidates.get(distribution) ?? { count: 0, uniqueReference: null };
     if (distribution.currency !== "EUR" && distribution.currency !== "" && rawProbe.count === 0) {
@@ -265,7 +259,7 @@ export function extractDistributions(
     const candidateRows = conversions.get(reference) ?? [];
     let ownerCount = ownerCounts.get(reference);
     if (ownerCount === undefined) {
-      ownerCount = countCappedDistributionOwners(candidateRows, distributionCandidateIndex, sourceRowsByIndex);
+      ownerCount = claims.has(reference) ? 1 : countCappedDistributionOwners(candidateRows, distributionCandidateIndex, sourceRowsByIndex);
       ownerCounts.set(reference, ownerCount);
     }
     if (ownerCount !== 1) {
@@ -388,7 +382,7 @@ export function extractDistributions(
         raw.count === 1 ? raw.uniqueReference ?? undefined : undefined,
       );
     });
-  return { distributions, warnings, consumedConversionRefs, ecbKeys, unconvertedRowIndexes, convertedTooEarly };
+  return { distributions, warnings, consumedConversionRefs, ecbKeys, unconvertedRowIndexes };
 }
 
 /**

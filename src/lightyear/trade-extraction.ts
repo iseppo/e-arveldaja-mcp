@@ -658,9 +658,8 @@ function poolTradePass(
 }
 
 /** Conversions a distribution must never claim: trade-reserved by amount plus the funded pass's (C4 1b). */
-export function tradeReservedConversionRefsWithFunding(rows: AccountStatementRow[], fundingTickers: ReadonlySet<string>): ReadonlySet<string> {
+export function tradeReservedConversionRefsWithFunding(rows: AccountStatementRow[], fundingTickers: ReadonlySet<string>, extraction = extractTrades(rows, { fundingTickers })): ReadonlySet<string> {
   const reserved = new Set(collectTradeReservedConversionRefs(rows));
-  const extraction = extractTrades(rows, { fundingTickers });
   // Conversions the 1:1 stage paired or blocked as ambiguous are never a distribution's (plan Q2).
   for (const ref of [...extraction.fundedConversionRefs, ...extraction.poolPairing.conversions.keys()]) reserved.add(ref);
   return reserved;

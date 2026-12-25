@@ -5,10 +5,12 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { monthEnd } from "./monthly-buys.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents, resolveFxPair } from "./fx.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
 import { classifyLightyearStatementPool } from "./statement-events.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { extractTrades, FUNDING_WINDOW_SECONDS, tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
+import { conversionInOrder } from "./conversion-reservations.js";
+import { withDealtRates } from "./dealt-rates.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { CostBasisError } from "./cost-basis.js";
 import { getStatementRowCashDelta } from "./statement-cash.js";
@@ -171,7 +173,7 @@ function readActivity(input: unknown) {
   const instruments = new Map<string,string>();
   let ignored = 0, later = 0, before = 0, last = Infinity;
   /** Month form: orders filled before the month but booked in it (not in this draft; see earlyOrders). */
-  const earlyOrders: Array<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string; ccy: string; cents: number }> = [];
+  const earlyOrders: Array<{ reference: string; date: string; ts: number; isin: string; side: "Buy" | "Sell"; quantity: number; ticker: string; ccy: string; cents: number }> = [];
   /** Month form: income dated before the month but booked in it (not in this month's income; see book_lightyear_distributions). */
   const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number; ticker: string; isin: string }> = [];
   /** Movements in another currency dated before the period: context for pairing, never booked from this period. */
@@ -219,7 +221,7 @@ function readActivity(input: unknown) {
         if (effective < from && execution && i.amount) {
           const amount = cents(i.amount, i.amount.currency);
           const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
-          earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective,
+          earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective, ts: Math.floor(Date.parse(filled) / 1000), isin: security?.success ? security.data.isin : "",
             side: execution.side === "BUY" ? "Buy" : "Sell", quantity: execution.filledQuantity,
             ticker: security?.success ? security.data.symbol : "", ccy: i.amount.currency, cents: amount });
         } else if (effective < from && i.amount && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
@@ -281,9 +283,8 @@ function readActivity(input: unknown) {
         requireEvidence(!security && !d.waivedFee && src !== ccy && debit > fee && fee >= 0 &&
           cents(d.toAmount,ccy) === amount && amount > 0 && Math.abs((debit-fee)*d.rate-amount) <= 0.51 * (1 + d.rate) + debit*0.0000051);
         add("CN","Conversion",-debit,fee-debit,fee,{ccy:src,ticker:src,fx_rate:d.rate});
-        // The CSV cuts 1 / rate off after five decimals, and fees are valued with it. Where that does not give the dealt amounts to the cent, the exact rate stays.
-        const printed = Math.floor(1e5 / d.rate + 1e-6) / 1e5, [eur, foreign] = src === "EUR" ? [debit - fee, amount] : [amount, debit - fee];
-        add("CN","Conversion",amount,amount,0,{ticker:ccy,fx_rate:resolveFxPair(eur / 100, foreign / 100, [d.rate, printed]).ok ? printed : 1 / d.rate});
+        // As the CSV prints it: 1 / rate cut off after five decimals.
+        add("CN","Conversion",amount,amount,0,{ticker:ccy,fx_rate:Math.floor(1e5 / d.rate + 1e-6) / 1e5});
       } else if (i.type === "INTEREST" || i.type === "DIVIDEND") {
         const d = income.parse(i.details), gross = cents(d.grossAmount,ccy);
         const tax = d.taxAmount ? cents(d.taxAmount,ccy) : 0, fee = d.fee ? cents(d.fee,ccy) : 0;
@@ -307,6 +308,8 @@ function readActivity(input: unknown) {
         "cannot be read as a finished movement (unsupported kind, still pending, or amounts that do not add up). Nothing is left out silently, so this activity is not used.");
     }
   }
+  // Before anything pairs or values: every use of the activity sees the same rates.
+  for (const list of [rows, earlyRows]) list.splice(0, list.length, ...withDealtRates(list).rows);
   const trades = extractTrades(rows,{fundingTickers:KNOWN_CASH_EQUIVALENT_TICKERS}).trades.filter(t=>!t.cash_equivalent);
   const context = renumbered([...earlyRows, ...rows]);
   const { events } = classifyLightyearStatementPool(context, KNOWN_CASH_EQUIVALENT_TICKERS);
@@ -334,7 +337,9 @@ function readActivity(input: unknown) {
     .filter(d => d.fx_provenance?.source === "statement_conversion");
   // Farther apart a pair holds only while nothing nearer appears, so a recent one waits too.
   const time = (index: number) => lightyearTimestampSeconds(rows[index]!.date)!;
-  const near = ([index, ...conversion]: number[]) => conversion.every(leg => Math.abs(time(leg) - time(index!)) <= FUNDING_WINDOW_SECONDS);
+  // In the wrong order it may belong to a later movement that is not in the pages yet.
+  const near = ([index, ...conversion]: number[]) => conversion.every(leg => Math.abs(time(leg) - time(index!)) <= FUNDING_WINDOW_SECONDS &&
+    conversionInOrder(rows[index!]!.type, time(index!), time(leg)));
   const converted = new Set([
     ...trades.filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason).map(t => [t.row_index, ...t.conversion_row_indexes]),
     ...paired.map(d => [d.row_index, ...(d.fx_provenance?.source === "statement_conversion" ? d.fx_provenance.conversion_row_indexes : [])]),

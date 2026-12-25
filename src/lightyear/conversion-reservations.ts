@@ -387,9 +387,12 @@ export function conversionTime(conversion: readonly AccountStatementRow[]): numb
   return times.length && times.every(time => time !== null) ? Math.max(...times) : null;
 }
 
-/** From when a conversion can have converted this income. Null: any time (unknown, or booked with an earlier conversion). */
-export function incomeTime(income: AccountStatementRow): number | null {
-  return income.booked_with_conversion ? null : lightyearTimestampSeconds(income.date);
+/**
+ * One order for every check: money is exchanged at or before the purchase it pays for, and a sale or income arrives
+ * at or before the conversion of its proceeds. A time that cannot be read proves nothing.
+ */
+export function conversionInOrder(type: AccountStatementRow["type"], at: number | null, exchanged: number | null): boolean {
+  return at === null || exchanged === null || (type === "Buy" ? exchanged <= at : exchanged >= at);
 }
 
 export function probeCappedReferences(
@@ -459,8 +462,9 @@ export function countCappedDistributionOwners(
           !hasExactCandidateResidual(distribution.net_amount, amount)
         ) continue;
         if (distribution === first) continue;
-        const received = incomeTime(source);
-        if (converted !== null && received !== null && converted < received) continue;
+        // Booked with another conversion.
+        if (source.booked_with_conversion !== undefined) continue;
+        if (!conversionInOrder(source.type, lightyearTimestampSeconds(source.date), converted)) continue;
         if (first === null) {
           first = distribution;
           continue;
