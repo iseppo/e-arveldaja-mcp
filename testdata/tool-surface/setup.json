@@ -2,12 +2,12 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 136,
-    "toolsListBytes": 222444,
+    "toolsListBytes": 223560,
     "descriptionsBytes": 32486,
-    "inputSchemasBytes": 157138,
+    "inputSchemasBytes": 158254,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 15585
+      "bytes": 16030
     },
     "serverInstructionsBytes": 762,
     "promptMetadataBytes": 13107,
@@ -6458,6 +6458,33 @@
             "description": "Review original mixed month or year-to-date statements by month, account and dimension. Requires reporting_method. Keeps separate event drafts and the USD pool. Exclusive with monthly_eur_buys.",
             "type": "boolean"
           },
+          "own_entries": {
+            "description": "Only when needs_decision asks about entries made by hand: the owner's complete answer for each entry. Saved with the plan and not asked again.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "books": {
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "journal_id": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "journal_id",
+                "books"
+              ],
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
           "plan_handle": {
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
             "type": "string"
@@ -6480,7 +6507,7 @@
             "type": "string"
           },
           "source_switch_boundary_confirmed": {
-            "description": "MCP only. After a booking from the Account Statement CSV: the owner checked that every fill of the day before this period is booked. Asked for when needed.",
+            "description": "Only after lightyear_source_switch_boundary: the owner compared the Lightyear activity before this period with the bookings, and nothing is missing.",
             "type": "boolean"
           },
           "usd_balance": {
@@ -6679,6 +6706,33 @@
             },
             "type": "object"
           },
+          "own_entries": {
+            "description": "Only when needs_decision asks about entries made by hand: the owner's complete answer for each entry. Saved with the plan and not asked again.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "books": {
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "journal_id": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "journal_id",
+                "books"
+              ],
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
           "plan_handle": {
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
             "type": "string"
@@ -6691,6 +6745,10 @@
           "reward_account": {
             "description": "Account for platform rewards/bonuses (default: auto-detect 'Muud finantstulud', standard 8600). Rewards are broker fee/campaign income, not securities income.",
             "type": "number"
+          },
+          "source_switch_boundary_confirmed": {
+            "description": "Only after lightyear_source_switch_boundary: the owner compared the Lightyear activity before this period with the bookings, and nothing is missing.",
+            "type": "boolean"
           },
           "tax_account": {
             "description": "Withheld tax receivable/expense account (for tax_amount from CSV)",
