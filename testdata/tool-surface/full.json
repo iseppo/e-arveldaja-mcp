@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 262945,
-    "descriptionsBytes": 37495,
-    "inputSchemasBytes": 188700,
+    "toolsListBytes": 263020,
+    "descriptionsBytes": 37520,
+    "inputSchemasBytes": 188750,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 15099
+      "bytes": 15117
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 13107,
@@ -6319,7 +6319,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD buys can use existing dollars plus a conversion. The USD pool uses average carrying value and ECB rates independently of security lots. Resolve a missing USD opening with book_lightyear_fx_revaluation. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
+      "description": "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD is kept as one pool at its average EUR cost: each conversion, purchase and sale moves it on its own, trades at the ECB rate. A starting balance that the reading does not prove is set once with book_lightyear_fx_revaluation. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6592,7 +6592,7 @@
             "type": "string"
           },
           "fx_account": {
-            "description": "Realised FX gain/loss account for buys paid from the USD cash fund (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500).",
+            "description": "Realised FX gain/loss account for USD paid out of the USD pool (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500).",
             "type": "number"
           },
           "gain_loss_account": {
@@ -6852,7 +6852,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. With fx_source=\"ecb\", a foreign distribution that stays in its currency (no conversion on the statement) is valued at the ECB reference rate of its statement day; the rate (or the failed lookup) is bound into the reviewed plan and execute never refetches. Retained USD distributions are logged in the USD cash-fund pool. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
+      "description": "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. USD income is valued at the ECB reference rate of its statement day and logged in the USD pool. The rate (or the failed lookup) is bound into the reviewed plan and execute never refetches. With fx_source=\"ecb\" the same rate values other foreign income that has no conversion on the statement. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6889,7 +6889,7 @@
             "type": "number"
           },
           "fx_source": {
-            "description": "Rate source for foreign distributions: \"statement\" (default) needs the paired Lightyear conversion; \"ecb\" values a distribution that has no conversion at all at the ECB rate of its statement day (weekend/holiday: last earlier published rate). Today's rate is never final.",
+            "description": "Rate source for income in a currency other than EUR and USD: \"statement\" (default) needs its Lightyear conversion; \"ecb\" values income without a conversion at the ECB rate of its statement day, as USD always is (weekend/holiday: last earlier published rate). Today's rate is never final.",
             "enum": [
               "statement",
               "ecb"
@@ -6911,7 +6911,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window ending yesterday). Requires lightyear_account. USD kept at Lightyear needs fx_source ecb, as with the CSV.",
+            "description": "Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window ending yesterday). Requires lightyear_account. USD income uses the ECB rate, as with the CSV.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -7047,7 +7047,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Lightyear USD cash-fund pool at the ECB rate. mode \"opening\" replays the statement to as_of (USD cash + ICSUSSDP units at 1.00, from an empty start) and stores the ECB-valued opening checkpoint after approval; a later opening, dated after every record the pool holds, supersedes the earlier one (the way past a statement row the pool cannot book). The opening books nothing: its dry run returns the books' USD carrying value (books_carrying_value = registered broker account/dimension balance at as_of minus the EUR cash + BRICEKSP replayed from the statement) and carrying_value_difference (minus target_eur), or carrying_value_unavailable with the reason; show them to the owner before approval. That one-off difference is shown, not booked, and later revaluations measure from target_eur, so any correction is the owner's separate manual journal. mode \"revalue\" (default) revalues the pool's USD at the ECB rate of as_of: the replayed USD must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; zero difference records a journal-free checkpoint. DRY RUN by default; anything unproven is a review, never a plug. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
+      "description": "Lightyear USD cash-fund pool at the ECB rate. mode \"opening\" replays the statement to as_of (USD cash + ICSUSSDP units at 1.00, from an empty start) and stores the ECB-valued opening checkpoint after approval; a later opening, dated after every record the pool holds, supersedes the earlier one (the way past a statement row the pool cannot book, or after an upgrade from 0.64). The opening books nothing: its dry run returns the books' USD carrying value (books_carrying_value = registered broker account/dimension balance at as_of minus the EUR cash + BRICEKSP replayed from the statement) and carrying_value_difference (minus target_eur), or carrying_value_unavailable with the reason; show them to the owner before approval. That one-off difference is shown, not booked, and later revaluations measure from target_eur, so any correction is the owner's separate manual journal. mode \"revalue\" (default) revalues the pool's USD at the ECB rate of as_of: the replayed USD must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; zero difference records a journal-free checkpoint. DRY RUN by default; anything unproven is a review, never a plug. Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7080,7 +7080,7 @@
             "type": "boolean"
           },
           "expected_usd_holding": {
-            "description": "revalue only (required): USD cash + ICSUSSDP value Lightyear shows for as_of.",
+            "description": "USD cash + ICSUSSDP value Lightyear shows for as_of. Required for revalue. For opening only when the statement does not show it.",
             "type": "number"
           },
           "file_path": {
