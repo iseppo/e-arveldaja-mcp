@@ -263,7 +263,7 @@ function readActivity(input: unknown) {
         const d = execution, buy = d.side === "BUY", sweep = i.type !== "ORDER";
         requireEvidence(security && security.currency === ccy && sweep === KNOWN_CASH_EQUIVALENT_TICKERS.has(security.symbol));
         requireEvidence(sweep ? (buy === (i.type === "SAVINGS_DEPOSIT") && d.averagePrice.amount === 1)
-          : ["COMMON_STOCK","ETF"].includes(security.type));
+          : ["COMMON_STOCK","ETF","ADR"].includes(security.type));
         const value = cents(d.valueExcludingFees,ccy);
         let fees = 0;
         for (const fee of Object.values(d.fees)) { const f = cents(fee,ccy); requireEvidence(f >= 0); fees += f; }
@@ -438,7 +438,7 @@ async function loadActivity(raw: unknown, scope: string, readFile: (path: string
 
 /**
  * Whether rows read from an account's start can be its whole history: from an empty account no currency may
- * ever be below zero at the end of a day. A sale beyond the holding is the split guard's question (cost-comparison.ts).
+ * ever be below zero at the end of a day. Interest is the exception: Lightyear can date it days after the money was there. A sale beyond the holding is the split guard's question (cost-comparison.ts).
  */
 function historyGap(rows: readonly AccountStatementRow[]): string | undefined {
   const days = new Map<string, AccountStatementRow[]>();
@@ -452,7 +452,10 @@ function historyGap(rows: readonly AccountStatementRow[]): string | undefined {
       const delta = getStatementRowCashDelta(row);
       if (delta) cash.set(row.ccy, (cash.get(row.ccy) ?? 0) + Math.round(delta.amount * 100));
     }
-    const what = [...cash].find(([, cents]) => cents < 0)?.[0];
+    const latest = addDays(day, 31);
+    const lateIncome = (ccy: string) => rows.filter(row => row.ccy === ccy && ["Interest", "Distribution"].includes(row.type) && parseLightyearDate(row.date) > day && parseLightyearDate(row.date) <= latest)
+      .reduce((sum, row) => sum + Math.round(row.net_amount * 100), 0);
+    const what = [...cash].find(([ccy, cents]) => cents < 0 && cents + lateIncome(ccy) < 0)?.[0];
     if (what) return `By the end of ${day} more ${what} has left the account than ever arrived, so something before that day is missing. Read listActivity from ${HISTORY_FROM}, all pages, without a types filter.`;
   }
   return undefined;

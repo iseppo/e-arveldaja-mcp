@@ -188,6 +188,14 @@ describe("an investment plan's execution", () => {
     expect(results[1]).toEqual(results[0]);
   });
 
+  it("reads foreign shares traded as depositary receipts", async () => {
+    const receipt = twinOrder("2026-03-12T15:00:00Z", "Buy", "AMD", 2, 100, 1);
+    const args = input("mcp", march.map(twin => twin === march[2] ? receipt : twin), ...MARCH) as { mcp_activity: { pages: Array<{ response: { instruments: Record<string, object> } }> } };
+    args.mcp_activity.pages = args.mcp_activity.pages.map(page => ({ ...page, response: { ...page.response, instruments: { ...page.response.instruments, AMD: { ...page.response.instruments.AMD, type: "ADR" } } } }));
+    const { payload } = await setupPoolTool<Payload>("parse_lightyear_statement", { file_path: undefined }).run(args);
+    expect(payload.mcp_activity, JSON.stringify(payload)).toMatchObject({ trade_count: 1 });
+  });
+
   it("is refused when its orders do not add up to its amount", async () => {
     const wrong = { ...plan, item: { ...plan.item, amount: { amount: -80, currency: "EUR" } } };
     const { payload } = await tool<Payload>("trades").run(input("mcp", [wrong], "2026-03-01", "2026-03-31"));
@@ -289,6 +297,11 @@ const history = [
 ];
 const inJanuary = twinOrder("2026-01-20T10:00:00Z", "Sell", "SAP", 1, 135, 1);
 
+/** EUR cash after the last movement. */
+const spare = (twins: readonly Twin[]) => twins.reduce((sum, { item }) => {
+  const amount = item.amount as { amount: number; currency: string }, from = (item.details as { fromAmount?: { amount: number; currency: string } }).fromAmount;
+  return Math.round((sum + (amount.currency === "EUR" ? amount.amount : 0) - (from?.currency === "EUR" ? from.amount : 0)) * 100) / 100;
+}, 0);
 describe("the whole history from MCP activity", () => {
   const options = { to: "weighted_average", through: "2025-12-31", reporting_method: "efs_micro_abridged_cost", complete_history_confirmed: true, no_valuation_adjustments_confirmed: true };
   const whole = (twins: readonly Twin[]) => input("mcp", twins, "2025-12-01", "2025-12-31", "2020-01-01");
@@ -309,6 +322,15 @@ describe("the whole history from MCP activity", () => {
     expect(String(late.payload.error)).toMatch(/read from 2025-01-01.*from 2020-01-01/);
     const gap = await summary.run({ ...whole(history.slice(1)), compare_cost_methods: options });
     expect(String(gap.payload.error)).toMatch(/more EUR has left the account than ever arrived/);
+  });
+
+  it("accepts money used a few days before the date Lightyear gives its interest payment", async () => {
+    const swept = (amount: number) => [...history, twinOrder("2025-12-01T12:00:00Z", "Buy", "SAP", 1, spare(history) + amount), twinIncome("2025-12-11T12:00:00Z", "Interest", "EUR", 2.82)];
+    const summary = tool<Payload>("summary", undefined, false), splitless = { ...options, no_split_isins: ["DE0007164600"] };
+    const paid = await summary.run({ ...whole(swept(2.46)), compare_cost_methods: splitless });
+    expect(paid.payload.total_carrying_amount, JSON.stringify(paid.payload)).toBeDefined();
+    const more = await summary.run({ ...whole(swept(2.83)), compare_cost_methods: splitless });
+    expect(String(more.payload.error)).toMatch(/By the end of 2025-12-01 more EUR has left/);
   });
 
   const january = (twins: readonly Twin[], opening_from_history: object = {}, method = "fifo") => ({

@@ -11,6 +11,12 @@ describe("order amount against quantity and price", () => {
     expect(validOrderAmounts(buy(737, 3.775, 2782.17))).toBe(true);
     expect(validOrderAmounts(buy(1_000_000_001, 3.775, 3775000003.78))).toBe(true);
   });
+  it("accepts an amount whose fraction of a cent was cut off, but no other cent", () => {
+    expect(validOrderAmounts(buy(0.25, 1000.35, 250.08))).toBe(true); // 250.0875
+    expect(validOrderAmounts(buy(0.25, 1000.35, 250.09))).toBe(true);
+    expect(validOrderAmounts(buy(0.25, 1000.35, 250.07))).toBe(false);
+    expect(validOrderAmounts(buy(0.25, 1000.33, 250.09))).toBe(false); // 250.0825
+  });
   it("still refuses an amount more than half a cent away", () => {
     expect(validOrderAmounts(buy(737, 3.775, 2782.19))).toBe(false);
     expect(validOrderAmounts(buy(737, 3.775, 2782.16))).toBe(false);
