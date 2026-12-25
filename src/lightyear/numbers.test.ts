@@ -18,7 +18,7 @@ describe("the number of a journal", () => {
     expect(baseNumber(journal().document_number!)).toBe(BASE);
     expect(isUnchanged(journal(), covered)).toBe(true);
     // The order of the postings, a deleted one, the title and the confirmation change nothing.
-    expect(isUnchanged(journal({ title: "Other", registered: true, postings: [...journal().postings!.toReversed(), { ...journal().postings![0]!, is_deleted: true }] }), covered)).toBe(true);
+    expect(isUnchanged(journal({ title: "Other", registered: true, postings: [...[...journal().postings!].reverse(), { ...journal().postings![0]!, is_deleted: true }] }), covered)).toBe(true);
   });
   it("lets the owner move the fee to another cost account", () => expect(isUnchanged(changed(1, { accounts_id: 8500 }), covered)).toBe(true));
   it.each([["the amount", changed(0, { amount: 151 })], ["the side", changed(0, { type: "C" })], ["the dimension", changed(0, { accounts_dimensions_id: 6 })], ["the account", changed(0, { accounts_id: 8335 })],

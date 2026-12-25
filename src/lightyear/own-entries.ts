@@ -15,7 +15,7 @@ export interface Movement {
   reference: string;
   date: string;
   /** `none`: never booked. `other`: these tools cannot book it, but an entry made by hand can. */
-  kind: "trade" | "income" | "conversion" | "other" | "none";
+  kind: "trade" | "income" | "conversion" | "other" | "valuation" | "none";
   /** A trade of the EUR cash fund: booked only when the owner asks for it with skip_tickers "none", so it is never missing. */
   is_cash_fund?: true;
   title?: string;
