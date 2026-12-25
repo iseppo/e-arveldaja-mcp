@@ -211,6 +211,19 @@ describe("what is not known yet, or lies before the period", () => {
     expect(result.dry.payload.mcp_held).toEqual([expect.objectContaining({ type: "Buy", ccy: "USD" })]);
   });
 
+  it.each([
+    ["2026-10-25T00:00:00Z", true],
+    ["2026-10-24T23:59:59Z", false],
+  ])("USD that shows no conversion, activity read through 2026-10-31: %s held = %s", async (time, held) => {
+    const window = ["2026-03-01", "2026-10-30"] as const;
+    const trades = await tool<LightyearTradesPayload>("trades").run(input("mcp", [twinOrder(time, "Buy", "AMD", 2, 100, 1)], ...window));
+    expect(trades.payload.mcp_held ?? []).toEqual(held ? [expect.objectContaining({ type: "Buy", ccy: "USD", reason: expect.stringContaining("from 2026-11-01 on") })] : []);
+    expect(trades.payload.created, JSON.stringify(trades.payload)).toBe(held ? 0 : 1);
+    const income = await tool<LightyearDistributionsPayload>("distributions").run(input("mcp", [twinIncome(time, "Dividend", "USD", 40, 6)], ...window));
+    expect(JSON.stringify(income.payload).includes("lightyear_mcp_unsupported"), JSON.stringify(income.payload)).toBe(held);
+    expect(income.payload.new_entries).toBe(held ? 0 : 1);
+  });
+
   it("points to an earlier start for a USD movement dated before the period and settled in it, until it is booked", async () => {
     const buy = twinOrder("2026-03-31T19:00:00Z", "Buy", "AMD", 2, 100, 1, "2026-04-01T06:00:00Z");
     const later = twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 50);
