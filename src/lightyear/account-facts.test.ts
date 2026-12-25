@@ -14,20 +14,20 @@ afterEach(forgetBooks);
 describe("a journal of which nobody knows whether it was made", () => {
   beforeEach(() => beginWrite(SCOPE, number, "2026-03-10"));
   it("stops the bookings until e-arveldaja shows it", () => {
-    const open = openWrites([], covered);
+    const { open } = openWrites([], covered);
     expect(open).toMatchObject([{ number, date: "2026-03-10" }]);
     expect(openWritesText(open)).toContain("not_booked");
-    expect(openWrites([journal({ is_deleted: true })], covered)).toHaveLength(1);
-    expect(openWrites([journal({ postings: [{ ...postings[0], amount: 151 }, { ...postings[1], amount: 151 }] })], covered)).toHaveLength(1);
-    expect(openWrites([journal()], covered)).toEqual([]);
-    expect(factsOf("unfinished")).toEqual([]);
+    expect(openWrites([journal({ is_deleted: true })], covered).open).toHaveLength(1);
+    expect(openWrites([journal({ postings: [{ ...postings[0], amount: 151 }, { ...postings[1], amount: 151 }] })], covered).open).toHaveLength(1);
+    expect(openWrites([journal()], covered)).toMatchObject({ open: [], done: [{ number }] });
+    // Asking changes nothing.
+    expect(factsOf("unfinished")).toHaveLength(1);
   });
   it("is given up when the owner says that it is not there", () => {
-    expect(openWrites([], covered, ["LY:OTHER"])).toHaveLength(1);
-    expect(openWrites([], covered, [number])).toEqual([]);
-    expect(factsOf("unfinished")).toEqual([]);
+    expect(openWrites([], covered, ["LY:OTHER"]).open).toHaveLength(1);
+    expect(openWrites([], covered, [number])).toMatchObject({ open: [], done: [{ number }] });
   });
-  it("is over after a clear answer", () => { endWrite(SCOPE, number); expect(openWrites([], covered)).toEqual([]); });
+  it("is over after a clear answer", () => { endWrite(SCOPE, number); expect(openWrites([], covered).open).toEqual([]); });
 });
 
 it("keeps one fact of a kind and name per account, and refuses a damaged one", () => {

@@ -48,7 +48,7 @@ export function replayUsd(input: {
   /** Movements that this run books. */
   planned: ReadonlySet<string>;
 }): Replay {
-  const { coverage, planned } = input, steps = [...input.steps].sort((a, b) => compareOrder(a.order, b.order)), byKey = new Map(steps.map(step => [step.key, step]));
+  const { coverage, planned } = input, from: HeldUsd = { usd_cents: input.start.usd_cents, eur_cents: input.start.eur_cents }, steps = [...input.steps].sort((a, b) => compareOrder(a.order, b.order)), byKey = new Map(steps.map(step => [step.key, step]));
   const groupOf = new Map(coverage.groups.flatMap(group => group.keys.map(key => [key, group] as const)));
   const usdOf = (group: BookedGroup) => steps.filter(step => groupOf.get(step.key) === group);
   /** The EUR cash of its members that are no USD, or undefined. */
@@ -59,7 +59,7 @@ export function replayUsd(input: {
   });
 
   const walk = (wrong: ReadonlyMap<BookedGroup, FxReviewReason>) => {
-    const state: HeldUsd = { ...input.start }, results = new Map<string, Valued>(), days: Array<{ step: UsdStep; after: HeldUsd; open?: { key: string; reason: FxReviewReason } }> = [];
+    const state: HeldUsd = { ...from }, results = new Map<string, Valued>(), days: Array<{ step: UsdStep; after: HeldUsd; open?: { key: string; reason: FxReviewReason } }> = [];
     const taken = new Map<BookedGroup, number>(), incomplete = new Set<BookedGroup>(), others: Array<{ id: number; ledger: number; now: number }> = [];
     let open: { key: string; reason: FxReviewReason } | undefined;
     const worth = ({ usd, value }: UsdStep): number | FxReviewCode => {
@@ -124,7 +124,7 @@ export function replayUsd(input: {
     "They stay as they are. The difference goes into the exchange result with the next USD that leaves or at the next valuation.");
   return {
     of: key => result.results.get(key),
-    at: day => { const last = result.days.filter(({ step }) => step.date <= day).at(-1); return { ...(last?.after ?? input.start), ...(last?.open ? { open: last.open } : {}) }; },
+    at: day => { const last = result.days.filter(({ step }) => step.date <= day).at(-1); return { ...(last?.after ?? from), ...(last?.open ? { open: last.open } : {}) }; },
     notes,
   };
 }

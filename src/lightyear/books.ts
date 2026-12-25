@@ -5,15 +5,11 @@ import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { canonicalPoolPostings } from "./journal-evidence.js";
 import { CostBasisError } from "./cost-basis.js";
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { extractDistributions } from "./distribution-extraction.js";
-import { distributionTitle } from "./distribution-projection.js";
-import { normalizedCurrency } from "./fx.js";
+import type { AccountStatementRow } from "./csv.js";
 import { monthEnd } from "./monthly-buys.js";
 import { isMovementKey, keyDay, memberHash, MONTH_NUMBER } from "./movement-key.js";
 import { entryDigest, firstQuestions, isNear, ownEntryMessage, ownEntryOf, ownEntryQuestion, type GivenAnswer, type Movement, type OwnEntry, type OwnEntryAnswer, type OwnEntryQuestion } from "./own-entries.js";
-import { extractTrades, tradeCashEur, tradeReservedConversionRefs } from "./trade-extraction.js";
-import { extractPoolConversions } from "./trade-valuation.js";
+import { movements } from "./movements.js";
 import type { TradeHistoryRow } from "./trade-history.js";
 import type { TradesProjection } from "./trade-projection.js";
 import type { UsdPoolRecord } from "./usd-pool.js";
@@ -249,24 +245,6 @@ export function brokerCents(journal: Journal, scope: Pick<BookScope, "broker_acc
     // An amount without a EUR value.
     return undefined;
   }
-}
-
-/** Every movement of a reading, with the cash it moves in signed cents. */
-export function movements(reading: readonly AccountStatementRow[]): Movement[] {
-  const rows = reading.map((row, row_index) => ({ ...row, row_index }));
-  const extraction = extractTrades(rows);
-  const { distributions: income } = extractDistributions(rows, tradeReservedConversionRefs(rows, extraction));
-  const cents = (amount: number | null) => amount === null ? undefined : Math.round(amount * 100);
-  const isUsd = (currency: string) => normalizedCurrency(currency) === "USD";
-  const known = [
-    ...extraction.trades.map((trade): Movement => ({ reference: trade.reference, date: trade.date, kind: trade.cash_equivalent && isUsd(trade.ccy) ? "none" : "trade", ...(trade.cash_equivalent ? { is_cash_fund: true as const } : {}),
-      title: `${trade.type} ${trade.quantity} ${trade.ticker}`, eur: cents(tradeCashEur(trade)), ...(trade.pool ? { usd: trade.type === "Buy" ? -trade.pool.pool_usd_cents : trade.pool.pool_usd_cents } : {}) })),
-    ...income.map((row): Movement => ({ reference: row.reference, date: row.date, kind: "income", title: distributionTitle(row), eur: cents(row.net_eur), ...(isUsd(row.currency) ? { usd: cents(rows[row.row_index]!.net_amount) } : {}) })),
-    ...extractPoolConversions(rows).map(({ reference, date, usd_cents, eur_cents, review_reason }): Movement => ({ reference, date, ...(review_reason ? { kind: "other" } : { kind: "conversion", usd: usd_cents, eur: eur_cents }) })),
-  ];
-  const seen = new Set(known.map(row => row.reference));
-  const parts = new Map([...extraction.trades.map(trade => [trade.conversion_ref, trade.reference] as const), ...income.map(row => [row.fx_provenance?.source === "statement_conversion" ? row.fx_provenance.conversion_reference : undefined, row.reference] as const)]);
-  return [...known, ...rows.filter(row => !seen.has(row.reference)).map((row): Movement => ({ ...(parts.has(row.reference) ? { part_of: parts.get(row.reference)! } : {}), reference: row.reference, date: parseLightyearDate(row.date), kind: (row.type === "Deposit" || row.type === "Withdrawal") && !isUsd(row.ccy) ? "none" : "other" }))];
 }
 
 const FETCH_BUDGET = 200;

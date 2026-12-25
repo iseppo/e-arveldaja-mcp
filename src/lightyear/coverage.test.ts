@@ -5,7 +5,7 @@ import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { twinRows } from "../__fixtures__/lightyear-twin.js";
 import type { Account, Journal } from "../types/api.js";
 import type { AnswerFact, StartFact, ValuationFact } from "./account-facts.js";
-import { movements } from "./books.js";
+import { movements } from "./movements.js";
 import { coverageOf, type GivenAnswer } from "./coverage.js";
 import { parseAccountStatement } from "./csv.js";
 import { monthReference } from "./movement-key.js";

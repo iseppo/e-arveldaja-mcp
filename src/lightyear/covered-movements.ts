@@ -1,6 +1,7 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { replayFrozenFx, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
-import { movements, type RowOutcomes } from "./books.js";
+import type { RowOutcomes } from "./books.js";
+import { movements } from "./movements.js";
 import type { AccountStatementRow } from "./csv.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
 import type { Movement } from "./own-entries.js";

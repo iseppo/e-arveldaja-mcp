@@ -80,14 +80,15 @@ export const beginWrite = (scope: AccountScope, number: string, date: string) =>
 export const endWrite = (scope: AccountScope, number: string) => accountFacts.remove([factKey({ ...scope, kind: "unfinished", number, date: "", at: "" })]);
 /**
  * Writes with an unknown outcome, compared with the journals as they are now. One that is found is finished. An empty answer of
- * e-arveldaja proves nothing: then the owner has to look, and `gone` names the numbers that the owner did not find.
+ * e-arveldaja proves nothing: then the owner has to look, and `gone` names the numbers that the owner did not find. The finished
+ * ones are removed with `removeFacts` when a plan is executed, so a preview changes nothing.
  */
-export function openWrites(journals: readonly Journal[], isCovered: IsCovered, gone: readonly string[] = []): UnfinishedFact[] {
-  const open = factsOf("unfinished"), live = new Map(journals.flatMap(journal => journal.is_deleted ? [] : [[String(journal.document_number ?? "").trim(), journal] as const]));
-  const done = open.filter(write => { const journal = live.get(write.number); return journal ? isUnchanged(journal, isCovered) || gone.includes(write.number) : gone.includes(write.number); });
-  if (done.length) accountFacts.remove(done.map(factKey));
-  return open.filter(write => !done.includes(write));
+export function openWrites(journals: readonly Journal[], isCovered: IsCovered, gone: readonly string[] = []): { open: UnfinishedFact[]; done: UnfinishedFact[] } {
+  const live = new Map(journals.flatMap(journal => journal.is_deleted ? [] : [[String(journal.document_number ?? "").trim(), journal] as const]));
+  const all = factsOf("unfinished"), done = all.filter(write => { const journal = live.get(write.number); return gone.includes(write.number) || (journal !== undefined && isUnchanged(journal, isCovered)); });
+  return { open: all.filter(write => !done.includes(write)), done };
 }
+export const removeFacts = (facts: readonly AccountFact[]) => { if (facts.length) accountFacts.remove(facts.map(factKey)); };
 export const openWritesText = (open: readonly UnfinishedFact[]) => `Nothing is booked, because e-arveldaja gave no clear answer to ${open.length} earlier entr${open.length === 1 ? "y" : "ies"} of these tools: ` +
   `${open.map(write => `${wrapUntrustedOcr(write.number)} dated ${write.date}, sent ${write.at.slice(0, 16).replace("T", " ")} UTC`).join("; ")}. ` +
   "Repeat this preview in a few minutes: when e-arveldaja shows the entry, the bookings go on by themselves. If the owner has looked and the entry is not there, pass its number in not_booked.";

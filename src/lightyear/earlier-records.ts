@@ -1,0 +1,55 @@
+import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
+import { isStrictDate } from "../strict-date.js";
+import type { AccountScope } from "./account-facts.js";
+import { statementDayOf } from "./pool-order.js";
+
+/**
+ * What versions up to 0.64 saved about the USD and the orders. It is read only while the owner has not confirmed a start yet: to
+ * propose the day and the amounts, and to take over the cost method. Nothing writes these files any more, and nothing deletes them.
+ */
+type Method = "fifo" | "weighted_average";
+export interface EarlierPoolRecord {
+  record: "event" | "checkpoint"; kind: string; ts: number; usd_cents: number; eur_cents: number;
+  pool_key: { lightyear_account: string; broker_account: number; broker_dimension_id: number | null };
+  as_of?: string; ref?: string; state?: string; journal_id?: number | null; effective_date?: string; gains_method?: Method;
+}
+export interface EarlierTrade {
+  reference: string; date: string; journal_id: number | null; kind: string; lightyear_account?: string;
+  gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string };
+  method_change?: { from: Method; reason: string; comparatives_considered: true };
+  mixed_summary?: { document_number?: string; rows: Array<{ reference: string; gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string } }> };
+}
+export const EARLIER_POOL_FILE = "lightyear-usd-pool.json", EARLIER_TRADES_FILE = "lightyear-trade-history.json";
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+export const isEarlierPoolRecord = (row: EarlierPoolRecord) => isObject(row) && (row.record === "event" || row.record === "checkpoint") && [row.ts, row.usd_cents, row.eur_cents].every(Number.isFinite) &&
+  isObject(row.pool_key) && typeof row.pool_key.lightyear_account === "string" && Number.isSafeInteger(row.pool_key.broker_account);
+export const isEarlierTrade = (row: EarlierTrade) => isObject(row) && typeof row.reference === "string" && isStrictDate(row.date) && typeof row.kind === "string";
+const checked = <T>(isRow: (row: T) => boolean) => (rows: readonly T[]) => { if (!rows.every(isRow)) throw new Error("Invalid Lightyear records of an earlier version."); return [...rows]; };
+export const earlierPoolStore = createConnectionScopedBundleStore<EarlierPoolRecord>({
+  fileName: EARLIER_POOL_FILE, label: "Lightyear USD records of earlier versions", maxEntries: Number.MAX_SAFE_INTEGER, besideRulesFile: true,
+  keyOf: row => JSON.stringify([row.record, row.pool_key.lightyear_account, row.pool_key.broker_account, row.pool_key.broker_dimension_id, row.kind, row.ref ?? row.as_of]), normalizeOwn: checked(isEarlierPoolRecord),
+});
+export const earlierTradeStore = createConnectionScopedBundleStore<EarlierTrade>({
+  fileName: EARLIER_TRADES_FILE, label: "Lightyear orders of earlier versions", maxEntries: Number.MAX_SAFE_INTEGER, besideRulesFile: true,
+  keyOf: row => row.reference, normalizeOwn: checked(isEarlierTrade),
+});
+type AnyScope = Omit<AccountScope, "lightyear_account"> & { lightyear_account: string | undefined };
+const isOf = ({ pool_key: key }: EarlierPoolRecord, scope: AnyScope) => (scope.lightyear_account === undefined || key.lightyear_account === scope.lightyear_account) && key.broker_account === scope.broker_account && key.broker_dimension_id === scope.broker_dimension_id;
+/** A file that cannot be read proposes nothing: the owner confirms the amounts anyway. */
+const readOr = <T>(read: () => T[] | null): T[] => { try { return read() ?? []; } catch { return []; } };
+export const earlierPool = (scope: AnyScope) => readOr(() => earlierPoolStore.readOnly()).filter(row => isOf(row, scope));
+export const earlierTrades = () => readOr(() => earlierTradeStore.readOnly());
+
+/** Every day on which something of an earlier version stands. */
+export const earlierDays = (scope: AnyScope): string[] => [
+  ...earlierPool(scope).flatMap(row => [row.as_of ?? statementDayOf(row.ts), ...(row.effective_date ? [row.effective_date] : [])]),
+  ...earlierTrades().flatMap(row => row.lightyear_account !== undefined && row.lightyear_account === scope.lightyear_account ? [row.date] : []),
+];
+
+/** The USD and its EUR value at the end of a day, added up as they were recorded. Nothing is checked: the owner compares the amounts. */
+export function earlierHeld(scope: AnyScope, as_of: string): { usd_cents: number; eur_cents: number } | undefined {
+  const rows = earlierPool(scope).filter(row => statementDayOf(row.ts) <= as_of).sort((a, b) => a.ts - b.ts || Number(a.record === "checkpoint") - Number(b.record === "checkpoint"));
+  if (!rows.length) return undefined;
+  const from = rows.map(row => row.record).lastIndexOf("checkpoint");
+  return rows.slice(from + 1).reduce((sum, row) => row.state === "committed" ? { usd_cents: sum.usd_cents + row.usd_cents, eur_cents: sum.eur_cents + row.eur_cents } : sum, { usd_cents: rows[from]?.usd_cents ?? 0, eur_cents: rows[from]?.eur_cents ?? 0 });
+}
