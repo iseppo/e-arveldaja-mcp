@@ -90,7 +90,7 @@ async function broken(rows: Row[], split: string, opening: number | null, method
       one = await revalue(rows, part, one, until.usd, first.first);
       if (!records(one).some(record => record.record === "checkpoint" && record.kind === "revaluation")) { found.push("4 USD does not reconcile at the split"); break; }
     }
-    const both = await run(second, FORWARD, one, second.source === "mcp");
+    const both = await run(second, FORWARD, one);
     if (name === "4 reading too short") { if (!kinds(both).every(entry => kinds(base).includes(entry))) found.push(name); }
     else if (JSON.stringify(kinds(both)) !== JSON.stringify(kinds(base)) || (seconds[0] && !same(both, seconds[0]))) found.push(name);
     seconds.push(both);

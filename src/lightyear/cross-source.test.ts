@@ -20,12 +20,12 @@ describe("Lightyear cross-source checks", () => {
   const target = { broker_account: 1120 };
   const twin = (id: number, number: string, date = "2026-03-10", postings: Journal["postings"] = [{ accounts_id: 1120, type: "C", amount: 101 }, { accounts_id: 1550, type: "D", amount: 101 }]): Journal =>
     ({ id, document_number: number, effective_date: date, title: "Lightyear Buy: 1.000000 SAP [efs_fair_value]", postings });
-  const rule = (journals: Journal[], read = api(async () => { throw new Error("unused"); }), current: "csv" | "mcp" = "mcp", isTransfer = async () => false) =>
-    dayRule({ api: read, journals, history: [], records: [], scope: { lightyear_account: "ACCT1", ...target }, current, reading: [], isTransfer });
+  const rule = (journals: Journal[], read = api(async () => { throw new Error("unused"); }), current: "csv" | "mcp" = "mcp", isOrdinary = async () => false) =>
+    dayRule({ api: read, journals, history: [], records: [], scope: { lightyear_account: "ACCT1", ...target }, current, reading: [], isOrdinary });
 
   const found = async (journals: Journal[], rows: string[][], records: UsdPoolRecord[] = [], readFrom?: string) => {
     const { outcomes } = dayRule({ api: api(async () => { throw new Error("unused"); }), journals, history: [], records, scope: { lightyear_account: "ACCT1", ...target }, current: "mcp",
-      reading: parseLightyearRowsForTest(rows), readFrom, isTransfer: async () => false });
+      reading: parseLightyearRowsForTest(rows), readFrom, isOrdinary: async () => false });
     const { of } = await outcomes();
     return [...new Set(rows.map(row => row[1]!))].map(reference => { const outcome = of(reference); return outcome.state === "booked" ? [outcome.by, outcome.id] : outcome.state; });
   };
@@ -104,7 +104,7 @@ describe("Lightyear cross-source checks", () => {
     const month = twin(5, "LY:MONTH:ACCT1:2026-03", "2026-03-31"), order = { reference: "OR-A", date: "2026-03-10", tradeType: "Buy", quantity: 1, ticker: "SAP", postings: [[1120, null, "C", 10100], [1550, null, "D", 10100]] };
     const history = [{ kind: "Mixed", reference: "MONTH:ACCT1:2026-03", date: "2026-03-31", journal_id: 5, postings: [], mixed_summary: { lightyear_account: "ACCT1", rows: [order] } }] as unknown as TradeHistoryRow[];
     const reading = (quantity: number, price: number) => parseLightyearRowsForTest(twinOrder("2026-03-10T09:00:00Z", "Buy", "SAP", quantity, price).rows.map(([date, , ...rest]) => [date!, "OR-MCP-A", ...rest]));
-    const booked = (journals: Journal[], quantity: number, price = 101) => dayRule({ api: api(async () => { throw new Error("unused"); }), journals, history, records: [], scope: { lightyear_account: "ACCT1", ...target }, current: "mcp", reading: reading(quantity, price), isTransfer: async () => false }).outcomes().then(({ of }) => of("OR-MCP-A"));
+    const booked = (journals: Journal[], quantity: number, price = 101) => dayRule({ api: api(async () => { throw new Error("unused"); }), journals, history, records: [], scope: { lightyear_account: "ACCT1", ...target }, current: "mcp", reading: reading(quantity, price), isOrdinary: async () => false }).outcomes().then(({ of }) => of("OR-MCP-A"));
     expect(await booked([month], 1)).toEqual({ state: "booked", by: "other_source", id: 5 });
     expect(await booked([month], 2, 50.5)).toMatchObject({ state: "held", ids: [5] });
     expect(await booked([month], 1, 104)).toMatchObject({ state: "held" });

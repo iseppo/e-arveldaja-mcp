@@ -1,6 +1,6 @@
 {
   "by_code": {
-    "ANY": 1501,
+    "ANY": 1499,
     "UNTYPED_PAYLOAD": 178
   },
   "errors": {
@@ -231,7 +231,7 @@
       "UNTYPED_PAYLOAD": 56
     },
     "src/tools/lightyear-investments.test.ts": {
-      "ANY": 326
+      "ANY": 324
     },
     "src/tools/pdf-workflow.test.ts": {
       "ANY": 14
@@ -295,6 +295,6 @@
       "ANY": 9
     }
   },
-  "total": 1679,
+  "total": 1677,
   "version": 1
 }

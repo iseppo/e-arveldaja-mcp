@@ -271,7 +271,7 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
       as_of: "2026-09-30",
       next_action: { tool: "book_lightyear_fx_revaluation", args: { mode: "opening", as_of: "2026-09-30", broker_account: 1120, dry_run: true } },
     })]);
-    expect(dry.payload.needs_decision![0]!.meaning).toContain("Do not book them by hand");
+    expect((dry.payload.needs_decision![0] as { meaning?: string }).meaning).toContain("Do not book them by hand");
     // The long instruction is said once, in the decision, not per row.
     const text = JSON.stringify({ ...dry.payload, needs_decision: undefined });
     expect(text).not.toContain("no approved opening checkpoint yet");

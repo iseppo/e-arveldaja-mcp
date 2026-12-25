@@ -573,12 +573,16 @@ const distributionRun = refined(omitPaths(lightyearDistributionsConcrete.extend(
  * created row, so no confirm list, no next_actions and no approved date on a blocked journal.
  */
 const zeroBookable = refined(omitPaths(lightyearDistributionsConcrete.extend({ bookable_distributions: z.literal(0), new_entries: z.literal(0),
-  // Every row is distributionManualResult (src/lightyear/distribution-projection.ts): manual_review only. A row is here
-  // because extraction left it unbookable, and src/lightyear/distribution-extraction.ts sets fx_provenance only after every
+  // Every row is distributionManualResult (src/lightyear/distribution-projection.ts): manual_review only. Either an entry made
+  // by hand holds a valued row (lightyear_own_entry, always with that entry), or extraction left the row unbookable, and src/lightyear/distribution-extraction.ts sets fx_provenance only after every
   // check a bookable row passes (or nulls it with the review reason), and the EUR amounts likewise: no provenance, no
   // fx_rate_text, no EUR amount.
-  results: z.array(lightyearDistributionRowSchema.options[1].omit({ fx_rate_text: true })
-    .extend({ fx_provenance: z.null(), gross_eur: z.null(), tax_eur: z.null(), fee_eur: z.null(), net_eur: z.null() })) }),
+  results: z.array(z.union([
+    lightyearDistributionRowSchema.options[1].omit({ fx_rate_text: true })
+      .extend({ fx_provenance: z.null(), gross_eur: z.null(), tax_eur: z.null(), fee_eur: z.null(), net_eur: z.null() }),
+    lightyearDistributionRowSchema.options[1].extend({ review_reason: z.strictObject({ code: z.literal("lightyear_own_entry"), message: z.string() }), candidate_journal_ids: z.array(z.number()),
+      gross_eur: z.number(), tax_eur: z.number(), fee_eur: z.number(), net_eur: z.number(), fx_provenance: DISTRIBUTION_SOURCE.fx_provenance }),
+  ])) }),
   ["execution_report", "unconfirmed_journal_ids", "next_actions", "blocked_journals[].approved_effective_date", "usd_pool_notes", "plan_handle",
     // A blocked draft moves to blocked_journals, and these come only with confirmation_blocked (loadPendingDuplicateJournals).
     ...["confirmation_blocked", "recorded_journal_id", "history_guidance"].map(key => `pending_duplicate_journals[].${key}`)]),

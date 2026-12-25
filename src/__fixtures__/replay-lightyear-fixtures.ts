@@ -199,7 +199,25 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       { ...TRADE_ACCOUNTS, file_path: statementFile(folder, "2026-09-01_2026-10-30", [...fundedRows,
         row("20/10/2026 10:00:00", "CN-TESTLATER1", "", "", "Conversion", "0", "EUR", "0", "-89.19", "1.121201", "0", "-89.19", "0"),
         row("20/10/2026 10:00:00", "CN-TESTLATER1", "", "", "Conversion", "0", "USD", "0", "100.00", "0.8919", "0", "100.00", "0")]) },
-      { pool: workedPool, journals: [...workedJournals, handBooked] }));
+      { pool: workedPool, journals: [...workedJournals, handBooked] }, { own_entries: [{ journal_id: 503, books: ["OR-TESTBUY001"] }] }));
+    // Entries by hand on the broker account whose amounts are those of a purchase and of a dividend: one question each.
+    const byHand = (id: number, date: string, title: string, amount: number, account: number): Journal => ({ id, title, effective_date: date, registered: true, is_deleted: false,
+      postings: [{ accounts_id: account, type: amount < 0 ? "D" : "C", amount: Math.abs(amount) }, { accounts_id: 1120, type: amount < 0 ? "C" : "D", amount: Math.abs(amount) }] });
+    trades("an entry by hand near a purchase", await dryRun("book_lightyear_trades", { ...TRADE_ACCOUNTS, file_path: statementFile(folder, "2026-10-01_2026-10-31", [
+      row("10/10/2026 10:00:00", "OR-TESTHAND1", "SAP", "DE0007164600", "Buy", "1", "EUR", "25", "25.00", "", "0", "25", "0"), distributionRows[1]!.map((cell, index) => index === 0 ? "11/10/2026 10:00:00" : cell)]) },
+    { journals: [{ ...byHand(504, "2026-10-12", "Aktsiad", -25, 1550), document_number: "KD-7" }] }));
+    const nearIncome = [
+      row("10/10/2026 10:00:00", "DD-TESTHAND1", "SAP", "DE0007164600", "Dividend", "0", "EUR", "0", "5", "", "0", "5", "0"),
+      distributionRows[1]!.map((cell, index) => index === 0 ? "11/10/2026 10:00:00" : cell),
+      row("12/10/2026 12:00:00", "CN-TESTHAND3", "", "", "Conversion", "0", "GBP", "0", "-85.00", "0.9", "0", "-85.00", "0"),
+      row("12/10/2026 12:00:00", "CN-TESTHAND3", "", "", "Conversion", "0", "EUR", "0", "76.50", "1.111111111111", "0", "76.50", "0"),
+      row("12/10/2026 09:00:00", "DD-TESTHAND3", "GBCO", "GB0000000009", "Dividend", "0", "GBP", "0", "100.00", "0", "0", "85.00", "15.00"),
+      row("20/10/2026 10:00:00", "DD-TESTHAND2", "SAP", "DE0007164600", "Dividend", "0", "EUR", "0", "6", "", "0", "6", "0"),
+    ];
+    for (const [name, rows] of [["an entry by hand near a dividend", nearIncome], ["an entry by hand near every dividend", nearIncome.slice(0, -1)]] as const) {
+      distributions(name, await dryRun("book_lightyear_distributions", { ...DISTRIBUTION_ACCOUNTS, file_path: statementFile(folder, "2026-10-01_2026-10-31", [...rows]) },
+        { journals: [{ ...byHand(505, "2026-10-12", "Dividend", 5, 8330), document_number: "reward" }] }));
+    }
     // Rerun after booking the funded buy: the earlier draft is listed as pending, or held when its current
     // detail differs (postings, no postings, registered since listing).
     const dimensionKey = { ...POOL_KEY, broker_dimension_id: 77 };

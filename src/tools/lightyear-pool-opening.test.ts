@@ -75,7 +75,7 @@ describe("books made by 0.64.0", () => {
     // A file of April alone does not show March, so March is closed first, as at any month end.
     let base = before;
     if (source === "csv" && before.pool!.length) base = await closeMarch(old(name), before, opening);
-    const after = await book(rows, april(source), BOTH, base, { changed: true });
+    const after = await book(rows, april(source), BOTH, base);
     const added = events(after).filter(event => event.ts >= Date.parse("2026-04-01") / 1000);
     expect(added.map(event => [event.kind, event.usd_cents]).sort(), after.text).toEqual([["buy_relief", -20000], ["conversion_in", 20001], ["conversion_out", -3000], ["distribution_in", 5000]]);
     expect(held(after).usd).toBe(usdAfter(rows, opening).usd);
@@ -94,7 +94,7 @@ describe("books made by 0.64.0", () => {
 
   it("a conversion that 0.64.0 booked with its purchase is not named as missing when it settles in the new period", async () => {
     const rows = [...rowsOf(OLD_BOOKS.half!.specs.map((spec, index) => index === 0 ? { ...spec, days: 22 } : spec)), ...APRIL];
-    const after = await book(rows, april("mcp"), BOTH, oldBooks("half"), { changed: true });
+    const after = await book(rows, april("mcp"), BOTH, oldBooks("half"));
     expect(events(after).filter(event => event.ts >= Date.parse("2026-04-01") / 1000)).toHaveLength(4);
     expect(after.log).toMatch(/The USD pool starts at the end of 2026-03-31/);
     expect(after.log).not.toMatch(/2026-03-10 Conversion/);
@@ -105,13 +105,13 @@ describe("books made by 0.64.0", () => {
     const rest = rowsOf([{ at: "2026-03-12T09:00:00Z", kind: "in", usd: 9000 }, { at: "2026-03-12T09:00:01Z", kind: "buy", usd: 9001 }], 12), rows = [...old("middle"), missing, ...rest];
     // A file from 12 March does not show the days before, so the pool starts from the file of the whole month.
     const march: Part = { source, from: "2026-03-01", through: "2026-03-31" }, before = oldBooks("middle");
-    const after = await book(rows, { source, from: "2026-03-12", through: "2026-03-31" }, BOTH, source === "csv" ? await open(rows, march, before, "2026-03-11") : before, { changed: true });
+    const after = await book(rows, { source, from: "2026-03-12", through: "2026-03-31" }, BOTH, source === "csv" ? await open(rows, march, before, "2026-03-11") : before);
     expect(events(after).filter(event => event.ts >= Date.parse("2026-03-12") / 1000).map(event => [event.kind, event.usd_cents]).sort(), after.text).toEqual([["buy_relief", -9001], ["conversion_in", 9000]]);
     // The balance of the statement holds the income of 11 March, so the pool starts with it, at ECB.
     expect(openings(after).at(-1)).toMatchObject({ as_of: "2026-03-11", usd_cents: 80700, eur_cents: 67250 });
     expect(after.confirmed).toBe(1);
     // The income itself is named, with the way out.
-    const all = await book(rows, { ...march, withoutLots: true }, ["distributions"], after, { changed: true });
+    const all = await book(rows, { ...march, withoutLots: true }, ["distributions"], after);
     expect(events(all)).toHaveLength(events(after).length);
     expect(all.text).toMatch(source === "csv" ? /usd_pool_before_opening.{0,300}book it by hand/ : /lightyear_other_source_day.{0,300}Account Statement CSV/);
   });
