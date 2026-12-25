@@ -51,32 +51,6 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
     expect(tool.create).not.toHaveBeenCalled();
   });
 
-  it.each(["draft", "missing", "edited", "duplicate", "control"])("rechecks a mixed month before reopening past a permanent barrier (%s)", async mode => {
-    load(dollar, first);
-    const tool = env();
-    await tool.book({ monthly_mixed });
-    const journal = tool.ledger.get(9001)!;
-    journal.registered = mode !== "draft";
-    if (mode === "edited") journal.title = "Replaced";
-    load(["10/01/2026 10:00:00", "DP-START", "", "", "Deposit", "0", "USD", "0", "120", "0", "0", "120", "0"], first, dollar, ["01/03/2026 10:00:00", "DP-BARRIER", "", "", "Deposit", "0", "USD", "0", "120", "0", "0", "120", "0"]);
-    const fx = setupPoolTool<LightyearFxRevaluationPayload>("book_lightyear_fx_revaluation", {
-      file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-01-01_2026-03-31_en.csv", broker_account: 1120,
-    }, { journals: mode === "missing" ? [] : mode === "duplicate" ? [journal, { ...journal, id: 9002 }] : [journal],
-      store: tool.store, fetch: rateFetch("1.2") });
-    const { payload } = await fx.run({ dry_run: true, mode: "opening", as_of: "2026-03-01" });
-    if (mode === "control") {
-      expect(payload.status, JSON.stringify(payload)).toBe("would_store_opening");
-      fx.api.journals.get.mockResolvedValueOnce({ ...journal, registered: false });
-      const before = structuredClone(tool.store.records);
-      const result = await fx.run({ dry_run: false, mode: "opening", as_of: "2026-03-01", plan_handle: payload.plan_handle });
-      expect(JSON.stringify(result.payload)).toContain("plan_drift");
-      expect(tool.store.records).toEqual(before);
-    } else {
-      expect(payload.plan_handle).toBeUndefined();
-      expect(payload.review_reason?.code).toBe("usd_pool_chain_broken");
-    }
-  });
-
   it.each(["duplicate", "stale-list", "missing", "same-account", "duplicate-after-review"])(
     "holds revaluation before writing for inconsistent journal evidence or accounts (%s)", async mode => {
       load(dollar, first);

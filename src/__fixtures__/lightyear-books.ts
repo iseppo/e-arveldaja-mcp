@@ -68,8 +68,6 @@ export interface Books {
   confirmed?: number;
   /** A day that a tool asked an opening for, although the opening tool does not show the USD that is there. */
   unopened?: string;
-  /** The USD that Lightyear shows, once the tools have asked for it. */
-  balance?: { usd: number; as_of: string };
 }
 const account = { lightyear_account: "TESTACCT1", broker_account: 1120, file_path: undefined };
 /** Journals that have nothing to do with Lightyear, or are gone. None may change anything. */
@@ -152,19 +150,16 @@ const sign = (from: string) => ({ complete_statement_confirmed: true, balances_a
 /** The USD at Lightyear at the end of a day. */
 export const usdOn = (rows: readonly Row[], before: Pick<Books, "usd" | "unseen">, as_of: string) => rows.filter(row => row.at.slice(0, 10) <= as_of).reduce((sum, row) => sum + row.usd, before.unseen ?? before.usd ?? 0);
 /** Runs both tools until neither has anything new. Every draft is confirmed before the next call, and a starting balance that the tools ask for. */
-export async function book(rows: readonly Row[], part: Part, order: Order, begin: Books, { first = [] as readonly Twin[], shows = (as_of: string) => usdOn(rows, begin, as_of) } = {}): Promise<Books> {
+export async function book(rows: readonly Row[], part: Part, order: Order, begin: Books, { first = [] as readonly Twin[] } = {}): Promise<Books> {
   let now: Books = { ...begin, text: "" };
-  // After a change of source the tools may ask for an earlier start. A file for one monthly journal cannot have one: then the owner compares.
-  let since: string | undefined;
-  const isCompared = () => since !== undefined && part.source === "csv" && part.monthly;
-  const given = () => ({ ...input(since === undefined || isCompared() ? part : { ...part, [part.source === "mcp" ? "readFrom" : "from"]: since }, rows, first), ...(isCompared() ? { source_switch_boundary_confirmed: true } : {}) }), answers = new Map<number, string[]>();
+  const given = () => input(part, rows, first), answers = new Map<number, string[]>();
   for (let round = 0; round < 6; round++) {
-    const reach = since, before = [now.env?.store.read()?.length ?? 0, now.env?.ledger.size ?? 0], confirmed = now.confirmed ?? 0, { balance } = now;
+    const before = [now.env?.store.read()?.length ?? 0, now.env?.ledger.size ?? 0], confirmed = now.confirmed ?? 0;
     now.text = "";
     for (const name of order) {
       const env = tool(name, now);
       const own_entries = answers.size ? { own_entries: [...answers].map(([journal_id, books]) => ({ journal_id, books })) } : {};
-      const args = name === "distributions" ? { ...given(), ...own_entries, ...part.more } : { ...own_entries, ...given(), ...part.more, ...(part.skip ? { skip_tickers: part.skip } : {}), ...(now.balance ? { usd_balance: now.balance } : {}),
+      const args = name === "distributions" ? { ...given(), ...own_entries, ...part.more } : { ...own_entries, ...given(), ...part.more, ...(part.skip ? { skip_tickers: part.skip } : {}),
         ...(part.monthly ? { monthly_mixed: { ...sign(part.from), month: part.from.slice(0, 7) } } : {}),
         reporting_method: "efs_fair_value", ...(part.withoutLots ? {} : { cost_basis: { ...sign(part.from), method: begin.method, as_of: dayBefore(part.from), lots: begin.lots } }) };
       const { dry, exec } = await env.book(args), error = dry.payload.error;
@@ -172,32 +167,25 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
       answers.clear();
       const asked = (dry.payload.needs_decision ?? []).filter(entry => entry.code === "lightyear_own_entry"), known = asked.filter(entry => part.own?.has(entry.journal_id!));
       for (const { journal_id, rows: shown } of known) answers.set(journal_id!, part.own!.get(journal_id!)!.map(row => refsOf(row).find(ref => shown!.some(entry => entry.reference.includes(ref)))).filter(ref => ref !== undefined));
-      if (dry.payload.category === "lightyear_source_switch_boundary") since ??= /(?:with from|Statement from) (\d{4}-\d\d-\d\d)/.exec(error!)![1];
       if (exec.payload.category === "plan_drift") throw new Error(`${name}: a plan is refused right after its own preview`);
       const said = JSON.stringify([dry.payload, exec.payload]);
       now = { ...now, env, text: now.text + said, log: (now.log ?? "") + said };
       // Once everything is booked, positions cannot start from the same opening again.
       if (name === "trades") now = { ...now, refused: !!error && !/contains earlier bookings|overlaps an earlier booking/.test(error), lots: dry.payload.cost_basis?.closing_lots ?? now.lots };
-      const decision = dry.payload.needs_decision?.find(entry => entry.code === "usd_pool_checkpoint_missing"), shownFor = /with usd_balance: .*?as_of (\d{4}-\d\d-\d\d)/.exec(decision ? String(decision.meaning) : error ?? "")?.[1];
-      if (shownFor && !now.balance) { now = { ...now, balance: { usd: shows(shownFor) / 100, as_of: shownFor } }; continue; }
-      const asOf = decision?.as_of ?? (error && /mode "opening" and as_of (\d{4}-\d\d-\d\d)/.exec(error)?.[1]);
-      if (asOf && !asked.length && now.confirmed === (begin.confirmed ?? undefined)) now = await open(rows, part, now, asOf, first);
+      const asOf = error && /mode "opening" and as_of (\d{4}-\d\d-\d\d)/.exec(error)?.[1];
+      if (asOf && now.confirmed === (begin.confirmed ?? undefined)) now = await open(rows, part, now, asOf, first);
     }
-    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === confirmed && !answers.size && since === reach && now.balance === balance) break;
+    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === confirmed && !answers.size) break;
   }
   if (process.env.LY_SEED) console.log(JSON.stringify(part), order.join(), content(now), [...now.text.matchAll(/"(?:error|skip_reason)":"[^"]{0,420}|FX review.{0,200}/g)].map(match => match[0]));
   return now;
 }
-/** The owner compares the previewed USD at the end of a day with Lightyear, and approves it only when it is the same. Otherwise the owner gives the amount, and then the older statement that the answer asks for. */
+/** The owner compares the previewed USD at the end of a day with Lightyear, and approves it only when it is the same. Otherwise the owner gives the amount. */
 export async function open(rows: readonly Row[], part: Part, before: Books, as_of: string, first: readonly Twin[] = []): Promise<Books> {
   const env = tool("revaluation", before), usd = usdOn(rows, before, as_of) / 100;
   let args: Record<string, unknown> = { ...input(part, rows, first), mode: "opening", as_of }, { payload } = await env.run({ ...args, dry_run: true });
   if (payload.usd_amount !== usd) {
     args = { ...args, expected_usd_holding: usd };
-    ({ payload } = await env.run({ ...args, dry_run: true }));
-  }
-  if (payload.usd_amount !== usd && before.past && /use a statement from the account's first day/.test(JSON.stringify(payload))) {
-    args = { ...args, ...input({ ...part, from: "2026-01-01", readFrom: "2020-01-01" }, rows, [...before.past, ...first]) };
     ({ payload } = await env.run({ ...args, dry_run: true }));
   }
   const done = payload.usd_amount === usd ? [(await env.run({ ...args, dry_run: false, plan_handle: payload.plan_handle })).payload] : [];

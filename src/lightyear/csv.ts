@@ -20,6 +20,8 @@ export const REQUIRED_GAINS_HEADERS = ["Date", "Ticker", "Name", "ISIN", "Countr
 
 export interface AccountStatementRow {
   row_index: number;
+  /** Its place in the file, when only a part of the file is used. */
+  file_row?: number;
   date: string;           // DD/MM/YYYY HH:MM:SS
   /** The key of the movement (movement-key.ts). */
   reference: string;

@@ -155,13 +155,12 @@ describe("USD pool roles: every USD row has one, from its own type", () => {
     const dry = await tradesTool({ pool: [poolOpening(10000, 9000, "1.1111111111")] }).run({ dry_run: true });
     expect(dry.payload.results.find(row => String(row.reference).includes("CN-TESTD2V"))).toMatchObject({ status: "would_create", pool: { kind: "conversion_out", relief_eur: 45 } });
     expect(dry.payload.results.find(row => String(row.reference).includes("OR-TESTD2VBY"))).toMatchObject({ status: "would_create", pool: { relief_eur: 18 } });
-    // Booked by hand, the pool does not hold it: the owner confirms the USD left at the end of its day, and the pool starts again there.
+    // Booked by hand, the pool does not hold it, so nothing after it can be valued.
     const outside = await tradesTool({
       pool: [poolOpening(10000, 9000, "1.1111111111")],
       journals: [{ id: 801, document_number: "LY:CN-TESTD2V", effective_date: "2026-10-12", registered: true, is_deleted: false, postings: [] }],
     }).run({ dry_run: true });
-    expect(reviewCode(outside.payload, "OR-TESTD2VBY")).toBe("usd_pool_checkpoint_missing");
-    expect(outside.payload.needs_decision).toEqual([expect.objectContaining({ as_of: "2026-10-12", recorded_usd: 100, recorded_eur: 90 })]);
+    expect(reviewCode(outside.payload, "OR-TESTD2VBY")).toBe("usd_pool_prerequisite_failed");
   });
 
   it("the summaries value USD trades at the ECB rate of their day, as the bookings do", async () => {

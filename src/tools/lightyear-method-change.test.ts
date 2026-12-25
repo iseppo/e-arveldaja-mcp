@@ -42,11 +42,12 @@ const gains = (day: string) => ["Date,Ticker,Name,ISIN,Country,Asset Class,Fees 
 function load(rows: string[][], gainsCsv = "") {
   vi.mocked(readFileCapped).mockImplementation(async input => Buffer.from(/gains/i.test(JSON.stringify(input)) ? gainsCsv : lightyearStatementCsv(rows)));
 }
-function env(journals: Journal[] = []) {
+/** `start`: the start line. A sale kept in USD needs a reading from there on. */
+function env(journals: Journal[] = [], start = "2023-12-31") {
   return setupPoolTool<Payload>("book_lightyear_trades", {
     investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335, fx_account: 8500,
     reporting_method: "efs_fair_value",
-  }, { pool: [poolOpening(12000, 10800, "1.1111")], fetch: rateFetch("1.2500"), journals });
+  }, { pool: [poolOpening(12000, 10800, "1.1111", start)], fetch: rateFetch("1.2500"), journals });
 }
 const basis = (method: string, as_of: string, lots: unknown[], extra: object = {}) => ({ method, as_of, reconciliation_id: "R-" + as_of, lots, ...signoff, ...extra });
 /** Only the older records remain, as v0.64.0 left them. */
@@ -80,6 +81,7 @@ async function brokerFifo(tool: Env, day: string, from: string, to: string, extr
   await ok(tool.book({ file_path: file(from, to), capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv", ...extra }));
   register(tool);
 }
+afterEach(() => { vi.useRealTimers(); });
 beforeEach(() => { vi.mocked(resolveFileInput).mockImplementation(async input => ({ path: input })); });
 
 describe("one cost method within a financial year", () => {
@@ -224,6 +226,7 @@ describe("contradicting or incomplete evidence of the method", () => {
 
 describe("change of cost method at the start of a financial year", () => {
   it("needs the confirmation, saves it, continues without it and changes back only under the same rules", async () => {
+    vi.useFakeTimers({ now: Date.parse("2027-12-31"), toFake: ["Date"] });
     const tool = env();
     const old = await savedFifo(tool, "2025-03-10", "2025-01-01", "2025-12-31", "2024-12-31");
     load([trade("2026-01-12", "Sell"), trade("2026-01-20", "Sell")]);
@@ -656,7 +659,7 @@ describe("cost method per sale day, over all evidence", () => {
   });
 
   it.each([["FIFO", FIFO, "fifo"], ["weighted average", AVERAGE, "weighted_average"]])("saves the method of a USD sale kept in USD (%s)", async (_name, report, method) => {
-    const tool = env();
+    const tool = env([], "2025-12-31");
     await ok(tool.book(run("2026-03-10", report, {}, "2026-01-01", usdSale("2026-03-10"))));
     register(tool);
     expect(tool.store.read()).toContainEqual(expect.objectContaining({ kind: "sell_in", ref: "OR-2026-03-10", gains_method: method }));
@@ -678,7 +681,7 @@ describe("cost method per sale day, over all evidence", () => {
   };
 
   it("counts an interrupted USD sale against the owner's statement", async () => {
-    const tool = env();
+    const tool = env([], "2025-12-31");
     await interruptPool(tool, run("2026-03-10", FIFO, {}, "2026-01-01", usdSale("2026-03-10")));
     expect(tool.store.read()).toContainEqual(expect.objectContaining({ ref: "OR-2026-03-10", state: "intent" }));
     for (const older of [false, true]) {
@@ -1068,7 +1071,7 @@ describe("the saved method against the books, checked again before every write",
   it.each([
     ["the broker's cost", false], ["a calculated cost", true],
   ])("counts the registered replacement of a deleted draft with %s", async (_name, calculated) => {
-    const tool = env();
+    const tool = env([], "2025-12-31");
     load([trade("2026-01-12", "Sell")]);
     await ok(tool.book(calculated ? { file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("2", 10000)]) } : sale("2026-01-12", AVERAGE)));
     const draft = entries(tool)[0]!, id = draft.id!;
@@ -1081,7 +1084,7 @@ describe("the saved method against the books, checked again before every write",
   });
 
   it.each([["paid out in EUR", false], ["kept in USD", true]])("counts the registered replacement of a deleted FIFO draft, %s", async (_name, usd) => {
-    const tool = env();
+    const tool = env([], "2025-12-31");
     const args = sale("2026-01-12", FIFO);
     if (usd) load([["12/01/2026 10:00:00", "OR-2026-01-12", "AMD", isin, "Sell", "1", "USD", "125", "125", "0", "0", "125", "0"]], gains("2026-01-12"));
     await ok(tool.book(args));

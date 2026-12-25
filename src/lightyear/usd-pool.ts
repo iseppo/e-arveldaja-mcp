@@ -1,4 +1,5 @@
 import { compareOrder, eventOrder, statementDayOf, type PoolOrder } from "./pool-order.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { tmpdir } from "node:os";
@@ -64,8 +65,10 @@ export interface UsdPoolCheckpoint {
   rate_date: string;
   /** Opening checkpoints only: stored through a reviewed plan (owner approval). */
   approved?: true;
-  /** An opening that keeps the EUR value the earlier records gave this USD, instead of the ECB value of the day. */
-  basis?: "carried";
+  /** Opening checkpoints that start the bookings of the account (start-line.ts). Openings of versions up to 0.64 have none. */
+  start_line?: true;
+  /** An opening at the EUR value that the earlier records or the owner give this USD, instead of the ECB value of the day. */
+  basis?: "carried" | "owner";
   /** Canonical postings of the revaluation journal ([] for an opening or a journal-free checkpoint). */
   postings?: PoolPosting[];
   /** Approved effective date of the revaluation journal; readback, recovery and validation require it. */
@@ -345,6 +348,10 @@ export function createUsdPoolStore(): UsdPoolStore {
     label: "Lightyear USD pool records",
     maxEntries: 4000,
     keyOf: usdPoolRecordKey,
+    isHistory: (record, own) => {
+      const opening = poolRecordsFor(own, record.pool_key).opening;
+      return !!opening && record !== opening && compareOrder(orderOf(record), orderOf(opening)) <= 0;
+    },
     normalizeOwn: records => {
       const identity = getBundleRecordIdentity();
       if (identity.stableIdentity.startsWith("company:")) return rebindUsdPoolRecords(records, identity.stableIdentity);
@@ -354,6 +361,20 @@ export function createUsdPoolStore(): UsdPoolStore {
   });
   bundleStores.add(store);
   return store;
+}
+
+/**
+ * The store as the booking tools see it: records before the start line of their Lightyear account are history, and nothing that
+ * is wrong with them may stop a booking. Writes go to the store itself.
+ */
+export function sinceStart(store: UsdPoolStore): UsdPoolStore {
+  const current: UsdPoolStore = { ...store, read: () => {
+    const records = store.read(), starts = new Map<string, UsdPoolCheckpoint>(), of = ({ pool_key: key }: UsdPoolRecord) => JSON.stringify([key.connection_fingerprint, key.lightyear_account]);
+    for (const record of records?.filter(isStartLine) ?? []) if (record.as_of > (starts.get(of(record))?.as_of ?? "")) starts.set(of(record), record);
+    return starts.size ? records!.filter(record => { const start = starts.get(of(record)); return !start || record === start || compareOrder(orderOf(record), orderOf(start)) > 0; }) : records;
+  } };
+  if (bundleStores.has(store)) bundleStores.add(current);
+  return current;
 }
 
 /** Process-wide store (bundle-backed). */
@@ -391,12 +412,19 @@ export function statementPeriodFromFileName(name: string | undefined): { from: s
   return match ? { from: match[1]!, to: match[2]! } : null;
 }
 
+const heldLocks = new AsyncLocalStorage<ReadonlySet<string>>();
+/** Code that already holds the lock runs at once. */
+function locked<T>(digest: string, fn: () => Promise<T>): Promise<T> {
+  const held = heldLocks.getStore();
+  if (held?.has(digest)) return fn();
+  const lockDir = process.env.EARVELDAJA_LOCK_DIR ?? resolve(tmpdir(), "e-arveldaja-mcp-locks");
+  return withOwnedFileLock(resolve(lockDir, `${digest}.lock`), () => heldLocks.run(new Set([...held ?? [], digest]), fn), { timeoutMs: 30_000, pollMs: 25 });
+}
+
 /** Both import and booking must take this lock BEFORE any pool or bundle lock.
  * The identity is the company stamp (server + registry code) for verified keys. */
 export function withUsdHistoryLock<T>(identity: string, fn: () => Promise<T>): Promise<T> {
-  const lockDir = process.env.EARVELDAJA_LOCK_DIR ?? resolve(tmpdir(), "e-arveldaja-mcp-locks");
-  const digest = createHash("sha256").update(`usd-history\u0000${identity}`).digest("hex");
-  return withOwnedFileLock(resolve(lockDir, `${digest}.lock`), fn, { timeoutMs: 30_000, pollMs: 25 });
+  return locked(createHash("sha256").update(`usd-history\u0000${identity}`).digest("hex"), fn);
 }
 
 /**
@@ -405,12 +433,11 @@ export function withUsdHistoryLock<T>(identity: string, fn: () => Promise<T>): P
  * read, and recovery, frontier checks and snapshot comparison must see them.
  */
 export async function withUsdPoolLock<T>(key: PoolKey, store: UsdPoolStore, fn: () => Promise<T>): Promise<T> {
-  const lockDir = process.env.EARVELDAJA_LOCK_DIR ?? resolve(tmpdir(), "e-arveldaja-mcp-locks");
-  const digest = createHash("sha256").update(`usd-pool\u0000${poolKeyId(key)}`).digest("hex");
-  const run = () => withOwnedFileLock(resolve(lockDir, `${digest}.lock`), () => {
+  if (store.simulated) return fn();
+  const run = () => locked(createHash("sha256").update(`usd-pool\u0000${poolKeyId(key)}`).digest("hex"), () => {
     store.reset();
     return fn();
-  }, { timeoutMs: 30_000, pollMs: 25 });
+  });
   return bundleStores.has(store) ? withUsdHistoryLock(key.connection_fingerprint, run) : run();
 }
 
@@ -442,6 +469,10 @@ export interface PoolRecordsView {
   opening: UsdPoolCheckpoint | undefined;
 }
 
+/** An opening that the owner confirmed as the start of the bookings (start-line.ts). */
+export const isStartLine = (record: UsdPoolRecord): record is UsdPoolCheckpoint =>
+  record.record === "checkpoint" && record.kind === "opening" && record.approved === true && record.start_line === true;
+
 export function poolRecordsFor(records: readonly UsdPoolRecord[], key: PoolKey): PoolRecordsView {
   const own = records.filter(record => samePool(record.pool_key, key));
   const events = own.filter((r): r is UsdPoolEvent => r.record === "event");
@@ -451,8 +482,8 @@ export function poolRecordsFor(records: readonly UsdPoolRecord[], key: PoolKey):
     events: events.filter(e => e.state === "committed").sort((a, b) => compareOrder(orderOf(a), orderOf(b))),
     checkpoints,
     intents: events.filter(e => e.state === "intent"),
-    // A later opening supersedes an earlier one (re-opening past a statement barrier, M2).
-    opening: checkpoints.filter(c => c.kind === "opening").at(-1),
+    // A later start line supersedes an earlier one.
+    opening: checkpoints.filter(isStartLine).at(-1),
   };
 }
 
@@ -648,25 +679,6 @@ async function checkLoggedJournal(reader: JournalReader, expected: JournalExpect
 
 /** A new opening removes earlier events from future replay. Verify every
  * active monthly journal before allowing that boundary to move. */
-export async function checkMixedMonthsBeforeReopening(
-  api: ApiContext, view: PoolRecordsView, journals: readonly Journal[],
-): Promise<UsdPoolFailure | null> {
-  const reader = new JournalReader(api, journals);
-  const opening = view.opening && orderOf(view.opening);
-  try {
-    for (const event of view.events) {
-      if (!event.mixed_title || (opening && compareOrder(orderOf(event), opening) <= 0)) continue;
-      const expected = eventExpectation(event, event.journal_id, "registered");
-      if (await checkLoggedJournal(reader, expected) !== "ok") {
-        return { ok: false, code: "usd_pool_chain_broken", detail: event.document_number };
-      }
-    }
-    return null;
-  } catch {
-    return { ok: false, code: "usd_pool_validation_unavailable" };
-  }
-}
-
 async function checkCheckpointJournal(
   reader: JournalReader, key: PoolKey, record: UsdPoolCheckpoint, requireRegistered: boolean,
 ): Promise<UsdPoolFailure | null> {
@@ -1023,7 +1035,7 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
   }
   const reader = new JournalReader(api, liveJournals);
 
-  if ((opening.basis !== "carried" && !checkpointValueRecomputes(opening)) || !Array.isArray(opening.postings) || opening.postings.length !== 0) {
+  if ((opening.basis === undefined && !checkpointValueRecomputes(opening)) || !Array.isArray(opening.postings) || opening.postings.length !== 0) {
     return { ok: false, code: "usd_pool_chain_broken", detail: `opening:${opening.as_of}` };
   }
   const liveNumbers = new Set(liveJournals.filter(j => j.is_deleted !== true).map(j => j.document_number));

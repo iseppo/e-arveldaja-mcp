@@ -1,4 +1,3 @@
-import { LIGHTYEAR_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -6,12 +5,13 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { monthEnd } from "./monthly-buys.js";
-import { keyed, movementKey } from "./movement-key.js";
+import { keyed } from "./movement-key.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
 import { statementPool } from "./statement-events.js";
 import { extractTrades } from "./trade-extraction.js";
 import { withDealtRates } from "./dealt-rates.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { completeFrom, completeThroughOf, SETTLES_WITHIN } from "./settlement.js";
 import { CostBasisError } from "./cost-basis.js";
 import { getStatementRowCashDelta } from "./statement-cash.js";
 
@@ -19,8 +19,6 @@ const MAX_PAGES = 200;
 const PAGE_SIZE = 50;
 /** Before Lightyear took its first customers: a reading from here leaves nothing out at the beginning. */
 export const HISTORY_FROM = "2020-01-01";
-/** A USD movement for the comparison with the balance (pool-opening.ts). `usd_cents` is null when the amount cannot be read. */
-export interface UsdMove { day: string; name: string; usd_cents: number | null }
 const ACTIVITY_REF = /^LYA-[0-9a-f]{32}$/;
 
 // The host has access to the user's Lightyear connection. This server cannot
@@ -73,7 +71,6 @@ const cancelledOther = z.object({ fee: zeroMoney.optional(), taxAmount: z.never(
 const conversion = z.object({ taxAmount: z.never().optional(), fromAmount: money, toAmount: money, rate: z.number().positive(), fee: money, waivedFee: money.optional() });
 const income = z.object({ grossAmount: money, netAmount: money, taxAmount: money.optional(), fee: money.optional(),
   originalCurrency: z.string(), payoutCurrency: z.string(), isSavingsInstrument: z.boolean().optional(), conversion: z.never().optional() });
-const isSavingsIncome = (details: unknown) => z.object({ isSavingsInstrument: z.literal(true) }).safeParse(details).success;
 /** Orders executed together: the outer amount already covers them, so they are read one by one and must add up to it. */
 const grouped = z.object({ taxAmount: z.never().optional(), orders: z.array(z.object({ instrumentId: z.string(), state: z.string(), details: z.unknown() })).min(1) });
 const groupedPart = z.object({ side: z.enum(["BUY", "SELL"]), totalCostOrProceeds: money, fillTime: z.string() });
@@ -174,25 +171,13 @@ function readActivity(input: unknown) {
   const seen = new Map<string, number>();
   const instruments = new Map<string,string>();
   let ignored = 0, later = 0, before = 0, last = Infinity;
-  /** Month form: orders filled before the month but booked in it (not in this draft; see earlyOrders). */
-  const earlyOrders: Array<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string }> = [];
-  /** Month form: income dated before the month but booked in it (not in this month's income; see book_lightyear_distributions). */
-  const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number; ticker: string; isin: string }> = [];
-  /** Movements in another currency dated before the period: context for the USD pool, never booked from this period. */
-  const earlyRows: AccountStatementRow[] = [];
-  /** EUR movements before the period that are not in `rows`, as far as they can be read. Only compared with the books, never booked from here. */
-  const comparedRows: AccountStatementRow[] = [];
-  /** USD movements after the period: they belong to the balance that Lightyear shows now. */
-  const laterUsd: UsdMove[] = [];
-  /** Those of them that settled inside the period. */
-  const settledInside = new Set<string>(), settledKeys = new Set<string>();
   const readFrom = data.read_from ?? from;
   requireEvidence(isStrictDate(readFrom));
   if (readFrom > from) {
     throw new ActivityCheckError("activity_not_read_from", `The pages were read from ${readFrom}, but the period starts on ${from}. Read listActivity again with from ${from}.`);
   }
   for (const page of readPages(data, readFrom)) {
-    for (const i of page.items.flatMap(singleOrders)) { let compared = false; try {
+    for (const i of page.items.flatMap(singleOrders)) try {
       const booked = utc(i.bookedTime);
       if (booked < readFrom || booked > data.booked_through) {
         throw new ActivityCheckError("activity_outside_period", `The activity has an item booked on ${booked}, outside ${readFrom} to ${data.booked_through}. Pass the pages of one reading with exactly these dates.`);
@@ -214,37 +199,15 @@ function readActivity(input: unknown) {
       const effective = utc(filled);
       if (execution) requireEvidence(day <= effective && effective <= booked);
       const date = effective.split("-").reverse().join("/") + " " + filled.slice(11,19);
-      const early = effective < from && (i.type === "CONVERSION" || (!!i.amount && i.amount.currency !== "EUR"));
-      // A later part of a longer reading: what listActivity would not have listed for the period alone.
-      compared = effective < from && !early && (booked < from || data.month !== undefined);
-      if (booked >= from && (effective > to || (effective < from && data.month !== undefined))) {
-        later++;
-        if (effective > to && !i.type.startsWith("SAVINGS_")) {
-          const legs = i.type === "CONVERSION" ? conversion.safeParse(i.details) : undefined, given = legs ? legs.data && [legs.data.toAmount, { ...legs.data.fromAmount, amount: -legs.data.fromAmount.amount }] : i.amount && [i.amount];
-          const usd_cents = given ? moneyToSafeCents(given.reduce((sum, { amount, currency }) => sum + (currency === "USD" ? amount : 0), 0)) : null;
-          if (usd_cents !== 0) laterUsd.push({ day: effective, name: i.type.toLowerCase().replace(/[^a-z]+/g, " "), usd_cents });
-        }
-        if (effective < from && execution && i.amount) {
-          const amount = cents(i.amount, i.amount.currency);
-          const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
-          const type = execution.side === "BUY" ? "Buy" as const : "Sell" as const, ticker = security?.success ? security.data.symbol : "";
-          requireEvidence(amount !== 0);
-          earlyOrders.push({ reference: movementKey({ date, type, ccy: i.amount.currency, ticker, quantity: execution.filledQuantity }) ?? "", date: effective,
-            side: type, quantity: execution.filledQuantity, ticker });
-        } else if (effective < from && i.amount && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
-          const amount = cents(i.amount, i.amount.currency);
-          const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
-          const ticker = security?.success ? security.data.symbol : "";
-          const type = i.type === "REWARD" ? "Reward" as const : i.type === "DIVIDEND" ? "Dividend" as const : isSavingsIncome(i.details) ? "Distribution" as const : "Interest" as const;
-          earlyIncome.push({ reference: movementKey({ date, type, ccy: i.amount.currency, ticker, quantity: 0 }) ?? "",
-            date: effective, type: i.type, ccy: i.amount.currency, cents: amount, ticker, isin: security?.success ? security.data.isin : "" });
-        }
-        if (!early && !compared) continue;
+      // What is dated outside the period belongs to a period of its own (wholeReading shows it). A window also takes the EUR movements that settled in it.
+      if (effective > to || (effective < from && (data.month !== undefined || booked < from || i.type === "CONVERSION" || i.amount?.currency !== "EUR"))) {
+        if (booked >= from) later++;
+        continue;
       }
       // Window form: a fill before `from` that booked only after the previous
       // window was read is in scope; the duplicate checks decide whether it
       // is already booked.
-      if (effective < from && booked >= from && data.month === undefined) before++;
+      if (effective < from) before++;
       requireEvidence(i.amount);
       const ccy = i.amount.currency, amount = cents(i.amount,ccy);
       const security = i.instrumentId ? instrument.parse(page.instruments[i.instrumentId]) : undefined;
@@ -258,11 +221,9 @@ function readActivity(input: unknown) {
       seen.set(id, alike + 1);
       const add = (prefix: string, type: AccountStatementRow["type"], gross: number, net: number, fee: number,
         fields: Partial<AccountStatementRow> = {}) => {
-        const target = compared ? comparedRows : early ? earlyRows : rows;
         // One name per item, until its key replaces it below.
         const reference = `${prefix}-${digest(id).slice(0, 32)}-${alike}`;
-        if (early && booked >= from) settledInside.add(reference);
-        target.push({ row_index: target.length, date, type, reference, ticker: security?.symbol ?? "", isin: security?.isin ?? "",
+        rows.push({ row_index: rows.length, date, type, reference, ticker: security?.symbol ?? "", isin: security?.isin ?? "",
         quantity: 0, price_per_share: 0, gross_amount: gross/100, net_amount: net/100, ccy,
         fee: fee/100, tax_amount: 0, fx_rate: 0, ...fields });
       };
@@ -307,39 +268,28 @@ function readActivity(input: unknown) {
         add(deposit?"DT":"WL",deposit?"Deposit":"Withdrawal",amount,amount,0);
       }
     } catch (error) {
-      if (compared) continue;
       if (error instanceof ActivityCheckError) throw error;
       throw new ActivityCheckError("activity_item_unsupported", `The item ${/^[A-Z_]{1,40}$/.test(i.type) ? i.type : "of unknown type"} of ${/^[\dT:.Z-]{10,32}$/.test(i.time) ? i.time : "an unreadable time"} ` +
         "cannot be read as a finished movement (unsupported kind, still pending, or amounts that do not add up). Nothing is left out silently, so this activity is not used.");
-    } }
+    }
   }
-  for (const list of [rows, earlyRows, comparedRows]) {
-    const named = keyed(list);
-    named.forEach(row => { if (row.broker_reference !== undefined && settledInside.delete(row.broker_reference)) settledKeys.add(row.reference); });
-    list.splice(0, list.length, ...named);
-  }
-  // Before anything pairs or values: every use of the activity sees the same rates.
-  for (const list of [rows, earlyRows]) list.splice(0, list.length, ...withDealtRates(list).rows);
+  // Before anything pairs or values: every use of the activity sees the same names and rates.
+  rows.splice(0, rows.length, ...withDealtRates(keyed(rows)).rows);
   const trades = extractTrades(rows).trades.filter(t=>!t.cash_equivalent);
   const exchanged = statementPool(rows).events.some(e => e.role === "conversion_in" || e.role === "conversion_out");
   const isOrderRow = (r: AccountStatementRow) => r.type === "Buy" || r.type === "Sell";
   const isFund = (r: AccountStatementRow) => isOrderRow(r) && KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker);
   const once = (list: AccountStatementRow[]) => list.filter((r, i) => list.findIndex(o => o.reference === r.reference) === i);
-  /** Dated before the period, settled in it and not shown to be booked with something else. They need a period of their own. */
-  const earlyForeign = earlyRows.filter(r => settledKeys.has(r.reference) && !isFund(r) &&
-    (r.type === "Conversion" || data.month === undefined));
-  // USD is booked in the order of its time. A movement of an earlier day may not have settled yet.
-  const settled = addUtcDays(data.booked_through, -LIGHTYEAR_SETTLEMENT_WINDOW_DAYS);
-  const held = new Set(rows.filter(r => (r.ccy !== "EUR" || r.type === "Conversion") && !isFund(r) &&
-    parseLightyearDate(r.date) > settled).map(r => r.reference));
+  const settled = completeThroughOf(data.booked_through);
+  const held = new Set(rows.filter(r => !isFund(r) && r.type !== "Deposit" && r.type !== "Withdrawal" && parseLightyearDate(r.date) > settled).map(r => r.reference));
   // Held rows last, so that the bookable part keeps its row numbers.
   const kept = rows.filter(r => !held.has(r.reference));
   const all = renumbered([...kept, ...rows.filter(r => held.has(r.reference))]);
   const perTradeRows = all.slice(0, kept.length);
   const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
-    reason: `USD is booked in the order of its time, and an earlier movement can take up to ${LIGHTYEAR_SETTLEMENT_WINDOW_DAYS} days to appear. Book it from ${addUtcDays(parseLightyearDate(r.date), LIGHTYEAR_SETTLEMENT_WINDOW_DAYS)} on, with a period that includes its day.` }));
-  const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || exchanged) && !held.size;
-  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, laterUsd, settledInside: settledKeys as ReadonlySet<string>, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+    reason: `An earlier movement can take up to ${SETTLES_WITHIN} days to appear. Book it from ${completeFrom(parseLightyearDate(r.date))} on, with a period that includes its day.` }));
+  const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || exchanged) && to <= settled;
+  return { rows: all, perTradeRows, perTradeHeld, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),
@@ -350,7 +300,7 @@ function readActivity(input: unknown) {
           (before ? ` ${before} item(s) filled before the window booked inside it; they are checked against existing entries like the others.` : "")
           : eligible ? "For the monthly trade draft verify opening holdings and each FX link."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
-          : held.size ? `${perTradeHeld.length} movement(s) in a foreign currency are from the last ${LIGHTYEAR_SETTLEMENT_WINDOW_DAYS} days, and an earlier one may still appear. Book this month from ${perTradeHeld.map(r => addUtcDays(parseLightyearDate(r.date), LIGHTYEAR_SETTLEMENT_WINDOW_DAYS)).sort().at(-1)} on.`
+          : to > settled ? `A movement can take up to ${SETTLES_WITHIN} days to appear. Book this month from ${completeFrom(to)} on.`
           : "No securities trades and no separate conversions for a monthly draft.",
         ...(rows.some(r => ["Interest", "Dividend", "Distribution", "Reward"].includes(r.type))
           ? ["Book income separately with book_lightyear_distributions, before the trades."] : []),
@@ -474,6 +424,17 @@ export async function openActivity(raw: unknown, scope: string, readFile: (path:
   if (activity) return { ...loaded, activity };
   const failure = activityFailure(loaded.input);
   return failure ? { failure } : fail("activity_unreadable", "The activity cannot be read.");
+}
+
+/** Every movement that was read from a day on, also before and after the period. Throws the reason when one cannot be read. */
+export function wholeReading(activity: LightyearActivity, input: ActivityInput, from: string): AccountStatementRow[] {
+  const first = from > activity.readFrom ? from : activity.readFrom, last = addUtcDays(input.booked_through, -1);
+  if (first > last) return [];
+  try {
+    return renumbered(readActivity({ ...input, month: undefined, from: first, through: last }).rows.filter(row => parseLightyearDate(row.date) >= first));
+  } catch (error) {
+    throw error instanceof ActivityCheckError ? new CostBasisError(error.message) : error;
+  }
 }
 
 /** The whole history through a day, for opening holdings and comparisons. Throws the reason when it cannot be complete. */

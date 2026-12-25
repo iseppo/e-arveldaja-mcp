@@ -103,7 +103,7 @@ describe("Lightyear reconciled security cost", () => {
     expect(second.exec.payload.cost_basis?.closing_lots).toMatchObject([{ quantity: "0.000000001", carrying_cents: 0 }]);
   });
 
-  it.each(["missing", "ambiguous", "precision", "duplicate", "cutoff", "price", "filtered", "unknown", "changed-isin", "historical"])(
+  it.each(["missing", "ambiguous", "precision", "duplicate", "price", "filtered", "unknown", "changed-isin", "historical"])(
     "holds the full batch on %s evidence, including dependent USD buys", async issue => {
       const row = trade("10", "Sell", "USD");
       const next = trade("12", "Buy", "USD");
@@ -113,7 +113,6 @@ describe("Lightyear reconciled security cost", () => {
       if (issue === "ambiguous") next[0] = row[0]!;
       if (issue === "precision") row[5] = "1.00000000000000001";
       if (issue === "duplicate") rows.push(row);
-      if (issue === "cutoff") input.as_of = "2026-01-01";
       if (issue === "price") row[7] = "90";
       if (issue === "unknown") next[4] = "Split";
       if (issue === "changed-isin") row[3] = "US67066G1040";

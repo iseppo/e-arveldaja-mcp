@@ -18,7 +18,6 @@ export function tradesFingerprint(projection: TradesProjection, normalizedArgs: 
     ...(projection.methodChange ? { method_change: projection.methodChange } : {}),
     ...(projection.costMethod ? { cost_method: projection.costMethod as unknown as PlanRecord } : {}),
     accounts: projection.accounts,
-    ...(projection.poolOpening ? { usd_pool_opening: projection.poolOpening as unknown as PlanRecord } : {}),
     commands: projection.commands.map((command, index) => ({
       id: lightyearTradeCommandId(index),
       reference: command.reference,

@@ -144,16 +144,6 @@ describe("host supplied Lightyear activity", () => {
     expect(String(result.payload.error)).toContain("readable from 2026-02-28, bookable from 2026-03-01");
   });
 
-  it("does not draft a purchase from kept USD while the pool has no opening",async () => {
-    const mcp_activity = activity([fill("USD")],"USD");
-    const parser = setupPoolTool<{mcp_activity:NonNullable<ReturnType<typeof parseActivity>>["evidence"]}>("parse_lightyear_statement",{file_path:undefined});
-    const result = await parser.run({mcp_activity});
-    expect(result.payload.mcp_activity).toMatchObject({trade_count:1,eligible_for_mixed_draft:true});
-    const refused = await trades([]).run({mcp_activity});
-    expect(refused.payload.plan_handle).toBeUndefined();
-    expect(JSON.stringify(refused.payload)).toContain("The owner confirms the USD held at Lightyear");
-  });
-
   it("rejects missing pages, inconsistent money, unsupported movements, repeats and file mixing", async () => {
     const tool = trades();
     const broken = activity();

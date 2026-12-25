@@ -14,8 +14,7 @@ import { compareOrder, eventOrder, type PoolOrder } from "./pool-order.js";
 import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency, type FxReviewCode } from "./fx.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
-import type { UsdPoolOpeningDecision } from "./pool-opening.js";
-import { conversionEvidenceDigest, eventJournalGuidance, type ConversionEvidence, type PoolKey, type UsdPoolRecord } from "./usd-pool.js";
+import { conversionEvidenceDigest, eventJournalGuidance, type ConversionEvidence, type PoolKey } from "./usd-pool.js";
 import type { PoolConversion } from "./trade-valuation.js";
 import { isStrictDate } from "../strict-date.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -359,13 +358,9 @@ export interface TradesProjection {
   newEntries: number;
   /** FX warnings dropped because the row is already booked or its ticker skipped. */
   suppressedWarnings?: LightyearSuppressedWarnings;
-  /** Rows waiting for the USD pool opening, aggregated into one owner decision. */
-  usdPoolOpening?: UsdPoolOpeningDecision;
   /** Questions about entries made by hand, and the answers that this plan saves. */
   ownEntries?: OwnEntryQuestion[];
   ownAnswers?: OwnEntryAnswer[];
-  /** The start of the USD pool that this plan stores before its first booking. */
-  poolOpening?: UsdPoolRecord[];
   /** The recorded booking frequency of the touched months (tool payload only). */
   bookingFrequency?: Record<string, unknown>;
   /** Lightyear MCP rows held from per-trade booking (tool payload only). */

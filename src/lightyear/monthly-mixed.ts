@@ -119,8 +119,8 @@ export function groupMonthlyMixed(
     if (path !== undefined || mcp.from !== month + "-01" || mcp.to !== date || !/^[a-f0-9]{64}$/.test(mcp.account_digest)) {
       return "Fetch the complete calendar month for the selected Lightyear account.";
     }
-  } else if (match?.[1]?.toUpperCase() !== account || match[2] !== month + "-01" || match[3] !== date) {
-    return "Provide the matching original account statement for exactly one full calendar month.";
+  } else if (match?.[1]?.toUpperCase() !== account || match[2]! > month + "-01" || match[3]! < date) {
+    return "Provide the matching original account statement that covers the whole calendar month.";
   }
   if (!projection.commands.length || projection.duplicates.length || projection.planned.some(r => r.kind !== "command")) return unsafe;
   const { trades } = extractTrades(rows);
@@ -129,7 +129,7 @@ export function groupMonthlyMixed(
   const conversions = new Map<string, AccountStatementRow[]>();
   const separate_csv_records: number[] = [];
   for (const row of rows) {
-    const number = row.row_index + (mcp ? 1 : 2);
+    const number = (row.file_row ?? row.row_index) + (mcp ? 1 : 2);
     if (lightyearTimestampSeconds(row.date) === null || parseLightyearDate(row.date).slice(0, 7) !== month) return unsafe;
     if (row.type === "Buy" || row.type === "Sell") {
       if (KNOWN_CASH_EQUIVALENT_TICKERS.has(row.ticker)) separate_csv_records.push(number);

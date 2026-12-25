@@ -22,7 +22,7 @@ import type { Journal } from "../types/api.js";
 import type { EcbFetch } from "../fx/ecb-rates.js";
 import { ecbResponse } from "../__fixtures__/lightyear-pool-harness.js";
 import { createUsdPoolStore, insertPoolEvent, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
-import type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-investments.js";
+import { loadPendingDuplicateJournals, type LightyearDistributionsPayload, type LightyearTradesPayload } from "./lightyear-investments.js";
 import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
 import { pendingJournals, journalReservations } from "../lightyear/journal-reservations.js";
@@ -179,14 +179,15 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
           if (rows.some(row => row.record === "event" && row.state === "committed")) throw new Error("disk full");
           save(rows);
         };
-        const interrupted = await env.run({ ...method, dry_run: true });
-        expect(interrupted.payload.plan_handle).toBeUndefined();
+        const interrupted = await env.book(method);
+        expect(interrupted.exec.payload.error).toBeDefined();
         expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
         expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
         env.store.upsert = save;
       }
       for (let attempt = 0; attempt < 2; attempt++) {
-        const retry = await env.run({ ...method, dry_run: true });
+        // Only an executed run saves what it recovers.
+        const { dry: retry } = await env.book(method);
         if (mode === "verified" || mode === "pool already committed" || mode === "commit interrupted") {
           expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
           expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
@@ -240,7 +241,10 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       }
       if (mode === "changed statement") statementRows[0]![5] = "2";
       if (mode === "duplicate statement row") statementRows.push([...statementRows[0]!]);
-      await env.run({ ...method, dry_run: true });
+      const before = structuredClone(env.store.records);
+      const { payload } = await env.run({ ...method, dry_run: true });
+      expect(env.store.records).toEqual(before);
+      await env.run({ ...method, dry_run: false, plan_handle: payload.plan_handle });
       expect(tradeHistory.read()).toMatchObject([{ journal_id: valid || bound ? 9001 : null }]);
       expect(poolEvents(env)).toMatchObject([{ state: valid ? "committed" : "intent" }]);
     });
@@ -271,7 +275,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(poolEvents(env)[0]!.journal_id).not.toBe(9002);
     env.ledger.clear();
     env.ledger.set(9001, original);
-    await env.run({ ...method, dry_run: true });
+    await env.book(method);
     expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
   });
 
@@ -284,10 +288,10 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
   });
 
-  const usdSale = () => {
+  const usdSale = (options: Parameters<typeof tradesTool>[0] = {}) => {
     const ts = "16/03/2026 14:16:27";
     load([sell(ts, "OR-TESTQ3S1", "636.70", "0.64")], [gain(ts, "610.30", "555.00")]);
-    return tradesTool({ pool: [poolOpening(0, 0, "1.1478", "2026-02-28")], fetch: rateFetch("1.1478") });
+    return tradesTool({ pool: [poolOpening(0, 0, "1.1478", "2026-02-28")], fetch: rateFetch("1.1478"), ...options });
   };
 
   it.each(["changed", "unreadable"])("rechecks an ordinary trade when history becomes %s during the locked journal lookup", async mode => {
@@ -409,15 +413,15 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
   });
 
   it("uses an insert-only precondition under the bundle lock before journal creation", async () => {
-    const env = usdSale();
+    const store = memoryUsdPoolStore([poolOpening(0, 0, "1.1478", "2026-02-28")]);
     const upsertIf = vi.fn((_records: UsdPoolRecord[], check: (own: readonly UsdPoolRecord[]) => boolean) => {
       // Another writer's committed row is visible only to the locked bundle read.
       const event = _records[0] as UsdPoolEvent;
       const previous: UsdPoolEvent = { ...event, state: "committed", journal_id: 7001 };
-      env.store.upsert([previous]);
-      return check(env.store.records);
+      store.upsert([previous]);
+      return check(store.records);
     });
-    Object.assign(env.store, { upsertIf });
+    const env = usdSale({ store: Object.assign(store, { upsertIf }) });
     const { exec } = await env.book(withGains);
     expect(upsertIf).toHaveBeenCalledOnce();
     expect(env.create).not.toHaveBeenCalled();
@@ -808,6 +812,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     dist.api.journals.get.mockImplementation(get);
     const recovered = await dist.run({ dry_run: true });
     expect(recovered.payload.pending_duplicate_journal_ids).toEqual([9001]);
+    await dist.run({ dry_run: false, plan_handle: recovered.payload.plan_handle });
     expect(dist.store.records.find(row => row.record === "event")).toMatchObject({ state: "committed", journal_id: 9001 });
     expect(dist.create).toHaveBeenCalledOnce();
   });
@@ -878,21 +883,22 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(env.created.map(entry => entry.document_number)).toEqual(["LY:OR-TESTORDA", "LY:OR-TESTORDB"]);
   });
 
-  it("T-FC3: with no pool key (account not in the file name) a pool sell is a review and nothing is written", async () => {
+  it("T-FC3: a file name without account and period belongs to the only start line, but proves no period, so a pool sell is a review", async () => {
     load([S, B], [S_GAIN]);
     const env = fcTool();
     const { dry, exec } = await env.book({ ...withGains, file_path: "/tmp/statement.csv" });
-    expect(reviewCode(dry.payload, "OR-TESTFCS")).toBe("usd_pool_account_unknown");
-    expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_account_unknown");
+    expect(reviewCode(dry.payload, "OR-TESTFCS")).toBe("usd_pool_statement_gap");
+    expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_statement_gap");
     expect(exec.payload.created ?? 0).toBe(0);
     expect(env.create).not.toHaveBeenCalled();
     expect(env.store.records).toEqual([OPENING]);
   });
 
-  it("a sell dated on or before the opening is usd_pool_before_opening", async () => {
+  it("a sell dated on or before the start line is left alone", async () => {
     load([S, B], [S_GAIN]);
     const dry = await fcTool({ pool: [poolOpening(10000, 9000, "1.1111111111", "2026-04-10")] }).run({ ...withGains, dry_run: true });
-    expect(reviewCode(dry.payload, "OR-TESTFCS")).toBe("usd_pool_before_opening");
+    expect(reviewCode(dry.payload, "OR-TESTFCS")).toBeUndefined();
+    expect(JSON.stringify(dry.payload.warnings)).toContain("1 movement(s) up to the start line (2026-04-10) are left alone.");
     // Its USD is in the opening of that day, so it keeps nothing waiting: 100 USD are too few for 150.
     expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_insufficient");
   });
@@ -1125,11 +1131,12 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     if (mode === "unchanged") {
       expect(preview.payload.plan_handle).toBeDefined();
       expect(preview.payload.duplicates_skipped).toBe(1);
+      expect(readReservation()).toEqual([700]);
+      await restarted.run({ ...withGains, dry_run: false, plan_handle: preview.payload.plan_handle });
       expect(readReservation()).toEqual([]);
     } else {
-      expect(preview.payload.plan_handle).toBeUndefined();
-      expect(preview.payload).toMatchObject({ category: "lightyear_journal_unresolved" });
-      if (mode === "renamed") expect(preview.payload.blocked_journal_ids).toEqual([700]);
+      if (mode === "renamed") expect(preview.payload).toMatchObject({ new_entries: 0, results: [{ status: "duplicate", journal_id: 700 }] });
+      else expect(preview.payload).toMatchObject({ category: "lightyear_journal_unresolved" });
       await env.run({ ...withGains, dry_run: false, plan_handle: stale.payload.plan_handle });
       expect(env.create).toHaveBeenCalledOnce();
     }
@@ -1315,7 +1322,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     const retry = await env.book(withGains);
     expect(env.create).toHaveBeenCalledOnce();
     expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
-    expect(retry.dry.payload.warnings?.join(" ")).toContain("Journal 9001");
+    expect(retry.dry.payload.needs_decision).toMatchObject([{ journal_id: 9001 }]);
   });
 
   it.each(["empty", "currency conflict", "read error"])("pins the first listed candidate when recovery lists disagree (%s)", async mode => {
@@ -1325,13 +1332,15 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     await env.book(withGains);
     poolEvents(env)[0]!.journal_id = null;
     const original = env.ledger.get(9001)!;
+    let listed = original;
     if (mode === "currency conflict") {
       delete original.cl_currencies_id;
-      env.api.journals.listAll.mockResolvedValueOnce([{ ...original, cl_currencies_id: "USD" }]).mockResolvedValueOnce([original]);
-    } else if (mode === "read error") {
-      env.api.journals.listAll.mockResolvedValueOnce([original]).mockRejectedValueOnce(new Error("list failed"));
-    } else env.api.journals.listAll.mockResolvedValueOnce([original]).mockResolvedValueOnce([]);
-    await env.run({ ...withGains, dry_run: true });
+      listed = { ...original, cl_currencies_id: "USD" } as Journal;
+      env.api.journals.listAll.mockResolvedValueOnce([original]);
+    } else if (mode === "read error") env.api.journals.listAll.mockRejectedValueOnce(new Error("list failed"));
+    else env.api.journals.listAll.mockResolvedValueOnce([]);
+    // What an execution does before it books anything.
+    await loadPendingDuplicateJournals(env.api, [listed], [{ reference: "OR-TESTFCS", date: "2026-04-10" }], env.store, { key: OPENING.pool_key });
     expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
     env.ledger.set(9002, { ...original, id: 9002 });
     original.document_number = "renamed";
@@ -1353,6 +1362,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     const retry = await env.run({ ...withGains, dry_run: true });
     expect(retry.payload.pending_duplicate_journal_ids).toEqual([9001]);
     expect(retry.payload.next_actions).toBeUndefined();
+    await env.run({ ...withGains, dry_run: false, plan_handle: retry.payload.plan_handle });
     expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
     expect(env.create).toHaveBeenCalledOnce();
   });

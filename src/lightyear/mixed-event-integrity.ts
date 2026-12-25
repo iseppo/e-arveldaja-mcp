@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { lightyearTimestampSeconds } from "./csv.js";
 import { mixedTitle } from "./monthly-mixed.js";
 import type { TradeHistoryRow } from "./trade-history.js";
-import type { UsdPoolEvent, UsdPoolRecord } from "./usd-pool.js";
+import { isStartLine, type UsdPoolEvent, type UsdPoolRecord } from "./usd-pool.js";
 
 /** Match both ways. A month-end journal proves aggregate postings only.
  * The title commits to each original time, source and individual delta. */
@@ -18,9 +18,11 @@ export function mixedEventsMatch(records: readonly UsdPoolRecord[], history: rea
     if (events.has(e.ref)) return false;
     events.set(e.ref, e);
   }
+  // The records begin at the start line of the account, and months before it are history.
+  const start = new Map(records.filter(isStartLine).map(record => [record.pool_key.lightyear_account, record.as_of]));
   for (const h of history) {
     const summary = h.mixed_summary;
-    if (!summary) continue;
+    if (!summary || h.date <= (start.get(summary.lightyear_account) ?? "")) continue;
     const title = mixedTitle(summary);
     for (const row of summary.rows) {
       if (!row.pool) continue;

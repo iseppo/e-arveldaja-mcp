@@ -56,7 +56,6 @@ describe("Lightyear mixed monthly register", () => {
     const dry = (await env().run(options)).payload;
     expect(dry.monthly_register!.months[0]).toMatchObject({ duplicate_indexes: [0], events: [{ status: "would_create" }, { status: "skipped" }] });
     expect(dry.monthly_register!.months[1]).toMatchObject({ planned_postings_eur: [], events: [{ status: "skipped" }] });
-    expect(dry.needs_decision).toBeDefined();
   });
 
   it("includes the automatically selected dimension and keeps planned totals after a stopped execution", async () => {

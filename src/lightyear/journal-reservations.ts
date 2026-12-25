@@ -39,18 +39,17 @@ export function pendingJournals(refs: ReadonlySet<string>): JournalReservation[]
   return rows.filter(row => refs.has(row.reference));
 }
 
-/** Only resolve an earlier ambiguity during a fresh preview that already
- * skipped the reference. Never turn a recovered marker into a new command. */
+/** Only resolve an earlier ambiguity while a plan already
+ * skips the reference. Never turn a recovered marker into a new command. */
 export async function checkJournalReservations(
   api: ApiContext,
   projection: { commands: readonly { reference: string }[]; duplicates: readonly LightyearRefLookup[] },
-  preview: boolean,
 ): Promise<JournalReservation[]> {
   const creating = new Set(projection.commands.map(c => c.reference));
   const refs = new Set([...creating, ...projection.duplicates.map(d => d.reference)]);
   if (!refs.size) return [];
   const held = pendingJournals(refs);
-  if (!preview || !held.some(row => row.journal_id !== null && !creating.has(row.reference))) return held;
+  if (!held.some(row => row.journal_id !== null && !creating.has(row.reference))) return held;
   return withUsdHistoryLock(poolConnectionIdentity(api.journals.connectionFingerprint), async () => {
     const current = pendingJournals(refs);
     const resolved = new Set<string>();

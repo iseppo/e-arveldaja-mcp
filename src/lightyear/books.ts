@@ -8,6 +8,7 @@ import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { distributionTitle } from "./distribution-projection.js";
 import { normalizedCurrency } from "./fx.js";
+import { monthEnd } from "./monthly-buys.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
 import { entryDigest, firstQuestions, isNear, ownEntryMessage, ownEntryOf, ownEntryQuestion, type GivenAnswer, type Movement, type OwnEntry, type OwnEntryAnswer, type OwnEntryQuestion } from "./own-entries.js";
 import { extractTrades, tradeCashEur, tradeReservedConversionRefs } from "./trade-extraction.js";
@@ -232,6 +233,9 @@ export function booksOf(params: {
   };
 }
 const nextDay = (day: string) => new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
+
+/** A monthly journal that names its movements and is not closed at the end of `day`. */
+export const monthOf = (journals: readonly Journal[], day: string) => journals.find(journal => !journal.is_deleted && MONTH.exec(numberOf(journal))?.[3] && MONTH.exec(numberOf(journal))![2] === day.slice(0, 7) && day < monthEnd(day.slice(0, 7)))?.id;
 
 /** Signed EUR cents that the journal moves on the broker account. Undefined when it is not in EUR. */
 export function brokerCents(journal: Journal, scope: Pick<BookScope, "broker_account" | "broker_dimension_id">): number | undefined {

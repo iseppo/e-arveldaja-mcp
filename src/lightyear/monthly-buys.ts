@@ -60,8 +60,8 @@ export function monthlySummary(
   }
   const filename = path?.split(/[\\/]/).pop() ?? "";
   const parts = /^AccountStatement-LY-([A-Z0-9]{3,32})-(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})(?:_[a-z]{2})?\.csv$/i.exec(filename);
-  if (!account || parts?.[1]?.toUpperCase() !== account || parts[2] !== month + "-01" || parts[3] !== monthEnd(month)) {
-    return "Provide lightyear_account and the matching original AccountStatement-LY file for exactly the requested full month.";
+  if (!account || parts?.[1]?.toUpperCase() !== account || parts[2]! > month + "-01" || parts[3]! < monthEnd(month)) {
+    return "Provide lightyear_account and the matching original AccountStatement-LY file that covers the whole requested month.";
   }
   const buys: MonthlyBuy[] = [];
   const refs = new Set<string>();

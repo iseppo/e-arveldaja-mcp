@@ -57,7 +57,7 @@ export function poolOpening(usd: number, eur: number, rate: string, asOf = "2025
   return {
     record: "checkpoint", pool_key: key, kind: "opening", as_of: asOf, ts: endOfDaySeconds(asOf),
     usd_cents: usd, eur_cents: eur, fx_cents: 0, journal_id: null, document_number: null,
-    rate, rate_date: asOf, approved: true, postings: [], recorded_at: "t",
+    rate, rate_date: asOf, start_line: true, approved: true, postings: [], recorded_at: "t",
   };
 }
 

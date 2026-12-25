@@ -211,7 +211,7 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
     broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id ?? null, currency: "USD",
   };
   const openingRecord: UsdPoolCheckpoint = {
-    record: "checkpoint", pool_key: key, kind: "opening", as_of: opening.as_of, ts: endOfDaySeconds(opening.as_of),
+    record: "checkpoint", pool_key: key, kind: "opening", start_line: true, as_of: opening.as_of, ts: endOfDaySeconds(opening.as_of),
     usd_cents: opening.usd_cents, eur_cents: opening.eur_cents, fx_cents: 0, journal_id: null, document_number: null,
     rate: opening.rate, rate_date: opening.as_of, approved: true, postings: [], recorded_at: "rebuild",
   };
@@ -263,7 +263,7 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
   // 1. Distributions (retained USD at the ECB rate), as book_lightyear_distributions fx_source "ecb".
   const extracted = await extractLightyearDistributions(rows, "ecb", params.ecb, params.frozen);
   const { projection: distributions } = await planLightyearDistributions({
-    api, store, poolKey: key, rows, distributions: extracted.distributions, warnings: extracted.warnings, inLock: true, chart: [],
+    api, store, poolKey: key, rows, distributions: extracted.distributions, warnings: extracted.warnings, chart: [],
     accounts: {
       broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id, income_account: accounts.income_account,
       interest_account: accounts.interest_account, fund_distribution_account: accounts.fund_distribution_account,
@@ -279,7 +279,7 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
   // 2. Trades and conversions, as book_lightyear_trades with the default skip list.
   const skipSet = KNOWN_CASH_EQUIVALENT_TICKERS;
   const { projection: trades } = await planLightyearTrades({
-    api, store, rows, gainsRows: params.gainsRows, cost_basis: params.cost_basis, reporting_method: params.reporting_method, skipSet, poolKey: key, period: params.period, ecb: params.ecb, frozen: params.frozen, inLock: true,
+    api, store, rows, gainsRows: params.gainsRows, cost_basis: params.cost_basis, reporting_method: params.reporting_method, skipSet, poolKey: key, period: params.period, ecb: params.ecb, frozen: params.frozen,
     accounts: {
       investment_account: accounts.investment_account, investment_dimension_id: accounts.investment_dimension_id,
       broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id,

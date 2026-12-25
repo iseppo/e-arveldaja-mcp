@@ -50,7 +50,7 @@ function opening(usd: number, eur: number, asOf = "2025-12-31"): UsdPoolCheckpoi
     }
   }
   return {
-    record: "checkpoint", pool_key: POOL_KEY, kind: "opening", as_of: asOf, ts: endOfDaySeconds(asOf),
+    record: "checkpoint", pool_key: POOL_KEY, kind: "opening", start_line: true, as_of: asOf, ts: endOfDaySeconds(asOf),
     usd_cents: usd, eur_cents: eur, fx_cents: 0, journal_id: null, document_number: null,
     rate, rate_date: asOf, approved: true, postings: [], recorded_at: "t",
   };
@@ -251,13 +251,12 @@ describe("book_lightyear_trades — USD→EUR conversions relieve the pool (plan
     expect(env.create).not.toHaveBeenCalled();
   });
 
-  it("a hand-booked LY:CN journal with no pool record: the pool starts again after its day", async () => {
+  it("a hand-booked LY:CN journal with no pool record stops what is valued after it", async () => {
     load([...convOut("12/04/2026 20:35:07", "CN-TESTQ4HB", "100.00", "0", "85.00"), buy("20/04/2026 10:00:00", "OR-TESTQ4HBB", "10.00")]);
     const handBooked: Journal = { id: 801, document_number: "LY:CN-TESTQ4HB", effective_date: "2026-04-12", registered: true, is_deleted: false, postings: [] };
     const dry = await tradesTool({ pool: [opening(20000, 17000)], journals: [handBooked] }).run({ dry_run: true });
     expect(resultFor(dry.payload, "CN-TESTQ4HB")).toBeUndefined();
-    expect(reviewCode(dry.payload, "OR-TESTQ4HBB")).toBe("usd_pool_checkpoint_missing");
-    expect(dry.payload.needs_decision![0]).toMatchObject({ as_of: "2026-04-12" });
+    expect(reviewCode(dry.payload, "OR-TESTQ4HBB")).toBe("usd_pool_prerequisite_failed");
   });
 
   it("a journal edited to 30.00 / 30.00 (same broker net) is seen at readback: partial_execution", async () => {

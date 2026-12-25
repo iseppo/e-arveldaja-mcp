@@ -22,4 +22,12 @@ vi.mock("../lightyear/movement-key.js", async importOriginal => {
     keyDay: (key: string) => real.isMovementKey(key) ? real.keyDay(key) : movementNames.days.get(key) ?? "",
   };
 });
+/** For them every movement is also after the start line, unless the pool records of the test hold one. */
+vi.mock("../lightyear/start-line.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../lightyear/start-line.js")>();
+  return {
+    ...real,
+    startLineOf: (...args: Parameters<typeof real.startLineOf>) => real.startLineOf(...args) ?? (movementNames.real ? undefined : { as_of: "1999-12-31", pool_key: {} }),
+  };
+});
 beforeEach(() => { movementNames.days.clear(); });

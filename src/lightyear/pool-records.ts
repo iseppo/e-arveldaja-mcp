@@ -109,17 +109,15 @@ export async function recoverPoolRecords(
   });
 }
 
-/** Recover pending intents (under the pool lock unless the caller holds it) and re-read the store. */
+/** Recover pending intents and re-read the store. */
 export async function loadPoolRecords(
   api: ApiContext,
   store: UsdPoolStore,
   key: PoolKey,
-  inLock: boolean,
   statement?: readonly PoolStatementRow[],
 ): Promise<{ ok: true; records: ReturnType<UsdPoolStore["read"]> & object } | UsdPoolFailure> {
   if (store.read() === null) return { ok: false, code: "usd_pool_unavailable" };
-  const recover = () => recoverPoolRecords(api, store, key, undefined, statement);
-  const recovered = inLock ? await recover() : await withUsdPoolLock(key, store, recover);
+  const recovered = await withUsdPoolLock(key, store, () => recoverPoolRecords(api, store, key, undefined, statement));
   if (!recovered.ok) return recovered;
   const records = store.read();
   if (records === null) return { ok: false, code: "usd_pool_unavailable" };

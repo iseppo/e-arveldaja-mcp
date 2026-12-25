@@ -336,12 +336,12 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it("review wpc 4: after an approved opening a NEW pre-opening distribution is held usd_pool_before_opening; a booked one stays a duplicate", async () => {
+  it("review wpc 4: income dated up to the start line is left alone, booked or not", async () => {
     // Books and pool aligned at €95 (opening 100 USD / €95 on 2026-09-30). A new Sep 20 journal adding €80 would make
     // books €175 against a pool of €95, so it is refused; the Sep 18 one already booked keeps reporting as a duplicate.
     const key = { connection_fingerprint: "lightyear-ecb-test-connection", lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null, currency: "USD" as const };
     const store = memoryUsdPoolStore([{
-      record: "checkpoint", pool_key: key, kind: "opening", as_of: "2026-09-30", ts: endOfDaySeconds("2026-09-30"),
+      record: "checkpoint", pool_key: key, kind: "opening", start_line: true, as_of: "2026-09-30", ts: endOfDaySeconds("2026-09-30"),
       usd_cents: 10000, eur_cents: 9500, fx_cents: 0, journal_id: null, document_number: null,
       rate: "1.0526315789", rate_date: "2026-09-30", approved: true, postings: [], recorded_at: "t",
     }]);
@@ -353,9 +353,7 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
       postings: [{ accounts_id: 1120, type: "D", amount: 8 }, { accounts_id: 8330, type: "C", amount: 8 }] } as unknown as Journal;
     const env = setup({ store, journals: [booked], fetch: rateFetch([["2026-09-17", "1.25"], ["2026-09-18", "1.25"], ["2026-09-21", "1.25"]]) });
     const dry = await env.run({ fx_source: "ecb", dry_run: true });
-    expect(dry.payload.duplicates_skipped).toBe(1);
-    const held = dry.payload.results.find(row => String(row.reference).includes("DD-TESTPRE001"));
-    expect(held).toMatchObject({ status: "manual_review", net_eur: 80, review_reason: { code: "usd_pool_before_opening" } });
+    expect(dry.payload).toMatchObject({ total_distributions: 0, duplicates_skipped: 0 });
     await env.run({ fx_source: "ecb", dry_run: false, plan_handle: dry.payload.plan_handle });
     expect(env.create).not.toHaveBeenCalled();
     expect(store.records).toHaveLength(1);
@@ -455,7 +453,7 @@ describe("book_lightyear_distributions fx_source=ecb", () => {
       const processA = createUsdPoolStore();
       const processB = createUsdPoolStore();
       processA.upsert([{
-        record: "checkpoint", pool_key: key, kind: "opening", as_of: "2026-09-30", ts: endOfDaySeconds("2026-09-30"),
+        record: "checkpoint", pool_key: key, kind: "opening", start_line: true, as_of: "2026-09-30", ts: endOfDaySeconds("2026-09-30"),
         usd_cents: 10000, eur_cents: 9000, fx_cents: 0, journal_id: null, document_number: null,
         rate: "1.1111111111", rate_date: "2026-09-30", approved: true, postings: [], recorded_at: "t",
       }]);

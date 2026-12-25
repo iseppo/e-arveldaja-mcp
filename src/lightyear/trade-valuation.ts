@@ -42,7 +42,6 @@ import { loadPoolRecords, statementEventHold } from "./pool-records.js";
 import { addUtcDays } from "../date-utils.js";
 import { checkpointOrder, compareOrder, eventOrder, statementDayOf } from "./pool-order.js";
 import { poolSourceDigest, statementOrder } from "./pool-statement.js";
-import { openingInstruction, openingRecords, openingWaits, type PoolOpeningPlan } from "./pool-opening.js";
 
 /**
  * Statement coverage since a pool checkpoint (C4/C5): the file-name period runs
@@ -178,15 +177,12 @@ export async function valuePoolTrades(params: {
   rows: readonly AccountStatementRow[];
   pool: InvestmentTrade[];
   fxOutcomes: FrozenFxOutcomes;
-  inLock: boolean;
   /** Pool trades the projection routes away (conflict / date mismatch / no gains row): never valued, they block later commands. */
   held: ReadonlyMap<string, FxReviewCode>;
   period: { from: string; to: string } | null;
   /** Unbooked conversions; held ones carry their code in `heldConversions`. */
   conversions: PoolConversion[];
   heldConversions: ReadonlyMap<string, FxReviewCode>;
-  /** The new start of the pool: stored before the first booking of this plan, or waiting for the owner. */
-  opening?: PoolOpeningPlan;
   /** Why the plan leaves out other rows of the statement, by reference. */
   leftOut: ReadonlyMap<string, FxReviewReason>;
 }): Promise<void> {
@@ -201,21 +197,14 @@ export async function valuePoolTrades(params: {
   if (params.key === null) return reviewAll("usd_pool_account_unknown");
   const key = params.key;
   const statement = statementPool(params.rows);
-  const loaded = await loadPoolRecords(params.api, params.store, key, params.inLock, statement.rows);
+  const loaded = await loadPoolRecords(params.api, params.store, key, statement.rows);
   if (!loaded.ok) return reviewAll(loaded.code, loaded.eventJournalIssue || loaded.deletedCheckpointId !== undefined ? loaded.detail : undefined);
-  const start = openingRecords(params.opening), records = [...loaded.records, ...start];
-  const view = poolRecordsFor(records, key);
+  const { records } = loaded, view = poolRecordsFor(records, key);
   // A journal-free conversion has no LY: journal to mark it booked: its committed pool event does.
   const recordedFree = new Set(view.events.filter(event => event.journal_id === null && event.source_evidence).map(event => event.ref));
   for (const conversion of conversions) if (recordedFree.has(conversion.reference)) conversion.recorded = true;
   conversions = conversions.filter(conversion => conversion.recorded !== true);
   if (pool.length === 0 && conversions.length === 0) return;
-  if (openingWaits(params.opening)) {
-    const { as_of } = params.opening, wait = fxReason("usd_pool_checkpoint_missing", openingInstruction(params.opening));
-    for (const trade of pool) trade.fx_review_reason = trade.date <= as_of ? fxReason("usd_pool_before_opening") : wait;
-    for (const conversion of conversions) conversion.review_reason = conversion.date <= as_of ? fxReason("usd_pool_before_opening") : wait;
-    return;
-  }
   if (!view.opening || view.opening.approved !== true) return reviewAll("usd_pool_checkpoint_missing");
   const openingOrder = checkpointOrder("opening", view.opening.as_of);
   const frontier = poolFrontier(records.filter(record => poolKeyId(record.pool_key) === poolKeyId(key)));
@@ -252,7 +241,7 @@ export async function valuePoolTrades(params: {
     const until = orders.reduce((latest, order) => compareOrder(order, latest) > 0 ? order : latest);
     const validated = await validateUsdPool({
       verifyMixedHistory: params.verifyMixedHistory,
-      api: params.api, store: start.length ? { ...params.store, read: () => records } : params.store, key, until, newRecords: orders, statement: { ...statement, period: params.period },
+      api: params.api, store: params.store, key, until, newRecords: orders, statement: { ...statement, period: params.period },
       plannedRefs: new Set([...subjects.keys(), ...others.keys()]),
       requireRegistered: false,
     });

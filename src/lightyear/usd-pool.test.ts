@@ -52,7 +52,7 @@ const KEY: PoolKey = { connection_fingerprint: "conn", lightyear_account: "EXAMP
 
 function opening(usd: number, eur: number, asOf = "2026-09-30", rate?: string): UsdPoolCheckpoint {
   return {
-    record: "checkpoint", pool_key: KEY, kind: "opening", as_of: asOf, ts: endOfDaySeconds(asOf),
+    record: "checkpoint", pool_key: KEY, kind: "opening", start_line: true, as_of: asOf, ts: endOfDaySeconds(asOf),
     usd_cents: usd, eur_cents: eur, fx_cents: 0, journal_id: null, document_number: null,
     rate: rate ?? (usd === 0 ? "1.1000" : (usd / eur).toFixed(12)), rate_date: asOf, approved: true, postings: [], recorded_at: "t",
   };

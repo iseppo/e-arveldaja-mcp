@@ -21,7 +21,6 @@ import { BookingGuard } from "../booking-guard.js";
 import { extractPoolConversions, valuePoolTrades, type PoolConversion } from "./trade-valuation.js";
 import { checkExistingReferences, findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
 import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "./fx.js";
-import { openingLines, openingRecords, openingWaits, usdPoolOpeningDecision, type PoolOpeningPlan } from "./pool-opening.js";
 import { statementPool, toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { statementDay } from "./conversion-reservations.js";
@@ -48,11 +47,8 @@ export interface LightyearTradesPlanInput {
   /** Execute: the plan's frozen ECB outcomes (never refetched). */
   frozen?: FrozenFxOutcomes;
   ecb?: EcbRateDeps;
-  inLock: boolean;
   /** Everything that was read, when it is more than the rows to book. */
   reading?: { rows: readonly AccountStatementRow[]; period: { from: string; to: string } | null };
-  /** Where the USD pool starts, when it has to start anew. */
-  poolOpening?: (journals: readonly Journal[]) => Promise<PoolOpeningPlan | undefined>;
   /** What became of every row that was read (row-outcomes.ts). What this source may not book is listed, never booked. */
   days?: (journals: readonly Journal[]) => Books;
   /** One journal is made of the whole month, so its caller refuses a month with a day that this source may not book. */
@@ -180,30 +176,11 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     ...(input.reading?.rows ?? rows).flatMap(({ reference }) => { const outcome = outcomes.of(reference); return outcome.state === "held" ? [[reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: outcome.message }] as const] : []; }),
     ...extraction.trades.filter(t => t.pool && skipSet.has(t.ticker)).map(t => [t.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: `skip_tickers leaves out ${wrapUntrustedOcr(t.ticker)}, which was traded for USD. Book it as well: take it out of skip_tickers.` }] as const),
   ]);
-  const opening = input.poolKey && (poolTrades.length || conversions.length) ? await input.poolOpening?.(guard.journals) : undefined;
   await valuePoolTrades({
     verifyMixedHistory: input.verifyMixedHistory,
-    api, store: input.store, key: input.poolKey, rows: input.reading?.rows ?? rows, pool: poolTrades, fxOutcomes, inLock: input.inLock, held: readiness.held,
-    period: input.reading?.period ?? input.period, conversions, heldConversions, leftOut, opening,
+    api, store: input.store, key: input.poolKey, rows: input.reading?.rows ?? rows, pool: poolTrades, fxOutcomes, held: readiness.held,
+    period: input.reading?.period ?? input.period, conversions, heldConversions, leftOut,
   });
-  // Rows waiting for the pool opening get one aggregated decision; their per-row text points to it (code kept).
-  const isWaiting = (reason: FxReviewReason | null) => reason?.code === "usd_pool_checkpoint_missing";
-  const waitingTrades = poolTrades.filter(t => isWaiting(t.fx_review_reason) && readiness.held.get(t.reference) !== "reference_conflict" && readiness.held.get(t.reference) !== "reference_journal_date_mismatch");
-  const waitingConversions = conversions.filter(c => isWaiting(c.review_reason) && !ownRefCandidates.has(c.reference));
-  const waitingDates = [...waitingTrades.map(t => t.date), ...waitingConversions.map(c => c.date)];
-  const usdPoolOpening = waitingDates.length > 0 && openingWaits(opening)
-    ? usdPoolOpeningDecision(opening, waitingDates, { account: input.accounts.broker_account, dimensionId: input.accounts.broker_dimension_id })
-    : undefined;
-  // With opening positions a held row ends the run, and its text is all that the answer has.
-  if (usdPoolOpening && !ledger) {
-    const wait: FxReviewReason = { ...fxReason("usd_pool_checkpoint_missing"), message: "Waits for the USD pool starting balance (one-time setup); see needs_decision." };
-    for (const trade of waitingTrades) trade.fx_review_reason = wait;
-    for (const conversion of waitingConversions) conversion.review_reason = wait;
-  }
-  // The start of the pool holds the USD of an earlier conversion, whether the books show it or not. It keeps nothing waiting.
-  const earlier = conversions.filter(c => c.review_reason?.code === "usd_pool_before_opening" && !ownRefCandidates.has(c.reference));
-  if (earlier.length) gainsWarnings.push(`${earlier.length} conversion(s) between EUR and USD up to the start of the USD pool have no entry of their own: ${earlier.slice(0, 10).map(c => `${wrapUntrustedOcr(c.reference)} (${c.date})`).join(", ")}. ` +
-    "Earlier versions booked most conversions together with a trade or income. Check that the fees and EUR are in the books. Book a missing one by hand (create_journal, document_number LY: followed by its reference).");
   const poolRefs = new Set(poolTrades.map(t => t.reference));
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(trades
     .filter(t => !existingRefs.has(t.reference) && !poolRefs.has(t.reference) && t.fx_review_reason === null)
@@ -255,7 +232,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     trades, gainsMap, existingRefs, ownRefCandidates, loggedIds, reporting_method: input.reporting_method, gains_method: input.gains_method, ledger,
     seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings],
     gainsRows,
-    ...input.accounts, poolKey: input.poolKey, conversions: conversions.filter(c => !earlier.includes(c)),
+    ...input.accounts, poolKey: input.poolKey, conversions,
   });
   projection.suppressedWarnings = suppressedWarnings;
   if (listed.length) {
@@ -272,11 +249,6 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   if (outcomes.questions.length) projection.ownEntries = outcomes.questions;
   const answers = await days?.answers();
   if (answers?.length) projection.ownAnswers = answers;
-  if (usdPoolOpening) projection.usdPoolOpening = outcomes.questions.length ? { ...usdPoolOpening, meaning: `First settle the question(s) about entries made by hand: a movement up to that day can only be booked by hand afterwards. ${usdPoolOpening.meaning}` } : usdPoolOpening;
-  if (opening && openingRecords(opening).length && !openingWaits(opening) && projection.commands.some(command => command.poolEvent)) {
-    projection.poolOpening = openingRecords(opening);
-    projection.warnings.unshift(...openingLines(opening));
-  }
   const poolRows = toPoolStatementRows(rows);
   for (const command of projection.commands) if (command.poolEvent) command.poolEvent = withPoolSource(command.poolEvent, poolRows);
   return { projection, fxOutcomes, guard };

@@ -92,7 +92,8 @@ describe("Lightyear explicit purchase fee policy", () => {
     await env.book({ reporting_method: micro });
     tradeHistory.remove(["OR-MICRO"]);
     load(trade("14", "OR-NEW", "EUR"));
-    expect((await env.run()).result.isError).toBe(true);
+    // Its entry is not one of this reading, so the owner is asked about it first.
+    expect((await env.run()).payload).toMatchObject({ created: 0, needs_decision: [{ journal_id: 9001 }] });
     expect(env.create).toHaveBeenCalledOnce();
   });
 
@@ -100,7 +101,7 @@ describe("Lightyear explicit purchase fee policy", () => {
     const env = tool();
     load(trade("12", "OR-FAIR", "EUR"));
     await env.book({ reporting_method: fair });
-    load(trade("14", "OR-NEW", "USD"));
+    load(trade("12", "OR-FAIR", "EUR"), trade("14", "OR-NEW", "USD"));
     expect((await env.run({ reporting_method: micro })).result.isError).toBe(true);
     expect((await env.run()).payload.created).toBe(1);
     expect(env.create).toHaveBeenCalledOnce();

@@ -65,7 +65,7 @@ function rateFetch(rate: string): FetchMock {
 
 function opening(usd: number, eur: number, rate: string, asOf = "2026-09-30"): UsdPoolCheckpoint {
   return {
-    record: "checkpoint", pool_key: KEY, kind: "opening", as_of: asOf, ts: endOfDaySeconds(asOf),
+    record: "checkpoint", pool_key: KEY, kind: "opening", start_line: true, as_of: asOf, ts: endOfDaySeconds(asOf),
     usd_cents: usd, eur_cents: eur, fx_cents: 0, journal_id: null, document_number: null,
     rate, rate_date: asOf, approved: true, postings: [], recorded_at: "t",
   };
@@ -437,7 +437,8 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     expect(retry.payload.note).toMatch(/approval/i);
     env.ledger.get(9001)!.registered = true;
     expect((await env.run()).payload.pending_duplicate_journals).toBeUndefined();
-    expect(checkpointsOf(env.store.records)).toEqual([expect.objectContaining({ journal_id: 9001, fx_cents: 54 })]);
+    // A preview saves nothing: the next execution of any kind records the valuation.
+    expect(checkpointsOf(env.store.records)).toEqual([]);
     expect(env.create).toHaveBeenCalledTimes(1);
   });
 
@@ -483,7 +484,7 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
       const env = setup({ pool: [], journals: [], rate: "1.1236" });
       const { dry, exec } = await env.book({ mode: "opening", as_of: "2026-09-30", expected_usd_holding: undefined });
       expect(dry.payload).toMatchObject({ status: "would_store_opening", usd_amount: 100, target_eur: 89, replay: { usd_cents: 10000, cash_cents: 4000, fund_units_cents: 6000 } });
-      expect(dry.payload.note).toContain("empty USD position");
+      expect(dry.payload.note).toContain("never book a movement dated up to 2026-09-30");
       expect(exec.payload.status).toBe("opening_stored");
       expect(env.store.records).toEqual([expect.objectContaining({ record: "checkpoint", kind: "opening", as_of: "2026-09-30", usd_cents: 10000, eur_cents: 8900, approved: true, rate: "1.1236" })]);
       expect(env.create).not.toHaveBeenCalled();
@@ -533,10 +534,10 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
       expect(dry.payload.review_reason?.code).toBe("usd_pool_opening_exists");
     });
 
-    it("a replay that goes negative is unproven", async () => {
+    it("a reading that does not start with the account needs the USD that Lightyear shows", async () => {
       mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(ROWS), "utf8"));
       const dry = await setup({ pool: [], journals: [] }).run({ dry_run: true, mode: "opening", as_of: "2026-10-30", expected_usd_holding: undefined });
-      expect(dry.payload.review_reason?.code).toBe("usd_pool_opening_replay_unproven");
+      expect(dry.payload.review_reason?.code).toBe("usd_pool_opening_day");
     });
   });
 
@@ -553,7 +554,7 @@ describe("book_lightyear_fx_revaluation — astra review 2026-11-04", () => {
     mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(ROWS), "utf8"));
   });
 
-  it("#3 a distribution at the opening day's 23:59:59 is in the opening replay and is held usd_pool_before_opening, never added twice", async () => {
+  it("#3 a distribution at the opening day's 23:59:59 is in the opening replay and is left alone after it, never added twice", async () => {
     // 100 USD bought on Sep 2 plus a 10 USD dividend at 30/09 23:59:59: the opening holds 110 USD. Booking that
     // dividend afterwards would make the pool 120 USD against the statement's 110.
     const rows = [
@@ -572,8 +573,7 @@ describe("book_lightyear_fx_revaluation — astra review 2026-11-04", () => {
     const distributions = setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions",
       { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610 }, { fetch, store: opening.store });
     const dry = await distributions.run({ fx_source: "ecb", dry_run: true });
-    const held = dry.payload.results.find(row => String(row.reference).includes("DD-TESTLAST09"));
-    expect(held).toMatchObject({ status: "manual_review", review_reason: { code: "usd_pool_before_opening" } });
+    expect(dry.payload.results).toEqual([]);
     expect(distributions.create).not.toHaveBeenCalled();
     expect(opening.store.records).toHaveLength(1);
   });
