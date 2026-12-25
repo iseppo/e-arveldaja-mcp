@@ -271,3 +271,23 @@ describe("the review of the redesign", () => {
     expect(whole(after, 1120)).toBe(-150 - 302 - 151);
   });
 });
+
+describe("an entry of these tools that was changed afterwards", () => {
+  const rows = rowsOf([interest("2026-03-10T09:00:00Z", 800), eurbuy("2026-03-11T09:00:00Z", 15100), into("2026-03-12T08:00:00Z"), buy("2026-03-12T09:00:00Z")]);
+  const scaled = (journal: Journal, factor: number) => ({ postings: journal.postings!.map(posting => ({ ...posting, amount: Math.round(posting.amount! * factor * 100) / 100 })) });
+  it.each(SOURCES)("is named when its amount is not that of the movement, and is not booked again (%s)", async source => {
+    const books = await book(rows, { ...MARCH, source }, BOTH, start("fifo", 0)), before = made(books), count = before.length;
+    expect(count, books.text).toBe(4);
+    const same = await book(rows, { ...MARCH, source }, BOTH, books);
+    expect(same.text).not.toContain("reference_journal_conflict");
+    for (const index of [0, 1]) {
+      const row = rows[index]!, entry = made(same).find(journal => journal.document_number === `LY:${keyOf(row)}`)!, whole = structuredClone(entry);
+      change(same, entry.id!, scaled(entry, 1.1));
+      const after = await book(rows, { ...MARCH, source }, BOTH, same);
+      expect(made(after)).toHaveLength(count);
+      expect(after.text, after.text).toMatch(/reference_journal_conflict/);
+      expect(after.text).toContain(String(entry.id));
+      change(same, entry.id!, whole);
+    }
+  });
+});

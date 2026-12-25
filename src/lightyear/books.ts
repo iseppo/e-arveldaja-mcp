@@ -1,5 +1,6 @@
 import type { Journal } from "../types/api.js";
 import type { ApiContext } from "../tools/crud-tools.js";
+import { addUtcDays } from "../date-utils.js";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { canonicalPoolPostings } from "./journal-evidence.js";
@@ -164,7 +165,7 @@ export function booksOf(params: {
 
     // 2. Entries made by hand, and journals of ours that no movement explains.
     const own = new Map([...live.filter(journal => !claimed.has(journal.id!) && !stray.includes(journal)), ...stray]
-      .filter(journal => journal.effective_date).map(ownEntryOf).filter(entry => params.since === undefined || entry.date > params.since || isNear({ date: nextDay(params.since) }, entry)).map(entry => [entry.id, entry] as const));
+      .filter(journal => journal.effective_date).map(ownEntryOf).filter(entry => params.since === undefined || entry.date > params.since || isNear({ date: addUtcDays(params.since, 1) }, entry)).map(entry => [entry.id, entry] as const));
     const strays = new Set(stray.map(journal => journal.id!)), read = new Map<number, Promise<OwnEntry | undefined>>();
     /** Undefined when it is not on this account or only a bank transfer. Without a digest it could not be read. */
     const entryOf = (id: number) => {
@@ -234,7 +235,6 @@ export function booksOf(params: {
     },
   };
 }
-const nextDay = (day: string) => new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
 
 /** A monthly journal that names its movements and is not closed at the end of `day`. */
 export const monthOf = (journals: readonly Journal[], day: string) => journals.find(journal => !journal.is_deleted && MONTH_NUMBER.exec(numberOf(journal))?.[3] && MONTH_NUMBER.exec(numberOf(journal))![2] === day.slice(0, 7) && day < monthEnd(day.slice(0, 7)))?.id;
