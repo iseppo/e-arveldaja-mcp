@@ -113,8 +113,10 @@ async function inTwoReadings(rows: Row[], split: string, begin: Books, read: Par
 }
 
 it(`keeps the invariants of the USD ledger over ${seeds.length} random histories`, () => over(async seed => {
-  const rows = history(seed);
-  return sameSecondOrders(rows) ? undefined : { rows, found: await broken(rows, MARCH[1 + seed % 2]!, [100000, 0, null, 100000][seed % 4]!, seed % 2 ? "fifo" : "weighted_average") };
+  const rows = history(seed), opening = [100000, 0, null, 100000][seed % 4]!, { payable, usd } = usdAfter(rows, 0);
+  // Some accounts that start empty end with a purchase that is one cent too large.
+  if (opening === 0 && seed % 8 === 1 && payable) rows.push(movement({ id: 99, at: "2026-03-13T15:00:00Z", kind: "buy", usd: usd + 1 }));
+  return sameSecondOrders(rows) ? undefined : { rows, found: await broken(rows, MARCH[1 + seed % 2]!, opening, seed % 2 ? "fifo" : "weighted_average") };
 }), 1_800_000);
 
 /** Books of 0.64.0 go on with a random April. Their journals stay, and from the new start of the pool the same holds as above. */
