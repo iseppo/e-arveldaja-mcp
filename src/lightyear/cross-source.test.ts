@@ -3,6 +3,7 @@ import { HttpError } from "../http-client.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal } from "../types/api.js";
 import { bookedByOtherSource, dayRule, frequencyJournals, holdTradeCommands } from "./cross-source.js";
+import type { TradeHistoryRow } from "./trade-history.js";
 import type { TradesProjection } from "./trade-projection.js";
 import type { TradeCommand } from "./trade-projection.js";
 
@@ -46,6 +47,16 @@ describe("Lightyear cross-source checks", () => {
     expect(await rule(hand).closed("2026-03-10", false)).toBeUndefined();
     expect(await rule(hand, undefined, "mcp", async () => true).closed("2026-03-10")).toBeUndefined();
     expect(await rule(hand, undefined, "csv").closed("2026-03-10")).toBeUndefined();
+  });
+
+  it("recognises orders inside a live monthly journal of the other source", () => {
+    const month = twin(5, "LY:MONTH:ACCT1:2026-03", "2026-03-31"), order = { reference: "OR-A", date: "2026-03-10", tradeType: "Buy", quantity: 1, ticker: "SAP" };
+    const history = [{ kind: "Mixed", reference: "MONTH:ACCT1:2026-03", date: "2026-03-31", journal_id: 5, postings: [], mixed_summary: { lightyear_account: "ACCT1", rows: [order] } }] as unknown as TradeHistoryRow[];
+    const booked = (journals: Journal[], quantity: string) => dayRule({ api: api(async () => { throw new Error("unused"); }), journals, history, records: [], scope: { lightyear_account: "ACCT1", ...target }, current: "mcp", isTransfer: async () => false })
+      .booked([{ reference: "OR-MCP-A", date: "2026-03-10", title: `Lightyear Buy: ${quantity} SAP` }]);
+    expect(booked([month], "1.000000").get("OR-MCP-A")).toBe(5);
+    expect(booked([month], "2.000000").size).toBe(0);
+    expect(booked([{ ...month, is_deleted: true }], "1.000000").size).toBe(0);
   });
 
   it("names the monthly journal of a day, whatever its source", async () => {

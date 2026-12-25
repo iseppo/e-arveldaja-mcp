@@ -9,6 +9,7 @@ import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "../__fixtures__/lightyear-pool-harness.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { mcpAccountBindings } from "../lightyear/mcp-account-binding.js";
+import { parseActivity } from "../lightyear/mcp-activity.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
 import type { Journal } from "../types/api.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
@@ -78,10 +79,12 @@ const cost = (reporting_method = "efs_micro_abridged_cost") => ({ reporting_meth
 describe("B1: whether booked income used a conversion is decided from the books", () => {
   const conversion = twinConversion("2026-03-10T08:00:00Z", "USD", 34, 27.2);
   const income = twinIncome("2026-03-10T09:00:00Z", "Dividend", "USD", 40, 6);
-  const incomeRef = income.rows[0]![1]!, conversionRef = conversion.rows[0]![1]!;
+  /** The name a source gives to the first row of a movement. */
+  const named = (twin: Twin, source: "csv" | "mcp") => source === "csv" ? twin.rows[0]![1]! : parseActivity(input("mcp", [twin], ...MARCH).mcp_activity)!.rows[0]!.reference;
   /** The opposite direction with the same USD amount, spent on the purchase. */
   const funding = [twinConversion("2026-03-10T15:00:00Z", "EUR", 27.3, 34, 0.1), twinOrder("2026-03-10T15:00:01Z", "Buy", "AMD", 0.25, 132, 1)];
-  const company = (net: number, claim?: string) => {
+  const company = (net: number, source: "csv" | "mcp", claimed = false) => {
+    const incomeRef = named(income, source), claim = claimed ? named(conversion, source) : undefined;
     const journal: Journal = { id: 50, title: "Lightyear tulu: AMD (US0079031078)", document_number: `LY:${incomeRef}`, effective_date: "2026-03-10", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1120, type: "D", amount: net }, { accounts_id: 8610, type: "D", amount: 4.8 }, { accounts_id: 8320, type: "C", amount: net + 4.8 }] };
     if (claim) tradeHistory.upsert([{ reference: incomeRef, conversion_reference: claim, date: "2026-03-10", journal_id: 50, kind: "Distribution", ticker: "AMD", isin: "US0079031078",
@@ -90,8 +93,8 @@ describe("B1: whether booked income used a conversion is decided from the books"
   };
   const pool = (env: PoolToolEnv<unknown>) => 100000 + events(env).reduce((sum, event) => sum + event.usd_cents, 0);
 
-  it.each(both.flatMap(source => [[source, "without a saved claim", undefined], [source, "with the saved claim", conversionRef]] as const))("keeps the used conversion beside one in the other direction (%s, %s)", async (source, _how, claim) => {
-    const trades = company(27.2, claim);
+  it.each(both.flatMap(source => [[source, "without a saved claim", false], [source, "with the saved claim", true]] as const))("keeps the used conversion beside one in the other direction (%s, %s)", async (source, _how, claim) => {
+    const trades = company(27.2, source, claim);
     const { dry, exec } = await trades.book(input(source, [conversion, income, ...funding], ...MARCH));
     expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
     expect(trades.created[0]!.postings).toContainEqual(expect.objectContaining({ accounts_id: 1120, type: "C", amount: 27.3 }));
@@ -101,7 +104,7 @@ describe("B1: whether booked income used a conversion is decided from the books"
 
   it.each(both)("books the other of two conversions of the same USD amount, not the used one (%s)", async source => {
     const later = twinConversion("2026-03-10T16:00:00Z", "USD", 34, 27.9);
-    const trades = company(27.2);
+    const trades = company(27.2, source);
     const { dry, exec } = await trades.book(input(source, [conversion, income, later], ...MARCH));
     expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
     // 34 USD carried at 30.60, 27.90 received.
@@ -113,17 +116,18 @@ describe("B1: whether booked income used a conversion is decided from the books"
     const later = twinConversion("2026-03-10T16:00:00Z", "USD", 34, 27.9);
     for (const [net, others] of [[26, [...funding]], [26, [later]], [27.2, [twinConversion("2026-03-10T16:00:00Z", "USD", 34, 27.2)]]] as const) {
       freshCompany();
-      const trades = company(net);
-      const { payload } = await trades.run(input(source, [conversion, income, ...others], ...MARCH));
-      expect(payload.plan_handle, JSON.stringify(payload)).toBeUndefined();
-      expect(String((payload as unknown as Payload).error)).toMatch(/2026-03-10.*journal\(s\) 50/s);
+      const trades = company(net, source);
+      const { dry } = await trades.book(input(source, [conversion, income, ...others], ...MARCH));
+      // Nothing that may be the used conversion is booked. The purchase has its own one.
+      expect(trades.created.map(journal => journal.title), JSON.stringify(dry.payload)).toEqual(others.length === 2 ? [expect.stringContaining("Lightyear Buy")] : []);
+      expect(JSON.stringify(dry.payload)).toMatch(/journal\(s\) 50 may/);
       expect(pool(trades)).toBe(100000);
     }
   });
 
   it("takes a used and a kept conversion apart by the saved claim, although their amounts are equal", async () => {
     const later = twinConversion("2026-03-10T16:00:00Z", "USD", 34, 27.2);
-    const trades = company(27.2, conversionRef);
+    const trades = company(27.2, "csv", true);
     const { dry, exec } = await trades.book(input("csv", [conversion, income, later], ...MARCH));
     expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
     expect(events(trades)).toEqual([expect.objectContaining({ ref: later.rows[0]![1], usd_cents: -3400 })]);
@@ -287,7 +291,7 @@ describe("B6 and B7: monthly entries", () => {
       monthly_mixed: { ...sign, month: "2026-04" }, cost_basis: { ...sign, method: "fifo", as_of: "2026-03-31", lots } });
     const refused = await tool<Payload>("trades", trades).run(next([late, missing, april]));
     expect(refused.payload.category, JSON.stringify(refused.payload)).toBe("lightyear_booking_frequency_mismatch");
-    expect(String(refused.payload.error)).toContain("compare the fill with that journal".replace("compare", "Compare"));
+    expect(String(refused.payload.error)).toMatch(/2026-03-31 belongs to the Account Statement CSV: journal\(s\) 9001/);
     const second = tool<LightyearTradesPayload>("trades", trades);
     const { dry, exec } = await second.book(next([late, april]));
     expect(exec.payload.mixed_summary, JSON.stringify([dry.payload, exec.payload])).toMatchObject({ month: "2026-04" });

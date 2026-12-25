@@ -14,11 +14,16 @@ const FETCH_BUDGET = 200;
 /** Why a source may not book a day (day-source.ts), with the way out. */
 export interface ClosedDay { state: "other" | "both" | "hand"; ids: number[]; message: string }
 
+/** A movement as this tool would name it in a journal title. */
+export interface NamedRow { reference: string; date: string; title: string }
+
 export interface DayRule {
   /** Undefined when the current source may book this day. `byHand` false leaves out journals made by hand, for a day without rows. */
   closed(day: string, byHand?: boolean): Promise<ClosedDay | undefined>;
   /** Monthly journals that cover this day, whatever their source. */
   monthly(day: string): Promise<number[]>;
+  /** Rows that the other source clearly booked, in a journal of their own or in a monthly journal. */
+  booked(rows: ReadonlyArray<NamedRow>): Map<string, number>;
 }
 
 /** The day rule over the books as they are now. A journal is read only when it decides a day and its number alone does not show the account. */
@@ -72,6 +77,7 @@ export function dayRule(params: {
       for (const booking of months()) if (!certain(booking)) await check(booking);
       return months().flatMap(booking => booking.id === null ? [] : [booking.id]);
     },
+    booked: rows => bookedByOtherSource([...params.journals, ...monthOrders(params.history, listed)], rows),
   };
 }
 
@@ -96,17 +102,34 @@ export async function journalBrokerCents(api: ApiContext, journal: Journal, scop
   }
 }
 
+/** The closed days among these, by day. */
+export async function closedDays(rule: DayRule, dates: Iterable<string>): Promise<Map<string, ClosedDay>> {
+  const closed = new Map<string, ClosedDay>();
+  for (const date of new Set(dates)) { const day = await rule.closed(date); if (day) closed.set(date, day); }
+  return closed;
+}
+
 /** Side, quantity and ticker of a trade title this tool writes; any other title as it is. */
 function titleKey(title: string): string {
   const match = TITLE.exec(title);
   return match ? [match[1] === "Buy" ? "Buy" : "Sell", match[2], match[3]].join("|") : title.trim();
 }
 
+/** The orders inside live monthly journals, each as if it had its own journal. */
+function monthOrders(history: readonly TradeHistoryRow[], live: ReadonlyMap<number | undefined, Journal>) {
+  return history.flatMap(({ journal_id, mixed_summary, monthly_summary }) => {
+    const journal = journal_id === null ? undefined : live.get(journal_id);
+    if (!journal || journal.is_deleted) return [];
+    const orders = mixed_summary?.rows ?? monthly_summary?.rows.map(row => ({ ...row, tradeType: "Buy" })) ?? [];
+    return orders.map(({ reference, date, tradeType, quantity, ticker }) => ({ id: journal.id, document_number: `LY:${reference}`, effective_date: date, title: `Lightyear ${tradeType}: ${quantity.toFixed(6)} ${ticker}` }));
+  });
+}
+
 /**
- * Rows that the other source clearly booked: on that day it has as many journals with this title as there are rows. It only
+ * Rows that the other source clearly booked: on that day it has as many entries with this title as there are rows. It only
  * decides whether a row of a day that is closed anyway is named as missing. Never a reason to book or to pair anything.
  */
-export function bookedByOtherSource(journals: readonly Journal[], rows: ReadonlyArray<{ reference: string; date: string; title: string }>): Map<string, number> {
+export function bookedByOtherSource(journals: ReadonlyArray<Pick<Journal, "id" | "document_number" | "effective_date" | "title" | "is_deleted">>, rows: ReadonlyArray<NamedRow>): Map<string, number> {
   const found = new Map<string, number>(), groups = new Map<string, Array<{ reference: string }>>();
   const keyOf = (mcp: boolean, date: string, title: string) => JSON.stringify([mcp, date.slice(0, 10), titleKey(title)]);
   for (const row of rows) {

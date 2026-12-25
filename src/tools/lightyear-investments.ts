@@ -172,7 +172,7 @@ import { costBasisArgument, costBasisSchema, CostBasisError, COST_METHOD_NAMES, 
 import { compareCostMethods, costComparisonSchema, openingFromHistory } from "../lightyear/cost-comparison.js";
 import { dayAfter } from "../financial-period.js";
 import { resolveFinancialYearContaining } from "./annual-report.js";
-import { bookedByOtherSource, dayRule, frequencyJournals, holdTradeCommands, journalBrokerCents, type ClosedDay, type DayRule } from "../lightyear/cross-source.js";
+import { closedDays, dayRule, frequencyJournals, holdTradeCommands, journalBrokerCents, type ClosedDay, type DayRule } from "../lightyear/cross-source.js";
 import { isMcpReference, type LightyearSource } from "../lightyear/day-source.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import {
@@ -1781,12 +1781,6 @@ export function registerLightyearTools(
       cents: journal => journalBrokerCents(api, journal, target), closed: async day => (days ??= daysOf(account, target, current, await journals())).closed(day),
     });
   };
-  /** Closed days among these, by day. */
-  const closedAmong = async (days: DayRule, dates: Iterable<string>) => {
-    const closed = new Map<string, ClosedDay>();
-    for (const date of new Set(dates)) { const day = await days.closed(date); if (day) closed.set(date, day); }
-    return closed;
-  };
   /** Rows of closed days that are not recognised as booked, for a warning. */
   const listClosed = (rows: ReadonlyArray<{ date: string; name: string }>, closed: ReadonlyMap<string, ClosedDay>) =>
     [...new Set(rows.map(row => row.date))].map(date => `${rows.filter(row => row.date === date).map(row => row.name).join("; ")}: ${closed.get(date)!.message}`);
@@ -1807,8 +1801,8 @@ export function registerLightyearTools(
       for (const [reference, members] of monthlyMembers(tradeHistory.read() ?? [])) if (booked.has(reference)) for (const member of members) booked.add(member);
     } catch { /* unreadable history: only journals and the USD pool prove a booking */ }
     const open = rows.filter(row => wanted(row) && !booked.has(row.reference)).map(row => ({ ...row, date: parseLightyearDate(row.date), name: `${parseLightyearDate(row.date)} ${row.type} ${row.ticker} ${row.ccy}` }));
-    const elsewhere = bookedByOtherSource(journals, open.map(row => ({ reference: row.reference, date: row.date, title: rowTitle(row) })));
-    const closed = await closedAmong(daysOf(account, target, "mcp", journals), open.map(row => row.date));
+    const days = daysOf(account, target, "mcp", journals), elsewhere = days.booked(open.map(row => ({ reference: row.reference, date: row.date, title: rowTitle(row) })));
+    const closed = await closedDays(days, open.map(row => row.date));
     notes.push(...listClosed(open.filter(row => closed.has(row.date) && !elsewhere.has(row.reference)), closed));
     const left = open.filter(row => !closed.has(row.date));
     if (!left.length) return undefined;
@@ -2509,8 +2503,8 @@ export function registerLightyearTools(
           // month was read). Cash-fund sweeps are not booked. On a day this source may not book it is only listed, unless lots must carry it.
           const covered = (o: typeof activity.earlyOrders[number]) => numbers.has("LY:" + monthRef(o)) && !!members.get(monthRef(o))?.has(o.reference);
           const open = activity.earlyOrders.filter(o => !skipSet.has(o.ticker) && !numbers.has("LY:" + o.reference) && !covered(o));
-          const closed = await closedAmong(days, open.map(o => o.date));
-          const elsewhere = bookedByOtherSource(guard.journals, open.map(o => ({ ...o, title: `Lightyear ${o.side}: ${o.quantity.toFixed(6)} ${o.ticker}` })));
+          const closed = await closedDays(days, open.map(o => o.date));
+          const elsewhere = days.booked(open.map(o => ({ ...o, title: `Lightyear ${o.side}: ${o.quantity.toFixed(6)} ${o.ticker}` })));
           const left = open.filter(o => !elsewhere.has(o.reference)).map(o => ({ ...o, name: `${o.reference} ${o.side} ${o.ticker} filled ${o.date} (UTC)` }));
           const missing = left.filter(o => cost_basis || !closed.has(o.date)), named = listClosed(left.filter(o => closed.has(o.date)), closed);
           if (!missing.length) projection.warnings.push(...named);
@@ -2562,8 +2556,8 @@ export function registerLightyearTools(
           }
           const early = perTradeRows!.filter(row => parseLightyearDate(row.date) < from && (row.type === "Buy" || row.type === "Sell") &&
             !skipSet.has(row.ticker) && !numbers.has("LY:" + row.reference) && !inMonthly.has(row.reference)).map(row => ({ ...row, date: parseLightyearDate(row.date) }));
-          const closed = await closedAmong(daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", journals), early.map(row => row.date));
-          const elsewhere = bookedByOtherSource(journals, early.map(row => ({ reference: row.reference, date: row.date, title: rowTitle(row) })));
+          const days = daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", journals), closed = await closedDays(days, early.map(row => row.date));
+          const elsewhere = days.booked(early.map(row => ({ reference: row.reference, date: row.date, title: rowTitle(row) })));
           const earlyTrades = early.filter(row => !elsewhere.has(row.reference)).map(row => ({ ...row, name: `${row.date} ${row.type} ${row.ticker}` }));
           const named = listClosed(earlyTrades.filter(row => closed.has(row.date)), closed);
           if (earlyTrades.length) {
@@ -2616,7 +2610,7 @@ export function registerLightyearTools(
           api, store: usdPoolStore, verifyMixedHistory, rows, gainsRows, gains_method: gainsMethod, reporting_method, cost_basis, skipSet, fundingTickers, poolKey: keyResolution.key,
           period, frozen, ecb: deps.ecb, inLock,
           // A monthly journal is refused as a whole below.
-          ...(monthlyMode ? {} : { closed: (dates, journals) => closedAmong(daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals), dates) }),
+          ...(monthlyMode ? {} : { days: journals => daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals) }),
           accounts: { investment_account, investment_dimension_id, broker_account, broker_dimension_id, gainAccount, lossAccount, feeAccount, fxAccount },
         });
         if (projection.gainsMethodMissing) return { error: methodQuestion!() };
@@ -2952,8 +2946,8 @@ export function registerLightyearTools(
         const journals = await api.journals.listAll();
         const numbers = new Set(journals.filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
         const unbooked = activity.earlyIncome.filter(item => !numbers.has("LY:" + item.reference));
-        const closed = await closedAmong(daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", journals), unbooked.map(item => item.date));
-        const elsewhere = bookedByOtherSource(journals, unbooked.map(item => ({ reference: item.reference, date: item.date, title: distributionTitle({ ...item, type: item.type === "REWARD" ? "Reward" : "Interest" }) })));
+        const days = daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", journals), closed = await closedDays(days, unbooked.map(item => item.date));
+        const elsewhere = days.booked(unbooked.map(item => ({ reference: item.reference, date: item.date, title: distributionTitle({ ...item, type: item.type === "REWARD" ? "Reward" : "Interest" }) })));
         earlyIncomeNotes.push(...listClosed(unbooked.filter(item => closed.has(item.date) && !elsewhere.has(item.reference))
           .map(item => ({ date: item.date, name: `${item.reference} ${item.type} ${item.ccy} ${(item.cents / 100).toFixed(2)} dated ${item.date} (UTC), before this month` })), closed));
         const open = unbooked.filter(item => !closed.has(item.date));
@@ -3000,8 +2994,8 @@ export function registerLightyearTools(
       const withoutClosedDays = async (distributions: LightyearDistribution[], account: string | undefined, journals: readonly Journal[]) => {
         const existing = resolveExistingRefs(journals, distributions.map(d => ({ reference: d.reference, date: d.date }))).refs;
         const unbooked = distributions.filter(d => !existing.has(d.reference) && isStrictDate(d.date));
-        const closed = await closedAmong(daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals), unbooked.map(d => d.date));
-        const elsewhere = bookedByOtherSource(journals, unbooked.map(d => ({ reference: d.reference, date: d.date, title: distributionTitle(d) })));
+        const days = daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals), closed = await closedDays(days, unbooked.map(d => d.date));
+        const elsewhere = days.booked(unbooked.map(d => ({ reference: d.reference, date: d.date, title: distributionTitle(d) })));
         const left = new Set(unbooked.filter(d => closed.has(d.date) && elsewhere.has(d.reference)));
         const listed = listClosed(unbooked.filter(d => closed.has(d.date) && !left.has(d)).map(d => ({ date: d.date, name: `${wrapUntrustedOcr(d.reference)} ${d.type} ${d.currency}` })), closed);
         return {

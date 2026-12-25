@@ -23,7 +23,7 @@ import { fxReason, normalizedCurrency, type FxReviewCode, type FxReviewReason } 
 import { USD_POOL_OPENING_WAITING_MESSAGE, usdPoolOpeningDecision } from "./pool-barrier.js";
 import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
-import { bookedByOtherSource, type ClosedDay } from "./cross-source.js";
+import { closedDays as closedAmong, type ClosedDay, type DayRule } from "./cross-source.js";
 import type { Journal } from "../types/api.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 
@@ -46,8 +46,8 @@ export interface LightyearTradesPlanInput {
   frozen?: FrozenFxOutcomes;
   ecb?: EcbRateDeps;
   inLock: boolean;
-  /** Days this source may not book (day-source.ts). What is not booked on them is listed, never booked. */
-  closed?: (days: Iterable<string>, journals: readonly Journal[]) => Promise<ReadonlyMap<string, ClosedDay>>;
+  /** Which days this source may book (day-source.ts). What is not booked on the others is listed, never booked. */
+  days?: (journals: readonly Journal[]) => DayRule;
   /** Read-only cost comparison only: EUR→USD conversions already in the simulated pool. */
   conversionsIn?: ReadonlySet<string>;
   accounts: {
@@ -57,9 +57,9 @@ export interface LightyearTradesPlanInput {
 }
 
 /** Rows of days that this source may not book, in order of date: those the other source clearly booked as duplicates, the rest with the way out. */
-function closedDayRows(rows: ReadonlyArray<InvestmentTrade | { reference: string; date: string }>, closed: (row: { reference: string; date: string }) => ClosedDay, journals: readonly Journal[]): TradeResultRow[] {
+function closedDayRows(rows: ReadonlyArray<InvestmentTrade | { reference: string; date: string }>, closed: (row: { reference: string; date: string }) => ClosedDay, days: DayRule): TradeResultRow[] {
   const isTrade = (row: InvestmentTrade | { reference: string; date: string }): row is InvestmentTrade => "ticker" in row;
-  const booked = bookedByOtherSource(journals, rows.filter(isTrade).map(row => ({ reference: row.reference, date: row.date, title: `Lightyear ${row.type}: ${row.quantity.toFixed(6)} ${row.ticker}` })));
+  const booked = days.booked(rows.filter(isTrade).map(row => ({ reference: row.reference, date: row.date, title: `Lightyear ${row.type}: ${row.quantity.toFixed(6)} ${row.ticker}` })));
   return rows.map((row): TradeResultRow => {
     const id = booked.get(row.reference), { message, ids } = closed(row);
     return { reference: row.reference, ticker: isTrade(row) ? row.ticker : "", type: isTrade(row) ? row.type : "Conversion", date: row.date, eur_amount: 0,
@@ -89,9 +89,10 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const existingRefs = existing.refs;
   const recorded = new Set((input.store.read() ?? []).flatMap(record => record.record === "event" ? [record.ref] : []));
   const unbooked = [...trades, ...statementConversions, ...found.unsupported].filter(row => !existingRefs.has(row.reference) && !recorded.has(row.reference));
-  const closedDays = await input.closed?.(unbooked.map(row => row.date), guard.journals);
+  const days = input.days?.(guard.journals);
+  const closedDays = days && await closedAmong(days, unbooked.map(row => row.date));
   const closed = (row: { reference: string; date: string }) => existingRefs.has(row.reference) || recorded.has(row.reference) ? undefined : closedDays?.get(row.date);
-  const listed = closedDayRows([...trades, ...statementConversions, ...found.unsupported].filter(closed), row => closed(row)!, guard.journals);
+  const listed = days ? closedDayRows([...trades, ...statementConversions, ...found.unsupported].filter(closed), row => closed(row)!, days) : [];
   if (ledger && listed.length) {
     const last = listed.at(-1)!;
     throw new CostBasisError(`${last.skip_reason} Positions cannot be carried past an order that is not booked here. Start the period after ${last.date}, with opening lots as of that day.`);

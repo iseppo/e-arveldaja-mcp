@@ -115,7 +115,9 @@ export async function withBookedConversions(rows: AccountStatementRow[], options
   for (const row of claimants) moved.set(row, await bookings.get(row.reference)!.cents());
   for (const [row, cents] of moved) {
     const equal = could(row).filter(conversion => conversion.eur === cents), rivals = [...moved].filter(([other, same]) => same === cents && day(other) === day(row) && !settled.has(other.reference));
-    const own = equal.find(conversion => users.get(conversion.reference) === row.reference) ?? (equal.length <= rivals.length ? equal.find(conversion => inOrder(row, conversion)) ?? equal[0] : undefined);
+    const paired = equal.find(conversion => users.get(conversion.reference) === row.reference);
+    // Older versions paired income without the order of time, so of several equal conversions the pairing does not show the used one.
+    const own = isTrade(row) && paired ? paired : equal.length <= rivals.length ? paired ?? equal.find(conversion => inOrder(row, conversion)) ?? equal[0] : undefined;
     if (!own) continue;
     owners.set(own.reference, row.reference);
     settled.add(row.reference);
