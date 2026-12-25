@@ -372,7 +372,7 @@ function methodEvidence(rows: readonly TradeHistoryRow[], journals: readonly Jou
     const reference = number.replace(/^LY:/i, "");
     const title = j.title ?? "";
     if (!j.is_deleted && (isOrder(number) || /^LY:\S/i.test(number)) && !ids.has(j.id ?? null) && !known.has(reference) && showsMethod(title)) {
-      const method = title.endsWith(AVERAGE_COST_TITLE) ? "weighted_average" : goneFifo.has(reference) ? "fifo" : undefined;
+      const method = title.includes(AVERAGE_COST_TITLE) ? "weighted_average" : goneFifo.has(reference) ? "fifo" : undefined;
       found.set(reference, { reference, date: j.effective_date?.slice(0, 10) || undated, sale: true, booked: true, ...(method ? { method } : {}) });
     }
   }

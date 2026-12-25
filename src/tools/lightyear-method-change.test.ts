@@ -1088,6 +1088,10 @@ describe("the saved method against the books, checked again before every write",
     tool.ledger.set(19, { ...draft, id: 19, registered: true });
     tool.api.journals.get.mockImplementation(async asked => asked === id ? { ...draft, is_deleted: true } : tool.ledger.get(asked)!);
     expect(text(await tool.run(empty("2026-02", stated("weighted_average"))))).toMatch(/OR-2026-01-12.*is recorded with FIFO/s);
+    // Corrected by hand to weighted average, with a note after the method.
+    tool.ledger.set(19, { ...draft, id: 19, registered: true, title: draft.title!.replace(/ \(FIFO\)$/, "") + " (kaalutud keskmine) – parandus" });
+    expect((await tool.run(empty("2026-02", stated("weighted_average")))).payload.error).toBeUndefined();
+    expect(text(await tool.run(empty("2026-02", stated("fifo"))))).toMatch(/OR-2026-01-12.*is booked with weighted average/s);
   });
 
   it("holds a saved change against the proven financial year, also beside an unreadable closing entry", async () => {
