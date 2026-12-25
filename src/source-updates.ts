@@ -1,7 +1,6 @@
 import { isLhvIban } from "./lhv/lhv-tip.js";
 import { todayInTallinn } from "./local-date.js";
 import { effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory } from "./accounting-rules.js";
-import { isMcpReference } from "./lightyear/day-source.js";
 import { tradeHistory } from "./lightyear/trade-history.js";
 import { defaultUsdPoolStore } from "./lightyear/usd-pool.js";
 import { readStatementBalances } from "./statement-balance-store.js";
@@ -158,7 +157,7 @@ function recordedFrequency(account: string, month: string): "monthly" | "per_tra
 /** `todayUtc`: Lightyear dates and the booking tools' closed-period rules are UTC. */
 function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): LightyearSourceAccount[] {
   const accounts = new Set(fileAccounts.filter(account => LIGHTYEAR_ACCOUNT.test(account)));
-  const latest = new Map<string, { date: string; style: "monthly" | "per_trade"; csv: boolean }>();
+  const latest = new Map<string, { date: string; style: "monthly" | "per_trade" }>();
   try {
     tradeHistory.reset(); // another process may have booked since the last read
     for (const row of tradeHistory.read() ?? []) {
@@ -169,10 +168,7 @@ function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): L
       if (row.kind === "Distribution" || row.journal_id === null) continue;
       const known = latest.get(account);
       const style = row.kind === "Mixed" || row.kind === "Monthly" ? "monthly" : "per_trade";
-      const csv = row.kind === "Mixed" ? row.mixed_summary?.source !== "lightyear_mcp" : row.kind === "Monthly" || !isMcpReference(row.reference);
-      if (known === undefined || row.date > known.date) latest.set(account, { date: row.date, style, csv });
-      // Same day: a CSV booking there keeps the overlap (the file may lack that day's later fills).
-      else if (row.date === known.date && csv && !known.csv) latest.set(account, { ...known, csv: true });
+      if (known === undefined || row.date > known.date) latest.set(account, { date: row.date, style });
     }
   } catch {
     latest.clear(); // dates are optional; detection still uses the other evidence
@@ -195,7 +191,7 @@ function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): L
     const recorded = nextDay.endsWith("-01") ? recordedFrequency(lightyear_account, nextDay.slice(0, 7)) : undefined;
     const style = recorded ?? booked.style;
     const next = nextDay.endsWith("-01") ? nextDay.slice(0, 7) : addMonths(booked.date.slice(0, 7), 1);
-    const from = booked.style === "per_trade" && booked.csv ? booked.date : nextDay;
+    const from = booked.style === "per_trade" ? booked.date : nextDay;
     return {
       lightyear_account,
       booked_through: booked.date,

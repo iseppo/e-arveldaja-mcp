@@ -11,7 +11,6 @@ import type { Journal } from "../types/api.js";
 import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./monthly-buys.js";
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
 import type { PoolPosting, UsdPoolRecord, UsdPoolStore } from "./usd-pool.js";
-import { isMcpReference } from "./day-source.js";
 import { mixedRefs, mixedTitle, validMixed, type MixedMonth, type MixedSummary } from "./monthly-mixed.js";
 import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, methodChangeSchema, type CostBasisSummary, type CostMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
 import { periodAfter, periodAt, storedPeriods, type CostMethodPeriod } from "./cost-method-periods.js";
@@ -617,22 +616,6 @@ export function tradeHistoryHold(
   const groups = history.filter(h => h.monthly_summary);
   const mixed = commands.find(c => c.mixed)?.mixed?.summary;
   const mixedHistory = history.filter(h => h.mixed_summary);
-  // MCP and CSV can give the same conversion different references. A linked
-  // conversion cannot be shared with another source in an MCP-booked month.
-  const mcpMonth = mixed?.source === "lightyear_mcp" ? mixed.month : undefined;
-  // Income keeps its own conversion: both are named by MCP, so the month's journal shows that it does not hold it.
-  const separate = (conversion: string, month: MixedSummary) => isMcpReference(conversion) && !mixedRefs(month).includes(conversion);
-  for (const h of history) {
-    const saved = h.mixed_summary;
-    if (mcpMonth && h.conversion_reference && h.date.startsWith(mcpMonth) && !(h.kind === "Distribution" && separate(h.conversion_reference, mixed!))) return overlap;
-    if (saved?.source !== "lightyear_mcp") continue;
-    if (mcpMonth && mixed && (mixed.lightyear_account === saved.lightyear_account) !==
-        (mixed.account_digest === saved.account_digest)) {
-      return "The selected Lightyear MCP account does not match the saved account identity. Check the broker account and previous reconciliation.";
-    }
-    if (commands.some(c => (c.conversion_reference || c.tradeType === "Conversion") && c.date.startsWith(saved.month) &&
-        !(!c.tradeType && c.conversion_reference && separate(c.conversion_reference, saved)))) return overlap;
-  }
   const known = new Map([...groups, ...mixedHistory].map(h => [h.reference, h.journal_id]));
   const members: TradeClaim[] = mixed ? mixed.rows.map(r => ({ ...r, reporting_method: mixed.reporting_method })) : [...commands];
   const basis = members.find(c => c.cost_basis)?.cost_basis;
@@ -726,7 +709,6 @@ export function tradeHistoryHold(
     if (/^LY:MONTH:/i.test(number) && (!j.id || known.get(number.slice(3)) !== j.id)) return missing;
     if (/^Lightyear \d{4}-\d{2} (?:EUR buys|trades) /.test(j.title ?? "") && !/^LY:MONTH:/.test(number)) return missing;
     if ((mixed ? creating : linked).has(number.replace(/^LY:/i, ""))) return overlap;
-    if (mcpMonth && /^(?:LY:)?CN-/i.test(number) && (!j.effective_date || j.effective_date.startsWith(mcpMonth))) return overlap;
     if ((mixed || basis) && isOrder(number) && (afterOpening(j.id, j.effective_date?.slice(0, 10)) ||
         (!review?.created?.has(j.id ?? 0) && j.registered !== true))) return overlap;
     if (monthly && isOrder(number)) {
@@ -776,8 +758,6 @@ export function tradeHistoryHold(
       if (!mixedEventsMatch(records ?? [], history)) return missing;
       for (const event of records ?? []) {
         if (event.record !== "event") continue;
-        if (mcpMonth && ["conversion_out", "buy_relief", "sell_in"].includes(event.kind) &&
-            new Date(event.ts * 1000).toISOString().startsWith(mcpMonth)) return overlap;
         if ((mixed ? creating : linked).has(event.ref)) return overlap;
         if (event.kind === "buy_relief" && conflicts(event.ref, event.reporting_method)) return policy;
         if (event.kind === "buy_relief" || event.kind === "sell_in") {

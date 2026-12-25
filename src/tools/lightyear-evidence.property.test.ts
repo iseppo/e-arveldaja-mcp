@@ -2,7 +2,7 @@ import { afterEach, beforeEach, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import {
-  book, conserved, dayAfter, dayBefore, deposit, events, files, forgetBooks, held, input, journals, MARCH_FIRST, MARCH_LAST, mcpRef, named, open, openings, OTHER_ID, rateOf, records, revalue, same, start, times, TODAY, tool, usdOn,
+  book, conserved, dayAfter, dayBefore, deposit, events, files, forgetBooks, held, input, journals, MARCH_FIRST, MARCH_LAST, keyOf, named, open, openings, OTHER_ID, rateOf, records, revalue, same, start, times, TODAY, tool, usdOn,
   type Books, type Method, type Part, type Source,
 } from "../__fixtures__/lightyear-books.js";
 import { usdAfter, valued } from "../__fixtures__/lightyear-ledger-model.js";
@@ -158,7 +158,7 @@ it(`a deleted draft is booked again or named, over ${seeds.length} random histor
     if (!gone) return undefined;
     base.env!.ledger.set(gone.id!, { ...gone, is_deleted: true });
     const after = await book(rows, { source, from: MARCH_FIRST, through: MARCH_LAST, withoutLots: true }, BOTH, { ...base, text: "" });
-    const row = rows.find(candidate => gone.document_number === `LY:${candidate.ref}`)!, refs = [row.ref, mcpRef(row)];
+    const row = rows.find(candidate => gone.document_number === `LY:${candidate.ref}`)!, refs = [row.ref, keyOf(row)];
     const live = journals(after).some(journal => !journal.is_deleted && refs.some(ref => journal.document_number === `LY:${ref}`));
     if (!live && !named(after, row) && !after.text.includes(String(gone.id))) found.push(`${source}: the deleted ${row.kind} is neither booked nor named`);
   }

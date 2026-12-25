@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, content, events, files, forgetBooks, held, input, journals, mcpRef, OLD_BOOKS, oldBooks, openings, start, times, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
+import { book, content, events, files, forgetBooks, held, input, journals, keyOf, OLD_BOOKS, oldBooks, openings, start, times, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
 import { twinConversion } from "../__fixtures__/lightyear-twin.js";
 import type { Journal } from "../types/api.js";
@@ -205,7 +205,7 @@ describe("a change of source", () => {
     // The reading from that day names what was left out, and April is booked.
     const after = await book(rows, part, ["distributions"], first);
     expect(times(after, rows[2]!)).toBe(1);
-    expect(after.log).toContain(source === "csv" ? rows[1]!.ref : mcpRef(rows[1]!));
+    expect(after.log).toContain(source === "csv" ? rows[1]!.ref : keyOf(rows[1]!));
   });
 });
 

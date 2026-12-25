@@ -107,7 +107,7 @@ function dropBookedReviewWarnings(warnings: string[], bookedRows: readonly Light
 }
 
 export function distributionContentKey(d: LightyearDistribution): string {
-  return JSON.stringify([d.date, d.type, d.ticker, d.isin, d.currency, d.gross_amount, d.fee, d.net_amount, d.tax_amount]);
+  return JSON.stringify([d.broker_reference ?? "", d.date, d.type, d.ticker, d.isin, d.currency, d.gross_amount, d.fee, d.net_amount, d.tax_amount]);
 }
 
 /**

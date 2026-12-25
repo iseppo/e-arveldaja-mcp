@@ -1,3 +1,4 @@
+import { ORDER_REFERENCE } from "./movement-key.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { isStrictDate } from "../strict-date.js";
@@ -136,7 +137,7 @@ export function validOrderAmounts(row: AccountStatementRow): boolean {
 }
 
 export function validStatementOrder(row: AccountStatementRow): boolean {
-  return /^OR-[A-Z0-9-]{1,60}$/.test(row.reference) && isinPattern.test(row.isin) &&
+  return ORDER_REFERENCE.test(row.reference) && isinPattern.test(row.isin) &&
     /^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/.test(row.ticker) && validOrderAmounts(row);
 }
 

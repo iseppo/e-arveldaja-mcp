@@ -27,8 +27,7 @@ import { extractDistributions } from "./distribution-extraction.js";
 import { statementDay } from "./conversion-reservations.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
 import { OwnerStop } from "./own-entries.js";
-import type { DayRule } from "./cross-source.js";
-import type { RowOutcomes } from "./row-outcomes.js";
+import type { Books, RowOutcomes } from "./books.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { Journal } from "../types/api.js";
 
@@ -55,9 +54,7 @@ export interface LightyearTradesPlanInput {
   /** Where the USD pool starts, when it has to start anew. */
   poolOpening?: (journals: readonly Journal[]) => Promise<PoolOpeningPlan | undefined>;
   /** What became of every row that was read (row-outcomes.ts). What this source may not book is listed, never booked. */
-  days?: (journals: readonly Journal[]) => DayRule;
-  /** Called with the day rule before anything is planned. Throws when the reading does not show enough. */
-  begin?: (days: DayRule) => Promise<void>;
+  days?: (journals: readonly Journal[]) => Books;
   /** One journal is made of the whole month, so its caller refuses a month with a day that this source may not book. */
   wholeMonth?: boolean;
   accounts: {
@@ -68,12 +65,12 @@ export interface LightyearTradesPlanInput {
 
 /** Rows that this source may not book, in order of date: those the other source booked as duplicates, the rest with the way out. */
 function listedRows(rows: ReadonlyArray<InvestmentTrade | PoolConversion>, outcomes: RowOutcomes): TradeResultRow[] {
-  const other = (id: number | null, by: string) => by === "owner" ? `Entry ${id}, made by hand, books it (the owner's answer).` : `Journal ${id}, booked under another Lightyear reference, has the same day, security, side and quantity.`;
+  const other = (id: number | null, by: string) => by === "owner" ? `Entry ${id}, made by hand, books it (the owner's answer).` : `Journal ${id} books it.`;
   return rows.flatMap((row): TradeResultRow[] => {
     const outcome = outcomes.of(row.reference);
     const base = { reference: row.reference, ticker: "ticker" in row ? row.ticker : "", type: "ticker" in row ? row.type : "Conversion", date: row.date, eur_amount: 0 };
     return outcome.state === "held" ? [{ ...base, status: "skipped", skip_reason: outcome.message, candidate_journal_ids: outcome.ids }]
-      : outcome.state === "booked" && (outcome.by === "other_source" || outcome.by === "owner") ? [{ ...base, status: "duplicate", ...(outcome.id === null ? {} : { journal_id: outcome.id }), skip_reason: other(outcome.id, outcome.by) }] : [];
+      : outcome.state === "booked" && ["month", "earlier", "owner"].includes(outcome.by) ? [{ ...base, status: "duplicate", ...(outcome.id === null ? {} : { journal_id: outcome.id }), skip_reason: other(outcome.id, outcome.by) }] : [];
   }).sort((a, b) => a.date.localeCompare(b.date));
 }
 
@@ -93,10 +90,9 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const gainsWarnings: string[] = [];
   const guard = await BookingGuard.load(api);
   const days = input.days?.(guard.journals);
-  if (days) await input.begin?.(days);
-  const outcomes: RowOutcomes = await days?.outcomes() ?? { of: () => ({ state: "open" }), settled: new Set(), shared: new Set(), questions: [], answered: new Set() };
+  const outcomes: RowOutcomes = await days?.outcomes() ?? { of: () => ({ state: "open" }), questions: [], answered: new Set(), answers: [], notes: [] };
   if (outcomes.issue) throw new OwnerStop("lightyear_own_entries", outcomes.issue);
-  const isTogether = (reference: string) => { const outcome = outcomes.of(reference); return outcome.state === "booked" && (outcome.by === "together" || outcome.by === "month"); };
+  const isTogether = (reference: string) => { const outcome = outcomes.of(reference); return outcome.state === "booked" && outcome.by === "month"; };
   let statementConversions = extractPoolConversions(rows).filter(conversion => !isTogether(conversion.reference));
   const existing = resolveExistingRefs(guard.journals, [
     ...trades.map(t => ({ reference: t.reference, date: t.date })),

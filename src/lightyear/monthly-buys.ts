@@ -1,3 +1,4 @@
+import { ORDER_REFERENCE } from "./movement-key.js";
 import { z } from "zod";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
@@ -72,7 +73,7 @@ export function monthlySummary(
     const cash = exactCents(row.gross_amount), net = exactCents(row.net_amount), fee = exactCents(row.fee);
     if (row.type !== "Buy" || row.ccy !== "EUR" || ![0, 1].includes(row.fx_rate) || row.tax_amount !== 0 ||
         lightyearTimestampSeconds(row.date) === null || date.slice(0, 7) !== month || row.date.trim() !== row.date ||
-        !/^OR-[A-Z0-9-]{1,60}$/.test(reference) || refs.has(reference) ||
+        !ORDER_REFERENCE.test(reference) || refs.has(reference) ||
         !/^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/.test(ticker) || !/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(isin) ||
         KNOWN_CASH_EQUIVALENT_TICKERS.has(ticker) || !(quantity > 0) || !(price_per_share > 0) ||
         cash === null || net === null || fee === null || net <= 0 || fee < 0 || cash !== net + fee ||

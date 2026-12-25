@@ -29,6 +29,7 @@ export interface InvestmentTrade {
   date: string;           // YYYY-MM-DD
   datetime: string;       // original DD/MM/YYYY HH:MM:SS for matching
   reference: string;
+  broker_reference?: string;
   ticker: string;
   isin: string;
   type: "Buy" | "Sell";
@@ -374,6 +375,7 @@ export function extractTrades(rows: AccountStatementRow[]): TradeExtractionResul
       date: statementDay(row.date) ?? parseLightyearDate(row.date),
       datetime: row.date,
       reference: row.reference,
+      ...(row.broker_reference === undefined ? {} : { broker_reference: row.broker_reference }),
       ticker: row.ticker,
       isin: row.isin,
       type: row.type,

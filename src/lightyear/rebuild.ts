@@ -567,7 +567,7 @@ export function parseRebuildArgs(argv: readonly string[]): RebuildArgs {
   };
 }
 
-const SAFE_REF = /^[A-Z]{2}-[A-Z0-9]{6,16}$/;
+const SAFE_REF = /^[A-Z]{2}-(?:[A-Z0-9]{6,16}|\d{8}T\d{6}-[A-Z0-9._+/-]{1,90})$/;
 
 /** A document number for the report: `LY:<ref>` with an unsafe ref (CSV-controlled text) becomes `LY:<unsafe>`. */
 export function safeDocumentNumber(documentNumber: string | null): string {

@@ -12,15 +12,16 @@ import { STATE_STORE_FILES } from "../tools/accounting-data-transfer.js";
 import type { Journal } from "../types/api.js";
 import { lightyearStatementCsv } from "./lightyear-rows.js";
 import { valued, type Held } from "./lightyear-ledger-model.js";
-import { parseActivity } from "../lightyear/mcp-activity.js";
 import { movement, type Row, type Spec } from "./lightyear-moves.js";
 import { BANK_JOURNAL, poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "./lightyear-pool-harness.js";
+import { useMovementKeys } from "./lightyear-names.js";
 import { twinDeposit, twinPages, twinRows, type Twin } from "./lightyear-twin.js";
 
 /**
  * Books that the three Lightyear tools fill from synthetic movements, over the rules bundle of a temporary folder. The test file
  * mocks bounded-read, file-validation, progress and audit-log, and hands out {@link files}.
  */
+useMovementKeys();
 export const files = new Map<string, string>();
 export const TODAY = "2026-10-31", MARCH_FIRST = "2026-03-01", MARCH_LAST = "2026-03-31";
 const ORIGINAL_RULES_DIR = process.env.EARVELDAJA_RULES_DIR;
@@ -228,23 +229,12 @@ export const content = (books: Books) => [
   ...events(books).map(event => JSON.stringify([event.kind, event.ts, event.usd_cents, event.eur_cents])),
 ].sort();
 export const same = (one: Books, other: Books) => JSON.stringify(content(one)) === JSON.stringify(content(other));
-const mcpRefs = new Map<string, string>();
 /** Another id of the same Lightyear account. */
 export const OTHER_ID = "acct-other";
-/** The reference that the tools give the row when it comes from Lightyear MCP. */
-export function mcpRef(row: Row, account_id = "acct-example"): string {
-  const key = JSON.stringify([account_id, row.twin.item]), known = mcpRefs.get(key);
-  if (known) return known;
-  // Also a movement that settles only after the day of the test has a reference already.
-  const settled = row.twin.item.bookedTime.slice(0, 10), clock = new Date(), isEarly = vi.isFakeTimers() && clock.toISOString().slice(0, 10) <= settled;
-  if (isEarly) vi.setSystemTime(Date.parse(settled) + 2 * 86_400_000);
-  const reading = parseActivity({ account_id, booked_through: new Date().toISOString().slice(0, 10), reconciled: true, from: "2026-01-01", through: settled, read_from: "2026-01-01", pages: twinPages([row.twin]) })!;
-  if (isEarly) vi.setSystemTime(clock);
-  const ref = [...reading.earlyRows, ...reading.rows][0]!.reference;
-  mcpRefs.set(key, ref);
-  return ref;
-}
-export const refsOf = (row: Row) => [row.ref, mcpRef(row), mcpRef(row, OTHER_ID)];
+/** What the tools call the row, whichever source it comes from. */
+export const keyOf = (row: Row): string => parseAccountStatement(lightyearStatementCsv(twinRows([row.twin])))[0]!.reference;
+/** Its key, and the broker's reference that earlier versions wrote. */
+export const refsOf = (row: Row) => [keyOf(row), row.ref];
 /** How often a row is in the books, from either source: by its own entry or its pool event. */
 export const times = (books: Books, row: Row) => {
   const refs = refsOf(row);

@@ -1,3 +1,4 @@
+import { CONVERSION_REFERENCE, ORDER_REFERENCE } from "./movement-key.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -86,11 +87,11 @@ export function validMixed(summary: MixedSummary, postings: PoolPosting[]): bool
     if (summary.source && (r.ccy === "USD" ? !r.conversion_reference && !r.pool : r.ccy !== "EUR" || r.conversion_reference)) return false;
     const ts = lightyearTimestampSeconds(r.date.split("-").reverse().join("/") + " " + r.time);
     if (ts === null || r.date.slice(0, 7) !== month || !["Buy", "Sell", "Conversion"].includes(r.tradeType) ||
-        (r.conversion_reference && !/^CN-[A-Z0-9-]{1,60}$/.test(r.conversion_reference)) ||
+        (r.conversion_reference && !CONVERSION_REFERENCE.test(r.conversion_reference)) ||
         (r.pool && (!/^[a-f0-9]{64}$/.test(r.pool.source_digest) || !/^[a-f0-9]{64}$/.test(r.pool.valuation_sha256) ||
           !Number.isSafeInteger(r.pool.usd_cents) || !Number.isSafeInteger(r.pool.eur_cents))) ||
-        (r.tradeType === "Conversion" ? !r.pool || !/^CN-[A-Z0-9-]{1,60}$/.test(r.reference) :
-          !/^OR-[A-Z0-9-]{1,60}$/.test(r.reference) || !/^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/.test(r.ticker) ||
+        (r.tradeType === "Conversion" ? !r.pool || !CONVERSION_REFERENCE.test(r.reference) :
+          !ORDER_REFERENCE.test(r.reference) || !/^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/.test(r.ticker) ||
           !/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(r.isin) || !(r.quantity > 0) ||
           (r.tradeType === "Sell" && reporting_method === "efs_micro_abridged_cost" && !r.cost_basis))) return false;
   }

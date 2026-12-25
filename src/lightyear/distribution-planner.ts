@@ -9,7 +9,7 @@ import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { toPoolStatementRows } from "./statement-events.js";
 import { poolSourceDigest } from "./pool-statement.js";
 import type { OwnEntryAnswer } from "./own-entries.js";
-import type { RowOutcomes } from "./row-outcomes.js";
+import type { RowOutcomes } from "./books.js";
 import type { PoolOpeningPlan } from "./pool-opening.js";
 import type { Account, Journal, Posting } from "../types/api.js";
 import { validatePostingDimensions } from "../account-validation.js";
@@ -125,8 +125,8 @@ export interface LightyearDistributionsPlanInput {
   poolOpening?: (journals: readonly Journal[]) => Promise<PoolOpeningPlan | undefined>;
   /** The chart, for the legacy-booking check. */
   chart: Account[];
-  /** Turns income of days this source may not book into review rows, and leaves out what the other source booked (day-source.ts). */
-  withoutClosedDays?: (distributions: LightyearDistribution[], journals: readonly Journal[]) => Promise<{ distributions: LightyearDistribution[]; warnings: string[]; outcomes?: RowOutcomes; answers?: OwnEntryAnswer[]; read?: readonly Journal[] }>;
+  /** Leaves out income that is booked in another way, and holds what an entry made by hand may book (books.ts). */
+  withoutBooked?: (distributions: LightyearDistribution[], journals: readonly Journal[]) => Promise<{ distributions: LightyearDistribution[]; warnings: string[]; outcomes?: RowOutcomes; answers?: OwnEntryAnswer[]; read?: readonly Journal[] }>;
   accounts: {
     broker_account: number; broker_dimension_id?: number; income_account: number; interest_account: number;
     fund_distribution_account: number; reward_account: number; tax_account?: number; fee_account: number;
@@ -137,7 +137,7 @@ export interface LightyearDistributionsPlanInput {
 export async function planLightyearDistributions(input: LightyearDistributionsPlanInput): Promise<{ projection: DistributionsProjection; guard: BookingGuard }> {
   const { api, rows, accounts } = input;
   const guard = await BookingGuard.load(api);
-  const checked = await input.withoutClosedDays?.(input.distributions, guard.journals), { distributions: own, warnings } = checked ?? { distributions: input.distributions, warnings: [] };
+  const checked = await input.withoutBooked?.(input.distributions, guard.journals), { distributions: own, warnings } = checked ?? { distributions: input.distributions, warnings: [] };
   const existing = resolveExistingRefs(guard.journals, own.map(d => ({ reference: d.reference, date: d.date })));
   const distinct = new Map(own.filter(d => existing.refs.has(d.reference))
     .map(d => [JSON.stringify([d.reference, distributionContentKey(d)]), d]));

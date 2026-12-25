@@ -1,6 +1,7 @@
 import { isStrictDate } from "../strict-date.js";
 import { parseCSV } from "../csv.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
+import { keyed } from "./movement-key.js";
 
 // Known Lightyear cash-sweep / cash-equivalent instruments. Lightyear's capital
 // gains report does not cover these, so we book buy/sell only for EUR-denominated
@@ -20,7 +21,10 @@ export const REQUIRED_GAINS_HEADERS = ["Date", "Ticker", "Name", "ISIN", "Countr
 export interface AccountStatementRow {
   row_index: number;
   date: string;           // DD/MM/YYYY HH:MM:SS
-  reference: string;      // OR-xxx, CN-xxx, DT-xxx, WL-xxx, IN-xxx, RW-xxx
+  /** The key of the movement (movement-key.ts). */
+  reference: string;
+  /** What the broker calls it (OR-xxx, CN-xxx, DT-xxx, WL-xxx, IN-xxx, RW-xxx). Tells two movements with one key apart. */
+  broker_reference?: string;
   ticker: string;
   isin: string;
   type: "Buy" | "Sell" | "Conversion" | "Deposit" | "Withdrawal" | "Distribution" | "Dividend" | "Interest" | "Reward";
@@ -181,7 +185,7 @@ export function parseAccountStatement(csv: string): AccountStatementRow[] {
       tax_amount: numberAt(12),
     });
   }
-  return rows;
+  return keyed(rows);
 }
 
 /** Keep the statement clock. A malformed day must never look like an absent FIFO row. */

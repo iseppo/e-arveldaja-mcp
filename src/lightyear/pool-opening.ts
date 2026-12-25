@@ -3,7 +3,7 @@ import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal } from "../types/api.js";
 import { addUtcDays } from "../date-utils.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
-import type { DayRule } from "./cross-source.js";
+import type { Books } from "./books.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { canonicalPoolPostings, isEurJournal, journalBrokerNetCents } from "./journal-evidence.js";
 import { HISTORY_FROM, historyGap, type UsdMove } from "./mcp-activity.js";
@@ -62,7 +62,7 @@ export interface PoolOpeningInput {
   key: PoolKey;
   records: readonly UsdPoolRecord[];
   journals: readonly Journal[];
-  days: Pick<DayRule, "outcomes">;
+  days: Pick<Books, "outcomes">;
   /** Rows of this run, and everything that was read. */
   rows: readonly AccountStatementRow[];
   reading: readonly AccountStatementRow[];
@@ -98,7 +98,7 @@ const MOVES: Partial<Record<PoolRole, string>> = { distribution_in: "income", se
 const moveName = (event: StatementPoolEvent) => `${wrapUntrustedOcr(event.ref)} (${event.ts === null ? "" : `${statementDayOf(event.ts)} `}${MOVES[event.role] ?? "movement"} ${money(event.usd ?? 0, "USD")})`;
 
 /** USD movements up to the end of a day that nothing shows as booked, for the preview of an opening that the owner approves. */
-export async function unbookedUpTo(as_of: string, reading: readonly AccountStatementRow[], records: readonly UsdPoolRecord[], days: Pick<DayRule, "outcomes">): Promise<{ refs: string[]; names: string[] }> {
+export async function unbookedUpTo(as_of: string, reading: readonly AccountStatementRow[], records: readonly UsdPoolRecord[], days: Pick<Books, "outcomes">): Promise<{ refs: string[]; names: string[] }> {
   const logged = new Set(records.flatMap(record => record.record === "event" ? [record.ref] : [])), outcomes = await days.outcomes();
   const found = statementPool(reading).events.filter(event => LOGGED_POOL_ROLES.has(event.role) && event.ts !== null && statementDayOf(event.ts) <= as_of && !logged.has(event.ref) && !["booked", "broken"].includes(outcomes.of(event.ref).state));
   return { refs: found.map(event => event.ref), names: found.map(moveName) };
@@ -161,7 +161,7 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
     return after(inRun.has(event.ref) ? opening : base, order) ? [{ ...event, order, day: statementDayOf(order.ts) }] : [];
   });
   const outcomes = await input.days.outcomes(), isBooked = (ref: string) => logged.has(ref) || ["booked", "broken"].includes(outcomes.of(ref).state);
-  const { adopted, not_adopted } = await bookedIncome(input, open, isBooked, outcomes.shared), taken = new Set(adopted.map(event => event.ref));
+  const { adopted, not_adopted } = await bookedIncome(input, open, isBooked, new Set<number>()), taken = new Set(adopted.map(event => event.ref));
   const last = open.filter(event => !taken.has(event.ref) && isBooked(event.ref)).map(event => event.day).sort().at(-1);
   // Income depends on nothing before it, so it stays in the pool behind a new opening. Everything else that is logged lies before one.
   const recent = view.events.filter(event => event.kind !== "distribution_in").at(-1);
@@ -207,7 +207,7 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
     recorded = poolStateAtEnd(old.value);
   }
   // What earlier versions booked as one entry left the EUR value of the other USD as it was. Any other movement changed it, even when the USD is the same again.
-  const loose = open.filter(event => event.day <= as_of && after(base, event.order) && !taken.has(event.ref) && !outcomes.settled.has(event.ref));
+  const loose = open.filter(event => event.day <= as_of && after(base, event.order) && !taken.has(event.ref));
   const unexplained = loose.filter(event => isBooked(event.ref)).map(moveName), unbooked = loose.filter(event => !isBooked(event.ref)).map(moveName);
   const plan = { kind: last !== undefined ? "transition" as const : "start" as const, as_of, recorded, statement_usd_cents, adopted: adopted.filter(event => event.ts > until.ts), not_adopted, unexplained, unbooked };
   const { usd_cents, eur_cents } = recorded ?? { usd_cents: 0, eur_cents: 0 };

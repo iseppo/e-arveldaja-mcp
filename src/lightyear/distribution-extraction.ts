@@ -40,6 +40,7 @@ export interface LightyearDistribution {
   row_index: number;
   date: string;
   reference: string;
+  broker_reference?: string;
   type: AccountStatementRow["type"];
   ticker: string;
   isin: string;
@@ -156,6 +157,7 @@ export function extractDistributions(
     row_index: row.row_index,
     date: statementDay(row.date) ?? parseLightyearDate(row.date),
     reference: row.reference,
+    ...(row.broker_reference === undefined ? {} : { broker_reference: row.broker_reference }),
     type: row.type,
     ticker: row.ticker,
     isin: row.isin,

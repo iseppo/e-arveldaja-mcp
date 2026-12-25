@@ -6,6 +6,7 @@ import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { monthEnd } from "./monthly-buys.js";
+import { keyed, movementKey } from "./movement-key.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
 import { statementPool } from "./statement-events.js";
 import { extractTrades } from "./trade-extraction.js";
@@ -72,6 +73,7 @@ const cancelledOther = z.object({ fee: zeroMoney.optional(), taxAmount: z.never(
 const conversion = z.object({ taxAmount: z.never().optional(), fromAmount: money, toAmount: money, rate: z.number().positive(), fee: money, waivedFee: money.optional() });
 const income = z.object({ grossAmount: money, netAmount: money, taxAmount: money.optional(), fee: money.optional(),
   originalCurrency: z.string(), payoutCurrency: z.string(), isSavingsInstrument: z.boolean().optional(), conversion: z.never().optional() });
+const isSavingsIncome = (details: unknown) => z.object({ isSavingsInstrument: z.literal(true) }).safeParse(details).success;
 /** Orders executed together: the outer amount already covers them, so they are read one by one and must add up to it. */
 const grouped = z.object({ taxAmount: z.never().optional(), orders: z.array(z.object({ instrumentId: z.string(), state: z.string(), details: z.unknown() })).min(1) });
 const groupedPart = z.object({ side: z.enum(["BUY", "SELL"]), totalCostOrProceeds: money, fillTime: z.string() });
@@ -168,7 +170,8 @@ function readActivity(input: unknown) {
   const currentCoverage = data.booked_through === todayUtc && to < todayUtc;
   const account_digest = digest(data.account_id);
   const rows: AccountStatementRow[] = [];
-  const seen = new Set<string>();
+  /** Items seen, and how often. */
+  const seen = new Map<string, number>();
   const instruments = new Map<string,string>();
   let ignored = 0, later = 0, before = 0, last = Infinity;
   /** Month form: orders filled before the month but booked in it (not in this draft; see earlyOrders). */
@@ -182,7 +185,7 @@ function readActivity(input: unknown) {
   /** USD movements after the period: they belong to the balance that Lightyear shows now. */
   const laterUsd: UsdMove[] = [];
   /** Those of them that settled inside the period. */
-  const settledInside = new Set<string>();
+  const settledInside = new Set<string>(), settledKeys = new Set<string>();
   const readFrom = data.read_from ?? from;
   requireEvidence(isStrictDate(readFrom));
   if (readFrom > from) {
@@ -210,12 +213,7 @@ function readActivity(input: unknown) {
       const filled = execution?.fillTime ?? i.time;
       const effective = utc(filled);
       if (execution) requireEvidence(day <= effective && effective <= booked);
-      // The identity hashes the fill instant in one canonical form, so the same
-      // execution keeps its reference however the timestamp is written. This
-      // normalisation changed `-MCP-` references only for pre-release per-trade
-      // and income journals; v0.51.0 never created such journals.
-      const instant = new Date(filled).toISOString().replace(/\.000Z$/, "Z");
-      const identity = (ccy: string, amount: number) => digest(JSON.stringify([account_digest,i.type,instant,i.instrumentId,ccy,amount]));
+      const date = effective.split("-").reverse().join("/") + " " + filled.slice(11,19);
       const early = effective < from && (i.type === "CONVERSION" || (!!i.amount && i.amount.currency !== "EUR"));
       // A later part of a longer reading: what listActivity would not have listed for the period alone.
       compared = effective < from && !early && (booked < from || data.month !== undefined);
@@ -229,15 +227,17 @@ function readActivity(input: unknown) {
         if (effective < from && execution && i.amount) {
           const amount = cents(i.amount, i.amount.currency);
           const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
-          earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective,
-            side: execution.side === "BUY" ? "Buy" : "Sell", quantity: execution.filledQuantity,
-            ticker: security?.success ? security.data.symbol : "" });
+          const type = execution.side === "BUY" ? "Buy" as const : "Sell" as const, ticker = security?.success ? security.data.symbol : "";
+          requireEvidence(amount !== 0);
+          earlyOrders.push({ reference: movementKey({ date, type, ccy: i.amount.currency, ticker, quantity: execution.filledQuantity }) ?? "", date: effective,
+            side: type, quantity: execution.filledQuantity, ticker });
         } else if (effective < from && i.amount && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
           const amount = cents(i.amount, i.amount.currency);
           const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
-          earlyIncome.push({ reference: (i.type === "REWARD" ? "RW" : "IN") + "-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(),
-            date: effective, type: i.type, ccy: i.amount.currency, cents: amount,
-            ticker: security?.success ? security.data.symbol : "", isin: security?.success ? security.data.isin : "" });
+          const ticker = security?.success ? security.data.symbol : "";
+          const type = i.type === "REWARD" ? "Reward" as const : i.type === "DIVIDEND" ? "Dividend" as const : isSavingsIncome(i.details) ? "Distribution" as const : "Interest" as const;
+          earlyIncome.push({ reference: movementKey({ date, type, ccy: i.amount.currency, ticker, quantity: 0 }) ?? "",
+            date: effective, type: i.type, ccy: i.amount.currency, cents: amount, ticker, isin: security?.success ? security.data.isin : "" });
         }
         if (!early && !compared) continue;
       }
@@ -253,19 +253,15 @@ function readActivity(input: unknown) {
         requireEvidence(!instruments.has(i.instrumentId) || instruments.get(i.instrumentId) === signature);
         instruments.set(i.instrumentId,signature);
       }
-      const id = identity(ccy, amount);
-      if (seen.has(id)) {
-        throw new ActivityCheckError("activity_identical_items",
-          `Two ${i.type} items with the same instrument, currency and amount have the same time (${instant}). If new activity arrived while the pages were being read, one item is listed on two pages: read all pages again. ` +
-          "If they are still there twice, they cannot be told apart without a broker reference, so this activity is not booked. Use the Account Statement CSV for this period.");
-      }
-      seen.add(id);
-      const date = effective.split("-").reverse().join("/") + " " + filled.slice(11,19);
+      // Lightyear MCP shows no reference. The number of its likes in the reading keeps two equal movements apart, and both are then held.
+      const id = JSON.stringify([i.type, new Date(filled).toISOString(), i.instrumentId, ccy, amount]), alike = seen.get(id) ?? 0;
+      seen.set(id, alike + 1);
       const add = (prefix: string, type: AccountStatementRow["type"], gross: number, net: number, fee: number,
         fields: Partial<AccountStatementRow> = {}) => {
-        const reference = prefix + "-MCP-" + id.slice(0,32).toUpperCase();
-        if (early && booked >= from) settledInside.add(reference);
         const target = compared ? comparedRows : early ? earlyRows : rows;
+        // One name per item, until its key replaces it below.
+        const reference = `${prefix}-${digest(id).slice(0, 32)}-${alike}`;
+        if (early && booked >= from) settledInside.add(reference);
         target.push({ row_index: target.length, date, type, reference, ticker: security?.symbol ?? "", isin: security?.isin ?? "",
         quantity: 0, price_per_share: 0, gross_amount: gross/100, net_amount: net/100, ccy,
         fee: fee/100, tax_amount: 0, fx_rate: 0, ...fields });
@@ -317,6 +313,11 @@ function readActivity(input: unknown) {
         "cannot be read as a finished movement (unsupported kind, still pending, or amounts that do not add up). Nothing is left out silently, so this activity is not used.");
     } }
   }
+  for (const list of [rows, earlyRows, comparedRows]) {
+    const named = keyed(list);
+    named.forEach(row => { if (row.broker_reference !== undefined && settledInside.delete(row.broker_reference)) settledKeys.add(row.reference); });
+    list.splice(0, list.length, ...named);
+  }
   // Before anything pairs or values: every use of the activity sees the same rates.
   for (const list of [rows, earlyRows]) list.splice(0, list.length, ...withDealtRates(list).rows);
   const trades = extractTrades(rows).trades.filter(t=>!t.cash_equivalent);
@@ -325,7 +326,7 @@ function readActivity(input: unknown) {
   const isFund = (r: AccountStatementRow) => isOrderRow(r) && KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker);
   const once = (list: AccountStatementRow[]) => list.filter((r, i) => list.findIndex(o => o.reference === r.reference) === i);
   /** Dated before the period, settled in it and not shown to be booked with something else. They need a period of their own. */
-  const earlyForeign = earlyRows.filter(r => settledInside.has(r.reference) && !isFund(r) &&
+  const earlyForeign = earlyRows.filter(r => settledKeys.has(r.reference) && !isFund(r) &&
     (r.type === "Conversion" || data.month === undefined));
   // USD is booked in the order of its time. A movement of an earlier day may not have settled yet.
   const settled = addUtcDays(data.booked_through, -LIGHTYEAR_SETTLEMENT_WINDOW_DAYS);
@@ -338,7 +339,7 @@ function readActivity(input: unknown) {
   const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
     reason: `USD is booked in the order of its time, and an earlier movement can take up to ${LIGHTYEAR_SETTLEMENT_WINDOW_DAYS} days to appear. Book it from ${addUtcDays(parseLightyearDate(r.date), LIGHTYEAR_SETTLEMENT_WINDOW_DAYS)} on, with a period that includes its day.` }));
   const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || exchanged) && !held.size;
-  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, laterUsd, settledInside: settledInside as ReadonlySet<string>, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, laterUsd, settledInside: settledKeys as ReadonlySet<string>, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),

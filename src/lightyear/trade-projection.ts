@@ -403,7 +403,7 @@ interface TradesProjectionParams {
 /** Statement content of a trade row: same-reference rows collapse only when it is identical. */
 export function tradeContent(t: InvestmentTrade): string {
   return JSON.stringify([
-    t.datetime, t.ticker, t.isin, t.type, t.quantity, t.ccy, t.price_per_share, t.gross_amount_ccy, t.fee_eur,
+    t.broker_reference ?? "", t.datetime, t.ticker, t.isin, t.type, t.quantity, t.ccy, t.price_per_share, t.gross_amount_ccy, t.fee_eur,
   ]);
 }
 
