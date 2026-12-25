@@ -1,3 +1,4 @@
+import type { OwnEntryAnswer, OwnEntryQuestion } from "./own-entries.js";
 import type { LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
 import { distributionWarning, isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
@@ -36,6 +37,9 @@ export interface DistributionsProjection {
   totalDistributions: number;
   bookableCount: number;
   reviewRequired: number;
+  /** Questions about entries made by hand, and the answers that this plan saves. */
+  ownEntries?: OwnEntryQuestion[];
+  ownAnswers?: OwnEntryAnswer[];
 }
 
 interface DistributionsProjectionParams {

@@ -37,7 +37,7 @@ export function forgetBooks(): void {
 // ---- the tools -----------------------------------------------------------------
 export type Payload = Record<string, unknown> & {
   plan_handle?: string; error?: string; status?: string; cost_basis?: { closing_lots?: Array<{ carrying_cents: number }> };
-  needs_decision?: Array<{ as_of: string; meaning?: string; statement_usd: number | null; next_action: { tool: string; args: Record<string, unknown> }; in_doubt?: string[] }>;
+  needs_decision?: Array<{ code?: string; journal_id?: number; rows?: Array<{ reference: string }>; as_of: string; meaning?: string; statement_usd: number | null; next_action: { tool: string; args: Record<string, unknown> }; in_doubt?: string[] }>;
 };
 type Env = PoolToolEnv<Payload>;
 type Name = "trades" | "distributions" | "revaluation" | "parse";
@@ -121,6 +121,8 @@ export interface Part {
   skip?: string;
   /** MCP: another id for the same Lightyear account. */
   account?: string;
+  /** What an entry made by hand books, as the owner answers when a tool asks about it. Without it the question stays open. */
+  own?: ReadonlyMap<number, readonly Row[]>;
   /** More arguments of the tools. */
   more?: Record<string, unknown>;
 }
@@ -140,29 +142,38 @@ const sign = (from: string) => ({ complete_statement_confirmed: true, balances_a
 /** The USD at Lightyear at the end of a day. */
 export const usdOn = (rows: readonly Row[], before: Pick<Books, "usd" | "unseen">, as_of: string) => rows.filter(row => row.at.slice(0, 10) <= as_of).reduce((sum, row) => sum + row.usd, before.unseen ?? before.usd ?? 0);
 /** Runs both tools until neither has anything new. Every draft is confirmed before the next call, and a starting balance that the tools ask for. */
-export async function book(rows: readonly Row[], part: Part, order: Order, begin: Books, { changed = false, first = [] as readonly Twin[], shows = (as_of: string) => usdOn(rows, begin, as_of) } = {}): Promise<Books> {
+export async function book(rows: readonly Row[], part: Part, order: Order, begin: Books, { first = [] as readonly Twin[], shows = (as_of: string) => usdOn(rows, begin, as_of) } = {}): Promise<Books> {
   let now: Books = { ...begin, text: "" };
-  const given = () => input(part, rows, first);
-  for (let round = 0; round < 5; round++) {
-    const before = [now.env?.store.read()?.length ?? 0, now.env?.ledger.size ?? 0], asked = now.confirmed ?? 0, { balance } = now;
+  // After a change of source the tools may ask for an earlier start. A file for one monthly journal cannot have one: then the owner compares.
+  let since: string | undefined;
+  const isCompared = () => since !== undefined && part.source === "csv" && part.monthly;
+  const given = () => ({ ...input(since === undefined || isCompared() ? part : { ...part, [part.source === "mcp" ? "readFrom" : "from"]: since }, rows, first), ...(isCompared() ? { source_switch_boundary_confirmed: true } : {}) }), answers = new Map<number, string[]>();
+  for (let round = 0; round < 6; round++) {
+    const reach = since, before = [now.env?.store.read()?.length ?? 0, now.env?.ledger.size ?? 0], confirmed = now.confirmed ?? 0, { balance } = now;
     now.text = "";
     for (const name of order) {
       const env = tool(name, now);
-      const args = name === "distributions" ? { ...given(), ...part.more } : { ...given(), ...part.more, ...(changed && part.source === "mcp" ? { source_switch_boundary_confirmed: true } : {}), ...(part.skip ? { skip_tickers: part.skip } : {}), ...(now.balance ? { usd_balance: now.balance } : {}),
+      const own_entries = answers.size ? { own_entries: [...answers].map(([journal_id, books]) => ({ journal_id, books })) } : {};
+      const args = name === "distributions" ? { ...given(), ...own_entries, ...part.more } : { ...own_entries, ...given(), ...part.more, ...(part.skip ? { skip_tickers: part.skip } : {}), ...(now.balance ? { usd_balance: now.balance } : {}),
         ...(part.monthly ? { monthly_mixed: { ...sign(part.from), month: part.from.slice(0, 7) } } : {}),
         reporting_method: "efs_fair_value", ...(part.withoutLots ? {} : { cost_basis: { ...sign(part.from), method: begin.method, as_of: dayBefore(part.from), lots: begin.lots } }) };
       const { dry, exec } = await env.book(args), error = dry.payload.error;
+      // A saved answer is not given again. A new one is given at once, before anything else is decided.
+      answers.clear();
+      const asked = (dry.payload.needs_decision ?? []).filter(entry => entry.code === "lightyear_own_entry"), known = asked.filter(entry => part.own?.has(entry.journal_id!));
+      for (const { journal_id, rows: shown } of known) answers.set(journal_id!, part.own!.get(journal_id!)!.map(row => [row.ref, mcpRef(row)].find(ref => shown!.some(entry => entry.reference.includes(ref)))).filter(ref => ref !== undefined));
+      if (dry.payload.category === "lightyear_source_switch_boundary") since ??= /(?:with from|Statement from) (\d{4}-\d\d-\d\d)/.exec(error!)![1];
       if (exec.payload.category === "plan_drift") throw new Error(`${name}: a plan is refused right after its own preview`);
       const said = JSON.stringify([dry.payload, exec.payload]);
       now = { ...now, env, text: now.text + said, log: (now.log ?? "") + said };
       // Once everything is booked, positions cannot start from the same opening again.
       if (name === "trades") now = { ...now, refused: !!error && !/contains earlier bookings|overlaps an earlier booking/.test(error), lots: dry.payload.cost_basis?.closing_lots ?? now.lots };
-      const decision = dry.payload.needs_decision?.[0], shownFor = /with usd_balance: .*?as_of (\d{4}-\d\d-\d\d)/.exec(decision ? String(decision.meaning) : error ?? "")?.[1];
+      const decision = dry.payload.needs_decision?.find(entry => entry.code === "usd_pool_checkpoint_missing"), shownFor = /with usd_balance: .*?as_of (\d{4}-\d\d-\d\d)/.exec(decision ? String(decision.meaning) : error ?? "")?.[1];
       if (shownFor && !now.balance) { now = { ...now, balance: { usd: shows(shownFor) / 100, as_of: shownFor } }; continue; }
       const asOf = decision?.as_of ?? (error && /mode "opening" and as_of (\d{4}-\d\d-\d\d)/.exec(error)?.[1]);
-      if (asOf && now.confirmed === (begin.confirmed ?? undefined)) now = await open(rows, part, now, asOf, first);
+      if (asOf && !asked.length && now.confirmed === (begin.confirmed ?? undefined)) now = await open(rows, part, now, asOf, first);
     }
-    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === asked && now.balance === balance) break;
+    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === confirmed && !answers.size && since === reach && now.balance === balance) break;
   }
   if (process.env.LY_SEED) console.log(JSON.stringify(part), order.join(), content(now), [...now.text.matchAll(/"(?:error|skip_reason)":"[^"]{0,420}|FX review.{0,200}/g)].map(match => match[0]));
   return now;
@@ -213,7 +224,7 @@ const mcpRefs = new Map<string, string>();
 export function mcpRef(row: Row): string {
   const key = JSON.stringify(row.twin.item), known = mcpRefs.get(key);
   if (known) return known;
-  const day = row.twin.item.bookedTime.slice(0, 10), reading = parseActivity({ account_id: "acct-example", booked_through: "2026-10-31", reconciled: true, from: "2026-01-01", through: day, read_from: "2026-01-01",
+  const day = row.twin.item.bookedTime.slice(0, 10), reading = parseActivity({ account_id: "acct-example", booked_through: new Date().toISOString().slice(0, 10), reconciled: true, from: "2026-01-01", through: day, read_from: "2026-01-01",
     pages: twinPages([row.twin]) })!;
   const ref = [...reading.earlyRows, ...reading.rows][0]!.reference;
   mcpRefs.set(key, ref);

@@ -79,7 +79,7 @@ function validBasis(b: OrderCostBasis, date: string, side: string): boolean {
     b.allocations.reduce((sum, a) => sum + a.carrying_cents, 0) === b.carrying_cents;
 }
 
-function historyRefs(row: TradeHistoryRow): string[] {
+export function historyRefs(row: TradeHistoryRow): string[] {
   return [row.reference, ...(row.conversion_reference ? [row.conversion_reference] : []),
     ...(row.mixed_summary ? mixedRefs(row.mixed_summary) : row.monthly_summary?.rows.map(r => r.reference) ?? [])];
 }
@@ -182,7 +182,7 @@ export function orderRefs(command: TradeClaim): Set<string> {
 }
 
 /** A failed read proves nothing. */
-async function provenDeleted(id: number, get: (id: number) => Promise<Journal>): Promise<boolean> {
+export async function provenDeleted(id: number, get: (id: number) => Promise<Journal>): Promise<boolean> {
   try {
     const journal = await get(id);
     return journal?.id === id && journal.is_deleted === true;
@@ -571,7 +571,7 @@ export function duplicateMethodWarnings(duplicates: readonly { reference: string
     `${other.slice(0, 10).map(e => sandboxExternalText("LY:" + e.reference)).join(", ")}${other.length > 10 ? ", …" : ""}. They were not booked again. Check with the owner which report is the company's.`] : [];
 }
 
-function samePortfolio(a?: string, b?: string): boolean {
+export function samePortfolio(a?: string, b?: string): boolean {
   // An old row without the broker identifier cannot disprove overlap.
   return !a || !b || a === b;
 }

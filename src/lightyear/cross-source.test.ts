@@ -96,12 +96,8 @@ describe("Lightyear cross-source checks", () => {
     expect(await days.closed("2026-03-10")).toMatchObject({ state: "other", ids: [1] });
   });
 
-  it("does not count a transfer between the company's own accounts, and leaves out hand-made journals on request", async () => {
-    const hand = [twin(4, "KD-1")];
-    expect(await rule(hand).closed("2026-03-10")).toMatchObject({ state: "hand", ids: [4] });
-    expect(await rule(hand).closed("2026-03-10", false)).toBeUndefined();
-    expect(await rule(hand, undefined, "mcp", async () => true).closed("2026-03-10")).toBeUndefined();
-    expect(await rule(hand, undefined, "csv").closed("2026-03-10")).toBeUndefined();
+  it("a journal made by hand closes no day: it is a question about the rows near it", async () => {
+    for (const source of ["csv", "mcp"] as const) expect(await rule([twin(4, "KD-1")], undefined, source).closed("2026-03-10")).toBeUndefined();
   });
 
   it("recognises orders inside a live monthly journal of the other source", async () => {

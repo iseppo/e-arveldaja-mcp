@@ -904,7 +904,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       postings: [{ accounts_id: 1120, accounts_dimensions_id: null, type: "C", amount_cents: eur }, { accounts_id: 1550, accounts_dimensions_id: null, type: "D", amount_cents: eur }],
     },
     journal: {
-      id: journalId, document_number: `LY:${ref}`, effective_date: iso.slice(0, 10), registered: true, is_deleted: false,
+      id: journalId, title: "Lightyear Buy: 1.000000 AMD", document_number: `LY:${ref}`, effective_date: iso.slice(0, 10), registered: true, is_deleted: false,
       postings: [{ accounts_id: 1550, type: "D", amount: eur / 100 }, { accounts_id: 1120, type: "C", amount: eur / 100 }],
     },
   });
@@ -1027,7 +1027,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
   it.each([true, false])("date-only matches cannot reserve a FIFO row shared with a booked sale (reverse=%s)", async reverse => {
     const rows = [eurSale("OR-A", "10/07/2026"), eurSale("OR-B", "10/07/2026 11:00:00")];
     load(reverse ? rows.reverse() : rows, [gain("10/7/2026", "950", "1000")]);
-    const env = tradesTool({ journals: [{ id: 7, document_number: "LY:OR-B", effective_date: "2026-07-10", registered: true } as Journal] });
+    const env = tradesTool({ journals: [{ id: 7, title: "Lightyear Sell: 1.000000 AMD", document_number: "LY:OR-B", effective_date: "2026-07-10", registered: true } as Journal] });
     const { dry } = await env.book(withGains);
     expect(resultFor(dry.payload, "OR-A")?.status).toBe("skipped");
     expect(dry.payload.warnings?.join(" ")).toMatch(/Ambiguous gains report/);

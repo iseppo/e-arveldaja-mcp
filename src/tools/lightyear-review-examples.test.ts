@@ -182,21 +182,22 @@ it("a day that both sources booked, and a month mixed under 0.64, belong to neit
   }
 });
 
-it("a journal made by hand closes only its own day, and only for MCP", async () => {
+it("a journal made by hand is one question about the movements near it, from both sources", async () => {
   const ledger = new Map([[50, { id: 50, title: "aktsiad", document_number: "KD-7", effective_date: "2026-03-10", registered: true, is_deleted: false,
     postings: [{ accounts_id: 1120, type: "C", amount: 10 }, { accounts_id: 1550, type: "D", amount: 10 }] } as Journal]]);
   const twins = [twinOrder("2026-03-09T10:00:00Z", "Buy", "AMD", 0.25, 132, 1), user.buy.twin!];
   const from = async (source: Source) => { const env = tool("trades", { store: tool("trades").store, ledger } as unknown as Env); return (await env.run(args("trades", source, twins, false))).payload; };
   const mcp = await from("mcp");
-  expect(mcp.new_entries, text(mcp)).toBe(1);
-  expect(text(mcp)).toMatch(/On 2026-03-10 journal\(s\) 50 on the Lightyear broker account has no Lightyear reference.*book it by hand/);
-  expect((await from("csv")).new_entries).toBe(2);
+  for (const payload of [mcp, await from("csv")]) {
+    expect(payload.new_entries, text(payload)).toBe(0);
+    expect(payload.needs_decision).toEqual([expect.objectContaining({ code: "lightyear_own_entry", journal_id: 50, rows: [expect.objectContaining({ date: "2026-03-09" }), expect.objectContaining({ date: "2026-03-10" })] })]);
+  }
 });
 
 describe("income that an older version booked at the EUR of its conversion", () => {
-  it.each(["", "LY:"])("the pool starts again after that day, and nothing of the day is booked by itself (journal number %sIN-...)", async prefix => {
+  it.each([["", "Dividend"], ["LY:", "Dividend"], ["LY:", "Lightyear tulu: Interest"]])("the pool starts again after that day, and nothing of the day is booked by itself (journal number %sIN-..., %s)", async (prefix, title) => {
     const income = twinIncome(MORNING, "Interest", "USD", 34), all = [income, conversion, user.sale.twin];
-    const old = { id: 50, title: "Dividend", document_number: `${prefix}${income.rows[0]![1]}`, effective_date: "2026-03-10", registered: true, is_deleted: false,
+    const old = { id: 50, title, document_number: `${prefix}${income.rows[0]![1]}`, effective_date: "2026-03-10", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1120, type: "D", amount: 27.2 }, { accounts_id: 8320, type: "C", amount: 27.2 }] } as Journal;
     for (const name of ["trades", "distributions"] as const) {
       const env = tool(name); env.ledger.set(50, old);
@@ -204,10 +205,10 @@ describe("income that an older version booked at the EUR of its conversion", () 
       expect(env.created, shown).toHaveLength(0);
       expect(events(env)).toEqual([]);
       if (name === "trades") {
-        // The cents prove that the conversion is in the entry. The sale is in no entry.
-        expect(shown).toContain("usd_pool_before_opening");
         expect(shown).toContain(user.sale.twin.rows[0]![1]);
-        expect(shown).not.toContain("have no entry of their own");
+        // The title shows an entry of an earlier version, and its cents prove that the conversion is in it. About one made by hand the owner is asked.
+        if (title !== "Dividend") { expect(shown).toContain("usd_pool_before_opening"); expect(shown).not.toContain("have no entry of their own"); }
+        else expect(dry.payload.needs_decision).toEqual(expect.arrayContaining([expect.objectContaining({ code: "lightyear_own_entry", journal_id: 50 })]));
       }
     }
   });
@@ -319,10 +320,9 @@ it("round 5, BLOCKER 4: a journal made by hand on the day of a conversion stops 
     const { dry } = await env.book(args("trades", "mcp", [twinConversion(NEXT, "USD", 34, 27.2)], true));
     return { created: env.created.length, events: events(env).length, shown: text(dry.payload) };
   };
-  expect(await month("2026-03-10", 3.5)).toMatchObject({ created: 0, events: 0, shown: expect.stringMatching(/On 2026-03-10 journal\(s\) 50 on the Lightyear broker account has no Lightyear reference/) });
-  // On a day without a movement of the month it stops nothing, unless it moves the same amount.
-  expect(await month("2026-03-11", 3.5)).toMatchObject({ created: 1 });
-  for (const day of ["2026-03-10", "2026-03-11", "2026-03-17"]) expect(await month(day, 3.4)).toMatchObject({ created: 0, events: 0, shown: expect.stringMatching(/Journal 50 \(.* moves the same amount on the broker account.*partly booked by hand/) });
+  for (const day of ["2026-03-10", "2026-03-11", "2026-03-17"]) for (const amount of [3.4, 3.5]) expect(await month(day, amount)).toMatchObject({ created: 0, events: 0, shown: expect.stringMatching(/Entry 50 of .* was made by hand.*partly booked by hand/) });
+  // Too early or too late to hold a movement of the month.
+  for (const day of ["2026-03-08", "2026-03-18"]) expect(await month(day, 3.4)).toMatchObject({ created: 1 });
 });
 
 /** March booked from one source, then April from MCP with everything read since March. */

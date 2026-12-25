@@ -42,7 +42,7 @@ const twins = (rows: readonly Row[]) => {
 /** The invariants that a history breaks. `opening` null: the company has no USD pool yet. */
 async function broken(rows: Row[], split: string, opening: number | null, method: Method): Promise<string[]> {
   const usd = opening ?? 0, before = { usd, eur: usd * 0.9 }, first = opening === null ? { first: [deposit("2026-03-01T08:00:00Z")] } : {}, read = opening === null ? { readFrom: "2020-01-01" } : {};
-  const begin = (noise: typeof NOISE = []) => start(method, opening, noise), run = (part: Part, order: typeof FORWARD | typeof BACK, from: Books, changed = false) => book(rows, { ...(part.source === "mcp" ? read : {}), ...part }, order, from, { ...first, changed });
+  const begin = (noise: typeof NOISE = []) => start(method, opening, noise), run = (part: Part, order: typeof FORWARD | typeof BACK, from: Books) => book(rows, { ...(part.source === "mcp" ? read : {}), ...part }, order, from, first);
   const { payable } = usdAfter(rows, usd), base = await run(CSV, FORWARD, begin()), found = conserved(base, rows, before);
   if ((base.confirmed ?? 0) + (base.balance ? 1 : 0) > (opening === null ? 1 : 0)) found.push("10 the owner is asked too often");
   // All are booked when the account could pay them in order.
@@ -142,7 +142,7 @@ it(`keeps them in books that 0.64.0 made, over ${seeds.length} random histories`
       if (!records(books).some(record => record.record === "checkpoint" && record.kind === "revaluation")) { found.push(`${source}: March does not close`); continue; }
     }
     const asked = books.confirmed ?? 0, state = books.env ? held(books) : EMPTY, on = (id: number) => books.env ? onAccount(books, id) : signed(made.flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === id)));
-    const after = await book(rows, { source, from, through: "2026-04-30" }, seed % 3 ? FORWARD : BACK, books, { changed: true });
+    const after = await book(rows, { source, from, through: "2026-04-30" }, seed % 3 ? FORWARD : BACK, books);
     // The owner is asked at most once: to confirm the balance, or to state it for a file.
     if ((after.confirmed ?? 0) + (source === "csv" && after.balance ? 1 : 0) > 1) found.push(`${source}: more than one confirmation (${asked} before April)`);
     // MCP has its own references. Its books are compared with those of the CSV below.

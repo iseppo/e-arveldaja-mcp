@@ -118,7 +118,7 @@ import {
   firstPoolBarrier,
   type PoolBarrier,
 } from "../lightyear/pool-barrier.js";
-import { openingInstruction, openingLines, openingRecords, openingWaits, planPoolOpening, type LightyearBalance, type PoolOpeningPlan, type UsdPoolOpeningDecision, isWholeHistory } from "../lightyear/pool-opening.js";
+import { unbookedNote, unbookedUpTo, openingInstruction, openingLines, openingRecords, openingWaits, planPoolOpening, type LightyearBalance, type PoolOpeningPlan, type UsdPoolOpeningDecision, isWholeHistory } from "../lightyear/pool-opening.js";
 import {
   distributionManualResult,
   distributionSourceFields,
@@ -172,27 +172,29 @@ import { dayAfter } from "../financial-period.js";
 import { resolveFinancialYearContaining } from "./annual-report.js";
 import { dayRule, frequencyJournals, holdTradeCommands, type DayRule } from "../lightyear/cross-source.js";
 import type { RowOutcomes } from "../lightyear/row-outcomes.js";
-import { isMcpReference, type LightyearSource } from "../lightyear/day-source.js";
+import { isOrdinaryEntry, ownEntryAnswers, OwnerStop, type GivenAnswer, type OwnEntryAnswer, type OwnEntryQuestion } from "../lightyear/own-entries.js";
+import { lightyearBookings, type LightyearSource } from "../lightyear/day-source.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import {
   describeAccountingRuleScope, effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory, saveLightyearBookingFrequency,
   type LightyearBookingFrequency, type LightyearBookingFrequencyEntry, type SaveLightyearBookingFrequencyResult,
 } from "../accounting-rules.js";
-import { activityHelp, activitySchema, HISTORY_FROM, openActivity, wholeHistory, type LightyearActivity } from "../lightyear/mcp-activity.js";
-import { checkMcpAccountBinding, type McpAccountBindingIssue } from "../lightyear/mcp-account-binding.js";
+import { activityHelp, activitySchema, HISTORY_FROM, openActivity, SETTLEMENT_DAYS, wholeHistory, type LightyearActivity } from "../lightyear/mcp-activity.js";
+import { addUtcDays } from "../date-utils.js";
+import { checkMcpAccountBinding, reboundThrough, type McpAccountBindingIssue } from "../lightyear/mcp-account-binding.js";
 import { verifyMixedHistory } from "../lightyear/verify-mixed-history.js";
 import { dayBefore } from "../financial-period.js";
 import { groupMonthlyBuys, monthEnd, monthlyBuysSchema, monthlySummary, type MonthlySummary } from "../lightyear/monthly-buys.js";
 import { inspectMonthlyDuplicate, monthlyTitlesMatch, readMonthlyJournal } from "../lightyear/monthly-inspection.js";
 import { reserveMonthlyEvents } from "../lightyear/monthly-mixed-events.js";
 import { savePeriods } from "../lightyear/cost-method-periods.js";
+import { releaseDeletedMonths } from "../lightyear/deleted-months.js";
 import { bindPriorHistory, duplicateMethodWarnings, planCostMethod, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, withDeletedJournals, type CostMethodPlan, type MethodDecision, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
 import { isStrictDate } from "../strict-date.js";
 import { loadPoolRecords, poolHoldsForOrdinaryRows, recoverPoolRecords, statementEventHold } from "../lightyear/pool-records.js";
-import { statementDay } from "../lightyear/conversion-reservations.js";
 import { statementPool, toPoolStatementRows, withLoggedReferences } from "../lightyear/statement-events.js";
 import { statementCoversPoolSince, usdRates, withEcbValues } from "../lightyear/trade-valuation.js";
 
@@ -622,11 +624,16 @@ async function resolvedDimension(api: ApiContext, account: number, dimensionId: 
   return posting.accounts_dimensions_id ?? null;
 }
 
+const SWITCH_CONFIRMED = "Only after lightyear_source_switch_boundary: the owner compared the Lightyear activity before this period with the bookings, and nothing is missing.";
+/** The rows from `from` on, where the opening lots stand. */
+const afterOpening = (rows: readonly AccountStatementRow[], from: string) => rows.filter(row => parseLightyearDate(row.date) >= from).map((row, row_index) => ({ ...row, row_index }));
+const ownEntriesSchema = z.array(z.object({ journal_id: z.number().int().positive(), books: z.array(z.string().min(1)) }).strict()).min(1);
+
 /** Checks the MCP account binding; with `persist` it is also saved. */
 type McpAccountBinder = (persist: boolean) => McpAccountBindingIssue | undefined;
-async function mcpAccountBinder(api: ApiContext, target: { lightyear_account: string; broker_account: number; broker_dimension_id?: number }, digest: string, rebind: boolean): Promise<McpAccountBinder> {
+async function mcpAccountBinder(api: ApiContext, target: { lightyear_account: string; broker_account: number; broker_dimension_id?: number }, digest: string, rebind: boolean, through?: string): Promise<McpAccountBinder> {
   const resolved = { ...target, broker_dimension_id: await resolvedDimension(api, target.broker_account, target.broker_dimension_id) };
-  return persist => checkMcpAccountBinding(resolved, digest, rebind, persist);
+  return persist => checkMcpAccountBinding(resolved, digest, rebind, persist, through);
 }
 
 function planErrorResult(category: string, message: string) {
@@ -1274,7 +1281,7 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
   /** Counts of FX warnings left out: rows already booked, or tickers skipped. Only when > 0. */
   suppressed_warnings?: LightyearSuppressedWarnings;
   /** One aggregated owner decision when USD rows wait for the pool opening (usd_pool_checkpoint_missing). */
-  needs_decision?: UsdPoolOpeningDecision[];
+  needs_decision?: Array<UsdPoolOpeningDecision | OwnEntryQuestion>;
   /** The company's recorded Lightyear booking frequency for the touched months. */
   booking_frequency?: TradesProjection["bookingFrequency"];
   /** Lightyear MCP rows not booked per trade (recent USD movements). */
@@ -1414,7 +1421,7 @@ function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
       projection.suppressedWarnings.already_booked + projection.suppressedWarnings.skipped_ticker > 0
       ? { suppressed_warnings: projection.suppressedWarnings }
       : {}),
-    ...(projection.usdPoolOpening !== undefined ? { needs_decision: [projection.usdPoolOpening] } : {}),
+    ...(projection.usdPoolOpening !== undefined || projection.ownEntries ? { needs_decision: [...(projection.ownEntries ?? []), ...(projection.usdPoolOpening ? [projection.usdPoolOpening] : [])] } : {}),
     ...(projection.bookingFrequency !== undefined ? { booking_frequency: projection.bookingFrequency } : {}),
     ...(projection.mcpHeld !== undefined && projection.mcpHeld.length > 0 ? { mcp_held: projection.mcpHeld.map(row => sandboxResultRow({ ...row })) } : {}),
     ...(input.planHandle !== undefined ? { plan_handle: input.planHandle } : {}),
@@ -1443,6 +1450,8 @@ export type LightyearDistributionsPayload = Partial<LightyearDraftConfirmationFi
   /** Rows; `fx_provenance` is a DistributionFxProvenance, `fx_rate_text` present for ECB-valued rows. */
   results: Array<Record<string, unknown>>;
   warnings?: string[];
+  /** What the owner has to say about entries made by hand. */
+  needs_decision?: OwnEntryQuestion[];
   /** USD cash-fund pool notes (commit deferred / intent left). */
   usd_pool_notes?: string[];
   plan_handle?: string;
@@ -1493,6 +1502,7 @@ function renderDistributionsPayload(input: DistributionsRenderInput): LightyearD
     duplicates_skipped: projection.duplicates.length,
     results,
     ...(projection.warnings.length > 0 && { warnings: projection.warnings }),
+    ...(projection.ownEntries ? { needs_decision: projection.ownEntries } : {}),
     ...(input.usdPoolNotes !== undefined && input.usdPoolNotes.length > 0 ? { usd_pool_notes: input.usdPoolNotes } : {}),
     ...(input.planHandle !== undefined ? { plan_handle: input.planHandle } : {}),
     ...(input.executionReport !== undefined ? { execution_report: input.executionReport } : {}),
@@ -1666,7 +1676,9 @@ interface FxRevaluationCommand {
 type FxRevaluationEvaluation =
   | { kind: "review"; code: FxReviewCode; detail?: string; deletedCheckpointId?: number; externalDetail?: boolean }
   | { kind: "already_booked"; checkpoint: UsdPoolCheckpoint; draft?: LightyearPendingDuplicateJournal }
-  | { kind: "opening"; checkpoint: UsdPoolCheckpoint; replay: OpeningReplaySummary | null; supersedes: string | null; barrier: PoolBarrier | null; recorded?: PoolOpeningPlan["recorded"] }
+  | { kind: "opening"; checkpoint: UsdPoolCheckpoint; replay: OpeningReplaySummary | null; supersedes: string | null; barrier: PoolBarrier | null; recorded?: PoolOpeningPlan["recorded"];
+      /** Movements up to `as_of` that nothing shows as booked. */
+      unbooked?: { refs: string[]; names: string[] } }
   | { kind: "checkpoint_only"; opening?: UsdPoolRecord[]; opening_line?: string; checkpoint: UsdPoolCheckpoint; carrying_eur_cents: number; snapshot_digest: string }
   | { kind: "journal"; opening?: UsdPoolRecord[]; opening_line?: string; checkpoint: UsdPoolCheckpoint; carrying_eur_cents: number; snapshot_digest: string; command: FxRevaluationCommand; event: PendingPoolEvent };
 
@@ -1715,7 +1727,7 @@ function evaluationFingerprintView(evaluation: FxRevaluationEvaluation): unknown
     checkpoint,
     ...(evaluation.kind === "review" ? { code: evaluation.code, detail: evaluation.detail ?? null } : {}),
     ...(evaluation.kind === "journal" ? { postings: evaluation.command.postings, title: evaluation.command.title } : {}),
-    ...(evaluation.kind === "opening" ? { replay: evaluation.replay, supersedes: evaluation.supersedes, barrier: evaluation.barrier, recorded: evaluation.recorded ?? null } : {}),
+    ...(evaluation.kind === "opening" ? { replay: evaluation.replay, supersedes: evaluation.supersedes, barrier: evaluation.barrier, recorded: evaluation.recorded ?? null, unbooked: evaluation.unbooked?.refs ?? [] } : {}),
     ...("snapshot_digest" in evaluation ? { snapshot_digest: evaluation.snapshot_digest, ...(evaluation.opening ? { opening: evaluation.opening } : {}) } : {}),
   };
 }
@@ -1735,7 +1747,11 @@ export function registerLightyearTools(
   const readMcp = (raw: unknown) => openActivity(raw, String(api.journals?.connectionFingerprint), async path => (await captureFileInputSnapshot({ file_path: path },
     { runtimeSafetyContext, operation: FILE_REFERENCE_OPERATIONS.lightyearStatement, allowedExtensions: [".json"], maxSize: MAX_CSV_SIZE })).text());
 
-  type BrokerTarget = { broker_account: number | undefined; broker_dimension_id?: number };
+  type BrokerTarget = { broker_account: number | undefined; broker_dimension_id?: number;
+    /** The owner's answers about entries made by hand, and the accounts that this run books on. */
+    own_entries?: readonly GivenAnswer[]; accounts?: ReadonlyArray<number | undefined>;
+    /** The MCP account id that is about to replace the bound one. */
+    rebind?: string };
   /** Everything an MCP reading holds, also what was filled before its period. */
   const allRows = (activity: LightyearActivity) => [...activity.comparedRows, ...activity.earlyRows, ...activity.rows];
   /** A late settlement of a day before the pages start: the rest of that day is missing, so only its own reference shows that the books hold it. */
@@ -1748,35 +1764,69 @@ export function registerLightyearTools(
     return day && planErrorResult("lightyear_activity_review", `activity_read_earlier: a movement of ${day} settled later, but the pages start on ${activity.readFrom} and do not show everything else of ${day}. So nothing shows whether it is booked already. ` +
       `Nothing is booked. Read all pages again: listActivity with from ${day}, to ${activity.evidence.booked_through}, size 50, and pass read_from ${day} with the same period.`);
   };
+  const reboundDay = (account: string, { broker_account, broker_dimension_id, rebind }: BrokerTarget, journals: readonly Journal[], history: readonly TradeHistoryRow[]) => broker_account === undefined ? undefined
+    : reboundThrough({ lightyear_account: account, broker_account, broker_dimension_id }, rebind, () => lightyearBookings(journals, history, usdPoolStore.read() ?? [], { lightyear_account: account, broker_account, broker_dimension_id })
+      .flatMap(booking => booking.source === "mcp" ? [booking.to] : []).sort().at(-1));
+  const savedHistory = (): TradeHistoryRow[] => { try { tradeHistory.reset(); return tradeHistory.read() ?? []; } catch { return []; } };
   /** Which days `current` may book, by these journals and the saved records as they are now (day-source.ts). */
   const daysOf = (account: string | undefined, target: BrokerTarget, current: LightyearSource, journals: readonly Journal[], source: LightyearActivity | readonly AccountStatementRow[]): DayRule => {
-    let history: TradeHistoryRow[] = [];
-    try {
-      tradeHistory.reset();
-      history = tradeHistory.read() ?? [];
-    } catch { /* unreadable history: the journals decide */ }
-    let own: Promise<ReadonlySet<number>> | undefined;
+    const history = savedHistory();
+    let banks: Promise<ReadonlySet<number>> | undefined;
+    const { own_entries, accounts, rebind, ...broker } = target;
+    ownEntryAnswers.reset();
     const reading = "earlyRows" in source ? { reading: allRows(source), readFrom: source.readFrom } : { reading: source };
-    return dayRule({ api, journals, ...reading, history, records: usdPoolStore.read() ?? [], current, scope: { lightyear_account: account, ...target },
-      isTransfer: async journal => {
-        const accounts = await (own ??= resolveBankDimensionsSafe(api).then(({ dimensions }) => new Set(dimensions.map(({ accountId }) => accountId))));
-        return journal.postings!.every(posting => posting.is_deleted === true || posting.accounts_id === target.broker_account || accounts.has(posting.accounts_id));
-      } });
+    return dayRule({ api, journals, ...reading, history, records: usdPoolStore.read() ?? [], current, scope: { lightyear_account: account, ...broker },
+      given: own_entries ?? [], saved: ownEntryAnswers.read() ?? [], rebound: current === "mcp" && account ? reboundDay(account, target, journals, history) : undefined,
+      isOrdinary: async journal => isOrdinaryEntry(journal, target.broker_account, await (banks ??= resolveBankDimensionsSafe(api).then(({ dimensions }) => new Set(dimensions.map(({ accountId }) => accountId)))),
+        new Map((await api.readonly.getAccounts()).map(row => [row.id, row])), new Set((accounts ?? []).filter(id => id !== undefined))) });
   };
   const wholeReading = (activity: LightyearActivity, account: string | undefined) => ({
     rows: asBooked(allRows(activity).filter(row => parseLightyearDate(row.date) >= activity.readFrom).map((row, row_index) => ({ ...row, row_index })), account), period: { from: activity.readFrom, to: activity.period.to } });
   /** Where the USD pool starts, from what is logged, what is booked and what the reading shows. */
-  const poolStart = (source: { key: PoolKey; rows: readonly AccountStatementRow[]; activity: LightyearActivity | undefined; period: { from: string; to: string } | null; readFrom?: string; balance?: LightyearBalance | "owner"; readTo?: string }) =>
+  const poolStart = (source: { key: PoolKey; rows: readonly AccountStatementRow[]; activity: LightyearActivity | undefined; period: { from: string; to: string } | null; readFrom?: string; balance?: LightyearBalance | "owner"; readTo?: string; target?: Partial<BrokerTarget> }) =>
     async (journals: readonly Journal[]): Promise<PoolOpeningPlan | undefined> => {
-      const { key, rows, activity, period } = source, target = { broker_account: key.broker_account, ...(key.broker_dimension_id === null ? {} : { broker_dimension_id: key.broker_dimension_id }) };
+      const { key, rows, activity, period } = source, target = { ...source.target, broker_account: key.broker_account, ...(key.broker_dimension_id === null ? {} : { broker_dimension_id: key.broker_dimension_id }) };
       const reading = activity ? wholeReading(activity, key.lightyear_account).rows : rows;
       return planPoolOpening({ api, store: usdPoolStore, key, records: usdPoolStore.read() ?? [], journals, rows, reading, period, verifyMixedHistory,
         days: daysOf(key.lightyear_account, target, activity ? "mcp" : "csv", journals, activity ?? reading),
         readFrom: activity?.readFrom ?? source.readFrom ?? period?.from ?? null, mayStartAccount: !activity || activity.readFrom <= HISTORY_FROM,
         balance: source.balance, readTo: source.readTo ?? activity?.evidence.booked_through ?? period?.to ?? null, later: activity?.laterUsd });
     };
+  /**
+   * After bookings from the other source this one must also show what that source could not see yet: from MCP a movement that
+   * settled only after the reading, in the CSV one that came after the download. The refusal names the day to start on. The
+   * answer names what is not booked between the two.
+   */
+  const sourceSwitch = async (kind: "trade" | "income", days: DayRule, confirmed: boolean | undefined, source: LightyearActivity | { rows: readonly AccountStatementRow[]; period: { from: string; to: string } | null }): Promise<string[]> => {
+    const isMcp = "earlyRows" in source, dates = isMcp ? [] : source.rows.map(row => parseLightyearDate(row.date)).sort();
+    const from = isMcp ? source.readFrom : source.period?.from ?? dates[0], to = source.period?.to ?? dates.at(-1);
+    const last = from === undefined || to === undefined ? undefined : await days.switchedAfter(kind);
+    if (last === undefined || to! <= last) return [];
+    const start = isMcp ? last : addUtcDays(last, -SETTLEMENT_DAYS);
+    if (from! > start && confirmed !== true) {
+      throw new OwnerStop("lightyear_source_switch_boundary", isMcp
+        ? `The last Lightyear booking of this account (${last}) came from the Account Statement CSV. If that file was downloaded before ${last} ended (UTC), it lacks the later movements of that day, and these pages start on ${from}. Nothing is booked. Read all pages again: listActivity with from ${start}, and pass read_from ${start} with the same period. ` +
+          `What is not booked is then named. Or compare the Lightyear activity from ${start} with the bookings, and if everything before ${from} is booked, repeat with source_switch_boundary_confirmed=true.`
+        : `The last Lightyear booking of this account (${last}) came from Lightyear MCP activity. A movement can settle up to ${SETTLEMENT_DAYS} days later, so that reading may not have shown those from ${start} on, and this file starts on ${from}. Nothing is booked. Export the Account Statement from ${start} (or earlier) and repeat. ` +
+          `What is not booked is then named. Or compare the Lightyear activity from ${start} with the bookings, and if everything before ${from} is booked, repeat with source_switch_boundary_confirmed=true.`);
+    }
+    if (!isMcp) return [];
+    const outcomes = await days.outcomes(), rows = source.comparedRows.map(row => ({ ...row, day: parseLightyearDate(row.date) }))
+      .filter(row => row.day >= last && ["Buy", "Sell", "Conversion"].includes(row.type) === (kind === "trade") && !KNOWN_CASH_EQUIVALENT_TICKERS.has(row.ticker));
+    const missing = [...new Map(rows.filter(row => ["open", "held"].includes(outcomes.of(row.reference).state)).map(row => [row.reference, `${row.reference} (${row.day} ${row.type})`])).values()];
+    return missing.length ? [`${missing.length} movement(s) from ${last} on, before this period, are not booked: ${missing.slice(0, 10).join("; ")}${missing.length > 10 ? `; and ${missing.length - 10} more` : ""}. ` +
+      `Those of ${last} belong to the Account Statement CSV: book a missing one by hand (create_journal, document_number LY: followed by its reference). For later ones start the period on their day.`] : [];
+  };
   /** What the other source logged in the USD pool keeps that reference. */
   const asBooked = (rows: AccountStatementRow[], account: string | undefined) => withLoggedReferences(rows, usdPoolStore.read() ?? [], account);
+  const isAsked = (outcomes: RowOutcomes, reference: string) => { const outcome = outcomes.of(reference); return outcome.state === "held" && outcome.own !== undefined; };
+  /** The answers as the owner reviewed them: a changed entry is plan drift. */
+  const reviewedAnswers = ({ ownAnswers }: { ownAnswers?: OwnEntryAnswer[] }): PlanRecord => ownAnswers?.length ? { own_answers: ownAnswers.map(({ journal_id, digest, books }) => ({ journal_id, digest, books: books.map(book => book.reference) })) } : {};
+  const saveAnswers = (answers: OwnEntryAnswer[] | undefined) => {
+    try { if (answers?.length) ownEntryAnswers.upsert(answers); }
+    catch (error) { return planErrorResult("lightyear_own_entries_unavailable", `The owner's answers about entries made by hand could not be saved (${error instanceof Error ? error.message : String(error)}). Nothing is booked.`); }
+    return undefined;
+  };
   /** Rows that this source may not book and that are not recognised as booked, for a warning. */
   const listHeld = (rows: ReadonlyArray<{ reference: string; name: string }>, outcomes: RowOutcomes) => {
     const reasons = new Map<string, string[]>();
@@ -2258,13 +2308,14 @@ export function registerLightyearTools(
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) required for monthly_eur_buys even when present in the file name. Also used for the USD pool when the statement's file name does not carry it."),
       usd_balance: z.object({ usd: z.number().nonnegative(), as_of: z.string().refine(isStrictDate, "YYYY-MM-DD") }).strict().optional()
         .describe("Only when needs_decision asks for it, to start the USD pool: USD cash plus USD savings that Lightyear shows, without unpaid interest, at the end of the day it names. MCP: from getBalances right after the last page. File: the owner states it for as_of. Passed as given, this server cannot check it."),
-      source_switch_boundary_confirmed: z.boolean().optional().describe("MCP only. After a booking from the Account Statement CSV: the owner checked that every fill of the day before this period is booked. Asked for when needed."),
+      own_entries: ownEntriesSchema.optional().describe("Only when needs_decision asks about entries made by hand: the owner's complete answer for each entry. Saved with the plan and not asked again."),
+      source_switch_boundary_confirmed: z.boolean().optional().describe(SWITCH_CONFIRMED),
       rebind_mcp_account_id: z.literal(true).optional().describe("MCP only, owner-approved. Lightyear changed the listAccounts id: replace the id bound to lightyear_account and broker account (else mcp_account_id_mismatch). Start the period after the last MCP booking."),
       dry_run: z.boolean().optional().describe("Preview without creating entries (default true)"),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
     },
     { ...batch, openWorldHint: true, title: "Book Lightyear Trades" },
-    async ({ file_path, file_ref, capital_gains_file, capital_gains_file_ref, capital_gains_method, capital_gains_method_change, earlier_gains_method, investment_account, investment_dimension_id, broker_account, broker_dimension_id, gain_loss_account, loss_account, fee_account, skip_tickers, fx_account, lightyear_account, monthly_eur_buys, reporting_method, monthly_register, cost_basis: cost_basis_argument, monthly_mixed, mcp_activity, usd_balance, source_switch_boundary_confirmed, rebind_mcp_account_id, dry_run, plan_handle }) => {
+    async ({ file_path, file_ref, capital_gains_file, capital_gains_file_ref, capital_gains_method, capital_gains_method_change, earlier_gains_method, investment_account, investment_dimension_id, broker_account, broker_dimension_id, gain_loss_account, loss_account, fee_account, skip_tickers, fx_account, lightyear_account, monthly_eur_buys, reporting_method, monthly_register, cost_basis: cost_basis_argument, monthly_mixed, mcp_activity, usd_balance, own_entries, source_switch_boundary_confirmed, rebind_mcp_account_id, dry_run, plan_handle }) => {
       const isDryRun = dry_run !== false;
       const skipInput = skip_tickers?.trim() || [...KNOWN_CASH_EQUIVALENT_TICKERS].join(",");
       const skipSet = skipInput.toLowerCase() === "none"
@@ -2275,7 +2326,8 @@ export function registerLightyearTools(
       const hasGainsFile = Boolean(capital_gains_file || capital_gains_file_ref);
       const { activity, input: activityInput, failure } = await readMcp(mcp_activity);
       const mcpPerTrade = mcp_activity !== undefined && monthly_mixed === undefined;
-      const broker = { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) };
+      const broker: BrokerTarget & { broker_account: number } = { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}), ...(own_entries ? { own_entries } : {}),
+        accounts: [investment_account, gain_loss_account, loss_account, fee_account, fx_account], ...(rebind_mcp_account_id && activity ? { rebind: activity.evidence.account_digest } : {}) };
       /** Month form: an order filled before the month but settled in it is not in this month's rows. It must be booked in its own month: a text refuses, a list only names. */
       const lateOrders = async (reading: LightyearActivity, days: DayRule, journals: readonly Journal[]): Promise<string | string[]> => {
         const orders = reading.window ? [] : reading.earlyOrders.filter(order => !skipSet.has(order.ticker));
@@ -2396,6 +2448,7 @@ export function registerLightyearTools(
         fx_account,
         lightyear_account: lightyear_account?.toUpperCase(),
         usd_balance,
+        own_entries,
         source_switch_boundary_confirmed,
         rebind_mcp_account_id,
       }) as PlanRecord;
@@ -2403,7 +2456,8 @@ export function registerLightyearTools(
         return planErrorResult("lightyear_activity_review", "rebind_mcp_account_id applies only with mcp_activity.");
       }
       /** MCP references derive from account_id: bind it to the Lightyear account and broker target. Saved only with the first write. */
-      const bindAccount = activity && await mcpAccountBinder(api, { lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id }, activity.evidence.account_digest, rebind_mcp_account_id === true);
+      const bindAccount = activity && await mcpAccountBinder(api, { lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id }, activity.evidence.account_digest, rebind_mcp_account_id === true,
+        reboundDay(lightyear_account!.toUpperCase(), broker, rebind_mcp_account_id ? await api.journals.listAll() : [], savedHistory()));
       const accountBindingIssue = () => {
         const issue = bindAccount?.(false);
         return issue && planErrorResult(issue.code, issue.message);
@@ -2442,43 +2496,6 @@ export function registerLightyearTools(
         if (frequencyAccount) {
           try { history = frequencyStore.history(frequencyAccount); }
           catch (error) { return planErrorResult("lightyear_booking_frequency_unreadable", error instanceof Error ? error.message : String(error)); }
-        }
-        let historyRows: TradeHistoryRow[] | undefined;
-        try {
-          tradeHistory.reset();
-          historyRows = tradeHistory.read() ?? [];
-        } catch { /* unreadable history: only journals prove a booking */ }
-        // Source switch CSV -> MCP: both sources date fills in UTC, but a CSV
-        // downloaded before its last day ended lacks that day's later fills,
-        // and one that also settled that day is not in these pages. The CSV
-        // does not say when it was downloaded, so when the newest booking
-        // before the period came from it
-        // and nothing is booked from the period on, the owner confirms it.
-        if (activity && frequencyAccount && source_switch_boundary_confirmed !== true) {
-          const from = activity.period.from;
-          const dated: Array<{ date: string; csv: boolean }> = [];
-          const known = new Set((historyRows ?? []).map(row => row.reference));
-          for (const row of historyRows ?? []) {
-            if (row.kind === "Distribution" || (row.lightyear_account && row.lightyear_account.toUpperCase() !== frequencyAccount)) continue;
-            dated.push({ date: row.date.slice(0, 10), csv: row.kind === "Mixed" ? row.mixed_summary?.source !== "lightyear_mcp" : row.kind === "Monthly" || !isMcpReference(row.reference) });
-          }
-          // A per-trade journal whose postings miss this broker account (or its
-          // dimension) belongs to another Lightyear account.
-          const otherBroker = (journal: Journal) => !!journal.postings?.length && !journal.postings.some(p => p.accounts_id === broker_account &&
-            (broker_dimension_id === undefined || p.accounts_dimensions_id === broker_dimension_id));
-          for (const journal of guard.journals) {
-            const number = String(journal.document_number ?? "").trim();
-            if (journal.is_deleted || !journal.effective_date || known.has(number.replace(/^LY:/, ""))) continue;
-            // Unknown monthly journals count as CSV; per-trade ones (also legacy bare `OR-…`) by their number form.
-            if (number.startsWith(`LY:MONTH:${frequencyAccount}:`)) dated.push({ date: journal.effective_date.slice(0, 10), csv: true });
-            else if (/^(?:LY:)?OR-/.test(number) && !otherBroker(journal)) dated.push({ date: journal.effective_date.slice(0, 10), csv: !isMcpReference(number) });
-          }
-          const newest = dated.filter(d => d.date < from).reduce<string | undefined>((max, d) => max === undefined || d.date > max ? d.date : max, undefined);
-          if (newest !== undefined && dated.some(d => d.date === newest && d.csv) && !dated.some(d => d.date >= from)) {
-            const day = dayBefore(from);
-            return planErrorResult("lightyear_source_switch_boundary",
-              `The previous Lightyear booking for this account (${newest}) came from the Account Statement CSV. If that file was downloaded before ${day} ended (UTC), it lacks the later fills of that day, and Lightyear MCP activity from ${from} does not show those that settled on ${day}. Compare the Lightyear activity of ${day} with the bookings. If every fill of that day is booked, or there was none, repeat with source_switch_boundary_confirmed=true.${activity.window ? ` Or start the window on ${newest}: it then lists what it does not recognise as booked on the days of the CSV.` : ""}`);
-          }
         }
         if (!monthlyMode) {
           const holds = new Map<string, { message: string; ids: number[] }>();
@@ -2550,7 +2567,7 @@ export function registerLightyearTools(
         // conversions of those trades (a conversion pairs only on its trade's
         // day). Journals are read here, after execute dropped the list cache.
         const notes: string[] = [];
-        const uncovered = activity && await uncoveredEarly(activity, lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, row => (row.type === "Buy" || row.type === "Sell") && !skipSet.has(row.ticker));
+        const uncovered = activity && await uncoveredEarly(activity, lightyear_account!.toUpperCase(), broker, row => (row.type === "Buy" || row.type === "Sell") && !skipSet.has(row.ticker));
         if (uncovered) return { error: uncovered };
         if (activity?.earlyOrders.length) {
           const journals = await api.journals.listAll();
@@ -2561,29 +2578,44 @@ export function registerLightyearTools(
         let perTradeRows = activity?.perTradeRows;
         if (mcpPerTrade && cost_basis && perTradeRows!.some(row => parseLightyearDate(row.date) < activity!.period.from)) {
           const from = activity!.period.from;
-          const outcomes = await daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", await api.journals.listAll(), activity!).outcomes();
+          const outcomes = await daysOf(lightyear_account!.toUpperCase(), broker, "mcp", await api.journals.listAll(), activity!).outcomes();
           const early = perTradeRows!.filter(row => parseLightyearDate(row.date) < from && (row.type === "Buy" || row.type === "Sell") && !skipSet.has(row.ticker) && !["booked", "none"].includes(outcomes.of(row.reference).state))
             .map(row => ({ ...row, name: `${row.reference} (${parseLightyearDate(row.date)} ${row.type} ${row.ticker})` }));
           if (early.length) {
             return { error: planErrorResult("lightyear_cost_basis_review", `${early.length} trade(s) filled before ${from} settled inside this window (${
               early.map(row => row.name).join("; ")}) and are not booked yet. Opening lots as of the day before the window do not cover them, so nothing is booked. ${listHeld(early, outcomes).join(" ") || "Book them with a window and opening lots that include their fill day."}`) };
           }
-          perTradeRows = perTradeRows!.filter(row => parseLightyearDate(row.date) >= from).map((row, row_index) => ({ ...row, row_index }));
+          perTradeRows = afterOpening(perTradeRows!, from);
         }
         const path = statementSnapshot?.canonicalPath();
         const account = lightyearAccountFromFileName(path ?? file_path) ?? lightyear_account?.toUpperCase();
         const source = activity ? (mcpPerTrade ? perTradeRows! : activity.rows) : parseAccountStatement(statementSnapshot!.text());
-        const rows = asBooked(source, account);
+        const whole = asBooked(source, account);
         const keyResolution = resolveLightyearPoolKey(api, statementSnapshot, file_path, lightyear_account, broker_account, broker_dimension_id);
         if (!keyResolution.ok) {
           return { error: toolError({ error: keyResolution.error, category: "invalid_arguments", retry: "never", mutation_occurred: false }) };
         }
         const period = activity?.period ?? statementPeriodFromFileName(path ?? file_path);
-        const start = keyResolution.key ? poolStart({ key: keyResolution.key, rows, activity, period, ...(usd_balance ? { balance: { usd_cents: Math.round(usd_balance.usd * 100), as_of: usd_balance.as_of } } : {}) }) : undefined;
+        let rows = whole;
+        if (!activity && cost_basis && !monthlyMode && whole.some(row => parseLightyearDate(row.date) <= cost_basis!.as_of)) {
+          // A file that starts before the opening lots, for example after a change of source. What it shows before them must be booked.
+          const outcomes = await daysOf(account, broker, "csv", await api.journals.listAll(), whole).outcomes();
+          const early = whole.filter(row => parseLightyearDate(row.date) <= cost_basis!.as_of && (row.type === "Buy" || row.type === "Sell") && !skipSet.has(row.ticker) && !["booked", "none"].includes(outcomes.of(row.reference).state))
+            .map(row => ({ ...row, name: `${wrapUntrustedOcr(row.reference)} (${parseLightyearDate(row.date)} ${row.type} ${wrapUntrustedOcr(row.ticker)})` }));
+          if (early.length) {
+            return { error: planErrorResult("lightyear_cost_basis_review", `${early.length} trade(s) of this file are dated up to ${cost_basis.as_of}, the day of the opening lots, and are not booked: ${early.slice(0, 10).map(row => row.name).join("; ")}. The lots do not cover them, so nothing is booked. ${listHeld(early, outcomes).join(" ") || "Book them first, with opening lots from before them."} Once they are in the books, the opening lots must include them (cost_basis.adjustment_id).`) };
+          }
+          rows = afterOpening(whole, dayAfter(cost_basis.as_of));
+        }
+        const deleted = await releaseDeletedMonths({ lightyear_account: account, period: period && { from: period.from, to: period.to }, references: new Set(rows.map(row => row.reference)), reconciled: cost_basis?.adjustment_id !== undefined },
+          usdPoolStore, () => api.journals.listAll(), id => api.journals.get(id));
+        if (deleted.hold) return { error: planErrorResult("lightyear_trade_history_review", deleted.hold) };
+        notes.push(...deleted.notes);
+        const start = keyResolution.key ? poolStart({ key: keyResolution.key, rows: whole, activity, period, target: broker, ...(usd_balance ? { balance: { usd_cents: Math.round(usd_balance.usd * 100), as_of: usd_balance.as_of } } : {}) }) : undefined;
         if (activity) {
           // A pool that is about to start would take the USD of such an income into its starting balance, and then it could only be booked by hand.
           const isStarting = keyResolution.key !== null && !poolRecordsFor(usdPoolStore.read() ?? [], keyResolution.key).opening;
-          const early = await unbookedEarly(activity, account, row => (["Buy", "Sell", "Conversion"].includes(row.type) || (isStarting && normalizedCurrency(row.ccy) !== "EUR")) && !skipSet.has(row.ticker), { broker_account, broker_dimension_id }, notes);
+          const early = await unbookedEarly(activity, account, row => (["Buy", "Sell", "Conversion"].includes(row.type) || (isStarting && normalizedCurrency(row.ccy) !== "EUR")) && !skipSet.has(row.ticker), broker, notes);
           if (early) return { error: planErrorResult("lightyear_activity_review", early) };
         }
         const digest = activity?.evidence.activity_sha256 ?? statementSnapshot!.identity.digest_sha256;
@@ -2615,26 +2647,24 @@ export function registerLightyearTools(
         const unknownTypes = activity ? undefined : unknownTypesWarning(rows);
         const { projection, fxOutcomes, guard } = await planLightyearTrades({
           api, store: usdPoolStore, verifyMixedHistory, rows, gainsRows, gains_method: gainsMethod, reporting_method, cost_basis, skipSet, poolKey: keyResolution.key,
-          period, frozen, ecb: deps.ecb, inLock,
-          ...(activity ? { reading: wholeReading(activity, account) } : {}),
+          period: rows !== whole && period ? { ...period, from: dayAfter(cost_basis!.as_of) } : period, frozen, ecb: deps.ecb, inLock,
+          ...(activity ? { reading: wholeReading(activity, account) } : rows !== whole ? { reading: { rows: whole, period } } : {}),
           ...(start ? { poolOpening: start } : {}),
-          days: journals => daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals, activity ?? rows),
+          days: journals => daysOf(account, broker, activity ? "mcp" : "csv", journals, activity ?? whole),
+          begin: async days => { notes.push(...await sourceSwitch("trade", days, source_switch_boundary_confirmed, activity ?? { rows: whole, period })); },
           // A monthly journal is refused as a whole below.
           wholeMonth: monthlyMode,
           accounts: { investment_account, investment_dimension_id, broker_account, broker_dimension_id, gainAccount, lossAccount, feeAccount, fxAccount },
         });
         if (projection.gainsMethodMissing) return { error: methodQuestion!() };
-        const days = daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", guard.journals, activity ?? rows);
+        const days = daysOf(account, broker, activity ? "mcp" : "csv", guard.journals, activity ?? whole);
         projection.warnings.push(...notes);
         if (unknownTypes) projection.warnings.push(unknownTypes);
         if (monthlyMode) {
           // One journal covers the whole month, so no day of it may belong to the other source.
           const month = monthly_mixed?.month ?? monthly_eur_buys?.month;
-          const moved = new Set([...rows.filter(row => (row.type === "Buy" || row.type === "Sell") && !skipSet.has(row.ticker)).map(row => statementDay(row.date)),
-            // Conversions too, whether they get postings, only a USD pool entry or a hold.
-            ...projection.planned.map(entry => entry.kind === "command" ? entry.command.date : entry.row.date)]);
           for (let day = `${month}-01`; day <= monthEnd(month!); day = dayAfter(day)) {
-            const issue = await days.closed(day, moved.has(day));
+            const issue = await days.closed(day);
             if (issue) return { error: planErrorResult("lightyear_booking_frequency_mismatch", `${month} cannot be booked as one journal from this source. ${issue.message} Book the days of ${month} that this source may book with one journal per trade.`) };
           }
           const issue = await frequencyCheck(projection, guard, keyResolution.key, days);
@@ -2762,7 +2792,7 @@ export function registerLightyearTools(
       };
 
       const fingerprint = (projection: TradesProjection, register?: MonthlyRegister) => tradesFingerprint(
-        projection, register ? { ...normalizedArgs, register_sha256: registerDigest(register) } : normalizedArgs,
+        projection, { ...normalizedArgs, ...(register ? { register_sha256: registerDigest(register) } : {}), ...reviewedAnswers(projection) },
       );
       const fxAccountErrors = (projection: TradesProjection): string[] =>
         projection.commands.some(command => command.pool !== undefined)
@@ -2773,7 +2803,7 @@ export function registerLightyearTools(
         const bindingIssue = accountBindingIssue();
         if (bindingIssue) return bindingIssue;
         const built = await buildTradesProjection().catch(error => error instanceof CostBasisError
-          ? { error: planErrorResult("lightyear_cost_basis_review", error.message) } : previewLockFailure(error));
+          ? { error: planErrorResult(error instanceof OwnerStop ? error.code : "lightyear_cost_basis_review", error.message) } : previewLockFailure(error));
         if ("error" in built) return built.error;
         if (built.inspection) return { content: [{ type: "text", text: toMcpJson(built.inspection) }] };
         const { register, projection, sourceIdentities, sourcePaths } = built;
@@ -2873,6 +2903,8 @@ export function registerLightyearTools(
       const bindingIssue = accountBindingIssue();
       if (bindingIssue) return bindingIssue;
 
+      const unsaved = saveAnswers(projection.ownAnswers);
+      if (unsaved) return unsaved;
       const guard = await BookingGuard.load(api);
       const poolNotes: string[] = [];
       if (projection.poolOpening) {
@@ -2935,15 +2967,19 @@ export function registerLightyearTools(
       fee_account: z.number().optional().describe(`Platform fee expense account (default ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT} Muud finantskulud)`),
       fx_source: z.enum(["statement", "ecb"]).optional().describe("Rate source for income in a currency other than EUR and USD: \"statement\" (default) needs its Lightyear conversion; \"ecb\" values income without a conversion at the ECB rate of its statement day, as USD always is (weekend/holiday: last earlier published rate). Today's rate is never final."),
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) for the USD pool when the statement's file name does not carry it."),
+      own_entries: ownEntriesSchema.optional().describe("Only when needs_decision asks about entries made by hand: the owner's complete answer for each entry. Saved with the plan and not asked again."),
+      source_switch_boundary_confirmed: z.boolean().optional().describe(SWITCH_CONFIRMED),
       rebind_mcp_account_id: z.literal(true).optional().describe("MCP only, owner-approved. Lightyear changed the listAccounts id: replace the id bound to lightyear_account and broker account (else mcp_account_id_mismatch). Start the period after the last MCP booking."),
       dry_run: z.boolean().optional().describe("Preview without creating entries (default true)"),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
     },
     { ...batch, openWorldHint: true, title: "Book Lightyear Distributions" },
-    async ({ file_path, file_ref, mcp_activity, broker_account, broker_dimension_id, income_account, interest_account: interest_account_param, fund_distribution_account: fund_distribution_account_param, reward_account: reward_account_param, tax_account, fee_account: fee_account_param, fx_source, lightyear_account, rebind_mcp_account_id, dry_run, plan_handle }) => {
+    async ({ file_path, file_ref, mcp_activity, broker_account, broker_dimension_id, income_account, interest_account: interest_account_param, fund_distribution_account: fund_distribution_account_param, reward_account: reward_account_param, tax_account, fee_account: fee_account_param, fx_source, lightyear_account, own_entries, source_switch_boundary_confirmed, rebind_mcp_account_id, dry_run, plan_handle }) => {
       const isDryRun = dry_run !== false;
       const fee_account = fee_account_param ?? DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT;
       const { activity, failure } = await readMcp(mcp_activity);
+      const broker: BrokerTarget & { broker_account: number } = { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}), ...(own_entries ? { own_entries } : {}),
+        accounts: [income_account, interest_account_param, fund_distribution_account_param, reward_account_param, tax_account, fee_account], ...(rebind_mcp_account_id && activity ? { rebind: activity.evidence.account_digest } : {}) };
       if (mcp_activity !== undefined && (!activity || !activity.reconciled || !activity.evidence.current_coverage || !lightyear_account ||
           file_path !== undefined || file_ref !== undefined)) {
         return planErrorResult("lightyear_activity_review", (failure ? `${failure.code}: ${failure.reason} ` : "") +
@@ -2955,10 +2991,10 @@ export function registerLightyearTools(
       // in scope with the usual duplicate and other-source checks.
       // Income of a day that belongs to the other source is only listed, like the trades' early orders.
       const earlyIncomeNotes: string[] = [];
-      const uncovered = activity && await uncoveredEarly(activity, lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, row => /^(?:interest|dividend|distribution|reward)$/i.test(row.type));
+      const uncovered = activity && await uncoveredEarly(activity, lightyear_account!.toUpperCase(), broker, row => /^(?:interest|dividend|distribution|reward)$/i.test(row.type));
       if (uncovered) return uncovered;
       if (activity?.earlyIncome.length) {
-        const outcomes = await daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", await api.journals.listAll(), activity).outcomes();
+        const outcomes = await daysOf(lightyear_account!.toUpperCase(), broker, "mcp", await api.journals.listAll(), activity).outcomes();
         earlyIncomeNotes.push(...listHeld(activity.earlyIncome.map(item => ({ reference: item.reference, name: `${item.reference} ${item.type} ${item.ccy} ${(item.cents / 100).toFixed(2)} dated ${item.date} (UTC), before this month` })), outcomes));
         const open = activity.earlyIncome.filter(item => outcomes.of(item.reference).state === "open");
         if (open.length) {
@@ -2980,6 +3016,8 @@ export function registerLightyearTools(
         reward_account: reward_account_param,
         tax_account,
         fee_account,
+        own_entries,
+        source_switch_boundary_confirmed,
         fx_source: fxSource,
         lightyear_account: lightyear_account?.toUpperCase(),
         rebind_mcp_account_id,
@@ -2988,7 +3026,8 @@ export function registerLightyearTools(
         return planErrorResult("lightyear_activity_review", "rebind_mcp_account_id applies only with mcp_activity.");
       }
       /** MCP references derive from account_id: bind it to the Lightyear account and broker target. Saved only with the first write. */
-      const bindAccount = activity && await mcpAccountBinder(api, { lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id }, activity.evidence.account_digest, rebind_mcp_account_id === true);
+      const bindAccount = activity && await mcpAccountBinder(api, { lightyear_account: lightyear_account!.toUpperCase(), broker_account, broker_dimension_id }, activity.evidence.account_digest, rebind_mcp_account_id === true,
+        reboundDay(lightyear_account!.toUpperCase(), broker, rebind_mcp_account_id ? await api.journals.listAll() : [], savedHistory()));
       const accountBindingIssue = () => {
         const issue = bindAccount?.(false);
         return issue && planErrorResult(issue.code, issue.message);
@@ -2996,22 +3035,28 @@ export function registerLightyearTools(
       {
         const bindingIssue = accountBindingIssue();
         if (bindingIssue) return bindingIssue;
-        const early = activity && await unbookedEarly(activity, lightyear_account!.toUpperCase(), row => !["Buy", "Sell", "Conversion"].includes(row.type), { broker_account, broker_dimension_id }, earlyIncomeNotes);
+        const early = activity && await unbookedEarly(activity, lightyear_account!.toUpperCase(), row => !["Buy", "Sell", "Conversion"].includes(row.type), broker, earlyIncomeNotes);
         if (early) return planErrorResult("lightyear_activity_review", early);
       }
 
       /** Income of days that this source may not book: left out when the other source clearly booked it, else a review row with the way out. */
-      const withoutClosedDays = async (distributions: LightyearDistribution[], { account, rows }: { account: string | undefined; rows: readonly AccountStatementRow[] }, journals: readonly Journal[]) => {
+      const withoutClosedDays = async (distributions: LightyearDistribution[], { account, rows, snapshot }: { account: string | undefined; rows: readonly AccountStatementRow[]; snapshot: FileInputSnapshot | undefined }, journals: readonly Journal[]) => {
         const existing = resolveExistingRefs(journals, distributions.map(d => ({ reference: d.reference, date: d.date }))).refs;
-        const outcomes = await daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals, activity ?? rows).outcomes();
-        const elsewhere = new Map(distributions.flatMap(d => { const outcome = outcomes.of(d.reference); return !existing.has(d.reference) && outcome.state === "booked" && outcome.by === "other_source" ? [[d.reference, outcome.id] as const] : []; }));
+        const days = daysOf(account, broker, activity ? "mcp" : "csv", journals, activity ?? rows);
+        const missing = await sourceSwitch("income", days, source_switch_boundary_confirmed, activity ?? { rows, period: statementPeriodFromFileName(snapshot?.canonicalPath() ?? file_path) });
+        const outcomes = await days.outcomes(), answers = await days.answers();
+        if (outcomes.issue) throw new OwnerStop("lightyear_own_entries", outcomes.issue);
+        const elsewhere = new Map(distributions.flatMap(d => { const outcome = outcomes.of(d.reference); return !existing.has(d.reference) && outcome.state === "booked" && (outcome.by === "other_source" || outcome.by === "owner") ? [[d.reference, outcome.id] as const] : []; }));
         const left = new Set(distributions.filter(d => elsewhere.has(d.reference)));
-        const listed = listHeld(distributions.filter(d => !existing.has(d.reference) && outcomes.of(d.reference).state === "held").map(d => ({ reference: d.reference, name: `${wrapUntrustedOcr(d.reference)} ${d.type} ${d.currency}` })), outcomes);
+        const listed = listHeld(distributions.filter(d => !existing.has(d.reference) && outcomes.of(d.reference).state === "held" && !isAsked(outcomes, d.reference)).map(d => ({ reference: d.reference, name: `${wrapUntrustedOcr(d.reference)} ${d.type} ${d.currency}` })), outcomes);
+        const byOwner = [...left].filter(d => { const outcome = outcomes.of(d.reference); return outcome.state === "booked" && outcome.by === "owner"; }), bySource = [...left].filter(d => !byOwner.includes(d));
         return {
-          warnings: [...(left.size ? [`${left.size} income row(s) are left out: journal(s) ${[...left].map(d => elsewhere.get(d.reference)).join(", ")} of the other Lightyear source hold the same income of the same day.`] : []), ...listed],
+          outcomes, answers, read: days.read(),
+          warnings: [...(byOwner.length ? [`${byOwner.length} income row(s) are left out: entry ${[...new Set(byOwner.map(d => elsewhere.get(d.reference)))].join(", ")}, made by hand, books them (the owner's answer).`] : []),
+            ...(bySource.length ? [`${bySource.length} income row(s) are left out: journal(s) ${bySource.map(d => elsewhere.get(d.reference)).join(", ")}, booked under another Lightyear reference, hold the same income of the same day.`] : []), ...listed, ...missing],
           distributions: distributions.filter(d => !left.has(d)).map(d => {
             const issue = outcomes.of(d.reference);
-            return issue.state === "held" && !existing.has(d.reference) ? { ...d, fx_review_reason: fxReason("lightyear_other_source_day", issue.message), candidate_journal_ids: issue.ids } : d;
+            return issue.state === "held" && !existing.has(d.reference) ? { ...d, fx_review_reason: fxReason(issue.own === "asked" ? "lightyear_own_entry" : issue.own ? "legacy_check_incomplete" : "lightyear_other_source_day", issue.message), candidate_journal_ids: issue.ids } : d;
           }),
         };
       };
@@ -3060,7 +3105,7 @@ export function registerLightyearTools(
         mode: "DRY_RUN" | "EXECUTED",
         read: Awaited<ReturnType<typeof readDistributions>>,
       ) => {
-        const { snapshot } = read, journals = read.distributions.length === 0 ? [] : await read.journals();
+        const { snapshot } = read, journals = await read.journals();
         const own = await withoutClosedDays(read.distributions, read, journals);
         const { distributions } = own, warnings = [...read.warnings, ...own.warnings];
         const lookups = distributions.map(d => ({ reference: d.reference, date: d.date }));
@@ -3087,6 +3132,8 @@ export function registerLightyearTools(
         const pending = await loadPendingDuplicateJournals(api, journals, booked.map(d => ({ reference: d.reference, date: d.date })),
           usdPoolStore, { key: resolution.key, includeAll: true, executed: mode === "EXECUTED" }).catch(previewLockFailure);
         if ("error" in pending) return pending.error;
+        const unsaved = mode === "EXECUTED" ? saveAnswers(own.answers) : undefined;
+        if (unsaved) return unsaved;
         const results = reviewed.map(d => sandboxResultRow(distributionManualResult(d, routed.reviewCandidates)));
         return {
           content: [{ type: "text" as const, text: toMcpJson({
@@ -3098,11 +3145,12 @@ export function registerLightyearTools(
             duplicates_skipped: booked.length,
             results,
             ...(outWarnings.length > 0 && { warnings: outWarnings }),
+            ...(own.outcomes.questions.length ? { needs_decision: own.outcomes.questions } : {}),
             ...(pending.length > 0
               ? draftConfirmationFields(results, { reason: "Confirm Lightyear distribution journals booked by book_lightyear_distributions.", pendingDuplicates: pending })
               : {
                   note: mode === "DRY_RUN"
-                    ? "No bookable distributions. Nothing to create."
+                    ? `No bookable distributions. Nothing to create.${own.answers.length ? " Repeat with dry_run=false to save the owner's answer." : ""}`
                     : "No bookable distributions. Nothing created.",
                 }),
           } satisfies LightyearDistributionsPayload) }],
@@ -3179,19 +3227,23 @@ export function registerLightyearTools(
         } as const;
       };
 
+      const answerFailure = (error: unknown) => {
+        if (error instanceof OwnerStop) return planErrorResult(error.code, error.message);
+        throw error;
+      };
       if (isDryRun) {
         const read = await readDistributions();
         if (read.distributions.filter(isBookableDistribution).length === 0) {
-          return zeroBookableResponse("DRY_RUN", read);
+          return zeroBookableResponse("DRY_RUN", read).catch(answerFailure);
         }
-        const planned = await planDistributions(read, false).catch(previewLockFailure);
+        const planned = await planDistributions(read, false).catch(error => error instanceof OwnerStop ? { error: answerFailure(error) } : previewLockFailure(error));
         if (planned.error) return planned.error;
         const { projection, poolKey } = planned;
         const pendingDuplicates = await loadPendingDuplicateJournals(api, planned.guard.journals, projection.duplicates, usdPoolStore, { key: poolKey }).catch(previewLockFailure);
         if ("error" in pendingDuplicates) return pendingDuplicates.error;
         const logsPool = projection.commands.some(command => command.poolEvent !== undefined);
         // Only income of days that the other source booked: nothing to approve.
-        const nothing = !projection.commands.length && projection.manualResults.some(row => (row.review_reason as { code?: string } | null)?.code === "lightyear_other_source_day");
+        const nothing = !projection.commands.length && !projection.ownAnswers && projection.manualResults.some(row => (row.review_reason as { code?: string } | null)?.code?.match(/^lightyear_(?:other_source_day|own_entry)$/));
         const planHandleIssued = nothing ? undefined : runtimeSafetyContext.planStore.issue(
           LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN,
           buildLightyearExecutionPlanInput({
@@ -3204,7 +3256,7 @@ export function registerLightyearTools(
             },
             liveSnapshot: planned.liveSnapshot,
             reviewCommands: distributionsReviewCommands(projection),
-            fingerprint: distributionsFingerprint(projection, normalizedArgs),
+            fingerprint: distributionsFingerprint(projection, { ...normalizedArgs, ...reviewedAnswers(projection) }),
             counts: {
               total_distributions: projection.totalDistributions,
               bookable_distributions: projection.bookableCount,
@@ -3241,7 +3293,7 @@ export function registerLightyearTools(
         }
         // Execute never reads the ECB, so income that needs a rate goes through the dry run.
         if (fxSource !== "ecb" && !peek.distributions.some(d => isBookableDistribution(d) || d.fx_review_reason?.code === "fx_rate_unbound")) {
-          return zeroBookableResponse("EXECUTED", peek);
+          return zeroBookableResponse("EXECUTED", peek).catch(answerFailure);
         }
         return planErrorResult(
           "plan_handle_required",
@@ -3278,11 +3330,11 @@ export function registerLightyearTools(
       const storedPoolKey = readStoredPoolKey(storedPlan.privatePayload);
       const executeLocked = async (inLock: boolean) => {
         api.journals.invalidateListCache();
-        const planned = await planDistributions(read, inLock);
+        const planned = await planDistributions(read, inLock).catch(error => { if (error instanceof OwnerStop) return { error: planErrorResult("plan_drift", error.message) }; throw error; });
         if (planned.error) return planned.error;
         const { projection, guard } = planned;
         const storedFingerprint = readStoredFingerprint(storedPlan.privatePayload);
-        if (typeof storedFingerprint !== "string" || storedFingerprint !== distributionsFingerprint(projection, normalizedArgs)) {
+        if (typeof storedFingerprint !== "string" || storedFingerprint !== distributionsFingerprint(projection, { ...normalizedArgs, ...reviewedAnswers(projection) })) {
           return planErrorResult("plan_drift", "The reviewed Lightyear distribution plan no longer matches the current ledger, source and USD pool.");
         }
         if (storedPoolKey !== null && (planned.poolKey === null || poolKeyId(planned.poolKey) !== poolKeyId(storedPoolKey))) {
@@ -3290,6 +3342,8 @@ export function registerLightyearTools(
         }
         const bindingIssue = accountBindingIssue();
         if (bindingIssue) return bindingIssue;
+        const unsaved = saveAnswers(projection.ownAnswers);
+        if (unsaved) return unsaved;
         const poolNotes: string[] = [];
         const execution = await executeLightyearJournalCommands<DistributionCommand>({
           api, guard, history: usdPoolStore, commands: projection.commands,
@@ -3441,6 +3495,8 @@ export function registerLightyearTools(
           if (start?.kind === "transition" && start.as_of !== as_of) return review("usd_pool_opening_day", openingInstruction(start));
           if (view.events.some(e => e.mixed_title && e.effective_date && e.effective_date > as_of)) return review("usd_pool_checkpoint_after_date");
           if (tooEarly) return review("usd_pool_opening_exists", "record_after");
+          const target = { broker_account, ...(key.broker_dimension_id === null ? {} : { broker_dimension_id: key.broker_dimension_id }) };
+          const unbooked = await unbookedUpTo(as_of, rows, loaded.records, daysOf(key.lightyear_account, target, activity ? "mcp" : "csv", await api.journals.listAll(), activity ?? rows));
           /** The owner's balance against what the reading shows. */
           const conflict = (shown: number) => expectedCents !== null && shown !== expectedCents
             ? review("usd_pool_quantity_mismatch", `the reading leads to ${(shown / 100).toFixed(2)} USD at the end of ${as_of}, not to the ${(expectedCents / 100).toFixed(2)} USD given. USD held before its first row is not in it: use a statement from the account's first day (from Lightyear MCP read_from ${HISTORY_FROM}). If it already starts there, compare the balance of that day with Lightyear again`)
@@ -3460,7 +3516,7 @@ export function registerLightyearTools(
                 rate: outcome.rate.rate, rate_date: outcome.rate.rate_date, approved: true, postings: [], recorded_at: "",
               };
             }
-            return done({ kind: "opening", checkpoint, replay: null, supersedes: view.opening?.as_of ?? null, barrier: null, recorded: start.recorded });
+            return done({ kind: "opening", checkpoint, replay: null, supersedes: view.opening?.as_of ?? null, barrier: null, recorded: start.recorded, unbooked });
           }
           if (unread !== undefined) return { error: invalid(unread) } as const;
           // Owner decision 2026-11-07: an opening is replaced only while a permanent barrier blocks the pool
@@ -3495,7 +3551,7 @@ export function registerLightyearTools(
           const usd = given ?? (replay.ok ? replay.value.usd_cents : 0), eur = usdCentsToEurCents(usd, outcome.rate.rate);
           if (eur === null) return review("ecb_response_invalid");
           return done({
-            kind: "opening", replay: given === null && replay.ok ? replay.value : null, supersedes: view.opening?.as_of ?? null, barrier,
+            kind: "opening", replay: given === null && replay.ok ? replay.value : null, supersedes: view.opening?.as_of ?? null, barrier, unbooked,
             checkpoint: {
               record: "checkpoint", pool_key: key, kind: "opening", as_of, ts: asOfTs,
               usd_cents: usd, eur_cents: eur, fx_cents: 0, journal_id: null, document_number: null,
@@ -3730,7 +3786,7 @@ export function registerLightyearTools(
         return { content: [{ type: "text", text: toMcpJson(render(result, status, {
           ...carrying,
           plan_handle: planHandleIssued,
-          note: evaluation.kind === "opening" && !evaluation.replay
+          note: (evaluation.kind === "opening" && evaluation.unbooked?.names.length ? `${unbookedNote({ as_of, unbooked: evaluation.unbooked.names }).trim()} ` : "") + (evaluation.kind === "opening" && !evaluation.replay
             ? `The USD pool starts again at the end of ${as_of}: movements up to then were booked by an earlier version and stay as they are. ` + (evaluation.checkpoint.basis === "carried" || (evaluation.recorded?.usd_cents === evaluation.checkpoint.usd_cents && evaluation.recorded.eur_cents === evaluation.checkpoint.eur_cents)
               ? "The earlier records and the statement agree on the USD, so it keeps its EUR value (target_eur)."
               : "target_eur is the ECB value of the USD at as_of, and earlier_records is what the earlier records hold. Show the owner both.") +
@@ -3740,7 +3796,7 @@ export function registerLightyearTools(
               + (evaluation.supersedes !== null && evaluation.barrier
                 ? ` It replaces the opening of ${evaluation.supersedes}, past the blocking row ${wrapUntrustedOcr(evaluation.barrier.ref)} (${evaluation.barrier.code}): USD pool rows dated on or before as_of that are not booked yet are no longer booked by these tools (book them by hand first), and the carrying value restarts at target_eur.`
                 : "")
-            : (evaluation.opening_line ? `${evaluation.opening_line} ` : "") + "Set dry_run=false and pass the plan_handle from this reviewed dry run. The plan handle is not approval — review the plan first.",
+            : (evaluation.opening_line ? `${evaluation.opening_line} ` : "") + "Set dry_run=false and pass the plan_handle from this reviewed dry run. The plan handle is not approval — review the plan first."),
         })) }] };
       }
 

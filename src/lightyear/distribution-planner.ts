@@ -8,6 +8,8 @@ import { loadPoolRecords, poolHoldsForOrdinaryRows, statementEventHold } from ".
 import { checkpointOrder, compareOrder, eventOrder } from "./pool-order.js";
 import { toPoolStatementRows } from "./statement-events.js";
 import { poolSourceDigest } from "./pool-statement.js";
+import type { OwnEntryAnswer } from "./own-entries.js";
+import type { RowOutcomes } from "./row-outcomes.js";
 import type { PoolOpeningPlan } from "./pool-opening.js";
 import type { Account, Journal, Posting } from "../types/api.js";
 import { validatePostingDimensions } from "../account-validation.js";
@@ -124,7 +126,7 @@ export interface LightyearDistributionsPlanInput {
   /** The chart, for the legacy-booking check. */
   chart: Account[];
   /** Turns income of days this source may not book into review rows, and leaves out what the other source booked (day-source.ts). */
-  withoutClosedDays?: (distributions: LightyearDistribution[], journals: readonly Journal[]) => Promise<{ distributions: LightyearDistribution[]; warnings: string[] }>;
+  withoutClosedDays?: (distributions: LightyearDistribution[], journals: readonly Journal[]) => Promise<{ distributions: LightyearDistribution[]; warnings: string[]; outcomes?: RowOutcomes; answers?: OwnEntryAnswer[]; read?: readonly Journal[] }>;
   accounts: {
     broker_account: number; broker_dimension_id?: number; income_account: number; interest_account: number;
     fund_distribution_account: number; reward_account: number; tax_account?: number; fee_account: number;
@@ -135,7 +137,7 @@ export interface LightyearDistributionsPlanInput {
 export async function planLightyearDistributions(input: LightyearDistributionsPlanInput): Promise<{ projection: DistributionsProjection; guard: BookingGuard }> {
   const { api, rows, accounts } = input;
   const guard = await BookingGuard.load(api);
-  const { distributions: own, warnings } = await input.withoutClosedDays?.(input.distributions, guard.journals) ?? { distributions: input.distributions, warnings: [] };
+  const checked = await input.withoutClosedDays?.(input.distributions, guard.journals), { distributions: own, warnings } = checked ?? { distributions: input.distributions, warnings: [] };
   const existing = resolveExistingRefs(guard.journals, own.map(d => ({ reference: d.reference, date: d.date })));
   const distinct = new Map(own.filter(d => existing.refs.has(d.reference))
     .map(d => [JSON.stringify([d.reference, distributionContentKey(d)]), d]));
@@ -167,13 +169,17 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   const conflictedRefs = findConflictedDistributionReferences(distributions);
   const dayIndex = indexJournalsByDay(guard.journals);
   const ownRefCandidates = findDistributionOwnRefMismatches(dayIndex, distributions, existing, conflictedRefs);
+  // The owner has said what these entries book.
+  const unexplained = checked?.outcomes && checked.read ? indexJournalsByDay(checked.read.filter(journal => !checked.outcomes!.answered.has(journal.id!))) : dayIndex;
   const legacy = await findLegacyDistributionCandidates(
-    api, dayIndex, distributions, existing, conflictedRefs, ownRefCandidates, input.chart, accounts.broker_account, accounts.broker_dimension_id,
+    api, unexplained, distributions, existing, conflictedRefs, ownRefCandidates, input.chart, accounts.broker_account, accounts.broker_dimension_id,
   );
   const projection = computeDistributionsProjection({
     distributions, existing, conflictedRefs,
     legacyCandidates: legacy.candidates, ownRefCandidates, legacyCheckIncomplete: legacy.incomplete, seedWarnings: [...input.warnings, ...warnings],
     ...accounts, poolEvents: pool.poolEvents,
   });
+  if (checked?.outcomes?.questions.length) projection.ownEntries = checked.outcomes.questions;
+  if (checked?.answers?.length) projection.ownAnswers = checked.answers;
   return { projection, guard };
 }

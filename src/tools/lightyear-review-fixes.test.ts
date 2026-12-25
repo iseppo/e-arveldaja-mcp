@@ -25,6 +25,11 @@ const dividend = {
   type: "DIVIDEND", state: "COMPLETE", time: fillTime, bookedTime: fillTime, instrumentId: "asset", amount: eur(8.5),
   details: { grossAmount: eur(10), netAmount: eur(8.5), taxAmount: eur(1.5), originalCurrency: "EUR", payoutCurrency: "EUR" },
 };
+/** The same movement on a later day. */
+const afterDays = <T extends typeof buy | typeof dividend>(item: T, days: number): T => {
+  const at = new Date(Date.parse(fillTime) + days * 86_400_000).toISOString();
+  return { ...item, time: at, bookedTime: at, details: { ...item.details, ...("fillTime" in item.details ? { fillTime: at } : {}) } };
+};
 function window(item: unknown, account_id: string) {
   return { account_id, from: "2026-03-01", through: "2026-03-19", booked_through: new Date().toISOString().slice(0, 10), reconciled: true,
     pages: [{ page: 0, response: { hasMore: false, items: [item],
@@ -45,7 +50,7 @@ describe("Lightyear MCP account id binding (L-M1)", () => {
   it.each([
     ["trades", "book_lightyear_trades", tradeArgs, buy],
     ["income", "book_lightyear_distributions", incomeArgs, dividend],
-  ] as const)("%s: same id is a duplicate, another spelling is refused, an owner re-bind proceeds", async (_label, toolName, args, item) => {
+  ] as const)("%s: same id is a duplicate, another spelling is refused, an owner re-bind books only later days", async (_label, toolName, args, item) => {
     const tool = setupPoolTool<Trades & Income>(toolName, args);
     const first = await tool.book({ mcp_activity: window(item, "acct-example") });
     expect(first.exec.payload.new_entries, JSON.stringify(first.exec.payload)).toBe(1);
@@ -66,6 +71,10 @@ describe("Lightyear MCP account id binding (L-M1)", () => {
 
     const rebound = await tool.book({ mcp_activity: window(item, "ACCT-EXAMPLE"), rebind_mcp_account_id: true });
     expect(rebound.exec.result.isError, JSON.stringify(rebound.exec.payload)).toBeFalsy();
+    // The references of the new id show nothing about what is booked under the old one.
+    expect(tool.created).toHaveLength(1);
+    expect(JSON.stringify(rebound.dry.payload)).toMatch(/journal(?:\(s\))? 9001/i);
+    await tool.book({ mcp_activity: window(afterDays(item, 1), "ACCT-EXAMPLE"), rebind_mcp_account_id: true });
     expect(tool.created).toHaveLength(2);
     // The new id is now the bound one; the old spelling is refused.
     expect((await tool.run({ mcp_activity: window(item, "ACCT-EXAMPLE") })).payload.category).toBeUndefined();

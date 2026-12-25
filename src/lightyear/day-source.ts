@@ -17,8 +17,7 @@ export interface LightyearBooking {
   /** Null when only a saved record shows it. */
   id: number | null;
   reference: string;
-  /** `hand`: a journal on the broker account that carries no Lightyear reference. */
-  source: LightyearSource | "hand";
+  source: LightyearSource;
   from: string;
   to: string;
   /** The Lightyear code it was booked under, when that is not the code of the scope: the same broker account, so perhaps the same movements. */
@@ -39,8 +38,6 @@ const MONTH_REF = /^MONTH:([A-Za-z0-9]+):(\d{4}-\d{2})$/;
 /** Deposits and withdrawals say nothing about the source. */
 const NEUTRAL_REF = /^(?:DT|WL)-/;
 const LEGACY_REF = /^(?:OR|CN|IN|RW|DD|DT|WL)-/;
-/** Journals that other documents make: a bank transfer to Lightyear, an invoice, the opening balance, the year-end close. */
-const OTHER_OPERATIONS: ReadonlySet<string> = new Set(["TRANSACTION", "INITIAL", "YEAR_CLOSING", "SALE_INVOICE", "PURCHASE_INVOICE"]);
 
 /** Whether postings touch the broker account (and its dimension) of the scope. Undefined without postings. */
 export function onBroker(postings: ReadonlyArray<{ accounts_id: number; accounts_dimensions_id?: number | null; is_deleted?: boolean }> | undefined, scope: BookingScope): boolean | undefined {
@@ -52,7 +49,8 @@ export function onBroker(postings: ReadonlyArray<{ accounts_id: number; accounts
 /**
  * Live bookings of one Lightyear account, from the journals (registered or draft), the saved claims and the USD pool log.
  * A deleted journal does not count, nor does what was saved with it. A reference in Lightyear's own form without `-MCP-`
- * comes from the CSV. A monthly journal's source is known from its claim, else it is the CSV.
+ * comes from the CSV. A monthly journal's source is known from its claim, else it is the CSV. Entries made by hand without a
+ * reference belong to no source (own-entries.ts).
  */
 export function lightyearBookings(journals: readonly Journal[], history: readonly TradeHistoryRow[], records: readonly UsdPoolRecord[], scope: BookingScope): LightyearBooking[] {
   const live = new Map(journals.flatMap(journal => !journal.is_deleted && typeof journal.id === "number" ? [[journal.id, journal] as const] : []));
@@ -98,16 +96,14 @@ export function lightyearBookings(journals: readonly Journal[], history: readonl
       bookings.push({ ...booking, ...otherCode(month[1]), source: "csv", from: `${month[2]}-01`, to: monthEnd(month[2]!) });
     } else if (number.startsWith("LY:") || LEGACY_REF.test(number)) {
       bookings.push({ ...booking, source: source(number), from: day, to: day });
-    } else if (!OTHER_OPERATIONS.has(journal.operation_type ?? "")) {
-      bookings.push({ ...booking, source: "hand", from: day, to: day });
     }
   }
   return bookings;
 }
 
 export interface DayDecision {
-  /** `open`: the source may book this day. `code`: bookings under another Lightyear code are on it or after it. `other`: the day belongs to the other source. `both`: both have booked on it. `hand`: a journal without a Lightyear reference is on it. */
-  state: "open" | "code" | "other" | "both" | "hand";
+  /** `open`: the source may book this day. `code`: bookings under another Lightyear code are on it or after it. `other`: the day belongs to the other source. `both`: both have booked on it. */
+  state: "open" | "code" | "other" | "both";
   /** The bookings that decided it. */
   by: LightyearBooking[];
 }
@@ -115,12 +111,11 @@ export interface DayDecision {
 /**
  * The one rule for two sources of the same movements: a day belongs to the source of the first live booking on or after it, and
  * without one either source may book it. A day with bookings of both belongs to neither, and so does a month that has a
- * monthly journal of one source and any booking of the other. A journal made by hand closes only its own day, and only for
- * MCP: the CSV compares its rows with such journals itself. Bookings on the same broker account under another Lightyear code
+ * monthly journal of one source and any booking of the other. Bookings on the same broker account under another Lightyear code
  * close every day up to their last one, for both sources: they may be the same movements under a mistyped code.
  */
 export function dayDecision(day: string, current: LightyearSource, bookings: readonly LightyearBooking[]): DayDecision {
-  const later = bookings.filter(booking => booking.source !== "hand" && booking.to >= day), coded = later.filter(booking => booking.code !== undefined);
+  const later = bookings.filter(booking => booking.to >= day), coded = later.filter(booking => booking.code !== undefined);
   if (coded.length) {
     const on = coded.filter(booking => booking.from <= day), first = coded.reduce((min, booking) => booking.from < min ? booking.from : min, coded[0]!.from);
     return { state: "code", by: on.length ? on : coded.filter(booking => booking.from === first) };
@@ -129,13 +124,12 @@ export function dayDecision(day: string, current: LightyearSource, bookings: rea
   if (later.some(booking => booking.source !== current)) {
     const on = later.filter(booking => booking.from <= day);
     const months = on.filter(booking => booking.from !== booking.to);
-    const beside = bookings.filter(booking => booking.source !== "hand" && booking.code === undefined && months.some(month => month.source !== booking.source && booking.to >= month.from && booking.from <= month.to));
+    const beside = bookings.filter(booking => booking.code === undefined && months.some(month => month.source !== booking.source && booking.to >= month.from && booking.from <= month.to));
     const first = later.reduce((min, booking) => booking.from < min ? booking.from : min, later[0]!.from);
     const by = beside.length ? [...months, ...beside] : on.length ? on : later.filter(booking => booking.from === first);
     if (new Set(by.map(booking => booking.source)).size > 1) return { state: "both", by };
     if (by[0]!.source !== current) return { state: "other", by };
     owner = by;
   }
-  const hand = current === "mcp" ? bookings.filter(booking => booking.source === "hand" && booking.from === day) : [];
-  return hand.length ? { state: "hand", by: hand } : { state: "open", by: owner };
+  return { state: "open", by: owner };
 }

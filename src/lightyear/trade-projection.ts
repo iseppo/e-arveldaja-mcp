@@ -1,3 +1,4 @@
+import type { OwnEntryAnswer, OwnEntryQuestion } from "./own-entries.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type CapitalGainsRow } from "./csv.js";
 import {
   classifyTradeIntrinsicReadiness,
@@ -360,6 +361,9 @@ export interface TradesProjection {
   suppressedWarnings?: LightyearSuppressedWarnings;
   /** Rows waiting for the USD pool opening, aggregated into one owner decision. */
   usdPoolOpening?: UsdPoolOpeningDecision;
+  /** Questions about entries made by hand, and the answers that this plan saves. */
+  ownEntries?: OwnEntryQuestion[];
+  ownAnswers?: OwnEntryAnswer[];
   /** The start of the USD pool that this plan stores before its first booking. */
   poolOpening?: UsdPoolRecord[];
   /** The recorded booking frequency of the touched months (tool payload only). */

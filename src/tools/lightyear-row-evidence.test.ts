@@ -67,14 +67,15 @@ describe("a journal made by hand holds the row of a CSV that it may book", () =>
     ["a purchase on the settlement day", purchase, entry(8960, "2026-03-12", -151)],
     ["a purchase under the bare reference, on the settlement day", purchase, entry(8960, "2026-03-12", -151, { document_number: purchase[0]!.ref })],
     ["the fee of a conversion", conversion, entry(8960, "2026-03-10", -0.28)],
+    ["another amount", purchase, entry(8960, "2026-03-10", -151.01)],
+    ["the other direction", purchase, entry(8960, "2026-03-10", 151)],
   ])("%s", async (_, rows, journal) => {
     const after = await book(rows, part, BOTH, start("fifo", 100000, [journal]));
     expect(journals(after), after.text).toHaveLength(0);
     expect(events(after)).toEqual([]);
-    expect(after.text).toMatch(/Journal 8960 |bare Lightyear reference/);
-    expect(after.text).toMatch(/set its document_number to LY: followed by this row's reference/);
+    expect(after.text).toMatch(/own_entries: \[\{ journal_id: 8960|bare Lightyear reference.*set its document_number to LY: followed by this row's reference/);
   });
-  it.each([["another amount", entry(8960, "2026-03-10", -151.01)], ["the other direction", entry(8960, "2026-03-10", 151)], ["another month", entry(8960, "2026-04-10", -151)],
+  it.each([["another month", entry(8960, "2026-04-10", -151)],
     ["another account", entry(8960, "2026-03-10", -151, { postings: [{ accounts_id: 1020, type: "C", amount: 151 }, { accounts_id: 1550, type: "D", amount: 151 }] } as Partial<Journal>)],
     ["a deleted entry", entry(8960, "2026-03-10", -151, { is_deleted: true })]])("%s holds nothing", async (_, journal) => {
     const after = await book(purchase, part, BOTH, start("fifo", 100000, [journal]));
@@ -91,10 +92,10 @@ describe("a journal made by hand holds the row of a CSV that it may book", () =>
     expect(journals(after), after.text).toHaveLength(0);
   });
   it("USD rows behind a held one are held too", async () => {
-    const rows = [...conversion, ...rowsOf([{ at: "2026-03-11T10:00:00Z", kind: "buy", usd: 5000 }], 2)];
+    const rows = [...conversion, ...rowsOf([{ at: "2026-03-12T10:00:00Z", kind: "buy", usd: 5000 }], 2)];
     const after = await book(rows, part, BOTH, start("fifo", 100000, [entry(8960, "2026-03-10", -0.28)]));
     expect(journals(after), after.text).toHaveLength(0);
-    expect(after.text).toMatch(/usd_pool_prerequisite_failed/);
+    expect(after.log).toMatch(/usd_pool_prerequisite_failed/);
   });
 });
 
@@ -153,11 +154,11 @@ describe("books made by 0.64.0", () => {
   it("two unbooked conversions that cancel each other out in USD keep the old EUR value from being carried over by itself", async () => {
     const old = rowsOf(OLD_BOOKS.half!.specs), april = rowsOf([{ at: "2026-04-09T10:00:00Z", kind: "buy", usd: 10000, fee: 100 }], 50);
     const hidden = rowsOf([{ at: "2026-03-10T17:00:00Z", kind: "in", usd: 10000 }, { at: "2026-03-10T18:00:00Z", kind: "out", usd: 10000 }], 60);
-    const run = (rows: Row[]) => book(rows, { source: "mcp", from: "2026-04-01", through: "2026-04-30", readFrom: "2026-03-01" }, BOTH, oldBooks("half"), { changed: true });
+    const run = (rows: Row[]) => book(rows, { source: "mcp", from: "2026-04-01", through: "2026-04-30", readFrom: "2026-03-01" }, BOTH, oldBooks("half"));
     const plain = await run([...old, ...april]), stopped = await run([...old, ...hidden, ...april]);
     expect([plain.confirmed ?? 0, openings(plain).at(-1)?.basis], plain.text).toEqual([0, "carried"]);
     expect([stopped.confirmed ?? 0, openings(stopped).at(-1)?.basis], stopped.text).toEqual([1, undefined]);
-    expect(stopped.log).toMatch(/EUR value is not carried over by itself: .*2026-03-10 conversion.*2026-03-10 conversion/i);
+    expect(stopped.log).toMatch(/Nothing shows that these movements are booked: .*2026-03-10 conversion.*2026-03-10 conversion/i);
   });
 
   it("reading the same file again names nothing that the old entries already hold", async () => {

@@ -12,7 +12,6 @@ import {
   withinProceedsTolerance,
   matchSellsToCapitalGains,
   poolCommandReadiness,
-  type TradeCommand,
   type TradeResultRow,
   type TradesProjection,
 } from "./trade-projection.js";
@@ -20,13 +19,14 @@ import { extractTrades, tradeCashEur, tradeReservedConversionRefs, fxReviewWarni
 import { BookingGuard } from "../booking-guard.js";
 import { extractPoolConversions, valuePoolTrades, type PoolConversion } from "./trade-valuation.js";
 import { checkExistingReferences, findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
-import { fxReason, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "./fx.js";
+import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "./fx.js";
 import { openingLines, openingRecords, openingWaits, usdPoolOpeningDecision, type PoolOpeningPlan } from "./pool-opening.js";
 import { statementPool, toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { statementDay } from "./conversion-reservations.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
-import type { DayRule, HeldByHand } from "./cross-source.js";
+import { OwnerStop } from "./own-entries.js";
+import type { DayRule } from "./cross-source.js";
 import { SETTLEMENT_DAYS } from "./mcp-activity.js";
 import type { RowOutcomes } from "./row-outcomes.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -51,11 +51,13 @@ export interface LightyearTradesPlanInput {
   ecb?: EcbRateDeps;
   inLock: boolean;
   /** Everything that was read, when it is more than the rows to book. */
-  reading?: { rows: readonly AccountStatementRow[]; period: { from: string; to: string } };
+  reading?: { rows: readonly AccountStatementRow[]; period: { from: string; to: string } | null };
   /** Where the USD pool starts, when it has to start anew. */
   poolOpening?: (journals: readonly Journal[]) => Promise<PoolOpeningPlan | undefined>;
   /** What became of every row that was read (row-outcomes.ts). What this source may not book is listed, never booked. */
   days?: (journals: readonly Journal[]) => DayRule;
+  /** Called with the day rule before anything is planned. Throws when the reading does not show enough. */
+  begin?: (days: DayRule) => Promise<void>;
   /** One journal is made of the whole month, so its caller refuses a month with a day that this source may not book. */
   wholeMonth?: boolean;
   accounts: {
@@ -66,42 +68,19 @@ export interface LightyearTradesPlanInput {
 
 /** Rows that this source may not book, in order of date: those the other source booked as duplicates, the rest with the way out. */
 function listedRows(rows: ReadonlyArray<InvestmentTrade | PoolConversion>, outcomes: RowOutcomes): TradeResultRow[] {
+  const other = (id: number | null, by: string) => by === "owner" ? `Entry ${id}, made by hand, books it (the owner's answer).` : `Journal ${id}, booked under another Lightyear reference, has the same day, security, side and quantity.`;
   return rows.flatMap((row): TradeResultRow[] => {
     const outcome = outcomes.of(row.reference);
     const base = { reference: row.reference, ticker: "ticker" in row ? row.ticker : "", type: "ticker" in row ? row.type : "Conversion", date: row.date, eur_amount: 0 };
     return outcome.state === "held" ? [{ ...base, status: "skipped", skip_reason: outcome.message, candidate_journal_ids: outcome.ids }]
-      : outcome.state === "booked" && outcome.by === "other_source" ? [{ ...base, status: "duplicate", ...(outcome.id === null ? {} : { journal_id: outcome.id }), skip_reason: `Journal ${outcome.id} of the other Lightyear source has the same day, security, side and quantity.` }] : [];
+      : outcome.state === "booked" && (outcome.by === "other_source" || outcome.by === "owner") ? [{ ...base, status: "duplicate", ...(outcome.id === null ? {} : { journal_id: outcome.id }), skip_reason: other(outcome.id, outcome.by) }] : [];
   }).sort((a, b) => a.date.localeCompare(b.date));
 }
 
 type TradesPlan = { projection: TradesProjection; fxOutcomes: FrozenFxOutcomes; guard: BookingGuard };
 
-/** The trades projection of one run. A journal made by hand that may book a planned row holds it, and then the rest is planned again: later USD rows depend on it. */
-export async function planLightyearTrades(input: LightyearTradesPlanInput): Promise<TradesPlan> {
-  const byHand = new Map<string, HeldByHand>(), { broker_account, fxAccount } = input.accounts;
-  let { frozen } = input;
-  for (;;) {
-    const { days, ...plan } = await planOnce({ ...input, frozen }, byHand);
-    const net = (command: TradeCommand, wanted: (account: number) => boolean) => command.postings.filter(posting => wanted(posting.accounts_id))
-      .reduce((sum, posting) => sum + (posting.type === "D" ? 1 : -1) * Math.round(posting.amount * 100), 0);
-    const found = await days?.byHand(plan.projection.commands.flatMap(command => {
-      const cash = net(command, account => account === broker_account);
-      // Somebody who books by hand may leave out the exchange result.
-      const cents = [...new Set([cash, cash + net(command, account => account === fxAccount)])].filter(value => value !== 0);
-      return cents.length ? [{ reference: command.reference, date: command.date, cents }] : [];
-    }));
-    if (!found?.size) return plan;
-    if (input.wholeMonth) {
-      const [[reference, hold]] = found as unknown as [[string, HeldByHand]];
-      throw new CostBasisError(`${wrapUntrustedOcr(reference)}: ${hold.message} One journal cannot be made of a month that is partly booked by hand.`);
-    }
-    for (const [reference, hold] of found) byHand.set(reference, hold);
-    frozen = plan.fxOutcomes;
-  }
-}
-
 /** Existing-journal checks, FIFO match, USD-pool valuation, journals. */
-async function planOnce(input: LightyearTradesPlanInput, byHand: ReadonlyMap<string, HeldByHand>): Promise<TradesPlan & { days: DayRule | undefined }> {
+export async function planLightyearTrades(input: LightyearTradesPlanInput): Promise<TradesPlan> {
   const { api, rows, skipSet, gainsRows, frozen } = input;
   if (input.cost_basis !== undefined && (!input.reporting_method || gainsRows !== null)) {
     throw new CostBasisError("Select the reporting method and supply reconciled opening lots without a broker gains file.");
@@ -113,11 +92,10 @@ async function planOnce(input: LightyearTradesPlanInput, byHand: ReadonlyMap<str
   let trades = extraction.trades.filter(t => !skipped(t));
   const gainsWarnings: string[] = [];
   const guard = await BookingGuard.load(api);
-  const days = input.days?.(guard.journals), read = await days?.outcomes();
-  const outcomes: RowOutcomes = { settled: read?.settled ?? new Set(), of: reference => {
-    const hold = byHand.get(reference);
-    return hold ? { state: "held", ...hold } : read?.of(reference) ?? { state: "open" };
-  } };
+  const days = input.days?.(guard.journals);
+  if (days) await input.begin?.(days);
+  const outcomes: RowOutcomes = await days?.outcomes() ?? { of: () => ({ state: "open" }), settled: new Set(), questions: [], answered: new Set() };
+  if (outcomes.issue) throw new OwnerStop("lightyear_own_entries", outcomes.issue);
   const isTogether = (reference: string) => { const outcome = outcomes.of(reference); return outcome.state === "booked" && (outcome.by === "together" || outcome.by === "month"); };
   let statementConversions = extractPoolConversions(rows).filter(conversion => !isTogether(conversion.reference));
   const existing = resolveExistingRefs(guard.journals, [
@@ -125,6 +103,14 @@ async function planOnce(input: LightyearTradesPlanInput, byHand: ReadonlyMap<str
     ...statementConversions.map(c => ({ reference: c.reference, date: c.date })),
   ]);
   const existingRefs = existing.refs;
+  const funds = extraction.trades.filter(trade => skipSet.has(trade.ticker) && !KNOWN_CASH_EQUIVALENT_TICKERS.has(trade.ticker));
+  if (funds.length) gainsWarnings.push(`${funds.length} trade(s) are left out because of skip_tickers and are not booked: ${funds.slice(0, 10).map(trade => `${wrapUntrustedOcr(trade.reference)} (${trade.date} ${trade.type} ${wrapUntrustedOcr(trade.ticker)})`).join(", ")}${funds.length > 10 ? `, and ${funds.length - 10} more` : ""}.`);
+  if (input.wholeMonth) {
+    for (const { reference } of [...trades, ...statementConversions]) {
+      const outcome = outcomes.of(reference), why = outcome.state === "held" && outcome.own ? outcome.message : outcome.state === "booked" && outcome.by === "owner" ? `Entry ${outcome.id}, made by hand, books it.` : undefined;
+      if (why) throw new CostBasisError(`${wrapUntrustedOcr(reference)}: ${why} One journal cannot be made of a month that is partly booked by hand. Book the rest of such a month with one journal per trade.`);
+    }
+  }
   const listed = input.wholeMonth ? [] : listedRows([...trades, ...statementConversions], outcomes), isListed = new Set(listed.map(row => row.reference));
   if (ledger && listed.length) {
     const last = listed.at(-1)!;
@@ -281,14 +267,21 @@ async function planOnce(input: LightyearTradesPlanInput, byHand: ReadonlyMap<str
     projection.planned = [...listed.map(row => ({ kind: "result" as const, row })), ...projection.planned].sort((a, b) => date(a).localeCompare(date(b)));
     projection.totalTrades += listed.filter(row => row.type !== "Conversion").length;
     const open = listed.filter(row => row.status !== "duplicate");
-    if (open.length) projection.warnings.push(`${open.length} movement(s) on days that this source may not book were not recognised as booked: ${[...new Set(open.map(row => row.skip_reason))].slice(0, 5).join(" ")}`);
+    const own = (row: TradeResultRow) => { const outcome = outcomes.of(row.reference); return outcome.state === "held" ? outcome.own : undefined; };
+    const asked = open.filter(row => own(row) === "asked"), unread = open.filter(row => own(row) === "unread"), closed = open.filter(row => !own(row));
+    if (asked.length) projection.warnings.push(`${asked.length} movement(s) wait for the owner's answer about entries made by hand. See needs_decision.`);
+    if (unread.length) projection.warnings.push(`${unread.length} movement(s) are held: ${[...new Set(unread.map(row => row.skip_reason))].slice(0, 5).join(" ")}`);
+    if (closed.length) projection.warnings.push(`${closed.length} movement(s) on days that this source may not book were not recognised as booked: ${[...new Set(closed.map(row => row.skip_reason))].slice(0, 5).join(" ")}`);
   }
-  if (usdPoolOpening) projection.usdPoolOpening = usdPoolOpening;
+  if (outcomes.questions.length) projection.ownEntries = outcomes.questions;
+  const answers = await days?.answers();
+  if (answers?.length) projection.ownAnswers = answers;
+  if (usdPoolOpening) projection.usdPoolOpening = outcomes.questions.length ? { ...usdPoolOpening, meaning: `First settle the question(s) about entries made by hand: a movement up to that day can only be booked by hand afterwards. ${usdPoolOpening.meaning}` } : usdPoolOpening;
   if (opening && openingRecords(opening).length && !openingWaits(opening) && projection.commands.some(command => command.poolEvent)) {
     projection.poolOpening = openingRecords(opening);
     projection.warnings.unshift(...openingLines(opening));
   }
   const poolRows = toPoolStatementRows(rows);
   for (const command of projection.commands) if (command.poolEvent) command.poolEvent = withPoolSource(command.poolEvent, poolRows);
-  return { projection, fxOutcomes, guard, days };
+  return { projection, fxOutcomes, guard };
 }

@@ -446,7 +446,10 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
     statementRows = [csvRow("01/02/2026 00:30:00", "OR-CSVBAND"), csvRow("10/02/2026 10:00:00", "OR-CSVMID", 50)];
     tool.ledger.get(9001)!.registered = true;
-    const february = await tool.book(csvMonth("2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots));
+    // The file of one month cannot show what January settled late, so the owner compares it.
+    const month = csvMonth("2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots), refused = (await tool.run(month)).payload as Payload;
+    expect([refused.category, refused.error]).toEqual(["lightyear_source_switch_boundary", expect.stringContaining("Export the Account Statement from 2026-01-24")]);
+    const february = await tool.book({ ...month, source_switch_boundary_confirmed: true });
     expect(february.exec.payload.mixed_summary?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
     statementRows = [csvRow("20/01/2026 10:00:00", "OR-CSVJAN")];
     const again = await tool.run({ file_path: csvFile("2026-01") });
@@ -550,7 +553,7 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     const buy = order("2026-02-10T10:00:00Z", "BUY", 100, 1);
     const refused = await tool.run({ mcp_activity: activity([buy], { from: "2026-02-01", through: "2026-03-19" }) });
     expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_source_switch_boundary");
-    expect(String((refused.payload as Payload).error)).toContain("start the window on 2026-01-31");
+    expect(String((refused.payload as Payload).error)).toContain("pass read_from 2026-01-31 with the same period");
     const overlap = await tool.book({ mcp_activity: activity([buy], { from: "2026-01-31", through: "2026-03-19" }) });
     expect(overlap.exec.payload.created, JSON.stringify(overlap.dry.payload)).toBe(1);
   });

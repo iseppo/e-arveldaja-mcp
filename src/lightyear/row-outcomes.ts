@@ -2,8 +2,11 @@ import type { Journal } from "../types/api.js";
 import { resolveExistingRefs } from "./journal-matching.js";
 import type { ClosedDay } from "./cross-source.js";
 import { isMcpReference } from "./day-source.js";
+import { ownEntryMessage, ownEntryQuestion, type MovementIdentity, type OwnEntry, type OwnEntryQuestion } from "./own-entries.js";
+import { SETTLEMENT_DAYS } from "./mcp-activity.js";
 import type { TradeHistoryRow } from "./trade-history.js";
 import type { UsdPoolEvent } from "./usd-pool.js";
+import { wrapUntrustedOcr } from "../mcp-json.js";
 
 /**
  * What became of one movement that Lightyear shows. Every row of a reading has exactly one outcome, and every tool, warning
@@ -11,15 +14,15 @@ import type { UsdPoolEvent } from "./usd-pool.js";
  *
  * - `booked`: `id` names the journal that holds it, null when only the USD pool does.
  * - `broken`: the USD pool holds it, but its journal was deleted.
- * - `held`: this source may not book its day, or a journal made by hand may hold it.
+ * - `held`: this source may not book its day, or an entry made by hand may hold it (`own`: the owner has to say so, or the entry could not be read).
  * - `none`: these tools never book it (deposits, withdrawals, moves between USD cash and the USD cash fund).
  * - `open`: nothing shows that it is booked. The planner makes it a planned row, a held one, or one before the opening of the
  *   USD pool.
  */
 export type RowOutcome =
-  | { state: "booked"; by: "reference" | "together" | "month" | "pool" | "other_source"; id: number | null }
+  | { state: "booked"; by: "reference" | "together" | "month" | "pool" | "other_source" | "owner"; id: number | null }
   | { state: "broken"; id: number }
-  | { state: "held"; ids: number[]; message: string }
+  | { state: "held"; ids: number[]; message: string; own?: "asked" | "unread" }
   | { state: "none" }
   | { state: "open" };
 
@@ -27,6 +30,12 @@ export interface RowOutcomes {
   of(reference: string): RowOutcome;
   /** USD movements whose whole effect earlier versions booked: a trade or an income together with its conversion. */
   settled: ReadonlySet<string>;
+  /** What the owner has to say about entries made by hand. */
+  questions: OwnEntryQuestion[];
+  /** Entries made by hand that the owner's answer explains. */
+  answered: ReadonlySet<number>;
+  /** Why an answer that was passed cannot be right. */
+  issue?: string;
 }
 
 /** One movement of the reading, by reference. `usd` and `eur` are signed cents. */
@@ -39,6 +48,8 @@ export interface ReadingRow {
   usd?: number;
   /** The EUR cash it moves. Missing when the reading does not value it. */
   eur?: number;
+  /** Signed EUR cents that it moves on the broker account when it has an entry of its own. Missing when the reading cannot tell. */
+  cash?: number;
   /** Not every movement of its day was read, so only its own reference shows that it is booked. */
   alone?: true;
 }
@@ -53,6 +64,8 @@ export interface BookedEntry {
   eur: () => Promise<number | undefined>;
   /** One order inside a monthly journal. */
   member?: true;
+  /** Its title or its saved record shows that an earlier version booked it together with a conversion. */
+  paired?: true;
   /** What the USD pool holds of it. */
   pool?: { usd_cents: number; eur_cents: number };
 }
@@ -65,11 +78,20 @@ export interface OutcomeInput {
   entries: readonly BookedEntry[];
   /** Why this source may not book a day. Undefined when it may. */
   closed(day: string): Promise<ClosedDay | undefined>;
+  /** Entries made by hand that the owner has answered for. */
+  answered: ReadonlyArray<{ entry: OwnEntry; books: readonly MovementIdentity[]; given?: true }>;
+  /** Entries made by hand near these rows, without an answer. */
+  own(rows: readonly ReadingRow[], unanswered: ReadonlySet<number>): Promise<OwnEntry[]>;
 }
 
 const day = (date: string) => date.slice(0, 10);
+/** An entry can be dated on the day of the movement, one before (another time zone) or up to the last settlement. */
+export const isNear = (row: { date: string }, entry: { date: string }) => {
+  const distance = (Date.parse(day(entry.date)) - Date.parse(day(row.date))) / 86_400_000;
+  return distance >= -1 && distance <= SETTLEMENT_DAYS;
+};
 const isMovement = (row: ReadingRow) => row.kind === "trade" || row.kind === "income";
-const opposite = (row: { reference: string }, entry: BookedEntry) => isMcpReference(row.reference) !== isMcpReference(entry.reference);
+const isDifferent = (row: { reference: string }, entry: { reference: string }) => isMcpReference(row.reference) !== isMcpReference(entry.reference);
 /** Whether an entry of `eur` can hold a USD row that the reading does not value in EUR: the pool shows its USD, else only the size is compared. */
 function fits(row: ReadingRow, { pool }: BookedEntry, eur: number): boolean {
   const usd = row.usd!, part = pool?.usd_cents;
@@ -81,12 +103,15 @@ function fits(row: ReadingRow, { pool }: BookedEntry, eur: number): boolean {
 /**
  * The one pass over a whole reading. One entry is evidence for one row only:
  *
- * 1. What names a row reserves its entry: the reference, the saved history, the USD pool.
- * 2. Versions up to 0.64 booked a trade or an income together with "its" conversion. The history names that conversion, or
- *    the cents of the journal prove it.
+ * 1. What names a row reserves its entry: the reference, the saved history, the USD pool, the owner's answer about an entry
+ *    made by hand.
+ * 2. Versions up to 0.64 booked a trade or an income together with "its" conversion. The saved record names that conversion.
+ *    Without a record the title that they wrote shows that there was one, and the cents of the journal show which.
  * 3. A journal of the other source, for rows of days that are closed anyway: the same day and title, and the same amount.
  *    Between equal rows nothing shows which one is booked, so with fewer entries than equal rows none of them is.
  *    It only decides what is named as missing. It is never a reason to book anything.
+ * 4. An entry made by hand holds the rows near it that nothing else explains, whatever its amount, until the owner has said
+ *    which of them it books. Its own reference names one row, and only that row.
  */
 export async function rowOutcomes(input: OutcomeInput): Promise<RowOutcomes> {
   const { rows, journals, history, events, entries } = input;
@@ -112,12 +137,33 @@ export async function rowOutcomes(input: OutcomeInput): Promise<RowOutcomes> {
   }
   const held = new Map(events.map(event => [event.ref, event]));
   for (const { ref, journal_id: id } of held.values()) set(ref, id === null || live.has(id) ? { state: "booked", by: "pool", id } : { state: "broken", id });
+  // The owner's answers. Another source has other references for the same movements.
+  const reopened = new Set<number>(), issues: string[] = [], identity = (row: MovementIdentity) => JSON.stringify([day(row.date), row.kind, row.title ?? null, row.usd ?? null, row.eur ?? null]);
+  const elsewhere = new Map<string, Array<{ id: number }>>();
+  for (const { entry, books, given } of input.answered) {
+    const here = books.filter(book => present.has(book.reference));
+    for (const { reference } of here) {
+      const outcome = outcomes.get(reference);
+      if (outcome === undefined) set(reference, { state: "booked", by: "owner", id: entry.id });
+      else if (given && !(outcome.state === "booked" && outcome.id === entry.id)) issues.push(`own_entries: entry ${entry.id} cannot book ${wrapUntrustedOcr(reference)}, because ${"id" in outcome && outcome.id !== null ? `entry ${outcome.id} already does` : "these tools never book it or it is in the USD pool already"}.`);
+    }
+    if (here.length === books.length && here.reduce((sum, { reference }) => sum + (unique.find(row => row.reference === reference)!.usd ?? 0), 0) === 0) for (const { reference } of here) settled.add(reference);
+    for (const book of books) if (!present.has(book.reference)) elsewhere.set(identity(book), [...(elsewhere.get(identity(book)) ?? []), { id: entry.id }]);
+  }
+  for (const [key, claims] of elsewhere) {
+    const date = (JSON.parse(key) as string[])[0]!, alike = unique.filter(row => identity(row) === key && !outcomes.has(row.reference));
+    if (alike.length === claims.length) alike.forEach((row, index) => set(row.reference, { state: "booked", by: "owner", id: claims[index]!.id }));
+    // The day was read, but the movement cannot be told from others. Then the answer does not help here.
+    else if (unique.some(row => day(row.date) === date && !row.alone)) for (const { id } of claims) reopened.add(id);
+  }
   const claimed = new Set([...present].flatMap(reference => { const outcome = outcomes.get(reference); return outcome?.state === "booked" && outcome.by !== "month" && outcome.id !== null ? [outcome.id] : []; }));
   for (const entry of entries) if (present.has(entry.reference) || (!entry.member && claimed.has(entry.id))) used.add(entry);
 
   const closed = new Map<string, ClosedDay | undefined>();
   for (const date of new Set(unique.filter(row => !outcomes.has(row.reference) && !row.alone).map(row => day(row.date)))) closed.set(date, await input.closed(date));
-  const foreign = (row: ReadingRow) => { const state = closed.get(day(row.date))?.state; return state === "other" || state === "both"; };
+  const foreign = (row: ReadingRow) => { const state = closed.get(day(row.date))?.state; return state === "other" || state === "both" || state === "rebound"; };
+  // After a change of the MCP account id the same movement has another MCP reference as well.
+  const opposite = (row: ReadingRow, entry: BookedEntry) => isDifferent(row, entry) || (closed.get(day(row.date))?.state === "rebound" && isMcpReference(entry.reference));
 
   // 2. A trade or an income with its conversion.
   type Pair = { row: ReadingRow; conversion: ReadingRow; entry: BookedEntry };
@@ -129,6 +175,7 @@ export async function rowOutcomes(input: OutcomeInput): Promise<RowOutcomes> {
     const beside = conversions.filter(conversion => day(conversion.date) === day(row.date));
     if (!beside.length) continue;
     for (const entry of entries) {
+      if (!entry.paired) continue;
       if (booked ? entry.reference !== row.reference : used.has(entry) || !opposite(row, entry) || entry.title !== row.title || day(entry.date) !== day(row.date)) continue;
       const { usd_cents, eur_cents } = entry.pool ?? { usd_cents: 0, eur_cents: 0 };
       if (usd_cents === row.usd) continue;
@@ -189,7 +236,25 @@ export async function rowOutcomes(input: OutcomeInput): Promise<RowOutcomes> {
 
   for (const row of unique) {
     const issue = closed.get(day(row.date));
-    set(row.reference, issue ? { state: "held", ids: issue.ids, message: issue.message } : { state: "open" });
+    if (issue) set(row.reference, { state: "held", ids: issue.ids, message: issue.message });
   }
-  return { of: reference => outcomes.get(reference) ?? { state: "open" }, settled };
+
+  // 4. Entries made by hand.
+  // A row that no tool can book needs no question: it has no value, or its reference stands for different movements.
+  const content = new Map<string, Set<string>>();
+  for (const row of rows) content.set(row.reference, (content.get(row.reference) ?? new Set()).add(identity(row)));
+  const open = unique.filter(row => !outcomes.has(row.reference) && row.kind !== "other" && (row.usd !== undefined || row.eur !== undefined) && content.get(row.reference)!.size === 1), questions: OwnEntryQuestion[] = [];
+  const holds = new Map<string, OwnEntry[]>();
+  for (const entry of open.length ? await input.own(open, reopened) : []) {
+    const named = unique.find(row => row.reference === entry.reference);
+    // Its amount is that of the one row it names.
+    if (named && entry.eur !== undefined && named.cash === entry.eur) continue;
+    const near = open.filter(row => row !== named && isNear(row, entry));
+    if (!near.length) continue;
+    if (entry.digest !== undefined) questions.push(ownEntryQuestion(entry, near));
+    for (const row of near) holds.set(row.reference, [...(holds.get(row.reference) ?? []), entry]);
+  }
+  for (const [reference, found] of holds) set(reference, { state: "held", own: found.some(entry => entry.digest !== undefined) ? "asked" : "unread", ids: found.map(entry => entry.id), message: found.slice(0, 3).map(ownEntryMessage).join(" ") });
+  for (const row of unique) set(row.reference, { state: "open" });
+  return { of: reference => outcomes.get(reference) ?? { state: "open" }, settled, questions, answered: new Set(input.answered.flatMap(({ entry }) => reopened.has(entry.id) ? [] : [entry.id])), ...(issues.length ? { issue: issues.join(" ") } : {}) };
 }

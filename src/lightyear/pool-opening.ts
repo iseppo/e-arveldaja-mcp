@@ -39,8 +39,10 @@ export interface PoolOpeningPlan {
   adopted: UsdPoolEvent[];
   /** Booked income whose EUR value cannot be taken over, and why. */
   not_adopted: string[];
-  /** Movements up to `as_of` that changed the EUR value of the USD, but are not in the pool records. */
+  /** Booked movements up to `as_of` that changed the EUR value of the USD, but are not in the pool records. */
   unexplained: string[];
+  /** Movements up to `as_of` that nothing shows as booked. After this opening the tools do not book them any more. */
+  unbooked: string[];
   balance?: BalanceCheck;
 }
 
@@ -91,6 +93,15 @@ export function isWholeHistory(rows: readonly AccountStatementRow[]): boolean {
 }
 
 const MOVES: Partial<Record<PoolRole, string>> = { distribution_in: "income", sell_in: "sale", buy_relief: "purchase", conversion_in: "conversion", conversion_out: "conversion" };
+
+const moveName = (event: StatementPoolEvent) => `${wrapUntrustedOcr(event.ref)} (${event.ts === null ? "" : `${statementDayOf(event.ts)} `}${MOVES[event.role] ?? "movement"} ${money(event.usd ?? 0, "USD")})`;
+
+/** USD movements up to the end of a day that nothing shows as booked, for the preview of an opening that the owner approves. */
+export async function unbookedUpTo(as_of: string, reading: readonly AccountStatementRow[], records: readonly UsdPoolRecord[], days: Pick<DayRule, "outcomes">): Promise<{ refs: string[]; names: string[] }> {
+  const logged = new Set(records.flatMap(record => record.record === "event" ? [record.ref] : [])), outcomes = await days.outcomes();
+  const found = statementPool(reading).events.filter(event => LOGGED_POOL_ROLES.has(event.role) && event.ts !== null && statementDayOf(event.ts) <= as_of && !logged.has(event.ref) && !["booked", "broken"].includes(outcomes.of(event.ref).state));
+  return { refs: found.map(event => event.ref), names: found.map(moveName) };
+}
 
 /** Like with like: the USD movements up to the day of the balance, against the balance. */
 function checkBalance(events: readonly StatementPoolEvent[], { balance, readTo, later = [] }: PoolOpeningInput): BalanceCheck {
@@ -164,7 +175,7 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
     const first = [...view.events.map(event => event.ts), ...adopted.map(event => event.ts), ...open.filter(event => inRun.has(event.ref)).map(event => event.order.ts)].sort((a, b) => a - b)[0];
     if (first === undefined) return undefined;
     as_of = addUtcDays(statementDayOf(first), -1);
-  } else return adopted.length ? { kind: "adopt", as_of: opening.as_of, recorded: null, statement_usd_cents: null, adopted, not_adopted, unexplained: [] } : undefined;
+  } else return adopted.length ? { kind: "adopt", as_of: opening.as_of, recorded: null, statement_usd_cents: null, adopted, not_adopted, unexplained: [], unbooked: [] } : undefined;
 
   const until = checkpointOrder("opening", as_of), whole = input.mayStartAccount && isWholeHistory(input.reading);
   /** USD of the statement after a checkpoint, or from the empty account, to the end of `as_of`. */
@@ -194,11 +205,11 @@ export async function planPoolOpening(input: PoolOpeningInput): Promise<PoolOpen
     recorded = poolStateAtEnd(old.value);
   }
   // What earlier versions booked as one entry left the EUR value of the other USD as it was. Any other movement changed it, even when the USD is the same again.
-  const unexplained = open.filter(event => event.day <= as_of && after(base, event.order) && !taken.has(event.ref) && !outcomes.settled.has(event.ref))
-    .map(event => `${wrapUntrustedOcr(event.ref)} (${event.day} ${MOVES[event.role] ?? "movement"} ${money(event.usd ?? 0, "USD")}, ${isBooked(event.ref) ? "with an entry of its own" : "not booked"})`);
-  const plan = { kind: last !== undefined ? "transition" as const : "start" as const, as_of, recorded, statement_usd_cents, adopted: adopted.filter(event => event.ts > until.ts), not_adopted, unexplained };
+  const loose = open.filter(event => event.day <= as_of && after(base, event.order) && !taken.has(event.ref) && !outcomes.settled.has(event.ref));
+  const unexplained = loose.filter(event => isBooked(event.ref)).map(moveName), unbooked = loose.filter(event => !isBooked(event.ref)).map(moveName);
+  const plan = { kind: last !== undefined ? "transition" as const : "start" as const, as_of, recorded, statement_usd_cents, adopted: adopted.filter(event => event.ts > until.ts), not_adopted, unexplained, unbooked };
   const { usd_cents, eur_cents } = recorded ?? { usd_cents: 0, eur_cents: 0 };
-  if (statement_usd_cents !== usd_cents || (usd_cents === 0 && eur_cents !== 0) || (usd_cents !== 0 && unexplained.length)) return plan;
+  if (statement_usd_cents !== usd_cents || (usd_cents === 0 && eur_cents !== 0) || (usd_cents !== 0 && unexplained.length) || unbooked.length) return plan;
   const balance = covered || input.balance === "owner" ? undefined : checkBalance(statement.events, input);
   if (balance && balance.state !== "same") return { ...plan, balance };
   return { ...plan, ...(balance ? { balance } : {}), checkpoint: { ...zeroOpening(key, as_of), usd_cents, eur_cents, ...(usd_cents ? { basis: "carried" as const } : {}) } };
@@ -215,6 +226,11 @@ const money = (cents: number, currency: string) => `${(cents / 100).toFixed(2)} 
 const unfinishedMonth = ({ kind, as_of }: Pick<PoolOpeningPlan, "kind" | "as_of">) =>
   kind === "transition" && !addUtcDays(as_of, 1).endsWith("-01") ? ` Finish ${as_of.slice(0, 7)} with one journal per trade.` : "";
 
+const firstTen = (names: readonly string[]) => `${names.slice(0, 10).join("; ")}${names.length > 10 ? `; and ${names.length - 10} more` : ""}`;
+/** Whatever the balance is: once the pool starts after them, nothing asks about these again. */
+export const unbookedNote = ({ as_of, unbooked }: Pick<PoolOpeningPlan, "as_of" | "unbooked">) => unbooked.length ? ` Nothing shows that these movements are booked: ${firstTen(unbooked)}. ` +
+  `The tools do not book movements up to ${as_of} after this opening. Check them with the owner and book the missing ones by hand (create_journal, document_number LY: followed by the reference).` : "";
+
 /** What has to be done before USD is booked again. */
 export function openingInstruction(plan: PoolOpeningPlan): string {
   const { as_of, recorded, statement_usd_cents: usd, balance } = plan;
@@ -228,7 +244,8 @@ export function openingInstruction(plan: PoolOpeningPlan): string {
   return (differs ? `${differs}the` : "The") + ` owner confirms the USD held at Lightyear at the end of ${as_of} once: run book_lightyear_fx_revaluation with mode "opening" and as_of ${as_of}, then repeat this preview.` +
     (usd === null ? " This reading does not show that balance. Read from the account's first day, or pass the balance that Lightyear shows as expected_usd_holding." : ` The statement shows ${money(usd, "USD")}.`) +
     (recorded ? ` The earlier records hold ${money(recorded.usd_cents, "USD")} at ${money(recorded.eur_cents, "EUR")}.` : "") +
-    (recorded?.usd_cents && plan.unexplained.length ? ` These movements are not in them, so their EUR value is not carried over by itself: ${plan.unexplained.slice(0, 10).join("; ")}${plan.unexplained.length > 10 ? `; and ${plan.unexplained.length - 10} more` : ""}.` : "") +
+    (recorded?.usd_cents && plan.unexplained.length ? ` These movements have an entry of their own but are not in the records, so their EUR value is not carried over by itself: ${firstTen(plan.unexplained)}.` : "") +
+    unbookedNote(plan) +
     (plan.not_adopted.length ? ` Not taken over from the books: ${plan.not_adopted.slice(0, 10).join(" ")}` : "") + unfinishedMonth(plan);
 }
 

@@ -87,7 +87,7 @@ describe("books made by 0.64.0", () => {
   });
 
   it("after a start in the middle of a month, the month goes on as it began", () => {
-    const plan = { kind: "transition" as const, as_of: "2026-03-11", recorded: null, statement_usd_cents: 0, adopted: [], not_adopted: [], unexplained: [] };
+    const plan = { kind: "transition" as const, as_of: "2026-03-11", recorded: null, statement_usd_cents: 0, adopted: [], not_adopted: [], unexplained: [], unbooked: [] };
     expect(openingInstruction(plan)).toMatch(/Finish 2026-03 with one journal per trade\.$/);
     expect(openingInstruction({ ...plan, as_of: "2026-03-31" })).not.toMatch(/Finish/);
   });
@@ -177,7 +177,7 @@ describe("a company without a USD pool", () => {
 
 describe("income that has an entry but is missing from the USD pool", () => {
   const INCOME = rowsOf([{ at: "2026-04-08T09:00:00Z", kind: "income", usd: 8000 }], 61)[0]!, rows = [INCOME, ...APRIL];
-  const entry = (more: Partial<Journal> = {}, eur = 64.5): Journal => ({ id: 700, document_number: `LY:${INCOME.ref}`, title: "Lightyear tulu", operation_type: "ENTRY", effective_date: "2026-04-08", registered: true, is_deleted: false,
+  const entry = (more: Partial<Journal> = {}, eur = 64.5): Journal => ({ id: 700, document_number: `LY:${INCOME.ref}`, title: "Lightyear tulu: Dividend AMD", operation_type: "ENTRY", effective_date: "2026-04-08", registered: true, is_deleted: false,
     postings: [{ accounts_id: 1120, type: "D", amount: eur }, { accounts_id: 8320, type: "C", amount: eur }], ...more } as Journal);
   const PART: Part = { source: "csv", from: "2026-04-01", through: "2026-04-30" }, FIRST = [deposit("2026-04-02T08:00:00Z")];
 

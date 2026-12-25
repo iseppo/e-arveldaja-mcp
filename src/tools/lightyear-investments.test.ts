@@ -3236,7 +3236,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       ["01/03/2026", "EXISTING-REVIEW-H17", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
       ["02/03/2026", "NEW-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"],
     ]));
-    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 8, document_number: "LY:EXISTING-REVIEW-H17", effective_date: "2026-03-01", is_deleted: false }] });
+    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 8, title: "Lightyear tulu: Dividend", document_number: "LY:EXISTING-REVIEW-H17", effective_date: "2026-03-01", is_deleted: false }] });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(payload).toMatchObject({ total_distributions: 2, bookable_distributions: 1, review_required: 0, new_entries: 1, duplicates_skipped: 1 });
     expect(payload.results.map((row: any) => row.reference)).toEqual(["NEW-H17"]);
@@ -3413,15 +3413,15 @@ describe("H17 distribution currency and EUR provenance", () => {
       accountDimensions: [{ id: 77, accounts_id: 1120, is_deleted: false }],
     });
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, broker_dimension_id: 77, income_account: 8320, reward_account: 8600, dry_run: true })).content[0]!.text) as any;
-    expect(payload).toMatchObject({ total_distributions: 2, bookable_distributions: 1, review_required: 1, new_entries: 1, duplicates_skipped: 0 });
-    const legacyRow = payload.results.find((row: any) => row.reference === "RW-LEGACY");
-    expect(legacyRow).toMatchObject({ status: "manual_review", review_reason: { code: "possible_existing_journal" }, candidate_journal_ids: [26781910] });
-    expect(payload.results.find((row: any) => row.reference === "RW-NEW")).toMatchObject({ status: "would_create" });
-    expect(payload.warnings.some((w: string) => w.includes("26781910"))).toBe(true);
+    // The amounts do not decide: the owner is asked once which of the rows near it the entry books.
+    expect(payload).toMatchObject({ total_distributions: 2, bookable_distributions: 0, review_required: 2, new_entries: 0, duplicates_skipped: 0 });
+    for (const reference of ["RW-LEGACY", "RW-NEW"]) expect(payload.results.find((row: any) => row.reference === reference)).toMatchObject({ status: "manual_review", review_reason: { code: "lightyear_own_entry" }, candidate_journal_ids: [26781910] });
+    expect(payload.needs_decision).toEqual([expect.objectContaining({ code: "lightyear_own_entry", journal_id: 26781910, adds_up: [expect.stringContaining("RW-LEGACY")] })]);
 
-    const executed = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, broker_dimension_id: 77, income_account: 8320, reward_account: 8600, dry_run: false })).content[0]!.text) as any;
+    const executed = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, broker_dimension_id: 77, income_account: 8320, reward_account: 8600, own_entries: [{ journal_id: 26781910, books: ["RW-LEGACY"] }], dry_run: false })).content[0]!.text) as any;
     expect(run.api.journals.create).toHaveBeenCalledTimes(1);
-    expect(executed.results.find((row: any) => row.reference === "RW-LEGACY")).toMatchObject({ status: "manual_review" });
+    expect(run.api.journals.create.mock.calls[0]![0]).toMatchObject({ document_number: "LY:RW-NEW" });
+    expect(executed).toMatchObject({ review_required: 0, warnings: [expect.stringContaining("entry 26781910, made by hand, books them (the owner's answer)")] });
   });
 
   it("reviews a row whose raw-ref journal is dated a day off instead of booking it again", async () => {

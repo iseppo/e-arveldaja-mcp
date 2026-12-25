@@ -100,10 +100,10 @@ it(`a change of source names what the file could not show, over ${seeds.length} 
   const file: Part = { source: "csv", from: MARCH_FIRST, through: eve, readTo: dayAfter(eve), withoutLots: true }, rest: Part = { source: "mcp", from: split, through: MARCH_LAST, withoutLots: true };
   const control = await book(rows, { ...file, through: MARCH_LAST, readTo: undefined }, BOTH, start(methodOf(seed), OPENING));
   const before = { usd: OPENING, eur: OPENING * 0.9 }, one = await book(rows, file, BOTH, start(methodOf(seed), OPENING));
-  const two = await book(rows, rest, BOTH, one, { changed: true }), found = [...lost(two, rows.filter(row => times(two, row) !== 0 || !named(one, row)))];
+  const two = await book(rows, rest, BOTH, one), found = [...lost(two, rows.filter(row => times(two, row) !== 0 || !named(one, row)))];
   if (!two.refused) found.push(...conserved(two, rows, before, undefined, { lots: false, seen: row => times(one, row) > 0 }).filter(name => name !== "1 missing"));
   // The way out: a new file for the days that belong to it. Then everything is booked that a control without a change books.
-  const again = await book(rows, { ...file, readTo: undefined }, BOTH, two), done = await book(rows, rest, BOTH, again, { changed: true });
+  const again = await book(rows, { ...file, readTo: undefined }, BOTH, two), done = await book(rows, rest, BOTH, again);
   const missingIn = (books: Books) => rows.filter(row => times(control, row) > 0 && times(books, row) === 0), late = missingIn(done).filter(row => day(row) <= eve);
   if (!missingIn(done).length) {
     // The file could not show a held row, so more is booked than with it in sight. `conserved` has checked that.
@@ -121,7 +121,8 @@ it(`a change of source names what the file could not show, over ${seeds.length} 
   // The answer about another day names the one that fits.
   const whole = { ...file, readTo: undefined }, first = await open(rows, whole, done, eve), other = /mode \\"opening\\" and as_of (\d{4}-\d\d-\d\d)/.exec(first.text.slice(done.text.length))?.[1];
   const opened = first.unopened && other ? { ...await open(rows, whole, done, other) } : first;
-  const end = await book(rows, rest, BOTH, opened, { changed: true }), missing = missingIn(end).filter(row => !late.includes(row));
+  // Whether such an entry holds more than the row that it names is for the owner to say.
+  const end = await book(rows, { ...rest, own: new Map(late.map((row, index) => [8960 + index, [row]])) }, BOTH, opened), missing = missingIn(end).filter(row => !late.includes(row));
   if (missing.length) found.push(`not booked after the way out: ${[...new Set(missing.map(row => row.kind))].join()}`);
   if (held(end).usd !== usdOn(rows.filter(row => times(end, row) > 0 || day(row) <= (openings(end).at(-1)?.as_of ?? "")), { usd: OPENING }, MARCH_LAST)) found.push("another USD than without the change");
   if (end.unopened || (end.confirmed ?? 0) > 1) found.push("more than one confirmation, or a refused one");
@@ -135,7 +136,7 @@ it(`a deleted draft is booked again or named, over ${seeds.length} random histor
     const base = await book(rows, { source: "csv", from: MARCH_FIRST, through: MARCH_LAST, withoutLots: true }, BOTH, start(methodOf(seed), OPENING)), made = journals(base), gone = made[seed % (made.length || 1)];
     if (!gone) return undefined;
     base.env!.ledger.set(gone.id!, { ...gone, is_deleted: true });
-    const after = await book(rows, { source, from: MARCH_FIRST, through: MARCH_LAST, withoutLots: true }, BOTH, { ...base, text: "" }, { changed: true });
+    const after = await book(rows, { source, from: MARCH_FIRST, through: MARCH_LAST, withoutLots: true }, BOTH, { ...base, text: "" });
     const row = rows.find(candidate => gone.document_number === `LY:${candidate.ref}`)!, refs = [row.ref, mcpRef(row)];
     const live = journals(after).some(journal => !journal.is_deleted && refs.some(ref => journal.document_number === `LY:${ref}`));
     if (!live && !named(after, row) && !after.text.includes(String(gone.id))) found.push(`${source}: the deleted ${row.kind} is neither booked nor named`);
