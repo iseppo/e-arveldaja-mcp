@@ -224,6 +224,18 @@ describe("USD income in an entry made by hand", () => {
   });
 });
 
+it("movements with entries of their own that the pool log lacks are named, even when their USD cancel out", async () => {
+  const rows = rowsOf([{ at: "2026-03-10T10:00:00Z", kind: "in", usd: 5000 }, { at: "2026-03-11T10:00:00Z", kind: "buy", usd: 5000 }, { at: "2026-03-20T11:00:00Z", kind: "buy", usd: 2000 }]);
+  const entry = (id: number, row: Row, title: string, amount: number): Journal => ({ id, document_number: `LY:${row.ref}`, title, effective_date: row.at.slice(0, 10), registered: true, is_deleted: false,
+    postings: [{ accounts_id: 1550, type: "D", amount }, { accounts_id: 1120, type: "C", amount }] });
+  const dry = await tool("trades", start("fifo", 100000, [entry(8961, rows[0]!, "Lightyear Conversion: 40.00 EUR", 0.35), entry(8962, rows[1]!, "Lightyear Buy: 1.000000 MSFT", 40)]))
+    .run({ ...input(MARCH, rows), reporting_method: "efs_fair_value", dry_run: true });
+  const [decision] = dry.payload.needs_decision as unknown as Array<{ as_of: string; statement_usd: number; recorded_usd: number; meaning: string }>;
+  // The log says 1000 USD at 900 EUR, and so many USD are there. But what the two entries did to their EUR value is not in it.
+  expect(decision).toMatchObject({ as_of: "2026-03-11", statement_usd: 1000, recorded_usd: 1000 });
+  for (const row of rows.slice(0, 2)) expect(decision!.meaning).toContain(row.ref);
+});
+
 describe("smaller findings of round 8", () => {
   it("asks about the earliest twenty entries first and says how many are left", async () => {
     const days = Array.from({ length: 25 }, (_, index) => `2026-03-${String(index + 1).padStart(2, "0")}`), rows = rowsOf(days.map(day => ({ at: `${day}T09:00:00Z`, kind: "eurbuy" as const, usd: 10000 })));
