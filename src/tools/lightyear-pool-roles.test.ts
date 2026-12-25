@@ -109,7 +109,7 @@ describe("USD pool roles: order-independent 1:1 pairing and complete classificat
 
   it("two candidate conversions both within 60 s of two buys → both buys invalid_conversion_pair, neither pool-funded", async () => {
     const rows = [
-      buy("19/10/2026 10:00:00", "OR-TESTAMB01", "100.00"),
+      buy("19/10/2026 10:00:25", "OR-TESTAMB01", "100.00"),
       buy("19/10/2026 10:00:30", "OR-TESTAMB02", "100.00"),
       ...convIn("19/10/2026 10:00:10", "CN-TESTAMB01", "100.00", "90.00"),
       ...convIn("19/10/2026 10:00:20", "CN-TESTAMB02", "100.00", "80.00"),
@@ -124,7 +124,7 @@ describe("USD pool roles: order-independent 1:1 pairing and complete classificat
     expect(dry.payload.created).toBe(0);
   });
 
-  it("Codex r1 #1: buys 10:00 / 10:00:30, conversions 10:00:20 (€90) / 17:00 (€80) → ambiguous; no €80 buy", async () => {
+  it("Codex r1 #1: buys 10:00 / 10:00:30, conversions 10:00:20 (€90) / 17:00 (€80) → only the second buy can have used the €90; no €80 buy", async () => {
     const rows = [
       buy("19/10/2026 10:00:00", "OR-TESTCDX01", "100.00"),
       buy("19/10/2026 10:00:30", "OR-TESTCDX02", "100.00"),
@@ -132,26 +132,26 @@ describe("USD pool roles: order-independent 1:1 pairing and complete classificat
       ...convIn("19/10/2026 17:00:00", "CN-TESTCDX02", "100.00", "80.00"),
     ];
     expect(roles(rows)).toEqual(new Map([
-      ["OR-TESTCDX01", "pairing_ambiguous"], ["OR-TESTCDX02", "pairing_ambiguous"],
-      ["CN-TESTCDX01", "pairing_ambiguous"], ["CN-TESTCDX02", "pairing_ambiguous"],
+      ["OR-TESTCDX01", "buy_relief"], ["OR-TESTCDX02", "pass_through"],
+      ["CN-TESTCDX01", "pass_through"], ["CN-TESTCDX02", "unsupported"],
     ]));
     load(rows);
     const env = tradesTool();
     const dry = await env.run({ dry_run: true });
-    expect(reviewCode(dry.payload, "OR-TESTCDX01")).toBe("invalid_conversion_pair");
-    expect(reviewCode(dry.payload, "OR-TESTCDX02")).toBe("invalid_conversion_pair");
+    expect(reviewCode(dry.payload, "OR-TESTCDX01")).toBe("usd_pool_checkpoint_missing");
+    expect(dry.payload.results.find(row => String(row.reference).includes("OR-TESTCDX02"))).toMatchObject({ status: "would_create", eur_amount: 90 });
     expect(dry.payload.results.some(row => row.eur_amount === 80)).toBe(false);
   });
 
   it("Codex #3: exact-cent edges that are not same-second never override a competing tolerated assignment", () => {
-    // Exact-cent assignment: 115.06@10:00:00↔€80@10:01:10 (70 s), 115.05@10:01:00↔€100@10:00:20, 115.05@17:00:00↔€90@17:00:20
-    // (costs €80/€100/€90). Competing tolerated assignment within 20 s: €100/€80/€90. Neither is proven → ambiguous.
+    // Both morning conversions come at most 60 s before both morning buys. The exact cents favour one assignment, but the
+    // cent of tolerance allows the other. Neither is proven → ambiguous.
     const rows = [
-      buy("09/06/2026 10:00:00", "OR-TESTCDX01", "115.06"),
-      buy("09/06/2026 10:01:00", "OR-TESTCDX02", "115.05"),
-      buy("09/06/2026 17:00:00", "OR-TESTCDX03", "115.05"),
+      buy("09/06/2026 10:00:50", "OR-TESTCDX01", "115.06"),
+      buy("09/06/2026 10:00:55", "OR-TESTCDX02", "115.05"),
+      buy("09/06/2026 17:00:40", "OR-TESTCDX03", "115.05"),
       ...convIn("09/06/2026 10:00:20", "CN-TESTCDX01", "115.05", "100.00"),
-      ...convIn("09/06/2026 10:01:10", "CN-TESTCDX02", "115.06", "80.00"),
+      ...convIn("09/06/2026 10:00:10", "CN-TESTCDX02", "115.06", "80.00"),
       ...convIn("09/06/2026 17:00:20", "CN-TESTCDX03", "115.05", "90.00"),
     ];
     expect(assignments(rows)).toEqual({ "OR-TESTCDX01": null, "OR-TESTCDX02": null, "OR-TESTCDX03": null });
@@ -193,7 +193,7 @@ describe("USD pool roles: order-independent 1:1 pairing and complete classificat
     expect(assignments(rows)).toEqual({ "OR-TESTCNT01": "CN-TESTCNT01", "OR-TESTCNT02": "CN-TESTCNT02", "OR-TESTCNT03": "CN-TESTCNT03" });
     expect(new Set(roles(rows).values())).toEqual(new Set(["pass_through"]));
     // Exact edges that leave a member unpaired keep the whole group ambiguous (no pool fall-through).
-    const short = [buy("09/06/2026 16:21:12", "OR-TESTCNT04", "115.06"), ...convIn("09/06/2026 16:21:40", "CN-TESTCNT04", "115.05", "98.99"),
+    const short = [buy("09/06/2026 16:21:12", "OR-TESTCNT04", "115.06"), ...convIn("09/06/2026 16:21:10", "CN-TESTCNT04", "115.05", "98.99"),
       buy("09/06/2026 16:21:55", "OR-TESTCNT05", "115.05")];
     expect(new Set(roles(short).values())).toEqual(new Set(["pairing_ambiguous"]));
   });
@@ -202,20 +202,20 @@ describe("USD pool roles: order-independent 1:1 pairing and complete classificat
     const rows = [
       buy("19/10/2026 10:00:00", "OR-TESTTWO01", "50.00"),
       buy("19/10/2026 10:00:05", "OR-TESTTWO02", "50.00"),
-      ...convIn("19/10/2026 10:05:00", "CN-TESTTWO", "50.00", "45.00"),
+      ...convIn("19/10/2026 09:55:00", "CN-TESTTWO", "50.00", "45.00"),
     ];
     expect(new Set(roles(rows).values())).toEqual(new Set(["pairing_ambiguous"]));
   });
 
   it("a distant 1:1 pair still pairs; an extra same-amount conversion next to two near pairs is ambiguous, not conversion_out", () => {
-    expect(assignments([buy("19/10/2026 09:00:00", "OR-TESTFAR01", "70.00"), ...convIn("19/10/2026 14:00:00", "CN-TESTFAR01", "70.00", "60.00")]))
+    expect(assignments([buy("19/10/2026 09:00:00", "OR-TESTFAR01", "70.00"), ...convIn("19/10/2026 07:00:00", "CN-TESTFAR01", "70.00", "60.00")]))
       .toEqual({ "OR-TESTFAR01": "CN-TESTFAR01" });
     const rows = [
       buy("19/10/2026 10:00:00", "OR-TESTEXT01", "70.00"),
       ...convIn("19/10/2026 10:00:00", "CN-TESTEXT01", "70.00", "60.00"),
       buy("19/10/2026 11:00:00", "OR-TESTEXT02", "70.00"),
       ...convIn("19/10/2026 11:00:00", "CN-TESTEXT02", "70.00", "60.00"),
-      ...convIn("19/10/2026 16:00:00", "CN-TESTEXT03", "70.00", "60.00"),
+      ...convIn("19/10/2026 08:00:00", "CN-TESTEXT03", "70.00", "60.00"),
     ];
     expect(assignments(rows)).toEqual({ "OR-TESTEXT01": "CN-TESTEXT01", "OR-TESTEXT02": "CN-TESTEXT02" });
     expect(roles(rows).get("CN-TESTEXT03")).toBe("pairing_ambiguous");
@@ -237,7 +237,7 @@ describe("USD pool roles: order-independent 1:1 pairing and complete classificat
       buy("08/06/2026 18:00:00", "OR-TESTPRM03", "114.96", "0.11"),
       ...convIn("08/06/2026 14:29:35", "CN-TESTPRM01", "114.96", "100.00", "0.35"),
       ...convIn("08/06/2026 15:37:20", "CN-TESTPRM02", "114.96", "100.00", "0.35"),
-      ...convIn("08/06/2026 18:00:40", "CN-TESTPRM03", "114.96", "100.00", "0.35"),
+      ...convIn("08/06/2026 17:59:20", "CN-TESTPRM03", "114.96", "100.00", "0.35"),
     ];
     // Six nodes: three buys and three conversions (each conversion's two legs stay together).
     const nodes = [[group[0]!], [group[1]!], [group[2]!], group.slice(3, 5), group.slice(5, 7), group.slice(7, 9)];
@@ -350,7 +350,7 @@ describe("USD pool roles: order-independent 1:1 pairing and complete classificat
 
   it("parse, portfolio and trades flag the same trades for conversion review", async () => {
     const rows = [
-      buy("19/10/2026 10:00:00", "OR-TESTXT01", "100.00"),
+      buy("19/10/2026 10:00:25", "OR-TESTXT01", "100.00"),
       buy("19/10/2026 10:00:30", "OR-TESTXT02", "100.00"),
       ...convIn("19/10/2026 10:00:20", "CN-TESTXT01", "100.00", "90.00"),
       buy("08/06/2026 14:29:35", "OR-TESTXT03", "114.96", "0.11"),

@@ -229,7 +229,7 @@ function h16Pair(options: {
   return [
     [`${date} 13:40:29`, conversionReference, "", "", "Conversion", "", "EUR", "", `${eurSign}${eurGross}`, rates[0], eurFee, `${eurSign}1126.28`, ""],
     [`${date} 13:40:29`, conversionReference, "", "", "Conversion", "", "USD", "", `${usdSign}${usdGross}`, rates[1], usdFee, `${usdSign}1303.22`, ""],
-    [`${date} 08:51:32`, tradeReference, "AAPL", "US0378331005", tradeType, "10", "USD", price, tradeGross, "", tradeFee, tradeNet, ""],
+    [`${date} ${tradeType === "Buy" ? "14:51:32" : "08:51:32"}`, tradeReference, "AAPL", "US0378331005", tradeType, "10", "USD", price, tradeGross, "", tradeFee, tradeNet, ""],
   ];
 }
 
@@ -252,12 +252,12 @@ function h16LegacyTradeShortlistRows(options: {
   return [
     [`${date} 12:00:00`, "CN-H16-LEGACY", "", "", "Conversion", "", "EUR", "", `-${eurAmount.toFixed(4)}`, "1.111111111111", "0", `-${eurAmount.toFixed(4)}`, ""],
     [`${date} 12:00:00`, "CN-H16-LEGACY", "", "", "Conversion", "", currency, "", foreignGross.toFixed(3), "0.9", "0", foreignNet.toFixed(3), ""],
-    [`${date} 09:00:00`, "OR-H16-LEGACY", "AAPL", "US0378331005", "Buy", "1", currency, tradeGross.toFixed(3), tradeGross.toFixed(3), "", "0", tradeGross.toFixed(3), ""],
+    [`${date} 13:00:00`, "OR-H16-LEGACY", "AAPL", "US0378331005", "Buy", "1", currency, tradeGross.toFixed(3), tradeGross.toFixed(3), "", "0", tradeGross.toFixed(3), ""],
   ];
 }
 
 function h16LegacyCrossKindRows(trades: string[][] = [[
-  "04/03/2026 09:00:00", "OR-H16-CROSS-FIRST", "AAPL", "US0378331005", "Buy", "1", "USD", "39527901950128.89",
+  "04/03/2026 13:00:00", "OR-H16-CROSS-FIRST", "AAPL", "US0378331005", "Buy", "1", "USD", "39527901950128.89",
   "39527901950128.89", "", "0", "39527901950128.89", "",
 ]]): string[][] {
   return [
@@ -1375,7 +1375,7 @@ describe("H17 distribution currency and EUR provenance", () => {
   const combinedTradeDistributionOwnershipRows = (): string[][] => [
     ["03/03/2026 12:00:00", "CN-COMBINED-H17", "", "", "Conversion", "", "USD", "", "85.014", "0.9", "0", "85.014", ""],
     ["03/03/2026 12:00:00", "CN-COMBINED-H17", "", "", "Conversion", "", "EUR", "", "-76.5126", "1.111111111111", "0", "-76.5126", ""],
-    ["03/03/2026 09:00:00", "OR-COMBINED-H16", "AAPL", "US0378331005", "Buy", "1", "USD", "85", "85.000", "", "0", "85.000", ""],
+    ["03/03/2026 13:00:00", "OR-COMBINED-H16", "AAPL", "US0378331005", "Buy", "1", "USD", "85", "85.000", "", "0", "85.000", ""],
     ["03/03/2026 10:00:00", "DIV-COMBINED-H17", "USCO", "US0000000001", "Dividend", "0", "USD", "0", "100.014", "0", "0", "85.014", "15",],
   ];
 
@@ -1536,7 +1536,7 @@ describe("H17 distribution currency and EUR provenance", () => {
 
   it("H17 reserves conversion evidence that belongs to a malformed foreign trade", async () => {
     const rows = usdDistribution();
-    rows.push(["01/03/2026 09:00:00", "OR-H17", "AAPL", "US037", "Buy", "1", "USD", "85", "85", "0", "2", "1", "0"]);
+    rows.push(["01/03/2026 13:00:00", "OR-H17", "AAPL", "US037", "Buy", "1", "USD", "85", "85", "0", "2", "1", "0"]);
     mockedReadFile.mockResolvedValue(buildStatementCsv(rows));
     const { handler } = setupLightyearTool("book_lightyear_distributions");
     const result = await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true });
@@ -1877,7 +1877,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     const rows = [
       ["06/03/2026 12:00:00", "CN-A-PUBLIC-ENDPOINT", "", "", "Conversion", "", "USD", "", String(-foreign), "0.9", "0", String(-foreign), ""],
       ["06/03/2026 12:00:00", "CN-A-PUBLIC-ENDPOINT", "", "", "Conversion", "", "EUR", "", String(eur), "1.111111111111", "0", String(eur), ""],
-      ["06/03/2026 09:00:00", "OR-A-PUBLIC-ENDPOINT", "A", "I", "Buy", "1", "USD", "1", String(tradeGross), "", "2", "1", ""],
+      ["06/03/2026 13:00:00", "OR-A-PUBLIC-ENDPOINT", "A", "I", "Buy", "1", "USD", "1", String(tradeGross), "", "2", "1", ""],
       ["06/03/2026 10:00:00", "DIV-A-PUBLIC-ENDPOINT", "U", "I", "Dividend", "0", "USD", "0", String(foreign + 15), "", "0", String(foreign), "15"],
     ];
     mockedReadFile.mockResolvedValue(buildStatementCsv(rows));
@@ -1909,7 +1909,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     const rows = [
       ["06/03/2026 12:00:00", "CN-A-PUBLIC-FRINGE", "", "", "Conversion", "", "USD", "", String(-foreign), "0.9", "0", String(-foreign), ""],
       ["06/03/2026 12:00:00", "CN-A-PUBLIC-FRINGE", "", "", "Conversion", "", "EUR", "", String(eur), "1.111111111111", "0", String(eur), ""],
-      ["06/03/2026 09:00:00", "OR-A-PUBLIC-FRINGE", "A", "I", "Buy", "1", "USD", "1", "85", "", "2", "1", ""],
+      ["06/03/2026 13:00:00", "OR-A-PUBLIC-FRINGE", "A", "I", "Buy", "1", "USD", "1", "85", "", "2", "1", ""],
       ["06/03/2026 10:00:00", "DIV-A-PUBLIC-FRINGE", "U", "I", "Dividend", "0", "USD", "0", String(foreign + 15), "", "0", String(foreign), "15"],
     ];
     mockedReadFile.mockResolvedValue(buildStatementCsv(rows));
@@ -2423,7 +2423,7 @@ describe("H17 distribution currency and EUR provenance", () => {
   ])("H17 exact-candidate-residual trade reservation keeps %s evidence policy", async (_label, residual, bookableCount, reviewCount) => {
     const rows = usdDistribution();
     const tradeAmount = 85 + Number(residual);
-    rows.splice(2, 0, ["01/03/2026 09:00:00", "OR-RESIDUAL-H17", "AAPL", "US037", "Buy", "1", "USD", "85", tradeAmount.toFixed(3), "0", "0", tradeAmount.toFixed(3), "0"]);
+    rows.splice(2, 0, ["01/03/2026 13:00:00", "OR-RESIDUAL-H17", "AAPL", "US037", "Buy", "1", "USD", "85", tradeAmount.toFixed(3), "0", "0", tradeAmount.toFixed(3), "0"]);
     mockedReadFile.mockResolvedValue(buildStatementCsv(rows));
     const { handler } = setupLightyearTool("parse_lightyear_statement");
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv" })).content[0]!.text) as any;
@@ -2435,8 +2435,8 @@ describe("H17 distribution currency and EUR provenance", () => {
     ["qualifying then non-qualifying", false],
   ])("H17 reservation-query-identity RED is order-independent for %s raw probes", async (_label, outsideFirst) => {
     const rows = h17ResidualCandidateRows(0.01, false, "CN-RESERVATION-IDENTITY-H17");
-    const qualifyingTrade = ["01/03/2026 09:00:00", "OR-RESERVATION-IN-H17", "AAPL", "US037", "Buy", "1", "USD", "85", "85.000", "0", "0", "85.000", "0"];
-    const outsideTrade = ["01/03/2026 09:01:00", "OR-RESERVATION-OUT-H17", "AAPL", "US037", "Buy", "1", "USD", "84.996", "84.996", "0", "0", "84.996", "0"];
+    const qualifyingTrade = ["01/03/2026 13:00:00", "OR-RESERVATION-IN-H17", "AAPL", "US037", "Buy", "1", "USD", "85", "85.000", "0", "0", "85.000", "0"];
+    const outsideTrade = ["01/03/2026 13:01:00", "OR-RESERVATION-OUT-H17", "AAPL", "US037", "Buy", "1", "USD", "84.996", "84.996", "0", "0", "84.996", "0"];
     const trades = outsideFirst ? [outsideTrade, qualifyingTrade] : [qualifyingTrade, outsideTrade];
     mockedReadFile.mockResolvedValue(buildStatementCsv([rows[0]!, rows[1]!, ...trades, rows[2]!]));
     const { handler } = setupLightyearTool("parse_lightyear_statement");
@@ -4335,7 +4335,7 @@ describe("H16 Lightyear handler provenance", () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
       ["10/11/2025 13:40:29", "CN-H16-OVERFLOW", "", "", "Conversion", "", "EUR", "", "-200", "", "0", "-200", ""],
       ["10/11/2025 13:40:29", "CN-H16-OVERFLOW", "", "", "Conversion", "", "USD", "", max, "0.5", max, "100", ""],
-      ["10/11/2025 08:51:32", "OR-H16-OVERFLOW", "AAPL", "US0378331005", "Buy", "1", "USD", max, max, "", "0", max, ""],
+      ["10/11/2025 14:51:32", "OR-H16-OVERFLOW", "AAPL", "US0378331005", "Buy", "1", "USD", max, max, "", "0", max, ""],
     ]));
     const { handler } = setupLightyearTool("parse_lightyear_statement");
     const parse = () => handler({ file_path: "/tmp/lightyear.csv" });

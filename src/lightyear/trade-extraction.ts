@@ -23,7 +23,7 @@ import { exactAmountToNumber, exactEuroAmount, sumExactAmounts } from "../money-
 import type { PoolPairing } from "./pool-statement.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { collectTradeReservedConversionRefs, rawStatementDatePrefix, statementDay } from "./conversion-reservations.js";
+import { collectTradeReservedConversionRefs, conversionInOrder, conversionTime, rawStatementDatePrefix, statementDay } from "./conversion-reservations.js";
 import { bookedConversionUsers } from "./conversion-facts.js";
 import { validOrderAmounts } from "./cost-basis.js";
 
@@ -456,7 +456,8 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
         conversionMatchesTradeDirection(row, conversionRow) &&
         agreesToCent(Math.abs(conversionRow.gross_amount), tradeConversionAmountCcy(row))
       );
-      if (matching) {
+      // A booked pair stays as booked. Anything new pairs only in the order in which money can move.
+      if (matching && (users.get(ref) === row.reference || conversionInOrder(row.type, tradeTs.get(index) ?? null, conversionTime(conversionRows)))) {
         const exact = moneyToSafeCents(Math.abs(matching.gross_amount)) === moneyToSafeCents(tradeConversionAmountCcy(row));
         list.push({ ref, ts: lightyearTimestampSeconds(matching.date), exact });
       }

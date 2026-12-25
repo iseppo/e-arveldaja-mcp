@@ -5,7 +5,6 @@ import { resolveFrozenFxRange, type EcbRateDeps } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, lotsDigest, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
-import { conversionInOrder, conversionTime } from "./conversion-reservations.js";
 import { conversionLegs, withDealtRates } from "./dealt-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, resolveFxPair } from "./fx.js";
@@ -115,10 +114,6 @@ async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[
       else if (difference && normalizedCurrency(trade.ccy) === "USD") {
         const eur = rows.find(row => trade.conversion_row_indexes.includes(row.row_index) && normalizedCurrency(row.ccy) === "EUR")!;
         fundingCents.push({ ref: trade.reference, ts: lightyearTimestampSeconds(order.date)!, usd_cents: difference, eur_cents: Math.round(difference * Math.abs(cents(eur) / cents(conversion[0]!))) });
-      }
-      // The statement would show too little USD in between, or the USD held before could have paid instead.
-      if (!conversionInOrder(trade.type, lightyearTimestampSeconds(order.date), conversionTime(conversion))) {
-        problems.push({ date: trade.date, message: what + `The currency conversion of the same amount is dated ${trade.type === "Buy" ? "after the purchase" : "before the sale"}, so the statement does not prove that they belong together.` });
       }
     }
   }

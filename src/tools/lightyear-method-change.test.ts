@@ -1404,11 +1404,11 @@ describe("read-only comparison of the cost methods", () => {
     expect((await run([...usd, ...second, large])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 150, closing_carrying_eur: 130 });
   });
 
-  it("refuses a conversion dated after the purchase it would pay", async () => {
+  it("pays a purchase from the USD held before when the conversion of the same amount came later", async () => {
     const purchase = ["10/02/2025 10:00:00", "OR-1", "AMD", isin, "Buy", "1", "USD", "50", "50", "0", "0", "50", "0"];
     const later = conversion("10/02/2025 15:00:00", "CN-1", "-45", "50", "1.11111", "0.9");
     const before = conversion("09/02/2025 09:00:00", "CN-0", "-80", "100");
-    expect(JSON.stringify((await run([...before, purchase, ...later])).payload)).toMatch(/dated after the purchase/);
+    expect((await run([...before, purchase, ...later])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 85 });
     const earlier = conversion("10/02/2025 09:59:00", "CN-1", "-45", "50", "1.11111", "0.9");
     expect((await run([...before, ...earlier, purchase])).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 80 });
   });

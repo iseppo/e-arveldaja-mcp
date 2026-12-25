@@ -487,8 +487,18 @@ export function collectTradeReservedConversionRefs(
   const reserved = new Set<string>();
   const processedStrictProbes = new Set<string>();
   const processedLegacyProbes = new Set<string>();
+  // Equal amounts of one day share a probe, so the earliest sale and the latest purchase decide which conversions are in order.
+  const times = new Map<string, { Sell: number; Buy: number }>();
+  const amountKey = (trade: AccountStatementRow) => `${rawStatementDatePrefix(trade.date)}|${normalizedCurrency(trade.ccy)}|${tradeConversionAmountCcy(trade)}`;
   for (const trade of rows) {
-    if ((trade.type !== "Buy" && trade.type !== "Sell") || trade.kept_usd || trade.held_by !== undefined) continue;
+    if ((trade.type !== "Buy" && trade.type !== "Sell") || trade.kept_usd) continue;
+    const key = amountKey(trade), known = times.get(key) ?? { Sell: Infinity, Buy: -Infinity }, at = lightyearTimestampSeconds(trade.date);
+    if (trade.type === "Sell") known.Sell = Math.min(known.Sell, at ?? -Infinity);
+    else known.Buy = Math.max(known.Buy, at ?? Infinity);
+    times.set(key, known);
+  }
+  for (const trade of rows) {
+    if ((trade.type !== "Buy" && trade.type !== "Sell") || trade.kept_usd) continue;
     const day = statementDay(trade.date);
     // The conversion is built around the cash that moves in the trade currency:
     // the gross for a buy and the net for a sell, since the fee sits inside the
@@ -496,6 +506,8 @@ export function collectTradeReservedConversionRefs(
     // statement never contains.
     const conversionAmount = tradeConversionAmountCcy(trade);
     const currency = normalizedCurrency(trade.ccy);
+    const time = times.get(amountKey(trade))!;
+    const inOrder = (row: AccountStatementRow) => { const at = lightyearTimestampSeconds(row.date); return at === null || time.Sell <= at || time.Buy >= at; };
 
     if (day !== null && isFinitePositive(conversionAmount) && currency !== "EUR") {
       const wildcardCurrency = currency === "";
@@ -515,7 +527,7 @@ export function collectTradeReservedConversionRefs(
               rowCurrency !== "" &&
               rowCurrency !== "EUR" &&
               (wildcardCurrency || rowCurrency === currency) &&
-              hasExactCandidateResidual(row.gross_amount, conversionAmount);
+              hasExactCandidateResidual(row.gross_amount, conversionAmount) && inOrder(row);
           },
           reference => reserveAndPruneTradeReference(reference, reserved, indexes.strictH17, indexes.legacyH16),
           strictTradeReservationBounds(conversionAmount),
@@ -540,7 +552,7 @@ export function collectTradeReservedConversionRefs(
           LEGACY_CENT_MATCH_TOLERANCE,
           row => rawStatementDatePrefix(row.date) === datePrefix &&
             normalizedCurrency(row.ccy) === currency &&
-            agreesToCent(Math.abs(row.gross_amount), conversionAmount),
+            agreesToCent(Math.abs(row.gross_amount), conversionAmount) && inOrder(row),
           reference => reserveAndPruneTradeReference(reference, reserved, indexes.strictH17, indexes.legacyH16),
           undefined,
           () => incrementTradeReservationDiagnostic(diagnostics, "legacy_candidate_visits"),

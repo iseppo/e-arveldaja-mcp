@@ -120,25 +120,24 @@ const text = (...payloads: unknown[]) => JSON.stringify(payloads);
 const MORNING = "2026-03-10T09:00:00Z", NEXT = "2026-03-10T09:00:15Z";
 
 describe.each(["csv", "mcp"] as const)("one source: what could have used a booked conversion is held, never booked another way (%s)", source => {
-  // Income of 08:30 comes before the conversion, the sale of 15:00 after it: pairing within a day ignores the order for trades.
+  // Income of 08:30 comes before the conversion, the sale of 15:00 after it.
   const cases = (["income", "sale", "standalone"] as const).flatMap(first => (["income", "sale"] as const).map(second => [first, second] as const));
   it.each([...cases, ["buy", "buy"] as const].flatMap(([first, second]) => [34, 33.99].map(usd => [first, second, usd] as const)))("%s, then %s (USD %d)", async (first, second, usd) => {
     const { start, twins } = await bookOwner(first, usd, source), next = user[second];
-    const recorded = text(history()), logged = text(events(start)), all = [...twins, next.twin!];
+    const recorded = text(history()), claims = text(claimed()), logged = text(events(start)), balance = pool(start), all = [...twins, next.twin!];
     const env = tool(next.tool, start);
     const { dry, exec } = await env.book(args(next.tool, source, all, false));
     const shown = text(dry.payload, exec.payload);
-    // The booked income came before its conversion, and the sale after both: that conversion is settled and the sale keeps its USD.
-    if (first === "income" && second === "sale") {
+    // A sale never uses a conversion made before it, so it keeps its USD. With lots, a sale from MCP of an already booked day stops the run.
+    if (second === "sale" && !(source === "mcp" && first === "sale")) {
       expect(env.created, shown).toHaveLength(1);
-      expect(pool(env)).toBe(100000 + 3400);
-      expect(history()).toEqual(expect.arrayContaining([expect.not.objectContaining({ conversion_reference: expect.anything(), kind: "Sell" })]));
+      expect(pool(env)).toBe(balance + 3400);
+      expect(text(claimed())).toBe(claims);
       return expect(lost(source, all, env, shown)).toEqual([]);
     }
     expect(env.created, shown).toHaveLength(0);
     expect(text(events(env))).toBe(logged);
     expect(text(history())).toBe(recorded);
-    // With lots, a sale from MCP of an already booked day stops before the reading is paired.
     if (!(source === "mcp" && first === "sale" && second === "sale")) expect(shown).toMatch(/It could have used the conversion of .* on 2026-03-10 at 09:00:15 UTC, which journal\(s\) 9001 already includes/);
     expect(lost(source, all, env, shown)).toEqual([]);
   });
@@ -153,26 +152,35 @@ describe.each(["csv", "mcp"] as const)("one source: what could have used a booke
     expect(pool(env)).toBe(100000 - 3400);
   });
 
-  // Round 4 and 5, BLOCKER 3: the sale used to take the conversion, although the dividend was the money that was exchanged.
-  it.each([34, 33.99])("holds a sale whose conversion came earlier and can be the morning's dividend, until the dividend is booked (USD %d)", async usd => {
+  // Rounds 4 to 6, BLOCKER 3: a sale never takes a conversion made before it, in whatever order the two tools run.
+  it.each([34, 33.99].flatMap(usd => [true, false].map(tradesFirst => [usd, tradesFirst] as const)))("the morning's dividend has the conversion and the later sale keeps its USD (USD %d, trades first %s)", async (usd, tradesFirst) => {
     const twins = [twinIncome(MORNING, "Dividend", "USD", usd === 34 ? 40 : 39.99, 6), twinConversion(NEXT, "USD", usd, 27.2), user.sale.twin!];
-    const trades = tool("trades"), first = await trades.book(args("trades", source, twins, false)), shown = text(first.dry.payload, first.exec.payload);
-    expect(trades.created, shown).toHaveLength(0);
-    expect(events(trades)).toEqual([]);
-    expect(shown).toMatch(/This sale came after the conversion of (34.00|33.99) USD on 2026-03-10 at 09:00:15 UTC, which can belong to the Dividend of (34.00|33.99) USD at 09:00:00 UTC.*book_lightyear_distributions/);
-    // With lots the whole run stops with that reason. Otherwise the answer also lists the conversion.
-    if (source === "csv") expect(lost(source, twins, trades, shown)).toEqual([]);
+    const shown: string[] = [], envs: Env[] = [];
+    for (const name of tradesFirst ? ["trades", "distributions"] as const : ["distributions", "trades"] as const) {
+      const env = tool(name, envs.at(-1)), { dry, exec } = await env.book(args(name, source, twins, false));
+      shown.push(text(dry.payload, exec.payload)); envs.push(env);
+      expect(env.created, shown.at(-1)).toHaveLength(1);
+      expect(broker(env)).toEqual([["D", name === "trades" ? 28.33 : 27.2]]);
+      expect(lost(source, twins, env, shown.at(-1)!)).toEqual([]);
+    }
+    expect(events(envs[1]!)).toEqual([expect.objectContaining({ kind: "sell_in", usd_cents: 3400 })]);
+  });
 
-    const income = tool("distributions", trades), second = await income.book(args("distributions", source, twins, false));
-    expect(income.created, text(second.dry.payload)).toHaveLength(1);
-    expect(broker(income)).toEqual([["D", 27.2]]);
-    expect(events(income)).toEqual([]);
+  it("round 6: nor does a second sale take it (dividend, conversion, two sales)", async () => {
+    const twins = [twinIncome(MORNING, "Dividend", "USD", 40, 6), twinConversion(NEXT, "USD", 34, 27.2), twinOrder("2026-03-10T09:00:30Z", "Sell", "MSFT", 0.5, 70, 1), twinOrder("2026-03-10T10:00:00Z", "Sell", "AMD", 0.5, 70, 1)];
+    const trades = tool("trades"), { dry, exec } = await trades.book(args("trades", source, twins, false)), shown = text(dry.payload, exec.payload);
+    const sales = events(trades).map(event => [event.kind, event.usd_cents]);
+    // The gains file of these tests states AMD's proceeds at the conversion, so from the CSV that sale stays held for its proceeds.
+    expect(sales, shown).toEqual(source === "csv" ? [["sell_in", 3400]] : [["sell_in", 3400], ["sell_in", 3400]]);
+    expect(history().some(row => row.kind === "Sell" && row.conversion_reference)).toBe(false);
+    expect(lost(source, twins, trades, shown)).toEqual([]);
+  });
 
-    const again = tool("trades", income), third = await again.book(args("trades", source, twins, false));
-    expect(again.created, text(third.dry.payload)).toHaveLength(1);
-    expect(broker(again)).toEqual([["D", 28.33]]);
-    expect(events(again)).toEqual([expect.objectContaining({ kind: "sell_in", usd_cents: 3400 })]);
-    expect(lost(source, twins, again, text(third.dry.payload))).toEqual([]);
+  it("round 6: nor when the conversion took only a part of the income", async () => {
+    const twins = [twinIncome(MORNING, "Interest", "USD", 40), twinConversion(NEXT, "USD", 34, 27.2), user.sale.twin!];
+    const income = tool("distributions"); await income.book(args("distributions", source, twins, false));
+    const trades = tool("trades", income), { dry } = await trades.book(args("trades", source, twins, false));
+    expect(events(trades).map(event => [event.kind, event.usd_cents]), text(dry.payload)).toEqual([["distribution_in", 4000], ["conversion_out", -3400], ["sell_in", 3400]]);
   });
 
   it("round 4, MAJOR: a later conversion of income that kept its USD is booked by itself", async () => {

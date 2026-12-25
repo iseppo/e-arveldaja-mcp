@@ -279,7 +279,7 @@ describe("simulateLightyearYear (plan Q5)", () => {
         buy("19/10/2026 14:43:49", "OR-TESTPUB", "100.00"),
       ], ["OR-TESTPUB"], {}],
       ["ambiguous pairing", [
-        buy("19/10/2026 10:00:00", "OR-TESTPAB1", "100.00"), buy("19/10/2026 10:00:30", "OR-TESTPAB2", "100.00"),
+        buy("19/10/2026 10:00:25", "OR-TESTPAB1", "100.00"), buy("19/10/2026 10:00:30", "OR-TESTPAB2", "100.00"),
         ...convIn("19/10/2026 10:00:10", "CN-TESTPAC1", "100.00", "90.00"), ...convIn("19/10/2026 10:00:20", "CN-TESTPAC2", "100.00", "80.00"),
       ], ["OR-TESTPAB1", "OR-TESTPAB2"], {}],
       ["mixed second", [

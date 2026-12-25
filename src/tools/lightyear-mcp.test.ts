@@ -88,7 +88,7 @@ describe("host supplied Lightyear activity", () => {
     expect(tool.create).not.toHaveBeenCalled();
   });
 
-  it.each(["2026-02-28T22:00:00Z", "2026-02-28T14:00:00Z"])("pairs the only same-amount conversion of the day at %s, as the CSV does", async when => {
+  it.each(["2026-02-28T02:00:00Z", "2026-02-28T14:00:00Z"])("pairs the only same-amount conversion before a purchase of the day, at %s, as the CSV does", async when => {
     const mcp_activity = activity([fill("USD"), { ...conversion, time: when }], "USD");
     expect(parseActivity(mcp_activity)?.evidence.eligible_for_mixed_draft).toBe(true);
     expect((await trades().run({ mcp_activity })).payload.plan_handle).toBeDefined();
