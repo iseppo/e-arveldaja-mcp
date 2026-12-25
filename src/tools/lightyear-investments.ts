@@ -1809,7 +1809,7 @@ export function registerLightyearTools(
       date_from: z.string().optional().describe("Only include entries from this date (YYYY-MM-DD)"),
       date_to: z.string().optional().describe("Only include entries up to this date (YYYY-MM-DD)"),
       include_rows: z.boolean().optional().describe("Include individual trade/distribution rows (default false — summary only)"),
-      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Short Lightyear account code (e.g. CHZELUU). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it."),
+      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Short Lightyear account code (e.g. EXAMPLE). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it."),
     },
     { ...readOnly, openWorldHint: true, title: "Parse Lightyear Account Statement" },
     async ({ file_path, file_ref, mcp_activity, date_from, date_to, include_rows, lightyear_account }) => {
@@ -2133,7 +2133,7 @@ export function registerLightyearTools(
     "Starts on the first day of a full month (effective_from YYYY-MM-01) and is kept as history; earlier entries stay. Refused when a month from effective_from on already has journals of the other frequency for this broker account (finish that month first). " +
     "Income stays separate journals either way. Read the current setting from parse_lightyear_statement (bookable.history) or the accounting knowledge resource." + bundleRequirement,
     {
-      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).describe("Short Lightyear account code (e.g. CHZELUU), the same as lightyear_account in the booking tools."),
+      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).describe("Short Lightyear account code (e.g. EXAMPLE), the same as lightyear_account in the booking tools."),
       frequency: z.enum(["per_trade", "monthly"]).describe("per_trade = one journal per trade; monthly = one journal per closed calendar month."),
       effective_from: z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])-01$/).describe("First day of the first full month with this frequency (YYYY-MM-01)."),
       broker_account: z.number().describe("Broker cash account of this Lightyear account (e.g. 1120), used to find existing journals."),
@@ -2255,7 +2255,7 @@ export function registerLightyearTools(
       skip_tickers: z.string().optional().describe("Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default."),
       monthly_eur_buys: monthlyBuysSchema.optional().describe("Opt in to one month-end draft. Require explicit lightyear_account and a complete original export for one closed month containing only direct EUR purchases of listed equities. Confirm the applicable EFS method with the owner. Micro abridged cost capitalizes fees. Fair value expenses fees. No filters, sales, FX or annual aggregation."),
       fx_account: z.number().optional().describe("Realised FX gain/loss account for USD paid out of the USD pool (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500)."),
-      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. CHZELUU) required for monthly_eur_buys even when present in the file name. Also used for the USD pool when the statement's file name does not carry it."),
+      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) required for monthly_eur_buys even when present in the file name. Also used for the USD pool when the statement's file name does not carry it."),
       usd_balance: z.object({ usd: z.number().nonnegative(), as_of: z.string().refine(isStrictDate, "YYYY-MM-DD") }).strict().optional()
         .describe("Only when needs_decision asks for it, to start the USD pool: USD cash plus USD savings that Lightyear shows, without unpaid interest, at the end of the day it names. MCP: from getBalances right after the last page. File: the owner states it for as_of. Passed as given, this server cannot check it."),
       source_switch_boundary_confirmed: z.boolean().optional().describe("MCP only. After a booking from the Account Statement CSV: the owner checked that every fill of the day before this period is booked. Asked for when needed."),
@@ -2934,7 +2934,7 @@ export function registerLightyearTools(
       tax_account: z.number().optional().describe("Withheld tax receivable/expense account (for tax_amount from CSV)"),
       fee_account: z.number().optional().describe(`Platform fee expense account (default ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT} Muud finantskulud)`),
       fx_source: z.enum(["statement", "ecb"]).optional().describe("Rate source for income in a currency other than EUR and USD: \"statement\" (default) needs its Lightyear conversion; \"ecb\" values income without a conversion at the ECB rate of its statement day, as USD always is (weekend/holiday: last earlier published rate). Today's rate is never final."),
-      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. CHZELUU) for the USD pool when the statement's file name does not carry it."),
+      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) for the USD pool when the statement's file name does not carry it."),
       rebind_mcp_account_id: z.literal(true).optional().describe("MCP only, owner-approved. Lightyear changed the listAccounts id: replace the id bound to lightyear_account and broker account (else mcp_account_id_mismatch). Start the period after the last MCP booking."),
       dry_run: z.boolean().optional().describe("Preview without creating entries (default true)"),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
@@ -3327,7 +3327,7 @@ export function registerLightyearTools(
       broker_account: z.number().describe("Broker cash account holding the pool (e.g. 1020 / 1120 Lightyear konto)"),
       broker_dimension_id: z.number().optional().describe("Dimension ID for broker account (accounts_dimensions_id)"),
       fx_account: z.number().optional().describe("FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500)."),
-      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. CHZELUU) when the statement's file name does not carry it."),
+      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it."),
       dry_run: z.boolean().optional().describe("Preview without writing (default true)"),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
     },

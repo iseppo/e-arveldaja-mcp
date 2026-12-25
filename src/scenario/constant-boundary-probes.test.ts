@@ -96,9 +96,9 @@ async function balanceDecision(module: BalanceCheck, offset: number) {
 // converted to EUR 1,803.66 plus the EUR 7.23 conversion fee; its one gains row
 // carries the exact statement time. The row's proceeds are moved one cent at a time.
 const BRK_STATEMENT = [
-  ["13/07/2026 13:45:19", "CN-ANZLU3KFE8", "EUR", "", "Conversion", "", "EUR", "", "1803.66", "1.14206", "", "1803.66", ""],
-  ["13/07/2026 13:45:19", "CN-ANZLU3KFE8", "GBP", "", "Conversion", "", "GBP", "", "-2067.12", "0.87561", "7.23", "-2059.89", ""],
-  ["13/07/2026 13:41:07", "OR-FA2LM3FYJQ", "BRK.B", "US0846707026", "Sell", "4.143531051", "GBP", "499.130000000", "2068.16", "", "1.04", "2067.12", ""],
+  ["13/07/2026 13:45:19", "CN-AA464FRNNT", "EUR", "", "Conversion", "", "EUR", "", "1803.66", "1.14206", "", "1803.66", ""],
+  ["13/07/2026 13:45:19", "CN-AA464FRNNT", "GBP", "", "Conversion", "", "GBP", "", "-2067.12", "0.87561", "7.23", "-2059.89", ""],
+  ["13/07/2026 13:41:07", "OR-FFHJVER7HD", "BRK.B", "US0846707026", "Sell", "4.143531051", "GBP", "499.130000000", "2068.16", "", "1.04", "2067.12", ""],
 ];
 const identityDecision = (module: TradeProjection, cents: number) => {
   const { extractTrades } = tradeExtraction;
@@ -107,7 +107,7 @@ const identityDecision = (module: TradeProjection, cents: number) => {
     date: "13/07/2026 13:41:07", ticker: "BRK.B", name: "Berkshire Hathaway", isin: "US0846707026", country: "United States",
     fees_eur: 0, quantity: 4.143531051, cost_basis_eur: 1722.57, proceeds_eur: proceeds, capital_gains_eur: proceeds - 1722.57,
   }]);
-  return { matched: matched.has("OR-FA2LM3FYJQ") };
+  return { matched: matched.has("OR-FFHJVER7HD") };
 };
 
 // The stated decisions.

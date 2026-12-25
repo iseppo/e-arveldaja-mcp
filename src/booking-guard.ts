@@ -58,7 +58,7 @@ export interface DocKey {
   id: string;
 }
 
-/** "FX:123" / "LY:OR-EVN9C76R7A" */
+/** "FX:123" / "LY:OR-EL2VV9G3LK" */
 export function formatDocNumber(key: DocKey): string {
   return DOC_PREFIX[key.ns] + key.id;
 }

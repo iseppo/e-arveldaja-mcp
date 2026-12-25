@@ -48,7 +48,7 @@ function statementOf(events: Array<{ ref: string; ts: number; role: StatementPoo
 function sourceDigestOf(ref: string, at: number): string {
   return poolSourceDigest(statementOf([{ ref, ts: at, role: "distribution_in" }]).rows, ref)!;
 }
-const KEY: PoolKey = { connection_fingerprint: "conn", lightyear_account: "CHZELUU", broker_account: 1020, broker_dimension_id: 11, currency: "USD" };
+const KEY: PoolKey = { connection_fingerprint: "conn", lightyear_account: "EXAMPLE", broker_account: 1020, broker_dimension_id: 11, currency: "USD" };
 
 function opening(usd: number, eur: number, asOf = "2026-09-30", rate?: string): UsdPoolCheckpoint {
   return {
@@ -114,9 +114,9 @@ it.each(["committed", "intent"] as const)("reserves a %s reference across accoun
 
 describe("USD pool identity and helpers", () => {
   it("reads the Lightyear account and period from the statement file name", () => {
-    expect(lightyearAccountFromFileName("/x/AccountStatement-LY-CHZELUU-2026-09-01_2026-10-30_et.csv")).toBe("CHZELUU");
+    expect(lightyearAccountFromFileName("/x/AccountStatement-LY-EXAMPLE-2026-09-01_2026-10-30_et.csv")).toBe("EXAMPLE");
     expect(lightyearAccountFromFileName("statement.csv")).toBeNull();
-    expect(statementPeriodFromFileName("AccountStatement-LY-A6YGFLX-2026-01-01_2026-10-30_et.csv")).toEqual({ from: "2026-01-01", to: "2026-10-30" });
+    expect(statementPeriodFromFileName("AccountStatement-LY-SAMPLE2-2026-01-01_2026-10-30_et.csv")).toEqual({ from: "2026-01-01", to: "2026-10-30" });
   });
 
   it("values USD at an ECB string rate with exact half-up decimal arithmetic", () => {
@@ -222,11 +222,11 @@ describe("validateUsdPool", () => {
     }
     const reval: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-15", ts: endOfDaySeconds("2026-10-15"),
-      usd_cents: 10000, eur_cents: 9015, fx_cents: 14, journal_id: 9, document_number: "LY-FX:CHZELUU:USD:2026-10-15",
+      usd_cents: 10000, eur_cents: 9015, fx_cents: 14, journal_id: 9, document_number: "LY-FX:EXAMPLE:USD:2026-10-15",
       rate: "1.1108", rate_date: "2026-10-15", postings: brokerPostings(14), recorded_at: "t",
     };
-    expect(await base([opening(10000, 9001), reval], [journal(9, "LY-FX:CHZELUU:USD:2026-10-15", 14)]))
-      .toEqual({ ok: false, code: "usd_pool_chain_broken", detail: "LY-FX:CHZELUU:USD:2026-10-15" });
+    expect(await base([opening(10000, 9001), reval], [journal(9, "LY-FX:EXAMPLE:USD:2026-10-15", 14)]))
+      .toEqual({ ok: false, code: "usd_pool_chain_broken", detail: "LY-FX:EXAMPLE:USD:2026-10-15" });
   });
 
   it("an interleaved later distribution does not block an earlier buy, and is excluded from its state", async () => {
@@ -269,11 +269,11 @@ describe("validateUsdPool", () => {
   it("validates the whole chain from the opening: a deleted or edited pre-checkpoint journal breaks it", async () => {
     const reval: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-15", ts: endOfDaySeconds("2026-10-15"),
-      usd_cents: 10775, eur_cents: 9700, fx_cents: 14, journal_id: 9, document_number: "LY-FX:CHZELUU:USD:2026-10-15",
+      usd_cents: 10775, eur_cents: 9700, fx_cents: 14, journal_id: 9, document_number: "LY-FX:EXAMPLE:USD:2026-10-15",
       rate: "1.1108", rate_date: "2026-10-15", postings: brokerPostings(14), effective_date: JOURNAL_DATE, recorded_at: "t",
     };
     const records = [opening(10000, 9000), event("IN-1", "2026-10-01", "distribution_in", 775, 686, 1), reval];
-    const good = [journal(1, "LY:IN-1", 686), journal(9, "LY-FX:CHZELUU:USD:2026-10-15", 14)];
+    const good = [journal(1, "LY:IN-1", 686), journal(9, "LY-FX:EXAMPLE:USD:2026-10-15", 14)];
     expect((await base(records, good)).ok).toBe(true);
     expect(await base(records, [good[1]!])).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
     expect(await base(records, [journal(1, "LY:IN-1", 690), good[1]!])).toMatchObject({
@@ -288,10 +288,10 @@ describe("validateUsdPool", () => {
   it("a stored checkpoint that differs from the replay breaks the chain", async () => {
     const reval: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-15", ts: endOfDaySeconds("2026-10-15"),
-      usd_cents: 10000, eur_cents: 9015, fx_cents: 14, journal_id: 9, document_number: "LY-FX:CHZELUU:USD:2026-10-15",
+      usd_cents: 10000, eur_cents: 9015, fx_cents: 14, journal_id: 9, document_number: "LY-FX:EXAMPLE:USD:2026-10-15",
       rate: "1.1108", rate_date: "2026-10-15", postings: brokerPostings(14), effective_date: JOURNAL_DATE, recorded_at: "t",
     };
-    const journals = [journal(9, "LY-FX:CHZELUU:USD:2026-10-15", 14)];
+    const journals = [journal(9, "LY-FX:EXAMPLE:USD:2026-10-15", 14)];
     expect((await base([opening(10000, 9001), reval], journals)).ok).toBe(true);
     expect(await base([opening(10000, 9000), reval], journals)).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
     expect(await base([opening(10000, 9001), { ...reval, usd_cents: 10001 }], journals)).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
@@ -349,7 +349,7 @@ describe("validateUsdPool", () => {
   });
 
   it("two Lightyear accounts on two broker dimensions keep separate pools", async () => {
-    const other: PoolKey = { ...KEY, lightyear_account: "A6YGFLX", broker_dimension_id: 12 };
+    const other: PoolKey = { ...KEY, lightyear_account: "SAMPLE2", broker_dimension_id: 12 };
     const records: UsdPoolRecord[] = [opening(10000, 9000), { ...opening(500, 450), pool_key: other }];
     const result = await base(records, []);
     expect(result.ok && result.value.base.usd_cents).toBe(10000);
@@ -473,15 +473,15 @@ describe("recoverUsdPoolIntents", () => {
     // A revaluation intent whose checkpoint lacks the date is held too.
     const checkpoint: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-30", ts: endOfDaySeconds("2026-10-30"),
-      usd_cents: 10000, eur_cents: 8951, fx_cents: 54, journal_id: null, document_number: "LY-FX:CHZELUU:USD:2026-10-30",
+      usd_cents: 10000, eur_cents: 8951, fx_cents: 54, journal_id: null, document_number: "LY-FX:EXAMPLE:USD:2026-10-30",
       rate: "1.1172", rate_date: "2026-10-30", postings: brokerPostings(54), recorded_at: "t",
     };
     const reval = memoryUsdPoolStore([opening(10000, 8897), {
-      record: "event", pool_key: KEY, ref: "LY-FX:CHZELUU:USD:2026-10-30", ts: checkpoint.ts, kind: "revaluation", usd_cents: 0, eur_cents: 54,
-      document_number: "LY-FX:CHZELUU:USD:2026-10-30", journal_id: null, journal_broker_net_cents: 54, state: "intent", checkpoint,
+      record: "event", pool_key: KEY, ref: "LY-FX:EXAMPLE:USD:2026-10-30", ts: checkpoint.ts, kind: "revaluation", usd_cents: 0, eur_cents: 54,
+      document_number: "LY-FX:EXAMPLE:USD:2026-10-30", journal_id: null, journal_broker_net_cents: 54, state: "intent", checkpoint,
       postings: brokerPostings(54), effective_date: JOURNAL_DATE, recorded_at: "t",
     }]);
-    expect(await recoverUsdPoolIntents(poolApi([journal(5, "LY-FX:CHZELUU:USD:2026-10-30", 54)]), reval, KEY))
+    expect(await recoverUsdPoolIntents(poolApi([journal(5, "LY-FX:EXAMPLE:USD:2026-10-30", 54)]), reval, KEY))
       .toEqual({ ok: false, code: "usd_pool_uncertain_outcome" });
     expect(reval.records.some(r => r.record === "checkpoint" && r.kind === "revaluation")).toBe(false);
   });
@@ -489,12 +489,12 @@ describe("recoverUsdPoolIntents", () => {
   it.each(["new", "amount", "journal", "two intents", "already committed", "missing journal", "deleted journal"])("revaluation recovery checks checkpoint ownership (%s)", async scenario => {
     const checkpoint: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-30", ts: endOfDaySeconds("2026-10-30"),
-      usd_cents: 10000, eur_cents: 8951, fx_cents: 54, journal_id: null, document_number: "LY-FX:CHZELUU:USD:2026-10-30",
+      usd_cents: 10000, eur_cents: 8951, fx_cents: 54, journal_id: null, document_number: "LY-FX:EXAMPLE:USD:2026-10-30",
       rate: "1.1172", rate_date: "2026-10-30", postings: brokerPostings(54), effective_date: JOURNAL_DATE, recorded_at: "t",
     };
     const store = memoryUsdPoolStore([opening(10000, 8897), {
-      record: "event", pool_key: KEY, ref: "LY-FX:CHZELUU:USD:2026-10-30", ts: checkpoint.ts, kind: "revaluation", usd_cents: 0, eur_cents: 54,
-      document_number: "LY-FX:CHZELUU:USD:2026-10-30", journal_id: null, journal_broker_net_cents: 54, state: "intent", checkpoint, postings: brokerPostings(54), effective_date: JOURNAL_DATE, recorded_at: "t",
+      record: "event", pool_key: KEY, ref: "LY-FX:EXAMPLE:USD:2026-10-30", ts: checkpoint.ts, kind: "revaluation", usd_cents: 0, eur_cents: 54,
+      document_number: "LY-FX:EXAMPLE:USD:2026-10-30", journal_id: null, journal_broker_net_cents: 54, state: "intent", checkpoint, postings: brokerPostings(54), effective_date: JOURNAL_DATE, recorded_at: "t",
     }]);
     if (scenario === "two intents") {
       const intent = store.records[1] as UsdPoolEvent;
@@ -504,7 +504,7 @@ describe("recoverUsdPoolIntents", () => {
         eur_cents: scenario === "amount" ? 8100 : 8951, recorded_at: "committed" }]);
     }
     const before = structuredClone(store.records);
-    const result = await recoverUsdPoolIntents(poolApi(scenario === "missing journal" ? [] : [journal(5, "LY-FX:CHZELUU:USD:2026-10-30", 54, { is_deleted: scenario === "deleted journal" })]), store, KEY);
+    const result = await recoverUsdPoolIntents(poolApi(scenario === "missing journal" ? [] : [journal(5, "LY-FX:EXAMPLE:USD:2026-10-30", 54, { is_deleted: scenario === "deleted journal" })]), store, KEY);
     if (scenario === "deleted journal") {
       expect(store.records).toEqual(before.filter(r => r.record === "checkpoint"));
       expect(result).toMatchObject({ ok: false, code: "usd_pool_chain_broken" });
@@ -527,12 +527,12 @@ describe("recoverUsdPoolIntents — checkpoint write failure (review wpc 2)", ()
     // Opening 100 USD / €90; the +€5 revaluation journal is already booked, its intent not yet committed.
     const checkpoint: UsdPoolCheckpoint = {
       record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-15", ts: endOfDaySeconds("2026-10-15"),
-      usd_cents: 10000, eur_cents: 9500, fx_cents: 500, journal_id: null, document_number: "LY-FX:CHZELUU:USD:2026-10-15",
+      usd_cents: 10000, eur_cents: 9500, fx_cents: 500, journal_id: null, document_number: "LY-FX:EXAMPLE:USD:2026-10-15",
       rate: "1.0526", rate_date: "2026-10-15", postings: brokerPostings(500), effective_date: JOURNAL_DATE, recorded_at: "t",
     };
     const intent: UsdPoolEvent = {
-      record: "event", pool_key: KEY, ref: "LY-FX:CHZELUU:USD:2026-10-15", ts: checkpoint.ts, kind: "revaluation", usd_cents: 0, eur_cents: 500,
-      document_number: "LY-FX:CHZELUU:USD:2026-10-15", journal_id: null, journal_broker_net_cents: 500, state: "intent", checkpoint, postings: brokerPostings(500), effective_date: JOURNAL_DATE, recorded_at: "t",
+      record: "event", pool_key: KEY, ref: "LY-FX:EXAMPLE:USD:2026-10-15", ts: checkpoint.ts, kind: "revaluation", usd_cents: 0, eur_cents: 500,
+      document_number: "LY-FX:EXAMPLE:USD:2026-10-15", journal_id: null, journal_broker_net_cents: 500, state: "intent", checkpoint, postings: brokerPostings(500), effective_date: JOURNAL_DATE, recorded_at: "t",
     };
     const store = memoryUsdPoolStore([opening(10000, 9000, "2026-09-30", "1.1111111111"), intent]);
     const upsert = store.upsert.bind(store);
@@ -541,7 +541,7 @@ describe("recoverUsdPoolIntents — checkpoint write failure (review wpc 2)", ()
       if (failNext && records.some(record => record.record === "checkpoint")) { failNext = false; throw new Error("disk full"); }
       upsert(records);
     };
-    const api = poolApi([journal(5, "LY-FX:CHZELUU:USD:2026-10-15", 500)]);
+    const api = poolApi([journal(5, "LY-FX:EXAMPLE:USD:2026-10-15", 500)]);
     expect(await recoverUsdPoolIntents(api, store, KEY)).toMatchObject({
       ok: false, code: "usd_pool_uncertain_outcome", detail: expect.stringContaining("Journal 5"),
     });
@@ -703,7 +703,7 @@ describe("validateUsdPool — canonical postings on every pool record (r1 #6)", 
   const revaluation = [posting(1020, "D", 54, 11), posting(8500, "C", 54)];
   kinds.push(["revaluation", {
     record: "checkpoint", pool_key: KEY, kind: "revaluation", as_of: "2026-10-15", ts: endOfDaySeconds("2026-10-15"),
-    usd_cents: 10000, eur_cents: 9054, fx_cents: 54, journal_id: 1, document_number: "LY-FX:CHZELUU:USD:2026-10-15",
+    usd_cents: 10000, eur_cents: 9054, fx_cents: 54, journal_id: 1, document_number: "LY-FX:EXAMPLE:USD:2026-10-15",
     rate: "1.1045", rate_date: "2026-10-15", postings: revaluation, effective_date: JOURNAL_DATE, recorded_at: "t",
   }, revaluation, p => p.map(x => x.accounts_id === 8500 ? { ...x, accounts_dimensions_id: 4 } : x), p => p.map(x => x.accounts_id === 8500 ? { ...x, accounts_id: 8530 } : x)]);
 

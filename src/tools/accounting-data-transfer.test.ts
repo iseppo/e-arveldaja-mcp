@@ -646,7 +646,7 @@ describe("accounting_data_transfer export → import", () => {
     const doc = JSON.parse(readFileSync(out, "utf8")) as CompanyDataExportFile;
     const path = "lightyear/booking-frequency.md";
     doc.files = doc.files.filter(f => f.path !== path);
-    doc.files.push({ path, kind: "rule", content: "---\ntype: LightyearBookingFrequency\n---\n\n| lightyear_account | frequency | effective_from |\n| --- | --- | --- |\n| CHZELUU | monthly | 2026-03-15 |\n" });
+    doc.files.push({ path, kind: "rule", content: "---\ntype: LightyearBookingFrequency\n---\n\n| lightyear_account | frequency | effective_from |\n| --- | --- | --- |\n| EXAMPLE | monthly | 2026-03-15 |\n" });
     writeFileSync(out, JSON.stringify(doc));
 
     useMachine("b", "fp-b");

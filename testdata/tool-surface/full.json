@@ -6116,7 +6116,7 @@
             "type": "boolean"
           },
           "lightyear_account": {
-            "description": "Short Lightyear account code (e.g. CHZELUU). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it.",
+            "description": "Short Lightyear account code (e.g. EXAMPLE). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           },
@@ -6267,7 +6267,7 @@
             "type": "string"
           },
           "lightyear_account": {
-            "description": "Short Lightyear account code (e.g. CHZELUU), the same as lightyear_account in the booking tools.",
+            "description": "Short Lightyear account code (e.g. EXAMPLE), the same as lightyear_account in the booking tools.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           }
@@ -6608,7 +6608,7 @@
             "type": "number"
           },
           "lightyear_account": {
-            "description": "Lightyear account id (e.g. CHZELUU) required for monthly_eur_buys even when present in the file name. Also used for the USD pool when the statement's file name does not carry it.",
+            "description": "Lightyear account id (e.g. EXAMPLE) required for monthly_eur_buys even when present in the file name. Also used for the USD pool when the statement's file name does not carry it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           },
@@ -6923,7 +6923,7 @@
             "type": "number"
           },
           "lightyear_account": {
-            "description": "Lightyear account id (e.g. CHZELUU) for the USD pool when the statement's file name does not carry it.",
+            "description": "Lightyear account id (e.g. EXAMPLE) for the USD pool when the statement's file name does not carry it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           },
@@ -7114,7 +7114,7 @@
             "type": "number"
           },
           "lightyear_account": {
-            "description": "Lightyear account id (e.g. CHZELUU) when the statement's file name does not carry it.",
+            "description": "Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           },

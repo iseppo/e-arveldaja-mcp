@@ -40,7 +40,7 @@ function api(bankAccounts: BankAccount[] | Error, dimensions: AccountDimension[]
 }
 
 const buyRow = (date: string, kind: "Buy" | "Mixed" = "Buy") => ({
-  lightyear_account: "CHZELUU", reference: `OR-${date}`, date, journal_id: 5, kind, ticker: "VWCE", isin: "IE00BK5BQT80",
+  lightyear_account: "EXAMPLE", reference: `OR-${date}`, date, journal_id: 5, kind, ticker: "VWCE", isin: "IE00BK5BQT80",
   postings: [
     { accounts_id: 1550, accounts_dimensions_id: null, type: "D" as const, amount_cents: 1000 },
     { accounts_id: 1020, accounts_dimensions_id: null, type: "C" as const, amount_cents: 1000 },
@@ -133,20 +133,20 @@ describe("buildSourceUpdates", () => {
     tradeHistory.upsert([buyRow("2026-09-10"), buyRow("2026-10-20")]);
     const [csv] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     expect(csv!.accounts).toEqual([{
-      lightyear_account: "CHZELUU", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-20",
+      lightyear_account: "EXAMPLE", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-20",
     }]);
     // Booked from Lightyear MCP (closed days only): the day after.
     tradeHistory.upsert([{ ...buyRow("2026-10-22"), reference: "OR-MCP-0123456789ABCDEF" }]);
     const [ly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     expect(ly!.accounts).toEqual([{
-      lightyear_account: "CHZELUU", booked_through: "2026-10-22", last_booking_style: "per_trade", next_from: "2026-10-23",
+      lightyear_account: "EXAMPLE", booked_through: "2026-10-22", last_booking_style: "per_trade", next_from: "2026-10-23",
     }]);
     // Monthly style: the next closed month, never a per-trade start day.
     const read = vi.spyOn(tradeHistory, "read").mockReturnValue([buyRow("2026-10-20"), buyRow("2026-10-31", "Mixed")] as never);
     const [monthly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     read.mockRestore();
     expect(monthly!.accounts).toEqual([{
-      lightyear_account: "CHZELUU", booked_through: "2026-10-31", last_booking_style: "monthly", next_closed_month: "2026-11",
+      lightyear_account: "EXAMPLE", booked_through: "2026-10-31", last_booking_style: "monthly", next_closed_month: "2026-11",
     }]);
   });
 
@@ -159,8 +159,8 @@ describe("buildSourceUpdates", () => {
     read.mockReturnValue([{ ...buyRow("2026-12-13"), reference: "OR-MCP-0123456789ABCDEF" }] as never);
     const [upToDate] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     read.mockRestore();
-    expect(monthly!.accounts).toEqual([{ lightyear_account: "CHZELUU", booked_through: "2026-02-28", last_booking_style: "monthly" }]);
-    expect(upToDate!.accounts).toEqual([{ lightyear_account: "CHZELUU", booked_through: "2026-12-13", last_booking_style: "per_trade" }]);
+    expect(monthly!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-02-28", last_booking_style: "monthly" }]);
+    expect(upToDate!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-12-13", last_booking_style: "per_trade" }]);
   });
 
   it("keeps a same-day CSV overlap, skips unresolved attempts and follows a recorded frequency change", async () => {
@@ -168,13 +168,13 @@ describe("buildSourceUpdates", () => {
     const read = vi.spyOn(tradeHistory, "read").mockReturnValue([mcp, buyRow("2026-10-20"), { ...buyRow("2026-10-25"), journal_id: null }] as never);
     const [tie] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     // Monthly through October, per trade recorded from November: the next period is per trade.
-    saveLightyearBookingFrequency({ lightyear_account: "CHZELUU", frequency: "monthly", effective_from: "2026-10-01" });
-    saveLightyearBookingFrequency({ lightyear_account: "CHZELUU", frequency: "per_trade", effective_from: "2026-11-01" });
+    saveLightyearBookingFrequency({ lightyear_account: "EXAMPLE", frequency: "monthly", effective_from: "2026-10-01" });
+    saveLightyearBookingFrequency({ lightyear_account: "EXAMPLE", frequency: "per_trade", effective_from: "2026-11-01" });
     read.mockReturnValue([buyRow("2026-10-31", "Mixed")] as never);
     const [switched] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
     read.mockRestore();
-    expect(tie!.accounts).toEqual([{ lightyear_account: "CHZELUU", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-20" }]);
-    expect(switched!.accounts).toEqual([{ lightyear_account: "CHZELUU", booked_through: "2026-10-31", last_booking_style: "monthly", next_from: "2026-11-01" }]);
+    expect(tie!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-20" }]);
+    expect(switched!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-10-31", last_booking_style: "monthly", next_from: "2026-11-01" }]);
   });
 
   it("omits Lightyear when its tools are not on this surface", async () => {

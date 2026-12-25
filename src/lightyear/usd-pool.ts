@@ -37,7 +37,7 @@ import {
 
 export interface PoolKey {
   connection_fingerprint: string;
-  /** Lightyear account id from the statement file name (e.g. CHZELUU) or the `lightyear_account` argument. */
+  /** Lightyear account id from the statement file name (e.g. EXAMPLE) or the `lightyear_account` argument. */
   lightyear_account: string;
   broker_account: number;
   broker_dimension_id: number | null;

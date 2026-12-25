@@ -133,7 +133,7 @@ describe("formatDocNumber / parseDocNumber", () => {
   });
 
   it("parses Lightyear references containing dashes", () => {
-    expect(parseDocNumber("LY:OR-EVN9C76R7A")).toEqual({ ns: "LY", id: "OR-EVN9C76R7A" });
+    expect(parseDocNumber("LY:OR-EL2VV9G3LK")).toEqual({ ns: "LY", id: "OR-EL2VV9G3LK" });
   });
 
   it("keeps everything after the first colon as the id", () => {

@@ -214,7 +214,7 @@ describe("description codec: parts", () => {
   });
 
   it("treats Lightyear and FX document-number keys in a description as narrative", () => {
-    for (const description of ["LY:OR-EVN9C76R7A", "FX:123", "LY:MONTH:ABC:2026-01", "LY-FX:ABC:USD:2026-01-31"]) {
+    for (const description of ["LY:OR-EL2VV9G3LK", "FX:123", "LY:MONTH:ABC:2026-01", "LY-FX:ABC:USD:2026-01-31"]) {
       expect(parseDescription(description)).toEqual({ narrative: description });
     }
   });

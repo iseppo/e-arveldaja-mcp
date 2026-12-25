@@ -111,9 +111,9 @@ const CAMT = "[e-arveldaja-mcp:camt";
 
 /** Malformed, adversarial and boundary shapes. */
 export const ADVERSARIAL_DESCRIPTIONS: readonly string[] = [
-  "", " ", "\n", "plain text", "LY:OR-EVN9C76R7A", "FX:123", "LY:MONTH:ABC123:2026-01", "LY-FX:ABC:USD:2026-01-31",
+  "", " ", "\n", "plain text", "LY:OR-EL2VV9G3LK", "FX:123", "LY:MONTH:ABC123:2026-01", "LY-FX:ABC:USD:2026-01-31",
   "BANK:STMT-1", "DIV-2026-01-31-5", "PKM-2026-01", "YEC-RESULT-2025",
-  `LY:OR-EVN9C76R7A [source_direction=OUT]`, `FX:123\n${CAMT} br=AB dir=DBIT sig=${SIG}]`,
+  `LY:OR-EL2VV9G3LK [source_direction=OUT]`, `FX:123\n${CAMT} br=AB dir=DBIT sig=${SIG}]`,
   // Marker-shaped narrative, truncated and doubled markers, unknown keys.
   `Arve [source_direction=IN] makstud`, `Arve\n${CAMT} br=AB dir=DBIT sig=${SIG}] lõpp`,
   `${CAMT} br=AB dir=CRDT`, `x\n${CAMT}`, `x\n${CAMT}]`, `x\n${CAMT} ]`, `x\n${CAMT}  ]`, `x\n${CAMT}\t]`,

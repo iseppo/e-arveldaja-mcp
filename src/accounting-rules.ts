@@ -1858,7 +1858,7 @@ export interface SaveLightyearBookingFrequencyResult {
  */
 export function saveLightyearBookingFrequency(input: LightyearBookingFrequencyEntry): SaveLightyearBookingFrequencyResult {
   const account = input.lightyear_account.trim().toUpperCase();
-  if (!LIGHTYEAR_ACCOUNT_CODE.test(account)) throw new Error("lightyear_account must be the short Lightyear account code (e.g. CHZELUU).");
+  if (!LIGHTYEAR_ACCOUNT_CODE.test(account)) throw new Error("lightyear_account must be the short Lightyear account code (e.g. EXAMPLE).");
   if (!MONTH_START.test(input.effective_from)) throw new Error("effective_from must be the first day of a month (YYYY-MM-01).");
   if (!LIGHTYEAR_BOOKING_FREQUENCIES.includes(input.frequency)) throw new Error("frequency must be per_trade or monthly.");
   const storage = resolveStorage();
