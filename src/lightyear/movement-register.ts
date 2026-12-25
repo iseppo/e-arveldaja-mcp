@@ -86,7 +86,7 @@ export function startsTooLate(from: string, needed: Awaited<ReturnType<typeof re
 
 /** Movements of a reading that nothing books, up to the last day that is complete. */
 export const openMovements = (reading: readonly AccountStatementRow[], through: string, outcomes: RowOutcomes): Movement[] => movements(reading)
-  .filter(row => row.kind !== "none" && row.part_of === undefined && !(row.date > through) && !["booked", "none"].includes(outcomes.of(row.reference).state));
+  .filter(row => row.kind !== "none" && !row.is_cash_fund && row.part_of === undefined && !(row.date > through) && !["booked", "none"].includes(outcomes.of(row.reference).state));
 
 /** Saves what a reading has shown. `through`: its last complete day. */
 export function recordMovements(scope: Scope, reading: readonly AccountStatementRow[], span: { from: string; to: string }, through: string): void {
@@ -95,7 +95,7 @@ export function recordMovements(scope: Scope, reading: readonly AccountStatement
   const references = new Map(reading.map(row => [row.reference, row.broker_reference])), months = new Map<string, Record<string, string>>();
   for (let day = `${span.from.slice(0, 7)}-01`; day <= span.to; day = addUtcDays(day, 32).slice(0, 8) + "01") months.set(day.slice(0, 7), {});
   for (const row of movements(reading)) {
-    if (row.kind === "none" || row.part_of !== undefined) continue;
+    if (row.kind === "none" || row.is_cash_fund || row.part_of !== undefined) continue;
     const date = isStrictDate(row.date) ? row.date : span.from, reference = references.get(row.reference), month = months.get(date.slice(0, 7));
     if (month && date >= span.from && date <= span.to) month[row.reference] = reference === undefined ? date : `${date} ${reference}`;
   }

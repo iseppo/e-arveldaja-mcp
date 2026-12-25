@@ -237,6 +237,48 @@ describe("the review of the redesign", () => {
     const after = await book(rows, { ...MARCH, source, from: "2026-04-16", through: "2026-05-31", readFrom: "2026-04-16" }, ["trades"], first);
     expect(named(after, rows[0]!) || live(after).some(journal => lines(journal)[1120] === 8), after.text).toBe(true);
   });
+  it.each(SOURCES)("1: a start line cannot hide movements that have not settled (%s)", async source => {
+    const rows = rowsOf([eurbuy("2026-03-31T09:00:00Z", 15100, 2)]), begin = { ...start("fifo", null), unseen: 0 };
+    now("2026-04-01");
+    const early = await open(rows, { ...MARCH, source }, begin, "2026-03-31");
+    expect(early.text).toContain("2026-04-08");
+    expect(early.env!.store.read()).toEqual([]);
+    now("2026-04-08");
+    expect((await open(rows, { ...MARCH, source }, begin, "2026-03-31")).text).toContain(keyOf(rows[0]!));
+  });
+  it.each(SOURCES)("6: a start line does not cut a monthly entry, and a purchase that turns up later is named (%s)", async source => {
+    const rows = rowsOf([eurbuy("2026-03-05T09:00:00Z", 10000), eurbuy("2026-03-20T09:00:00Z", 12000), eurbuy("2026-03-25T09:00:00Z", 13000)]), known = rows.slice(0, 2);
+    const month: Part = { ...MARCH, source, monthly: true, withoutLots: false, ...(source === "mcp" ? { month: "2026-03" } : {}) };
+    const first = await book(known, month, ["trades"], start("fifo", 0));
+    expect(made(first), first.text).toHaveLength(1);
+    // The rules folder is new: only the journal is left.
+    const lost = { ...start("fifo", null, live(first)), unseen: 0 }, cut = await open(known, { ...MARCH, source }, lost, "2026-03-15");
+    expect(cut.text).toContain("usd_pool_opening_day");
+    expect(cut.env!.store.read()).toEqual([]);
+    const late = await book(rows, { ...MARCH, source }, ["trades"], first);
+    expect(late.text).toContain(keyOf(rows[2]!));
+    expect(whole(late, 1550) === 220 || whole(late, 1550) === 350, late.text).toBe(true);
+    expect(late.text).toContain('"duplicates_skipped":2');
+  });
+  it.each(SOURCES)("7: a month is booked from a reading that starts before it (%s)", async source => {
+    const rows = rowsOf([eurbuy("2026-03-31T09:00:00Z", 15100), eurbuy("2026-04-10T09:00:00Z", 17100)]), first = await book(rows, { ...MARCH, source }, ["trades"], start("fifo", 0));
+    expect(made(first), first.text).toHaveLength(1);
+    const april: Part = { ...APRIL, source, ...(source === "mcp" ? { month: "2026-04", readFrom: "2026-03-17", withoutLots: false } : { from: "2026-03-17" }) };
+    const sign = { complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: "OPEN-2026-04-01" };
+    const after = await book(rows, { ...april, more: { monthly_mixed: { ...sign, month: "2026-04" } } }, ["trades"], first);
+    expect(made(after).map(journal => lines(journal)[1120]), after.text).toEqual([-151, -171]);
+    expect(made(after)[1]!.document_number).toMatch(/^LY:MONTH:TESTACCT1:2026-04 1 [0-9a-f]{12}$/);
+  });
+  it("10: the conversion and its fee in an entry of version 0.64 are not offered for booking", async () => {
+    const rows = rowsOf([{ ...into("2026-03-10T09:00:00Z") }, buy("2026-03-10T09:00:01Z"), { at: "2026-03-11T09:00:00Z", kind: "fund", usd: 5000 }]);
+    const old = hand("2026-03-10", { 1550: 79.2, 8335: 1.08, 1120: -80.28 }, { document_number: `LY:${rows[1]!.ref}`, title: "Lightyear Buy: 1.000000 MSFT [efs_fair_value]" });
+    const begin = { ...start("fifo", null, [old]), unseen: 0 }, asked = await open(rows, MARCH, begin, "2026-03-31");
+    expect(asked.text).toContain('"not_booked_count":1');
+    expect(asked.text).toContain("Do not book a conversion or its fee separately");
+    expect(asked.text).not.toContain(keyOf(rows[2]!));
+    const after = await book([...rows, ...rowsOf([eurbuy("2026-04-10T09:00:00Z", 15100)], 5)], APRIL, BOTH, asked);
+    expect(made(after).map(journal => lines(journal)[1120]), after.text).toEqual([-151]);
+  });
   it.each(SOURCES)("8: two entries can hold one purchase (%s)", async source => {
     const rows = rowsOf([buy("2026-03-10T09:00:00Z")]), entries = [hand("2026-03-10", { 1550: 79.2, 1120: -79.2 }), hand("2026-03-10", { 8335: 0.8, 1120: -0.8 }, { id: 8961, document_number: "KD-8" })];
     const begin = { ...start("fifo", 10000, entries), pool: [poolOpening(10000, 8000, "1.25", "2026-02-28")] };
@@ -359,4 +401,26 @@ it.each(SOURCES.flatMap(source => ["LY:OR-OLD1", "LY:MONTH:TESTACCT1:2026-03", "
   const after = await book(rowsOf([eurbuy("2026-04-02T09:00:00Z", 15100)]), { ...APRIL, source }, ["trades"], { ...begin, usd: 0, pool: [{ ...poolOpening(0, 0, "1.25", "2026-03-31"), start_line: true } as UsdPoolRecord] });
   expect(made(after), after.text).toHaveLength(document_number === "KD-7" ? 0 : 1);
   expect(after.text.includes("lightyear_own_entry")).toBe(document_number === "KD-7");
+});
+
+it.each(SOURCES)("the EUR cash fund, which is not booked, neither stays open nor is offered at the start line (%s)", async source => {
+  const sweep = (at: string, side: "Buy" | "Sell", id: number): Row => ({ ...rowsOf([eurbuy(at, 5000)], id)[0]!, twin: twinOrder(at, side, "BRICEKSP", 50, 1) });
+  const rows = [sweep("2026-03-05T09:00:00Z", "Buy", 11), sweep("2026-03-06T09:00:00Z", "Sell", 12), ...rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-04-10T09:00:00Z", 17100)])];
+  const first = await book(rows, { ...MARCH, source }, BOTH, start("fifo", 0));
+  expect(made(first), first.text).toHaveLength(1);
+  expect(first.text).not.toContain("BRICEKSP-50");
+  const after = await book(rows, { ...APRIL, source, readFrom: "2026-04-01" }, BOTH, first);
+  expect(made(after), after.text).toHaveLength(2);
+  expect(after.log).not.toContain("It has to start on");
+  const asked = await open(rows, { ...MARCH, source }, { ...start("fifo", null), unseen: 0 }, "2026-03-31");
+  expect(asked.text).toContain('"not_booked_count":1');
+});
+
+it("a trade history that is full stops the booking before an entry is created", async () => {
+  const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100)]), upsert = vi.spyOn(tradeHistory, "upsertIf").mockImplementation(() => { throw new Error("lightyear-trade-history.json would exceed the maximum size; not written."); });
+  try {
+    const after = await book(rows, MARCH, ["trades"], start("fifo", 0));
+    expect(upsert).toHaveBeenCalled();
+    expect(made(after), after.text).toEqual([]);
+  } finally { upsert.mockRestore(); }
 });

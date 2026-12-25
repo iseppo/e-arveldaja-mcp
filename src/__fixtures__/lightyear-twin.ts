@@ -23,7 +23,7 @@ export function twinOrder(time: string, side: "Buy" | "Sell", security: TwinSecu
   const { currency, isin } = SECURITIES[security], net = quantity * price, cash = side === "Buy" ? net + fee : net - fee;
   return {
     rows: [[csvTime(time), `OR-${time.replace(/\D/g, "")}`, security, isin, side, String(quantity), currency, String(price), printed(side === "Buy" ? cash : net), "0", printed(fee), printed(side === "Buy" ? net : cash), "0"]],
-    item: { type: security === "ICSUSSDP" ? side === "Buy" ? "SAVINGS_DEPOSIT" : "SAVINGS_WITHDRAWAL" : "ORDER", state: "COMPLETE", time, bookedTime, instrumentId: security,
+    item: { type: SECURITIES[security].type === "FUND" ? side === "Buy" ? "SAVINGS_DEPOSIT" : "SAVINGS_WITHDRAWAL" : "ORDER", state: "COMPLETE", time, bookedTime, instrumentId: security,
       amount: money(side === "Buy" ? -cash : cash, currency),
       details: { side: side.toUpperCase(), filledQuantity: quantity, fillTime: time, averagePrice: { amount: price, currency }, valueExcludingFees: money(net, currency),
         totalCostOrProceeds: money(cash, currency), fees: fee ? { EXECUTION_FEE: money(fee, currency) } : {}, conversions: [] } },

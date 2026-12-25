@@ -3308,7 +3308,9 @@ export function registerLightyearTools(
           if (held === null) return review("usd_pool_opening_day", `This reading does not start with the account, so it does not show the USD held. Repeat this with expected_usd_holding: the USD cash and USD savings that Lightyear shows at the end of ${as_of} (0 when there is none).`);
           if (held === 0 && carryingCents) return { error: invalid("Without USD there is no EUR value: omit carrying_eur.") } as const;
           const outcomes = await booksFor({ account: key.lightyear_account, reading: rows, ...(previous ? { since: previous.as_of } : {}) }, target, journals).outcomes();
-          const unknown = unknownUpTo(as_of, previous?.as_of, rows, outcomes), recorded = recordedAt(records, scope, as_of);
+          const unbooked = unknownUpTo(as_of, previous?.as_of, rows, outcomes).filter(row => !((row.type === "Buy" || row.type === "Sell") && KNOWN_CASH_EQUIVALENT_TICKERS.has(row.ticker)));
+          // Conversions last: an earlier version put most of them into the entry of their trade.
+          const unknown = [...unbooked.filter(row => row.type !== "Conversion"), ...unbooked.filter(row => row.type === "Conversion")], recorded = recordedAt(records, scope, as_of);
           // The books keep the EUR value of USD that nothing unknown has touched.
           const isKept = recorded?.usd_cents === held && !unknown.some(row => row.type === "Conversion" || normalizedCurrency(row.ccy) === "USD");
           const value = held === 0 ? 0 : carryingCents ?? (isKept ? recorded.eur_cents : null);
@@ -3552,7 +3554,7 @@ export function registerLightyearTools(
           ...(evaluation.kind === "opening" ? { not_booked: evaluation.unknown.slice(0, 200).map(rowName), not_booked_count: evaluation.unknown.length } : {}),
           note: evaluation.kind === "opening" ? [
             `This is the start of the bookings: these tools will never book a movement dated up to ${as_of}. Show the owner the USD held (usd_amount), its EUR value (target_eur) and not_booked, and ask for confirmation.`,
-            evaluation.unknown.length ? `not_booked: no entry known to these tools books ${evaluation.unknown.length} movement(s) up to that day. If the books do not hold them either, book them by hand.` : "Every movement up to that day that this reading shows is booked.",
+            evaluation.unknown.length ? `not_booked: no entry known to these tools books ${evaluation.unknown.length} movement(s) up to that day${evaluation.unknown.length > 200 ? " (the first 200 are shown)" : ""}. If the books do not hold a trade or income either, book it by hand.${evaluation.unknown.some(row => row.type === "Conversion") ? " Versions up to 0.64 put a conversion and its fee into the entry of their trade. Do not book a conversion or its fee separately." : ""}` : "Every movement up to that day that this reading shows is booked.",
             result.unread ? `But not all of the reading could be used: ${result.unread}` : evaluation.compared_from && !evaluation.replay ? `Movements before ${evaluation.compared_from} were not compared.` : "",
             evaluation.checkpoint.usd_cents === 0 ? "" : `target_eur is ${evaluation.checkpoint.basis === "carried" ? "what the earlier records hold for this USD" : evaluation.checkpoint.basis === "owner" ? "the owner's value" : "the ECB value of that day"}. books_carrying_value is what the broker account holds beyond Lightyear's EUR. If the owner wants another value, pass carrying_eur.`,
             evaluation.supersedes === null ? "" : `It replaces the start of ${evaluation.supersedes}.`,

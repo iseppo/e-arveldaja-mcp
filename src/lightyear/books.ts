@@ -259,7 +259,7 @@ export function movements(reading: readonly AccountStatementRow[]): Movement[] {
   const cents = (amount: number | null) => amount === null ? undefined : Math.round(amount * 100);
   const isUsd = (currency: string) => normalizedCurrency(currency) === "USD";
   const known = [
-    ...extraction.trades.map((trade): Movement => ({ reference: trade.reference, date: trade.date, kind: trade.cash_equivalent && isUsd(trade.ccy) ? "none" : "trade",
+    ...extraction.trades.map((trade): Movement => ({ reference: trade.reference, date: trade.date, kind: trade.cash_equivalent && isUsd(trade.ccy) ? "none" : "trade", ...(trade.cash_equivalent ? { is_cash_fund: true as const } : {}),
       title: `${trade.type} ${trade.quantity} ${trade.ticker}`, eur: cents(tradeCashEur(trade)), ...(trade.pool ? { usd: trade.type === "Buy" ? -trade.pool.pool_usd_cents : trade.pool.pool_usd_cents } : {}) })),
     ...income.map((row): Movement => ({ reference: row.reference, date: row.date, kind: "income", title: distributionTitle(row), eur: cents(row.net_eur), ...(isUsd(row.currency) ? { usd: cents(rows[row.row_index]!.net_amount) } : {}) })),
     ...extractPoolConversions(rows).map(({ reference, date, usd_cents, eur_cents, review_reason }): Movement => ({ reference, date, ...(review_reason ? { kind: "other" } : { kind: "conversion", usd: usd_cents, eur: eur_cents }) })),

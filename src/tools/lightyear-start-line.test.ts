@@ -45,7 +45,7 @@ describe("the start line of a Lightyear account", () => {
   it("lists what no entry known to the tools books, and saves nothing before the owner approves", async () => {
     const books = start("fifo", null), env = tool("revaluation", books), args = { ...input(MARCH, USD), mode: "opening", as_of: "2026-03-31", expected_usd_holding: 60 };
     const { payload } = await env.run({ ...args, dry_run: true });
-    expect(payload).toMatchObject({ status: "would_store_opening", usd_amount: 60, not_booked_count: 2, not_booked: [expect.stringContaining("Conversion"), expect.stringContaining("Buy")] });
+    expect(payload).toMatchObject({ status: "would_store_opening", usd_amount: 60, not_booked_count: 2, not_booked: [expect.stringContaining("Buy"), expect.stringContaining("Conversion")] });
     expect(env.store.read()).toEqual([]);
     expect((await env.run({ ...args, dry_run: false, plan_handle: payload.plan_handle })).payload).toMatchObject({ status: "opening_stored" });
     expect(env.store.read()).toEqual([expect.objectContaining({ start_line: true, as_of: "2026-03-31", usd_cents: 6000 })]);
