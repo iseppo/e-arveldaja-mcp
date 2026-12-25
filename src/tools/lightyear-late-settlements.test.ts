@@ -94,8 +94,8 @@ const sign = (reconciliation_id: string) => ({ complete_statement_confirmed: tru
 const late = (fill: string, booked: string, value = 100) => ({ ...order(fill, "BUY", value, 1), bookedTime: booked });
 const monthArgs = (month: string, as_of: string, lots: unknown[] = []) => ({ reporting_method: "efs_micro_abridged_cost",
   monthly_mixed: { ...sign(`${month}-OPEN`), month }, cost_basis: { ...sign(`${month}-OPEN`), method: "fifo", as_of, lots } });
-const mcpMonth = (items: Array<{ bookedTime: string }>, month: string, as_of: string, lots: unknown[] = []) =>
-  ({ mcp_activity: activity(items, { month }), ...monthArgs(month, as_of, lots) });
+const mcpMonth = (items: Array<{ bookedTime: string }>, month: string, as_of: string, lots: unknown[] = [], read_from = month + "-01") =>
+  ({ mcp_activity: activity(items, { month, read_from }), ...monthArgs(month, as_of, lots) });
 const fifo = (id: string, as_of: string, lots: unknown[] = []) => ({ reporting_method: "efs_fair_value", cost_basis: { ...sign(id), method: "fifo", as_of, lots } });
 
 describe("a fill that settled after its month was read", () => {
@@ -107,7 +107,7 @@ describe("a fill that settled after its month was read", () => {
     expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
     tool.ledger.get(9001)!.registered = true;
     const february = await tool.run(mcpMonth([lateJan, order("2026-02-10T10:00:00Z", "BUY", 100, 1)], "2026-02", "2026-01-31",
-      january.exec.payload.cost_basis!.closing_lots));
+      january.exec.payload.cost_basis!.closing_lots, "2026-01-31"));
     expect((february.payload as Payload).category, JSON.stringify(february.payload)).toBe("lightyear_booking_frequency_mismatch");
     expect(String((february.payload as Payload).error)).toContain("filled 2026-01-31 (UTC)");
     expect(String((february.payload as Payload).error)).toContain("read before this fill settled");
@@ -120,14 +120,14 @@ describe("a fill that settled after its month was read", () => {
     expect(january.exec.payload.created, JSON.stringify(january.dry.payload)).toBe(1);
     const lateJan = late("2026-01-31T20:00:00Z", "2026-02-01T08:00:00Z", 50);
     const items = [lateJan, order("2026-02-10T10:00:00Z", "BUY", 100, 1)];
-    const refused = await tool.run({ mcp_activity: activity(items, { month: "2026-02" }) });
+    const refused = await tool.run({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-31" }) });
     expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_booking_frequency_mismatch");
     expect(String((refused.payload as Payload).error)).toContain("filled 2026-01-31 (UTC)");
     expect(tool.created).toHaveLength(1);
     // A window that includes its fill day books it; then February's month form books the rest.
     const window = await tool.book({ mcp_activity: activity([lateJan], { from: "2026-01-31", through: "2026-01-31" }) });
     expect(window.exec.payload.created, JSON.stringify(window.dry.payload)).toBe(1);
-    const february = await tool.book({ mcp_activity: activity(items, { month: "2026-02" }) });
+    const february = await tool.book({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-31" }) });
     expect(february.exec.payload.created, JSON.stringify(february.dry.payload)).toBe(1);
     expect(tool.created).toHaveLength(3);
   });
@@ -247,29 +247,29 @@ describe("income from Lightyear MCP across a month boundary", () => {
     const tool = distributions();
     const lateIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5), bookedTime: "2026-02-01T08:00:00Z" };
     const items = [lateIncome, dividend("2026-02-10T08:00:00Z", 4, 0)];
-    expect(parseActivity(activity(items, { month: "2026-02" }))?.earlyIncome).toEqual([expect.objectContaining({ type: "DIVIDEND", date: "2026-01-31" })]);
-    const refused = await tool.run({ mcp_activity: activity(items, { month: "2026-02" }) });
+    expect(parseActivity(activity(items, { month: "2026-02", read_from: "2026-01-31" }))?.earlyIncome).toEqual([expect.objectContaining({ type: "DIVIDEND", date: "2026-01-31" })]);
+    const refused = await tool.run({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-31" }) });
     expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_activity_review");
     expect(String((refused.payload as Payload).error)).toContain("dated 2026-01-31 (UTC)");
     expect(tool.created).toHaveLength(0);
     const window = await tool.book({ mcp_activity: activity(items, { from: "2026-01-31", through: "2026-02-28" }) });
     expect(window.exec.payload.new_entries, JSON.stringify(window.dry.payload)).toBe(2);
     // Booked by its MCP reference: the month form no longer refuses it.
-    const again = await tool.run({ mcp_activity: activity(items, { month: "2026-02" }) });
+    const again = await tool.run({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-31" }) });
     expect((again.payload as Payload).category, JSON.stringify(again.payload)).not.toBe("lightyear_activity_review");
     expect(again.payload.duplicates_skipped).toBe(1);
   });
 
   it("MINOR-6: month form refuses early USD income too, but only lists early EUR income of a day that the CSV booked", async () => {
     const usdIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5, "USD"), bookedTime: "2026-02-01T08:00:00Z" };
-    const usd = await distributions().run({ mcp_activity: activity([usdIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02" }) });
-    expect(parseActivity(activity([usdIncome], { month: "2026-02" }))?.earlyIncome).toEqual([expect.objectContaining({ type: "DIVIDEND", ccy: "USD" })]);
+    const usd = await distributions().run({ mcp_activity: activity([usdIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02", read_from: "2026-01-31" }) });
+    expect(parseActivity(activity([usdIncome], { month: "2026-02", read_from: "2026-01-31" }))?.earlyIncome).toEqual([expect.objectContaining({ type: "DIVIDEND", ccy: "USD" })]);
     expect((usd.payload as Payload).category, JSON.stringify(usd.payload)).toBe("lightyear_activity_review");
 
     const eurIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5), bookedTime: "2026-02-01T08:00:00Z" };
     const csvIncome: Journal = { id: 91, document_number: "LY:IN-CSVFEB1", effective_date: "2026-02-01", title: "Lightyear Dividend", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1120, type: "D", amount: 8.5 }, { accounts_id: 8610, type: "D", amount: 1.5 }, { accounts_id: 8330, type: "C", amount: 10 }] };
-    const switched = await distributions([csvIncome]).run({ mcp_activity: activity([eurIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02" }) });
+    const switched = await distributions([csvIncome]).run({ mcp_activity: activity([eurIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02", read_from: "2026-01-31" }) });
     expect((switched.payload as Payload).category, JSON.stringify(switched.payload)).not.toBe("lightyear_activity_review");
     expect(switched.payload.new_entries).toBe(1);
     expect(JSON.stringify(switched.payload.warnings)).toMatch(/dated 2026-01-31.*belongs to the Account Statement CSV: journal\(s\) 91 /);

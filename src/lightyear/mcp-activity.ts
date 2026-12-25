@@ -30,7 +30,7 @@ const fullActivitySchema = z.object({
   month: z.string().regex(/^\d{4}-\d{2}$/).optional().describe("Closed calendar month (YYYY-MM). Omit with from/through."),
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Per-trade or income window start (UTC day, inclusive). Use with through instead of month."),
   through: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Window end (UTC day, inclusive), at most yesterday UTC. booked_through must then be today UTC."),
-  read_from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("listActivity from day when the pages start before the month or window. With USD start 10 days earlier, for the whole history " + HISTORY_FROM + "."),
+  read_from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("listActivity from day: 14 days before the month or window, for the whole history " + HISTORY_FROM + "."),
   booked_through: z.string().describe("Inclusive listActivity to day, UTC. Include later settlements."),
   pages: z.array(z.object({ page: z.number().int().nonnegative(), response: z.unknown() }).strict()).min(1).max(MAX_PAGES)
     .describe("All unfiltered listActivity pages, size 50, zero-based. response is the original object with instruments, items, hasMore."),

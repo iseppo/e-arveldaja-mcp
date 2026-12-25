@@ -287,7 +287,7 @@ describe("B6 and B7: monthly entries", () => {
     const april = twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 50);
     const missing = twinOrder("2026-03-31T17:00:00Z", "Buy", "SAP", 3, 100, 1, "2026-04-02T07:00:01Z");
     const lots = march.dry.payload.cost_basis!.closing_lots;
-    const next = (twins: readonly Twin[]) => ({ ...month(input("mcp", twins, "2026-04-01", "2026-04-30"), "2026-04"), source_switch_boundary_confirmed: true, reporting_method: "efs_micro_abridged_cost",
+    const next = (twins: readonly Twin[]) => ({ ...month(input("mcp", twins, "2026-04-01", "2026-04-30", "2026-03-31"), "2026-04"), source_switch_boundary_confirmed: true, reporting_method: "efs_micro_abridged_cost",
       monthly_mixed: { ...sign, month: "2026-04" }, cost_basis: { ...sign, method: "fifo", as_of: "2026-03-31", lots } });
     const refused = await tool<Payload>("trades", trades).run(next([late, missing, april]));
     expect(refused.payload.category, JSON.stringify(refused.payload)).toBe("lightyear_booking_frequency_mismatch");

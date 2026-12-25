@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 219046,
+    "toolsListBytes": 218826,
     "descriptionsBytes": 31953,
-    "inputSchemasBytes": 155016,
+    "inputSchemasBytes": 154796,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 15143
+      "bytes": 15099
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 13107,
@@ -5715,7 +5715,7 @@
                 "type": "array"
               },
               "read_from": {
-                "description": "listActivity from day when the pages start before the month or window. With USD start 10 days earlier, for the whole history 2020-01-01.",
+                "description": "listActivity from day: 14 days before the month or window, for the whole history 2020-01-01.",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
               },
@@ -6211,7 +6211,7 @@
                 "type": "array"
               },
               "read_from": {
-                "description": "listActivity from day when the pages start before the month or window. With USD start 10 days earlier, for the whole history 2020-01-01.",
+                "description": "listActivity from day: 14 days before the month or window, for the whole history 2020-01-01.",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
               },
@@ -6504,7 +6504,7 @@
                 "type": "array"
               },
               "read_from": {
-                "description": "listActivity from day when the pages start before the month or window. With USD start 10 days earlier, for the whole history 2020-01-01.",
+                "description": "listActivity from day: 14 days before the month or window, for the whole history 2020-01-01.",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
               },
@@ -6695,7 +6695,7 @@
                 "type": "array"
               },
               "read_from": {
-                "description": "listActivity from day when the pages start before the month or window. With USD start 10 days earlier, for the whole history 2020-01-01.",
+                "description": "listActivity from day: 14 days before the month or window, for the whole history 2020-01-01.",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
               },
@@ -6934,7 +6934,7 @@
                 "type": "array"
               },
               "read_from": {
-                "description": "listActivity from day when the pages start before the month or window. With USD start 10 days earlier, for the whole history 2020-01-01.",
+                "description": "listActivity from day: 14 days before the month or window, for the whole history 2020-01-01.",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
               },

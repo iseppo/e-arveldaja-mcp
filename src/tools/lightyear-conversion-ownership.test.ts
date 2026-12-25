@@ -375,6 +375,23 @@ describe("round 5, BLOCKER 2: a late settlement counts as booked only by a journ
     expect(text(dry.payload, exec.payload)).toMatch(/2026-03-30 Buy .*SAP.*2026-03-30 belongs to the Account Statement CSV/);
   });
 
+  it.each(["trades", "distributions"] as const)("round 6: asks for a reading that covers the whole day of a late settlement (%s)", async name => {
+    const [first, second] = name === "trades" ? [buy("09:00:00", 100), buy("14:00:00", 100, late)]
+      : [twinIncome("2026-03-30T09:00:00Z", "Interest", "EUR", 3), twinIncome("2026-03-30T14:00:00Z", "Interest", "EUR", 3, 0, late)];
+    const sale = twinOrder("2026-04-10T10:00:00Z", "Sell", "SAP", 1, 107), more = name === "trades" ? lots : {};
+    const march = tool(name); await march.book(args(name, "csv", [first], false));
+    // Read from 1 April, the pages hold only what settled from then on.
+    const from = (day: string, twins: readonly Twin[]) => { const given = april(name, twins, more); return { ...given, mcp_activity: { ...given.mcp_activity, read_from: day } }; };
+    for (const period of [{}, { month: "2026-04", from: undefined, through: undefined }]) {
+      const env = tool(name, march), given = from("2026-04-01", [second, sale]), { dry, exec } = await env.book({ ...given, mcp_activity: { ...given.mcp_activity, ...period } });
+      expect(env.created, text(dry.payload)).toHaveLength(0);
+      expect(text(dry.payload, exec.payload)).toMatch(/listActivity with from 2026-03-30.*read_from 2026-03-30/);
+    }
+    const again = tool(name, march), { dry, exec } = await again.book(from("2026-03-30", [first, second, sale]));
+    expect(again.created, text(dry.payload)).toHaveLength(0);
+    expect(text(dry.payload, exec.payload)).toMatch(/2026-03-30 belongs to the Account Statement CSV/);
+  });
+
   it("the purchase that the journal does hold does not stop the next month", async () => {
     const first = buy("09:00:00", 100, late), sale = twinOrder("2026-04-10T10:00:00Z", "Sell", "SAP", 1, 107);
     const march = tool("trades"); await march.book(csv([first]));

@@ -251,7 +251,7 @@ describe("what is not known yet, or lies before the period", () => {
   it("points to an earlier start for a USD movement dated before the period and settled in it, until it is booked", async () => {
     const buy = twinOrder("2026-03-31T19:00:00Z", "Buy", "AMD", 2, 100, 1, "2026-04-01T06:00:00Z");
     const later = twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 50);
-    const april = input("mcp", [buy, later], "2026-04-01", "2026-04-30");
+    const april = input("mcp", [buy, later], "2026-04-01", "2026-04-30", "2026-03-31");
     const refused = await tool<LightyearTradesPayload>("trades").run(april);
     expect((refused.payload as unknown as Payload).category).toBe("lightyear_activity_review");
     expect(String((refused.payload as unknown as Payload).error)).toContain("starts on or before 2026-03-31");
