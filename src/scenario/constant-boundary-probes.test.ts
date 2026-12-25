@@ -53,12 +53,18 @@ const tradeDecision = (module: TradeExtraction, statement: string[][], options: 
     conversion_ref: trade.conversion_ref ?? null,
     pool: trade.pool ? { kind: trade.pool.kind, conversion_ref: trade.pool.conversion_ref } : null,
     review: trade.fx_review_reason?.code ?? null,
-  }));
+  })).sort((a, b) => a.reference.localeCompare(b.reference));
 
 // --------------------------------------------- statement trade↔conversion pairing
 // Two $50 buys at 10:00:00 and 10:05:00 and one €45 → $50 conversion `offset`
 // seconds from the first buy (Astra's example): a multi-candidate group.
-const pairingStatement = (offset: number) => [
+// Money moves in order: a conversion after the trade (positive offset) can only belong to a sale, so there both are sales, the second at 09:55:00.
+const mirrored = (row: string[]) => row.map((value, index) => index === 4 && value === "Buy" ? "Sell" : [8, 11].includes(index) && row[4] === "Conversion" ? (value.startsWith("-") ? value.slice(1) : `-${value}`) : value);
+const pairingStatement = (offset: number) => offset > 0 ? [
+  ...conversion("CN-SYNPAIR1", clock(TEN + offset), "45.00", "50.00", "1.111111", "0.9"),
+  usdBuy("OR-SYNPAIR01", clock(TEN), "0.25", "200", "50.00"),
+  usdBuy("OR-SYNPAIR02", clock(TEN - 300), "0.25", "200", "50.00"),
+].map(mirrored) : [
   ...conversion("CN-SYNPAIR1", clock(TEN + offset), "45.00", "50.00", "1.111111", "0.9"),
   usdBuy("OR-SYNPAIR01", clock(TEN), "0.25", "200", "50.00"),
   usdBuy("OR-SYNPAIR02", clock(TEN + 300), "0.25", "200", "50.00"),
@@ -149,7 +155,7 @@ const tradeProbes = (name: string, statement: (offset: number) => string[][], gr
 describe("S8 constant boundaries (Astra EV #7)", () => {
   it("lightyear_statement_pairing: a same-amount group pairs only through edges within ±60 s", async () => {
     const reach = await assertConstantBoundary("lightyear_statement_pairing",
-      tradeProbes("two $50 buys, one $50 conversion", pairingStatement, "multi", { [-61]: AMBIGUOUS, [-60]: PAIRED, 60: PAIRED, 61: AMBIGUOUS }));
+      tradeProbes("two $50 trades, one $50 conversion", pairingStatement, "multi", { [-61]: AMBIGUOUS, [-60]: PAIRED, 60: PAIRED, 61: AMBIGUOUS }));
     expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative multi", "positive multi"]);
   });
 
