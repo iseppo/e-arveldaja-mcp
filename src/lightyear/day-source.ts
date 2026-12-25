@@ -21,6 +21,8 @@ export interface LightyearBooking {
   source: LightyearSource | "hand";
   from: string;
   to: string;
+  /** The Lightyear code it was booked under, when that is not the code of the scope: the same broker account, so perhaps the same movements. */
+  code?: string;
   /** Only its number says that it belongs to this account. Its postings must be read before it decides anything. */
   unverified?: true;
 }
@@ -55,33 +57,34 @@ export function lightyearBookings(journals: readonly Journal[], history: readonl
   const live = new Map(journals.flatMap(journal => !journal.is_deleted && typeof journal.id === "number" ? [[journal.id, journal] as const] : []));
   const bookings: LightyearBooking[] = [];
   const known = new Set<number>();
-  const ofAccount = (account: string | undefined) => !account || scope.lightyear_account === undefined || account.toUpperCase() === scope.lightyear_account;
-  const add = (id: number | null, reference: string, source: LightyearSource, from: string, to = from) => {
+  const otherCode = (account: string | undefined) => account && scope.lightyear_account !== undefined && account.toUpperCase() !== scope.lightyear_account ? { code: account.toUpperCase() } : {};
+  const add = (id: number | null, account: string | undefined, reference: string, source: LightyearSource, from: string, to = from) => {
     if (id !== null) known.add(id);
-    if (!NEUTRAL_REF.test(reference)) bookings.push({ id, reference, source, from, to });
+    if (!NEUTRAL_REF.test(reference)) bookings.push({ id, reference, source, from, to, ...otherCode(account) });
   };
   const source = (reference: string): LightyearSource => isMcpReference(reference) ? "mcp" : "csv";
   for (const row of history) {
     if (row.journal_id !== null && !live.has(row.journal_id)) continue;
-    if (!ofAccount(row.lightyear_account ?? row.mixed_summary?.lightyear_account ?? row.monthly_summary?.lightyear_account) || onBroker(row.postings, scope) === false) {
+    const account = row.lightyear_account ?? row.mixed_summary?.lightyear_account ?? row.monthly_summary?.lightyear_account;
+    if (onBroker(row.postings, scope) === false) {
       if (row.journal_id !== null) known.add(row.journal_id);
       continue;
     }
-    if (row.kind === "Mixed") add(row.journal_id, row.reference, row.mixed_summary?.source === "lightyear_mcp" ? "mcp" : "csv", `${row.date.slice(0, 7)}-01`, row.date);
-    else if (row.kind === "Monthly") add(row.journal_id, row.reference, "csv", `${row.date.slice(0, 7)}-01`, row.date);
-    else add(row.journal_id, row.reference, source(row.reference), row.date);
+    if (row.kind === "Mixed") add(row.journal_id, account, row.reference, row.mixed_summary?.source === "lightyear_mcp" ? "mcp" : "csv", `${row.date.slice(0, 7)}-01`, row.date);
+    else if (row.kind === "Monthly") add(row.journal_id, account, row.reference, "csv", `${row.date.slice(0, 7)}-01`, row.date);
+    else add(row.journal_id, account, row.reference, source(row.reference), row.date);
   }
   for (const record of records) {
     if (record.record !== "event" || (record.journal_id !== null && (known.has(record.journal_id) || !live.has(record.journal_id)))) continue;
     const key = record.pool_key;
-    if (!ofAccount(key.lightyear_account) || key.broker_account !== scope.broker_account || (scope.broker_dimension_id !== undefined && key.broker_dimension_id !== scope.broker_dimension_id)) {
+    if (key.broker_account !== scope.broker_account || (scope.broker_dimension_id !== undefined && key.broker_dimension_id !== scope.broker_dimension_id)) {
       if (record.journal_id !== null) known.add(record.journal_id);
       continue;
     }
     const day = record.effective_date ?? addUtcDays("1970-01-01", Math.floor(record.ts / 86_400)), month = day.slice(0, 7);
     // A member of a month whose claim cannot be read still shows the month's source.
-    if (record.mixed_title) add(record.journal_id, record.document_number.replace(/^LY:/, ""), source(record.ref), `${month}-01`, monthEnd(month));
-    else add(record.journal_id, record.ref, source(record.ref), day);
+    if (record.mixed_title) add(record.journal_id, key.lightyear_account, record.document_number.replace(/^LY:/, ""), source(record.ref), `${month}-01`, monthEnd(month));
+    else add(record.journal_id, key.lightyear_account, record.ref, source(record.ref), day);
   }
   for (const journal of live.values()) {
     if (known.has(journal.id!) || !journal.effective_date) continue;
@@ -91,8 +94,7 @@ export function lightyearBookings(journals: readonly Journal[], history: readonl
     const booking = { id: journal.id!, reference: reference || String(journal.id), ...(here ? {} : { unverified: true as const }) };
     const month = number.startsWith("LY:") ? MONTH_REF.exec(reference) : null;
     if (month) {
-      if (scope.lightyear_account !== undefined && month[1]!.toUpperCase() !== scope.lightyear_account) continue;
-      bookings.push({ ...booking, source: "csv", from: `${month[2]}-01`, to: monthEnd(month[2]!) });
+      bookings.push({ ...booking, ...otherCode(month[1]), source: "csv", from: `${month[2]}-01`, to: monthEnd(month[2]!) });
     } else if (number.startsWith("LY:") || LEGACY_REF.test(number)) {
       bookings.push({ ...booking, source: source(number), from: day, to: day });
     } else if (!OTHER_OPERATIONS.has(journal.operation_type ?? "")) {
@@ -103,8 +105,8 @@ export function lightyearBookings(journals: readonly Journal[], history: readonl
 }
 
 export interface DayDecision {
-  /** `open`: the source may book this day. `other`: the day belongs to the other source. `both`: both have booked on it. `hand`: a journal without a Lightyear reference is on it. */
-  state: "open" | "other" | "both" | "hand";
+  /** `open`: the source may book this day. `code`: bookings under another Lightyear code are on it or after it. `other`: the day belongs to the other source. `both`: both have booked on it. `hand`: a journal without a Lightyear reference is on it. */
+  state: "open" | "code" | "other" | "both" | "hand";
   /** The bookings that decided it. */
   by: LightyearBooking[];
 }
@@ -113,15 +115,20 @@ export interface DayDecision {
  * The one rule for two sources of the same movements: a day belongs to the source of the first live booking on or after it, and
  * without one either source may book it. A day with bookings of both belongs to neither, and so does a month that has a
  * monthly journal of one source and any booking of the other. A journal made by hand closes only its own day, and only for
- * MCP: the CSV compares its rows with such journals itself.
+ * MCP: the CSV compares its rows with such journals itself. Bookings on the same broker account under another Lightyear code
+ * close every day up to their last one, for both sources: they may be the same movements under a mistyped code.
  */
 export function dayDecision(day: string, current: LightyearSource, bookings: readonly LightyearBooking[]): DayDecision {
-  const later = bookings.filter(booking => booking.source !== "hand" && booking.to >= day);
+  const later = bookings.filter(booking => booking.source !== "hand" && booking.to >= day), coded = later.filter(booking => booking.code !== undefined);
+  if (coded.length) {
+    const on = coded.filter(booking => booking.from <= day), first = coded.reduce((min, booking) => booking.from < min ? booking.from : min, coded[0]!.from);
+    return { state: "code", by: on.length ? on : coded.filter(booking => booking.from === first) };
+  }
   let owner: LightyearBooking[] = [];
   if (later.some(booking => booking.source !== current)) {
     const on = later.filter(booking => booking.from <= day);
     const months = on.filter(booking => booking.from !== booking.to);
-    const beside = bookings.filter(booking => booking.source !== "hand" && months.some(month => month.source !== booking.source && booking.to >= month.from && booking.from <= month.to));
+    const beside = bookings.filter(booking => booking.source !== "hand" && booking.code === undefined && months.some(month => month.source !== booking.source && booking.to >= month.from && booking.from <= month.to));
     const first = later.reduce((min, booking) => booking.from < min ? booking.from : min, later[0]!.from);
     const by = beside.length ? [...months, ...beside] : on.length ? on : later.filter(booking => booking.from === first);
     if (new Set(by.map(booking => booking.source)).size > 1) return { state: "both", by };

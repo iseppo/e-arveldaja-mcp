@@ -4,6 +4,11 @@ import { HttpError } from "../http-client.js";
 import { canonicalPoolPostings } from "./journal-evidence.js";
 import { CostBasisError } from "./cost-basis.js";
 import { dayDecision, isMcpReference, lightyearBookings, onBroker, SOURCE_NAMES, type BookingScope, type LightyearBooking, type LightyearSource } from "./day-source.js";
+import type { AccountStatementRow } from "./csv.js";
+import { extractDistributions } from "./distribution-extraction.js";
+import { distributionTitle } from "./distribution-projection.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
+import { extractTrades, tradeCashEur, tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
 import type { TradeHistoryRow } from "./trade-history.js";
 import type { TradesProjection } from "./trade-projection.js";
 import type { UsdPoolRecord } from "./usd-pool.js";
@@ -12,18 +17,20 @@ const TITLE = /^Lightyear (Buy|Sell|Cash-Equivalent Sell): (\d+\.\d{6}) (\S+)/;
 const FETCH_BUDGET = 200;
 
 /** Why a source may not book a day (day-source.ts), with the way out. */
-export interface ClosedDay { state: "other" | "both" | "hand"; ids: number[]; message: string }
+export interface ClosedDay { state: "code" | "other" | "both" | "hand"; ids: number[]; message: string }
 
-/** A movement as this tool would name it in a journal title. */
-export interface NamedRow { reference: string; date: string; title: string }
+/** A movement of the reading as this tool would book it: its journal title and signed cash in cents, in EUR and, when it stays in USD, in USD. */
+export interface NamedRow { reference: string; date: string; title: string; eur?: number; usd?: number }
+/** A journal, or one order inside a monthly journal, that may have booked such a movement. `eur`: signed cents on the broker account. */
+export interface BookedCandidate { id: number; document_number: string; date: string; title: string; eur: () => Promise<number | undefined>; usd?: number }
 
 export interface DayRule {
   /** Undefined when the current source may book this day. `byHand` false leaves out journals made by hand, for a day without rows. */
   closed(day: string, byHand?: boolean): Promise<ClosedDay | undefined>;
   /** Monthly journals that cover this day, whatever their source. */
   monthly(day: string): Promise<number[]>;
-  /** Rows that the other source clearly booked, in a journal of their own or in a monthly journal. */
-  booked(rows: ReadonlyArray<NamedRow>): Map<string, number>;
+  /** Movements of the reading that the other source clearly booked, in a journal of their own or in a monthly journal. `valued`: EUR cents of movements that the reading itself does not value. */
+  booked(valued?: ReadonlyMap<string, number>): Promise<Map<string, number>>;
 }
 
 /** The day rule over the books as they are now. A journal is read only when it decides a day and its number alone does not show the account. */
@@ -34,6 +41,8 @@ export function dayRule(params: {
   records: readonly UsdPoolRecord[];
   scope: BookingScope;
   current: LightyearSource;
+  /** Everything that was read, also what is not booked in this run. */
+  reading: readonly AccountStatementRow[];
   /** A journal that only moves money between the company's own accounts. */
   isTransfer: (journal: Journal) => Promise<boolean>;
 }): DayRule {
@@ -62,7 +71,10 @@ export function dayRule(params: {
       const sure = by.filter(certain), ids = [...new Set(sure.flatMap(booking => booking.id === null ? [] : [booking.id]))].sort((a, b) => a - b);
       const named = ids.length ? `journal(s) ${ids.slice(0, 10).join(", ")}` : `saved booking LY:${sure[0]!.reference}`;
       const exit = "If it is missing there, book it by hand with create_journal and document_number LY: followed by its reference.";
-      return { state, ids, message: state === "other"
+      const codes = [...new Set(sure.flatMap(booking => booking.code ?? []))].join(", ");
+      return { state, ids, message: state === "code"
+        ? `${day} is not booked: ${named} on the same broker account ${sure.length > 1 ? "were" : "was"} booked under Lightyear account ${codes}, not ${scope.lightyear_account}, and may already hold this movement. If it is the same account, pass lightyear_account ${codes}. If ${scope.lightyear_account} really is a second account, give it a separate broker dimension (broker_dimension_id).`
+        : state === "other"
         ? `${day} belongs to ${SOURCE_NAMES[current === "csv" ? "mcp" : "csv"]}: ${named} came from it and book this or a later day. Nothing of ${day} is booked from ${SOURCE_NAMES[current]}. Book this day from ${SOURCE_NAMES[current === "csv" ? "mcp" : "csv"]}.`
         : state === "both"
           ? `${day} belongs to neither Lightyear source, because both have booked on ${[...new Set(sure.map(booking => booking.from === booking.to ? booking.from : booking.from.slice(0, 7)))].sort().join(", ")} (${named}). Compare this row with those journals. ${exit}`
@@ -73,11 +85,18 @@ export function dayRule(params: {
   return {
     closed: (day, byHand = true) => { const key = day + byHand, known = days.get(key) ?? decide(day, byHand); days.set(key, known); return known; },
     monthly: async day => {
-      const months = () => bookings.filter(booking => booking.from !== booking.to && booking.from <= day && booking.to >= day);
+      const months = () => bookings.filter(booking => booking.code === undefined && booking.from !== booking.to && booking.from <= day && booking.to >= day);
       for (const booking of months()) if (!certain(booking)) await check(booking);
       return months().flatMap(booking => booking.id === null ? [] : [booking.id]);
     },
-    booked: rows => bookedByOtherSource([...params.journals, ...monthOrders(params.history, listed)], rows),
+    booked: async (valued = new Map()) => {
+      const coded = new Set(bookings.flatMap(booking => booking.code !== undefined && booking.id !== null ? [booking.id] : []));
+      const usd = new Map(params.records.flatMap(record => record.record === "event" && record.journal_id !== null && !record.mixed_title ? [[record.journal_id, record.usd_cents] as const] : []));
+      const candidates = params.journals.flatMap((journal): BookedCandidate[] => journal.is_deleted || typeof journal.id !== "number" || !journal.effective_date || !journal.title ? []
+        : [{ id: journal.id, document_number: String(journal.document_number ?? "").trim(), date: journal.effective_date, title: journal.title, eur: () => journalBrokerCents(api, journal, scope), usd: usd.get(journal.id) }]);
+      return bookedByOtherSource([...candidates, ...monthOrders(params.history, listed, scope)].filter(candidate => !coded.has(candidate.id)),
+        movements(params.reading).map(row => ({ ...row, eur: valued.get(row.reference) ?? row.eur })));
+    },
   };
 }
 
@@ -116,36 +135,55 @@ function titleKey(title: string): string {
 }
 
 /** The orders inside live monthly journals, each as if it had its own journal. */
-function monthOrders(history: readonly TradeHistoryRow[], live: ReadonlyMap<number | undefined, Journal>) {
-  return history.flatMap(({ journal_id, mixed_summary, monthly_summary }) => {
-    const journal = journal_id === null ? undefined : live.get(journal_id);
-    if (!journal || journal.is_deleted) return [];
-    const orders = mixed_summary?.rows ?? monthly_summary?.rows.map(row => ({ ...row, tradeType: "Buy" })) ?? [];
-    return orders.map(({ reference, date, tradeType, quantity, ticker }) => ({ id: journal.id, document_number: `LY:${reference}`, effective_date: date, title: `Lightyear ${tradeType}: ${quantity.toFixed(6)} ${ticker}` }));
+function monthOrders(history: readonly TradeHistoryRow[], live: ReadonlyMap<number | undefined, Journal>, scope: BookingScope): BookedCandidate[] {
+  return history.flatMap(row => {
+    const { journal_id, mixed_summary, monthly_summary } = row, journal = journal_id === null ? undefined : live.get(journal_id);
+    if (!journal || journal.is_deleted || onBroker(row.postings, scope) === false) return [];
+    const order = (member: { reference: string; date: string; quantity: number; ticker: string }, side: string, eur: number, usd?: number): BookedCandidate =>
+      ({ id: journal.id!, document_number: `LY:${member.reference}`, date: member.date, title: `Lightyear ${side}: ${member.quantity.toFixed(6)} ${member.ticker}`, eur: async () => eur, usd });
+    return mixed_summary?.rows.map(member => order(member, member.tradeType, member.postings.reduce((sum, [account, dimension, side, cents]) =>
+      account !== scope.broker_account || (scope.broker_dimension_id !== undefined && dimension !== scope.broker_dimension_id) ? sum : side === "D" ? sum + cents : sum - cents, 0), member.pool?.usd_cents))
+      ?? monthly_summary?.rows.map(member => order(member, "Buy", -Math.round(member.cash_eur * 100))) ?? [];
   });
 }
 
+/** Orders and income of a reading with the cash they move, paired as if nothing were booked yet. */
+export function movements(reading: readonly AccountStatementRow[]): NamedRow[] {
+  const rows = reading.map(({ used_by: _used, held_by: _held, kept_usd: _kept, ...row }, row_index) => ({ ...row, row_index }));
+  const extraction = extractTrades(rows, { fundingTickers: KNOWN_CASH_EQUIVALENT_TICKERS });
+  const income = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS, extraction)).distributions;
+  const cents = (amount: number | null) => amount === null ? undefined : Math.round(amount * 100);
+  return [
+    ...extraction.trades.map(trade => ({ reference: trade.reference, date: trade.date, title: `Lightyear ${trade.type}: ${trade.quantity.toFixed(6)} ${trade.ticker}`, eur: cents(tradeCashEur(trade)),
+      ...(trade.pool ? { usd: trade.type === "Buy" ? -trade.pool.pool_usd_cents : trade.pool.pool_usd_cents } : {}) })),
+    ...income.map(row => ({ reference: row.reference, date: row.date, title: distributionTitle(row), eur: cents(row.net_eur), ...(normalizedCurrency(row.currency) === "USD" ? { usd: cents(rows[row.row_index]!.net_amount) } : {}) })),
+  ];
+}
+
 /**
- * Rows that the other source clearly booked: on that day it has as many entries with this title as there are rows. It only
- * decides whether a row of a day that is closed anyway is named as missing. Never a reason to book or to pair anything.
+ * Movements that the other source clearly booked: a journal of that day with the same title and the same cash. One journal
+ * covers one movement. With fewer journals than equal movements none is recognised, because nothing shows which one is booked.
+ * It only decides whether a row of a day that is closed anyway is named as missing. Never a reason to book or to pair anything.
  */
-export function bookedByOtherSource(journals: ReadonlyArray<Pick<Journal, "id" | "document_number" | "effective_date" | "title" | "is_deleted">>, rows: ReadonlyArray<NamedRow>): Map<string, number> {
-  const found = new Map<string, number>(), groups = new Map<string, Array<{ reference: string }>>();
+export async function bookedByOtherSource(candidates: readonly BookedCandidate[], rows: readonly NamedRow[]): Promise<Map<string, number>> {
+  const found = new Map<string, number>(), used = new Set<BookedCandidate>();
   const keyOf = (mcp: boolean, date: string, title: string) => JSON.stringify([mcp, date.slice(0, 10), titleKey(title)]);
+  const groups = new Map<string, { key: string; rows: NamedRow[] }>(), byKey = new Map<string, BookedCandidate[]>();
   for (const row of rows) {
-    const key = keyOf(!isMcpReference(row.reference), row.date, row.title);
-    groups.set(key, [...(groups.get(key) ?? []), row]);
+    const key = keyOf(!isMcpReference(row.reference), row.date, row.title), group = JSON.stringify([key, row.eur ?? null, row.usd ?? null]);
+    groups.set(group, { key, rows: [...(groups.get(group)?.rows ?? []), row] });
+    byKey.set(key, []);
   }
-  const ids = new Map<string, number[]>();
-  for (const journal of journals) {
-    const number = String(journal.document_number ?? "").trim();
-    if (journal.is_deleted || typeof journal.id !== "number" || !journal.effective_date || !journal.title || !/^(?:LY:|[A-Z]{2}-)/.test(number)) continue;
-    const key = keyOf(isMcpReference(number), journal.effective_date, journal.title);
-    if (groups.has(key)) ids.set(key, [...(ids.get(key) ?? []), journal.id]);
+  for (const candidate of candidates) {
+    if (/^(?:LY:|[A-Z]{2}-)/.test(candidate.document_number)) byKey.get(keyOf(isMcpReference(candidate.document_number), candidate.date, candidate.title))?.push(candidate);
   }
-  for (const [key, group] of groups) {
-    const same = ids.get(key) ?? [];
-    if (same.length === group.length) group.forEach((row, index) => found.set(row.reference, same[index]!));
+  for (const { key, rows: equal } of groups.values()) {
+    const { eur, usd } = equal[0]!, same: BookedCandidate[] = [];
+    for (const candidate of byKey.get(key)!) {
+      if (!used.has(candidate) && ((usd !== undefined && candidate.usd === usd) || (eur !== undefined && await candidate.eur() === eur))) same.push(candidate);
+    }
+    if (same.length < equal.length) continue;
+    equal.forEach((row, index) => { found.set(row.reference, same[index]!.id); used.add(same[index]!); });
   }
   return found;
 }

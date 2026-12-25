@@ -325,3 +325,63 @@ it("two equal conversions of one second in one source stay two conversions", asy
   expect(trades.created, JSON.stringify(dry.payload)).toHaveLength(2);
   expect(pool(trades)).toBe(93200);
 });
+
+describe("round 5, BLOCKER 1: bookings of the same broker account under another Lightyear code", () => {
+  const held = /2026-03-10.*journal\(s\) 9001.*TESTACCT1.*TESTACT1.*(?:lightyear_account TESTACCT1).*separate broker dimension/;
+  it.each(["trades", "distributions"] as const)("are named and hold the same day (%s)", async name => {
+    const twins = [name === "trades" ? twinOrder("2026-03-10T09:00:00Z", "Buy", "SAP", 1, 100) : twinIncome(MORNING, "Interest", "USD", 34)];
+    const first = tool(name), booked = await first.book(args(name, "csv", twins, false));
+    expect(first.created, text(booked.dry.payload)).toHaveLength(1);
+    const env = tool(name, first), { dry, exec } = await env.book({ ...args(name, "mcp", twins, false), lightyear_account: "TESTACT1" });
+    expect(env.created, text(dry.payload)).toHaveLength(0);
+    expect(text(dry.payload, exec.payload)).toMatch(held);
+  });
+});
+
+describe("round 5, BLOCKER 2: a late settlement counts as booked only by a journal of its own amount", () => {
+  const buy = (time: string, price: number, booked?: string) => twinOrder(`2026-03-30T${time}Z`, "Buy", "SAP", 1, price, 0, booked);
+  const csv = (twins: readonly Twin[]) => args("trades", "csv", twins, false);
+  /** April from MCP, read from 1 March. */
+  const april = (name: keyof typeof TOOLS, twins: readonly Twin[], extra: object = {}) => ({ ...args(name, "mcp", twins, false), reporting_method: undefined, cost_basis: undefined, ...(name === "trades" ? { source_switch_boundary_confirmed: true } : {}), ...extra,
+    mcp_activity: { account_id: "acct-example", booked_through: TODAY, reconciled: true, from: "2026-04-01", through: "2026-04-30", read_from: "2026-03-01", pages: twinPages(twins) } });
+  const late = "2026-04-01T09:00:00Z";
+  const lots = { reporting_method: "efs_fair_value", cost_basis: { ...sign, method: "weighted_average", as_of: "2026-03-31", lots: [{ isin: "DE0007164600", reference: "LOT-SAP", acquired_on: "2026-03-30", quantity: "1", carrying_cents: 10000 }] } };
+
+  it.each([104, 100])("two purchases of one day, one booked (second at EUR %d)", async price => {
+    const first = buy("09:00:00", 100), second = buy("14:00:00", price, late), sale = twinOrder("2026-04-10T10:00:00Z", "Sell", "SAP", 1, 107);
+    const march = tool("trades"), booked = await march.book(csv([first]));
+    expect(march.created, text(booked.dry.payload)).toHaveLength(1);
+    const env = tool("trades", march), { dry, exec } = await env.book(april("trades", [first, second, sale], lots));
+    expect(env.created, text(dry.payload)).toHaveLength(0);
+    expect(text(dry.payload, exec.payload)).toMatch(/2026-03-30 Buy .*SAP.*2026-03-30 belongs to the Account Statement CSV/);
+  });
+
+  it("the purchase that the journal does hold does not stop the next month", async () => {
+    const first = buy("09:00:00", 100, late), sale = twinOrder("2026-04-10T10:00:00Z", "Sell", "SAP", 1, 107);
+    const march = tool("trades"); await march.book(csv([first]));
+    const env = tool("trades", march), { dry } = await env.book(april("trades", [first, sale], lots));
+    expect(env.created, text(dry.payload)).toHaveLength(1);
+  });
+
+  it("interest of another amount beside a booked one is named", async () => {
+    const three = twinIncome("2026-03-30T09:00:00Z", "Interest", "EUR", 3), ten = twinIncome("2026-03-30T14:00:00Z", "Interest", "EUR", 10, 0, late);
+    const march = tool("distributions"); await march.book(args("distributions", "csv", [three], false));
+    expect(march.created).toHaveLength(1);
+    const env = tool("distributions", march), { dry, exec } = await env.book(april("distributions", [three, ten]));
+    expect(env.created, text(dry.payload)).toHaveLength(0);
+    expect(text(dry.payload, exec.payload)).toMatch(/2026-03-30 belongs to the Account Statement CSV/);
+  });
+});
+
+it("round 5, BLOCKER 4: a journal made by hand on the day of a conversion stops the monthly journal from MCP", async () => {
+  const ledger = new Map([[50, { id: 50, title: "valuutakahjum", document_number: "KD-15", effective_date: "2026-03-10", registered: true, is_deleted: false,
+    postings: [{ accounts_id: 8500, type: "D", amount: 3.4 }, { accounts_id: 1120, type: "C", amount: 3.4 }] } as Journal]]);
+  const conversion = twinConversion(NEXT, "USD", 34, 27.2), env = tool("trades", { store: tool("trades").store, ledger } as unknown as Env);
+  const { dry } = await env.book(args("trades", "mcp", [conversion], true));
+  expect(env.created, text(dry.payload)).toHaveLength(0);
+  expect(events(env)).toEqual([]);
+  expect(text(dry.payload)).toMatch(/On 2026-03-10 journal\(s\) 50 on the Lightyear broker account has no Lightyear reference/);
+  // On a day without a movement of the month it stops nothing.
+  const other = tool("trades", { store: tool("trades").store, ledger: new Map([[50, { ...ledger.get(50)!, effective_date: "2026-03-11" }]]) } as unknown as Env);
+  expect((await other.book(args("trades", "mcp", [conversion], true))).exec.payload.created).toBe(1);
+});

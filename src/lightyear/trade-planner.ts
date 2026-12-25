@@ -15,11 +15,11 @@ import {
   type TradeResultRow,
   type TradesProjection,
 } from "./trade-projection.js";
-import { classifyTradeIntrinsicReadiness, extractTrades, fxReviewWarning, type InvestmentTrade } from "./trade-extraction.js";
+import { extractTrades, tradeCashEur, fxReviewWarning, type InvestmentTrade } from "./trade-extraction.js";
 import { BookingGuard } from "../booking-guard.js";
 import { extractPoolConversions, valuePoolTrades } from "./trade-valuation.js";
 import { checkExistingReferences, findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
-import { fxReason, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "./fx.js";
+import { fxReason, type FxReviewCode, type FxReviewReason } from "./fx.js";
 import { USD_POOL_OPENING_WAITING_MESSAGE, usdPoolOpeningDecision } from "./pool-barrier.js";
 import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
@@ -57,13 +57,12 @@ export interface LightyearTradesPlanInput {
 }
 
 /** Rows of days that this source may not book, in order of date: those the other source clearly booked as duplicates, the rest with the way out. */
-function closedDayRows(rows: ReadonlyArray<InvestmentTrade | { reference: string; date: string }>, closed: (row: { reference: string; date: string }) => ClosedDay, days: DayRule): TradeResultRow[] {
+function closedDayRows(rows: ReadonlyArray<InvestmentTrade | { reference: string; date: string }>, closed: (row: { reference: string; date: string }) => ClosedDay, booked: ReadonlyMap<string, number>): TradeResultRow[] {
   const isTrade = (row: InvestmentTrade | { reference: string; date: string }): row is InvestmentTrade => "ticker" in row;
-  const booked = days.booked(rows.filter(isTrade).map(row => ({ reference: row.reference, date: row.date, title: `Lightyear ${row.type}: ${row.quantity.toFixed(6)} ${row.ticker}` })));
   return rows.map((row): TradeResultRow => {
     const id = booked.get(row.reference), { message, ids } = closed(row);
     return { reference: row.reference, ticker: isTrade(row) ? row.ticker : "", type: isTrade(row) ? row.type : "Conversion", date: row.date, eur_amount: 0,
-      ...(id !== undefined ? { status: "duplicate", journal_id: id, skip_reason: `Journal ${id} of the other Lightyear source has the same day, security, side and quantity.` }
+      ...(id !== undefined ? { status: "duplicate", journal_id: id, skip_reason: `Journal ${id} of the other Lightyear source has the same day, security, side, quantity and amount.` }
         : { status: "skipped", skip_reason: message, candidate_journal_ids: ids }) };
   }).sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -92,7 +91,8 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const days = input.days?.(guard.journals);
   const closedDays = days && await closedAmong(days, unbooked.map(row => row.date));
   const closed = (row: { reference: string; date: string }) => existingRefs.has(row.reference) || recorded.has(row.reference) ? undefined : closedDays?.get(row.date);
-  const listed = days ? closedDayRows([...trades, ...statementConversions, ...found.unsupported].filter(closed), row => closed(row)!, days) : [];
+  const onClosed = [...trades, ...statementConversions, ...found.unsupported].filter(closed);
+  const listed = days && onClosed.length ? closedDayRows(onClosed, row => closed(row)!, await days.booked()) : [];
   if (ledger && listed.length) {
     const last = listed.at(-1)!;
     throw new CostBasisError(`${last.skip_reason} Positions cannot be carried past an order that is not booked here. Start the period after ${last.date}, with opening lots as of that day.`);
@@ -108,13 +108,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const distinct = new Map(trades.filter(t => existingRefs.has(t.reference))
     .map(t => [JSON.stringify([t.reference, tradeContent(t)]), t]));
   const issues = await checkExistingReferences(api, guard.journals, existing, [
-    ...[...distinct.values()].map(t => {
-      const readiness = classifyTradeIntrinsicReadiness(t);
-      const cash = t.pool || readiness.kind !== "ready" ? null : t.type === "Buy"
-        ? -(t.eur_amount + t.fx_fee_eur)
-        : t.eur_amount - (normalizedCurrency(t.ccy) === "EUR" ? readiness.converted_trade_fee_eur : 0);
-      return { reference: t.reference, date: t.date, cash };
-    }),
+    ...[...distinct.values()].map(t => ({ reference: t.reference, date: t.date, cash: tradeCashEur(t) })),
     ...statementConversions.map(c => ({ reference: c.reference, date: c.date, cash: null })),
   ], input.accounts);
   for (const [ref, issue] of issues) {

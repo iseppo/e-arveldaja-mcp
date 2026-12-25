@@ -140,6 +140,14 @@ export function quantityToSafeMicrounits(value: number): number | null {
   return Number.isSafeInteger(units) ? units : null;
 }
 
+/** EUR the trade moves on the broker account, with its sign. Null when the statement alone does not show it. */
+export function tradeCashEur(trade: InvestmentTrade): number | null {
+  const readiness = classifyTradeIntrinsicReadiness(trade);
+  if (trade.pool || readiness.kind !== "ready") return null;
+  return trade.type === "Buy" ? -(trade.eur_amount + trade.fx_fee_eur)
+    : trade.eur_amount - (normalizedCurrency(trade.ccy) === "EUR" ? readiness.converted_trade_fee_eur : 0);
+}
+
 export function classifyTradeIntrinsicReadiness(
   trade: Pick<InvestmentTrade, "type" | "quantity" | "ccy" | "eur_amount" | "fee_eur" | "fx_rate" | "fx_orientation" | "fx_review_reason" | "fx_fee_eur">,
 ): TradeIntrinsicReadiness {

@@ -173,8 +173,12 @@ describe("USD kept at Lightyear from MCP activity", () => {
     await income.book(input("csv", march.slice(0, 1), ...MARCH));
     const changed = [twinIncome("2026-03-10T09:00:00Z", "Dividend", "USD", 41, 6), twinIncome("2026-03-10T10:00:00Z", "Interest", "USD", 5)];
     const result = await tool<LightyearDistributionsPayload>("distributions", income).run(input("mcp", changed, ...MARCH));
-    expect(JSON.stringify(result.payload)).toMatch(/1 income row\(s\) are left out: journal\(s\) 9001 of the other Lightyear source/);
+    // Round 5: another amount is another movement, so both rows are listed.
+    expect(result.payload).toMatchObject({ review_required: 2 });
+    expect(JSON.stringify(result.payload)).not.toContain("are left out");
     expect(JSON.stringify(result.payload)).toContain("lightyear_other_source_day");
+    const same = await tool<LightyearDistributionsPayload>("distributions", income).run(input("mcp", [...march.slice(0, 1), changed[1]!], ...MARCH));
+    expect(same.payload).toMatchObject({ review_required: 1, duplicates_skipped: 1 });
     expect(JSON.stringify(result.payload)).toContain("Book this day from the Account Statement CSV");
     expect(result.payload.new_entries).toBe(0);
   });

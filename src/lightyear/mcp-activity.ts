@@ -178,6 +178,8 @@ function readActivity(input: unknown) {
   const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number; ticker: string; isin: string }> = [];
   /** Movements in another currency dated before the period: context for pairing, never booked from this period. */
   const earlyRows: AccountStatementRow[] = [];
+  /** EUR movements before the period that are not in `rows`, as far as they can be read. Only compared with the books, never booked from here. */
+  const comparedRows: AccountStatementRow[] = [];
   /** Those of them that settled inside the period. */
   const settledInside = new Set<string>();
   const readFrom = data.read_from ?? from;
@@ -186,7 +188,7 @@ function readActivity(input: unknown) {
     throw new ActivityCheckError("activity_not_read_from", `The pages were read from ${readFrom}, but the period starts on ${from}. Read listActivity again with from ${from}.`);
   }
   for (const page of readPages(data, readFrom)) {
-    for (const i of page.items.flatMap(singleOrders)) try {
+    for (const i of page.items.flatMap(singleOrders)) { let compared = false; try {
       const booked = utc(i.bookedTime);
       if (booked < readFrom || booked > data.booked_through) {
         throw new ActivityCheckError("activity_outside_period", `The activity has an item booked on ${booked}, outside ${readFrom} to ${data.booked_through}. Pass the pages of one reading with exactly these dates.`);
@@ -215,7 +217,7 @@ function readActivity(input: unknown) {
       const identity = (ccy: string, amount: number) => digest(JSON.stringify([account_digest,i.type,instant,i.instrumentId,ccy,amount]));
       const early = effective < from && (i.type === "CONVERSION" || (!!i.amount && i.amount.currency !== "EUR"));
       // A later part of a longer reading: what listActivity would not have listed for the period alone.
-      if (booked < from && !early) continue;
+      compared = effective < from && !early && (booked < from || data.month !== undefined);
       if (booked >= from && (effective > to || (effective < from && data.month !== undefined))) {
         later++;
         if (effective < from && execution && i.amount) {
@@ -231,7 +233,7 @@ function readActivity(input: unknown) {
             date: effective, type: i.type, ccy: i.amount.currency, cents: amount,
             ticker: security?.success ? security.data.symbol : "", isin: security?.success ? security.data.isin : "" });
         }
-        if (!early) continue;
+        if (!early && !compared) continue;
       }
       // Window form: a fill before `from` that booked only after the previous
       // window was read is in scope; the duplicate checks decide whether it
@@ -257,7 +259,7 @@ function readActivity(input: unknown) {
         fields: Partial<AccountStatementRow> = {}) => {
         const reference = prefix + "-MCP-" + id.slice(0,32).toUpperCase();
         if (early && booked >= from) settledInside.add(reference);
-        const target = early ? earlyRows : rows;
+        const target = compared ? comparedRows : early ? earlyRows : rows;
         target.push({ row_index: target.length, date, type, reference, ticker: security?.symbol ?? "", isin: security?.isin ?? "",
         quantity: 0, price_per_share: 0, gross_amount: gross/100, net_amount: net/100, ccy,
         fee: fee/100, tax_amount: 0, fx_rate: 0, ...fields });
@@ -303,10 +305,11 @@ function readActivity(input: unknown) {
         add(deposit?"DT":"WL",deposit?"Deposit":"Withdrawal",amount,amount,0);
       }
     } catch (error) {
+      if (compared) continue;
       if (error instanceof ActivityCheckError) throw error;
       throw new ActivityCheckError("activity_item_unsupported", `The item ${/^[A-Z_]{1,40}$/.test(i.type) ? i.type : "of unknown type"} of ${/^[\dT:.Z-]{10,32}$/.test(i.time) ? i.time : "an unreadable time"} ` +
         "cannot be read as a finished movement (unsupported kind, still pending, or amounts that do not add up). Nothing is left out silently, so this activity is not used.");
-    }
+    } }
   }
   // Before anything pairs or values: every use of the activity sees the same rates.
   for (const list of [rows, earlyRows]) list.splice(0, list.length, ...withDealtRates(list).rows);
@@ -351,7 +354,7 @@ function readActivity(input: unknown) {
   const soldUsd = new Set(events.filter(e => e.role === "conversion_out").map(e => e.ref));
   // Trades and USD movements pair and book by the statement rules. What cannot be proved is held there.
   const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || rows.some(r => soldUsd.has(r.reference))) && !held.size;
-  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),

@@ -33,7 +33,9 @@ describe("which source may book a day", () => {
     ["not the next month", "2026-04-01", { journals: [journal(1, "LY:MONTH:ACCT1:2026-03", "2026-03-31")] }, "open", "open"],
     ["the claim shows an MCP month", "2026-03-05", { journals: [journal(1, "LY:MONTH:ACCT1:2026-03", "2026-03-31")], history: [mixed(1, "2026-03", "lightyear_mcp")] }, "other", "open", [1]],
     ["a month of one source and a booking of the other in it", "2026-03-05", { journals: [journal(1, "LY:MONTH:ACCT1:2026-03", "2026-03-31"), journal(2, `LY:${MCP}`, "2026-03-20")] }, "both", "both", [1, 2]],
-    ["the month of another Lightyear account", "2026-03-05", { journals: [journal(1, "LY:MONTH:ACCT2:2026-03", "2026-03-31")] }, "open", "open"],
+    ["a month of another Lightyear code on the same broker account", "2026-03-05", { journals: [journal(1, "LY:MONTH:ACCT2:2026-03", "2026-03-31")] }, "code", "code", [1]],
+    ["and on another broker dimension", "2026-03-05", { journals: [journal(1, "LY:MONTH:ACCT2:2026-03", "2026-03-31", elsewhere)] }, "open", "open"],
+    ["the days after the last booking of the other code", "2026-04-01", { journals: [journal(1, "LY:MONTH:ACCT2:2026-03", "2026-03-31")] }, "open", "open"],
     ["another broker dimension", "2026-03-10", { journals: [journal(1, "LY:OR-A", "2026-03-10", elsewhere)] }, "open", "open"],
     ["a journal made by hand closes its day for MCP", "2026-03-10", { journals: [journal(1, "KD-1", "2026-03-10")] }, "open", "hand", [1]],
     ["and no other day", "2026-03-09", { journals: [journal(1, "KD-1", "2026-03-10")] }, "open", "open"],
@@ -42,7 +44,8 @@ describe("which source may book a day", () => {
       records: [{ record: "checkpoint", kind: "opening", as_of: "2026-03-31", pool_key: { lightyear_account: "ACCT1", broker_account: 1120, broker_dimension_id: 7 } } as unknown as UsdPoolRecord] }, "open", "open"],
     ["a pool record without a journal counts on its own day", "2026-03-10", { records: [event("CN-MCP-0123", "2026-03-10", null)] }, "other", "open"],
     ["an effective date goes before the second", "2026-03-11", { records: [event("IN-A", "2026-03-10", null, { effective_date: "2026-03-11" })] }, "open", "other"],
-    ["the pool of another account", "2026-03-10", { records: [event("IN-A", "2026-03-10", null, { pool_key: { lightyear_account: "ACCT2", broker_account: 1120, broker_dimension_id: 7 } })] }, "open", "open"],
+    ["the pool of another code", "2026-03-10", { records: [event("IN-A", "2026-03-10", null, { pool_key: { lightyear_account: "ACCT2", broker_account: 1120, broker_dimension_id: 7 } })] }, "code", "code"],
+    ["and of another broker dimension", "2026-03-10", { records: [event("IN-A", "2026-03-10", null, { pool_key: { lightyear_account: "ACCT2", broker_account: 1120, broker_dimension_id: 8 } })] }, "open", "open"],
   ];
   it.each(cases)("%s", (_name, day, { journals = [], history = [], records = [] }, csv, mcp, by) => {
     const bookings = lightyearBookings(journals, history, records, scope);

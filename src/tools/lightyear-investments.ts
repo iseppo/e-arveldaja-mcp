@@ -123,7 +123,6 @@ import {
 import {
   distributionManualResult,
   distributionSourceFields,
-  distributionTitle,
   findConflictedDistributionReferences,
   routeDistributionReviews,
   distributionContentKey,
@@ -1747,17 +1746,17 @@ export function registerLightyearTools(
     { runtimeSafetyContext, operation: FILE_REFERENCE_OPERATIONS.lightyearStatement, allowedExtensions: [".json"], maxSize: MAX_CSV_SIZE })).text());
 
   type BrokerTarget = { broker_account: number; broker_dimension_id?: number };
-  /** The journal title this row would get, as far as it names the movement. */
-  const rowTitle = (row: AccountStatementRow) => row.type === "Buy" || row.type === "Sell" ? `Lightyear ${row.type}: ${row.quantity.toFixed(6)} ${row.ticker}` : distributionTitle(row);
+  /** Everything an MCP reading holds, also what was filled before its period. */
+  const allRows = (activity: LightyearActivity) => [...activity.comparedRows, ...activity.earlyRows, ...activity.rows];
   /** Which days `current` may book, by these journals and the saved records as they are now (day-source.ts). */
-  const daysOf = (account: string | undefined, target: BrokerTarget, current: LightyearSource, journals: readonly Journal[]): DayRule => {
+  const daysOf = (account: string | undefined, target: BrokerTarget, current: LightyearSource, journals: readonly Journal[], reading: readonly AccountStatementRow[]): DayRule => {
     let history: TradeHistoryRow[] = [];
     try {
       tradeHistory.reset();
       history = tradeHistory.read() ?? [];
     } catch { /* unreadable history: the journals decide */ }
     let own: Promise<ReadonlySet<number>> | undefined;
-    return dayRule({ api, journals, history, records: usdPoolStore.read() ?? [], current, scope: { lightyear_account: account, ...target },
+    return dayRule({ api, journals, reading, history, records: usdPoolStore.read() ?? [], current, scope: { lightyear_account: account, ...target },
       isTransfer: async journal => {
         const accounts = await (own ??= resolveBankDimensionsSafe(api).then(({ dimensions }) => new Set(dimensions.map(({ accountId }) => accountId))));
         return journal.postings!.every(posting => posting.is_deleted === true || posting.accounts_id === target.broker_account || accounts.has(posting.accounts_id));
@@ -1778,7 +1777,7 @@ export function registerLightyearTools(
     return withBookedConversions(withLoggedReferences(rows, records, account), {
       fundingTickers: KNOWN_CASH_EQUIVALENT_TICKERS, history: history.filter(row => account === undefined || !row.lightyear_account || row.lightyear_account === account), journals,
       events: records.flatMap(record => record.record === "event" && record.pool_key.lightyear_account === account ? [record] : []),
-      cents: journal => journalBrokerCents(api, journal, target), closed: async day => (days ??= daysOf(account, target, current, await journals())).closed(day),
+      cents: journal => journalBrokerCents(api, journal, target), closed: async day => (days ??= daysOf(account, target, current, await journals(), rows)).closed(day),
     });
   };
   /** Rows of closed days that are not recognised as booked, for a warning. */
@@ -1801,7 +1800,7 @@ export function registerLightyearTools(
       for (const [reference, members] of monthlyMembers(tradeHistory.read() ?? [])) if (booked.has(reference)) for (const member of members) booked.add(member);
     } catch { /* unreadable history: only journals and the USD pool prove a booking */ }
     const open = rows.filter(row => wanted(row) && !booked.has(row.reference)).map(row => ({ ...row, date: parseLightyearDate(row.date), name: `${parseLightyearDate(row.date)} ${row.type} ${row.ticker} ${row.ccy}` }));
-    const days = daysOf(account, target, "mcp", journals), elsewhere = days.booked(open.map(row => ({ reference: row.reference, date: row.date, title: rowTitle(row) })));
+    const days = daysOf(account, target, "mcp", journals, allRows(activity)), elsewhere = await days.booked();
     const closed = await closedDays(days, open.map(row => row.date));
     notes.push(...listClosed(open.filter(row => closed.has(row.date) && !elsewhere.has(row.reference)), closed));
     const left = open.filter(row => !closed.has(row.date));
@@ -2504,7 +2503,7 @@ export function registerLightyearTools(
           const covered = (o: typeof activity.earlyOrders[number]) => numbers.has("LY:" + monthRef(o)) && !!members.get(monthRef(o))?.has(o.reference);
           const open = activity.earlyOrders.filter(o => !skipSet.has(o.ticker) && !numbers.has("LY:" + o.reference) && !covered(o));
           const closed = await closedDays(days, open.map(o => o.date));
-          const elsewhere = days.booked(open.map(o => ({ ...o, title: `Lightyear ${o.side}: ${o.quantity.toFixed(6)} ${o.ticker}` })));
+          const elsewhere = await days.booked();
           const left = open.filter(o => !elsewhere.has(o.reference)).map(o => ({ ...o, name: `${o.reference} ${o.side} ${o.ticker} filled ${o.date} (UTC)` }));
           const missing = left.filter(o => cost_basis || !closed.has(o.date)), named = listClosed(left.filter(o => closed.has(o.date)), closed);
           if (!missing.length) projection.warnings.push(...named);
@@ -2556,8 +2555,8 @@ export function registerLightyearTools(
           }
           const early = perTradeRows!.filter(row => parseLightyearDate(row.date) < from && (row.type === "Buy" || row.type === "Sell") &&
             !skipSet.has(row.ticker) && !numbers.has("LY:" + row.reference) && !inMonthly.has(row.reference)).map(row => ({ ...row, date: parseLightyearDate(row.date) }));
-          const days = daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", journals), closed = await closedDays(days, early.map(row => row.date));
-          const elsewhere = days.booked(early.map(row => ({ reference: row.reference, date: row.date, title: rowTitle(row) })));
+          const days = daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", journals, allRows(activity!)), closed = await closedDays(days, early.map(row => row.date));
+          const elsewhere = await days.booked();
           const earlyTrades = early.filter(row => !elsewhere.has(row.reference)).map(row => ({ ...row, name: `${row.date} ${row.type} ${row.ticker}` }));
           const named = listClosed(earlyTrades.filter(row => closed.has(row.date)), closed);
           if (earlyTrades.length) {
@@ -2610,19 +2609,21 @@ export function registerLightyearTools(
           api, store: usdPoolStore, verifyMixedHistory, rows, gainsRows, gains_method: gainsMethod, reporting_method, cost_basis, skipSet, fundingTickers, poolKey: keyResolution.key,
           period, frozen, ecb: deps.ecb, inLock,
           // A monthly journal is refused as a whole below.
-          ...(monthlyMode ? {} : { days: journals => daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals) }),
+          ...(monthlyMode ? {} : { days: journals => daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals, activity ? allRows(activity) : rows) }),
           accounts: { investment_account, investment_dimension_id, broker_account, broker_dimension_id, gainAccount, lossAccount, feeAccount, fxAccount },
         });
         if (projection.gainsMethodMissing) return { error: methodQuestion!() };
-        const days = daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", guard.journals);
+        const days = daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", guard.journals, activity ? allRows(activity) : rows);
         projection.warnings.push(...notes);
         if (unknownTypes) projection.warnings.push(unknownTypes);
         if (monthlyMode) {
           // One journal covers the whole month, so no day of it may belong to the other source.
           const month = monthly_mixed?.month ?? monthly_eur_buys?.month;
-          const traded = new Set(rows.filter(row => (row.type === "Buy" || row.type === "Sell") && !skipSet.has(row.ticker)).map(row => statementDay(row.date)));
+          const moved = new Set([...rows.filter(row => (row.type === "Buy" || row.type === "Sell") && !skipSet.has(row.ticker)).map(row => statementDay(row.date)),
+            // Conversions too, whether they get postings, only a USD pool entry or a hold.
+            ...projection.planned.map(entry => entry.kind === "command" ? entry.command.date : entry.row.date)]);
           for (let day = `${month}-01`; day <= monthEnd(month!); day = dayAfter(day)) {
-            const issue = await days.closed(day, traded.has(day));
+            const issue = await days.closed(day, moved.has(day));
             if (issue) return { error: planErrorResult("lightyear_booking_frequency_mismatch", `${month} cannot be booked as one journal from this source. ${issue.message} Book the days of ${month} that this source may book with one journal per trade.`) };
           }
           const issue = await frequencyCheck(projection, guard, keyResolution.key, days);
@@ -2946,8 +2947,8 @@ export function registerLightyearTools(
         const journals = await api.journals.listAll();
         const numbers = new Set(journals.filter(j => !j.is_deleted).map(j => String(j.document_number ?? "").trim()));
         const unbooked = activity.earlyIncome.filter(item => !numbers.has("LY:" + item.reference));
-        const days = daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", journals), closed = await closedDays(days, unbooked.map(item => item.date));
-        const elsewhere = days.booked(unbooked.map(item => ({ reference: item.reference, date: item.date, title: distributionTitle({ ...item, type: item.type === "REWARD" ? "Reward" : "Interest" }) })));
+        const days = daysOf(lightyear_account!.toUpperCase(), { broker_account, broker_dimension_id }, "mcp", journals, allRows(activity)), closed = await closedDays(days, unbooked.map(item => item.date));
+        const elsewhere = await days.booked();
         earlyIncomeNotes.push(...listClosed(unbooked.filter(item => closed.has(item.date) && !elsewhere.has(item.reference))
           .map(item => ({ date: item.date, name: `${item.reference} ${item.type} ${item.ccy} ${(item.cents / 100).toFixed(2)} dated ${item.date} (UTC), before this month` })), closed));
         const open = unbooked.filter(item => !closed.has(item.date));
@@ -2991,15 +2992,15 @@ export function registerLightyearTools(
       }
 
       /** Income of days that this source may not book: left out when the other source clearly booked it, else a review row with the way out. */
-      const withoutClosedDays = async (distributions: LightyearDistribution[], account: string | undefined, journals: readonly Journal[]) => {
+      const withoutClosedDays = async (distributions: LightyearDistribution[], { account, rows }: { account: string | undefined; rows: readonly AccountStatementRow[] }, journals: readonly Journal[]) => {
         const existing = resolveExistingRefs(journals, distributions.map(d => ({ reference: d.reference, date: d.date }))).refs;
         const unbooked = distributions.filter(d => !existing.has(d.reference) && isStrictDate(d.date));
-        const days = daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals), closed = await closedDays(days, unbooked.map(d => d.date));
-        const elsewhere = days.booked(unbooked.map(d => ({ reference: d.reference, date: d.date, title: distributionTitle(d) })));
+        const days = daysOf(account, { broker_account, broker_dimension_id }, activity ? "mcp" : "csv", journals, activity ? allRows(activity) : rows), closed = await closedDays(days, unbooked.map(d => d.date));
+        const elsewhere = !closed.size ? new Map<string, number>() : await days.booked(new Map(unbooked.flatMap(d => d.net_eur === null ? [] : [[d.reference, Math.round(d.net_eur * 100)] as const])));
         const left = new Set(unbooked.filter(d => closed.has(d.date) && elsewhere.has(d.reference)));
         const listed = listClosed(unbooked.filter(d => closed.has(d.date) && !left.has(d)).map(d => ({ date: d.date, name: `${wrapUntrustedOcr(d.reference)} ${d.type} ${d.currency}` })), closed);
         return {
-          warnings: [...(left.size ? [`${left.size} income row(s) are left out: journal(s) ${[...left].map(d => elsewhere.get(d.reference)).join(", ")} of the other Lightyear source name the same income on the same day. Amounts were not compared.`] : []), ...listed],
+          warnings: [...(left.size ? [`${left.size} income row(s) are left out: journal(s) ${[...left].map(d => elsewhere.get(d.reference)).join(", ")} of the other Lightyear source hold the same income of the same day and amount.`] : []), ...listed],
           distributions: distributions.filter(d => !left.has(d)).map(d => {
             const issue = existing.has(d.reference) ? undefined : closed.get(d.date);
             return issue ? { ...d, fx_review_reason: fxReason("lightyear_other_source_day", issue.message), candidate_journal_ids: issue.ids } : d;
@@ -3052,7 +3053,7 @@ export function registerLightyearTools(
         read: Awaited<ReturnType<typeof readDistributions>>,
       ) => {
         const { snapshot } = read, journals = read.distributions.length === 0 ? [] : await read.journals();
-        const own = await withoutClosedDays(read.distributions, read.account, journals);
+        const own = await withoutClosedDays(read.distributions, read, journals);
         const { distributions } = own, warnings = [...read.warnings, ...own.warnings];
         const lookups = distributions.map(d => ({ reference: d.reference, date: d.date }));
         const outWarnings = [...warnings];
@@ -3152,7 +3153,7 @@ export function registerLightyearTools(
         }
         const { projection, guard } = await planLightyearDistributions({
           api, store: usdPoolStore, poolKey: keyResolution.key, rows, distributions: read.distributions, warnings, inLock,
-          withoutClosedDays: (distributions, journals) => withoutClosedDays(distributions, read.account, journals), chart: accounts,
+          withoutClosedDays: (distributions, journals) => withoutClosedDays(distributions, read, journals), chart: accounts,
           accounts: { broker_account, broker_dimension_id, income_account, interest_account, fund_distribution_account, reward_account, tax_account, fee_account },
         });
         const error = await reservationFailure(api, projection, isDryRun);
