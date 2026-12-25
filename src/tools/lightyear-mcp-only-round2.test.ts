@@ -205,6 +205,30 @@ describe("B4: a large conversion whose printed rate misses its amounts", () => {
   });
 });
 
+describe("a printed inverse rate that is cut off by a whole last decimal", () => {
+  // 1 / 1.165 = 0.858369, printed 0.85836: times 5825 USD that is 4999.95 EUR.
+  const pair = (day: string) => [twinConversion(`${day}T14:59:59Z`, "EUR", 5017.56, 5825, 17.56, undefined, 1.165), twinOrder(`${day}T15:00:00Z`, "Buy", "AMD", 32, 182, 1)];
+
+  it("is booked from MCP at the dealt amounts, and the CSV booking stays as it is", async () => {
+    const mcp = tool<LightyearTradesPayload>("trades");
+    const { dry, exec } = await mcp.book(input("mcp", pair("2026-03-10"), ...MARCH));
+    expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
+    expect(mcp.created[0]!.postings).toContainEqual(expect.objectContaining({ accounts_id: 1550, type: "D", amount: 4999.14 }));
+    const csv = await tool<LightyearTradesPayload>("trades").run(input("csv", pair("2026-03-10"), ...MARCH));
+    expect(csv.payload.created, JSON.stringify(csv.payload)).toBe(0);
+    expect(JSON.stringify(csv.payload)).toContain("contradict");
+  });
+
+  it("does not hide a rate that contradicts the amounts", async () => {
+    const wrong = pair("2026-03-10");
+    const rows = wrong[0]!.rows.map(row => row.map(cell => cell === "1.16500" ? "1.16600" : cell === "0.85836" ? "0.85763" : cell));
+    const twins = [twinDeposit("2025-01-02T09:00:00Z", 9000), { ...wrong[0]!, rows }, wrong[1]!];
+    const { payload } = await tool<Payload>("summary", undefined, false).run({ ...input("csv", twins, "2025-01-01", "2026-03-31"),
+      compare_cost_methods: { to: "weighted_average", through: "2026-03-31", reporting_method: "efs_fair_value", complete_history_confirmed: true, no_valuation_adjustments_confirmed: true } });
+    expect(payload.category, JSON.stringify(payload)).toBeDefined();
+  });
+});
+
 describe("B5: a refused run does not remember the Lightyear account", () => {
   const bound = () => { mcpAccountBindings.reset(); return mcpAccountBindings.read() ?? []; };
 

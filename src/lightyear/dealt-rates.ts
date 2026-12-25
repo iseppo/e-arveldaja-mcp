@@ -29,7 +29,10 @@ export function withDealtRates(rows: AccountStatementRow[]): { rows: AccountStat
     const resolved = resolveFxPair(eur, foreign, printed);
     if (resolved.ok || resolved.reason.code !== "contradictory_rate") continue;
     const near = (from: number, to: number, rate: number) => Math.abs(from * rate - to) <= 0.01 + 0.01 * rate + 0.000005 * from;
-    if (!printed.every(rate => near(foreign, eur, rate) || near(eur, foreign, rate))) continue;
+    const agrees = (rate: number) => near(foreign, eur, rate) || near(eur, foreign, rate);
+    // The other leg shows 1 / rate cut off after five decimals. That is up to a whole last decimal off and says nothing the rate itself does not.
+    const cutOff = (rate: number) => printed.some(direct => direct !== rate && agrees(direct) && Math.abs(rate - Math.floor(1e5 / direct + 1e-6) / 1e5) < 1e-9);
+    if (!printed.every(rate => agrees(rate) || cutOff(rate))) continue;
     for (const row of group) dealt.set(row, eur / foreign);
     count++;
   }
