@@ -139,7 +139,8 @@ export function booksOf(params: {
         if (present.has(key)) set(key, { state: "booked", by: "key", id: journal.id! });
         continue;
       }
-      const row = earlier.get(key ?? number);
+      // The start line lies after every entry of an earlier version, so a later one with a broker's reference was made by hand.
+      const row = params.since !== undefined && !(journal.effective_date! <= params.since) ? undefined : earlier.get(key ?? number);
       if (row !== undefined && (key !== undefined || present.get(row)?.date === journal.effective_date?.slice(0, 10))) { claimed.add(journal.id!); set(row, { state: "booked", by: "earlier", id: journal.id! }); }
     }
     for (const { reference, journal_id: id, conversion_reference, mixed_summary, monthly_summary } of params.history) {

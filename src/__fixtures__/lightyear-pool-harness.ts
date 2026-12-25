@@ -93,7 +93,7 @@ type ToolResult = { content: Array<{ text: string }>; isError?: boolean };
 
 export interface PoolToolEnv<P> {
   api: {
-    readonly: { getAccounts: Mock; getAccountDimensions: Mock };
+    readonly: { getAccounts: Mock; getAccountDimensions: Mock; getBankAccounts: Mock };
     journals: {
       connectionFingerprint: string;
       invalidateListCache: Mock;
@@ -130,7 +130,8 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
   const accounts: Array<Record<string, unknown>> = [1120, 1550, 8320, 8330, 8335, 8400, 8500, 8610].map(id => ({ id, is_deleted: false, is_valid: true, code: String(id), title_est: `Konto ${id}`, name_est: `Konto ${id}` }));
   accounts.push({ id: 1390, is_deleted: false, is_valid: true, code: "1390", name_est: "Intressinõue", account_type_est: "Varad" }, { id: 1020, is_deleted: false, is_valid: true, code: "1020", name_est: "Arvelduskonto pangas", account_type_est: "Varad" });
   const api = {
-    readonly: { getAccounts: vi.fn().mockResolvedValue(accounts), getAccountDimensions: vi.fn().mockResolvedValue([]) },
+    readonly: { getAccounts: vi.fn().mockResolvedValue(accounts), getAccountDimensions: vi.fn().mockResolvedValue([{ id: 71, accounts_id: 1020, title_est: "Pank", is_deleted: false }]),
+      getBankAccounts: vi.fn().mockResolvedValue([{ id: 1, accounts_dimensions_id: 71 }]) },
     journals: {
       connectionFingerprint: POOL_CONNECTION,
       invalidateListCache: vi.fn(),

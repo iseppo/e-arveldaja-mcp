@@ -57,7 +57,7 @@ describe("the Lightyear account id says nothing about what is booked", () => {
     for (const id of ["acct-example", " acct-example ", "ACCT-EXAMPLE", "other"]) {
       expect((await tool.run({ mcp_activity: window(item, id) })).payload, id).toMatchObject({ new_entries: 0, duplicates_skipped: 1 });
     }
-    const later = await tool.book({ mcp_activity: window([item, afterDays(item, 1)], "other") });
+    const later = await tool.book({ mcp_activity: window([afterDays(item, 1), item], "other") });
     expect(tool.created, JSON.stringify(later.dry.payload)).toHaveLength(2);
   });
 });

@@ -99,8 +99,8 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   if (funds.length) gainsWarnings.push(`${funds.length} trade(s) are left out because of skip_tickers and are not booked: ${funds.slice(0, 10).map(trade => `${wrapUntrustedOcr(trade.reference)} (${trade.date} ${trade.type} ${wrapUntrustedOcr(trade.ticker)})`).join(", ")}${funds.length > 10 ? `, and ${funds.length - 10} more` : ""}.`);
   if (input.wholeMonth) {
     for (const { reference } of [...trades, ...statementConversions]) {
-      const outcome = outcomes.of(reference), why = outcome.state === "held" && outcome.own ? outcome.message : outcome.state === "booked" && outcome.by === "owner" ? `Entry ${outcome.id}, made by hand, books it.` : undefined;
-      if (why) throw new CostBasisError(`${wrapUntrustedOcr(reference)}: ${why} One journal cannot be made of a month that is partly booked by hand. Book the rest of such a month with one journal per trade.`);
+      const outcome = outcomes.of(reference), why = outcome.state === "held" && outcome.own ? outcome.message : outcome.state === "booked" && ["owner", "key", "earlier"].includes(outcome.by) ? `Entry ${outcome.id} already books it.` : undefined;
+      if (why) throw new CostBasisError(`${wrapUntrustedOcr(reference)}: ${why} One journal cannot be made of a month that is partly booked. Book the rest of such a month with one journal per trade.`);
     }
   }
   const listed = input.wholeMonth ? [] : listedRows([...trades, ...statementConversions], outcomes), isListed = new Set(listed.map(row => row.reference));
