@@ -10,7 +10,7 @@ Details: `mcp_activity` works in `parse_lightyear_statement`, `book_lightyear_tr
 
 Details: `cost_basis.opening_from_history`, with `splits`, `no_split_isins` and `confirmed_opening`. An incomplete history is refused. If your books show other values, give those as `lots`.
 
-**A trade or payment already booked from one source is not booked again from the other.** This now also covers dollars kept at Lightyear and conversions. If the assistant cannot be sure, it holds the row and names the entry to compare. A dollar conversion that belongs to income booked from the other source is not booked again on its own.
+**A trade or payment already booked from one source is not booked again from the other.** This now also covers dollars kept at Lightyear and conversions. If the assistant cannot be sure, it holds the row, names the entry to compare and says how to go on. A dollar conversion that belongs to income booked from the other source is not booked again on its own.
 
 **A dividend is no longer paired with a conversion made earlier the same day.** Dollars exchanged before the dividend arrived cannot come from it. Such a dividend is now treated as dollars kept at Lightyear. Entries already booked do not change.
 

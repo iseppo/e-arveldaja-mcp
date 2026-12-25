@@ -52,7 +52,7 @@ export interface CrossSourceOutcome {
   /** command reference → the other source's journal that already books it. */
   duplicates: Map<string, number>;
   /** command reference → review text and candidate journal ids. */
-  holds: Map<string, { message: string; ids: number[] }>;
+  holds: Map<string, { message: string; ids: number[]; otherName?: string }>;
 }
 
 /** Side and instrument from a title this tool writes; the ticker without an exchange suffix (SAP.DE = SAP). */
@@ -177,8 +177,8 @@ export async function crossSourceTradeCheck(params: {
     const titled = near.filter(j => j.effective_date.slice(0, 10) === date && titleKey(j.title) === key);
     const expected = commands.map(c => ({ ref: c.reference, cents: brokerCents(c.postings, {}, params.target) }));
     const instrument = sideInstrument(commands[0]!.title);
-    const holdGroup = (ids: number[], message: string) => { for (const c of commands) outcome.holds.set(c.reference, { ids, message }); };
     const otherName = source === "mcp" ? "the Account Statement CSV" : "Lightyear MCP activity";
+    const holdGroup = (ids: number[], message: string) => { for (const c of commands) outcome.holds.set(c.reference, { ids, message, otherName }); };
     // Any other near journal of the other source is a suspect when it names
     // the same side and instrument (ticker form or quantity may differ), or
     // moves the same broker cash, or cannot be read and names no trade.
@@ -259,7 +259,12 @@ export function applyCrossSourceOutcome(projection: TradesProjection, outcome: C
     const first = touched.find(() => true)!;
     const detail = outcome.holds.get(first.reference)?.message ??
       `${first.reference} on ${first.date} is already booked from the other source as journal ${outcome.duplicates.get(first.reference)}.`;
-    throw new CostBasisError(`${detail} Positions or the USD pool cannot be carried past it. Start the period after the trades already booked, or reconcile them first.`);
+    const otherName = outcome.holds.get(first.reference)?.otherName;
+    const last = touched.filter(c => outcome.holds.has(c.reference)).map(c => c.date).sort().at(-1);
+    throw new CostBasisError(`${detail} Positions or the USD pool cannot be carried past it. ` + (otherName && last
+      ? `If a named journal books this trade, start the period after it. If not, book the trades through ${last} from ${otherName} as before, then continue from ${
+        isMcpReference(first.reference) ? "Lightyear MCP activity" : "the Account Statement CSV"} with a period that starts on ${shiftDay(last, 1)}.`
+      : "Start the period after the trades already booked, or reconcile them first."));
   }
   projection.planned = projection.planned.map(entry => {
     if (entry.kind !== "command") return entry;

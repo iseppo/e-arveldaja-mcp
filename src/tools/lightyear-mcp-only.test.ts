@@ -622,3 +622,43 @@ describe("the same amounts from both sources", () => {
     expect(nextTrades.exec.payload.created, JSON.stringify(nextTrades.dry.payload)).toBe(1);
   });
 });
+
+it("a switch from the CSV to MCP says at each stop how to go on (FIFO)", async () => {
+  const twins = [twinDeposit("2025-01-02T09:00:00Z", 5000), twinOrder("2026-03-10T10:00:00Z", "Buy", "SAP", 1, 100),
+    twinOrder("2026-03-11T10:00:00Z", "Buy", "SAP", 2, 101), twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 102)];
+  const reporting_method = "efs_micro_abridged_cost";
+  const base = { method: "fifo", complete_statement_confirmed: true, reconciliation_id: "CSV" };
+  type Booked = LightyearTradesPayload & { cost_basis?: { closing_lots: unknown[] } };
+  const csv = async (order: Twin, from: string, through: string, as_of: string, lots: unknown[], before?: PoolToolEnv<unknown>) => {
+    const env = tool<Booked>("trades", before);
+    const { dry, exec } = await env.book({ ...input("csv", [order], from, through), reporting_method, cost_basis: { ...base, as_of, lots, balances_and_fees_reconciled: true } });
+    expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
+    return { env, lots: dry.payload.cost_basis!.closing_lots };
+  };
+  /** Preview from MCP, with the computed holdings confirmed. */
+  const mcp = async (from: string, as_of: string, before: PoolToolEnv<unknown>, ids: object) => {
+    const env = tool<Payload>("trades", before);
+    const call = (opening_from_history: object) => ({ ...input("mcp", twins, from, "2026-04-30", "2020-01-01"), reporting_method, source_switch_boundary_confirmed: true,
+      cost_basis: { ...base, ...ids, as_of, opening_from_history } });
+    const asked = await env.run(call({}));
+    expect(asked.payload.status, JSON.stringify(asked.payload)).toBe("opening_confirmation_required");
+    return { env, args: call({ confirmed_opening: asked.payload.opening_confirmation }) };
+  };
+  const fresh = { reconciliation_id: "MCP", adjustment_id: "SWITCH" };
+
+  const first = await csv(twins[1]!, "2026-03-01", "2026-03-10", "2026-02-28", []);
+  const journal = [...first.env.ledger.keys()].at(-1);
+  const early = await mcp("2026-03-11", "2026-03-10", first.env, fresh);
+  const adjacent = String((await early.env.run(early.args)).payload.error);
+  expect(adjacent).toContain(`journal(s) ${journal} `);
+  expect(adjacent).toContain("book the trades through 2026-03-11 from the Account Statement CSV as before, then continue from Lightyear MCP activity with a period that starts on 2026-03-12");
+
+  const second = await csv(twins[2]!, "2026-03-11", "2026-03-11", "2026-03-10", first.lots, first.env);
+  const same = await mcp("2026-03-12", "2026-03-11", second.env, {});
+  const lots = String((await same.env.run(same.args)).payload.error);
+  expect(lots).toMatch(/change of source.*new reconciliation_id.*separate adjustment_id/s);
+
+  const next = await mcp("2026-03-12", "2026-03-11", second.env, fresh);
+  const { dry, exec } = await next.env.book(next.args);
+  expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
+});

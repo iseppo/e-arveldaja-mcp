@@ -308,7 +308,8 @@ export function bindPriorHistory(commands: TradeClaim[], evidence: readonly Jour
   }
 }
 
-const mismatch = "Opening positions or investment ledger differ from the last recorded closing lots. Compare the registered holdings, accounts, dimensions, amounts and fees. For a documented adjustment or account transfer supply a new reconciliation_id and a separate adjustment_id.";
+const mismatch = "Opening positions or investment ledger differ from the last recorded closing lots. Compare the registered holdings, accounts, dimensions, amounts and fees. For a documented adjustment or account transfer supply a new reconciliation_id and a separate adjustment_id. " +
+  "After a change of source between the CSV and Lightyear MCP the FIFO lots name the same orders differently: if quantities and amounts agree, confirm this with the owner, then repeat with a new reconciliation_id and a separate adjustment_id, and confirm the opening holdings again when asked.";
 
 /** A trade that shows the company's cost method. Without `method` it used the broker's cost and nothing says which. */
 interface MethodEvidence {
