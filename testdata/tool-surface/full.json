@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 263455,
+    "toolsListBytes": 263479,
     "descriptionsBytes": 37476,
-    "inputSchemasBytes": 189229,
+    "inputSchemasBytes": 189253,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 15585
@@ -7098,7 +7098,7 @@
             "type": "boolean"
           },
           "expected_usd_holding": {
-            "description": "USD cash + ICSUSSDP value Lightyear shows for as_of. Required for revalue. For opening only when the statement does not show it.",
+            "description": "USD cash + ICSUSSDP value Lightyear shows for as_of. Required for revalue. For opening when the statement does not show it. If it does, both must agree.",
             "type": "number"
           },
           "file_path": {

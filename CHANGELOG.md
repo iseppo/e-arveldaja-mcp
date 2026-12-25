@@ -24,6 +24,12 @@ Details: `cost_basis.opening_from_history`, with `splits`, `no_split_isins` and 
 
 Details: the rule covers trades, income, conversions, dollars kept at Lightyear and monthly entries, and counts drafts but not deleted entries. Entries with an old Lightyear number without `LY:` count as the statement file's. An entry you made by hand closes only its own day, and only for the Lightyear connection. Revaluations, deposits and withdrawals count for neither source. Income is held with `lightyear_other_source_day`.
 
+**A purchase, sale or currency exchange that you already booked by hand is no longer booked again.** Before, only income was compared with entries you made yourself. Now the assistant also holds a trade or the fee of an exchange when an entry without a Lightyear number moves the same amount on the Lightyear cash account. It names the entry, and you decide whether it is the same one.
+
+Details: same account, amount and direction, from one day before the trade to seven days after it (`candidate_journal_ids`). If it is the same, set the entry's document number to `LY:` and the reference. If not, book the row by hand with that number. Later dollar trades wait until then. An entry numbered with the bare order number is now also found up to seven days later.
+
+**Movements that settle after their month was booked are always named.** Before, they could be missed when the next month had no trades, or when two exchanges cancelled each other out in dollars.
+
 **The question after changing from the statement file to the Lightyear connection now gives the right reason.** It said that the file uses Estonian time. Both sources use UTC. The real reason is that a file downloaded before its last day ended lacks that day's later trades. The assistant now asks you to compare that whole day.
 
 Details: `lightyear_source_switch_boundary` still stops in the same cases; only the texts changed, also in the month-edge messages of `book_lightyear_trades`. For a trade of the last day that a file-based monthly entry may lack, the message now says to book it by hand if it is missing there.
