@@ -1,0 +1,62 @@
+/**
+ * One synthetic movement written both ways: as the rows of the statement CSV and as an item of Lightyear MCP listActivity.
+ * Times are UTC in both. The CSV prints rates with five decimals, MCP gives them unrounded.
+ */
+const SECURITIES = {
+  AMD: { type: "COMMON_STOCK", currency: "USD", symbol: "AMD", isin: "US0079031078" },
+  SAP: { type: "COMMON_STOCK", currency: "EUR", symbol: "SAP", isin: "DE0007164600" },
+  ICSUSSDP: { type: "FUND", currency: "USD", symbol: "ICSUSSDP", isin: "IE00B44QSF52" },
+} as const;
+export type TwinSecurity = keyof typeof SECURITIES;
+export type TwinItem = { type: string; bookedTime: string } & Record<string, unknown>;
+export interface Twin { rows: string[][]; item: TwinItem }
+
+const money = (amount: number, currency: string) => ({ amount: Number(amount.toFixed(2)), currency });
+const printed = (value: number) => value.toFixed(2);
+/** "2026-03-10T14:00:00Z" as the statement prints it. */
+const csvTime = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)} ${iso.slice(11, 19)}`;
+
+export function twinOrder(time: string, side: "Buy" | "Sell", security: TwinSecurity, quantity: number, price: number, fee = 0, bookedTime = time): Twin {
+  const { currency, isin } = SECURITIES[security], net = quantity * price, cash = side === "Buy" ? net + fee : net - fee;
+  return {
+    rows: [[csvTime(time), `OR-${time.replace(/\D/g, "")}`, security, isin, side, String(quantity), currency, String(price), printed(side === "Buy" ? cash : net), "0", printed(fee), printed(side === "Buy" ? net : cash), "0"]],
+    item: { type: security === "ICSUSSDP" ? side === "Buy" ? "SAVINGS_DEPOSIT" : "SAVINGS_WITHDRAWAL" : "ORDER", state: "COMPLETE", time, bookedTime, instrumentId: security,
+      amount: money(side === "Buy" ? -cash : cash, currency),
+      details: { side: side.toUpperCase(), filledQuantity: quantity, fillTime: time, averagePrice: { amount: price, currency }, valueExcludingFees: money(net, currency),
+        totalCostOrProceeds: money(cash, currency), fees: fee ? { EXECUTION_FEE: money(fee, currency) } : {}, conversions: [] } },
+  };
+}
+/** `paid` leaves in `from`, fee included; `received` arrives in the other currency. */
+export function twinConversion(time: string, from: "EUR" | "USD", paid: number, received: number, fee = 0, bookedTime = time): Twin {
+  const to = from === "EUR" ? "USD" : "EUR", rate = received / (paid - fee), ref = `CN-${time.replace(/\D/g, "")}`;
+  const source = [csvTime(time), ref, from, "", "Conversion", "", from, "", printed(-paid), rate.toFixed(5), printed(fee), printed(fee - paid), "0"];
+  const target = [csvTime(time), ref, to, "", "Conversion", "", to, "", printed(received), (1 / rate).toFixed(5), "0", printed(received), "0"];
+  return {
+    rows: [source, target],
+    item: { type: "CONVERSION", state: "COMPLETE", time, bookedTime, amount: money(received, to),
+      details: { fromAmount: money(paid, from), toAmount: money(received, to), rate, fee: money(fee, from) } },
+  };
+}
+export function twinIncome(time: string, kind: "Dividend" | "Interest", currency: "EUR" | "USD", gross: number, tax = 0, bookedTime = time): Twin {
+  const security: TwinSecurity = currency === "USD" ? "AMD" : "SAP", shown = kind === "Dividend";
+  return {
+    rows: [[csvTime(time), `IN-${time.replace(/\D/g, "")}`, shown ? security : "", shown ? SECURITIES[security].isin : "", kind, "", currency, "", printed(gross), "0", "0", printed(gross - tax), printed(tax)]],
+    item: { type: kind.toUpperCase(), state: "COMPLETE", time, bookedTime, ...(shown ? { instrumentId: security } : {}), amount: money(gross - tax, currency),
+      details: { grossAmount: money(gross, currency), netAmount: money(gross - tax, currency), taxAmount: money(tax, currency), originalCurrency: currency, payoutCurrency: currency } },
+  };
+}
+export function twinDeposit(time: string, amount: number): Twin {
+  return {
+    rows: [[csvTime(time), `DT-${time.replace(/\D/g, "")}`, "", "", "Deposit", "", "EUR", "", printed(amount), "0", "0", printed(amount), "0"]],
+    item: { type: "DEPOSIT", state: "COMPLETE", time, bookedTime: time, amount: money(amount, "EUR"), details: { amount: money(amount, "EUR") } },
+  };
+}
+
+export const twinRows = (twins: readonly Twin[]) => twins.flatMap(twin => twin.rows);
+/** listActivity answers, newest first, `size` items a page (a full page is 50 in Lightyear). */
+export function twinPages(twins: readonly Twin[], size = 50) {
+  const items = twins.map(twin => twin.item).sort((a, b) => b.bookedTime.localeCompare(a.bookedTime));
+  return Array.from({ length: Math.max(1, Math.ceil(items.length / size)) }, (_, page) => ({
+    page, response: { hasMore: (page + 1) * size < items.length, items: items.slice(page * size, (page + 1) * size), instruments: SECURITIES },
+  }));
+}
