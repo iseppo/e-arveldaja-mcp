@@ -29,16 +29,17 @@ export function startLineOf(records: readonly UsdPoolRecord[], scope: Scope): Us
 
 /**
  * The last day that anything made by a version up to 0.64 stands on: its journals name no movement by its key, so nothing after
- * the start line may be one of them.
+ * the start line may be one of them. Without a start line, the last day of any entry of these tools.
  */
 export function lastEarlierDay(journals: readonly Journal[], records: readonly UsdPoolRecord[], history: readonly TradeHistoryRow[], scope: Scope): string | undefined {
-  const isNew = (reference: string) => isMovementKey(reference);
   // What stands after a start line is of this version.
   const started = records.filter(isStartLine).filter(record => isOf(record, scope)).map(record => record.as_of).sort()[0];
+  // When this computer has lost the start line, it has lost what the entries did to the USD as well.
+  const isNew = (reference: string) => started !== undefined && isMovementKey(reference);
   const days = [
     ...journals.flatMap(journal => {
       const number = String(journal.document_number ?? "").trim(), name = number.replace(/^LY:/, "");
-      const isEarlier = /^LY:MONTH:\S+$/.test(number) || (/^LY:/.test(number) && !/^LY:MONTH:/.test(number) && !isNew(name)) || (/^(?:OR|CN|IN|RW|DD)-/.test(number) && !isNew(name));
+      const isEarlier = (started === undefined && /^LY:/.test(number)) || /^LY:MONTH:\S+$/.test(number) || (/^LY:/.test(number) && !/^LY:MONTH:/.test(number) && !isNew(name)) || (/^(?:OR|CN|IN|RW|DD)-/.test(number) && !isNew(name));
       return isEarlier && !journal.is_deleted && journal.effective_date && onBroker(journal.postings, { lightyear_account: undefined, broker_account: scope.broker_account, ...(scope.broker_dimension_id === undefined ? {} : { broker_dimension_id: scope.broker_dimension_id }) }) !== false
         ? [journal.effective_date.slice(0, 10)] : [];
     }),
@@ -58,8 +59,8 @@ const money = (cents: number, currency: string) => `${(cents / 100).toFixed(2)} 
 export function startLineMissing(rows: readonly AccountStatementRow[], earlier: string | undefined, through: string): string {
   const first = rows.map(row => parseLightyearDate(row.date)).sort()[0], as_of = earlier ?? (first === undefined ? through : addUtcDays(first, -1));
   return `This Lightyear account has no confirmed start yet, so nothing is booked. ` + (as_of > through
-    ? `Earlier versions booked entries dated up to ${as_of}, and the start has to be on that day or later. It can be confirmed from ${completeFrom(as_of)} on, when everything of that day has settled.`
-    : `The owner confirms once what Lightyear held at the end of a day${earlier === undefined ? "" : ", here the last one with entries of an earlier version"}: run book_lightyear_fx_revaluation with mode "opening" and as_of ${as_of}, then repeat this preview. Movements up to that day are never booked by these tools.`);
+    ? `These tools booked entries dated up to ${as_of}, and the start has to be on that day or later. It can be confirmed from ${completeFrom(as_of)} on, when everything of that day has settled.`
+    : `The owner confirms once what Lightyear held at the end of a day${earlier === undefined ? "" : ", here the last one with entries of these tools"}: run book_lightyear_fx_revaluation with mode "opening" and as_of ${as_of}, then repeat this preview. Movements up to that day are never booked by these tools.`);
 }
 
 /** Movements up to the end of a day that no entry known to these tools books, for the owner who confirms the start line. */

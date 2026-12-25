@@ -66,14 +66,6 @@ async function broken(rows: Row[], split: string, opening: number | null, method
     const refused = await run(MCP, FORWARD, begin());
     if (!/activity_identical_items/.test(refused.text) || journals(refused).length || events(refused).length) found.push("3 equal MCP items are not refused");
   }
-  // Income that an earlier version booked without a USD pool enters it later, once, as if it had always been there.
-  if (!rows.some(row => row.kind === "income" && rows.some(other => other.kind === "out" && day(other) === day(row) && Math.abs(other.usd + row.usd) <= 1))) {
-    const income = await book(rows, CSV, ["distributions"], begin(), first), kept = journals(income).map(journal => ({ ...journal, registered: true }));
-    // It is saved with the first trade (or the month-end valuation, see the opening tests). Until then nothing has left the pool.
-    const later = await run(CSV, FORWARD, { ...begin(), journals: kept, ...(opening === null ? {} : { pool: records(income).filter(record => record.record === "checkpoint") }) });
-    const waits = !events(later).length && events(base).every(event => event.kind === "distribution_in");
-    if (!waits && !same(later, base)) found.push("9 income without a pool record");
-  }
   // A security left out of a run holds what comes after it.
   const skipped = await book(rows, { ...CSV, withoutLots: true, skip: "MSFT" }, FORWARD, begin(), first);
   found.push(...conserved(skipped, rows, before, undefined, { lots: false, skip: true }).map(name => `8 left out: ${name}`));
@@ -108,7 +100,7 @@ async function inTwoReadings(rows: Row[], split: string, begin: Books, read: Par
   const end = /End the period on (\d{4}-\d\d-\d\d)/.exec(one.text)?.[1];
   if (end) { from = dayAfter(end); one = await book(rows, { ...part, through: end }, FORWARD, one, first); }
   now(TODAY);
-  const two = await book(rows, { ...MCP, ...read, from }, FORWARD, one, first), start = /period that starts on or before (\d{4}-\d\d-\d\d)/.exec(two.text)?.[1];
+  const two = await book(rows, { ...MCP, ...read, from }, FORWARD, one, first), start = /The first held row is .{0,200}? of (\d{4}-\d\d-\d\d)/.exec(two.text)?.[1];
   return start ? book(rows, { ...MCP, ...read, from: start }, FORWARD, two, first) : two;
 }
 

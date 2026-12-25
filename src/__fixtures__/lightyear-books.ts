@@ -249,9 +249,9 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   const found: string[] = [], booked = rows.filter(row => times(books, row) > 0), after = held(books);
   if (rows.some(row => times(books, row) > 1)) found.push("1 booked twice");
   if (!books.refused && rows.some(row => row.kind !== "fund" && !(skip && isSkipped(row)) && !booked.includes(row) && !named(books, row))) found.push("1 missing");
-  // The average cost of what leaves depends on every earlier movement.
+  // The average cost of what leaves depends on every earlier movement. Income and a purchase of USD have a value of their own.
   const place = (row: Row) => row.at + (row.usd < 0 ? 1 : 0), first = rows.filter(row => row.kind !== "fund" && row.usd !== 0 && !booked.includes(row)).map(place).sort()[0];
-  if (first !== undefined && booked.some(row => !seen(row) && !["fund", "income"].includes(row.kind) && row.usd !== 0 && place(row) > first)) found.push("2 booked behind a held row");
+  if (first !== undefined && booked.some(row => !seen(row) && !["fund", "income", "in"].includes(row.kind) && row.usd !== 0 && place(row) > first)) found.push("2 booked behind a held row");
   const model = valued(booked, before, rateOf), moved = (id: number) => onAccount(books, id) - already(id);
   if (after.usd !== model.usd) found.push("2 pool USD is not the USD of the booked rows");
   if (after.eur !== model.eur) found.push("2 EUR value of the USD");

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, files, forgetBooks, held, journals, moveBooks, named, OTHER_ID, rateOf, refsOf, start, TODAY, type Books, type Part, type Source } from "../__fixtures__/lightyear-books.js";
+import { book, events, files, forgetBooks, held, journals, moveBooks, named, OTHER_ID, rateOf, refsOf, start, TODAY, type Books, type Part, type Source } from "../__fixtures__/lightyear-books.js";
 import { valued } from "../__fixtures__/lightyear-ledger-model.js";
 import { movement, random, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
 import { over, seeds } from "../__fixtures__/lightyear-seeds.js";
@@ -56,8 +56,9 @@ function story(seed: number) {
   if (seed % 5 < 3 && chosen.length) add("some", Number(chosen.at(-1)!.at.slice(5, 7)) - 3, chosen, chosen.at(-1)!.at.slice(0, 10), 1550);
   return { rows, entries, pick, next };
 }
-/** By how many entries that the tools made a row is in the books. */
-const own = (books: Books, row: Row) => { const numbers = refsOf(row).map(ref => `LY:${ref}`); return journals(books).filter(journal => !journal.is_deleted && journal.id! >= 9000 && numbers.includes(journal.document_number!)).length; };
+/** By how many entries of the tools a row is in the books. A conversion without a fee needs no journal, only its event. */
+const own = (books: Books, row: Row) => { const refs = refsOf(row), numbers = refs.map(ref => `LY:${ref}`); return journals(books).filter(journal => !journal.is_deleted && journal.id! >= 9000 && numbers.includes(journal.document_number!)).length
+  + events(books).filter(event => event.journal_id === null && !event.covered_by && refs.includes(event.ref)).length; };
 
 it(`every movement of three months is booked once or named, over ${seeds.length} random histories`, () => over(async seed => {
   const { rows, entries, pick, next } = story(seed), found: string[] = [], log: string[] = [];

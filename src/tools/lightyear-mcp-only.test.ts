@@ -177,7 +177,7 @@ describe("USD kept at Lightyear from MCP activity", () => {
     const changed = [twinIncome("2026-03-10T09:00:00Z", "Dividend", "USD", 41, 6), twinIncome("2026-03-10T10:00:00Z", "Interest", "USD", 5)];
     const result = await tool<LightyearDistributionsPayload>("distributions", income).run(input("mcp", changed, ...MARCH));
     expect(result.payload, JSON.stringify(result.payload)).toMatchObject({ new_entries: 1, duplicates_skipped: 0, review_required: 1 });
-    expect(JSON.stringify(result.payload.results.find(row => row.status === "manual_review"))).toMatch(/IN-20260310T090000-DIVIDEND-USD-AMD.*usd_pool_source_changed/);
+    expect(JSON.stringify(result.payload.results.find(row => row.status === "manual_review"))).toMatch(/IN-20260310T090000-DIVIDEND-USD-AMD.*Journal 9001 dated 2026-03-10/);
   });
 
   it("revalues the pool at a period end from the activity, as from the CSV", async () => {
