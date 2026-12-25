@@ -7,6 +7,7 @@ const SECURITIES = {
   AMD: { type: "COMMON_STOCK", currency: "USD", symbol: "AMD", isin: "US0079031078" },
   MSFT: { type: "COMMON_STOCK", currency: "USD", symbol: "MSFT", isin: "US5949181045" },
   SAP: { type: "COMMON_STOCK", currency: "EUR", symbol: "SAP", isin: "DE0007164600" },
+  BRICEKSP: { type: "FUND", currency: "EUR", symbol: "BRICEKSP", isin: "IE000GWTNRJ7" },
   ICSUSSDP: { type: "FUND", currency: "USD", symbol: "ICSUSSDP", isin: "IE00B44QSF52" },
 } as const;
 export type TwinSecurity = keyof typeof SECURITIES;
@@ -50,17 +51,19 @@ export function twinConversion(time: string, from: "EUR" | "USD", paid: number, 
   };
 }
 export function twinIncome(time: string, kind: "Dividend" | "Interest" | "Distribution", currency: "EUR" | "USD", gross: number, tax = 0, bookedTime = time): Twin {
-  const fund = kind === "Distribution", security: TwinSecurity = fund ? "ICSUSSDP" : currency === "USD" ? "AMD" : "SAP", shown = kind !== "Interest";
+  const fund = kind === "Distribution", security: TwinSecurity = fund ? currency === "EUR" ? "BRICEKSP" : "ICSUSSDP" : currency === "USD" ? "AMD" : "SAP", shown = kind !== "Interest";
   return {
     rows: [[csvTime(time), `IN-${time.replace(/\D/g, "")}`, shown ? security : "", shown ? SECURITIES[security].isin : "", kind, "", currency, "", printed(gross), "0", "0", printed(gross - tax), printed(tax)]],
     item: { type: fund ? "INTEREST" : kind.toUpperCase(), state: "COMPLETE", time, bookedTime, ...(shown ? { instrumentId: security } : {}), amount: money(gross - tax, currency),
       details: { grossAmount: money(gross, currency), netAmount: money(gross - tax, currency), taxAmount: money(tax, currency), originalCurrency: currency, payoutCurrency: currency, ...(fund ? { isSavingsInstrument: true } : {}) } },
   };
 }
-export function twinDeposit(time: string, amount: number): Twin {
+/** A negative amount is a withdrawal. */
+export function twinDeposit(time: string, amount: number, currency: "EUR" | "USD" = "EUR"): Twin {
+  const isIn = amount > 0;
   return {
-    rows: [[csvTime(time), `DT-${time.replace(/\D/g, "")}`, "", "", "Deposit", "", "EUR", "", printed(amount), "0", "0", printed(amount), "0"]],
-    item: { type: "DEPOSIT", state: "COMPLETE", time, bookedTime: time, amount: money(amount, "EUR"), details: { amount: money(amount, "EUR") } },
+    rows: [[csvTime(time), `${isIn ? "DT" : "WL"}-${time.replace(/\D/g, "")}`, "", "", isIn ? "Deposit" : "Withdrawal", "", currency, "", printed(amount), "0", "0", printed(amount), "0"]],
+    item: { type: isIn ? "DEPOSIT" : "WITHDRAWAL", state: "COMPLETE", time, bookedTime: time, amount: money(amount, currency), details: { amount: money(Math.abs(amount), currency) } },
   };
 }
 

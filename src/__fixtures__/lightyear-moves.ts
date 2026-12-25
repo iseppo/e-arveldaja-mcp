@@ -25,7 +25,7 @@ export function movement(spec: Spec): Row {
   return { id, at, kind, usd: moved, eur: cash, fee: kind === "in" ? fee : kind === "out" ? Math.round(fee / 1.25) : 0, cost: kind === "income" ? tax : kind === "buy" || kind === "sell" ? fee : 0, twin, ref };
 }
 
-function random(seed: number): () => number {
+export function random(seed: number): () => number {
   let state = seed >>> 0;
   return () => { state = (state + 0x6D2B79F5) >>> 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vitest";
@@ -8,6 +8,7 @@ import { poolSourceDigest } from "../lightyear/pool-statement.js";
 import { statementPool } from "../lightyear/statement-events.js";
 import type { UsdPoolRecord } from "../lightyear/usd-pool.js";
 import { tradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { STATE_STORE_FILES } from "../tools/accounting-data-transfer.js";
 import type { Journal } from "../types/api.js";
 import { lightyearStatementCsv } from "./lightyear-rows.js";
 import { valued, type Held } from "./lightyear-ledger-model.js";
@@ -26,6 +27,14 @@ const ORIGINAL_RULES_DIR = process.env.EARVELDAJA_RULES_DIR;
 export function freshBooks(): void {
   process.env.EARVELDAJA_RULES_DIR = join(mkdtempSync(join(tmpdir(), "ly-books-")), "accounting-rules");
   resetAccountingRulesCache();
+}
+/** A new installation that has only what the export of the company's data carries. The USD pool of the tests is in memory and stays. */
+export function moveBooks(): void {
+  const from = process.env.EARVELDAJA_RULES_DIR!;
+  freshBooks();
+  const to = process.env.EARVELDAJA_RULES_DIR!;
+  mkdirSync(to, { recursive: true });
+  for (const file of STATE_STORE_FILES) if (existsSync(join(from, file))) copyFileSync(join(from, file), join(to, file));
 }
 export function forgetBooks(): void {
   vi.useRealTimers();
@@ -128,7 +137,7 @@ export interface Part {
 }
 /** The first deposit of an account. */
 export const deposit = (at: string): Twin => twinDeposit(at, 1_000_000);
-export function input({ source, from, through, readFrom = "2026-02-15", readTo = TODAY, month, account: id = "acct-example" }: Part, rows: readonly Row[], first: readonly Twin[] = []): Record<string, unknown> {
+export function input({ source, from, through, readFrom = "2026-02-15", readTo = new Date().toISOString().slice(0, 10), month, account: id = "acct-example" }: Part, rows: readonly Row[], first: readonly Twin[] = []): Record<string, unknown> {
   const twins = [...first, ...rows.map(row => row.twin)];
   if (source === "mcp") {
     return { mcp_activity: { account_id: id, booked_through: readTo, reconciled: true, ...(month ? { month } : { from, through }), read_from: readFrom,
@@ -235,7 +244,7 @@ export function mcpRef(row: Row, account_id = "acct-example"): string {
   mcpRefs.set(key, ref);
   return ref;
 }
-const refsOf = (row: Row) => [row.ref, mcpRef(row), mcpRef(row, OTHER_ID)];
+export const refsOf = (row: Row) => [row.ref, mcpRef(row), mcpRef(row, OTHER_ID)];
 /** How often a row is in the books, from either source: by its own entry or its pool event. */
 export const times = (books: Books, row: Row) => {
   const refs = refsOf(row);

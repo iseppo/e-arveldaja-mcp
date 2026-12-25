@@ -128,7 +128,7 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
     return { created_object_id: id };
   });
   const accounts: Array<Record<string, unknown>> = [1120, 1550, 8320, 8330, 8335, 8400, 8500, 8610].map(id => ({ id, is_deleted: false, is_valid: true, code: String(id), title_est: `Konto ${id}`, name_est: `Konto ${id}` }));
-  accounts.push({ id: 1020, is_deleted: false, is_valid: true, code: "1020", name_est: "Arvelduskonto pangas", account_type_est: "Varad" });
+  accounts.push({ id: 1390, is_deleted: false, is_valid: true, code: "1390", name_est: "Intressinõue", account_type_est: "Varad" }, { id: 1020, is_deleted: false, is_valid: true, code: "1020", name_est: "Arvelduskonto pangas", account_type_est: "Varad" });
   const api = {
     readonly: { getAccounts: vi.fn().mockResolvedValue(accounts), getAccountDimensions: vi.fn().mockResolvedValue([]) },
     journals: {
