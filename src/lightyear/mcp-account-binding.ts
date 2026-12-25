@@ -26,6 +26,7 @@ const keyOf = (target: McpAccountTarget) =>
   `${target.lightyear_account}:${target.broker_account}:${target.broker_dimension_id ?? ""}`;
 
 export const mcpAccountBindings = createConnectionScopedBundleStore<McpAccountBinding>({
+  besideRulesFile: true,
   fileName: "lightyear-mcp-account-bindings.json",
   label: "Lightyear MCP account bindings",
   keyOf,
@@ -59,7 +60,7 @@ function mismatchMessage(target: McpAccountTarget): string {
 /**
  * Check (and with `persist`, record) the MCP account binding. Without a
  * binding the first booking creates one; `rebind` replaces a different one.
- * Single-file rules mode has no store: fail closed.
+ * Without a store: fail closed.
  */
 export function checkMcpAccountBinding(target: McpAccountTarget, digest: string, rebind: boolean, persist: boolean): McpAccountBindingIssue | undefined {
   const accepts = (own: readonly McpAccountBinding[]) => {
@@ -70,7 +71,7 @@ export function checkMcpAccountBinding(target: McpAccountTarget, digest: string,
     mcpAccountBindings.reset();
     const own = mcpAccountBindings.read();
     if (own === null) {
-      return { code: UNAVAILABLE, message: "Lightyear MCP bookings need the company rules bundle to remember the Lightyear account id. Single-file EARVELDAJA_RULES_FILE mode cannot store it. Nothing is written. Use the Account Statement CSV." };
+      return { code: UNAVAILABLE, message: "Lightyear MCP bookings need the company's rules folder to remember the Lightyear account id. Nothing is written. Use the Account Statement CSV." };
     }
     if (!accepts(own)) return { code: MISMATCH, message: mismatchMessage(target) };
     if (!persist || own.some(row => keyOf(row) === keyOf(target) && row.account_digest === digest)) return undefined;

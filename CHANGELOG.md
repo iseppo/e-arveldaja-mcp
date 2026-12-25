@@ -12,6 +12,10 @@ Details: `mcp_activity` works in `parse_lightyear_statement`, `book_lightyear_tr
 
 Details: a purchase is valued at the ECB rate of its day, a sale and income as before; the exchange result goes to `fx_account` (8500) and the fee of an exchange to `fee_account` (8335). An exchange without a fee or difference is only recorded. An automatic start at zero needs the whole history from the first deposit; otherwise use `book_lightyear_fx_revaluation` with `mode: "opening"`, which books no journal. `usd_pool_opening_day` names the day. If you give one statement file per month, value the previous month end first, as before. Exchanges in the file whose printed rate is only rounded are now booked. USD income is always valued at the ECB rate, whatever `fx_source` says. Other currencies than USD are still booked with their own exchange.
 
+**Lightyear can now be booked when you keep your rules in one file.** With `EARVELDAJA_RULES_FILE`, every Lightyear booking was refused before, because there was nowhere to remember what was booked. Now those records are kept in a folder beside your rules file. The rules file itself does not change.
+
+Details: the folder is `<rules file>.data` and holds the USD balance, trade history, cost method, pending entries and account binding. Every record belongs to one company, also when several companies share the file. `accounting_data_transfer` and `save_lightyear_booking_frequency` still need a rules folder (`EARVELDAJA_RULES_DIR`).
+
 **You no longer have to type your opening holdings.** The assistant computes them from the whole Lightyear history and shows them. Nothing is booked until you confirm them. If a security's price jumped as in a share split, it asks you for the ratio and never guesses.
 
 Details: `cost_basis.opening_from_history`, with `splits`, `no_split_isins` and `confirmed_opening`. The question names the investment and broker accounts, and a confirmation counts only for those accounts. An incomplete history is refused. If your books show other values, give those as `lots`.

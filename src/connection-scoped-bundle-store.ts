@@ -18,7 +18,7 @@ import { MAX_JSON_INPUT_SIZE } from "./tools/crud/shared.js";
  * connections), reads keep only this connection's records, and writes run
  * under the bundle lock with an atomic private write. In single-file rules mode
  * (EARVELDAJA_RULES_FILE) there is no bundle dir: `read()` returns null (feature
- * off) and writes throw.
+ * off) and writes throw, unless the store asks for `besideRulesFile`.
  */
 export interface ConnectionScopedBundleStore<T> {
   /** This connection's records, or null when the store is unavailable (single-file mode). */
@@ -68,6 +68,8 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
   label: string;
   maxEntries: number;
   keyOf: (record: T) => string;
+  /** Keep the store in single-file rules mode as well, in the folder `<rules file>.data`. */
+  besideRulesFile?: true;
   /** Rebind identity-bearing fields after ownership filtering, including on locked writes. */
   normalizeOwn?: (records: readonly T[]) => T[];
 }): ConditionalConnectionScopedBundleStore<T> {
@@ -92,7 +94,7 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
   }
 
   function write(mutate: (existing: Array<Persisted<T>>) => Array<Persisted<T>> | null): boolean {
-    const path = resolveBundleStorePath(options.fileName);
+    const path = resolveBundleStorePath(options.fileName, "normal", options.besideRulesFile);
     if (!path) {
       throw new Error(`${options.label} require bundle storage; single-file EARVELDAJA_RULES_FILE mode is not supported.`);
     }
@@ -128,13 +130,13 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
 
   return {
     readOnly() {
-      const path = resolveBundleStorePath(options.fileName, "readOnly");
+      const path = resolveBundleStorePath(options.fileName, "readOnly", options.besideRulesFile);
       if (!path) return null;
       const accept = (r: Persisted<T>) => checkBundleRecordIdentity(r.connectionIdentity, options.label, "readOnly").accept;
       return storeFileExists(path) ? strip(readPersisted(path, accept), accept) : [];
     },
     read() {
-      const path = resolveBundleStorePath(options.fileName);
+      const path = resolveBundleStorePath(options.fileName, "normal", options.besideRulesFile);
       if (!path) return null;
       const key = `${path}\n${bundleRecordIdentityCacheKey()}`;
       if (cache && cache.key === key) return cache.value;

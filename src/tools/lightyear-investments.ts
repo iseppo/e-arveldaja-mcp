@@ -646,7 +646,7 @@ async function reservationFailure(
     });
   } catch (error) {
     if (error instanceof LockBusyError) throw error;
-    return planErrorResult("lightyear_history_unavailable", "Cannot read pending Lightyear journals. Restore the original company's rules bundle and reconcile interrupted bookings before retrying. Single-file EARVELDAJA_RULES_FILE mode cannot book even EUR rows. Preserve the rules and migrate to a company bundle (EARVELDAJA_RULES_DIR).");
+    return planErrorResult("lightyear_history_unavailable", "Cannot read pending Lightyear journals. Restore the original company's rules folder (EARVELDAJA_RULES_DIR, or the .data folder beside EARVELDAJA_RULES_FILE) and reconcile interrupted bookings before retrying.");
   }
 }
 
@@ -1727,7 +1727,7 @@ export function registerLightyearTools(
 ): void {
   const usdPoolStore = deps.usdPoolStore ?? defaultUsdPoolStore;
   const frequencyStore = deps.bookingFrequency ?? { history: getLightyearBookingFrequencyHistory, save: saveLightyearBookingFrequency };
-  const bundleRequirement = " Requires the company rules bundle. EARVELDAJA_RULES_FILE single-file mode cannot book Lightyear, including EUR rows.";
+  const bundleRequirement = " Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).";
   assertRuntimeSafetyContext(runtimeSafetyContext);
 
   /** mcp_activity as given: pages, page files or an activity_ref of this company. */

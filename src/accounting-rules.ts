@@ -1236,10 +1236,13 @@ export function readBoundedBundleJson(path: string, label: string): unknown {
   return safeJsonParse(readFileSync(path, "utf8"), label);
 }
 
-/** Path of a JSON store file in the bundle dir; null in single-file legacy mode (no bundle dir). */
-export function resolveBundleStorePath(fileName: string, mode: "normal" | "readOnly" = "normal"): string | null {
+/**
+ * Path of a JSON store file in the bundle dir. In single-file legacy mode there is no bundle dir: null, or with
+ * `besideRulesFile` the folder `<rules file>.data`. Every record carries its connection, so companies may share it.
+ */
+export function resolveBundleStorePath(fileName: string, mode: "normal" | "readOnly" = "normal", besideRulesFile = false): string | null {
   const storage = resolveStorage(mode);
-  if (storage.mode === "file") return null;
+  if (storage.mode === "file") return besideRulesFile ? resolve(`${storage.file}.data`, fileName) : null;
   return resolve(storage.dir, fileName);
 }
 

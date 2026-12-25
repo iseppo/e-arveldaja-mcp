@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -1194,9 +1194,12 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(pendingJournals(new Set(["OR-LAST"])).map(row => row.journal_id)).toEqual([null]);
   });
 
-  it("explains ordinary booking recovery when the rules bundle is unavailable", async () => {
+  it("explains ordinary booking recovery when the kept records cannot be read", async () => {
     load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
-    vi.stubEnv("EARVELDAJA_RULES_FILE", "/tmp/ly-test-single-rules.md");
+    const rules = join(mkdtempSync(join(tmpdir(), "ly-damaged-")), "rules.md");
+    mkdirSync(`${rules}.data`);
+    writeFileSync(join(`${rules}.data`, "lightyear-pending-journals.json"), "{not json");
+    vi.stubEnv("EARVELDAJA_RULES_FILE", rules);
     try {
       const env = tradesTool();
       const dry = await env.run({ ...withGains, dry_run: true });

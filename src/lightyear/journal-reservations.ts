@@ -12,6 +12,7 @@ export interface JournalReservation extends LightyearRefLookup {
 }
 
 export const journalReservations = createConnectionScopedBundleStore<JournalReservation>({
+  besideRulesFile: true,
   fileName: "lightyear-pending-journals.json",
   label: "Pending Lightyear journals",
   keyOf: row => row.reference,

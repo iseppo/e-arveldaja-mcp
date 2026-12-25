@@ -69,7 +69,7 @@ User-facing phases:
 4. Preview and book necessary distributions with separate approval (Step 5). Then run the final trade preview (Step 4).
 5. Book only approved categories. Confirm reviewed drafts separately before period-end revaluation.
 
-Check prior bookings across all Lightyear accounts of this company. A changed file name, currency or transaction type can still refer to the same movement. If the USD history is unavailable (`usd_pool_unavailable`), even EUR rows are held. Restore the company's original accounting-rules bundle. Single-file `EARVELDAJA_RULES_FILE` mode cannot book Lightyear. For a first migration, preserve the rules, unset that variable, migrate them to a dedicated company bundle (`EARVELDAJA_RULES_DIR`) and reconcile existing bookings. Never create an empty history to clear a hold.
+Check prior bookings across all Lightyear accounts of this company. A changed file name, currency or transaction type can still refer to the same movement. If the USD history is unavailable (`usd_pool_unavailable`), even EUR rows are held. Restore the company's original accounting-rules bundle, or with `EARVELDAJA_RULES_FILE` the `.data` folder beside that file. Never create an empty history to clear a hold.
 
 For a pending or mismatched reference, check the existing journal and preview the original account's statement using its `lightyear_account` and broker dimension. If execution reports `usd_pool_history_changed` or `lock_busy`, check earlier results for completed entries, wait for any active operation, then request a fresh preview and approval. Do not reuse the consumed handle.
 

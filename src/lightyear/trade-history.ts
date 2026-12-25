@@ -153,6 +153,7 @@ export function validateTradeHistory(rows: readonly TradeHistoryRow[]): TradeHis
 }
 
 export const tradeHistory = createConnectionScopedBundleStore<TradeHistoryRow>({
+  besideRulesFile: true,
   fileName: "lightyear-trade-history.json", label: "Lightyear trade history",
   keyOf: row => row.reference, maxEntries: Number.MAX_SAFE_INTEGER, normalizeOwn: validateTradeHistory,
 });

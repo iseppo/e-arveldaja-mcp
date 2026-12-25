@@ -30,6 +30,7 @@ export function validateCostMethodPeriods(rows: readonly CostMethodPeriod[]): Co
 
 export const COST_METHOD_PERIODS_FILE = "lightyear-cost-method-periods.json";
 export const costMethodPeriods = createConnectionScopedBundleStore<CostMethodPeriod>({
+  besideRulesFile: true,
   fileName: COST_METHOD_PERIODS_FILE, label: "Lightyear cost method periods",
   keyOf: period => period.from ?? "", maxEntries: Number.MAX_SAFE_INTEGER, normalizeOwn: validateCostMethodPeriods,
 });

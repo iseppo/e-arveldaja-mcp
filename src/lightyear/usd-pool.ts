@@ -177,7 +177,7 @@ export type UsdPoolReviewCode =
   | "usd_pool_source_unbound";
 
 export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
-  usd_pool_unavailable: "Cannot check prior Lightyear bookings. Restore the company's accounting-rules bundle including its USD history, then preview again. Single-file EARVELDAJA_RULES_FILE mode cannot book even EUR rows. For a first migration, preserve the rules, unset EARVELDAJA_RULES_FILE and migrate to a company bundle (EARVELDAJA_RULES_DIR). Reconcile existing bookings before proceeding. Never reset history to clear a hold.",
+  usd_pool_unavailable: "Cannot check prior Lightyear bookings. Restore the company's rules folder (EARVELDAJA_RULES_DIR, or the .data folder beside EARVELDAJA_RULES_FILE) including its USD history, then preview again. Reconcile existing bookings before proceeding. Never reset history to clear a hold.",
   usd_pool_account_unknown: "The Lightyear account could not be read from the statement file name (AccountStatement-LY-<ACCOUNT>-…); pass lightyear_account.",
   usd_pool_target_mismatch: "This Lightyear account already has a USD pool on another broker account/dimension; nothing is booked to a second pool.",
   usd_pool_checkpoint_missing: "The USD pool has no approved opening checkpoint yet; run book_lightyear_fx_revaluation with mode \"opening\" first.",
@@ -340,6 +340,7 @@ const bundleStores = new WeakSet<UsdPoolStore>();
 
 export function createUsdPoolStore(): UsdPoolStore {
   const store = createConnectionScopedBundleStore<UsdPoolRecord>({
+    besideRulesFile: true,
     fileName: USD_POOL_STORE_FILE,
     label: "Lightyear USD pool records",
     maxEntries: 4000,
