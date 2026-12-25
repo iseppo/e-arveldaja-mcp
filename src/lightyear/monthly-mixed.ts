@@ -178,6 +178,8 @@ export function groupMonthlyMixed(
     });
   }
   if (byRef.size || conversions.size) return unsafe;
+  // Only USD exchanged without a fee or a difference: there is nothing to put in a journal. Each movement is recorded in the USD pool.
+  if (projection.commands.every(command => command.tradeType === "Conversion" && command.poolEvent && !command.postings.length)) return undefined;
   const reference = "MONTH:" + account + ":" + month;
   const summary: MixedSummary = {
     ...parsed.data, lightyear_account: account, statement_sha256: digest, document_number: "LY:" + reference,
