@@ -45,33 +45,29 @@ it(`an entry made by hand holds its rows until the owner has answered, over ${se
   if (!usable(rows, source)) return undefined;
   const begin = (journals: Journal[] = []) => start(methodOf(seed), OPENING, journals), base = await book(rows, part, BOTH, begin()), booked = rows.filter(row => times(base, row) > 0);
   const { steps } = valued(booked, before, rateOf), from = seed % (booked.length || 1), chosen = booked.slice(from, from + 1 + seed % 3), whole = chosen.reduce((sum, row) => sum + steps.get(row.id)!.broker, 0),
-    // A conversion without a fee moves nothing on the account, so nothing can show that a numbered entry was meant for it too.
-    isExact = Math.floor(seed / 4) % 4 > 1 && whole !== 0 && steps.get(chosen[0]!.id)!.broker === whole, covered = isExact ? chosen.slice(0, 1) : chosen, broker = covered.reduce((sum, row) => sum + steps.get(row.id)!.broker, 0);
+    // Without a number, with a number of the owner, with the broker's reference, and with the key that these tools write.
+    kind = Math.floor(seed / 4) % 4, isKeyed = kind === 3, covered = isKeyed ? chosen.slice(0, 1) : chosen, broker = covered.reduce((sum, row) => sum + steps.get(row.id)!.broker, 0);
   if (!broker) return undefined;
   const last = covered.at(-1)!, date = [last.twin.item.bookedTime.slice(0, 10), plus(day(last), seed % 8)][Math.floor(seed / 2) % 2]!;
-  // Three days between the first and the last at most, and three more to a settlement.
-  if (date > plus(day(covered[0]!), 7)) return undefined;
   const result = covered.every(row => row.kind === "income" || row.kind === "eurincome") ? 8400 : 1550;
-  const hand = { id: 8960, document_number: [null, "KD-7", covered[0]!.ref, `LY:${covered[0]!.ref}`][Math.floor(seed / 4) % 4], title: "Käsitsi", operation_type: "ENTRY", effective_date: date, registered: true, is_deleted: false,
+  const hand = { id: 8960, document_number: [null, "KD-7", covered[0]!.ref, `LY:${keyOf(covered[0]!)}`][kind], title: "Käsitsi", operation_type: "ENTRY", effective_date: date, registered: true, is_deleted: false,
     postings: [{ accounts_id: 1120, type: broker < 0 ? "C" : "D", amount: Math.abs(broker) / 100 }, { accounts_id: result, type: broker < 0 ? "D" : "C", amount: Math.abs(broker) / 100 }] } as unknown as Journal;
-  // A Lightyear number names its row. With the amount of that one row there is nothing to ask. For the MCP it is a number of the statement file, so the days up to it are closed and named.
-  const isNumbered = covered[0]!.ref === hand.document_number?.replace("LY:", ""), isSettled = isNumbered && covered.length === 1 && source === "csv";
-  const after = await book(rows, part, BOTH, begin([hand])), pool = openings(after).at(-1)!, kept = rows.filter(row => !isSettled || !covered.includes(row)), found = lost(after, kept);
-  // The entry of one USD income enters the pool as it is. It has no line for the tax, so the sums of the accounts say nothing then.
-  const isTaken = (books: Books, row: Row) => events(books).some(event => event.journal_id === 8960 && event.ref === row.ref), isAgain = (books: Books, row: Row) => times(books, row) > (isTaken(books, row) ? 1 : 0) || journals(books).some(journal => journal.document_number === `LY:${row.ref}`);
-  if (!covered.some(row => isTaken(after, row))) found.push(...conserved(after, kept.filter(row => day(row) > pool.as_of), { usd: pool.usd_cents, eur: pool.eur_cents }, undefined, { lots: false }));
-  else if (!isSettled || covered[0]!.usd === 0) found.push("an entry that books more than an income is in the pool");
+  const isAgain = (books: Books, row: Row) => journals(books).some(journal => journal.document_number === `LY:${keyOf(row)}`) || events(books).some(event => event.ref === keyOf(row) && !event.covered_by);
+  const after = await book(rows, part, BOTH, begin([hand])), others = rows.filter(row => !covered.includes(row)), found = lost(after, isKeyed ? others : rows);
+  found.push(...conserved(after, isKeyed ? others : rows, before, undefined, { lots: false }));
   for (const row of covered) if (isAgain(after, row)) found.push(`${source}: ${row.kind} booked again beside an entry for ${covered.length} row(s)`);
-  if (!isSettled && !after.text.includes("8960")) found.push("the entry is not named");
+  // The key names the one movement, so there is nothing to ask.
+  if (isKeyed) return { rows, found };
+  if (!after.text.includes("8960")) found.push("the entry is not named");
   // The answer: these rows, or none of them. It is not asked again.
-  const others = rows.filter(row => !covered.includes(row)), yes = await book(rows, { ...part, own: new Map([[8960, covered]]) }, BOTH, after), again = await book(rows, part, BOTH, yes);
+  const yes = await book(rows, { ...part, own: new Map([[8960, covered]]) }, BOTH, after), again = await book(rows, part, BOTH, yes);
   if (covered.some(row => isAgain(yes, row) || isAgain(again, row))) found.push("booked again after the owner's answer");
   if (!same(yes, again)) found.push("another run changes something");
   if (/"code":"lightyear_own_entry"/.test(again.text)) found.push("asked again");
   found.push(...lost(yes, others).map(name => `after the answer: ${name}`));
-  if (!(isNumbered && source === "mcp") && covered.every(row => row.usd === 0) && others.some(row => times(yes, row) !== times(base, row))) found.push("the answer holds more than its rows");
-  // A Lightyear number names its row, whatever the owner says about the others.
-  if (isNumbered) return { rows, found };
+  // The entry has the amount that these tools give its rows, so everything else goes on as without it.
+  if (others.some(row => times(yes, row) !== times(base, row))) found.push("the answer holds more than its rows");
+  if (JSON.stringify(held(yes)) !== JSON.stringify(held(base))) found.push("another USD value than without the entry");
   const none = await book(rows, { ...part, own: new Map([[8960, []]]) }, BOTH, begin([hand]));
   if (!same(none, base)) found.push("not everything is booked beside an entry that books none of it");
   return { rows, found };
@@ -90,19 +86,19 @@ it(`a reading that starts while USD is held never starts the pool at zero, over 
   return { rows, found };
 }), 1_800_000);
 
-/** March is one monthly journal, made on 1 April. What settles later shows in the reading of April, which has no trades of its own. */
+/** March is one monthly journal, made on 8 April. What settles even later shows in the reading of April, which has no trades of its own. */
 it(`a month without trades still names what settled late, over ${seeds.length} random histories`, () => over(async seed => {
-  const late = [seed % 5 ? 1 : 0, seed % 3 ? 1 : 0, seed % 2].flatMap((there, index) => there ? [movement({ id: 10 + index, at: `2026-03-31T1${index}:00:00Z`, kind: "eurbuy", usd: [17100, 17100, 5000][index]!, days: 1 + (seed + index) % 3 })] : []);
+  const late = [seed % 5 ? 1 : 0, seed % 3 ? 1 : 0, seed % 2].flatMap((there, index) => there ? [movement({ id: 10 + index, at: `2026-03-31T1${index}:00:00Z`, kind: "eurbuy", usd: [17100, 17100, 5000][index]!, days: 7 + (seed + index) % 4 })] : []);
   const income = seed % 2 ? [movement({ id: 20, at: "2026-04-14T09:00:00Z", kind: "eurincome", usd: 800 })] : [];
   const rows = [movement({ id: 1, at: "2026-03-20T10:00:00Z", kind: "eurbuy", usd: 15100 }), ...late, ...income];
-  now("2026-04-01");
-  const march = await book(rows, { source: "mcp", from: MARCH_FIRST, through: MARCH_LAST, month: "2026-03", readTo: "2026-04-01", monthly: true }, BOTH, start(methodOf(seed), 0));
+  now("2026-04-08");
+  const march = await book(rows, { source: "mcp", from: MARCH_FIRST, through: MARCH_LAST, month: "2026-03", readTo: "2026-04-08", monthly: true }, BOTH, start(methodOf(seed), 0));
   now("2026-05-04");
   const part: Part = { source: "mcp", from: "2026-04-01", through: "2026-04-30", month: "2026-04", readFrom: "2026-03-18", readTo: "2026-05-04", ...(seed % 4 < 2 ? { monthly: true } : {}) };
   const april = await book(rows, part, BOTH, march), parsed = await tool("parse", april).text({ ...input(part, rows), include_rows: true });
   const found: string[] = [];
-  // What had settled on 1 April is in the journal of March.
-  for (const row of late.filter(row => row.twin.item.bookedTime.slice(0, 10) > "2026-04-01")) {
+  // What had settled on 8 April is in the journal of March.
+  for (const row of late.filter(row => row.twin.item.bookedTime.slice(0, 10) > "2026-04-08")) {
     if (times(april, row)) found.push("booked in a month that is closed");
     if (!named(april, row)) found.push("the booking tools do not name it");
     if (!named({ ...april, text: parsed }, row)) found.push("the parser does not name it");
@@ -111,14 +107,14 @@ it(`a month without trades still names what settled late, over ${seeds.length} r
   return { rows, found };
 }), 1_800_000);
 
-/** The CSV was downloaded the day after the split. What settled later is only in the MCP reading that follows it. */
+/** The CSV was downloaded as soon as its days could be booked. What settled later is only in the MCP reading that follows it. */
 it(`a change of source names what the file could not show, over ${seeds.length} random histories`, () => over(async seed => {
   const split = `2026-03-1${1 + seed % 2}`, eve = dayBefore(split), usd = [5000, 10000, 3001][seed % 3]!;
   // Two conversions that leave the USD as it was, and a purchase that shows whose day it is.
-  const pair = seed % 4 ? [movement({ id: 90, at: `${eve}T16:00:00Z`, kind: "in", usd, fee: 28, days: 2 }), movement({ id: 91, at: `${eve}T16:30:00Z`, kind: "out", usd, fee: 35, days: 2 })] : [];
+  const pair = seed % 4 ? [movement({ id: 90, at: `${eve}T16:00:00Z`, kind: "in", usd, fee: 28, days: 9 }), movement({ id: 91, at: `${eve}T16:30:00Z`, kind: "out", usd, fee: 35, days: 9 })] : [];
   const rows = [...history(seed), movement({ id: 92, at: `${eve}T08:00:00Z`, kind: "eurbuy", usd: 15100 }), ...pair].sort((a, b) => a.at.localeCompare(b.at));
   if (!usable(rows, "mcp")) return undefined;
-  const file: Part = { source: "csv", from: MARCH_FIRST, through: eve, readTo: dayAfter(eve), withoutLots: true }, rest: Part = { source: "mcp", from: split, through: MARCH_LAST, withoutLots: true };
+  const file: Part = { source: "csv", from: MARCH_FIRST, through: eve, readTo: plus(eve, 8), withoutLots: true }, rest: Part = { source: "mcp", from: split, through: MARCH_LAST, withoutLots: true };
   const control = await book(rows, { ...file, through: MARCH_LAST, readTo: undefined }, BOTH, start(methodOf(seed), OPENING));
   const before = { usd: OPENING, eur: OPENING * 0.9 }, one = await book(rows, file, BOTH, start(methodOf(seed), OPENING));
   const two = await book(rows, rest, BOTH, one), found = [...lost(two, rows.filter(row => times(two, row) !== 0 || !named(one, row)))];
@@ -132,11 +128,11 @@ it(`a change of source names what the file could not show, over ${seeds.length} 
     return { rows, found };
   }
   // What left the pool since then has its average cost already. The answer says to book the earlier movements by hand, and then all goes on.
-  if (!late.length || !late.every(row => again.text.includes(row.ref)) || !/mode \\+"opening\\+", the same statement/.test(again.text)) found.push("no way out is named");
+  if (!late.length || !late.every(row => again.text.includes(keyOf(row))) || !/mode \\+"opening\\+", the same statement/.test(again.text)) found.push("no way out is named");
   const { steps } = valued(rows, before, rateOf);
   late.forEach((row, index) => {
     const cents = steps.get(row.id)!.broker, amount = Math.abs(cents) / 100 || 1, side = cents < 0 ? "C" : "D";
-    done.env!.ledger.set(8960 + index, { id: 8960 + index, document_number: `LY:${row.ref}`, title: "Käsitsi", operation_type: "ENTRY", effective_date: day(row), registered: true, is_deleted: false,
+    done.env!.ledger.set(8960 + index, { id: 8960 + index, document_number: `LY:${keyOf(row)}`, title: "Käsitsi", operation_type: "ENTRY", effective_date: day(row), registered: true, is_deleted: false,
       postings: [{ accounts_id: 1120, type: side, amount }, { accounts_id: cents ? 8335 : 1120, type: side === "C" ? "D" : "C", amount }] } as unknown as Journal);
   });
   // The answer about another day names the one that fits.
@@ -158,8 +154,8 @@ it(`a deleted draft is booked again or named, over ${seeds.length} random histor
     if (!gone) return undefined;
     base.env!.ledger.set(gone.id!, { ...gone, is_deleted: true });
     const after = await book(rows, { source, from: MARCH_FIRST, through: MARCH_LAST, withoutLots: true }, BOTH, { ...base, text: "" });
-    const row = rows.find(candidate => gone.document_number === `LY:${candidate.ref}`)!, refs = [row.ref, keyOf(row)];
-    const live = journals(after).some(journal => !journal.is_deleted && refs.some(ref => journal.document_number === `LY:${ref}`));
+    const row = rows.find(candidate => gone.document_number === `LY:${keyOf(candidate)}`)!;
+    const live = journals(after).some(journal => !journal.is_deleted && journal.document_number === gone.document_number);
     if (!live && !named(after, row) && !after.text.includes(String(gone.id))) found.push(`${source}: the deleted ${row.kind} is neither booked nor named`);
   }
   return { rows, found };
@@ -167,9 +163,9 @@ it(`a deleted draft is booked again or named, over ${seeds.length} random histor
 
 /** MCP is read up to the day of the split or a little later. What settles after that is only in the CSV that follows, from the day that the refusal names. */
 it(`a change to the CSV names what the reading could not show, over ${seeds.length} random histories`, () => over(async seed => {
-  const split = `2026-03-1${1 + seed % 2}`, eve = dayBefore(split), rows = [...history(seed), movement({ id: 92, at: `${eve}T08:00:00Z`, kind: "eurbuy", usd: 15100 }), movement({ id: 93, at: `${split}T08:00:00Z`, kind: "eurbuy", usd: 17100 })].sort((a, b) => a.at.localeCompare(b.at));
+  const split = `2026-03-1${1 + seed % 2}`, eve = dayBefore(split), rows = [...history(seed), movement({ id: 92, at: `${eve}T08:00:00Z`, kind: "eurbuy", usd: 15100, days: 7 + seed % 5 }), movement({ id: 93, at: `${split}T08:00:00Z`, kind: "eurbuy", usd: 17100 })].sort((a, b) => a.at.localeCompare(b.at));
   if (!usable(rows, "mcp")) return undefined;
-  const readTo = plus(split, Math.floor(seed / 2) % 3), rest: Part = { source: "csv", from: split, through: MARCH_LAST, withoutLots: true };
+  const readTo = plus(split, 7 + Math.floor(seed / 2) % 3), rest: Part = { source: "csv", from: split, through: MARCH_LAST, withoutLots: true };
   now(readTo);
   const one = await book(rows, { source: "mcp", from: MARCH_FIRST, through: eve, readTo, withoutLots: true }, BOTH, start(methodOf(seed), OPENING)), had = rows.map(row => times(one, row));
   now(TODAY);
@@ -183,13 +179,13 @@ it(`a change to the CSV names what the reading could not show, over ${seeds.leng
 
 /** What was booked under the old id can settle in the first period of the new one. */
 it(`a new account id books nothing again, over ${seeds.length} random histories`, () => over(async seed => {
-  const split = `2026-03-1${1 + seed % 2}`, rows = [...history(seed), movement({ id: 92, at: `${dayBefore(split)}T08:00:00Z`, kind: "eurbuy", usd: 15100, days: seed % 4 }), movement({ id: 93, at: "2026-03-20T08:00:00Z", kind: "eurbuy", usd: 17100 })].sort((a, b) => a.at.localeCompare(b.at));
+  const split = `2026-03-1${1 + seed % 2}`, rows = [...history(seed), movement({ id: 92, at: `${dayBefore(split)}T08:00:00Z`, kind: "eurbuy", usd: 15100, days: 7 + seed % 5 }), movement({ id: 93, at: "2026-03-20T08:00:00Z", kind: "eurbuy", usd: 17100 })].sort((a, b) => a.at.localeCompare(b.at));
   if (!usable(rows, "mcp")) return undefined;
-  const part: Part = { source: "mcp", from: MARCH_FIRST, through: dayBefore(split), readTo: plus(split, 3), withoutLots: true };
+  const part: Part = { source: "mcp", from: MARCH_FIRST, through: dayBefore(split), readTo: plus(split, 7), withoutLots: true };
   now(part.readTo!);
   const one = await book(rows, part, BOTH, start(methodOf(seed), OPENING)), had = rows.map(row => times(one, row));
   now(TODAY);
-  const two = await book(rows, { ...part, from: seed % 3 ? split : MARCH_FIRST, through: MARCH_LAST, readTo: undefined, account: OTHER_ID, more: { rebind_mcp_account_id: true } }, BOTH, one);
+  const two = await book(rows, { ...part, from: seed % 3 ? split : MARCH_FIRST, through: MARCH_LAST, readTo: undefined, account: OTHER_ID }, BOTH, one);
   // The first reading names what it holds back.
   const found = lost(two, rows.filter((row, index) => !had[index] && !(day(row) < split && named(one, row))));
   if (rows.some((row, index) => had[index] && times(two, row) !== had[index])) found.push("booked twice");
