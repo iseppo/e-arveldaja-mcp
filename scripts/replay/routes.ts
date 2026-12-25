@@ -432,7 +432,7 @@ export const lightyearTradeRowSchema = z.union([
   z.strictObject({ ...ROW_BASE, ticker: z.literal(""), status: z.literal("would_record"),
     pool: tradeResultPoolSchema.omit({ pool_ecb_eur: true, ecb: true, fx_rate_text: true }).extend({ kind: z.literal("conversion_out"), conversion_reference: z.string(), relief_eur: z.number() }) }),
   z.strictObject({ ...ROW_BASE, status: z.literal("skipped"), skip_reason: z.string(), candidate_journal_ids: z.array(z.number()).optional(), ...TRADE_VALUATION }),
-  z.strictObject({ ...ROW_BASE, status: z.literal("duplicate"), journal_id: z.number(), skip_reason: z.string(), ...TRADE_VALUATION }),
+  z.strictObject({ ...ROW_BASE, status: z.literal("duplicate"), journal_id: z.number(), skip_reason: z.string() }),
 ]);
 /** The monthly inspection's one row: groupMonthlyBuys' resultRow marked duplicate of the existing monthly journal. */
 const monthlyInspectionRow = z.strictObject({ ...ROW_BASE, ticker: z.literal(""), type: z.literal("Monthly"), status: z.literal("duplicate"), journal_id: z.number(), cost_basis: z.number() });

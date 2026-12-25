@@ -1510,7 +1510,7 @@ function renderDistributionsPayload(input: DistributionsRenderInput): LightyearD
     ...(input.planHandle !== undefined ? { plan_handle: input.planHandle } : {}),
     ...(input.executionReport !== undefined ? { execution_report: input.executionReport } : {}),
     ...(dryRun
-      ? previewConfirmationFields(input.pendingDuplicates)
+      ? input.planHandle === undefined ? { note: "No bookable distributions. Nothing to create." } : previewConfirmationFields(input.pendingDuplicates)
       : draftConfirmationFields(results, { reason: "Confirm Lightyear distribution journals booked by book_lightyear_distributions.", pendingDuplicates: input.pendingDuplicates })),
   };
 }
@@ -3212,9 +3212,9 @@ export function registerLightyearTools(
           }),
         );
         return {
-          content: [{ type: "text", text: toMcpJson({ ...renderDistributionsPayload({ mode: "DRY_RUN", projection, planHandle: planHandleIssued,
+          content: [{ type: "text", text: toMcpJson(renderDistributionsPayload({ mode: "DRY_RUN", projection, planHandle: planHandleIssued,
             pendingDuplicates,
-          }), ...(nothing ? { note: "No bookable distributions. Nothing to create." } : {}) }) }],
+          })) }],
         };
       }
 

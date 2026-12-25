@@ -119,7 +119,7 @@ describe("B1: whether booked income used a conversion is decided from the books"
       const trades = company(net, source);
       const { dry } = await trades.book(input(source, [conversion, income, ...others], ...MARCH));
       // Nothing that may be the used conversion is booked. The purchase has its own one.
-      expect(trades.created.map(journal => journal.title), JSON.stringify(dry.payload)).toEqual(others.length === 2 ? [expect.stringContaining("Lightyear Buy")] : []);
+      expect(trades.created.map(journal => (journal as { title?: string }).title), JSON.stringify(dry.payload)).toEqual(others.length === 2 ? [expect.stringContaining("Lightyear Buy")] : []);
       expect(JSON.stringify(dry.payload)).toMatch(/journal\(s\) 50 may/);
       expect(pool(trades)).toBe(100000);
     }

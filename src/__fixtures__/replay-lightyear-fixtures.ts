@@ -278,8 +278,8 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       await crossSource.book({ mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1)]) });
       const csvTwin = statementFile(folder, "2026-03-01_2026-03-19", [
         row("10/03/2026 10:00:00", "OR-CSVSAME", "SAP", EUR_ASSET.isin, "Buy", "1", "EUR", "100", "101", "0", "1", "100", "0")]);
-      // A recorded per-trade frequency, and an MCP order near an existing broker journal of another amount (held).
-      const nearMatch: Journal = { id: 81, document_number: "LY:OR-NEAR", effective_date: "2026-03-10", title: "Lightyear Buy: 1.000000 SAP",
+      // A recorded per-trade frequency, and an MCP order on a day that the CSV booked (listed).
+      const nearMatch: Journal = { id: 81, document_number: "LY:OR-NEAR", effective_date: "2026-03-10", title: "Lightyear Buy: 2.000000 SAP",
         registered: true, is_deleted: false, postings: [{ accounts_id: 1120, type: "C", amount: 99.99 }, { accounts_id: 1550, type: "D", amount: 99.99 }] };
       trades("MCP order near a journal, frequency recorded", await dryRun("book_lightyear_trades", mcpDefaults, { journals: [nearMatch] }, {
         mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1), mcpOrder("2026-03-17T10:00:00Z", "BUY", 30, 1)]),
@@ -289,21 +289,20 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       }));
       trades("register: a CSV trade booked from MCP activity", decodeAnswer((await crossSource.run({
         file_path: csvTwin, monthly_register: true, reporting_method: "efs_fair_value", dry_run: true })).result));
-      // A CSV sale valued from Lightyear's capital-gains file beside a same-day broker journal of the same sale booked from
-      // another source: the cross-source duplicate, and the hold when the broker cash differs (both keep the sale's valuation,
-      // src/lightyear/cross-source.ts holdTradeCommands).
-      const saleFile = statementFile(folder, "2026-03-01_2026-03-19", [
-        row("11/03/2026 10:00:00", "OR-CSVSALE", "SAP", EUR_ASSET.isin, "Sell", "1", "EUR", "120", "120", "0", "1", "119", "0")]);
+      // A CSV sale valued from Lightyear's capital-gains file in a month that has a monthly journal: held with its valuation
+      // (src/lightyear/cross-source.ts holdTradeCommands).
+      freshRules();
+      const monthFile = statementFile(folder, "2026-02-01_2026-02-28", [
+        row("10/02/2026 10:00:00", "OR-CSVMONTH", "SAP", EUR_ASSET.isin, "Buy", "1", "EUR", "100", "101", "0", "1", "100", "0")]);
+      const booked = setupPoolTool<unknown>("book_lightyear_trades", { ...TRADE_ACCOUNTS, lightyear_account: "TESTACCT1", file_path: monthFile }, {});
+      await booked.book({ monthly_eur_buys: { month: "2026-02", reporting_method: "efs_fair_value", complete_statement_confirmed: true, listed_equities_confirmed: true } });
+      if (booked.created.length !== 1) throw new Error("the monthly journal was not created");
+      const saleFile = statementFile(folder, "2026-02-01_2026-02-27", [
+        row("11/02/2026 10:00:00", "OR-CSVSALE", "MSFT", "US5949181045", "Sell", "1", "EUR", "120", "120", "0", "1", "119", "0")]);
       const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026,FIFO.csv");
       writeFileSync(gainsFile, "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n"
-        + ["11/03/2026 10:00:00", "SAP", "SAP", EUR_ASSET.isin, "Germany", "equity", "1", "1", "90", "120", "29.99"].map(value => `"${value}"`).join(",") + "\n");
-      const otherSourceSale = (id: number, amount: number): Journal => ({ id, document_number: `LY:OR-MCP-SALE${id}`, effective_date: "2026-03-11",
-        title: "Lightyear Sell: 1.000000 SAP", registered: true, is_deleted: false,
-        postings: [{ accounts_id: 1120, type: "D", amount }, { accounts_id: 1550, type: "C", amount: 90 }, { accounts_id: 8330, type: "C", amount: amount - 90 }] });
-      for (const [label, journal] of [["cross-source duplicate", otherSourceSale(91, 119)], ["cross-source hold", otherSourceSale(92, 118.5)]] as const) {
-        trades(`CSV sale with its capital gains, ${label}`, await dryRun("book_lightyear_trades", { ...TRADE_ACCOUNTS, lightyear_account: "TESTACCT1", file_path: saleFile },
-          { journals: [journal] }, { capital_gains_file: gainsFile }));
-      }
+        + ["11/02/2026 10:00:00", "MSFT", "MSFT", "US5949181045", "United States", "equity", "1", "1", "90", "120", "29.99"].map(value => `"${value}"`).join(",") + "\n");
+      trades("CSV sale with its capital gains in a month with a monthly journal", decodeAnswer((await booked.run({ file_path: saleFile, capital_gains_file: gainsFile, dry_run: true })).result));
       trades("MCP mixed month", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
         mcp_activity: mcpActivity([mcpOrder("2026-02-10T10:00:00Z", "BUY", 100, 1)], { month: "2026-02" }), reporting_method: "efs_micro_abridged_cost",
         monthly_mixed: { ...signoff, month: "2026-02" }, cost_basis: { ...signoff, method: "fifo", as_of: "2026-01-31", lots: [] } }));
