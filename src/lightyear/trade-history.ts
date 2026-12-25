@@ -11,6 +11,7 @@ import type { Journal } from "../types/api.js";
 import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./monthly-buys.js";
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
 import type { PoolPosting, UsdPoolRecord, UsdPoolStore } from "./usd-pool.js";
+import { isMcpReference } from "./cross-source.js";
 import { mixedRefs, mixedTitle, validMixed, type MixedMonth, type MixedSummary } from "./monthly-mixed.js";
 import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, methodChangeSchema, type CostBasisSummary, type CostMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
 import { periodAfter, periodAt, storedPeriods, type CostMethodPeriod } from "./cost-method-periods.js";
@@ -611,15 +612,18 @@ export function tradeHistoryHold(
   // MCP and CSV can give the same conversion different references. A linked
   // conversion cannot be shared with another source in an MCP-booked month.
   const mcpMonth = mixed?.source === "lightyear_mcp" ? mixed.month : undefined;
+  // Income keeps its own conversion: both are named by MCP, so the month's journal shows that it does not hold it.
+  const separate = (conversion: string, month: MixedSummary) => isMcpReference(conversion) && !mixedRefs(month).includes(conversion);
   for (const h of history) {
     const saved = h.mixed_summary;
-    if (mcpMonth && h.conversion_reference && h.date.startsWith(mcpMonth)) return overlap;
+    if (mcpMonth && h.conversion_reference && h.date.startsWith(mcpMonth) && !(h.kind === "Distribution" && separate(h.conversion_reference, mixed!))) return overlap;
     if (saved?.source !== "lightyear_mcp") continue;
     if (mcpMonth && mixed && (mixed.lightyear_account === saved.lightyear_account) !==
         (mixed.account_digest === saved.account_digest)) {
       return "The selected Lightyear MCP account does not match the saved account identity. Check the broker account and previous reconciliation.";
     }
-    if (commands.some(c => (c.conversion_reference || c.tradeType === "Conversion") && c.date.startsWith(saved.month))) return overlap;
+    if (commands.some(c => (c.conversion_reference || c.tradeType === "Conversion") && c.date.startsWith(saved.month) &&
+        !(!c.tradeType && c.conversion_reference && separate(c.conversion_reference, saved)))) return overlap;
   }
   const known = new Map([...groups, ...mixedHistory].map(h => [h.reference, h.journal_id]));
   const members: TradeClaim[] = mixed ? mixed.rows.map(r => ({ ...r, reporting_method: mixed.reporting_method })) : [...commands];
