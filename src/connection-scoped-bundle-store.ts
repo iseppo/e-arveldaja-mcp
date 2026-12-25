@@ -40,6 +40,8 @@ export interface ConditionalConnectionScopedBundleStore<T> extends ConnectionSco
    * records as read under the bundle lock; returns whether it wrote.
    */
   upsertIf(records: readonly T[], precondition: (own: readonly T[]) => boolean): boolean;
+  /** Replace all of this connection's records in one write. */
+  replace(records: readonly T[]): void;
   /** `remove`, but only when `precondition` holds under the bundle lock; returns whether it wrote. */
   removeIf(keys: readonly string[], precondition: (own: readonly T[]) => boolean): boolean;
 }
@@ -142,6 +144,9 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     },
     upsert(records) {
       write(existing => merge(existing, records));
+    },
+    replace(records) {
+      write(existing => merge(existing.filter(record => !ownRecord(record)), records));
     },
     upsertIf(records, precondition) {
       return write(existing => (precondition(strip(existing)) ? merge(existing, records) : null));

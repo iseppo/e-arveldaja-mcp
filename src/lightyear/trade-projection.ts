@@ -343,6 +343,10 @@ export interface TradesProjection {
   methodChange?: CostMethodChangeReview;
   /** The company's cost method after this plan, saved before its first journal. */
   costMethod?: import("./trade-history.js").CostMethodPlan;
+  /** The owner's statement of the method used until now. */
+  methodStatement?: string;
+  /** A sale takes its cost from a gains report whose method nobody has named. */
+  gainsMethodMissing?: true;
   planned: PlannedTradeRow[];
   commands: TradeCommand[];
   duplicates: Array<{ reference: string; ticker: string; date: string }>;
@@ -962,6 +966,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     command.reviewProjection = { ...command.reviewProjection, gains_method: params.gains_method };
     if (params.gains_method === "weighted_average" && command.title.startsWith("Lightyear Sell: ")) command.title += AVERAGE_COST_TITLE;
   }
+  const gainsMethodMissing = !params.gains_method && commands.some(command => command.tradeType === "Sell" && gainsMap.has(command.reference));
   const skippedSells = planned.filter(p => p.kind === "result" && p.row.status === "skipped" && p.row.type === "Sell");
   if (!capitalize && skippedSells.length > 0 && params.gainsRows === null) {
     warnings.push(
@@ -975,5 +980,6 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     accounts: { investment: investment_account, broker: broker_account, gain: gainAccount, loss: lossAccount, fee: feeAccount },
     totalTrades: trades.length,
     newEntries: newTrades.length,
+    ...(gainsMethodMissing ? { gainsMethodMissing } : {}),
   };
 }

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { dayBefore } from "../financial-period.js";
 import { isStrictDate } from "../strict-date.js";
 import { resolveFrozenFxRange, type EcbRateDeps } from "../fx/ecb-rates.js";
+import { isRateDayFor } from "../fx/target-days.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
 import { conversionRowsByReference } from "./conversion-reservations.js";
@@ -200,7 +201,8 @@ async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[
   }
   // Rate days: every movement booking values at the ECB rate.
   const rates = await resolveFrozenFxRange("USD", events.filter(event => ["distribution_in", "sell_in", "buy_relief"].includes(event.role)).map(day), ecb);
-  const missing = Object.entries(rates).find(([, outcome]) => !outcome.ok);
+  // Booking may take an earlier rate when the ECB data lacks a publication day. The comparison does not.
+  const missing = Object.entries(rates).find(([key, outcome]) => !outcome.ok || !isRateDayFor(outcome.rate.rate_date, key.slice(4)));
   if (missing) {
     const [key, outcome] = missing;
     throw new CostBasisError(`The ECB rate for ${key.slice(4)} is not available${!outcome.ok && outcome.code === "ecb_rate_not_final" ? " yet. Choose an earlier day or try again later." : ". Try again later."}`);

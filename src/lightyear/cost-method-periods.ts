@@ -11,14 +11,16 @@ export interface CostMethodPeriod extends Partial<Omit<MethodChange, "from">> {
   method: CostMethod;
   /** First day, the first day of a financial year. Null = since the beginning. */
   from: string | null;
+  /** First period only: older versions let trades up to this day be booked with another method. */
+  mixed_until?: string;
   recorded_at?: string;
 }
 
 export function validateCostMethodPeriods(rows: readonly CostMethodPeriod[]): CostMethodPeriod[] {
   const periods = [...rows].sort((a, b) => (a.from ?? "").localeCompare(b.from ?? ""));
-  periods.forEach(({ method, from, reason, comparatives_considered }, i) => {
+  periods.forEach(({ method, from, mixed_until, reason, comparatives_considered }, i) => {
     const before = periods[i - 1];
-    if (!["fifo", "weighted_average"].includes(method) || (before
+    if (!["fifo", "weighted_average"].includes(method) || (mixed_until !== undefined && (before || !isStrictDate(mixed_until))) || (before
       ? !from || !isStrictDate(from) || from === before.from || method === before.method ||
         !methodChangeSchema.safeParse({ from: before.method, reason, comparatives_considered }).success
       : from !== null || reason !== undefined || comparatives_considered !== undefined)) throw new Error("Invalid Lightyear cost method periods.");
@@ -39,13 +41,13 @@ export function storedPeriods(): CostMethodPeriod[] {
     .sort((a, b) => (a.from ?? "").localeCompare(b.from ?? ""));
 }
 
-/** Under the company's history lock. Repeating it writes nothing. */
+/** Under the company's history lock: the whole list in one write, so a failure keeps the previous one. Repeating it writes nothing. */
 export function savePeriods(periods: readonly CostMethodPeriod[], recorded_at: string): void {
   const stored = storedPeriods();
-  const dropped = stored.filter(old => !periods.some(period => period.from === old.from)).map(old => old.from ?? "");
-  if (dropped.length) costMethodPeriods.remove(dropped);
-  const changed = periods.filter(period => !stored.some(old => isDeepStrictEqual(old, period)));
-  if (changed.length) costMethodPeriods.upsert(changed.map(period => ({ ...period, recorded_at })));
+  if (isDeepStrictEqual(stored, periods)) return;
+  const written = new Map((costMethodPeriods.read() ?? []).map(period => [period.from, period.recorded_at]));
+  costMethodPeriods.replace(validateCostMethodPeriods(periods.map(period => ({ ...period,
+    recorded_at: stored.some(old => isDeepStrictEqual(old, period)) ? written.get(period.from) ?? recorded_at : recorded_at }))));
 }
 
 /** The period containing a day. */

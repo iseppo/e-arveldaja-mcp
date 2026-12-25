@@ -18,7 +18,7 @@ import { toolError } from "../tool-error.js";
 import { isMutationIndeterminate } from "../mutation-outcome.js";
 import { companyLedgerLockScope, withBookingKeyLock } from "../booking-guard.js";
 import {
-  ANNUAL_REPORT_ACCOUNT_RULE_VALUES, getCashFlowCategoryRule, getCurrentYearProfitAccountRule, getLiabilityClassificationRule,
+  ANNUAL_REPORT_ACCOUNT_RULE_VALUES, getCashFlowCategoryRule, getCurrentYearProfitAccountRule, getLiabilityClassificationRule, readCurrentYearProfitAccountRule,
   saveAnnualReportAccountRule, describeAccountingRuleScope,
   type AccountingRuleScope, type AnnualReportAccountRuleType, type SaveAnnualReportAccountRuleResult,
 } from "../accounting-rules.js";
@@ -481,8 +481,8 @@ function buildBalanceLine(balance: AccountBalance): StatementLine {
   };
 }
 
-function resolveCloseAccounts(accounts: Account[], reserveOverride?: number): CloseAccounts {
-  return resolveChartCloseAccounts(accounts, reserveOverride, getCurrentYearProfitAccountRule());
+function resolveCloseAccounts(accounts: Account[], reserveOverride?: number, reportOnly = false): CloseAccounts {
+  return resolveChartCloseAccounts(accounts, reserveOverride, reportOnly ? readCurrentYearProfitAccountRule() : getCurrentYearProfitAccountRule());
 }
 
 /** First open date for the month-end EMTA check. Carry earlier findings until
@@ -519,7 +519,7 @@ export function openBooksStart(accounts: Account[], journals: Journal[], monthSt
  */
 export async function resolveFinancialYearContaining(api: ApiContext, date: string, read: { fresh?: boolean; reportOnly?: boolean } = { reportOnly: true }): Promise<{ year: number; period: FinancialPeriod; unreadable_close?: Journal } | undefined> {
   const [accounts, { journals }] = await Promise.all([api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, read)]);
-  const ids = resolveCloseAccounts(accounts);
+  const ids = resolveCloseAccounts(accounts, undefined, read.reportOnly);
   const [unreadable] = unreadableCloses(journals, ids);
   const calendarYear = Number(date.slice(0, 4));
   for (const year of [calendarYear, calendarYear + 1]) {

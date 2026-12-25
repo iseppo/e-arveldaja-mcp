@@ -183,7 +183,7 @@ import { groupMonthlyBuys, monthEnd, monthlyBuysSchema, monthlySummary, type Mon
 import { inspectMonthlyDuplicate, monthlyTitlesMatch, readMonthlyJournal } from "../lightyear/monthly-inspection.js";
 import { reserveMonthlyEvents } from "../lightyear/monthly-mixed-events.js";
 import { savePeriods } from "../lightyear/cost-method-periods.js";
-import { bindPriorHistory, duplicateMethodWarnings, planCostMethod, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, monthlyMembers, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, type CostMethodPlan, type MethodDecision, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
+import { bindPriorHistory, duplicateMethodWarnings, planCostMethod, POOL_HISTORY_UNAVAILABLE, orderRefs, priorOrdersDigest, monthlyMembers, releaseDeletedTradeClaims, reserveTrade, tradeHistory, tradeHistoryHold, transitionEvidence, withDeletedJournals, type CostMethodPlan, type MethodDecision, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
@@ -735,6 +735,9 @@ async function commitPoolEvent<C>(api: ApiContext, pool: LightyearPoolExecution<
   }
 }
 
+/** The approved cost method no longer fits the books. Nothing was saved or booked. */
+class CostMethodDrift extends Error {}
+
 /**
  * EXECUTE skeleton shared by book_lightyear_trades and book_lightyear_distributions:
  * drive each reviewed journal creation through the plan tracker. `prepare`
@@ -764,7 +767,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
   pool?: LightyearPoolExecution<C>;
   /** The owner's approved cost method, saved under the lock before the first journal. */
   costMethod?: { plan: CostMethodPlan; decision: MethodDecision };
-  /** Last check before each POST, on the journal list just read for it. */
+  /** Last check before the method is saved and before each POST, on the journal list just read for it. */
   stillAllowed?: () => Promise<boolean>;
   /** Document-number key; default LY:{reference}. */
   docKey?: (command: C) => DocKey;
@@ -775,8 +778,14 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
   const verifiedIds = new Set<number>();
   const { costMethod } = params;
   const historyReview = { duplicates: [], created: verifiedIds, decision: costMethod?.decision };
-  const saveCostMethod = (journals: readonly Journal[]) => {
+  const evidenceFor = async (journals: readonly Journal[], command?: C) => {
+    const evidence = await transitionEvidence(journals, command?.monthly, id => api.journals.get(id), !!command?.prior_orders_sha256);
+    return evidence && withDeletedJournals(evidence, params.history, id => api.journals.get(id));
+  };
+  const stillAllowed = async () => !params.stillAllowed || await params.stillAllowed().catch(() => false);
+  const saveCostMethod = async (journals: readonly Journal[]) => {
     if (!costMethod || costMethod.decision.saved) return true;
+    if (!await stillAllowed()) return false;
     const current = planCostMethod(params.commands, journals, params.history, costMethod.decision);
     if (canonicalPlanJson(current as unknown as PlanData) !== canonicalPlanJson(costMethod.plan as unknown as PlanData)) return false;
     savePeriods(costMethod.plan.periods, new Date().toISOString());
@@ -798,7 +807,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
           ? { outcome: "drift", error_code: "duplicate_appeared" }
           : { outcome: "ready" };
       }
-      const evidence = await transitionEvidence(journals, command.monthly, id => api.journals.get(id), !!command.prior_orders_sha256);
+      const evidence = await evidenceFor(journals, command);
       const hold = evidence && tradeHistoryHold([command], evidence, params.history, historyReview);
       if (hold === POOL_HISTORY_UNAVAILABLE) {
         createdByIndex.set(index, { status: "failed" });
@@ -808,7 +817,7 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
       const fresh = findExistingJournalsByRef(journals, [{ reference: command.reference, date: command.date }]);
       if (fresh.has(command.reference)) return { outcome: "drift", error_code: "duplicate_appeared" };
       try {
-        return saveCostMethod(evidence) ? { outcome: "ready" } : { outcome: "drift", error_code: "lightyear_trade_history_changed" };
+        return await saveCostMethod(evidence) ? { outcome: "ready" } : { outcome: "drift", error_code: "lightyear_trade_history_changed" };
       } catch {
         return { outcome: "drift", error_code: "lightyear_reservation_failed" };
       }
@@ -930,10 +939,10 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
               if (!reserved) throw reservationFailed;
             },
             findLegacyDuplicate: params.docKey ? undefined : async journals => {
-              const evidence = await transitionEvidence(journals, command.monthly, id => api.journals.get(id), !!command.prior_orders_sha256);
+              const evidence = await evidenceFor(journals, command);
               const reason = evidence && tradeHistoryHold([command], evidence, params.history, historyReview);
               if (reason === POOL_HISTORY_UNAVAILABLE && !poolEvent) throw historyUnavailable;
-              if (!evidence || reason || (params.stillAllowed && !await params.stillAllowed().catch(() => false))) throw tradeChanged;
+              if (!evidence || reason || !await stillAllowed()) throw tradeChanged;
               return matchJournalsByRef(journals, [{ reference: command.reference, date: command.date }])[0]?.journal;
             },
           },
@@ -1029,7 +1038,11 @@ async function executeLightyearJournalCommands<C extends TradeClaim & {
     },
   })));
   // The owner's statement or change is saved also when there is nothing to book.
-  const start = params.commands.length ? run : async () => { saveCostMethod(guard.journals); return run(); };
+  const start = params.commands.length ? run : async () => {
+    api.journals.invalidateListCache();
+    if (!await saveCostMethod((await evidenceFor(await api.journals.listAll()))!)) throw new CostMethodDrift();
+    return run();
+  };
   // Pool commands hold this lock already. Ordinary commands must also
   // exclude history replacement while checking a reference and posting it.
   const executionReport = params.pool || (!params.commands.length && !costMethod) ? await start()
@@ -1259,6 +1272,17 @@ async function reviewMethodChange(api: ApiContext, basis: Pick<CostBasisInput, "
   };
 }
 
+/** A saved change stands only while the books agree that its first day starts a financial year. This plan's own change has its review. */
+async function movedYearStart(api: ApiContext, plan: CostMethodPlan | undefined, own: CostMethodChangeReview | undefined, fresh: boolean): Promise<string | undefined> {
+  for (const [i, { method, from }] of (plan?.periods ?? []).entries()) {
+    const year = from && from !== own?.financial_year.from ? await resolveFinancialYearContaining(api, from, { fresh }) : undefined;
+    if (!year || year.unreadable_close || year.period.from === from) continue;
+    const old = COST_METHOD_NAMES[plan!.periods[i - 1]!.method];
+    return `The cost method was changed from ${old} to ${COST_METHOD_NAMES[method]} on ${from}, but the books now show the financial year ${year.period.from} to ${year.period.to}. The method can change only on the first day of a financial year. ` +
+      `Ask the owner to correct it: first correct the trades booked with ${COST_METHOD_NAMES[method]} since ${from} (a draft can be deleted in e-arveldaja), then take the change back with earlier_gains_method (${old}). A new change can start on the first day of a financial year.`;
+  }
+}
+
 function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
   const { projection, mode } = input;
   const monthly = projection.commands[0]?.monthly;
@@ -1283,6 +1307,8 @@ function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
       ...(created?.upstream_detail !== undefined ? { upstream_detail: created.upstream_detail } : {}),
     });
   });
+  const warnings = [...projection.warnings, ...(projection.methodStatement
+    ? [`The owner's statement ${dryRun ? "will be saved when the plan is executed" : input.methodSaved ? "is saved" : "was not saved"}: ${projection.methodStatement}`] : [])];
   const createdCount = results.filter(r => r.status === "created" || r.status === "would_create").length;
   const skippedCount = results.filter(r => r.status === "skipped").length;
   const confirmation = dryRun ? previewConfirmationFields(input.pendingDuplicates)
@@ -1338,7 +1364,7 @@ function renderTradesPayload(input: TradesRenderInput): LightyearTradesPayload {
         ? `${confirmation.note ?? ""} Archive this itemized monthly summary with the original statement and journal after verification. Reconcile later sales against the carrying value manually. Review impairment (cost) or subsequent fair-value changes separately.`
         : `${confirmation.note ?? ""} This summary is the proposed entry only. No monthly journal was verified. Reconcile the original statement and journal history before proceeding.`,
     } : {}),
-    ...(projection.warnings.length > 0 && { warnings: projection.warnings }),
+    ...(warnings.length > 0 && { warnings }),
     ...(input.usdPoolNotes !== undefined && input.usdPoolNotes.length > 0 ? { usd_pool_notes: input.usdPoolNotes } : {}),
     ...(projection.suppressedWarnings !== undefined &&
       projection.suppressedWarnings.already_booked + projection.suppressedWarnings.skipped_ticker > 0
@@ -2421,6 +2447,7 @@ export function registerLightyearTools(
         }
         let gainsRows: CapitalGainsRow[] | null = null;
         let gainsMethod: CostMethod | undefined;
+        let methodQuestion: (() => ReturnType<typeof planErrorResult>) | undefined;
         if (gainsSource) {
           const gainsSnapshot = await readCsvSnapshot(gainsSource, FILE_REFERENCE_OPERATIONS.lightyearGains, runtimeSafetyContext, bindings[1]);
           if (gainsAccountConflict(gainsSnapshot.canonicalPath() ?? capital_gains_file, keyResolution.key?.lightyear_account)) {
@@ -2428,12 +2455,11 @@ export function registerLightyearTools(
           }
           const named = gainsMethodFromFileName(gainsSnapshot.canonicalPath() ?? capital_gains_file);
           gainsMethod = capital_gains_method ?? named ?? undefined;
-          if (!gainsMethod) {
-            return { error: planErrorResult("lightyear_cost_method_review", "The gains file's name does not show its cost method (Lightyear ends it with FIFO or AVERAGE_COST), and neither does its content. " +
-              "Ask the user which method was chosen when exporting it, and pass the answer in capital_gains_method. Never guess it.") };
-          }
+          methodQuestion = () => planErrorResult("lightyear_cost_method_review", "The gains file's name does not show its cost method (Lightyear ends it with FIFO or AVERAGE_COST), and neither does its content. " +
+              "Ask the user which method was chosen when exporting it, and pass the answer in capital_gains_method. Never guess it.");
+          if (!gainsMethod && capital_gains_method_change) return { error: methodQuestion() };
           if (named && named !== gainsMethod) {
-            return { error: planErrorResult("lightyear_cost_method_review", `The gains file's name says ${COST_METHOD_NAMES[named]}, but capital_gains_method says ${COST_METHOD_NAMES[gainsMethod]}. Check which report it is.`) };
+            return { error: planErrorResult("lightyear_cost_method_review", `The gains file's name says ${COST_METHOD_NAMES[named]}, but capital_gains_method says ${COST_METHOD_NAMES[gainsMethod!]}. Check which report it is.`) };
           }
           sourcePaths.push(planBoundFileReference(gainsSource, gainsSnapshot, FILE_REFERENCE_OPERATIONS.lightyearGains));
           gainsRows = parseCapitalGains(gainsSnapshot.text());
@@ -2445,6 +2471,7 @@ export function registerLightyearTools(
           period, frozen, ecb: deps.ecb, inLock,
           accounts: { investment_account, investment_dimension_id, broker_account, broker_dimension_id, gainAccount, lossAccount, feeAccount, fxAccount },
         });
+        if (projection.gainsMethodMissing) return { error: methodQuestion!() };
         if (unknownTypes) projection.warnings.push(unknownTypes);
         if (monthlyMode) {
           const issue = await frequencyCheck(projection, guard, keyResolution.key);
@@ -2452,7 +2479,8 @@ export function registerLightyearTools(
         }
         const error = await reservationFailure(api, projection, isDryRun);
         if (error) return { error };
-        const evidence = await transitionEvidence(guard.journals, monthly, id => api.journals.get(id), !!(monthly_mixed || cost_basis || monthly));
+        const verified = await transitionEvidence(guard.journals, monthly, id => api.journals.get(id), !!(monthly_mixed || cost_basis || monthly));
+        const evidence = verified && await withDeletedJournals(verified, usdPoolStore, id => api.journals.get(id));
         if (!evidence) return { error: planErrorResult("lightyear_monthly_review", "Could not verify earlier orders. Check the original journals before switching.") };
         if (monthly) {
           if (monthly.transition) monthly.prior_orders_sha256 = priorOrdersDigest(evidence, monthly.transition.through);
@@ -2539,8 +2567,8 @@ export function registerLightyearTools(
         const method = planCostMethod(projection.commands, evidence, usdPoolStore, decision);
         if ("hold" in method) return { error: planErrorResult("lightyear_trade_history_review", method.hold) };
         if (method.periods.length) projection.costMethod = method;
-        if (earlier_gains_method) projection.warnings.push(`The owner's statement is saved: the company has used ${COST_METHOD_NAMES[earlier_gains_method.method]} until now. No journal changes.` +
-          (method.unfinished ? ` The books have no journal for the unfinished ${method.unfinished.map(ref => sandboxExternalText("LY:" + ref)).join(", ")}, so it counts as never created. Check that before approval.` : ""));
+        if (earlier_gains_method) projection.methodStatement = `the company has used ${COST_METHOD_NAMES[earlier_gains_method.method]} until now. No journal changes.` +
+          (method.unfinished ? ` The books have no journal for the unfinished ${method.unfinished.map(ref => sandboxExternalText("LY:" + ref)).join(", ")}, so it counts as never created. Check that before approval.` : "");
         if (gainsMethod) {
           try { projection.warnings.push(...duplicateMethodWarnings(projection.duplicates, evidence, usdPoolStore, gainsMethod)); }
           catch { projection.warnings.push("The cost method of the already booked sales could not be compared with this gains file."); }
@@ -2550,6 +2578,8 @@ export function registerLightyearTools(
           if (typeof review === "string") return { error: planErrorResult("lightyear_cost_method_review", review) };
           projection.methodChange = review;
         }
+        const moved = await movedYearStart(api, projection.costMethod, projection.methodChange, !isDryRun);
+        if (moved) return { error: planErrorResult("lightyear_cost_method_review", moved) };
         if (!monthlyMode) {
           const issue = await frequencyCheck(projection, guard, keyResolution.key);
           if (issue) return { error: issue };
@@ -2689,15 +2719,21 @@ export function registerLightyearTools(
         tool: "book_lightyear_trades",
         auditDetails: command => command.auditDetails,
         ...(projection.costMethod ? { costMethod: { plan: projection.costMethod, decision } } : {}),
-        ...(methodChange ? { stillAllowed: async () => {
+        ...(projection.costMethod?.periods.some(period => period.from) ? { stillAllowed: async () => {
+          if (await movedYearStart(api, projection.costMethod, projection.methodChange, false)) return false;
+          if (!methodChange) return true;
           const { to: method, as_of } = projection.methodChange!;
           const review = await reviewMethodChange(api, { method, as_of }, methodChange, undefined, false);
           return typeof review !== "string" && canonicalPlanJson(review.financial_year) === canonicalPlanJson(projection.methodChange?.financial_year);
         } } : {}),
         ...(storedPoolKey !== null ? { pool: { key: storedPoolKey, store: usdPoolStore, eventOf: command => command.poolEvent, notes: poolNotes } } : {}),
+      }).catch(error => {
+        if (error instanceof CostMethodDrift) return { drift: true as const };
+        throw error;
       });
 
       if (!execution) return consumedLockError();
+      if ("drift" in execution) return planErrorResult("plan_drift", "The company's trades or financial year changed since the plan was reviewed, so the cost method was not saved. Nothing was booked. Run a fresh preview.");
       if ((projection.commands[0]?.monthly || projection.commands[0]?.mixed) && execution.executionReport.stop_reason?.code === "duplicate_appeared") {
         return planErrorResult("plan_drift", "A journal appeared under the monthly document number. No entry was created. Run a fresh preview to verify the original ID, statement and EUR postings.");
       }

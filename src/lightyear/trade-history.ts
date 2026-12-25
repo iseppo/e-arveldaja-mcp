@@ -173,6 +173,16 @@ export function orderRefs(command: TradeClaim): Set<string> {
     ...(command.mixed ? mixedRefs(command.mixed.summary) : command.monthly?.rows.map(r => r.reference) ?? [])]);
 }
 
+/** A failed read proves nothing. */
+async function provenDeleted(id: number, get: (id: number) => Promise<Journal>): Promise<boolean> {
+  try {
+    const journal = await get(id);
+    return journal?.id === id && journal.is_deleted === true;
+  } catch (error) {
+    return isNotFoundHttpError(error);
+  }
+}
+
 /** Free per-trade claims whose journal RIK proves deleted: a GET answering
  * 404 / 409 "No such object.", or a readback with is_deleted. A read error, a
  * pooled (USD) order and any monthly, mixed, linked, checkpoint or cost_basis row
@@ -200,14 +210,7 @@ export async function releaseDeletedTradeClaims(
   for (const row of history) {
     if ((row.kind !== "Buy" && row.kind !== "Sell") || row.journal_id === null || row.monthly_summary || row.mixed_summary ||
         row.conversion_reference || row.position_checkpoint || row.cost_basis || pooled.has(row.reference) || !creating.has(row.reference)) continue;
-    let deleted = false;
-    try {
-      const journal = await get(row.journal_id);
-      deleted = journal?.id === row.journal_id && journal.is_deleted === true;
-    } catch (error) {
-      deleted = isNotFoundHttpError(error);
-    }
-    if (!deleted) continue;
+    if (!await provenDeleted(row.journal_id, get)) continue;
     // Only the unchanged row may go: a concurrent rebooking keeps its new claim.
     if (!tradeHistory.removeIf([row.reference], own => own.some(saved => isDeepStrictEqual(saved, row)))) continue;
     notes.push(`Released the local Lightyear history row for ${sandboxExternalText("LY:" + row.reference)}: its journal ${row.journal_id} was deleted in e-arveldaja, so the order can be booked again.`);
@@ -311,10 +314,16 @@ interface MethodEvidence {
   reference: string; date: string; sale: boolean; method?: CostMethod;
   /** False for an unfinished attempt whose journal is not in the books. */
   booked: boolean;
+  journal_id?: number | null;
 }
 
 /** The periods to save before the first journal, and the unfinished attempts without a journal that an owner's statement sets aside. */
-export interface CostMethodPlan { periods: CostMethodPeriod[]; unfinished?: string[] }
+export interface CostMethodPlan {
+  periods: CostMethodPeriod[];
+  /** The periods an owner's decision changes, so that an older approval cannot undo a newer one. */
+  before?: CostMethodPeriod[];
+  unfinished?: string[];
+}
 
 /** The owner's decisions about the method in one plan. */
 export interface MethodDecision {
@@ -332,7 +341,7 @@ export interface MethodDecision {
  * report's method as saved or as the title says, and a sale at the broker's
  * cost without either, also when only its journal or USD pool record shows it.
  * A cash fund sold at par, as saved or as its own registered journal says, had
- * no cost calculated and counts for nothing.
+ * no cost calculated and counts for nothing, like a trade whose journal is deleted.
  */
 function methodEvidence(history: readonly TradeHistoryRow[], journals: readonly Journal[], pool: readonly UsdPoolRecord[]): MethodEvidence[] {
   const known = new Set(history.flatMap(historyRefs));
@@ -340,11 +349,12 @@ function methodEvidence(history: readonly TradeHistoryRow[], journals: readonly 
   const listed = new Set(journals.filter(j => !j.is_deleted).map(j => j.document_number?.trim()));
   const atPar = new Set(journals.filter(j => j.registered === true && !j.is_deleted && j.title?.startsWith("Lightyear Cash-Equivalent Sell: ")).map(j => j.id));
   const undated = "an unknown date"; // sorts after every date
+  const deleted = new Set(journals.filter(j => j.is_deleted).map(j => j.id ?? null));
   const found = new Map<string, MethodEvidence>();
-  for (const h of history) for (const r of h.mixed_summary?.rows ?? [{ ...h, tradeType: h.kind }]) {
+  for (const h of history) for (const r of deleted.has(h.journal_id) ? [] : h.mixed_summary?.rows ?? [{ ...h, tradeType: h.kind }]) {
     const sale = r.tradeType === "Sell";
     if (!r.cost_basis && (!sale || h.at_par || (h.journal_id && atPar.has(h.journal_id)))) continue;
-    found.set(r.reference, { reference: r.reference, date: r.date, sale, method: r.cost_basis?.method ?? h.gains_method, booked: h.journal_id !== null || listed.has("LY:" + h.reference) });
+    found.set(r.reference, { reference: r.reference, date: r.date, sale, method: r.cost_basis?.method ?? h.gains_method, journal_id: h.journal_id, booked: h.journal_id !== null || listed.has("LY:" + h.reference) });
   }
   for (const j of journals) {
     const number = String(j.document_number ?? "").trim();
@@ -356,10 +366,29 @@ function methodEvidence(history: readonly TradeHistoryRow[], journals: readonly 
     }
   }
   for (const e of pool) {
-    if (e.record !== "event" || e.kind !== "sell_in" || known.has(e.ref) || (found.has(e.ref) && !e.gains_method)) continue;
-    found.set(e.ref, { reference: e.ref, date: e.effective_date ?? undated, sale: true, method: e.gains_method, booked: e.journal_id !== null || listed.has(e.document_number ?? "LY:" + e.ref) });
+    if (e.record !== "event" || e.kind !== "sell_in" || known.has(e.ref) || deleted.has(e.journal_id) || (found.has(e.ref) && !e.gains_method)) continue;
+    found.set(e.ref, { reference: e.ref, date: e.effective_date ?? undated, sale: true, method: e.gains_method, journal_id: e.journal_id, booked: e.journal_id !== null || listed.has(e.document_number ?? "LY:" + e.ref) });
   }
   return [...found.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/** The journal list, in which a trade's journal that RIK proves deleted is marked as deleted. */
+export async function withDeletedJournals(journals: readonly Journal[], pool: UsdPoolStore, get: (id: number) => Promise<Journal>): Promise<readonly Journal[]> {
+  const listed = new Set(journals.map(j => j.id));
+  let evidence: MethodEvidence[];
+  try {
+    tradeHistory.reset();
+    pool.reset();
+    evidence = methodEvidence(tradeHistory.read() ?? [], journals, pool.read() ?? []);
+  } catch (error) {
+    if (error instanceof LockBusyError) throw error;
+    return journals; // planCostMethod refuses the unreadable history
+  }
+  const deleted: Journal[] = [];
+  for (const id of new Set(evidence.flatMap(e => e.journal_id && !listed.has(e.journal_id) ? [e.journal_id] : []))) {
+    if (await provenDeleted(id, get)) deleted.push({ id, is_deleted: true } as Journal);
+  }
+  return deleted.length ? [...journals, ...deleted] : journals;
 }
 
 /**
@@ -377,6 +406,10 @@ function recordedMethod(evidence: readonly MethodEvidence[]): { methods: CostMet
   return { methods, date, ...(conflict ? { conflict } : {}) };
 }
 
+/** A booked trade that records another method than the company's on its day. */
+const contradicts = (periods: readonly CostMethodPeriod[], e: MethodEvidence) =>
+  e.booked && !!e.method && e.date > (periods[0]?.mixed_until ?? "") && periodAt(periods, e.date)!.method !== e.method;
+
 /** The saved periods, else those of the older records: v0.64.0 kept a change on its first trade. */
 function currentPeriods(history: readonly TradeHistoryRow[], evidence: readonly MethodEvidence[], used: CostMethod | undefined): CostMethodPeriod[] {
   const stored = storedPeriods();
@@ -385,9 +418,12 @@ function currentPeriods(history: readonly TradeHistoryRow[], evidence: readonly 
     const basis = rowCostBasis(row);
     return row.method_change && basis ? [{ from: row.method_change.from, period: periodAfter(basis.as_of, basis.method, row.method_change) }] : [];
   }).sort((a, b) => a.period.from!.localeCompare(b.period.from!));
-  if (changes.length) return [{ method: changes[0]!.from, from: null }, ...changes.map(change => change.period)];
-  const methods = recordedMethod(evidence)?.methods;
-  return methods ? [{ method: used && methods.includes(used) ? used : methods[0]!, from: null }] : [];
+  const methods = changes.length ? [changes[0]!.from] : recordedMethod(evidence)?.methods;
+  if (!methods) return [];
+  const first: CostMethodPeriod = { method: used && methods.includes(used) ? used : methods[0]!, from: null };
+  const periods = [first, ...changes.map(change => change.period)];
+  const mixed_until = evidence.filter(e => isStrictDate(e.date) && contradicts(periods, e)).at(-1)?.date;
+  return mixed_until ? [{ ...first, mixed_until }, ...periods.slice(1)] : periods;
 }
 
 const names = (method: CostMethod) => COST_METHOD_NAMES[method];
@@ -418,6 +454,7 @@ export function planCostMethod(commands: readonly TradeClaim[], journals: readon
     if (error instanceof LockBusyError) throw error;
     return { hold: POOL_HISTORY_UNAVAILABLE };
   }
+  const before = periods;
   const last = periods.at(-1);
   let unfinished: string[] = [];
   if (stated && !saved && last?.method !== stated) {
@@ -455,7 +492,11 @@ export function planCostMethod(commands: readonly TradeClaim[], journals: readon
         { method: to, from, reason: confirmed.reason, comparatives_considered: confirmed.comparatives_considered }];
     }
   }
-  const plan = () => ({ periods, ...(unfinished.length ? { unfinished } : {}) });
+  const other = periods.length ? evidence.find(e => contradicts(periods, e)) : undefined;
+  if (other) return { hold: `The trade ${sandboxExternalText("LY:" + other.reference)} of ${other.date} is booked with ${names(other.method!)}, but the company's saved method for that day is ${names(periodAt(periods, other.date)!.method)}. ` +
+    "One method applies to all securities and Lightyear accounts of a company for the whole financial year. Check the entry with the owner before booking anything else. " +
+    `Delete a mistaken draft in e-arveldaja and repeat the preview. If ${names(other.method!)} is the company's method and no trade is booked with another, the owner can say so with earlier_gains_method.` };
+  const plan = () => ({ periods, ...(stated || change ? { before } : {}), ...(unfinished.length ? { unfinished } : {}) });
   if (!method) return plan();
   if (!periods.length) periods = [{ method, from: null }];
   for (const { date } of trades) {

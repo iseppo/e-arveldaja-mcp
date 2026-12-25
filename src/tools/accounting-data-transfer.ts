@@ -690,6 +690,13 @@ function usdPoolNotes(plan: ImportPlan): string[] {
     : [];
 }
 
+/** The saved method stays when only the trades are imported. Booking checks every trade against it. */
+function costMethodNotes(dir: string, plan: ImportPlan): string[] {
+  const kept = plan.stateWrites.some(w => w.name === "lightyear-trade-history.json") && !plan.stateWrites.some(w => w.name === COST_METHOD_PERIODS_FILE) &&
+    plan.state.find(s => s.name === COST_METHOD_PERIODS_FILE)?.status !== "identical" && readOwnStateRecords(dir, COST_METHOD_PERIODS_FILE).own.length > 0;
+  return kept ? ["Warning: this company already has a saved Lightyear cost method, and it stays. If an imported trade used another method, Lightyear sales are held and the trade is named. Compare the methods with the owner before approving."] : [];
+}
+
 function buildImportPlan(
   dir: string,
   doc: CompanyDataExportFile,
@@ -993,7 +1000,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         ...(plan.legacyMigration ? { legacy_migration: plan.legacyMigration } : {}) },
       held,
       ...(truncated ? { diffs_truncated: true as const } : {}),
-      notes: [...notes, ...usdPoolNotes(plan), ...(plan.legacyMigration ? [
+      notes: [...notes, ...usdPoolNotes(plan), ...costMethodNotes(bundle.dir, plan), ...(plan.legacyMigration ? [
         `Before importing, migrate the local legacy rules into the active bundle (${plan.legacyMigration.concept_count} concept files). ` +
         (plan.legacyMigration.archive_if_absent ? "The original will be renamed with a .migrated suffix if possible." : "A .migrated archive already exists, so the original will remain in place."),
       ] : [])],
@@ -1037,7 +1044,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
     });
     // Booking holds this lock across the live reads and the subsequent
     // intent write. Revalidate the snapshot only after that sequence ends.
-    outcome = touchedState.includes(USD_POOL_STORE_FILE) || touchedState.includes("lightyear-trade-history.json")
+    outcome = [USD_POOL_STORE_FILE, "lightyear-trade-history.json", COST_METHOD_PERIODS_FILE].some(name => touchedState.includes(name as StateStoreFile))
       ? await withUsdHistoryLock(getBundleRecordIdentity().stableIdentity, async () => apply())
       : apply();
   } catch (error) {
