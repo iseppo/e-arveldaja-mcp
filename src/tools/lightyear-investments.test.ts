@@ -5886,8 +5886,8 @@ describe("Lightyear review remediation", () => {
     expect(payload.created).toBe(0);
     expect(payload.duplicates_skipped).toBe(0);
     expect(payload.results).toEqual([
-      expect.objectContaining({ reference: "OR-SAME", status: "skipped", skip_reason: expect.stringContaining("differing content") }),
-      expect.objectContaining({ reference: "OR-SAME", status: "skipped", skip_reason: expect.stringContaining("differing content") }),
+      expect.objectContaining({ reference: "OR-SAME", status: "skipped", skip_reason: expect.stringContaining("cannot be told apart") }),
+      expect.objectContaining({ reference: "OR-SAME", status: "skipped", skip_reason: expect.stringContaining("cannot be told apart") }),
     ]);
     expect(payload.warnings.join("\n")).toContain("[reference_conflict]");
     expect(api.journals.create).not.toHaveBeenCalled();

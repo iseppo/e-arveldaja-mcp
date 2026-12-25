@@ -594,7 +594,7 @@ describe("the same amounts from both sources", () => {
         const { dry, exec } = await env.book(step === "trades" ? { ...args, ...monthly("2026-03", "2026-02-28") } : args);
         expect(env.created, `${source} ${step} ${JSON.stringify([dry.payload, exec.payload])}`).toHaveLength(first ? 0 : 1);
         // The month's trades name the income they wait for.
-        if (first) expect(dry.payload.error).toMatch(/first held row is.*IN-.*of 2026-03-10.*book it with these tools first/s);
+        if (first) expect(dry.payload.error).toMatch(/first held row is.*IN-.*of 2026-03-10.*Book that one with these tools first/s);
         last = env;
       }
     }
