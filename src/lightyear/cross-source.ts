@@ -20,6 +20,8 @@ import type { LyPosting } from "./projection-types.js";
 const MCP_REF = /^(?:LY:)?[A-Z]{2}-MCP-/;
 const CSV_ORDER_REF = /^(?:LY:)?OR-(?!MCP-)/;
 const MCP_ORDER_REF = /^LY:OR-MCP-/;
+const CONVERSION_REF = /^LY:CN-/;
+const plainReference = (journal: Journal) => String(journal.document_number ?? "").trim().replace(/^LY:/, "");
 const TITLE = /^Lightyear (Buy|Sell|Cash-Equivalent Sell): (\d+\.\d{6}) (\S+)/;
 const SIDE_INSTRUMENT = /^Lightyear (Buy|Sell|Cash-Equivalent Sell): \S+ (\S+)/;
 const MONTH_REF = /^LY:MONTH:([A-Za-z0-9]+):(\d{4}-\d{2})$/;
@@ -82,9 +84,11 @@ export async function crossSourceTradeCheck(params: {
   neighbourOnly?: boolean;
   /** Source of recorded monthly journals by reference (`MONTH:<account>:<month>`); missing = unknown. */
   monthlySources?: ReadonlyMap<string, "mcp" | "csv">;
+  /** References of this source's own rows. Their journals book those rows, not another one. */
+  ownReferences?: ReadonlySet<string>;
 }): Promise<CrossSourceOutcome> {
   const outcome: CrossSourceOutcome = { duplicates: new Map(), holds: new Map() };
-  const live = params.journals.filter(j => !j.is_deleted && typeof j.id === "number");
+  const live = params.journals.filter(j => !j.is_deleted && typeof j.id === "number" && !params.ownReferences?.has(plainReference(j)));
   let budget = FETCH_BUDGET;
   const cache = new Map<number, Journal | undefined>();
   const readDetail = async (journal: Journal): Promise<Journal | undefined> => {
@@ -123,7 +127,7 @@ export async function crossSourceTradeCheck(params: {
   }
   const groups = new Map<string, { date: string; source: "mcp" | "csv"; key: string; commands: TradeCommand[] }>();
   for (const command of params.commands) {
-    if (command.tradeType !== "Buy" && command.tradeType !== "Sell") continue;
+    if (command.tradeType !== "Buy" && command.tradeType !== "Sell" && command.tradeType !== "Conversion") continue;
     const source = isMcpReference(command.reference) ? "mcp" as const : "csv" as const;
     const month = command.date.slice(0, 7);
     const monthIds = params.neighbourOnly ? undefined : monthly.get(month);
@@ -144,6 +148,14 @@ export async function crossSourceTradeCheck(params: {
     if (neighbourIds?.length) {
       outcome.holds.set(command.reference, { ids: neighbourIds, message:
         `${command.date} is next to ${neighbour}, which is booked as one monthly Lightyear journal (${neighbourIds.join(", ")}). The CSV dates trades in Tallinn time and Lightyear MCP in UTC, so this trade may already be in that journal. Check it before booking this row.` });
+      continue;
+    }
+    if (command.tradeType === "Conversion") {
+      // Conversions carry no quantity to compare, and their EUR effect depends on the USD pool.
+      const ids = live.filter(j => !!j.effective_date && CONVERSION_REF.test(String(j.document_number ?? "").trim()) &&
+        isMcpReference(plainReference(j)) !== (source === "mcp") && Math.abs(Date.parse(j.effective_date.slice(0, 10)) - Date.parse(command.date)) <= LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS * 86_400_000).map(j => j.id!);
+      if (ids.length) outcome.holds.set(command.reference, { ids, message:
+        `The currency conversion of ${command.date} may already be booked from ${source === "mcp" ? "the Account Statement CSV" : "Lightyear MCP activity"}: journal(s) ${ids.join(", ")} book a conversion on or next to that day. Compare them; do not book it again.` });
       continue;
     }
     const key = titleKey(command.title);
@@ -339,6 +351,8 @@ export async function crossSourceDistributionHolds(params: {
   rows: ReadonlyArray<{ row_index: number; reference: string; date: string; net_eur: number | null; bookable: boolean;
     type?: string; ticker?: string; isin?: string }>;
   target: { broker_account: number; broker_dimension_id?: number };
+  /** References of this source's own rows. Their journals book those rows, not another one. */
+  ownReferences?: ReadonlySet<string>;
 }): Promise<Map<number, number[]>> {
   const result = new Map<number, number[]>();
   let budget = FETCH_BUDGET;
@@ -361,7 +375,7 @@ export async function crossSourceDistributionHolds(params: {
     const near = params.journals.filter(j => {
       if (j.is_deleted || typeof j.id !== "number" || !j.effective_date) return false;
       const number = String(j.document_number ?? "").trim();
-      if (!number.startsWith("LY:") || NON_INCOME_REF.test(number) || isMcpReference(number) === mcp) return false;
+      if (!number.startsWith("LY:") || NON_INCOME_REF.test(number) || isMcpReference(number) === mcp || params.ownReferences?.has(plainReference(j))) return false;
       const day = j.effective_date.slice(0, 10);
       return day >= from && day <= through;
     });

@@ -82,17 +82,16 @@ describe("host supplied Lightyear activity", () => {
     const prev = await tool.run({ mcp_activity: input("2026-01-31T12:00:00Z") });
     expect(prev.payload.plan_handle).toBeDefined();
     const mcp_activity = input(time);
-    expect(parseActivity(mcp_activity)?.evidence).toMatchObject({ outside_month: 0, eligible_for_mixed_draft: false });
+    expect(parseActivity(mcp_activity)?.evidence).toMatchObject({ outside_month: 0, eligible_for_mixed_draft: true });
     expect(parseActivity(input("2026-03-03T11:00:00Z"))).toBeUndefined();
     expect((await tool.run({ mcp_activity, dry_run: false, plan_handle: prev.payload.plan_handle })).result.isError).toBe(true);
     expect(tool.create).not.toHaveBeenCalled();
   });
 
-  it.each(["2026-02-28T22:00:00Z", "2026-02-28T14:00:00Z"])("requires CSV for a same-amount conversion at %s far from the fill", async when => {
+  it.each(["2026-02-28T22:00:00Z", "2026-02-28T14:00:00Z"])("pairs the only same-amount conversion of the day at %s, as the CSV does", async when => {
     const mcp_activity = activity([fill("USD"), { ...conversion, time: when }], "USD");
-    expect(parseActivity(mcp_activity)?.evidence.eligible_for_mixed_draft).toBe(false);
-    expect(parseActivity(mcp_activity)?.evidence.note).toContain("60 seconds");
-    expect((await trades().run({ mcp_activity })).payload.plan_handle).toBeUndefined();
+    expect(parseActivity(mcp_activity)?.evidence.eligible_for_mixed_draft).toBe(true);
+    expect((await trades().run({ mcp_activity })).payload.plan_handle).toBeDefined();
   });
 
   it("checks order chronology before excluding rows outside the execution month", async () => {
@@ -145,12 +144,14 @@ describe("host supplied Lightyear activity", () => {
     expect(String(result.payload.error)).toContain("readable from 2026-02-28, bookable from 2026-03-01");
   });
 
-  it("uses execution time for review and requires CSV for a retained USD purchase",async () => {
+  it("does not draft a purchase from kept USD while the pool has no opening",async () => {
     const mcp_activity = activity([fill("USD")],"USD");
     const parser = setupPoolTool<{mcp_activity:NonNullable<ReturnType<typeof parseActivity>>["evidence"]}>("parse_lightyear_statement",{file_path:undefined});
     const result = await parser.run({mcp_activity});
-    expect(result.payload.mcp_activity).toMatchObject({trade_count:1,eligible_for_mixed_draft:false});
-    expect((await trades().run({mcp_activity})).payload.plan_handle).toBeUndefined();
+    expect(result.payload.mcp_activity).toMatchObject({trade_count:1,eligible_for_mixed_draft:true});
+    const refused = await trades().run({mcp_activity});
+    expect(refused.payload.plan_handle).toBeUndefined();
+    expect(JSON.stringify(refused.payload)).toContain("USD pool starting balance");
   });
 
   it("rejects missing pages, inconsistent money, unsupported movements, repeats and file mixing", async () => {

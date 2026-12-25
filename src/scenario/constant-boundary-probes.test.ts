@@ -10,7 +10,6 @@ import type { AccountStatementRow } from "../lightyear/csv.js";
 import * as tradeExtraction from "../lightyear/trade-extraction.js";
 
 type TradeExtraction = typeof import("../lightyear/trade-extraction.js");
-type McpActivity = typeof import("../lightyear/mcp-activity.js");
 type BalanceCheck = typeof import("../statement-balance-check.js");
 type TradeProjection = typeof import("../lightyear/trade-projection.js");
 
@@ -82,36 +81,6 @@ const fundedStatement = (offset: number, group: "single" | "multi") => [
 const FUNDING_TICKERS = { fundingTickers: new Set(["ICSUSSDP"]) };
 
 // ------------------------------------------------------------ MCP eligibility
-// listActivity items (tools/lightyear-mcp.test.ts shapes): a USD fill at
-// 17:00:00 with its one exact conversion `offset` seconds away; multi adds a
-// second fill of another amount at 17:10:00 with its exact conversion.
-const money = (amount: number, currency = "EUR") => ({ amount, currency });
-const fill = (time: string, booked: string, price: number, fee: number) => ({
-  type: "ORDER", state: "COMPLETE", time, bookedTime: booked, instrumentId: "asset", amount: money(-(price + fee), "USD"),
-  details: { side: "BUY", filledQuantity: 1, fillTime: time, averagePrice: money(price, "USD"), totalCostOrProceeds: money(price + fee, "USD"),
-    valueExcludingFees: money(price, "USD"), fees: { EXECUTION_FEE: money(fee, "USD") }, conversions: [] },
-});
-const exchange = (time: string, booked: string, eur: number, fee: number, usd: number) => ({
-  type: "CONVERSION", state: "COMPLETE", time, bookedTime: booked, amount: money(usd, "USD"),
-  details: { fromAmount: money(eur), toAmount: money(usd, "USD"), rate: 1.25, fee: money(fee) },
-});
-const at = (seconds: number) => `2026-02-28T${clock(seconds)}Z`;
-const SEVENTEEN = 17 * 3600;
-function mcpActivity(offset: number, group: "single" | "multi") {
-  const items = [
-    fill(`2026-02-28T17:00:00.123Z`, "2026-03-02T07:00:00Z", 100, 1),
-    ...(group === "multi" ? [fill(at(SEVENTEEN + 600), "2026-03-02T06:00:00Z", 200, 2)] : []),
-    exchange(at(SEVENTEEN + offset), "2026-03-01T10:00:00Z", 81, 0.2, 101),
-    ...(group === "multi" ? [exchange(at(SEVENTEEN + 600), "2026-03-01T09:00:00Z", 162, 0.4, 202)] : []),
-  ];
-  return { account_id: "acct-example", month: "2026-02", booked_through: new Date().toISOString().slice(0, 10), reconciled: true,
-    pages: [{ page: 0, response: { hasMore: false, items, instruments: { asset: { type: "COMMON_STOCK", currency: "USD", symbol: "AMD", isin: "US0079031078" } } } }] };
-}
-const mcpDecision = (module: McpActivity, offset: number, group: "single" | "multi") => {
-  const parsed = module.parseActivity(mcpActivity(offset, group));
-  return parsed === undefined ? null : { eligible_for_mixed_draft: parsed.evidence.eligible_for_mixed_draft, per_trade_held: parsed.evidence.per_trade_held };
-};
-
 // ------------------------------------------------- closing-balance tolerance
 // One bank dimension with EUR 170.00 booked; the statement closes `offset` away.
 async function balanceDecision(module: BalanceCheck, offset: number) {
@@ -166,8 +135,6 @@ const AMBIGUOUS = [
 ];
 const relief = (conversion: string | null) => [{ reference: "OR-SYNBUY001", conversion_ref: conversion, pool: { kind: "buy_relief", conversion_ref: conversion }, review: "usd_pool_funded" }];
 const FUNDED_AMBIGUOUS = [{ reference: "OR-SYNBUY001", conversion_ref: null, pool: null, review: "invalid_conversion_pair" }];
-const ELIGIBLE = { eligible_for_mixed_draft: true, per_trade_held: 0 };
-const HELD = { eligible_for_mixed_draft: false, per_trade_held: 2 };
 const WITHIN = { within_tolerance: true, warnings: 0 };
 const BREACH = { within_tolerance: false, warnings: 1 };
 
@@ -193,16 +160,6 @@ describe("S8 constant boundaries (Astra EV #7)", () => {
         { [-61]: relief("CN-SYNFUND2"), [-60]: FUNDED_AMBIGUOUS, 0: relief("CN-SYNFUND1"), 1: relief(null) }, FUNDING_TICKERS),
     ]);
     expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "negative multi"]);
-  });
-
-  it("lightyear_mcp_eligibility: a USD fill is drafted only with its exact conversion within ±60 s", async () => {
-    const probes: Array<ConstantProbe<McpActivity>> = (["single", "multi"] as const).flatMap(group =>
-      [[-61, HELD], [-60, ELIGIBLE], [60, ELIGIBLE], [61, HELD]].map(([offset, expected]) => ({
-        id: `USD fill ${group} conversion ${offset} s`, offset: offset as number, group, expected,
-        run: (module: McpActivity) => mcpDecision(module, offset as number, group),
-      })));
-    const reach = await assertConstantBoundary("lightyear_mcp_eligibility", probes);
-    expect(reach.pairs).toHaveLength(4);
   });
 
   it("lightyear_identity_proceeds: an FX sell takes its exact-identity gains row only within 1 % of the row's proceeds (Astra EV2 D)", async () => {

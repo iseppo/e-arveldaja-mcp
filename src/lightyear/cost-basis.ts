@@ -38,6 +38,25 @@ export const costBasisSchema = z.object({
   lots: z.array(lot).max(2000).describe("Remaining opening lots, oldest first per ISIN. Empty only for a verified empty opening. Weighted average accepts one combined position per ISIN or complete individual lots."),
 }).strict();
 
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+/** What only the owner knows about share splits: Lightyear shows them nowhere. */
+export const splitShape = {
+  splits: z.array(z.object({
+    isin: lot.shape.isin,
+    first_day: day.describe("First day traded at the new share count."),
+    new_shares: z.number().int().min(1).max(1000),
+    old_shares: z.number().int().min(1).max(1000),
+  }).strict()).max(50).optional().describe("Share splits confirmed by the owner, which the statement does not show. 10:1 is new_shares 10, old_shares 1."),
+  no_split_isins: z.array(lot.shape.isin).max(50).optional().describe("Securities whose large price change the owner confirms was not a split."),
+};
+/** The argument of book_lightyear_trades: opening lots typed, or computed from the whole MCP history. */
+export const costBasisArgument = costBasisSchema.partial({ lots: true, balances_and_fees_reconciled: true }).extend({
+  opening_from_history: z.object({
+    ...splitShape,
+    confirmed_opening: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("opening_sha256 of the computed holdings, after the owner confirmed them. Without it only the holdings are returned."),
+  }).strict().optional().describe("mcp_activity read from 2020-01-01 only: compute the first opening lots instead of typing them. Replaces lots and balances_and_fees_reconciled."),
+}).strict();
+
 export type CostBasisInput = z.infer<typeof costBasisSchema>;
 export type CostMethod = CostBasisInput["method"];
 export type MethodChange = z.infer<typeof methodChangeSchema>;
@@ -69,6 +88,11 @@ export type PositionCheckpoint = Omit<CostBasisSummary, "closing_lots"> & {
 
 // Keep same-ISIN FIFO acquisition order. The order of different securities
 // in a reconciliation file is immaterial.
+export function lotsDigest(lots: readonly Lot[]): string {
+  const positions = new Map<string, Lot[]>();
+  for (const entry of lots) positions.set(entry.isin, [...(positions.get(entry.isin) ?? []), entry]);
+  return holdingsDigest(positions);
+}
 function holdingsDigest(positions: Map<string, Lot[]>): string {
   const rows = [...positions.keys()].sort().flatMap(isin => positions.get(isin)!.map(lot =>
     [isin, lot.reference, lot.acquired_on, lot.quantity, lot.carrying_cents]));

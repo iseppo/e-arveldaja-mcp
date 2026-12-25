@@ -146,7 +146,7 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   }), accounts);
   // Even conflicting earlier bookings reserve the reference and never route into the pool.
   const otherSource = await crossSourceDistributionHolds({
-    api, journals: guard.journals, target: accounts,
+    api, journals: guard.journals, target: accounts, ownReferences: new Set(rows.map(row => row.reference)),
     rows: input.distributions.filter(d => !existing.refs.has(d.reference))
       .map(d => ({ row_index: d.row_index, reference: d.reference, date: d.date, net_eur: d.net_eur, bookable: isBookableDistribution(d),
         type: d.type, ticker: d.ticker, isin: d.isin })),

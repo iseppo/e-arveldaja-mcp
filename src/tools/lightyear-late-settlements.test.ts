@@ -260,12 +260,11 @@ describe("income from Lightyear MCP across a month boundary", () => {
     expect(again.payload.duplicates_skipped).toBe(1);
   });
 
-  it("MINOR-6: month form does not refuse early non-EUR income, nor early EUR income already booked from the CSV", async () => {
+  it("MINOR-6: month form refuses early USD income too, but not early EUR income already booked from the CSV", async () => {
     const usdIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5, "USD"), bookedTime: "2026-02-01T08:00:00Z" };
     const usd = await distributions().run({ mcp_activity: activity([usdIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02" }) });
-    expect(parseActivity(activity([usdIncome], { month: "2026-02" }))?.earlyIncome).toEqual([]);
-    expect((usd.payload as Payload).category, JSON.stringify(usd.payload)).not.toBe("lightyear_activity_review");
-    expect(usd.payload.new_entries).toBe(1);
+    expect(parseActivity(activity([usdIncome], { month: "2026-02" }))?.earlyIncome).toEqual([expect.objectContaining({ type: "DIVIDEND", ccy: "USD" })]);
+    expect((usd.payload as Payload).category, JSON.stringify(usd.payload)).toBe("lightyear_activity_review");
 
     const eurIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5), bookedTime: "2026-02-01T08:00:00Z" };
     const csvIncome: Journal = { id: 91, document_number: "LY:IN-CSVFEB1", effective_date: "2026-02-01", title: "Lightyear Dividend", registered: true, is_deleted: false,

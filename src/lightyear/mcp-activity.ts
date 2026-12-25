@@ -1,25 +1,45 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { canonicalPlanJson } from "../plan-canonicalization.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { monthEnd } from "./monthly-buys.js";
-import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents, tradeConversionAmountCcy } from "./fx.js";
-import { extractTrades, FUNDING_WINDOW_SECONDS } from "./trade-extraction.js";
-import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
+import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
+import { classifyLightyearStatementPool } from "./statement-events.js";
+import { extractDistributions } from "./distribution-extraction.js";
+import { extractTrades, tradeReservedConversionRefsWithFunding } from "./trade-extraction.js";
+import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { CostBasisError } from "./cost-basis.js";
+import { getStatementRowCashDelta } from "./statement-cash.js";
+
+const MAX_PAGES = 200;
+const PAGE_SIZE = 50;
+/** Days in which a currency conversion can still settle and only then appear in listActivity. */
+const SETTLEMENT_DAYS = 7;
+/** Before Lightyear took its first customers: a reading from here leaves nothing out at the beginning. */
+export const HISTORY_FROM = "2020-01-01";
+const ACTIVITY_REF = /^LYA-[0-9a-f]{32}$/;
 
 // The host has access to the user's Lightyear connection. This server cannot
 // authenticate a peer's output. Bind both passes to the same reviewed month.
-export const activitySchema = z.object({
+const fullActivitySchema = z.object({
   account_id: z.string().trim().regex(/^[A-Za-z0-9_-]{3,96}$/).describe("Selected listAccounts id, distinct from the LY statement code."),
   month: z.string().regex(/^\d{4}-\d{2}$/).optional().describe("Closed calendar month (YYYY-MM). Omit with from/through."),
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Per-trade or income window start (UTC day, inclusive). Use with through instead of month."),
   through: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Window end (UTC day, inclusive), at most yesterday UTC. booked_through must then be today UTC."),
-  booked_through: z.string().describe("Inclusive listActivity to day, UTC. Start on the first window day, include later settlements."),
-  pages: z.array(z.object({ page: z.number().int().nonnegative(), response: z.unknown() }).strict()).min(1).max(64)
+  read_from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("listActivity from day when the pages start before the month or window. With USD start 10 days earlier, for the whole history " + HISTORY_FROM + "."),
+  booked_through: z.string().describe("Inclusive listActivity to day, UTC. Include later settlements."),
+  pages: z.array(z.object({ page: z.number().int().nonnegative(), response: z.unknown() }).strict()).min(1).max(MAX_PAGES)
     .describe("All unfiltered listActivity pages, size 50, zero-based. response is the original object with instruments, items, hasMore."),
   reconciled: z.literal(true).optional().describe("For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings."),
 }).strict();
+export const activitySchema = fullActivitySchema.partial({ account_id: true, booked_through: true, pages: true }).extend({
+  page_files: z.array(z.string().min(1).max(4096)).min(1).max(MAX_PAGES).optional()
+    .describe("Instead of pages: absolute paths of .json files, each one unchanged listActivity response, in page order. Preferred when the host can save a response to a file."),
+  activity_ref: z.string().regex(ACTIVITY_REF).optional()
+    .describe("From an earlier answer today: reuses the pages already passed. Omit account_id and booked_through. Add only the next pages, if any. from/through or month may name a later part of the same reading."),
+}).strict();
+export type ActivityInput = z.infer<typeof fullActivitySchema>;
 const money = z.object({ amount: z.number().finite(), currency: z.enum(["EUR", "USD"]) });
 const itemSchema = z.object({
   type: z.string(), state: z.string(), time: z.string(), bookedTime: z.string(),
@@ -27,7 +47,7 @@ const itemSchema = z.object({
 });
 const instrument = z.object({ symbol: z.string().regex(/^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/),
   isin: z.string().regex(/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/), currency: z.string(), type: z.string() });
-const pageSchema = z.object({ items: z.array(itemSchema).max(50), hasMore: z.boolean(),
+const pageSchema = z.object({ items: z.array(itemSchema).max(PAGE_SIZE), hasMore: z.boolean(),
   instruments: z.record(z.string(), z.unknown()) });
 const order = z.object({
   taxAmount: z.never().optional(),
@@ -43,6 +63,8 @@ const unfilledOrder = z.object({
   fees: z.record(z.string(), zeroMoney).optional(), conversions: z.array(z.unknown()).length(0).optional(),
   valueExcludingFees: zeroMoney.optional(), totalCostOrProceeds: zeroMoney.optional(),
 });
+/** Anything else that was cancelled before it moved cash (e.g. a stock transfer). */
+const cancelledOther = z.object({ fee: zeroMoney.optional(), taxAmount: z.never().optional() });
 const conversion = z.object({ taxAmount: z.never().optional(), fromAmount: money, toAmount: money, rate: z.number().positive(), fee: money, waivedFee: money.optional() });
 const income = z.object({ grossAmount: money, netAmount: money, taxAmount: money.optional(), fee: money.optional(),
   originalCurrency: z.string(), payoutCurrency: z.string(), isSavingsInstrument: z.boolean().optional(), conversion: z.never().optional() });
@@ -64,8 +86,27 @@ function cents(m: z.infer<typeof money>, currency: string) {
   requireEvidence(currency === m.currency && c !== null && c / 100 === m.amount && Math.abs(c) < 1e14);
   return c;
 }
+const addDays = (day: string, days: number) => new Date(Date.parse(day + "T00:00:00Z") + days * 86_400_000).toISOString().slice(0, 10);
+const firstDay = (data: Pick<ActivityInput, "month" | "from" | "read_from">) => data.read_from ?? (data.month !== undefined ? data.month + "-01" : data.from);
+/** Pages in order, none left out, none cut short. */
+function readPages(data: ActivityInput, from: string | undefined) {
+  const missing = (page: number) => new ActivityCheckError("activity_page_missing",
+    `Page ${page} of the activity is missing. Call listActivity with from ${from}, to ${data.booked_through}, size ${PAGE_SIZE}, page ${page} and no types filter, and pass its answer too.`);
+  return data.pages.map((entry, index) => {
+    if (entry.page !== index) throw missing(index);
+    const page = pageSchema.parse(entry.response);
+    const last = index === data.pages.length - 1;
+    if (page.hasMore && page.items.length !== PAGE_SIZE) {
+      throw new ActivityCheckError("activity_page_size", `Page ${index} has ${page.items.length} items although more follow. Read every page with size ${PAGE_SIZE} and pass each answer whole.`);
+    }
+    if (page.hasMore && last) throw missing(index + 1);
+    if (!page.hasMore && !last) throw new ActivityCheckError("activity_pages_inconsistent", `Page ${index} says it is the last one, but more pages were passed. Read all pages again in one go.`);
+    requireEvidence(!index || page.items.length);
+    return page;
+  });
+}
 function readActivity(input: unknown) {
-  const data = activitySchema.parse(input);
+  const data = fullActivitySchema.parse(input);
   const todayUtc = new Date().toISOString().slice(0, 10);
   requireEvidence(isStrictDate(data.booked_through));
   let from: string, to: string;
@@ -108,13 +149,21 @@ function readActivity(input: unknown) {
   const earlyOrders: Array<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string; ccy: string; cents: number }> = [];
   /** Month form: income dated before the month but booked in it (not in this month's income; see book_lightyear_distributions). */
   const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number; ticker: string; isin: string }> = [];
-  for (const [index,p] of data.pages.entries()) {
-    const page = pageSchema.parse(p.response);
-    requireEvidence(index === p.page && page.hasMore === (index < data.pages.length - 1) &&
-      (!page.hasMore || page.items.length === 50) && (!index || page.items.length));
-    for (const i of page.items) {
+  /** Movements in another currency dated before the period: context for pairing, never booked from this period. */
+  const earlyRows: AccountStatementRow[] = [];
+  /** Those of them that settled inside the period. */
+  const settledInside = new Set<string>();
+  const readFrom = data.read_from ?? from;
+  requireEvidence(isStrictDate(readFrom));
+  if (readFrom > from) {
+    throw new ActivityCheckError("activity_not_read_from", `The pages were read from ${readFrom}, but the period starts on ${from}. Read listActivity again with from ${from}.`);
+  }
+  for (const page of readPages(data, readFrom)) {
+    for (const i of page.items) try {
       const booked = utc(i.bookedTime);
-      requireEvidence(booked >= from && booked <= data.booked_through);
+      if (booked < readFrom || booked > data.booked_through) {
+        throw new ActivityCheckError("activity_outside_period", `The activity has an item booked on ${booked}, outside ${readFrom} to ${data.booked_through}. Pass the pages of one reading with exactly these dates.`);
+      }
       const day = utc(i.time);
       if (i.state === "COMPLETE") {
         requireEvidence(Date.parse(i.bookedTime) <= last);
@@ -122,7 +171,7 @@ function readActivity(input: unknown) {
       }
       const isOrder = ["ORDER", "SAVINGS_DEPOSIT", "SAVINGS_WITHDRAWAL"].includes(i.type);
       if (["CANCELLED","REJECTED","EXPIRED"].includes(i.state)) {
-        requireEvidence(isOrder && !i.amount && unfilledOrder.safeParse(i.details).success);
+        requireEvidence(!i.amount && (isOrder ? unfilledOrder : cancelledOther).safeParse(i.details).success);
         ignored++;
         continue;
       }
@@ -137,7 +186,10 @@ function readActivity(input: unknown) {
       // and income journals; v0.51.0 never created such journals.
       const instant = new Date(filled).toISOString().replace(/\.000Z$/, "Z");
       const identity = (ccy: string, amount: number) => digest(JSON.stringify([account_digest,i.type,instant,i.instrumentId,ccy,amount]));
-      if (effective > to || (effective < from && data.month !== undefined)) {
+      const early = effective < from && (i.type === "CONVERSION" || (!!i.amount && i.amount.currency !== "EUR"));
+      // A later part of a longer reading: what listActivity would not have listed for the period alone.
+      if (booked < from && !early) continue;
+      if (booked >= from && (effective > to || (effective < from && data.month !== undefined))) {
         later++;
         if (effective < from && execution && i.amount) {
           const amount = cents(i.amount, i.amount.currency);
@@ -145,20 +197,19 @@ function readActivity(input: unknown) {
           earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective,
             side: execution.side === "BUY" ? "Buy" : "Sell", quantity: execution.filledQuantity,
             ticker: security?.success ? security.data.symbol : "", ccy: i.amount.currency, cents: amount });
-        } else if (effective < from && i.amount?.currency === "EUR" && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
-          // EUR only: non-EUR MCP income is held per row and booked from the CSV.
-          const amount = cents(i.amount, "EUR");
+        } else if (effective < from && i.amount && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
+          const amount = cents(i.amount, i.amount.currency);
           const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
-          earlyIncome.push({ reference: (i.type === "REWARD" ? "RW" : "IN") + "-MCP-" + identity("EUR", amount).slice(0,32).toUpperCase(),
-            date: effective, type: i.type, ccy: "EUR", cents: amount,
+          earlyIncome.push({ reference: (i.type === "REWARD" ? "RW" : "IN") + "-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(),
+            date: effective, type: i.type, ccy: i.amount.currency, cents: amount,
             ticker: security?.success ? security.data.symbol : "", isin: security?.success ? security.data.isin : "" });
         }
-        continue;
+        if (!early) continue;
       }
       // Window form: a fill before `from` that booked only after the previous
       // window was read is in scope; the duplicate checks decide whether it
       // is already booked.
-      if (effective < from) before++;
+      if (effective < from && booked >= from && data.month === undefined) before++;
       requireEvidence(i.amount);
       const ccy = i.amount.currency, amount = cents(i.amount,ccy);
       const security = i.instrumentId ? instrument.parse(page.instruments[i.instrumentId]) : undefined;
@@ -170,15 +221,20 @@ function readActivity(input: unknown) {
       const id = identity(ccy, amount);
       if (seen.has(id)) {
         throw new ActivityCheckError("activity_identical_items",
-          `Two ${i.type} items with the same instrument, currency and amount have the same time (${instant}). Without a broker reference they cannot be told apart, so this activity is not booked. Use the Account Statement CSV for this period.`);
+          `Two ${i.type} items with the same instrument, currency and amount have the same time (${instant}). If new activity arrived while the pages were being read, one item is listed on two pages: read all pages again. ` +
+          "If they are still there twice, they cannot be told apart without a broker reference, so this activity is not booked. Use the Account Statement CSV for this period.");
       }
       seen.add(id);
       const date = effective.split("-").reverse().join("/") + " " + filled.slice(11,19);
       const add = (prefix: string, type: AccountStatementRow["type"], gross: number, net: number, fee: number,
-        fields: Partial<AccountStatementRow> = {}) => rows.push({ row_index: rows.length, date, type,
-        reference: prefix + "-MCP-" + id.slice(0,32).toUpperCase(), ticker: security?.symbol ?? "", isin: security?.isin ?? "",
+        fields: Partial<AccountStatementRow> = {}) => {
+        const reference = prefix + "-MCP-" + id.slice(0,32).toUpperCase();
+        if (early && booked >= from) settledInside.add(reference);
+        const target = early ? earlyRows : rows;
+        target.push({ row_index: target.length, date, type, reference, ticker: security?.symbol ?? "", isin: security?.isin ?? "",
         quantity: 0, price_per_share: 0, gross_amount: gross/100, net_amount: net/100, ccy,
         fee: fee/100, tax_amount: 0, fx_rate: 0, ...fields });
+      };
       if (execution) {
         const d = execution, buy = d.side === "BUY", sweep = i.type !== "ORDER";
         requireEvidence(security && security.currency === ccy && sweep === KNOWN_CASH_EQUIVALENT_TICKERS.has(security.symbol));
@@ -218,64 +274,69 @@ function readActivity(input: unknown) {
           cents(d.amount,ccy) === Math.abs(amount) && (!d.fee || cents(d.fee,ccy) === 0));
         add(deposit?"DT":"WL",deposit?"Deposit":"Withdrawal",amount,amount,0);
       }
+    } catch (error) {
+      if (error instanceof ActivityCheckError) throw error;
+      throw new ActivityCheckError("activity_item_unsupported", `The item ${/^[A-Z_]{1,40}$/.test(i.type) ? i.type : "of unknown type"} of ${/^[\dT:.Z-]{10,32}$/.test(i.time) ? i.time : "an unreadable time"} ` +
+        "cannot be read as a finished movement (unsupported kind, still pending, or amounts that do not add up). Nothing is left out silently, so this activity is not used.");
     }
   }
   const trades = extractTrades(rows,{fundingTickers:KNOWN_CASH_EQUIVALENT_TICKERS}).trades.filter(t=>!t.cash_equivalent);
-  const linked = new Set(trades.map(t=>t.conversion_ref).filter(Boolean));
-  const usdLegs = new Map(rows.filter(r => r.type === "Conversion" && r.ccy === "USD").map(r => [r.reference,r]));
-  const directTrade = (t: typeof trades[number]) => {
-    if (t.fx_review_reason || t.pool) return false;
-    if (t.ccy === "EUR") return true;
-    const leg = t.conversion_ref && usdLegs.get(t.conversion_ref);
-    if (!leg) return false;
-    // Local references cannot prove that a same-amount exchange hours away
-    // funded the trade. Require the existing proximity rule even for one pair.
-    const fill = lightyearTimestampSeconds(t.datetime);
-    const exchange = lightyearTimestampSeconds(leg.date);
-    return fill !== null && exchange !== null && Math.abs(fill - exchange) <= FUNDING_WINDOW_SECONDS &&
-      moneyToSafeCents(Math.abs(leg.gross_amount)) === moneyToSafeCents(tradeConversionAmountCcy(rows[t.row_index]!));
-  };
-  const eligible = data.month !== undefined && currentCoverage && trades.length > 0 && trades.every(directTrade) &&
-    rows.every(r => r.type === "Conversion" ? linked.has(r.reference) : r.ccy === "EUR" ||
-      (!KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker) && (r.type === "Buy" || r.type === "Sell")));
-  // Per-trade booking keeps EUR rows and USD trades with their one exact
-  // conversion. Every other non-EUR movement (USD pool, sweeps, standalone
-  // conversions, a USD trade without its 1:1 exchange) is held: MCP cannot
-  // show the USD pool's statement evidence.
-  const directRefs = new Set<string>();
-  for (const t of trades) if (directTrade(t)) {
-    directRefs.add(t.reference);
-    if (t.ccy !== "EUR" && t.conversion_ref) directRefs.add(t.conversion_ref);
+  const context = renumbered([...earlyRows, ...rows]);
+  const passing = new Set(classifyLightyearStatementPool(context, KNOWN_CASH_EQUIVALENT_TICKERS).events.filter(e => e.role === "pass_through").map(e => e.ref));
+  // A conversion and its trade settle on different days. One that settled in this period without its trade in
+  // the pages would look like a conversion of its own.
+  const alone = earlyRows.filter(r => r.type === "Conversion" && settledInside.has(r.reference) && !passing.has(r.reference)).map(r => parseLightyearDate(r.date)).sort()[0];
+  if (alone !== undefined && alone < readFrom) {
+    throw new ActivityCheckError("activity_read_earlier", `A currency conversion of ${alone} settled after ${readFrom}, and the pages do not show what it belongs to. ` +
+      `Read all pages again: listActivity with from ${addDays(alone, -3)}, to ${data.booked_through}, size ${PAGE_SIZE}, and pass read_from ${addDays(alone, -3)} with the same period.`);
   }
-  const held = rows.filter(r => !["Interest", "Dividend", "Distribution", "Reward"].includes(r.type) &&
-    !(r.ccy === "EUR" && r.type !== "Conversion") && !directRefs.has(r.reference));
-  const heldRefs = new Set(held.map(r => r.reference));
-  const perTradeRows = rows.filter(r => !heldRefs.has(r.reference)).map((r, row_index) => ({ ...r, row_index }));
-  const perTradeHeld = held.filter((r, i) => r.ccy !== "EUR" || !held.some((o, j) => j !== i && o.reference === r.reference))
-    .map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
-      reason: r.type === "Buy" || r.type === "Sell"
-        ? (KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker)
-          ? "USD cash-fund movement. The USD pool is not booked from Lightyear MCP activity. Use the Account Statement CSV for it."
-          : `Non-EUR trade without one exact conversion within ${FUNDING_WINDOW_SECONDS} seconds. It may be paid from or into USD held at Lightyear. Use the Account Statement CSV for it.`)
-        : "Currency conversion without a matching trade (USD pool). Use the Account Statement CSV for it." }));
-  return { rows, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  const isOrderRow = (r: AccountStatementRow) => r.type === "Buy" || r.type === "Sell";
+  const isFund = (r: AccountStatementRow) => isOrderRow(r) && KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker);
+  const once = (list: AccountStatementRow[]) => list.filter((r, i) => list.findIndex(o => o.reference === r.reference) === i);
+  /** Dated before the period, settled in it and not shown to be booked with something else. They need a period of their own. */
+  const earlyForeign = earlyRows.filter(r => settledInside.has(r.reference) && !isFund(r) &&
+    (r.type === "Conversion" ? !passing.has(r.reference) : data.month === undefined));
+  /** EUR cash of an early trade with a conversion of its own, to recognise its journal from the other source. */
+  const earlyCash = new Map(extractTrades(context, { fundingTickers: KNOWN_CASH_EQUIVALENT_TICKERS }).trades
+    .filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason)
+    .map(t => [t.reference, Math.round((t.type === "Buy" ? -(t.eur_amount + t.fx_fee_eur) : t.eur_amount) * 100)]));
+  // USD without a conversion of its own counts as kept at Lightyear. For a recent movement that is not known yet.
+  const settled = addDays(data.booked_through, -SETTLEMENT_DAYS);
+  const paired = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS)).distributions
+    .filter(d => d.fx_provenance?.source === "statement_conversion");
+  const converted = new Set([
+    ...trades.filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason).flatMap(t => [t.reference, t.conversion_ref]),
+    ...paired.flatMap(d => [d.reference, ...(d.fx_provenance?.source === "statement_conversion" ? d.fx_provenance.conversion_row_indexes.map(index => rows[index]!.reference) : [])]),
+  ]);
+  const held = new Set(rows.filter(r => (r.ccy !== "EUR" || r.type === "Conversion") && !isFund(r) &&
+    parseLightyearDate(r.date) > settled && !converted.has(r.reference)).map(r => r.reference));
+  // Held rows last, so that the bookable part keeps its row numbers.
+  const kept = rows.filter(r => !held.has(r.reference));
+  const all = renumbered([...kept, ...rows.filter(r => held.has(r.reference))]);
+  const perTradeRows = all.slice(0, kept.length);
+  const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
+    reason: `A currency conversion can take up to ${SETTLEMENT_DAYS} days to appear, so it is not known yet whether this amount stayed in USD. Book it from ${addDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)} on, with a period that includes its day.` }));
+  // Trades and USD movements pair and book by the statement rules. What cannot be proved is held there.
+  const eligible = data.month !== undefined && currentCoverage && trades.length > 0 && !held.size;
+  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyForeign, earlyCash, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored,
-      [data.month !== undefined ? "outside_month" : "outside_window"]:later, ...(data.month === undefined ? { before_window: before } : {}), trade_count:trades.length, eligible_for_mixed_draft:eligible,
-      per_trade_held: perTradeHeld.length,
+      [data.month !== undefined ? "outside_month" : "outside_window"]:later, ...(data.month === undefined ? { before_window: before } : {}), trade_count:trades.length, per_trade_held: perTradeHeld.length, eligible_for_mixed_draft:eligible,
       note: [
         "Local references. Check the account, cash, positions and late settlements.",
         data.month === undefined ? "Window for per-trade entries or income. A monthly draft needs a closed month." +
           (before ? ` ${before} item(s) filled before the window booked inside it; they are checked against existing entries like the others.` : "")
-          : eligible ? "For the monthly trade draft verify opening holdings and each FX link. No trade CSV needed."
+          : eligible ? "For the monthly trade draft verify opening holdings and each FX link."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
-          : !trades.length ? "No securities trades for a monthly draft."
-          : `Use the original Account Statement CSV for this month to verify USD balances and conversion links. MCP drafts require each USD trade to have one exact conversion within ${FUNDING_WINDOW_SECONDS} seconds and no other USD movements.`,
+          : held.size ? `${perTradeHeld.length} USD movement(s) of the last ${SETTLEMENT_DAYS} days may still get a currency conversion. Book this month from ${perTradeHeld.map(r => addDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)).sort().at(-1)} on.`
+          : "No securities trades for a monthly draft.",
         ...(rows.some(r => ["Interest", "Dividend", "Distribution", "Reward"].includes(r.type))
-          ? ["Book income separately with book_lightyear_distributions. Non-EUR income needs the Account Statement CSV."] : []),
+          ? ["Book income separately with book_lightyear_distributions, before the trades."] : []),
       ].join(" ") } };
 }
+
+const renumbered = (rows: readonly AccountStatementRow[]) => rows.map((row, row_index) => ({ ...row, row_index }));
 
 export function parseActivity(input: unknown) {
   try { return readActivity(input); } catch { return undefined; }
@@ -287,4 +348,116 @@ export function activityFailure(input: unknown): { code: string; reason: string 
   }
   return undefined;
 }
-export const activityHelp = "Use complete unfiltered listActivity pages from the selected account. Include all settlements through today UTC for a draft. Check page order, timestamps, instruments, cash and fees. For unsupported, incomplete or ambiguous activity use the original Account Statement CSV.";
+export const activityHelp = "Use complete unfiltered listActivity pages from the selected account. Include all settlements through today UTC for a draft. Check page order, timestamps, instruments, cash and fees.";
+
+/** Pages passed today, per company, so that later calls need not carry them again. In memory only. */
+const readings = new Map<string, { scope: string; data: ActivityInput; read_from: string }>();
+const MAX_READINGS = 8;
+type LoadedActivity = { input: ActivityInput; activity_ref: string } | { failure: { code: string; reason: string } };
+
+/** Turn the tool argument into a complete input: read page files, take up an earlier reading, add pages to it. */
+async function loadActivity(raw: unknown, scope: string, readFile: (path: string) => Promise<string>): Promise<LoadedActivity> {
+  const fail = (code: string, reason: string) => ({ failure: { code, reason } });
+  const parsed = activitySchema.safeParse(raw);
+  if (!parsed.success) return fail("activity_input_invalid", "The activity input is not in the expected form.");
+  const { activity_ref, page_files, pages = [], ...given } = parsed.data;
+  if (page_files && pages.length) return fail("activity_input_invalid", "Pass either pages or page_files.");
+  const earlier = activity_ref === undefined ? undefined : readings.get(activity_ref);
+  if (activity_ref !== undefined && (!earlier || earlier.scope !== scope || earlier.data.booked_through !== new Date().toISOString().slice(0, 10))) {
+    return fail("activity_ref_expired", "This activity_ref is not available any more (it lasts until the end of the UTC day it was read, while the server runs). Read listActivity again.");
+  }
+  if (earlier && ((given.account_id ?? earlier.data.account_id) !== earlier.data.account_id || (given.read_from ?? earlier.read_from) !== earlier.read_from ||
+      (given.booked_through ?? earlier.data.booked_through) !== earlier.data.booked_through)) {
+    return fail("activity_input_invalid", "account_id, read_from and booked_through belong to the reading of activity_ref. Omit them.");
+  }
+  const known = earlier?.data.pages ?? [];
+  let added: Array<{ page: number; response?: unknown }> = pages;
+  if (page_files) {
+    try {
+      added = [];
+      for (const path of page_files) added.push({ page: known.length + added.length, response: JSON.parse(await readFile(path)) as unknown });
+    } catch {
+      return fail("activity_file_unreadable", "A page file could not be read. Use absolute paths of .json files in an allowed folder, each holding one unchanged listActivity response.");
+    }
+  }
+  const { month, from, through, reconciled } = given;
+  const period = month !== undefined || from !== undefined || through !== undefined ? { month, from, through }
+    : { month: earlier?.data.month, from: earlier?.data.from, through: earlier?.data.through };
+  const complete = fullActivitySchema.safeParse(stripUndefinedDeep({ ...period, reconciled, read_from: earlier?.read_from ?? given.read_from,
+    account_id: earlier?.data.account_id ?? given.account_id, booked_through: earlier?.data.booked_through ?? given.booked_through,
+    pages: [...known, ...added] }));
+  if (!complete.success) return fail("activity_input_invalid", "Pass account_id, month (or from and through), booked_through and pages, or an activity_ref.");
+  const input = complete.data;
+  const readFrom = firstDay(input);
+  if (readFrom === undefined) return fail("activity_window_invalid", "Pass either month or both from and through (YYYY-MM-DD, from on or before through).");
+  const ref = "LYA-" + digest(canonicalPlanJson([scope, input.account_id, input.booked_through, readFrom, input.pages.map(p => digest(JSON.stringify(p.response)))])).slice(0, 32);
+  const open = pageSchema.safeParse(input.pages.at(-1)!.response);
+  let missing: ActivityCheckError | undefined;
+  try {
+    readPages(input, readFrom);
+  } catch (error) {
+    // Only a missing last page leaves a reading open.
+    if (!(error instanceof ActivityCheckError) || error.code !== "activity_page_missing" || !open.success || !open.data.hasMore ||
+        input.pages.some((entry, index) => entry.page !== index)) {
+      return error instanceof ActivityCheckError ? fail(error.code, error.message) : fail("activity_page_unreadable", "A page is not an unchanged listActivity response.");
+    }
+    missing = error;
+  }
+  readings.delete(ref);
+  readings.set(ref, { scope, data: input, read_from: readFrom });
+  if (activity_ref && activity_ref !== ref) readings.delete(activity_ref);
+  while (readings.size > MAX_READINGS) readings.delete(readings.keys().next().value!);
+  if (missing) return fail(missing.code, `${missing.message} Repeat this call with activity_ref ${ref} and only the new pages (page numbers go on). The ${input.pages.length} page(s) passed so far are kept.`);
+  return { activity_ref: ref, input: { ...input, read_from: readFrom } };
+}
+
+/**
+ * Whether rows read from an account's start can be its whole history: from an empty account no currency may
+ * ever be below zero at the end of a day. A sale beyond the holding is the split guard's question (cost-comparison.ts).
+ */
+function historyGap(rows: readonly AccountStatementRow[]): string | undefined {
+  const days = new Map<string, AccountStatementRow[]>();
+  for (const row of rows) {
+    const day = parseLightyearDate(row.date);
+    days.set(day, [...(days.get(day) ?? []), row]);
+  }
+  const cash = new Map<string, number>();
+  for (const day of [...days.keys()].sort()) {
+    for (const row of days.get(day)!) {
+      const delta = getStatementRowCashDelta(row);
+      if (delta) cash.set(row.ccy, (cash.get(row.ccy) ?? 0) + Math.round(delta.amount * 100));
+    }
+    const what = [...cash].find(([, cents]) => cents < 0)?.[0];
+    if (what) return `By the end of ${day} more ${what} has left the account than ever arrived, so something before that day is missing. Read listActivity from ${HISTORY_FROM}, all pages, without a types filter.`;
+  }
+  return undefined;
+}
+
+export type LightyearActivity = ReturnType<typeof readActivity>;
+/** What a tool needs from its mcp_activity argument: the checked activity, or the named reason there is none. */
+export async function openActivity(raw: unknown, scope: string, readFile: (path: string) => Promise<string>): Promise<
+  { activity: LightyearActivity; input: ActivityInput; activity_ref: string; failure?: undefined } |
+  { activity?: undefined; input?: undefined; activity_ref?: undefined; failure?: { code: string; reason: string } }> {
+  if (raw === undefined) return {};
+  const loaded = await loadActivity(raw, scope, readFile);
+  if ("failure" in loaded) return loaded;
+  const activity = parseActivity(loaded.input);
+  return activity ? { ...loaded, activity } : { failure: activityFailure(loaded.input) ?? { code: "activity_unreadable", reason: "The activity cannot be read." } };
+}
+
+/** The whole history through a day, for opening holdings and comparisons. Throws the reason when it cannot be complete. */
+export function wholeHistory(activity: LightyearActivity, input: ActivityInput, through: string): { rows: AccountStatementRow[]; period: { from: string; to: string } } {
+  if (activity.readFrom > HISTORY_FROM) {
+    throw new CostBasisError(`This needs the whole history, but the activity was read from ${activity.readFrom}. Read listActivity from ${HISTORY_FROM} to ${input.booked_through}, all pages, and pass read_from ${HISTORY_FROM}.`);
+  }
+  let history: LightyearActivity;
+  try {
+    history = readActivity({ ...input, month: undefined, from: HISTORY_FROM, through });
+  } catch (error) {
+    throw error instanceof ActivityCheckError ? new CostBasisError(error.message) : error;
+  }
+  if (history.perTradeHeld.length) throw new CostBasisError(`${history.perTradeHeld[0]!.date} ${history.perTradeHeld[0]!.type}: ${history.perTradeHeld[0]!.reason}`);
+  const gap = historyGap(history.rows);
+  if (gap) throw new CostBasisError(gap);
+  return { rows: history.rows, period: { from: HISTORY_FROM, to: through } };
+}

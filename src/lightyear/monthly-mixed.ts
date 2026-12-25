@@ -83,8 +83,7 @@ export function validMixed(summary: MixedSummary, postings: PoolPosting[]): bool
   if (summary.source === undefined ? summary.account_digest !== undefined :
     summary.source !== "lightyear_mcp" || !/^[a-f0-9]{64}$/.test(summary.account_digest ?? "")) return false;
   for (const r of summary.rows) {
-    if (summary.source && (r.pool || r.tradeType === "Conversion" ||
-        (r.ccy === "USD" ? !r.conversion_reference : r.ccy !== "EUR" || r.conversion_reference))) return false;
+    if (summary.source && (r.ccy === "USD" ? !r.conversion_reference && !r.pool : r.ccy !== "EUR" || r.conversion_reference)) return false;
     const ts = lightyearTimestampSeconds(r.date.split("-").reverse().join("/") + " " + r.time);
     if (ts === null || r.date.slice(0, 7) !== month || !["Buy", "Sell", "Conversion"].includes(r.tradeType) ||
         (r.conversion_reference && !/^CN-[A-Z0-9-]{1,60}$/.test(r.conversion_reference)) ||
@@ -131,8 +130,6 @@ export function groupMonthlyMixed(
   const separate_csv_records: number[] = [];
   for (const row of rows) {
     const number = row.row_index + (mcp ? 1 : 2);
-    if (mcp && row.ccy !== "EUR" && (row.ccy !== "USD" || KNOWN_CASH_EQUIVALENT_TICKERS.has(row.ticker) ||
-        !["Buy", "Sell", "Conversion"].includes(row.type))) return unsafe;
     if (lightyearTimestampSeconds(row.date) === null || parseLightyearDate(row.date).slice(0, 7) !== month) return unsafe;
     if (row.type === "Buy" || row.type === "Sell") {
       if (KNOWN_CASH_EQUIVALENT_TICKERS.has(row.ticker)) separate_csv_records.push(number);
@@ -150,14 +147,13 @@ export function groupMonthlyMixed(
   const members: Member[] = [], events: PendingPoolEvent[] = [];
   for (const command of projection.commands) {
     const { reference, tradeType, poolEvent, cost_basis } = command;
-    if (mcp && (poolEvent || command.pool || tradeType === "Conversion")) return unsafe;
     if (tradeType === "Mixed" || command.monthly || command.mixed) return unsafe;
     const conversion = tradeType === "Conversion";
     const linked = conversion ? reference : trades.find(t => t.reference === reference)?.conversion_ref;
     const legs = linked ? conversions.get(linked) : undefined;
     if (linked && (!legs || legs.length !== 2 || legs[0]!.date !== legs[1]!.date || !conversions.delete(linked))) return unsafe;
     const row = conversion ? legs?.find(r => r.ccy === "USD") : byRef.get(reference);
-    if (mcp && row?.ccy === "USD") {
+    if (mcp && !poolEvent && row?.ccy === "USD") {
       const usd = legs?.find(r => r.ccy === "USD");
       if (!usd || !legs?.some(r => r.ccy === "EUR") ||
           moneyToSafeCents(Math.abs(usd.gross_amount)) !== moneyToSafeCents(tradeConversionAmountCcy(row))) return unsafe;

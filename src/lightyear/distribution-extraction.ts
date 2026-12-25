@@ -1,4 +1,4 @@
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import {
   agreesToCent,
   boundedIeeeNoise,
@@ -65,6 +65,8 @@ export interface DistributionExtractionResult {
   ecbKeys: Set<string>;
   /** row_index of foreign rows with no conversion candidate on the statement (retained in that currency). */
   unconvertedRowIndexes: Set<number>;
+  /** References of income whose only conversion of the same day and amount came first, so it converted something else. */
+  convertedTooEarly: Set<string>;
 }
 
 export type LightyearFxSource = "statement" | "ecb";
@@ -150,6 +152,7 @@ export function extractDistributions(
 ): DistributionExtractionResult {
   const ecbKeys = new Set<string>();
   const unconvertedRowIndexes = new Set<number>();
+  const convertedTooEarly = new Set<string>();
   const sourceRows = rows.filter(r => r.type === "Distribution" || r.type === "Dividend" || r.type === "Interest" || r.type === "Reward");
   const sourceRowsByIndex = new Map(sourceRows.map(row => [row.row_index, row]));
   const conversions = conversionRowsByReference(rows);
@@ -184,12 +187,21 @@ export function extractDistributions(
       ? fxReason("invalid_date")
       : nominalDistributionFailure(source, distribution.currency);
     const canProbe = day !== null && distribution.currency !== "" && distribution.currency !== "EUR" && isFinitePositive(distribution.net_amount);
-    const raw = canProbe
+    /** A conversion before the income cannot have converted it. Unknown times prove nothing. */
+    const after = (match: CappedReferenceMatch): CappedReferenceMatch => {
+      const received = lightyearTimestampSeconds(source.date);
+      if (match.count !== 1 || match.uniqueReference === null || received === null || source.booked_with_conversion) return match;
+      const times = (conversions.get(match.uniqueReference) ?? []).map(row => lightyearTimestampSeconds(row.date));
+      if (!times.length || !times.every(time => time !== null && time < received)) return match;
+      convertedTooEarly.add(source.reference);
+      return { count: 0, uniqueReference: null };
+    };
+    const raw = after(canProbe
       ? probeCappedReferences(rawCandidateIndex, day, distribution.currency, distribution.net_amount)
-      : { count: 0 as const, uniqueReference: null };
-    const available = canProbe
+      : { count: 0 as const, uniqueReference: null });
+    const available = after(canProbe
       ? probeCappedReferences(availableCandidateIndex, day, distribution.currency, distribution.net_amount)
-      : { count: 0 as const, uniqueReference: null };
+      : { count: 0 as const, uniqueReference: null });
     rawCandidates.set(distribution, raw);
     availableCandidates.set(distribution, available);
     if (nominalFailure) {
@@ -372,7 +384,7 @@ export function extractDistributions(
         raw.count === 1 ? raw.uniqueReference ?? undefined : undefined,
       );
     });
-  return { distributions, warnings, consumedConversionRefs, ecbKeys, unconvertedRowIndexes };
+  return { distributions, warnings, consumedConversionRefs, ecbKeys, unconvertedRowIndexes, convertedTooEarly };
 }
 
 /**

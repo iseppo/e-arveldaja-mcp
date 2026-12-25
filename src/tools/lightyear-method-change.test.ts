@@ -1438,10 +1438,11 @@ describe("read-only comparison of the cost methods", () => {
     expect(payload.usd_kept_at_lightyear, JSON.stringify(payload)).toMatchObject({ closing_usd: 0, closing_carrying_eur: 0, exchange_result_eur: -0.01 });
   });
 
-  it("refuses a conversion into EUR that is dated before the income it would settle", async () => {
+  it("counts income as kept USD when the conversion of the same amount came before it", async () => {
     const rows = (hour: string) => [order("2025-01-10", "Buy", 1, 100), ...conversion("01/02/2025 09:00:00", "CN-0", "-85", "100", "1.1764706", "0.85"),
       ...conversion("03/02/2025 09:00:00", "CN-1", "81", "-100", "1.2345679", "0.81"), cash(`03/02/2025 ${hour}:00:00`, "DD-1", "Dividend", "100", true)];
-    expect(JSON.stringify((await run(rows("15"))).payload)).toMatch(/2025-02-03.*dated before the income/);
+    // The conversion took the 100 USD bought for 85.00; the later income stays at its ECB value.
+    expect((await run(rows("15"))).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 80, exchange_result_eur: -4 });
     expect((await run(rows("08"))).payload.usd_kept_at_lightyear).toMatchObject({ closing_usd: 100, closing_carrying_eur: 85 });
   });
 

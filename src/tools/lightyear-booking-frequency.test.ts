@@ -173,23 +173,24 @@ describe("per-trade booking from Lightyear MCP activity", () => {
     ]));
   });
 
-  it("books a USD trade with its 1:1 conversion and holds one without it", async () => {
+  it("books a USD trade with its 1:1 conversion and holds a recent one without it", async () => {
     const usdBuy = order("2026-03-12T15:00:01Z", "BUY", 100, 1, "USD", "usd");
     const linked = await trades().book({ mcp_activity: activity([usdBuy, conversion("2026-03-12T15:00:00Z", 80.8, 101)]) });
     expect(linked.exec.payload.created, JSON.stringify(linked.dry.payload)).toBe(1);
     expect(linked.dry.payload.mcp_held).toBeUndefined();
 
     const eurBuy = order("2026-03-10T10:00:00Z", "BUY", 100, 1);
+    const recentBuy = order("2026-03-16T15:00:01Z", "BUY", 100, 1, "USD", "usd");
     const tool = trades();
-    const unlinked = await tool.book({ mcp_activity: activity([eurBuy, usdBuy]) });
+    const unlinked = await tool.book({ mcp_activity: activity([eurBuy, recentBuy]) });
     expect(unlinked.dry.payload.mcp_held).toEqual([expect.objectContaining({ type: "Buy", ccy: "USD" })]);
-    expect(String(unlinked.dry.payload.mcp_held![0]!.reason)).toContain("one exact conversion");
+    expect(String(unlinked.dry.payload.mcp_held![0]!.reason)).toContain("conversion can take up to 7 days");
     expect(tool.created).toHaveLength(1);
     expect(tool.created[0]!.postings).toEqual(expect.arrayContaining([expect.objectContaining({ accounts_id: 1120, amount: 101 })]));
 
     const cost_basis = { method: "fifo", as_of: "2026-02-28", reconciliation_id: "LY-2026-02", balances_and_fees_reconciled: true,
       complete_statement_confirmed: true, lots: [] };
-    const refused = await trades().run({ mcp_activity: activity([eurBuy, usdBuy]), cost_basis, reporting_method: "efs_fair_value" });
+    const refused = await trades().run({ mcp_activity: activity([eurBuy, recentBuy]), cost_basis, reporting_method: "efs_fair_value" });
     expect((refused.payload as Payload).category).toBe("lightyear_cost_basis_review");
   });
 
@@ -269,7 +270,7 @@ describe("CSV and MCP booking the same trade", () => {
 });
 
 describe("income from Lightyear MCP activity", () => {
-  it("books EUR income like the CSV, holds non-EUR income and a CSV-booked twin", async () => {
+  it("books EUR income like the CSV, USD income at the ECB rate, and holds a CSV-booked twin", async () => {
     const tool = distributions();
     const mcp_activity = activity([dividend("2026-03-09T08:00:00Z", 10, 1.5)]);
     const { dry, exec } = await tool.book({ mcp_activity });
@@ -284,11 +285,12 @@ describe("income from Lightyear MCP activity", () => {
     expect((await tool.run({ mcp_activity })).payload.duplicates_skipped).toBe(1);
 
     const usd = await distributions().run({ mcp_activity: activity([dividend("2026-03-09T08:00:00Z", 10, 1.5, "USD")]) });
-    expect(JSON.stringify(usd.payload)).toContain("lightyear_mcp_unsupported");
+    // As with the CSV: without fx_source ecb a row that has no conversion is a review.
+    expect(JSON.stringify(usd.payload)).toContain("invalid_conversion_pair");
     expect(usd.payload.new_entries).toBe(0);
-    // F8: no CSV-style conversion review for a row already held as unsupported.
-    expect(JSON.stringify(usd.payload)).not.toContain("invalid_conversion_pair");
-    expect(((await distributions().run({ mcp_activity, fx_source: "ecb" })).payload as Payload).category).toBe("lightyear_activity_review");
+    const recent = await distributions().run({ fx_source: "ecb", mcp_activity: activity([dividend("2026-03-16T08:00:00Z", 10, 1.5, "USD")]) });
+    expect(JSON.stringify(recent.payload)).toContain("lightyear_mcp_unsupported");
+    expect(recent.payload.new_entries).toBe(0);
 
     const csvIncome: Journal = { id: 90, document_number: "LY:IN-CSV1", effective_date: "2026-03-09", title: "Lightyear Dividend", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1120, type: "D", amount: 8.5 }, { accounts_id: 8610, type: "D", amount: 1.5 }, { accounts_id: 8330, type: "C", amount: 10 }] };

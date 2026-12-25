@@ -24,6 +24,8 @@ export interface AccountStatementRow {
   fee: number;
   net_amount: number;
   tax_amount: number;
+  /** Set by the server: income booked before v0.65.0 with a conversion of the same day and amount. Keeps that pair. */
+  booked_with_conversion?: true;
 }
 
 export interface CapitalGainsRow {

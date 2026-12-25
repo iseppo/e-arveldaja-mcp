@@ -511,9 +511,11 @@ export function conversionEvidenceDigest(evidence: ConversionEvidence): string {
   ])).digest("hex");
 }
 
+/** The CSV prints the rate with five decimals, Lightyear MCP gives it unrounded. */
 function sameLegs(a: readonly ConversionLegEvidence[], b: readonly ConversionLegEvidence[]): boolean {
-  return JSON.stringify(a.map(leg => [leg.ccy, leg.gross_cents, leg.fee_cents, leg.net_cents, leg.fx_rate]))
-    === JSON.stringify(b.map(leg => [leg.ccy, leg.gross_cents, leg.fee_cents, leg.net_cents, leg.fx_rate]));
+  const view = (legs: readonly ConversionLegEvidence[]) => JSON.stringify(legs.map(leg =>
+    [leg.ccy, leg.gross_cents, leg.fee_cents, leg.net_cents, Number(leg.fx_rate).toFixed(5)]));
+  return view(a) === view(b);
 }
 
 /** Statement legs of one conversion reference, normalized like {@link ConversionEvidence.legs}; null when not a clean 2-leg EUR/USD pair. */
