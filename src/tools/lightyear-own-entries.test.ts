@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, events, files, forgetBooks, input, journals, OLD_BOOKS, oldBooks, openings, start, times, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
+import { book, content, events, files, forgetBooks, held, input, journals, mcpRef, OLD_BOOKS, oldBooks, openings, start, times, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
+import { twinConversion } from "../__fixtures__/lightyear-twin.js";
 import type { Journal } from "../types/api.js";
 
 /** Entries that the owner made by hand, late settlements at a change of source or account id, and drafts that were deleted. */
@@ -114,4 +115,126 @@ describe("findings of round 8", () => {
     }
     expect(events(books)).toHaveLength(720);
   }, 120_000);
+});
+
+describe("what the owner says about an entry made by hand", () => {
+  const rows = rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "eurbuy", usd: 15100 }, { at: "2026-03-11T09:00:00Z", kind: "eurincome", usd: 800 }, { at: "2026-03-12T09:00:00Z", kind: "eurbuy", usd: 17100 }]);
+  const asks = (books: Books) => /"code":"lightyear_own_entry"/.test(books.text), entry = hand("2026-03-12", { 1550: 151, 8400: -8, 1120: -143 });
+  it.each([["its rows", [rows[0]!, rows[1]!], 1], ["none", [], 3]] as const)("is saved and not asked again while the entry stays the same: %s", async (_, books, count) => {
+    const open = await book(rows, MARCH, BOTH, start("fifo", 0, [entry]));
+    expect([asks(open), made(open).length]).toEqual([true, 0]);
+    const answered = await book(rows, { ...MARCH, own: new Map([[8960, books]]) }, BOTH, open);
+    expect(made(answered), answered.text).toHaveLength(count);
+    const again = await book(rows, { ...MARCH, source: "mcp" }, BOTH, answered);
+    expect([asks(again), made(again).length], again.text).toEqual([false, count]);
+    again.env!.ledger.set(8960, { ...entry, postings: [...entry.postings!, { accounts_id: 8335, type: "D", amount: 1 }] } as unknown as Journal);
+    const more = [...rows, ...rowsOf([{ at: "2026-03-13T09:00:00Z", kind: "eurincome", usd: 900 }], 9)];
+    expect(asks(await book(more, MARCH, BOTH, again))).toBe(true);
+  });
+  it("is saved also when nothing is left to book", async () => {
+    const all = await book(rows, { ...MARCH, own: new Map([[8960, rows]]) }, BOTH, start("fifo", 0, [entry])), again = await book(rows, MARCH, BOTH, all);
+    expect([made(again), asks(again)]).toEqual([[], false]);
+  });
+  it.each([
+    ["a reference that is not in the reading", [{ journal_id: 8960, books: ["OR-NONE"] }], /entry 8960 names a reference that this reading does not show/],
+    ["an entry of the tools", [{ journal_id: 9001, books: [] }], /entry 9001 is not an entry made by hand/],
+    ["one row for two entries", [{ journal_id: 8960, books: [rows[0]!.ref] }, { journal_id: 8961, books: [rows[0]!.ref] }], /is named for two entries/],
+  ])("is refused for %s", async (_, own_entries, message) => {
+    const books = start("fifo", 0, [entry, hand("2026-03-11", { 1550: 151, 1120: -151 }, { id: 8961 }), hand("2026-03-10", { 1550: 1, 1120: -1 }, { id: 9001, document_number: "LY:OR-OTHER", title: "Lightyear Buy: 1.000000 SAP" })]);
+    for (const [name, more] of [["trades", { reporting_method: "efs_fair_value" }], ["distributions", {}]] as const) {
+      const { payload } = await tool(name, books).run({ ...input(MARCH, rows), ...more, own_entries, dry_run: true });
+      expect([payload.category, payload.error], name).toEqual(["lightyear_own_entries", expect.stringMatching(message)]);
+    }
+  });
+  it("is not needed for deposits, withdrawals, exchange valuations and entries outside the days", async () => {
+    const other = [hand("2026-03-10", { 1120: 151, 1020: -151 }), hand("2026-03-10", { 1120: -151, 1020: 151 }, { id: 8961, document_number: null }), hand("2026-03-31", { 1120: -3, 8500: 3 }, { id: 8962, document_number: "LY-FX:TESTACCT1:USD:2026-03-31" }),
+      hand("2026-03-08", { 1550: 151, 1120: -151 }, { id: 8963 }), hand("2026-03-20", { 1550: 151, 1120: -151 }, { id: 8964 }), hand("2026-03-10", { 1550: 151, 1020: -151 }, { id: 8965 }), hand("2026-03-10", { 1550: 151, 1120: -151 }, { id: 8966, is_deleted: true })];
+    const books = await book(rows, MARCH, BOTH, start("fifo", 0, other));
+    expect([asks(books), made(books).length], books.text).toEqual([false, 3]);
+  });
+});
+
+describe("a deleted monthly draft", () => {
+  const rows = rowsOf([{ at: "2026-03-20T10:00:00Z", kind: "eurbuy", usd: 15100 }, { at: "2026-04-15T10:00:00Z", kind: "eurbuy", usd: 17500 }, { at: "2026-05-15T10:00:00Z", kind: "eurbuy", usd: 5000 }]);
+  const month = (number: string, last: number): Part => ({ source: "csv", from: `2026-${number}-01`, through: `2026-${number}-${last}`, monthly: true }), [march, april, may] = [month("03", 31), month("04", 30), month("05", 31)];
+  const live = (books: Books) => journals(books).filter(journal => !journal.is_deleted), remove = (books: Books, id: number) => books.env!.ledger.set(id, { ...books.env!.ledger.get(id)!, is_deleted: true });
+  const booked = async (...parts: Part[]) => {
+    const begin = start("fifo", 0), lots = [begin.lots];
+    let books = begin;
+    for (const part of parts) { books = await book(rows, part, ["trades"], { ...books, lots: lots.at(-1)! }); lots.push(books.lots); }
+    expect(live(books), books.log).toHaveLength(parts.length);
+    return { books, lots };
+  };
+  it("comes before the next month, which waits for it", async () => {
+    const { books, lots } = await booked(march);
+    remove(books, live(books)[0]!.id!);
+    const next = await book(rows, april, ["trades"], { ...books, lots: lots[1]! });
+    expect(live(next)).toEqual([]);
+    expect(next.text).toContain("Book 2026-03 again first");
+    const again = await book(rows, march, ["trades"], { ...next, lots: lots[0]! }), after = await book(rows, april, ["trades"], again);
+    expect(live(after), after.text).toHaveLength(2);
+  });
+  it("stays while a later month that was calculated from it stands, and both can be made again", async () => {
+    const { books, lots } = await booked(march, april), [first, second] = live(books).map(journal => journal.id!);
+    remove(books, first!);
+    const held = await book(rows, march, ["trades"], { ...books, lots: lots[0]! });
+    expect(live(held)).toHaveLength(1);
+    expect(held.text).toContain(`later entries were calculated from it: journal ${second}`);
+    remove(held, second!);
+    const one = await book(rows, march, ["trades"], { ...held, lots: lots[0]! }), two = await book(rows, april, ["trades"], one), three = await book(rows, may, ["trades"], two);
+    expect(live(three), three.text).toHaveLength(3);
+  });
+  it.each([["the same", 0, 1], ["another amount", 1, 0]] as const)("entered again by hand with %s", async (_, more, count) => {
+    const { books, lots } = await booked(march), draft = live(books)[0]!;
+    remove(books, draft.id!);
+    books.env!.ledger.set(9500, { ...draft, id: 9500, is_deleted: false, postings: draft.postings!.map(posting => ({ ...posting, amount: posting.amount! + more })) });
+    const next = await book(rows, april, ["trades"], { ...books, lots: lots[1]! });
+    expect(live(next), next.text).toHaveLength(1 + count);
+    if (more) expect(next.text).toContain("journal 9500 carries its number but is not the same entry");
+  });
+});
+
+describe("a change of source", () => {
+  const rows = rowsOf([{ at: "2026-03-20T10:00:00Z", kind: "eurincome", usd: 800 }, { at: "2026-03-20T12:00:00Z", kind: "eurincome", usd: 900 }, { at: "2026-04-14T09:00:00Z", kind: "eurincome", usd: 500 }]), APRIL: Part = { source: "mcp", from: "2026-04-01", through: "2026-04-30" };
+  it.each([["mcp", { mcp: "2026-03-20" }], ["csv", { csv: "2026-03-13" }]] as const)("is checked for income too: to %s", async (source, day) => {
+    const first = await book(rows.slice(0, 1), { ...MARCH, source: source === "mcp" ? "csv" : "mcp" }, ["distributions"], start("fifo", 0)), part = { ...APRIL, source, readFrom: "2026-03-25" };
+    const { payload } = await tool("distributions", first).run({ ...input(part, rows), dry_run: true });
+    expect([payload.category, payload.error]).toEqual(["lightyear_source_switch_boundary", expect.stringContaining(Object.values(day)[0]!)]);
+    const compared = await tool("distributions", first).run({ ...input(part, rows), source_switch_boundary_confirmed: true, dry_run: true });
+    expect(compared.payload.plan_handle, JSON.stringify(compared.payload)).toBeDefined();
+    // The reading from that day names what was left out, and April is booked.
+    const after = await book(rows, part, ["distributions"], first);
+    expect(times(after, rows[2]!)).toBe(1);
+    expect(after.log).toContain(source === "csv" ? rows[1]!.ref : mcpRef(rows[1]!));
+  });
+});
+
+describe("smaller findings of round 8", () => {
+  it("a conversion without a fee whose rate is rounded can be valued from both sources", async () => {
+    const at = "2026-03-10T09:00:00Z", plain = movement({ id: 1, at, kind: "in", usd: 572675 }), twin = twinConversion(at, "EUR", 5000, 5726.75, 0, at, 1.14535);
+    const row: Row = { ...plain, eur: -500000, twin: { ...twin, rows: twin.rows.map(cells => cells.map((cell, index) => index === 1 ? plain.ref : cell)) } };
+    const books = await book([row], MARCH, BOTH, start("fifo", 0));
+    expect(events(books)).toMatchObject([{ kind: "conversion_in", usd_cents: 572675, eur_cents: 500000 }]);
+    for (const source of ["csv", "mcp"] as const) {
+      const { payload } = await tool("revaluation", books).run({ ...input({ ...MARCH, source }, [row]), mode: "revalue", as_of: "2026-03-31", expected_usd_holding: 5726.75, dry_run: true });
+      expect(payload.plan_handle, JSON.stringify(payload)).toBeDefined();
+    }
+  });
+  it("purchases of one second are booked in one order from both sources", async () => {
+    const at = "2026-03-10T09:00:00Z", rows = rowsOf([{ at, kind: "buy", usd: 2001 }, { at, kind: "buy", usd: 4015 }]);
+    const [csv, mcp] = [await book(rows, MARCH, BOTH, start("fifo", 10000)), await book(rows, { ...MARCH, source: "mcp" }, BOTH, start("fifo", 10000))];
+    expect(content(csv)).toEqual(content(mcp));
+    expect(held(csv)).toEqual(held(mcp));
+  });
+  it("a trade that skip_tickers leaves out is named", async () => {
+    const [row] = rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "eurbuy", usd: 10000 }]);
+    const { payload } = await tool("trades", start("fifo", 0)).run({ ...input(MARCH, [row!]), reporting_method: "efs_fair_value", skip_tickers: "SAP", dry_run: true });
+    expect(JSON.stringify(payload)).toContain(row!.ref);
+  });
+  it("a late cash fund movement needs no entry, so the reading does not ask for one", async () => {
+    const [fund, order] = rowsOf([{ at: "2026-03-31T09:00:00Z", kind: "fund", usd: 5000, days: 2 }, { at: "2026-03-31T10:00:00Z", kind: "eurbuy", usd: 5000, days: 2 }]);
+    const parse = (rows: Row[]) => tool("parse", start("fifo", 0)).text(input({ source: "mcp", from: "2026-04-01", through: "2026-04-30", month: "2026-04" }, rows));
+    expect(await parse([fund!])).not.toContain("settled later and are not in these rows");
+    expect(await parse([fund!, order!])).toContain("1 movement(s) dated before 2026-04-01 settled later");
+  });
 });
