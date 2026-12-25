@@ -11,7 +11,7 @@ import type { Journal } from "../types/api.js";
 import { isMonthNumber } from "./movement-key.js";
 import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./monthly-buys.js";
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
-import type { PoolPosting, UsdPoolRecord, UsdPoolStore } from "./usd-pool.js";
+import { isStartLine, poolKeyId, type PoolPosting, type UsdPoolRecord, type UsdPoolStore } from "./usd-pool.js";
 import { mixedRefs, mixedTitle, validMixed, type MixedMonth, type MixedSummary } from "./monthly-mixed.js";
 import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, methodChangeSchema, type CostBasisSummary, type CostMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
 import { periodAfter, periodAt, storedPeriods, type CostMethodPeriod } from "./cost-method-periods.js";
@@ -194,9 +194,17 @@ export async function provenDeleted(id: number, get: (id: number) => Promise<Jou
 
 export const POOL_HISTORY_UNAVAILABLE = "Lightyear USD pool history is unavailable. Restore the company history and repeat the preview.";
 const overlap = "A Lightyear order or month overlaps an earlier booking or unresolved attempt. Reconcile the original statement, journal and saved history. Do not book a partial month.";
-const missing = "Lightyear trade history is incomplete. Restore the original company's rules bundle and reconcile monthly journals before booking.";
+const missing = "Lightyear trade history is incomplete. Restore the original company's rules bundle, or confirm a new start line (book_lightyear_fx_revaluation, mode \"opening\") with as_of on or after the last entry of these tools.";
 const sale = "A sale may depend on the carrying value of a previous purchase. Reconcile the archived investment detail and subsequent valuations manually before booking a sale. The fee-exclusive gains file alone is insufficient.";
 const policy = "The proposed fee treatment conflicts with earlier trades. Reconcile the company's reporting method and prior carrying values before continuing. Use the same explicit cost method for subsequent purchases under the micro abridged method.";
+
+/** The day up to which every Lightyear account here has a confirmed start. */
+function startedBefore(pool: UsdPoolStore): string {
+  const starts = new Map<string, string>();
+  try { for (const record of pool.read() ?? []) if (isStartLine(record) && record.as_of > (starts.get(poolKeyId(record.pool_key)) ?? "")) starts.set(poolKeyId(record.pool_key), record.as_of); }
+  catch { /* The checks of the pool itself say so. */ }
+  return [...starts.values()].sort()[0] ?? "";
+}
 
 /** A missing or malformed ISIN cannot rule out a ticker change. */
 function affectedSale(month: MonthlySummary, trade: { date: string; isin?: string; ticker?: string }): boolean {
@@ -629,7 +637,7 @@ export function tradeHistoryHold(
     }
   }
   const methods = new Map(history.filter(h => (h.kind === "Buy" || h.kind === "Sell") && h.journal_id).map(h => [h.journal_id, h.reporting_method]));
-  const recorded = new Set(history.map(h => h.journal_id)), stated: Array<{ kind: string; method: TradeHistoryRow["reporting_method"]; date: string | undefined }> = [];
+  const recorded = new Set(history.map(h => h.journal_id)), since = startedBefore(pool), numbers = new Set(history.flatMap(h => h.journal_id === null ? [] : ["LY:" + h.reference])), stated: Array<{ kind: string; method: TradeHistoryRow["reporting_method"]; date: string | undefined }> = [];
   const claimed = history.filter(h => historyRefs(h).some(ref => creating.has(ref)));
   if (claimed.length) {
     return overlap + " Already recorded: " + claimed.map(h => sandboxExternalText("LY:" + h.reference) +
@@ -672,11 +680,13 @@ export function tradeHistoryHold(
   for (const j of journals) {
     if (j.is_deleted) continue;
     const number = String(j.document_number ?? "").trim();
-    // An entry that is not in this file, such as after a loss of it, states its kind and method in its title.
+    // Up to the start line an entry may be missing here, such as after a loss of this file. Its title states its kind and method.
     const [, kind, , method] = /^Lightyear (?:(Buy|Sell): .* \[|\d{4}-\d{2} (EUR buys|trades) \(\d+\) )(efs_micro_abridged_cost|efs_fair_value)\b/.exec(j.title ?? "") ?? [];
-    if (kind && (!j.id || (methods.has(j.id) && methods.get(j.id) !== method))) return missing;
-    if (/^LY:MONTH:\S+$/i.test(number) && (!j.id || !method || (known.get(number.slice(3)) ?? j.id) !== j.id)) return missing;
-    if (method && !recorded.has(j.id!)) stated.push({ kind: kind ?? "Buy", method: method as TradeClaim["reporting_method"], date: j.effective_date?.slice(0, 10) });
+    if (method && j.id && !recorded.has(j.id) && j.effective_date && j.effective_date.slice(0, 10) <= since) stated.push({ kind: kind ?? "Buy", method: method as TradeClaim["reporting_method"], date: j.effective_date.slice(0, 10) });
+    // A copy of a recorded entry is asked about by its number (books.ts).
+    else if (kind && (!j.id || (methods.get(j.id) !== method && !(!recorded.has(j.id) && numbers.has(number))))) return missing;
+    // From 0.65 on the number names the movements, so such a journal stands without this file.
+    else if (/^LY:MONTH:\S+$/i.test(number) && (!j.id || known.get(number.slice(3)) !== j.id)) return missing;
     if (/^Lightyear \d{4}-\d{2} (?:EUR buys|trades) /.test(j.title ?? "") && !/^LY:MONTH:/.test(number)) return missing;
     if ((mixed ? creating : linked).has(number.replace(/^LY:/i, ""))) return overlap;
     if ((mixed || basis) && isOrder(number) && (afterOpening(j.id, j.effective_date?.slice(0, 10)) ||
@@ -719,7 +729,6 @@ export function tradeHistoryHold(
     if (hold) return hold;
   }
   for (const entry of stated) {
-    if (entry.kind === "Sell" && members.some(m => m.tradeType === "Buy" && (!entry.date || m.date <= entry.date))) return "An earlier or same-day purchase may change the disposal booked on " + entry.date + ". Reconcile the order of trades and recalculate the affected sales before booking.";
     const hold = checkPrior(entry.kind, entry.method, entry.date);
     if (hold) return hold;
   }

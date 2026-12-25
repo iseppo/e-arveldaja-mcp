@@ -341,3 +341,15 @@ describe("what only the journals of the books show", () => {
     expect(after.text).toContain("lightyear_own_entry");
   });
 });
+
+it("a lost record of an entry after the start line stops the run and names the way out, which works", async () => {
+  const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-04-10T09:00:00Z", 17100)]), part: Part = { ...MARCH, withoutLots: false };
+  const first = await book(rows, part, ["trades"], start("fifo", 0));
+  expect(made(first), first.text).toHaveLength(1);
+  tradeHistory.replace([]);
+  const stopped = await book(rows, { ...APRIL, withoutLots: false }, ["trades"], first);
+  expect(made(stopped), stopped.text).toHaveLength(1);
+  expect(stopped.text).toContain("confirm a new start line");
+  const after = await book(rows, { ...APRIL, withoutLots: false }, ["trades"], await open(rows, part, first, "2026-03-31"));
+  expect(made(after), after.text).toHaveLength(2);
+});
