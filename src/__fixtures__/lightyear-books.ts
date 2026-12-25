@@ -119,13 +119,17 @@ export interface Part {
   /** Without opening lots: purchases, conversions and income only. Sales are held. */
   withoutLots?: boolean;
   skip?: string;
+  /** MCP: another id for the same Lightyear account. */
+  account?: string;
+  /** More arguments of the tools. */
+  more?: Record<string, unknown>;
 }
 /** The first deposit of an account. */
 export const deposit = (at: string): Twin => twinDeposit(at, 1_000_000);
-export function input({ source, from, through, readFrom = "2026-02-15", readTo = TODAY, month }: Part, rows: readonly Row[], first: readonly Twin[] = []): Record<string, unknown> {
+export function input({ source, from, through, readFrom = "2026-02-15", readTo = TODAY, month, account: id = "acct-example" }: Part, rows: readonly Row[], first: readonly Twin[] = []): Record<string, unknown> {
   const twins = [...first, ...rows.map(row => row.twin)];
   if (source === "mcp") {
-    return { mcp_activity: { account_id: "acct-example", booked_through: readTo, reconciled: true, ...(month ? { month } : { from, through }), read_from: readFrom,
+    return { mcp_activity: { account_id: id, booked_through: readTo, reconciled: true, ...(month ? { month } : { from, through }), read_from: readFrom,
       pages: twinPages(twins.filter(({ item }) => item.bookedTime.slice(0, 10) >= readFrom && item.bookedTime.slice(0, 10) <= readTo)) } };
   }
   const path = `/tmp/AccountStatement-LY-TESTACCT1-${from}_${through}_en.csv`, day = ({ item }: Twin) => String(item.time).slice(0, 10);
@@ -144,7 +148,7 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
     now.text = "";
     for (const name of order) {
       const env = tool(name, now);
-      const args = name === "distributions" ? given() : { ...given(), ...(changed && part.source === "mcp" ? { source_switch_boundary_confirmed: true } : {}), ...(part.skip ? { skip_tickers: part.skip } : {}), ...(now.balance ? { usd_balance: now.balance } : {}),
+      const args = name === "distributions" ? { ...given(), ...part.more } : { ...given(), ...part.more, ...(changed && part.source === "mcp" ? { source_switch_boundary_confirmed: true } : {}), ...(part.skip ? { skip_tickers: part.skip } : {}), ...(now.balance ? { usd_balance: now.balance } : {}),
         ...(part.monthly ? { monthly_mixed: { ...sign(part.from), month: part.from.slice(0, 7) } } : {}),
         reporting_method: "efs_fair_value", ...(part.withoutLots ? {} : { cost_basis: { ...sign(part.from), method: begin.method, as_of: dayBefore(part.from), lots: begin.lots } }) };
       const { dry, exec } = await env.book(args), error = dry.payload.error;

@@ -9,6 +9,7 @@ import {
 import { roundMoney } from "../money.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { compareExact, exactAbsDifference, exactAbsDifferenceAtMost, exactDecimal, exactEuroAmount, multiplyExact } from "../money-cents.js";
+import { compareOrder, eventOrder, type PoolOrder } from "./pool-order.js";
 import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency, type FxReviewCode } from "./fx.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
@@ -465,11 +466,10 @@ function dateMismatchReason(params: TradesProjectionParams, ref: string) {
   };
 }
 
-/** A planned row with its place in the pool's order: time, USD arriving before USD leaving, reference. */
-interface PlacedRow { ts: number; rank: 0 | 1; ref: string; row: PlannedTradeRow }
+/** A planned row with its place in the pool's order. */
+interface PlacedRow { order: PoolOrder; row: PlannedTradeRow }
 
-/** Of one second, USD purchases come last: the USD that pays them arrives first. */
-const leavesPool = (trade: InvestmentTrade) => trade.type === "Buy" && trade.pool !== undefined ? 1 : 0;
+const usdOf = ({ type, pool }: InvestmentTrade) => pool === undefined ? 0 : type === "Buy" ? -pool.pool_usd_cents : pool.pool_usd_cents;
 
 /**
  * Planned rows of the run's conversions between EUR and USD: D fee, ±FX, one
@@ -487,7 +487,7 @@ function conversionPlannedRows(
   for (const conversion of params.conversions ?? []) {
     if (conversion.recorded) { duplicates.push({ reference: conversion.reference, ticker: "", date: conversion.date }); continue; }
     const base = { reference: conversion.reference, ticker: "", type: "Conversion", date: conversion.date };
-    const push = (row: PlannedTradeRow) => rows.push({ ts: conversion.ts, rank: conversion.usd_cents < 0 ? 1 : 0, ref: conversion.reference, row });
+    const push = (row: PlannedTradeRow) => rows.push({ order: eventOrder(conversion.reference, conversion.ts, conversion.usd_cents), row });
     const ownIds = params.ownRefCandidates?.get(conversion.reference);
     if (ownIds) {
       const reason = dateMismatchReason(params, conversion.reference);
@@ -596,8 +596,8 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   }
   // Within one second, commands follow the order the USD pool projection values in, so execution and
   // the conversion merge below use that same order (review 2026-11-01 #5).
-  newTrades.sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime) || leavesPool(a) - leavesPool(b) ||
-    (a.reference < b.reference ? -1 : a.reference > b.reference ? 1 : 0));
+  newTrades.sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime) ||
+    compareOrder(eventOrder(a.reference, 0, usdOf(a)), eventOrder(b.reference, 0, usdOf(b))));
 
   const planned: PlannedTradeRow[] = [];
   const commands: TradeCommand[] = [];
@@ -917,10 +917,10 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     const placed = planned.map((row, index): PlacedRow => {
       const trade = newTrades[index]!;
       lastTs = lightyearTimestampSeconds(trade.datetime) ?? lastTs;
-      return { ts: lastTs, rank: leavesPool(trade), ref: trade.reference, row };
+      return { order: eventOrder(trade.reference, lastTs, usdOf(trade)), row };
     });
     planned.splice(0, planned.length, ...[...placed, ...conversionRows]
-      .sort((a, b) => a.ts - b.ts || a.rank - b.rank || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0)).map(entry => entry.row));
+      .sort((a, b) => compareOrder(a.order, b.order)).map(entry => entry.row));
   }
   if (params.ledger) {
     const hold = planned.find(entry => entry.kind === "result");

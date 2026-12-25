@@ -221,7 +221,7 @@ export async function valuePoolTrades(params: {
   const frontier = poolFrontier(records.filter(record => poolKeyId(record.pool_key) === poolKeyId(key)));
   // Every pool command of the run: trades and conversions, by reference.
   const subjects = new Map([
-    ...pool.map(trade => ({ ref: trade.reference, date: trade.date, order: eventOrder(trade.reference, trade.pool!.ts, trade.pool!.kind === "sell_in" ? 1 : -1) })),
+    ...pool.map(trade => ({ ref: trade.reference, date: trade.date, order: eventOrder(trade.reference, trade.pool!.ts, trade.pool!.kind === "sell_in" ? trade.pool!.pool_usd_cents : -trade.pool!.pool_usd_cents) })),
     ...conversions.map(({ reference, date, ts, usd_cents }) => ({ ref: reference, date, order: eventOrder(reference, ts, usd_cents) })),
   ].map(subject => [subject.ref, subject]));
   const preBlocked = new Map<string, FxReviewCode>();

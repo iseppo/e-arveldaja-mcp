@@ -513,10 +513,10 @@ export function conversionEvidenceDigest(evidence: ConversionEvidence): string {
   ])).digest("hex");
 }
 
-/** The CSV prints the rate with five decimals, Lightyear MCP gives it unrounded. */
+/** Without the rate: the two sources print it with other decimals, and the amounts show it. */
 function sameLegs(a: readonly ConversionLegEvidence[], b: readonly ConversionLegEvidence[]): boolean {
   const view = (legs: readonly ConversionLegEvidence[]) => JSON.stringify(legs.map(leg =>
-    [leg.ccy, leg.gross_cents, leg.fee_cents, leg.net_cents, Number(leg.fx_rate).toFixed(5)]));
+    [leg.ccy, leg.gross_cents, leg.fee_cents, leg.net_cents]));
   return view(a) === view(b);
 }
 
@@ -582,12 +582,12 @@ function journalFreeEventProven(
 
 // ---- journals -------------------------------------------------------------------
 
-const MAX_POOL_JOURNAL_READS = 500;
+/** So many of the newest journals are read again one by one, and everything after the last valuation. For older ones the list has to agree. */
+const DETAILED_JOURNALS = 500;
 
 class JournalReader {
   private readonly cache = new Map<number, Journal | null>();
   private readonly listed = new Map<string, Journal | null>();
-  private reads = 0;
 
   constructor(private readonly api: ApiContext, journals: readonly Journal[]) {
     for (const journal of journals) {
@@ -596,6 +596,12 @@ class JournalReader {
       // null preserves ambiguity even when a third matching row appears.
       this.listed.set(number, this.listed.has(number) ? null : journal);
     }
+  }
+
+  /** Whether the list alone shows the journal unchanged: id, number, date, title, currency and registration. */
+  isListed(expected: JournalExpectation): boolean {
+    const listed = expected.document_number && this.listed.get(expected.document_number);
+    return !!listed && listed.registered !== undefined && !listedJournalConflicts(listed, expected);
   }
 
   agreesWithList(expected: JournalExpectation, detail: Journal): boolean {
@@ -607,7 +613,6 @@ class JournalReader {
   /** null = the journal is gone (404). Throws on an unavailable read. */
   async get(id: number): Promise<Journal | null> {
     if (this.cache.has(id)) return this.cache.get(id)!;
-    if (++this.reads > MAX_POOL_JOURNAL_READS) throw new Error("usd_pool_validation_unavailable");
     let journal: Journal | null;
     try {
       journal = await this.api.journals.get(id);
@@ -1031,6 +1036,9 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
     .sort((a, b) => compareOrder(orderOf(a), orderOf(b)));
   const lastCheckpointIndex = chain.reduce((last, record, index) => record.record === "checkpoint" ? index : last, -1);
 
+  // A valuation proves what stands before it, so a long history needs no reading of all its journals.
+  const detailedFrom = Math.min(lastCheckpointIndex, chain.length - DETAILED_JOURNALS);
+
   let usd = opening.usd_cents;
   let eur = opening.eur_cents;
   let base = opening;
@@ -1069,7 +1077,8 @@ export async function validateUsdPool(params: ValidateUsdPoolParams): Promise<Us
         }, { usd_cents: usd, eur_cents: eur }, { rows: params.statement.rows, covers }, liveNumbers))) {
           return { ok: false, code: "usd_pool_chain_broken", detail: record.document_number };
         }
-        const check = await checkLoggedJournal(reader, eventExpectation(record, record.journal_id, requireRegistered ? "registered" : "either"));
+        const expected = eventExpectation(record, record.journal_id, requireRegistered ? "registered" : "either");
+        const check = index < detailedFrom && reader.isListed(expected) ? "ok" : await checkLoggedJournal(reader, expected);
         if (check === "postings" || check === "mismatch") {
           return {
             ok: false, code: check === "postings" || index < lastCheckpointIndex ? "usd_pool_chain_broken" : "usd_pool_event_mismatch",

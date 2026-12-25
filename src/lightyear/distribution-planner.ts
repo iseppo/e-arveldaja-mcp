@@ -72,7 +72,7 @@ async function routeDistributionPool(params: {
     for (const d of candidates) {
       const ts = lightyearTimestampSeconds(rowsByIndex.get(d.row_index)?.date ?? "");
       if (ts === null) { review.set(d.row_index, fxReason("invalid_date")); continue; }
-      const order = eventOrder(d.reference, ts, 1);
+      const order = eventOrder(d.reference, ts, moneyToSafeCents(d.net_amount) ?? 1);
       if (!logged.has(d.reference) && d.date <= earlier) { review.set(d.row_index, fxReason("usd_pool_before_opening")); continue; }
       if (frontier !== null && compareOrder(order, frontier.order) <= 0) {
         const beforeOpening = openingOrder !== null && compareOrder(order, openingOrder) <= 0;
