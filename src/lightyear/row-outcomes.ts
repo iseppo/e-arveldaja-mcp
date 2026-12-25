@@ -3,7 +3,7 @@ import type { Journal } from "../types/api.js";
 import { resolveExistingRefs } from "./journal-matching.js";
 import type { ClosedDay } from "./cross-source.js";
 import { isMcpReference } from "./day-source.js";
-import { ownEntryMessage, ownEntryQuestion, type MovementIdentity, type OwnEntry, type OwnEntryQuestion } from "./own-entries.js";
+import { firstQuestions, ownEntryMessage, ownEntryQuestion, type MovementIdentity, type OwnEntry, type OwnEntryQuestion } from "./own-entries.js";
 import type { TradeHistoryRow } from "./trade-history.js";
 import type { UsdPoolEvent } from "./usd-pool.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -256,5 +256,5 @@ export async function rowOutcomes(input: OutcomeInput): Promise<RowOutcomes> {
   }
   for (const [reference, found] of holds) set(reference, { state: "held", own: found.some(entry => entry.digest !== undefined) ? "asked" : "unread", ids: found.map(entry => entry.id), message: found.slice(0, 3).map(ownEntryMessage).join(" ") });
   for (const row of unique) set(row.reference, { state: "open" });
-  return { of: reference => outcomes.get(reference) ?? { state: "open" }, settled, questions, answered: new Set(input.answered.flatMap(({ entry }) => reopened.has(entry.id) ? [] : [entry.id])), ...(issues.length ? { issue: issues.join(" ") } : {}) };
+  return { of: reference => outcomes.get(reference) ?? { state: "open" }, settled, questions: firstQuestions(questions), answered: new Set(input.answered.flatMap(({ entry }) => reopened.has(entry.id) ? [] : [entry.id])), ...(issues.length ? { issue: issues.join(" ") } : {}) };
 }

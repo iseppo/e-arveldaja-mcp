@@ -210,6 +210,16 @@ describe("a change of source", () => {
 });
 
 describe("smaller findings of round 8", () => {
+  it("asks about the earliest twenty entries first and says how many are left", async () => {
+    const days = Array.from({ length: 25 }, (_, index) => `2026-03-${String(index + 1).padStart(2, "0")}`), rows = rowsOf(days.map(day => ({ at: `${day}T09:00:00Z`, kind: "eurbuy" as const, usd: 10000 })));
+    const journals = days.map((day, index): Journal => ({ id: 700 + index, title: "Ost", effective_date: day, registered: true, is_deleted: false, cl_currencies_id: "EUR",
+      postings: [{ accounts_id: 1550, type: "D", amount: 1 }, { accounts_id: 1120, type: "C", amount: 1 }] })).reverse();
+    const { payload } = await tool("trades", { ...start("fifo", 0), journals }).run({ ...input(MARCH, rows), reporting_method: "efs_fair_value", dry_run: true });
+    const asked = payload.needs_decision as unknown as Array<{ journal_id: number; ask: string }>;
+    expect(asked.map(question => question.journal_id)).toEqual(Array.from({ length: 20 }, (_, index) => 700 + index));
+    expect(asked[0]!.ask).toContain("5 more wait for an answer");
+    expect(JSON.stringify(payload)).not.toContain("would_create");
+  });
   it("a conversion without a fee whose rate is rounded can be valued from both sources", async () => {
     const at = "2026-03-10T09:00:00Z", plain = movement({ id: 1, at, kind: "in", usd: 572675 }), twin = twinConversion(at, "EUR", 5000, 5726.75, 0, at, 1.14535);
     const row: Row = { ...plain, eur: -500000, twin: { ...twin, rows: twin.rows.map(cells => cells.map((cell, index) => index === 1 ? plain.ref : cell)) } };

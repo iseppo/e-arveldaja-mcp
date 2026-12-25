@@ -134,6 +134,13 @@ export function ownEntryQuestion(entry: OwnEntry, rows: readonly CandidateRow[])
   };
 }
 
+/** An old statement read again can ask about more entries than one answer has room for: the earliest ones come first. */
+export const OWN_ENTRY_QUESTIONS_SHOWN = 20;
+export function firstQuestions(questions: readonly OwnEntryQuestion[]): OwnEntryQuestion[] {
+  const [first, ...rest] = [...questions].sort((a, b) => a.date.localeCompare(b.date) || a.journal_id - b.journal_id).slice(0, OWN_ENTRY_QUESTIONS_SHOWN), left = questions.length - OWN_ENTRY_QUESTIONS_SHOWN;
+  return first === undefined ? [] : [left > 0 ? { ...first, ask: `${first.ask} After these ${OWN_ENTRY_QUESTIONS_SHOWN} entries ${left} more wait for an answer. Give all answers so far each time.` } : first, ...rest];
+}
+
 /** The same for one row, where only a text fits. */
 export const ownEntryMessage = (entry: Pick<OwnEntry, "id" | "date" | "digest">) => entry.digest === undefined
   ? `Entry ${entry.id} of ${entry.date} may already book this row, but it was not read. Compare the two, or repeat with a shorter period.`

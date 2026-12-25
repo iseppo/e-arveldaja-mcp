@@ -1005,7 +1005,7 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   TRANSACTION_DESCRIPTION_MAX_LENGTH: "size", WISE_BANK_ACCOUNT_NAME_MAX_LENGTH: "size",
   // budget (12); DETAILED_JOURNALS: older journals than these are compared with the list and stand on a proved valuation
   CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget", LIST_BASE_MIN_PAGES: "budget", MAX_ATTACHMENT_READS: "budget",
-  MAX_MONTH_CANDIDATES: "budget", DETAILED_JOURNALS: "budget", OWN_ENTRY_FETCH_BUDGET: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
+  MAX_MONTH_CANDIDATES: "budget", DETAILED_JOURNALS: "budget", OWN_ENTRY_FETCH_BUDGET: "budget", OWN_ENTRY_QUESTIONS_SHOWN: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   MAX_PAYMENT_LINK_READS: "budget", PENDING_DUPLICATE_DETAIL_LIMIT: "budget", PAYROLL_LINK_READ_LIMIT: "budget",
   // display (13)
   MAX_CANDIDATE_INVOICES: "display",
