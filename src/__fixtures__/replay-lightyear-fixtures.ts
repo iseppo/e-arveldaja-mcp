@@ -40,6 +40,7 @@ function mcpOrder(time: string, side: "BUY" | "SELL", value: number, fee: number
       totalCostOrProceeds: money(Math.abs(cash), currency), fees: fee ? { EXECUTION_FEE: money(fee, currency) } : {}, conversions: [] },
   };
 }
+const mcpDeposit = (time: string, value: number) => ({ type: "DEPOSIT", state: "COMPLETE", time, bookedTime: time, amount: money(value), details: { amount: money(value) } });
 function mcpActivity(items: Array<{ bookedTime: string }>, window: Record<string, string> = { from: "2026-03-01", through: "2026-03-19" }) {
   const sorted = [...items].sort((a, b) => b.bookedTime.localeCompare(a.bookedTime));
   return { account_id: "acct-example", booked_through: "2026-03-20", reconciled: true, ...window,
@@ -257,8 +258,14 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     try {
       const mcpDefaults = { ...TRADE_ACCOUNTS, file_path: undefined, lightyear_account: "TESTACCT1" };
       trades("MCP activity with a held USD buy", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
-        mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1), mcpOrder("2026-03-12T15:00:01Z", "BUY", 100, 1, "USD", "usd")]),
+        mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1), mcpOrder("2026-03-16T15:00:01Z", "BUY", 100, 1, "USD", "usd")]),
       }));
+      // The opening computed from the whole history, before the owner confirms it (again after another figure was confirmed).
+      trades("MCP opening question", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
+        mcp_activity: { ...mcpActivity([mcpOrder("2026-02-10T10:00:00Z", "BUY", 100, 1), mcpDeposit("2026-02-09T10:00:00Z", 500)]), read_from: "2020-01-01" },
+        reporting_method: "efs_micro_abridged_cost",
+        cost_basis: { method: "fifo", as_of: "2026-02-28", reconciliation_id: "LY-2026-02", complete_statement_confirmed: true, opening_from_history: {
+          splits: [{ isin: EUR_ASSET.isin, first_day: "2026-02-20", new_shares: 2, old_shares: 1 }], no_split_isins: [USD_ASSET.isin], confirmed_opening: "0".repeat(64) } } }));
       trades("MCP sale against reconciled lots", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
         mcp_activity: mcpActivity([mcpOrder("2026-03-11T10:00:00Z", "SELL", 120, 1)]),
         reporting_method: "efs_fair_value",

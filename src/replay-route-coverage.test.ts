@@ -112,6 +112,7 @@ describe("replay route inventories", () => {
  */
 const LIGHTYEAR_ANSWER_SITES: ReadonlyArray<{ site: string; variant: readonly [keyof typeof ROUTES, string] } | { site: string; notDryRun: string }> = [
   { site: "toMcpJson(built.inspection)", variant: ["book_lightyear_trades", "monthly_inspection"] },
+  { site: 'toMcpJson({ status: "opening_confirmation_required",', variant: ["book_lightyear_trades", "opening_question"] },
   { site: 'toMcpJson(renderTradesPayload({ mode: "DRY_RUN",', variant: ["book_lightyear_trades", "trade_run"] },
   { site: 'toMcpJson(renderTradesPayload({ mode: "EXECUTED",', notDryRun: "the execute branch (dry_run false with a plan handle)" },
   // zeroBookableResponse serves both modes; its DRY_RUN call is the variant, its EXECUTED call is not replayed.

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 
+import { addUtcDays } from "../date-utils.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { monthEnd } from "./monthly-buys.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } from "./fx.js";
@@ -108,7 +109,7 @@ function cents(m: z.infer<typeof money>, currency: string) {
   requireEvidence(currency === m.currency && c !== null && c / 100 === m.amount && Math.abs(c) < 1e14);
   return c;
 }
-const addDays = (day: string, days: number) => new Date(Date.parse(day + "T00:00:00Z") + days * 86_400_000).toISOString().slice(0, 10);
+const utcToday = () => new Date().toISOString().slice(0, 10);
 const firstDay = (data: Pick<ActivityInput, "month" | "from" | "read_from">) => data.read_from ?? (data.month !== undefined ? data.month + "-01" : data.from);
 /** Pages in order, none left out, none cut short. */
 function readPages(data: ActivityInput, from: string | undefined) {
@@ -131,7 +132,7 @@ function readPages(data: ActivityInput, from: string | undefined) {
 }
 function readActivity(input: unknown) {
   const data = fullActivitySchema.parse(input);
-  const todayUtc = new Date().toISOString().slice(0, 10);
+  const todayUtc = utcToday();
   requireEvidence(isStrictDate(data.booked_through));
   let from: string, to: string;
   if (data.month !== undefined) {
@@ -139,7 +140,7 @@ function readActivity(input: unknown) {
     from = data.month + "-01"; to = monthEnd(data.month);
     if (data.booked_through < to) {
       throw new ActivityCheckError("month_not_closed",
-        `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: readable from ${to}, bookable from ${new Date(Date.parse(to + "T00:00:00Z") + 86_400_000).toISOString().slice(0, 10)} UTC (booking needs the month end before today). For a part of a month use from/through instead of month.`);
+        `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: readable from ${to}, bookable from ${addUtcDays(to, 1)} UTC (booking needs the month end before today). For a part of a month use from/through instead of month.`);
     }
   } else {
     // A window replaces the closed-month rule with an equivalent guarantee:
@@ -312,7 +313,7 @@ function readActivity(input: unknown) {
   const alone = earlyRows.filter(r => r.type === "Conversion" && settledInside.has(r.reference) && !passing.has(r.reference)).map(r => parseLightyearDate(r.date)).sort()[0];
   if (alone !== undefined && alone < readFrom) {
     throw new ActivityCheckError("activity_read_earlier", `A currency conversion of ${alone} settled after ${readFrom}, and the pages do not show what it belongs to. ` +
-      `Read all pages again: listActivity with from ${addDays(alone, -3)}, to ${data.booked_through}, size ${PAGE_SIZE}, and pass read_from ${addDays(alone, -3)} with the same period.`);
+      `Read all pages again: listActivity with from ${addUtcDays(alone, -3)}, to ${data.booked_through}, size ${PAGE_SIZE}, and pass read_from ${addUtcDays(alone, -3)} with the same period.`);
   }
   const isOrderRow = (r: AccountStatementRow) => r.type === "Buy" || r.type === "Sell";
   const isFund = (r: AccountStatementRow) => isOrderRow(r) && KNOWN_CASH_EQUIVALENT_TICKERS.has(r.ticker);
@@ -325,7 +326,7 @@ function readActivity(input: unknown) {
     .filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason)
     .map(t => [t.reference, Math.round((t.type === "Buy" ? -(t.eur_amount + t.fx_fee_eur) : t.eur_amount) * 100)]));
   // USD without a conversion of its own counts as kept at Lightyear. For a recent movement that is not known yet.
-  const settled = addDays(data.booked_through, -SETTLEMENT_DAYS);
+  const settled = addUtcDays(data.booked_through, -SETTLEMENT_DAYS);
   const paired = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS)).distributions
     .filter(d => d.fx_provenance?.source === "statement_conversion");
   const converted = new Set([
@@ -339,7 +340,7 @@ function readActivity(input: unknown) {
   const all = renumbered([...kept, ...rows.filter(r => held.has(r.reference))]);
   const perTradeRows = all.slice(0, kept.length);
   const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
-    reason: `A currency conversion can take up to ${SETTLEMENT_DAYS} days to appear, so it is not known yet whether this amount stayed in USD. Book it from ${addDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)} on, with a period that includes its day.` }));
+    reason: `A currency conversion can take up to ${SETTLEMENT_DAYS} days to appear, so it is not known yet whether this amount stayed in USD. Book it from ${addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)} on, with a period that includes its day.` }));
   // Trades and USD movements pair and book by the statement rules. What cannot be proved is held there.
   const eligible = data.month !== undefined && currentCoverage && trades.length > 0 && !held.size;
   return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyForeign, earlyCash, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
@@ -353,7 +354,7 @@ function readActivity(input: unknown) {
           (before ? ` ${before} item(s) filled before the window booked inside it; they are checked against existing entries like the others.` : "")
           : eligible ? "For the monthly trade draft verify opening holdings and each FX link."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
-          : held.size ? `${perTradeHeld.length} USD movement(s) of the last ${SETTLEMENT_DAYS} days may still get a currency conversion. Book this month from ${perTradeHeld.map(r => addDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)).sort().at(-1)} on.`
+          : held.size ? `${perTradeHeld.length} USD movement(s) of the last ${SETTLEMENT_DAYS} days may still get a currency conversion. Book this month from ${perTradeHeld.map(r => addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)).sort().at(-1)} on.`
           : "No securities trades for a monthly draft.",
         ...(rows.some(r => ["Interest", "Dividend", "Distribution", "Reward"].includes(r.type))
           ? ["Book income separately with book_lightyear_distributions, before the trades."] : []),
@@ -379,15 +380,15 @@ const readings = new Map<string, { scope: string; data: ActivityInput; read_from
 const MAX_READINGS = 8;
 type LoadedActivity = { input: ActivityInput; activity_ref: string } | { failure: { code: string; reason: string } };
 
+const fail = (code: string, reason: string) => ({ failure: { code, reason } });
 /** Turn the tool argument into a complete input: read page files, take up an earlier reading, add pages to it. */
 async function loadActivity(raw: unknown, scope: string, readFile: (path: string) => Promise<string>): Promise<LoadedActivity> {
-  const fail = (code: string, reason: string) => ({ failure: { code, reason } });
   const parsed = activitySchema.safeParse(raw);
   if (!parsed.success) return fail("activity_input_invalid", "The activity input is not in the expected form.");
   const { activity_ref, page_files, pages = [], ...given } = parsed.data;
   if (page_files && pages.length) return fail("activity_input_invalid", "Pass either pages or page_files.");
   const earlier = activity_ref === undefined ? undefined : readings.get(activity_ref);
-  if (activity_ref !== undefined && (!earlier || earlier.scope !== scope || earlier.data.booked_through !== new Date().toISOString().slice(0, 10))) {
+  if (activity_ref !== undefined && (!earlier || earlier.scope !== scope || earlier.data.booked_through !== utcToday())) {
     return fail("activity_ref_expired", "This activity_ref is not available any more (it lasts until the end of the UTC day it was read, while the server runs). Read listActivity again.");
   }
   if (earlier && ((given.account_id ?? earlier.data.account_id) !== earlier.data.account_id || (given.read_from ?? earlier.read_from) !== earlier.read_from ||
@@ -452,7 +453,7 @@ function historyGap(rows: readonly AccountStatementRow[]): string | undefined {
       const delta = getStatementRowCashDelta(row);
       if (delta) cash.set(row.ccy, (cash.get(row.ccy) ?? 0) + Math.round(delta.amount * 100));
     }
-    const latest = addDays(day, 31);
+    const latest = addUtcDays(day, 31);
     const lateIncome = (ccy: string) => rows.filter(row => row.ccy === ccy && ["Interest", "Distribution"].includes(row.type) && parseLightyearDate(row.date) > day && parseLightyearDate(row.date) <= latest)
       .reduce((sum, row) => sum + Math.round(row.net_amount * 100), 0);
     const what = [...cash].find(([ccy, cents]) => cents < 0 && cents + lateIncome(ccy) < 0)?.[0];
@@ -470,7 +471,9 @@ export async function openActivity(raw: unknown, scope: string, readFile: (path:
   const loaded = await loadActivity(raw, scope, readFile);
   if ("failure" in loaded) return loaded;
   const activity = parseActivity(loaded.input);
-  return activity ? { ...loaded, activity } : { failure: activityFailure(loaded.input) ?? { code: "activity_unreadable", reason: "The activity cannot be read." } };
+  if (activity) return { ...loaded, activity };
+  const failure = activityFailure(loaded.input);
+  return failure ? { failure } : fail("activity_unreadable", "The activity cannot be read.");
 }
 
 /** The whole history through a day, for opening holdings and comparisons. Throws the reason when it cannot be complete. */

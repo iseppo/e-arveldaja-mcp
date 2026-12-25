@@ -114,8 +114,8 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
   const created: CreatedJournal[] = [];
   const create: PoolToolEnv<P>["create"] = vi.fn(async (payload: CreatedJournal) => {
     created.push(payload);
-    // Above every id already in the ledger, so that a ledger carried over from another tool keeps its journals.
-    const id = Math.max(9000, ...ledger.keys()) + 1;
+    // Above every id already in the ledger, so that a ledger carried over from another tool keeps its journals. Never reused after a deletion.
+    const id = Math.max(9000 + created.length, Math.max(0, ...ledger.keys()) + 1);
     ledger.set(id, { id, registered: false, is_deleted: false, ...payload } as unknown as Journal);
     return { created_object_id: id };
   });

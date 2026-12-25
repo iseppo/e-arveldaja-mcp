@@ -86,7 +86,7 @@ export function buildMonthlyRegister(
     total.credit /= 100;
   }
   if (JSON.stringify(register).length + 1024 > MAX_UNTRUSTED_TEXT_CHARS) {
-    return "The register exceeds one plan review. Use shorter original exports that preserve the USD pool history.";
+    return "The register exceeds one plan review. Use a shorter period (mcp_activity from/through, or shorter original exports) that preserves the USD pool history.";
   }
   return register;
 }

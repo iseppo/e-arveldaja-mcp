@@ -192,7 +192,7 @@
         "http-client.ts": 1,
         "lightyear/cross-source.ts": 1,
         "lightyear/mcp-account-binding.ts": 1,
-        "lightyear/mcp-activity.ts": 4,
+        "lightyear/mcp-activity.ts": 3,
         "lightyear/monthly-buys.ts": 2,
         "lightyear/monthly-mixed-events.ts": 1,
         "lightyear/pool-barrier.ts": 2,

@@ -2210,7 +2210,7 @@ export function registerLightyearTools(
           if (confirmed_opening !== opening.opening_sha256) {
             return { content: [{ type: "text", text: toMcpJson({
               status: "opening_confirmation_required", mutation_occurred: false, method, as_of, reconciliation_id,
-              opening_sha256: opening.opening_sha256, holdings: opening.holdings, total_carrying_eur: opening.total_carrying_eur,
+              opening_sha256: opening.opening_sha256, holdings: opening.holdings.map(holding => ({ ...holding, ticker: wrapUntrustedOcr(holding.ticker) ?? "" })), total_carrying_eur: opening.total_carrying_eur,
               ...splits,
               ...(confirmed_opening ? { warning: "The computed holdings are not the ones confirmed before." } : {}),
               next_action: `Show the owner these holdings at the end of ${as_of}. Compare the quantities with Lightyear and the total with the investment account in the books (compute_account_balance, date_to ${as_of}). ` +
@@ -2722,7 +2722,7 @@ export function registerLightyearTools(
         } catch (error) {
           if (!(error instanceof PlanStoreError)) throw error;
           if ((register || cost_basis || monthly_mixed) && error.code === "plan_data_invalid") {
-            return planErrorResult(error.code, "The complete plan cannot be reviewed safely. Check the source and use shorter original exports that preserve the USD pool history.");
+            return planErrorResult(error.code, "The complete plan cannot be reviewed safely. Check the source and use a shorter period (mcp_activity from/through, or shorter original exports) that preserves the USD pool history.");
           }
           return planErrorResult(error.code, error.message);
         }

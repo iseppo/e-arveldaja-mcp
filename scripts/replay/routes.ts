@@ -94,8 +94,8 @@ const equalCount = (label: string, count: number | undefined, listed: number, pa
  *    answer has approved_command_digest; without one no plan;
  *  - exact match and inter-account (src/banking/reconciliation/executor.ts prepareExactConfirm, prepareInterAccount):
  *    always issued, also with no proposed confirmation or pair;
- *  - Lightyear: trade_run and distribution_run always (plan_handle: canonical handle); monthly_inspection and
- *    zero_bookable never (the key is omitted, so it is an unknown key there).
+ *  - Lightyear: trade_run and distribution_run always (plan_handle: canonical handle); monthly_inspection,
+ *    opening_question and zero_bookable never (the key is omitted, so it is an unknown key there).
  */
 const planAnchor = (issued: (payload: never) => boolean) => (payload: unknown): Issue[] => {
   const handle = (payload as { plan_handle?: unknown }).plan_handle;
@@ -508,7 +508,23 @@ const monthlyInspection = refined(inspectionBase.extend({
       : [{ message: "pending_duplicate_journal_ids is not the inspected journal alone", path: ["pending_duplicate_journal_ids"] }],
   ];
 });
-const tradesInner = z.union([tradeRun, monthlyInspection]);
+/**
+ * Variant `opening_question` (src/tools/lightyear-investments.ts, cost_basis.opening_from_history before the owner's
+ * confirmation): the computed opening holdings, no plan handle and nothing else of a trade run.
+ */
+const openingQuestion = refined(z.strictObject({
+  status: z.literal("opening_confirmation_required"), mutation_occurred: z.literal(false),
+  method: z.enum(["fifo", "weighted_average"]), as_of: z.string(), reconciliation_id: z.string(),
+  opening_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  holdings: z.array(z.strictObject({ isin: z.string(), ticker: z.string(), quantity: z.string(), carrying_eur: z.number() })),
+  total_carrying_eur: z.number(),
+  splits: z.array(z.strictObject({ isin: z.string(), first_day: z.string(), new_shares: z.number(), old_shares: z.number() })).optional(),
+  no_split_isins: z.array(z.string()).optional(),
+  warning: z.string().optional(),
+  next_action: z.string(),
+}), payload => Math.round(payload.holdings.reduce((sum, holding) => sum + holding.carrying_eur, 0) * 100) === Math.round(payload.total_carrying_eur * 100) ? []
+  : [{ message: "total_carrying_eur is not the sum of the holdings", path: ["total_carrying_eur"] }]);
+const tradesInner = z.union([tradeRun, monthlyInspection, openingQuestion]);
 
 /** src/lightyear/distribution-projection.ts distributionSourceFields (fx_provenance: src/lightyear/fx.ts DistributionFxProvenance). */
 const DISTRIBUTION_SOURCE = {
@@ -682,7 +698,7 @@ export const ROUTES: Readonly<Record<RouteId, ReplayRoute>> = {
   reconcile_inter_account_transfers: { id: "reconcile_inter_account_transfers", tool: "reconcile_inter_account_transfers", inner: "inter_account", schema: interInner },
   auto_confirm_exact_matches: { id: "auto_confirm_exact_matches", tool: "auto_confirm_exact_matches", inner: "exact_match", schema: exactInner },
   book_lightyear_trades: { id: "book_lightyear_trades", tool: "book_lightyear_trades", inner: "lightyear_trades", schema: tradesInner,
-    variants: ["trade_run", "monthly_inspection"] },
+    variants: ["trade_run", "monthly_inspection", "opening_question"] },
   book_lightyear_distributions: { id: "book_lightyear_distributions", tool: "book_lightyear_distributions", inner: "lightyear_distributions",
     schema: distributionsInner, variants: ["distribution_run", "zero_bookable"] },
 };

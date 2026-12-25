@@ -36,6 +36,17 @@ describe("Lightyear cross-source checks", () => {
     expect(one.holds.size).toBe(2);
   });
 
+  it("holds a conversion near one booked from the other source, not one booked from its own or a week away", async () => {
+    const conversion = (reference: string) => ({ ...command(reference, "2026-03-10", "Lightyear Conversion", 100), tradeType: "Conversion" }) as TradeCommand;
+    const journal = (id: number, number: string, date: string): Journal => ({ id, document_number: number, effective_date: date, postings: [] });
+    const held = async (reference: string, journals: Journal[], ownReferences?: ReadonlySet<string>) =>
+      (await crossSourceTradeCheck({ api: api(async () => { throw new Error("unused"); }), journals, target, commands: [conversion(reference)], ownReferences })).holds.get(reference)?.ids;
+    expect(await held("CN-MCP-A", [journal(1, "LY:CN-CSV1", "2026-03-11"), journal(2, "LY:CN-CSV2", "2026-03-17"), journal(3, "LY:CN-MCP-B", "2026-03-10")])).toEqual([1]);
+    expect(await held("CN-CSV1", [journal(3, "LY:CN-MCP-B", "2026-03-10")])).toEqual([3]);
+    // Another row of this statement is known to be that journal's.
+    expect(await held("CN-CSV1", [journal(3, "LY:CN-MCP-B", "2026-03-10")], new Set(["CN-MCP-B"]))).toBeUndefined();
+  });
+
   it("reports a per-trade journal it cannot read as unverified", async () => {
     const journals: Journal[] = [
       { id: 7, document_number: "LY:OR-X", effective_date: "2026-04-02", postings: [] },
