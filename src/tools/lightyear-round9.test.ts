@@ -291,3 +291,10 @@ describe("an entry of these tools that was changed afterwards", () => {
     }
   });
 });
+
+it("a period that is too long is cut at a day that is complete, not at the day before the held movement", async () => {
+  now("2026-03-12");
+  const after = await book(rowsOf([eurbuy("2026-03-11T09:00:00Z", 15100)]), { source: "mcp", from: "2026-03-01", through: "2026-03-11", readTo: "2026-03-12" }, ["trades"], start("fifo", 0));
+  expect(made(after), after.text).toEqual([]);
+  expect(after.text).toContain("End the period on 2026-03-04");
+});

@@ -129,7 +129,7 @@ it(`a change of source names what the file could not show, over ${seeds.length} 
     return { rows, found };
   }
   // What left the pool since then has its average cost already. The answer says to book the earlier movements by hand, and then all goes on.
-  if (!late.length || !late.every(row => again.text.includes(keyOf(row))) || !/mode \\+"opening\\+", the same statement/.test(again.text)) found.push("no way out is named");
+  if (!late.length || !late.every(row => again.text.includes(keyOf(row))) || !/mode \\+"opening\\+"\) with as_of/.test(again.text)) found.push("no way out is named");
   const { steps } = valued(rows, before, rateOf);
   late.forEach((row, index) => {
     const cents = steps.get(row.id)!.broker, amount = Math.abs(cents) / 100 || 1, side = cents < 0 ? "C" : "D";

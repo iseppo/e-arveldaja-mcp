@@ -2273,8 +2273,9 @@ export function registerLightyearTools(
           : "For a fileless trade draft verify the full month, account, opening lots and FX matches. Omit files. ") + (activity && !mcpPerTrade ? activity.evidence.note + " " : "") + activityHelp);
       }
       if (mcpPerTrade && cost_basis_argument && activity!.perTradeHeld.length) {
-        const first = activity!.perTradeHeld.map(row => parseLightyearDate(row.date)).sort()[0]!;
-        return planErrorResult("lightyear_cost_basis_review", `A held movement in this period would change the closing positions or the kept USD. End the period on ${dayBefore(first)}, or try again later. Held: ` +
+        // An earlier movement of the days that are not complete can still appear.
+        const first = activity!.perTradeHeld.map(row => parseLightyearDate(row.date)).sort()[0]!, last = [dayBefore(first), completeThroughOf(activity!.evidence.booked_through)].sort()[0]!;
+        return planErrorResult("lightyear_cost_basis_review", `A held movement in this period would change the closing positions or the kept USD. ${cost_basis_argument.as_of !== undefined && last <= cost_basis_argument.as_of ? "Try again later" : `End the period on ${last}, or try again later`}. Held: ` +
           activity!.perTradeHeld.map(row => `${row.date} ${row.type} ${row.ticker} ${row.ccy}: ${row.reason}`).join("; "));
       }
       let cost_basis: CostBasisInput | undefined;

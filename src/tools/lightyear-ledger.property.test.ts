@@ -6,6 +6,7 @@ import {
   withLaterSale, type Books, type Method, type Part,
   named, sharedKeys,
 } from "../__fixtures__/lightyear-books.js";
+import { completeThroughOf } from "../lightyear/settlement.js";
 import { usdAfter } from "../__fixtures__/lightyear-ledger-model.js";
 import { over, seeds } from "../__fixtures__/lightyear-seeds.js";
 import { history, MARCH, movement, sameSecondOrders, specs, type Row } from "../__fixtures__/lightyear-moves.js";
@@ -86,6 +87,9 @@ async function inTwoReadings(rows: Row[], split: string, begin: Books, read: Par
   let readTo = split, from = split;
   for (let wait = [0, 1, 3, 7][rows.length % 4]!; wait > 0; wait--) readTo = dayAfter(readTo);
   now(readTo);
+  // Nothing after the last complete day of this reading is booked yet, so the next period goes on from there.
+  const next = dayAfter(completeThroughOf(readTo));
+  if (next < from) from = next;
   const part: Part = { ...MCP, ...read, through: dayBefore(split), readTo };
   let one = await book(rows, part, FORWARD, begin, first);
   const end = /End the period on (\d{4}-\d\d-\d\d)/.exec(one.text)?.[1];
