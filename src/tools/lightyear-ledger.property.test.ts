@@ -147,7 +147,7 @@ it(`keeps them in books that 0.64.0 made, over ${seeds.length} random histories`
     if ((after.confirmed ?? 0) + (source === "csv" && after.balance ? 1 : 0) > 1) found.push(`${source}: more than one confirmation (${asked} before April)`);
     // MCP has its own references. Its books are compared with those of the CSV below.
     if (source === "csv") {
-      found.push(...conserved(after, rows.filter(row => day(row) >= from), state, { broker: on(1120), fx: on(8500) }, { lots: false }));
+      found.push(...conserved(after, rows.filter(row => day(row) >= from), state, on, { lots: false }));
       if (payable && april.some(row => row.kind !== "fund" && times(after, row) === 0)) found.push("1 not booked although payable");
     }
     if (made.some(journal => JSON.stringify(after.env!.ledger.get(journal.id!)) !== JSON.stringify(journal))) found.push(`${source}: a journal of 0.64.0 changed`);

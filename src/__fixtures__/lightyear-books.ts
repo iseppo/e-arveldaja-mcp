@@ -161,7 +161,7 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
       // A saved answer is not given again. A new one is given at once, before anything else is decided.
       answers.clear();
       const asked = (dry.payload.needs_decision ?? []).filter(entry => entry.code === "lightyear_own_entry"), known = asked.filter(entry => part.own?.has(entry.journal_id!));
-      for (const { journal_id, rows: shown } of known) answers.set(journal_id!, part.own!.get(journal_id!)!.map(row => [row.ref, mcpRef(row)].find(ref => shown!.some(entry => entry.reference.includes(ref)))).filter(ref => ref !== undefined));
+      for (const { journal_id, rows: shown } of known) answers.set(journal_id!, part.own!.get(journal_id!)!.map(row => refsOf(row).find(ref => shown!.some(entry => entry.reference.includes(ref)))).filter(ref => ref !== undefined));
       if (dry.payload.category === "lightyear_source_switch_boundary") since ??= /(?:with from|Statement from) (\d{4}-\d\d-\d\d)/.exec(error!)![1];
       if (exec.payload.category === "plan_drift") throw new Error(`${name}: a plan is refused right after its own preview`);
       const said = JSON.stringify([dry.payload, exec.payload]);
@@ -220,23 +220,29 @@ export const content = (books: Books) => [
 ].sort();
 export const same = (one: Books, other: Books) => JSON.stringify(content(one)) === JSON.stringify(content(other));
 const mcpRefs = new Map<string, string>();
+/** Another id of the same Lightyear account. */
+export const OTHER_ID = "acct-other";
 /** The reference that the tools give the row when it comes from Lightyear MCP. */
-export function mcpRef(row: Row): string {
-  const key = JSON.stringify(row.twin.item), known = mcpRefs.get(key);
+export function mcpRef(row: Row, account_id = "acct-example"): string {
+  const key = JSON.stringify([account_id, row.twin.item]), known = mcpRefs.get(key);
   if (known) return known;
-  const day = row.twin.item.bookedTime.slice(0, 10), reading = parseActivity({ account_id: "acct-example", booked_through: new Date().toISOString().slice(0, 10), reconciled: true, from: "2026-01-01", through: day, read_from: "2026-01-01",
-    pages: twinPages([row.twin]) })!;
+  // Also a movement that settles only after the day of the test has a reference already.
+  const settled = row.twin.item.bookedTime.slice(0, 10), clock = new Date(), isEarly = vi.isFakeTimers() && clock.toISOString().slice(0, 10) <= settled;
+  if (isEarly) vi.setSystemTime(Date.parse(settled) + 2 * 86_400_000);
+  const reading = parseActivity({ account_id, booked_through: new Date().toISOString().slice(0, 10), reconciled: true, from: "2026-01-01", through: settled, read_from: "2026-01-01", pages: twinPages([row.twin]) })!;
+  if (isEarly) vi.setSystemTime(clock);
   const ref = [...reading.earlyRows, ...reading.rows][0]!.reference;
   mcpRefs.set(key, ref);
   return ref;
 }
+const refsOf = (row: Row) => [row.ref, mcpRef(row), mcpRef(row, OTHER_ID)];
 /** How often a row is in the books, from either source: by its own entry or its pool event. */
 export const times = (books: Books, row: Row) => {
-  const refs = [row.ref, mcpRef(row)];
+  const refs = refsOf(row);
   return Math.max(journals(books).filter(journal => refs.some(ref => journal.document_number === `LY:${ref}`)).length, events(books).filter(event => refs.includes(event.ref)).length);
 };
 /** Whether the last answers of the tools name the row. */
-export const named = (books: Books, row: Row) => books.text.includes(row.ref) || books.text.includes(mcpRef(row));
+export const named = (books: Books, row: Row) => refsOf(row).some(ref => books.text.includes(ref));
 
 export const EMPTY = { usd: 0, eur: 0 };
 /** What `skip_tickers: "MSFT"` leaves out (lightyear-moves.ts). The owner asked for it, so it is not named. */
@@ -247,20 +253,24 @@ const isSkipped = (row: Row) => (row.kind === "buy" || row.kind === "sell") && r
  * The EUR value of the USD, the exchange result and the broker account come from the model, row by row. `seen`: booked from an
  * earlier reading, which could not show what settled later.
  */
-export function conserved(books: Books, rows: readonly Row[], before = EMPTY, already = { broker: 0, fx: 0 }, { lots = true, skip = false, seen = (_: Row): boolean => false } = {}): string[] {
+export function conserved(books: Books, rows: readonly Row[], before = EMPTY, already = (_: number): number => 0, { lots = true, skip = false, seen = (_: Row): boolean => false } = {}): string[] {
   const found: string[] = [], booked = rows.filter(row => times(books, row) > 0), after = held(books);
   if (rows.some(row => times(books, row) > 1)) found.push("1 booked twice");
   if (!books.refused && rows.some(row => row.kind !== "fund" && !(skip && isSkipped(row)) && !booked.includes(row) && !named(books, row))) found.push("1 missing");
   // The average cost of what leaves depends on every earlier movement.
   const place = (row: Row) => row.at + (row.usd < 0 ? 1 : 0), first = rows.filter(row => row.kind !== "fund" && row.usd !== 0 && !booked.includes(row)).map(place).sort()[0];
   if (first !== undefined && booked.some(row => !seen(row) && !["fund", "income"].includes(row.kind) && row.usd !== 0 && place(row) > first)) found.push("2 booked behind a held row");
-  const model = valued(booked, before, rateOf);
+  const model = valued(booked, before, rateOf), moved = (id: number) => onAccount(books, id) - already(id);
   if (after.usd !== model.usd) found.push("2 pool USD is not the USD of the booked rows");
   if (after.eur !== model.eur) found.push("2 EUR value of the USD");
-  if (onAccount(books, 8500) - already.fx !== model.fx) found.push("2 exchange result");
+  if (moved(8500) !== model.fx) found.push("2 exchange result");
   if (after.usd < 0) found.push("2 USD below zero");
   if (after.usd === 0 && after.eur !== 0) found.push("2 EUR left without USD");
-  if (onAccount(books, 1120) - already.broker !== model.broker) found.push("2 broker account");
+  if (moved(1120) !== model.broker) found.push("2 broker account");
+  if (moved(8320) + moved(8400) !== -model.income) found.push("2 income");
+  if (moved(8610) !== model.tax) found.push("2 withheld tax");
+  // Only a sale has a result. What is not a fee on these accounts then belongs to it, and the lots show whether it is right.
+  if (!booked.some(row => row.kind === "sell") && (moved(8335) !== model.fees || moved(8330) !== 0)) found.push("2 fees");
   if (journals(books).some(journal => signed(journal.postings) !== 0)) found.push("2 unbalanced journal");
   if (lots && !books.refused && onAccount(books, 1550) !== books.lots.reduce<number>((sum, lot) => sum + (lot as { carrying_cents: number }).carrying_cents, 0) - LOT_CENTS) found.push("2 lots");
   if (books.unopened) found.push("6 an opening that is asked for is refused");

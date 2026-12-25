@@ -44,6 +44,7 @@ describe("evidence window table", () => {
       receipt_same_gross: "7 calendar_days",
       receipt_attachment_priority: "7 calendar_days",
       lightyear_legacy_distribution: "1 calendar_days",
+      lightyear_settlement: "7 calendar_days",
     });
   });
 
@@ -84,6 +85,7 @@ describe("evidence window table", () => {
       RECEIPT_SAME_GROSS_WINDOW_DAYS: "receipt_same_gross",
       RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS: "receipt_attachment_priority",
       LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS: "lightyear_legacy_distribution",
+      LIGHTYEAR_SETTLEMENT_WINDOW_DAYS: "lightyear_settlement",
     };
     const exported = Object.keys(windows).filter(name => name !== "EVIDENCE_POLICIES").sort();
     expect(exported).toEqual(Object.keys(bindings).sort());

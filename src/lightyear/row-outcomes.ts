@@ -1,9 +1,9 @@
+import { LIGHTYEAR_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { Journal } from "../types/api.js";
 import { resolveExistingRefs } from "./journal-matching.js";
 import type { ClosedDay } from "./cross-source.js";
 import { isMcpReference } from "./day-source.js";
 import { ownEntryMessage, ownEntryQuestion, type MovementIdentity, type OwnEntry, type OwnEntryQuestion } from "./own-entries.js";
-import { SETTLEMENT_DAYS } from "./mcp-activity.js";
 import type { TradeHistoryRow } from "./trade-history.js";
 import type { UsdPoolEvent } from "./usd-pool.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -88,7 +88,7 @@ const day = (date: string) => date.slice(0, 10);
 /** An entry can be dated on the day of the movement, one before (another time zone) or up to the last settlement. */
 export const isNear = (row: { date: string }, entry: { date: string }) => {
   const distance = (Date.parse(day(entry.date)) - Date.parse(day(row.date))) / 86_400_000;
-  return distance >= -1 && distance <= SETTLEMENT_DAYS;
+  return distance >= -1 && distance <= LIGHTYEAR_SETTLEMENT_WINDOW_DAYS;
 };
 const isMovement = (row: ReadingRow) => row.kind === "trade" || row.kind === "income";
 const isDifferent = (row: { reference: string }, entry: { reference: string }) => isMcpReference(row.reference) !== isMcpReference(entry.reference);

@@ -1,3 +1,4 @@
+import { LIGHTYEAR_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { createHash } from "node:crypto";
 import { canonicalPoolPostings, checkJournalDetail, isEurJournal, listedJournalConflicts, type JournalExpectation } from "../lightyear/journal-evidence.js";
 import { checkJournalReservations, journalReservations, pendingJournals } from "../lightyear/journal-reservations.js";
@@ -179,7 +180,7 @@ import {
   describeAccountingRuleScope, effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory, saveLightyearBookingFrequency,
   type LightyearBookingFrequency, type LightyearBookingFrequencyEntry, type SaveLightyearBookingFrequencyResult,
 } from "../accounting-rules.js";
-import { activityHelp, activitySchema, HISTORY_FROM, openActivity, SETTLEMENT_DAYS, wholeHistory, type LightyearActivity } from "../lightyear/mcp-activity.js";
+import { activityHelp, activitySchema, HISTORY_FROM, openActivity, wholeHistory, type LightyearActivity } from "../lightyear/mcp-activity.js";
 import { addUtcDays } from "../date-utils.js";
 import { checkMcpAccountBinding, reboundThrough, type McpAccountBindingIssue } from "../lightyear/mcp-account-binding.js";
 import { verifyMixedHistory } from "../lightyear/verify-mixed-history.js";
@@ -1802,12 +1803,12 @@ export function registerLightyearTools(
     const from = isMcp ? source.readFrom : source.period?.from ?? dates[0], to = source.period?.to ?? dates.at(-1);
     const last = from === undefined || to === undefined ? undefined : await days.switchedAfter(kind);
     if (last === undefined || to! <= last) return [];
-    const start = isMcp ? last : addUtcDays(last, -SETTLEMENT_DAYS);
+    const start = isMcp ? last : addUtcDays(last, -LIGHTYEAR_SETTLEMENT_WINDOW_DAYS);
     if (from! > start && confirmed !== true) {
       throw new OwnerStop("lightyear_source_switch_boundary", isMcp
         ? `The last Lightyear booking of this account (${last}) came from the Account Statement CSV. If that file was downloaded before ${last} ended (UTC), it lacks the later movements of that day, and these pages start on ${from}. Nothing is booked. Read all pages again: listActivity with from ${start}, and pass read_from ${start} with the same period. ` +
           `What is not booked is then named. Or compare the Lightyear activity from ${start} with the bookings, and if everything before ${from} is booked, repeat with source_switch_boundary_confirmed=true.`
-        : `The last Lightyear booking of this account (${last}) came from Lightyear MCP activity. A movement can settle up to ${SETTLEMENT_DAYS} days later, so that reading may not have shown those from ${start} on, and this file starts on ${from}. Nothing is booked. Export the Account Statement from ${start} (or earlier) and repeat. ` +
+        : `The last Lightyear booking of this account (${last}) came from Lightyear MCP activity. A movement can settle up to ${LIGHTYEAR_SETTLEMENT_WINDOW_DAYS} days later, so that reading may not have shown those from ${start} on, and this file starts on ${from}. Nothing is booked. Export the Account Statement from ${start} (or earlier) and repeat. ` +
           `What is not booked is then named. Or compare the Lightyear activity from ${start} with the bookings, and if everything before ${from} is booked, repeat with source_switch_boundary_confirmed=true.`);
     }
     if (!isMcp) return [];
@@ -2043,7 +2044,7 @@ export function registerLightyearTools(
         const known = await (async () => {
           try { return await daysOf(lightyear_account?.toUpperCase(), { broker_account: undefined }, "mcp", await api.journals.listAll(), { ...activity, readFrom: "9999-12-31" }).outcomes(); } catch { return undefined; }
         })();
-        const isBooked = (reference: string) => known?.of(reference).state === "booked";
+        const isBooked = (reference: string) => ["booked", "none"].includes(known?.of(reference).state ?? "");
         const missing = late.filter(row => !isBooked(row.reference));
         if (missing.length) warnings.push(`${missing.length} movement(s) dated before ${activity.period.from} settled later and are not in these rows: ${missing.map(row => `${row.reference} (${[row.date, row.type, row.ticker].filter(Boolean).join(" ")})`).join("; ")}. ` +
           (known ? "No entry carries their reference. " : "The books could not be read. ") + "The booking tools compare them with the entries of their own days, also in a month without trades. Do not skip that step.");

@@ -14,6 +14,8 @@ export interface Move {
   eur: number;
   /** A conversion's fee in EUR cents, at the rate it was dealt at. */
   fee: number;
+  /** Cents, in the currency of the row: the fee of a trade, or the tax withheld from an income. */
+  cost?: number;
   /** EUR cents at which an income was in the books before. */
   entered?: number;
 }
@@ -26,19 +28,21 @@ const share = (cents: number, numerator: number, denominator: number) => Math.fl
 /**
  * The USD and its EUR value after the given rows, and what each row moves on the broker account and in the exchange result.
  * Income and a sale enter at the ECB rate of their day, a conversion at the EUR paid without the fee. What leaves takes the
- * average value of the USD held. The exchange result is the difference to the ECB value of a purchase, or to the EUR received.
+ * average value of the USD held. Fees and withheld tax are expensed, a trade's at the ECB rate of its day. The exchange result is the difference to the ECB value of a purchase, or to the EUR received.
  */
-export function valued(moves: readonly Move[], before: Held, rate: (day: string) => number): Held & { fx: number; broker: number; steps: Map<number, { broker: number; fx: number }> } {
-  let { usd, eur } = before, fx = 0, broker = 0;
+export function valued(moves: readonly Move[], before: Held, rate: (day: string) => number): Held & { fx: number; broker: number; fees: number; tax: number; income: number; steps: Map<number, { broker: number; fx: number }> } {
+  let { usd, eur } = before, fx = 0, broker = 0, fees = 0, tax = 0, income = 0;
   const steps = new Map<number, { broker: number; fx: number }>();
   for (const move of inOrder(moves)) {
-    const ecb = share(Math.abs(move.usd), 100, Math.round(100 * rate(move.at.slice(0, 10))));
+    const inEur = (cents: number) => share(cents, 100, Math.round(100 * rate(move.at.slice(0, 10)))), ecb = inEur(Math.abs(move.usd));
     const change = move.usd === 0 ? 0 : move.usd < 0 ? -share(eur, -move.usd, usd) : move.kind === "in" ? -move.eur - move.fee : move.entered ?? ecb;
     const result = move.kind === "buy" ? -change - ecb : move.kind === "out" ? -change - move.eur - move.fee : 0;
     steps.set(move.id, { broker: move.eur + change, fx: result });
+    const cost = move.usd === 0 ? move.cost ?? 0 : inEur(move.cost ?? 0);
+    if (move.kind === "income" || move.kind === "eurincome") { tax += cost; income += move.eur + change + cost; } else fees += move.fee + cost;
     usd += move.usd; eur += change; fx += result; broker += move.eur + change;
   }
-  return { usd, eur, fx, broker, steps };
+  return { usd, eur, fx, broker, fees, tax, income, steps };
 }
 
 /** The USD after the given rows, and whether the account can have paid each of them in order of time, what arrives in a second first. */

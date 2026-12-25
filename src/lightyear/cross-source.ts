@@ -161,7 +161,7 @@ export function dayRule(params: {
         if (fault) { issues.push(`own_entries: entry ${journal_id} ${fault}.`); continue; }
         const identity = [...new Set(chosen)].map(row => ({ reference: row!.reference, date: row!.date, kind: row!.kind, ...(row!.title ? { title: row!.title } : {}), ...(row!.usd === undefined ? {} : { usd: row!.usd }), ...(row!.eur === undefined ? {} : { eur: row!.eur }) }));
         answered.push({ entry: entry!, books: identity, given: true });
-        answers.push({ journal_id, digest: entry!.digest!, books: identity, answered_at: new Date().toISOString() });
+        answers.push({ journal_id, digest: entry!.digest!, books: identity });
       }
       const double = answered.flatMap(({ books }) => books.map(book => book.reference)).find((reference, index, all) => all.indexOf(reference) !== index);
       if (double) issues.push(`own_entries: ${wrapUntrustedOcr(double)} is named for two entries.`);

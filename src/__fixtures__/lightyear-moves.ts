@@ -22,7 +22,7 @@ export function movement(spec: Spec): Row {
     : [twinOrder(at, "Buy", "SAP", 1, usd / 100, 0, settled), 0, -usd];
   const ref = `${twin.rows[0]![1]}${id}`;
   twin.rows = twin.rows.map(row => row.map((value, index) => index === 1 ? ref : value));
-  return { id, at, kind, usd: moved, eur: cash, fee: kind === "in" ? fee : kind === "out" ? Math.round(fee / 1.25) : 0, twin, ref };
+  return { id, at, kind, usd: moved, eur: cash, fee: kind === "in" ? fee : kind === "out" ? Math.round(fee / 1.25) : 0, cost: kind === "income" ? tax : kind === "buy" || kind === "sell" ? fee : 0, twin, ref };
 }
 
 function random(seed: number): () => number {

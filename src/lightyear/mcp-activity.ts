@@ -1,3 +1,4 @@
+import { LIGHTYEAR_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -15,8 +16,6 @@ import { getStatementRowCashDelta } from "./statement-cash.js";
 
 const MAX_PAGES = 200;
 const PAGE_SIZE = 50;
-/** Days in which a movement can still settle and only then appear in listActivity. */
-export const SETTLEMENT_DAYS = 7;
 /** Before Lightyear took its first customers: a reading from here leaves nothing out at the beginning. */
 export const HISTORY_FROM = "2020-01-01";
 /** A USD movement for the comparison with the balance (pool-opening.ts). `usd_cents` is null when the amount cannot be read. */
@@ -329,7 +328,7 @@ function readActivity(input: unknown) {
   const earlyForeign = earlyRows.filter(r => settledInside.has(r.reference) && !isFund(r) &&
     (r.type === "Conversion" || data.month === undefined));
   // USD is booked in the order of its time. A movement of an earlier day may not have settled yet.
-  const settled = addUtcDays(data.booked_through, -SETTLEMENT_DAYS);
+  const settled = addUtcDays(data.booked_through, -LIGHTYEAR_SETTLEMENT_WINDOW_DAYS);
   const held = new Set(rows.filter(r => (r.ccy !== "EUR" || r.type === "Conversion") && !isFund(r) &&
     parseLightyearDate(r.date) > settled).map(r => r.reference));
   // Held rows last, so that the bookable part keeps its row numbers.
@@ -337,7 +336,7 @@ function readActivity(input: unknown) {
   const all = renumbered([...kept, ...rows.filter(r => held.has(r.reference))]);
   const perTradeRows = all.slice(0, kept.length);
   const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
-    reason: `USD is booked in the order of its time, and an earlier movement can take up to ${SETTLEMENT_DAYS} days to appear. Book it from ${addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)} on, with a period that includes its day.` }));
+    reason: `USD is booked in the order of its time, and an earlier movement can take up to ${LIGHTYEAR_SETTLEMENT_WINDOW_DAYS} days to appear. Book it from ${addUtcDays(parseLightyearDate(r.date), LIGHTYEAR_SETTLEMENT_WINDOW_DAYS)} on, with a period that includes its day.` }));
   const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || exchanged) && !held.size;
   return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, laterUsd, settledInside: settledInside as ReadonlySet<string>, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
@@ -350,7 +349,7 @@ function readActivity(input: unknown) {
           (before ? ` ${before} item(s) filled before the window booked inside it; they are checked against existing entries like the others.` : "")
           : eligible ? "For the monthly trade draft verify opening holdings and each FX link."
           : !currentCoverage ? "After month end refresh all activity through today UTC to include late settlements."
-          : held.size ? `${perTradeHeld.length} movement(s) in a foreign currency are from the last ${SETTLEMENT_DAYS} days, and an earlier one may still appear. Book this month from ${perTradeHeld.map(r => addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)).sort().at(-1)} on.`
+          : held.size ? `${perTradeHeld.length} movement(s) in a foreign currency are from the last ${LIGHTYEAR_SETTLEMENT_WINDOW_DAYS} days, and an earlier one may still appear. Book this month from ${perTradeHeld.map(r => addUtcDays(parseLightyearDate(r.date), LIGHTYEAR_SETTLEMENT_WINDOW_DAYS)).sort().at(-1)} on.`
           : "No securities trades and no separate conversions for a monthly draft.",
         ...(rows.some(r => ["Interest", "Dividend", "Distribution", "Reward"].includes(r.type))
           ? ["Book income separately with book_lightyear_distributions, before the trades."] : []),

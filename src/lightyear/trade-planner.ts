@@ -1,3 +1,4 @@
+import { LIGHTYEAR_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { ValidateUsdPoolParams } from "./usd-pool.js";
 import type { MonthlySummary } from "./monthly-buys.js";
 import { CostBasisLedger, CostBasisError, type CostBasisInput, type CostMethod } from "./cost-basis.js";
@@ -27,7 +28,6 @@ import { statementDay } from "./conversion-reservations.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
 import { OwnerStop } from "./own-entries.js";
 import type { DayRule } from "./cross-source.js";
-import { SETTLEMENT_DAYS } from "./mcp-activity.js";
 import type { RowOutcomes } from "./row-outcomes.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { Journal } from "../types/api.js";
@@ -141,11 +141,11 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const gainsMap = micro || gainsRows === null ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(trades.filter(t => t.type === "Sell"), gainsRows, gainsWarnings, existingRefs);
   const journalsByDay = indexJournalsByDay(guard.journals);
   const ownRefCandidates = findOwnRefDateMismatches(
-    journalsByDay, trades, t => t.reference, t => !existingRefs.has(t.reference), existing.journalIds, SETTLEMENT_DAYS,
+    journalsByDay, trades, t => t.reference, t => !existingRefs.has(t.reference), existing.journalIds, LIGHTYEAR_SETTLEMENT_WINDOW_DAYS,
   );
   const conversions = statementConversions.filter(c => !existingRefs.has(c.reference));
   const conversionDateMismatches = findOwnRefDateMismatches(
-    journalsByDay, conversions, c => c.reference, () => true, existing.journalIds, SETTLEMENT_DAYS,
+    journalsByDay, conversions, c => c.reference, () => true, existing.journalIds, LIGHTYEAR_SETTLEMENT_WINDOW_DAYS,
   );
   for (const [reference, ids] of conversionDateMismatches) ownRefCandidates.set(reference, ids);
   const heldConversions = new Map<string, FxReviewCode>([...conversionDateMismatches.keys()].map(reference => [reference, "reference_journal_date_mismatch"]));

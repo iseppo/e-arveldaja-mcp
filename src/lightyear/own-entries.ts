@@ -13,7 +13,7 @@ import { CostBasisError } from "./cost-basis.js";
 /** One movement as every Lightyear source shows it. Its reference differs between the CSV and MCP. */
 export interface MovementIdentity { reference: string; date: string; kind: string; title?: string; usd?: number; eur?: number }
 /** The owner's answer. It holds for these movements only, and only while the entry stays as it is. */
-export interface OwnEntryAnswer { journal_id: number; digest: string; books: MovementIdentity[]; answered_at: string }
+export interface OwnEntryAnswer { journal_id: number; digest: string; books: MovementIdentity[] }
 /** An answer as the caller passes it. An empty list means that the entry books none of the movements. */
 export interface GivenAnswer { journal_id: number; books: string[] }
 

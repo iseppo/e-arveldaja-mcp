@@ -104,6 +104,7 @@
         "documents/purchase-invoice-lock.ts": 1,
         "documents/reading-operations.ts": 14,
         "lightyear/distribution-planner.ts": 1,
+        "lightyear/own-entries.ts": 1,
         "lightyear/pool-opening.ts": 1,
         "lightyear/pool-records.ts": 4,
         "lightyear/pool-statement.ts": 5,

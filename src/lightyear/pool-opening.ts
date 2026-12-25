@@ -1,3 +1,4 @@
+import { LIGHTYEAR_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal } from "../types/api.js";
 import { addUtcDays } from "../date-utils.js";
@@ -5,7 +6,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { DayRule } from "./cross-source.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { canonicalPoolPostings, isEurJournal, journalBrokerNetCents } from "./journal-evidence.js";
-import { HISTORY_FROM, historyGap, SETTLEMENT_DAYS, type UsdMove } from "./mcp-activity.js";
+import { HISTORY_FROM, historyGap, type UsdMove } from "./mcp-activity.js";
 import { checkpointOrder, compareOrder, endOfDaySeconds, statementDayOf } from "./pool-order.js";
 import { checkSweeps, LOGGED_POOL_ROLES, poolSourceDigest, statementOrder, type PoolRole, type StatementPoolEvent } from "./pool-statement.js";
 import { statementPool } from "./statement-events.js";
@@ -113,7 +114,7 @@ function checkBalance(events: readonly StatementPoolEvent[], { balance, readTo, 
   const counted = moves.filter(move => move.day <= as_of).sort((a, b) => a.day.localeCompare(b.day));
   const replayed_cents = counted.some(move => move.usd_cents === null) ? null : counted.reduce((sum, move) => sum + move.usd_cents!, 0);
   // Lightyear can count a trade in the balance some days before or after it shows it as settled.
-  const in_doubt = counted.filter(move => move.usd_cents === null || move.day > addUtcDays(as_of, -SETTLEMENT_DAYS))
+  const in_doubt = counted.filter(move => move.usd_cents === null || move.day > addUtcDays(as_of, -LIGHTYEAR_SETTLEMENT_WINDOW_DAYS))
     .map(move => [move.day, move.name, move.usd_cents === null ? "of an unreadable amount" : money(move.usd_cents, "USD")].filter(Boolean).join(" "));
   return { state: replayed_cents === shown_cents ? "same" : "differs", as_of, shown_cents, replayed_cents, in_doubt };
 }
@@ -240,7 +241,7 @@ export function openingInstruction(plan: PoolOpeningPlan): string {
   }
   const differs = balance?.state === "differs" && `Lightyear shows ${money(balance.shown_cents, "USD")} for ${balance.as_of}, but the reading leads to ${balance.replayed_cents === null ? "an unreadable amount" : money(balance.replayed_cents, "USD")}, so the USD pool does not start by itself. ` +
     (balance.in_doubt.length ? `In doubt, because the balance may not count them yet or counts them differently: ${balance.in_doubt.slice(0, 10).join("; ")}${balance.in_doubt.length > 10 ? `; and ${balance.in_doubt.length - 10} more` : ""}. ` : "The reading shows no USD movement in the week before that day. ") +
-    `A trade that has not settled is not in the reading either. Read everything again from ${addUtcDays(balance.as_of, SETTLEMENT_DAYS)} on and pass the new balance. If they still differ, `;
+    `A trade that has not settled is not in the reading either. Read everything again from ${addUtcDays(balance.as_of, LIGHTYEAR_SETTLEMENT_WINDOW_DAYS)} on and pass the new balance. If they still differ, `;
   return (differs ? `${differs}the` : "The") + ` owner confirms the USD held at Lightyear at the end of ${as_of} once: run book_lightyear_fx_revaluation with mode "opening" and as_of ${as_of}, then repeat this preview.` +
     (usd === null ? " This reading does not show that balance. Read from the account's first day, or pass the balance that Lightyear shows as expected_usd_holding." : ` The statement shows ${money(usd, "USD")}.`) +
     (recorded ? ` The earlier records hold ${money(recorded.usd_cents, "USD")} at ${money(recorded.eur_cents, "EUR")}.` : "") +

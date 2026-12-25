@@ -1,4 +1,4 @@
-import { LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS } from "../ledger-evidence/windows.js";
+import { LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS, LIGHTYEAR_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { Account, AccountDimension, Journal } from "../types/api.js";
 import { isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
 import { validatePostingDimensions } from "../account-validation.js";
@@ -253,7 +253,7 @@ export function findDistributionOwnRefMismatches(
   conflictedRefs: ReadonlySet<string>,
 ): Map<number, number[]> {
   return findOwnRefDateMismatches(index, distributions, d => d.row_index,
-    d => !existing.refs.has(d.reference) || conflictedRefs.has(d.reference), existing.journalIds);
+    d => !existing.refs.has(d.reference) || conflictedRefs.has(d.reference), existing.journalIds, LIGHTYEAR_SETTLEMENT_WINDOW_DAYS);
 }
 
 /**

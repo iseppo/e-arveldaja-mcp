@@ -222,6 +222,7 @@ export const BOUNDARY_REGISTRY: Record<EvidencePolicyName, BoundaryCoverage> = {
   receipt_same_gross: { harness: "scenario/window-boundary-probes.test.ts" },
   receipt_attachment_priority: { harness: "scenario/window-boundary-probes.test.ts" },
   lightyear_legacy_distribution: { harness: "scenario/window-boundary-probes.test.ts" },
+  lightyear_settlement: { harness: "scenario/window-boundary-probes.test.ts" },
 };
 
 // ------------------------------------------------------ constant boundaries
@@ -1002,9 +1003,9 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   PACKET_MAX_TEXT_BYTES: "size", PNG_CROP_MAX_INPUT_PIXELS: "size", PNG_CROP_MAX_OUTPUT_BYTES: "size", PROOF_MAX_BYTES: "size",
   READING_MAX_BYTES: "size", SALE_ITEM_TITLE_MAX_LENGTH: "size", STREAM_KEYWORD_MAX_COUNT: "size",
   TRANSACTION_DESCRIPTION_MAX_LENGTH: "size", WISE_BANK_ACCOUNT_NAME_MAX_LENGTH: "size",
-  // budget (11)
+  // budget (12); DETAILED_JOURNALS: older journals than these are compared with the list and stand on a proved valuation
   CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LEGACY_DISTRIBUTION_FETCH_BUDGET: "budget", LIST_BASE_MIN_PAGES: "budget", MAX_ATTACHMENT_READS: "budget",
-  MAX_MONTH_CANDIDATES: "budget", MAX_POOL_JOURNAL_READS: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
+  MAX_MONTH_CANDIDATES: "budget", DETAILED_JOURNALS: "budget", OWN_ENTRY_FETCH_BUDGET: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   MAX_PAYMENT_LINK_READS: "budget", PENDING_DUPLICATE_DETAIL_LIMIT: "budget", PAYROLL_LINK_READ_LIMIT: "budget",
   // display (13)
   MAX_CANDIDATE_INVOICES: "display",
