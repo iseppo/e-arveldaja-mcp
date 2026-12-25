@@ -44,7 +44,9 @@ it(`an entry made by hand holds its rows until the owner has answered, over ${se
   const rows = history(seed), source = sourceOf(seed), part: Part = { source, from: MARCH_FIRST, through: MARCH_LAST, withoutLots: true }, before = { usd: OPENING, eur: OPENING * 0.9 };
   if (!usable(rows, source)) return undefined;
   const begin = (journals: Journal[] = []) => start(methodOf(seed), OPENING, journals), base = await book(rows, part, BOTH, begin()), booked = rows.filter(row => times(base, row) > 0);
-  const { steps } = valued(booked, before, rateOf), from = seed % (booked.length || 1), covered = booked.slice(from, from + 1 + seed % 3), broker = covered.reduce((sum, row) => sum + steps.get(row.id)!.broker, 0);
+  const { steps } = valued(booked, before, rateOf), from = seed % (booked.length || 1), chosen = booked.slice(from, from + 1 + seed % 3), whole = chosen.reduce((sum, row) => sum + steps.get(row.id)!.broker, 0),
+    // A conversion without a fee moves nothing on the account, so nothing can show that a numbered entry was meant for it too.
+    isExact = Math.floor(seed / 4) % 4 > 1 && whole !== 0 && steps.get(chosen[0]!.id)!.broker === whole, covered = isExact ? chosen.slice(0, 1) : chosen, broker = covered.reduce((sum, row) => sum + steps.get(row.id)!.broker, 0);
   if (!broker) return undefined;
   const last = covered.at(-1)!, date = [last.twin.item.bookedTime.slice(0, 10), plus(day(last), seed % 8)][Math.floor(seed / 2) % 2]!;
   // Three days between the first and the last at most, and three more to a settlement.

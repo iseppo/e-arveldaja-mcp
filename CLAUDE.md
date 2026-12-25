@@ -959,7 +959,7 @@ the statement before `skip_tickers` or the split between the two tools leaves an
   empty account (not one from an earlier checkpoint); `mode: "opening"` is the owner's own check and skips it.
 - Income that is booked but missing from the pool log (`adopted`, `bookedIncome`) enters once, at the broker debit of its journal: exactly one registered
   EUR journal `LY:<ref>`, after every record of the pool. It is saved with the first booking or valuation (plan kind `adopt` when the pool has its opening).
-  Several journals, a draft, no EUR on the broker account, or an equal conversion on the same day (0.64 may have booked both in one entry) are not taken
+  Several journals, a draft, an entry made by hand that books other rows too (`RowOutcomes.shared`), no EUR on the broker account, or an equal conversion on the same day (0.64 may have booked both in one entry) are not taken
   over: the row counts as booked by an earlier version (T0) and the message names it.
 - A balance that the owner gives is never left out: when the reading shows another one, the opening is a review (`usd_pool_quantity_mismatch`).
 - `transition` (books made up to 0.64): T0 is derived, not stored: the last day with a booked USD movement that the pool log does not hold in full
