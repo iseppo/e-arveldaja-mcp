@@ -326,18 +326,14 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
     expect(payload.warnings?.join(" ") ?? "").not.toContain("accounting_data_transfer");
   });
 
-  it.each(["bare", "prefixed"])("retains recovery steps on a logged buy with an edited date (%s)", async mode => {
+  it("retains recovery steps on a logged buy with an edited date", async () => {
     loadStatement(oneDollarBuy(1));
     const env = setup({ pool: [opening(300, 100, "3")] });
     await env.book();
     const journal = env.ledger.get(9001)!;
     journal.effective_date = "2026-10-22";
-    if (mode === "bare") journal.document_number = "OR-TESTB1";
     const { dry } = await env.book();
-    if (mode === "bare") {
-      expect(reviewCode(dry.payload, "OR-TESTB1")).toBe("reference_journal_date_mismatch");
-      expect(resultFor(dry.payload, "OR-TESTB1")?.skip_reason).toMatch(/Journal 9001.*accounting_data_transfer/);
-    } else expect(dry.payload.duplicates_skipped).toBe(1);
+    expect(dry.payload.duplicates_skipped).toBe(1);
     expect(dry.payload.warnings?.join(" ")).toMatch(/Journal 9001.*get_journal.*accounting_data_transfer/);
     expect(dry.payload.warnings?.join(" ")).not.toContain("create_journal");
     expect(env.create).toHaveBeenCalledOnce();
@@ -452,7 +448,7 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
     // a +100 USD / €50 distribution is logged on Oct 21; the Oct 22 buy spends 50 USD. Assuming the held buy
     // consumed €44.50 would relieve €31.50; the logged state (200 USD / €139) requires €34.75. It must not book €31.50.
     loadStatement([...poolBuy("20", "M1", "50.00"), MID1, ...poolBuy("22", "M2", "50.00")]);
-    const mismatched = { id: 701, document_number: "OR-TESTBUYM1", effective_date: "2026-10-21", registered: true, is_deleted: false, postings: [] } as unknown as Journal;
+    const mismatched = { ...poolJournal(701, "OR-TESTBUYM1", 4450), document_number: "OR-TESTBUYM1", effective_date: "2026-10-21" } as Journal;
     const env = setup({
       pool: [opening(10000, 8900, "1.1236"), poolEvent("DD-TESTMID01", "2026-10-21T10:00:00Z", 10000, 5000, 601, [MID1])],
       journals: [poolJournal(601, "DD-TESTMID01", 5000), mismatched],
@@ -461,7 +457,7 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
     expect(resultFor(dry.payload, "OR-TESTBUYM1")).toMatchObject({ status: "skipped", candidate_journal_ids: [701] });
     expect(resultFor(dry.payload, "OR-TESTBUYM2")).toMatchObject({ status: "skipped" });
     expect(resultFor(dry.payload, "OR-TESTBUYM2")!.pool).toBeUndefined();
-    expect(reviewCode(dry.payload, "OR-TESTBUYM2")).toBe("usd_pool_prerequisite_failed");
+    expect(resultFor(dry.payload, "OR-TESTBUYM2")!.candidate_journal_ids).toEqual([701]);
     expect(dry.payload.created).toBe(0);
   });
 

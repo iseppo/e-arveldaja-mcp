@@ -26,11 +26,9 @@ export type FxReviewCode =
   | "reference_conflict"
   | "reference_missing"
   | "reference_journal_conflict"
-  | "possible_existing_journal"
   | "lightyear_other_source_day"
   | "lightyear_own_entry"
   | "lightyear_mcp_unsupported"
-  | "reference_journal_date_mismatch"
   | "legacy_check_incomplete"
   | "portfolio_arithmetic_overflow"
   | "portfolio_missing_position"
@@ -75,9 +73,7 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   lightyear_other_source_day: "Not booked, because this source may not book this day.",
   lightyear_own_entry: "An entry made by hand may already book this row. See needs_decision.",
   lightyear_mcp_unsupported: "Not booked yet. A movement can take up to 7 days to appear in Lightyear MCP activity, and USD movements are booked in the order of their time. Book it 7 days after its date with a period that includes that day.",
-  possible_existing_journal: "A journal without this Lightyear reference already debits the broker account with the same net amount on or next to this date; it may be a legacy booking of this row. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
-  reference_journal_date_mismatch: "A journal numbered with this row's bare Lightyear reference exists within a day of the row's date, or up to 7 days after a trade or conversion, but not on it (e.g. on the settlement day); it may be this row's booking. Its amounts are not checked. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
-  legacy_check_incomplete: "The legacy-booking check for this row could not verify all journal amounts or exceeded its request budget. An existing booking under another document number cannot be ruled out. Not booked automatically — check the broker account for this date and amount, or rerun with a shorter statement.",
+  legacy_check_incomplete: "An entry made by hand may already book this row, but it could not be read. Repeat later.",
   portfolio_arithmetic_overflow: "The portfolio arithmetic exceeds the supported exact bounds.",
   portfolio_missing_position: "This sale exceeds the holdings shown for this security. Check opening quantities and missing purchases before relying on this estimate.",
   usd_pool_funded: "This USD trade moves the USD held at Lightyear. book_lightyear_trades values it from the ECB rate and the USD pool.",

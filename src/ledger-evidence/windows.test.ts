@@ -43,7 +43,6 @@ describe("evidence window table", () => {
       reading_indeterminate_marker_gross: "0.02 eur",
       receipt_same_gross: "7 calendar_days",
       receipt_attachment_priority: "7 calendar_days",
-      lightyear_legacy_distribution: "1 calendar_days",
       lightyear_settlement: "7 calendar_days",
     });
   });
@@ -84,7 +83,6 @@ describe("evidence window table", () => {
       READING_MARKER_GROSS_TOLERANCE: "reading_indeterminate_marker_gross",
       RECEIPT_SAME_GROSS_WINDOW_DAYS: "receipt_same_gross",
       RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS: "receipt_attachment_priority",
-      LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS: "lightyear_legacy_distribution",
       LIGHTYEAR_SETTLEMENT_WINDOW_DAYS: "lightyear_settlement",
     };
     const exported = Object.keys(windows).filter(name => name !== "EVIDENCE_POLICIES").sort();
@@ -194,6 +192,6 @@ describe("window literal ratchet", () => {
     expect(windowLiteralLines("const gap = Math.abs(a - b); // <= 7 days")).toEqual([]);
     expect(windowLiteralLines("const from = shiftDay(`${month}-01`, -1);")).toHaveLength(1);
     expect(windowLiteralLines("const n = shiftDay(d, 1).slice(0, 7);")).toHaveLength(1);
-    expect(windowLiteralLines("const n = shiftDay(d, LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS).slice(0, 7);")).toEqual([]);
+    expect(windowLiteralLines("const n = shiftDay(d, LIGHTYEAR_SETTLEMENT_WINDOW_DAYS).slice(0, 7);")).toEqual([]);
   });
 });

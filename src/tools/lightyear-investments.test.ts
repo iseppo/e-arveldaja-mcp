@@ -6,7 +6,6 @@ import { parseMcpResponse, MAX_UNTRUSTED_TEXT_CHARS } from "../mcp-json.js";
 import { FX_REVIEW_MESSAGES, resolveFxPair } from "../lightyear/fx.js";
 import { classifyTradeIntrinsicReadiness, extractTrades, tradeFeeInEur } from "../lightyear/trade-extraction.js";
 import { collectTradeReservedConversionRefs, statementDay } from "../lightyear/conversion-reservations.js";
-import { LEGACY_DISTRIBUTION_FETCH_BUDGET } from "../lightyear/journal-matching.js";
 import { withinProceedsTolerance } from "../lightyear/trade-projection.js";
 import * as lightyearInvestments from "./lightyear-investments.js";
 import { parseAccountStatement, parseCapitalGains } from "../lightyear/csv.js";
@@ -316,6 +315,7 @@ function setupLightyearTool(
       invalidateListCache: vi.fn(),
       listAll: vi.fn().mockResolvedValue(options.journals ?? []),
       create,
+      get: vi.fn(async (id: number) => (options.journals ?? []).find((journal: any) => journal.id === id)),
       ...(toolName === "book_lightyear_trades" ? draftLedger(options.journals ?? [], options.createImpl) : {}),
     },
   } as any;
@@ -695,13 +695,14 @@ describe("lightyear investments tools", () => {
       ["10/03/2026 11:51:35", "OR-SETTLED", "VUAA", "IE00BK5BQT80", "Buy", "10.000000000", "EUR", "100.000000000", "1002.50", "", "2.50", "1000.00", ""],
     ]));
     const { api, handler } = setupLightyearTool("book_lightyear_trades", {
-      journals: [{ id: 88, document_number: "OR-SETTLED", effective_date: "2026-03-11", is_deleted: false, registered: true }],
+      journals: [{ id: 88, document_number: "OR-SETTLED", effective_date: "2026-03-11", is_deleted: false, registered: true,
+        postings: [{ accounts_id: 1550, type: "D", amount: 1000 }, { accounts_id: 1120, type: "C", amount: 1000 }] }],
     });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: false })).content[0]!.text) as any;
     expect(api.journals.create).not.toHaveBeenCalled();
     const row = payload.results.find((r: any) => r.reference === "OR-SETTLED");
     expect(row).toMatchObject({ status: "skipped", candidate_journal_ids: [88] });
-    expect(row.skip_reason).toContain("within a day");
+    expect(payload.needs_decision).toMatchObject([{ journal_id: 88 }]);
   });
 
   it("expenses the trade platform fee on a buy rather than capitalising it", async () => {
@@ -1134,6 +1135,7 @@ describe("lightyear investments tools", () => {
     mockedReadFile.mockResolvedValue(csvBytes);
     const secondRun = setupLightyearTool("book_lightyear_trades", {
       journals: [{
+        id: 9002,
         is_deleted: false,
         document_number: "LY:OR-GBPBUY1",
         effective_date: "2025-11-10",
@@ -3233,14 +3235,14 @@ describe("H17 distribution currency and EUR provenance", () => {
 
   it("dedupes an already-booked reference before FX review, so review_required counts only unbooked rows", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "EXISTING-REVIEW-H17", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
+      ["01/03/2026", "DD-EXISTING-H17", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
       ["02/03/2026", "NEW-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"],
     ]));
-    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 8, title: "Lightyear tulu: Dividend", document_number: "LY:EXISTING-REVIEW-H17", effective_date: "2026-03-01", is_deleted: false }] });
+    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 8, title: "Lightyear tulu: Dividend", document_number: "LY:DD-EXISTING-H17", effective_date: "2026-03-01", is_deleted: false }] });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(payload).toMatchObject({ total_distributions: 2, bookable_distributions: 1, review_required: 0, new_entries: 1, duplicates_skipped: 1 });
     expect(payload.results.map((row: any) => row.reference)).toEqual(["NEW-H17"]);
-    expect((payload.warnings ?? []).some((w: string) => w.includes("EXISTING-REVIEW-H17"))).toBe(false);
+    expect((payload.warnings ?? []).some((w: string) => w.includes("DD-EXISTING-H17"))).toBe(false);
   });
 
   it("reports an already-booked unbookable reference as a duplicate on a zero-bookable statement", async () => {
@@ -3355,21 +3357,6 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload.note).toContain("snapshot_mismatch");
   });
 
-  it("bounds legacy-check detail fetches and reviews rows it could not check", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-BUDGET", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-    ]));
-    const headers = Array.from({ length: LEGACY_DISTRIBUTION_FETCH_BUDGET + 1 }, (_, i) => ({
-      id: 1000 + i, document_number: `X${i}`, effective_date: "2026-03-01", is_deleted: false,
-    }));
-    const run = setupLightyearTool("book_lightyear_distributions", { journals: headers });
-    run.api.journals.get = vi.fn();
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(run.api.journals.get).not.toHaveBeenCalled();
-    expect(payload).toMatchObject({ new_entries: 0, review_required: 1 });
-    expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "legacy_check_incomplete" } });
-  });
-
   it("fetches postings for a within-budget shortlist once per journal", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
       ["01/03/2026", "IN-FETCH", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
@@ -3380,98 +3367,6 @@ describe("H17 distribution currency and EUR provenance", () => {
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(run.api.journals.get).toHaveBeenCalledTimes(3);
     expect(payload).toMatchObject({ new_entries: 1, review_required: 0 });
-  });
-
-  it("holds the affected distribution when a legacy posting lacks EUR valuation", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["08/01/2026", "RW-FOREIGN", "", "", "Reward", "0", "EUR", "0", "25", "0", "0", "25", "0"],
-    ]));
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: [{ id: 8, document_number: "reward", effective_date: "2026-01-08", registered: true,
-        postings: [{ accounts_id: 1120, type: "D", amount: 25, cl_currencies_id: "GBP" }] }],
-    });
-    const response = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, reward_account: 8600, dry_run: true });
-    expect(response.content[0]!.text).toContain("legacy_check_incomplete");
-  });
-
-  it("routes a row matching a legacy journal without its reference to review instead of re-booking it", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["08/01/2026", "RW-LEGACY", "", "", "Reward", "0", "EUR", "0", "25", "0", "0", "25", "0"],
-      ["09/01/2026", "RW-NEW", "", "", "Reward", "0", "EUR", "0", "20", "0", "0", "20", "0"],
-    ]));
-    const legacy = {
-      id: 26781910, document_number: "reward", effective_date: "2026-01-08", is_deleted: false, registered: true,
-      postings: [
-        { accounts_id: 1120, accounts_dimensions_id: 77, type: "D", amount: 25, base_amount: 25 },
-        { accounts_id: 8600, type: "C", amount: 25, base_amount: 25 },
-      ],
-    };
-    // Same amount on another dimension and a far-off date must not match.
-    const otherDim = { ...legacy, id: 2, postings: [{ accounts_id: 1120, accounts_dimensions_id: 99, type: "D", amount: 20 }], effective_date: "2026-01-09" };
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: [legacy, otherDim],
-      accountDimensions: [{ id: 77, accounts_id: 1120, is_deleted: false }],
-    });
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, broker_dimension_id: 77, income_account: 8320, reward_account: 8600, dry_run: true })).content[0]!.text) as any;
-    // The amounts do not decide: the owner is asked once which of the rows near it the entry books.
-    expect(payload).toMatchObject({ total_distributions: 2, bookable_distributions: 0, review_required: 2, new_entries: 0, duplicates_skipped: 0 });
-    for (const reference of ["RW-LEGACY", "RW-NEW"]) expect(payload.results.find((row: any) => row.reference === reference)).toMatchObject({ status: "manual_review", review_reason: { code: "lightyear_own_entry" }, candidate_journal_ids: [26781910] });
-    expect(payload.needs_decision).toEqual([expect.objectContaining({ code: "lightyear_own_entry", journal_id: 26781910, adds_up: [expect.stringContaining("RW-LEGACY")] })]);
-
-    const executed = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, broker_dimension_id: 77, income_account: 8320, reward_account: 8600, own_entries: [{ journal_id: 26781910, books: ["RW-LEGACY"] }], dry_run: false })).content[0]!.text) as any;
-    expect(run.api.journals.create).toHaveBeenCalledTimes(1);
-    expect(run.api.journals.create.mock.calls[0]![0]).toMatchObject({ document_number: "LY:RW-NEW" });
-    expect(executed).toMatchObject({ review_required: 0, warnings: [expect.stringContaining("entry 26781910, made by hand, books them (the owner's answer)")] });
-  });
-
-  it("reviews a row whose raw-ref journal is dated a day off instead of booking it again", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["08/01/2026", "RW-SETTLED", "", "", "Reward", "0", "EUR", "0", "25", "0", "0", "25", "0"],
-    ]));
-    // Booked with the bare reference on the settlement day: the exact-date
-    // raw-ref match misses it, so the legacy check must catch it.
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: [{ id: 77, document_number: "RW-SETTLED", effective_date: "2026-01-09", is_deleted: false, registered: true }],
-    });
-    run.api.journals.get = vi.fn();
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, reward_account: 8600, dry_run: true })).content[0]!.text) as any;
-    expect(payload).toMatchObject({ new_entries: 0, review_required: 1, duplicates_skipped: 0 });
-    expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "reference_journal_date_mismatch" }, candidate_journal_ids: [77] });
-    expect(run.api.journals.get).not.toHaveBeenCalled();
-  });
-
-  it("does not fetch invoice or opening-balance journals for the legacy check", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-OPTYPE", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-    ]));
-    const headers = [
-      { id: 1, operation_type: "SALE_INVOICE" },
-      { id: 2, operation_type: "PURCHASE_INVOICE" },
-      { id: 3, operation_type: "INITIAL" },
-      { id: 4, operation_type: "ENTRY" },
-    ].map(h => ({ ...h, document_number: `X${h.id}`, effective_date: "2026-03-01", is_deleted: false }));
-    const run = setupLightyearTool("book_lightyear_distributions", { journals: headers });
-    run.api.journals.get = vi.fn(async (id: number) => ({ ...headers[id - 1], postings: [{ accounts_id: 5000, type: "D", amount: 5 }] }));
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(run.api.journals.get.mock.calls.map(([id]: [number]) => id)).toEqual([4]);
-    expect(payload).toMatchObject({ new_entries: 1, review_required: 0 });
-  });
-
-  it("checks the cheapest rows first so one busy date cannot starve the rest", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-BUSY", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["20/03/2026", "IN-QUIET", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
-    ]));
-    const busy = Array.from({ length: LEGACY_DISTRIBUTION_FETCH_BUDGET - 1 }, (_, i) => ({
-      id: 1000 + i, document_number: `B${i}`, effective_date: "2026-03-01", is_deleted: false,
-    }));
-    const quiet = [1, 2].map(i => ({ id: i, document_number: `Q${i}`, effective_date: "2026-03-20", is_deleted: false }));
-    const byId = new Map([...busy, ...quiet].map(j => [j.id, j]));
-    const run = setupLightyearTool("book_lightyear_distributions", { journals: [...busy, ...quiet] });
-    run.api.journals.get = vi.fn(async (id: number) => ({ ...byId.get(id), postings: [{ accounts_id: 5000, type: "D", amount: 1 }] }));
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(payload.results.find((row: any) => row.reference === "IN-QUIET")).toMatchObject({ status: "would_create" });
-    expect(payload.results.find((row: any) => row.reference === "IN-BUSY")).toMatchObject({ review_reason: { code: "legacy_check_incomplete" } });
   });
 
   it("marks a row incomplete instead of failing the run when a journal read fails", async () => {
@@ -3492,44 +3387,6 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload.error).toBeUndefined();
     expect(payload.results.find((row: any) => row.reference === "IN-GONE")).toMatchObject({ status: "manual_review", review_reason: { code: "legacy_check_incomplete" } });
     expect(payload.results.find((row: any) => row.reference === "IN-OK")).toMatchObject({ status: "would_create" });
-  });
-
-  it.each([
-    ["shared multi-dimension account: check skipped, booking refused by dimension validation", [
-      { id: 77, accounts_id: 1120, is_deleted: false }, { id: 78, accounts_id: 1120, is_deleted: false },
-    ], false],
-    ["account without dimensions: any same-amount debit is a candidate", [], true],
-  ])("scopes the legacy check without broker_dimension_id — %s", async (_label, accountDimensions, expectCandidate) => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-SCOPE", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-    ]));
-    const other = { id: 5, document_number: "bank", effective_date: "2026-03-01", is_deleted: false, registered: true,
-      postings: [{ accounts_id: 1120, accounts_dimensions_id: 78, type: "D", amount: 5 }] };
-    const run = setupLightyearTool("book_lightyear_distributions", { journals: [other], accountDimensions });
-    const accounts = await run.api.readonly.getAccounts();
-    run.api.readonly.getAccounts = vi.fn().mockResolvedValue(accounts.map((account: any) =>
-      account.id === 1120 ? { ...account, allows_dimensions: accountDimensions.length > 0 } : account));
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    if (expectCandidate) {
-      expect(payload.results[0]).toMatchObject({ review_reason: { code: "possible_existing_journal" }, candidate_journal_ids: [5] });
-    } else {
-      expect(payload.error).toBe("Account validation failed");
-      expect(JSON.stringify(payload.details)).toContain("accounts_dimensions_id is required");
-    }
-  });
-
-  it("spends no legacy-check reads on rows of a conflicted reference", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-CONFLICT", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["01/03/2026", "IN-CONFLICT", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
-    ]));
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: [{ id: 1, document_number: "X1", effective_date: "2026-03-01", is_deleted: false }],
-    });
-    run.api.journals.get = vi.fn();
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(run.api.journals.get).not.toHaveBeenCalled();
-    expect(payload).toMatchObject({ review_required: 2, new_entries: 0 });
   });
 
   it("clears conflicted rows once each is booked on its own date", async () => {
@@ -3570,93 +3427,6 @@ describe("H17 distribution currency and EUR provenance", () => {
       expect(payload.results.every((row: any) => row.review_reason.code === "reference_conflict")).toBe(true);
       expect(payload.results[0].candidate_journal_ids).toEqual([8]);
     }
-  });
-
-  it("names a raw-ref journal dated between two differing same-reference rows as their candidate", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-SPLIT", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["03/03/2026", "IN-SPLIT", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
-    ]));
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: [{ id: 31, document_number: "IN-SPLIT", effective_date: "2026-03-02", is_deleted: false, registered: true }],
-    });
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(payload).toMatchObject({ review_required: 2, new_entries: 0 });
-    expect(payload.results.map((row: any) => [row.review_reason.code, row.candidate_journal_ids])).toEqual([
-      ["reference_conflict", [31]], ["reference_conflict", [31]],
-    ]);
-  });
-
-  it("keeps a conflicted reference open while one of its journals sits on a date without rows", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-STRAY", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["02/03/2026", "IN-STRAY", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
-    ]));
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: ["2026-03-01", "2026-03-02", "2026-03-05"].map((effective_date, i) => ({
-        id: 40 + i, document_number: "LY:IN-STRAY", effective_date, is_deleted: false, registered: true,
-      })),
-    });
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(payload).toMatchObject({ review_required: 2, duplicates_skipped: 0 });
-    expect(payload.results[0].candidate_journal_ids).toEqual([40, 41, 42]);
-  });
-
-  it("flags a raw-ref journal a day off for a row that cannot be auto-booked", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-GBP-OFF", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
-    ]));
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: [{ id: 55, document_number: "IN-GBP-OFF", effective_date: "2026-03-02", is_deleted: false, registered: true }],
-    });
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(payload).toMatchObject({ bookable_distributions: 0, review_required: 1 });
-    expect(payload.results[0]).toMatchObject({ review_reason: { code: "reference_journal_date_mismatch" }, candidate_journal_ids: [55] });
-    // The row's own reason for not auto-booking is kept in the message.
-    expect(payload.results[0].review_reason.message).toContain("Also: ");
-  });
-
-  it("fetches a journal without postings once even when several rows share it", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-EMPTY-A", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["02/03/2026", "IN-EMPTY-B", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
-    ]));
-    const empty = { id: 7, document_number: "draft", effective_date: "2026-03-01", is_deleted: false };
-    const run = setupLightyearTool("book_lightyear_distributions", { journals: [empty] });
-    run.api.journals.get = vi.fn(async () => ({ ...empty, postings: [] }));
-    await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true });
-    expect(run.api.journals.get).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps a conflicted reference open while a bare-reference journal sits a day off one of its rows", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["10/01/2026", "RW-TWICE", "", "", "Reward", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["20/01/2026", "RW-TWICE", "", "", "Reward", "0", "EUR", "0", "6", "0", "0", "6", "0"],
-    ]));
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: [
-        { id: 60, document_number: "LY:RW-TWICE", effective_date: "2026-01-10", is_deleted: false, registered: true,
-          postings: [{ accounts_id: 1120, type: "D", amount: 5 }, { accounts_id: 8600, type: "C", amount: 5 }] },
-        { id: 61, document_number: "LY:RW-TWICE", effective_date: "2026-01-20", is_deleted: false, registered: true,
-          postings: [{ accounts_id: 1120, type: "D", amount: 6 }, { accounts_id: 8600, type: "C", amount: 6 }] },
-        { id: 62, document_number: "RW-TWICE", effective_date: "2026-01-21", is_deleted: false, registered: true },
-      ],
-    });
-    const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, reward_account: 8600, dry_run: true })).content[0]!.text) as any;
-    expect(payload).toMatchObject({ review_required: 2, duplicates_skipped: 0 });
-    expect(payload.results.find((row: any) => row.date === "2026-01-20").candidate_journal_ids).toEqual([60, 61, 62]);
-  });
-
-  it("lets a non-API failure in the legacy check fail the run", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-SWITCH", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-    ]));
-    const run = setupLightyearTool("book_lightyear_distributions", {
-      journals: [{ id: 1, document_number: "X1", effective_date: "2026-03-01", is_deleted: false }],
-    });
-    run.api.journals.get = vi.fn().mockRejectedValue(new Error("connection switched"));
-    await expect(run.rawHandler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true }))
-      .rejects.toThrow("connection switched");
   });
 
   it("fills no literal placeholder into the review guidance", () => {
@@ -4298,6 +4068,7 @@ describe("H16 Lightyear handler provenance", () => {
     expect((parseMcpResponse(validResult.content[0]!.text) as any).created).toBe(1);
 
     const malformed = valid.map(row => [...row]);
+    malformed[0]![1] = "OR-H16-MALFORMED";
     malformed[0]![11] = "1001";
     mockedReadFile.mockResolvedValue(buildStatementCsv(malformed));
     vi.mocked(logAudit).mockClear();

@@ -180,9 +180,8 @@ export async function valuePoolTrades(params: {
   /** Pool trades the projection routes away (conflict / date mismatch / no gains row): never valued, they block later commands. */
   held: ReadonlyMap<string, FxReviewCode>;
   period: { from: string; to: string } | null;
-  /** Unbooked conversions; held ones carry their code in `heldConversions`. */
+  /** Unbooked conversions. */
   conversions: PoolConversion[];
-  heldConversions: ReadonlyMap<string, FxReviewCode>;
   /** The caller has checked that the reading starts early enough (movement-register.ts). */
   covered?: boolean;
   /** Why the plan leaves out other rows of the statement, by reference. */
@@ -285,7 +284,7 @@ export async function valuePoolTrades(params: {
   });
   const conversionByRef = new Map(conversions.map(conversion => [conversion.reference, conversion]));
   const conversionCommands: PoolCommand[] = conversions.map(conversion => {
-    const blocked = preBlocked.get(conversion.reference) ?? params.heldConversions.get(conversion.reference) ?? conversion.review_reason?.code;
+    const blocked = preBlocked.get(conversion.reference) ?? conversion.review_reason?.code;
     return { ref: conversion.reference, ts: conversion.ts, usd_delta_cents: conversion.usd_cents, ...(blocked !== undefined ? { blocked } : {}),
       eur: conversion.usd_cents > 0 ? { fixed: -conversion.eur_cents - conversion.fee_eur_cents } : "relief" as const };
   });

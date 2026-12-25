@@ -63,8 +63,6 @@ export interface Books {
   answers(): Promise<OwnEntryAnswer[]>;
   /** Monthly journals that cover this day. */
   monthly(day: string): Promise<number[]>;
-  /** The journals, with the postings of those that were read on the way. */
-  read(): readonly Journal[];
 }
 
 /** Whether postings touch the broker account (and its dimension) of the scope. Undefined without postings. */
@@ -233,7 +231,6 @@ export function booksOf(params: {
       for (const { id, month } of months) if (day.startsWith(month) && (scope.broker_account === undefined || onBroker((await detail(id))?.postings, scope) !== false)) found.push(id);
       return found;
     },
-    read: () => params.journals.map(journal => listed.get(journal.id) ?? journal),
   };
 }
 const nextDay = (day: string) => new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);

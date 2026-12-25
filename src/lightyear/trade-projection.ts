@@ -14,7 +14,7 @@ import { compareOrder, eventOrder, type PoolOrder } from "./pool-order.js";
 import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency, type FxReviewCode } from "./fx.js";
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
-import { conversionEvidenceDigest, eventJournalGuidance, type ConversionEvidence, type PoolKey } from "./usd-pool.js";
+import { conversionEvidenceDigest, type ConversionEvidence, type PoolKey } from "./usd-pool.js";
 import type { PoolConversion } from "./trade-valuation.js";
 import { isStrictDate } from "../strict-date.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -377,9 +377,7 @@ interface TradesProjectionParams {
   trades: InvestmentTrade[];
   gainsMap: Map<string, CapitalGainsRow>;
   existingRefs: Set<string>;
-  /** reference → bare-reference journals dated a day off the trade (findOwnRefDateMismatches). */
-  ownRefCandidates?: ReadonlyMap<string, number[]>;
-  loggedIds?: ReadonlyMap<string, number>;
+
   seedWarnings: string[];
   gainsRows: readonly CapitalGainsRow[] | null;
   investment_account: number;
@@ -431,7 +429,6 @@ function groupUnbookedTradesByReference(
 /**
  * USD-pool trades the projection will route away before booking (readiness,
  * FC5/FC9): same-reference rows with differing content (`reference_conflict`),
- * own references booked on another date (`reference_journal_date_mismatch`)
  * and pool sells without exactly one timestamp-matched gains row. Conflicts
  * are judged over ALL unbooked rows. Identical same-reference copies collapse
  * to their first row. The pool projection runs over the rest; a held command
@@ -440,7 +437,6 @@ function groupUnbookedTradesByReference(
 export function poolCommandReadiness(
   trades: readonly InvestmentTrade[],
   existingRefs: ReadonlySet<string>,
-  ownRefCandidates: ReadonlyMap<string, number[]>,
   gainsMap: ReadonlyMap<string, CapitalGainsRow>,
   useLedger = false,
 ): { pool: InvestmentTrade[]; held: Map<string, FxReviewCode> } {
@@ -451,20 +447,11 @@ export function poolCommandReadiness(
     const pooled = group.find(t => t.pool !== undefined && isStrictDate(t.date));
     if (!pooled) continue;
     if (conflictedRefs.has(reference)) held.set(reference, "reference_conflict");
-    else if (ownRefCandidates.has(reference)) held.set(reference, "reference_journal_date_mismatch");
     else if (!useLedger && pooled.pool!.kind === "sell_in" && !gainsMap.has(reference)) held.set(reference, "pool_sell_gains_unmatched");
     else if (!useLedger && pooled.pool!.kind === "sell_in" && moneyToSafeCents(gainsMap.get(reference)!.cost_basis_eur) === null) held.set(reference, "trade_amount_conflict");
     kept.push(pooled);
   }
   return { pool: kept, held };
-}
-
-function dateMismatchReason(params: TradesProjectionParams, ref: string) {
-  const id = params.loggedIds?.get(ref);
-  return id === undefined ? fxReason("reference_journal_date_mismatch") : {
-    code: "reference_journal_date_mismatch" as const,
-    message: `A bare reference appears on another date. ${eventJournalGuidance(id)}`,
-  };
 }
 
 /** A planned row with its place in the pool's order. */
@@ -489,13 +476,6 @@ function conversionPlannedRows(
     if (conversion.recorded) { duplicates.push({ reference: conversion.reference, ticker: "", date: conversion.date }); continue; }
     const base = { reference: conversion.reference, ticker: "", type: "Conversion", date: conversion.date };
     const push = (row: PlannedTradeRow) => rows.push({ order: eventOrder(conversion.reference, conversion.ts, conversion.usd_cents), row });
-    const ownIds = params.ownRefCandidates?.get(conversion.reference);
-    if (ownIds) {
-      const reason = dateMismatchReason(params, conversion.reference);
-      warnings.push(`${fxReviewWarning(conversion.reference, reason)} Candidate journal id(s): ${ownIds.join(", ")}.`);
-      push({ kind: "result", row: { ...base, eur_amount: 0, status: "skipped", skip_reason: reason.message, candidate_journal_ids: ownIds } });
-      continue;
-    }
     const valuation = conversion.valuation;
     if (!valuation || conversion.review_reason !== null || conversion.legs === null || !params.poolKey || params.fxAccount === undefined) {
       const reason = conversion.review_reason ?? fxReason("usd_pool_unavailable");
@@ -612,16 +592,6 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       planned.push({ kind: "result", row: {
         reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
         eur_amount: 0, status: "skipped", skip_reason: FX_REVIEW_MESSAGES.reference_conflict,
-      } });
-      continue;
-    }
-    const ownRefIds = params.ownRefCandidates?.get(trade.reference);
-    if (ownRefIds) {
-      const reason = dateMismatchReason(params, trade.reference);
-      warnings.push(`${fxReviewWarning(trade.reference, reason)} Candidate journal id(s): ${ownRefIds.join(", ")}.`);
-      planned.push({ kind: "result", row: {
-        reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
-        eur_amount: 0, status: "skipped", skip_reason: reason.message, candidate_journal_ids: ownRefIds,
       } });
       continue;
     }

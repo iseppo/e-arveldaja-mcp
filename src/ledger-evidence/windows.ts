@@ -152,13 +152,9 @@ export const EVIDENCE_POLICIES = {
   },
 
   // --- Lightyear ---
-  lightyear_legacy_distribution: {
-    value: 1, unit: "calendar_days",
-    question: "Around a Lightyear distribution's date, where may a hand-booked non-LY: journal of its net amount already book it?",
-  },
   lightyear_settlement: {
     value: 7, unit: "calendar_days",
-    question: "How many days after a Lightyear movement can it still settle, so that a reading may not show it yet and an entry made by hand may be dated then?",
+    question: "How many days after a Lightyear movement can it still settle, so that a reading may not show it yet?",
   },
 } satisfies Record<string, EvidencePolicy>;
 
@@ -192,5 +188,4 @@ export const READING_MARKER_WINDOW_DAYS = EVIDENCE_POLICIES.reading_indeterminat
 export const READING_MARKER_GROSS_TOLERANCE = EVIDENCE_POLICIES.reading_indeterminate_marker_gross.value;
 export const RECEIPT_SAME_GROSS_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_same_gross.value;
 export const RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_attachment_priority.value;
-export const LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_legacy_distribution.value;
 export const LIGHTYEAR_SETTLEMENT_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_settlement.value;

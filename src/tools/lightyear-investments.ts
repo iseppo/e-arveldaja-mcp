@@ -45,9 +45,7 @@ import {
 import type { ApiContext } from "./crud-tools.js";
 import type { Account, Journal } from "../types/api.js";
 import {
-  findDistributionOwnRefMismatches,
   findExistingJournalsByRef,
-  indexJournalsByDay,
   matchJournalsByRef,
   resolveExistingRefs,
   checkExistingReferences,
@@ -2864,7 +2862,7 @@ export function registerLightyearTools(
         if (outcomes.issue) throw new OwnerStop("lightyear_own_entries", outcomes.issue);
         const elsewhere = new Map(distributions.flatMap(d => { const outcome = outcomes.of(d.reference); return !existing.has(d.reference) && outcome.state === "booked" && outcome.by !== "pool" ? [[d, outcome.id] as const] : []; }));
         return {
-          outcomes, answers, read: books.read(),
+          outcomes, answers,
           warnings: [...(elsewhere.size ? [`${elsewhere.size} income row(s) are left out: entry ${[...new Set(elsewhere.values())].join(", ")} books them.`] : []), ...outcomes.notes, ...stillOpen(run, outcomes, new Set(distributions.flatMap(d => [d.reference, d.fx_provenance?.source === "statement_conversion" ? d.fx_provenance.conversion_reference : ""])))],
           distributions: distributions.filter(d => !elsewhere.has(d)).map(d => {
             const issue = outcomes.of(d.reference);
@@ -2937,10 +2935,8 @@ export function registerLightyearTools(
         existing.issues = await checkExistingReferences(api, journals, existing,
           [...distinct.values()].map(d => ({ reference: d.reference, date: d.date, cash: null })), { broker_account, broker_dimension_id });
         const conflictedRefs = findConflictedDistributionReferences(distributions);
-        const ownRefCandidates = findDistributionOwnRefMismatches(indexJournalsByDay(journals), distributions, existing, conflictedRefs);
         const routed = routeDistributionReviews({
-          rows: distributions, existing, conflictedRefs, ownRefCandidates,
-          legacyCandidates: new Map(), incompleteRows: new Set(), warnings: outWarnings,
+          rows: distributions, existing, conflictedRefs, warnings: outWarnings,
         });
         const rows = routed.distributions;
         const booked = rows.filter(routed.alreadyBooked);

@@ -18,8 +18,7 @@ import type { CamtSkippedRow, ParsedCamtEntry } from "../camt/types.js";
 import { businessDaysApart } from "../date-utils.js";
 import { matchesPurchaseAmountDate } from "../documents/duplicate-evidence.js";
 import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/windows.js";
-import { isNear } from "../lightyear/row-outcomes.js";
-import { findOwnRefDateMismatches, indexJournalsByDay } from "../lightyear/journal-matching.js";
+import { completeThroughOf } from "../lightyear/settlement.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import { findAttachedInvoice, newAttachmentCheckBudget } from "../receipts/already-booked.js";
 import { receiptAttachmentDigestStore, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
@@ -220,20 +219,10 @@ describe("S8 module-level boundary probes", () => {
   });
 
   // --- Lightyear (fixture as in journal-matching.test.ts) ---
-  it("lightyear_legacy_distribution: an own reference on a journal ±1 day away is found", async () => {
-    const found = (gap: number) => () => [...findOwnRefDateMismatches(
-      indexJournalsByDay([{ id: 504, document_number: "OR-ABC123", effective_date: "2026-11-13", is_deleted: false, registered: true, postings: [] } as Journal]),
-      [{ reference: "OR-ABC123", date: addDays("2026-11-13", -gap) }], row => row.reference, () => true, new Set<number>(),
-    ).entries()];
-    expect(found(1)()).toEqual([["OR-ABC123", [504]]]);
-    expect(found(2)()).toEqual([]);
-    both(await reached("lightyear_legacy_distribution", [at("widen", "journal 2 days off", found(2)), at("narrow", "journal 1 day off", found(1))]));
-  });
-
-  it("lightyear_settlement: an entry made by hand up to 7 days after a movement may book it", async () => {
-    const near = (gap: number) => () => isNear({ date: "2026-11-13" }, { date: addDays("2026-11-13", gap) });
-    expect([-2, -1, 0, 7, 8].map(gap => near(gap)())).toEqual([false, true, true, true, false]);
-    both(await reached("lightyear_settlement", [at("widen", "entry 8 days later", near(8)), at("narrow", "entry 7 days later", near(7))]));
+  it("lightyear_settlement: a reading is complete up to the eighth day before it", async () => {
+    const complete = (gap: number) => () => completeThroughOf(addDays("2026-11-13", gap)) >= "2026-11-13";
+    expect([7, 8].map(gap => complete(gap)())).toEqual([false, true]);
+    both(await reached("lightyear_settlement", [at("widen", "read 8 days later", complete(8)), at("narrow", "read 7 days later", complete(7))]));
   });
 
   // --- Tools on the scenario fake ledger ---

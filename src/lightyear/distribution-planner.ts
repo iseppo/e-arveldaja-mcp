@@ -22,10 +22,7 @@ import {
 } from "./distribution-projection.js";
 import { BookingGuard } from "../booking-guard.js";
 import {
-  findDistributionOwnRefMismatches,
   checkExistingReferences,
-  findLegacyDistributionCandidates,
-  indexJournalsByDay,
   resolveExistingRefs,
 } from "./journal-matching.js";
 
@@ -114,7 +111,7 @@ export interface LightyearDistributionsPlanInput {
   rows: AccountStatementRow[];
   distributions: LightyearDistribution[];
   warnings: string[];
-  /** The chart, for the legacy-booking check. */
+  /** The chart, for accounts with one dimension. */
   chart: Account[];
   /** Leaves out income that is booked in another way, and holds what an entry made by hand may book (books.ts). */
   withoutBooked?: (distributions: LightyearDistribution[], journals: readonly Journal[]) => Promise<{ distributions: LightyearDistribution[]; warnings: string[]; outcomes?: RowOutcomes; answers?: OwnEntryAnswer[]; read?: readonly Journal[] }>;
@@ -124,7 +121,7 @@ export interface LightyearDistributionsPlanInput {
   };
 }
 
-/** The distributions projection of one run: existing-journal checks, USD-pool routing, legacy candidates, journals. */
+/** The distributions projection of one run: existing-journal checks, USD-pool routing, journals. */
 export async function planLightyearDistributions(input: LightyearDistributionsPlanInput): Promise<{ projection: DistributionsProjection; guard: BookingGuard }> {
   const { api, rows, accounts } = input;
   const guard = await BookingGuard.load(api);
@@ -158,16 +155,9 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   }));
   const distributions = own.map(d => routedByIndex.get(d.row_index) ?? d);
   const conflictedRefs = findConflictedDistributionReferences(distributions);
-  const dayIndex = indexJournalsByDay(guard.journals);
-  const ownRefCandidates = findDistributionOwnRefMismatches(dayIndex, distributions, existing, conflictedRefs);
-  // The owner has said what these entries book.
-  const unexplained = checked?.outcomes && checked.read ? indexJournalsByDay(checked.read.filter(journal => !checked.outcomes!.answered.has(journal.id!))) : dayIndex;
-  const legacy = await findLegacyDistributionCandidates(
-    api, unexplained, distributions, existing, conflictedRefs, ownRefCandidates, input.chart, accounts.broker_account, accounts.broker_dimension_id,
-  );
   const projection = computeDistributionsProjection({
     distributions, existing, conflictedRefs,
-    legacyCandidates: legacy.candidates, ownRefCandidates, legacyCheckIncomplete: legacy.incomplete, seedWarnings: [...input.warnings, ...warnings],
+    seedWarnings: [...input.warnings, ...warnings],
     ...accounts, poolEvents: pool.poolEvents,
   });
   if (checked?.outcomes?.questions.length) projection.ownEntries = checked.outcomes.questions;

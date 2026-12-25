@@ -1,4 +1,3 @@
-import { LIGHTYEAR_SETTLEMENT_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import type { ValidateUsdPoolParams } from "./usd-pool.js";
 import type { MonthlySummary } from "./monthly-buys.js";
 import { CostBasisLedger, CostBasisError, type CostBasisInput, type CostMethod } from "./cost-basis.js";
@@ -19,8 +18,8 @@ import {
 import { extractTrades, tradeCashEur, tradeReservedConversionRefs, fxReviewWarning, type InvestmentTrade } from "./trade-extraction.js";
 import { BookingGuard } from "../booking-guard.js";
 import { extractPoolConversions, valuePoolTrades, type PoolConversion } from "./trade-valuation.js";
-import { checkExistingReferences, findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
-import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "./fx.js";
+import { checkExistingReferences, resolveExistingRefs } from "./journal-matching.js";
+import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency, type FxReviewReason } from "./fx.js";
 import { statementPool, toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { statementDay } from "./conversion-reservations.js";
@@ -134,23 +133,14 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     gainsWarnings.push("Earlier Lightyear orders do not show the micro cost method. Reconcile their purchase fees and carrying values before approving these entries. Earlier journals are not adjusted automatically.");
   }
   const gainsMap = micro || gainsRows === null ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(trades.filter(t => t.type === "Sell"), gainsRows, gainsWarnings, existingRefs);
-  const journalsByDay = indexJournalsByDay(guard.journals);
-  const ownRefCandidates = findOwnRefDateMismatches(
-    journalsByDay, trades, t => t.reference, t => !existingRefs.has(t.reference), existing.journalIds, LIGHTYEAR_SETTLEMENT_WINDOW_DAYS,
-  );
   const conversions = statementConversions.filter(c => !existingRefs.has(c.reference));
-  const conversionDateMismatches = findOwnRefDateMismatches(
-    journalsByDay, conversions, c => c.reference, () => true, existing.journalIds, LIGHTYEAR_SETTLEMENT_WINDOW_DAYS,
-  );
-  for (const [reference, ids] of conversionDateMismatches) ownRefCandidates.set(reference, ids);
-  const heldConversions = new Map<string, FxReviewCode>([...conversionDateMismatches.keys()].map(reference => [reference, "reference_journal_date_mismatch"]));
   // FX warnings matter only for rows this run can still book: drop the
   // ones for skipped tickers and already-booked references, and count them.
   const suppressedWarnings = { already_booked: 0, skipped_ticker: 0 };
   // Value the USD-pool trades still to book (ECB rates frozen at the dry run, pool projection).
   // Pool valuation needs settlement amounts only. For a ledger-backed sale
   // the entire plan fails if its investment carrying amount cannot be proved.
-  const readiness = poolCommandReadiness(trades, existingRefs, ownRefCandidates, gainsMap, ledger !== undefined);
+  const readiness = poolCommandReadiness(trades, existingRefs, gainsMap, ledger !== undefined);
   const poolTrades = readiness.pool;
   // A held USD sale must never fund a later purchase in the simulated pool.
   if (micro) for (const trade of poolTrades) {
@@ -185,7 +175,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const value = (more: { trades: InvestmentTrade[]; conversions: PoolConversion[]; leftOut: ReadonlyMap<string, FxReviewReason> }) => valuePoolTrades({
     verifyMixedHistory: input.verifyMixedHistory,
     api, store: input.store, key: input.poolKey, rows: readRows, pool: [...poolTrades, ...more.trades], fxOutcomes, held: readiness.held,
-    period: input.reading?.period ?? input.period, covered: input.reading !== undefined, conversions: [...conversions, ...more.conversions], heldConversions, leftOut: new Map([...leftOut, ...more.leftOut]),
+    period: input.reading?.period ?? input.period, covered: input.reading !== undefined, conversions: [...conversions, ...more.conversions], leftOut: new Map([...leftOut, ...more.leftOut]),
   });
   const own = () => coveredMovements({ reading: readRows, outcomes, records: input.store.read() ?? [], from, through, fxOutcomes });
   let covered = outcomes.answers.length ? own() : undefined;
@@ -224,19 +214,16 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   for (const trade of poolTrades) {
     // A held conflict / date-mismatch row gets its warning from the projection itself.
     const heldCode = readiness.held.get(trade.reference);
-    if (trade.fx_review_reason !== null && heldCode !== "reference_conflict" && heldCode !== "reference_journal_date_mismatch") relevantFxWarnings.push({ reference: trade.reference, ticker: trade.ticker, text: fxReviewWarning(trade.reference, trade.fx_review_reason) });
+    if (trade.fx_review_reason !== null && heldCode !== "reference_conflict") relevantFxWarnings.push({ reference: trade.reference, ticker: trade.ticker, text: fxReviewWarning(trade.reference, trade.fx_review_reason) });
   }
-  // Prefixed duplicates bypass valuation, and bare-reference date conflicts
-  // override its warning. Keep the original journal visible in either case.
-  const loggedIds = new Map<string, number>();
+  // Duplicates bypass valuation: keep the original journal visible.
   const key = input.poolKey;
-  if (ownRefCandidates.size || existingRefs.size) {
+  if (existingRefs.size) {
     const journals = new Map(guard.journals.map(j => [j.id, j]));
     const records = input.store.read();
     if (records === null) gainsWarnings.push(USD_POOL_REVIEW_MESSAGES.usd_pool_unavailable);
     for (const event of statementReferences(records ?? []).values()) {
       if (event.journal_id === null) continue;
-      if (ownRefCandidates.has(event.ref)) loggedIds.set(event.ref, event.journal_id);
       if (!existingRefs.has(event.ref)) continue;
       const current = journals.get(event.journal_id);
       if (!key || poolKeyId(key) !== poolKeyId(event.pool_key) || !current || conflictsWithLoggedEvent(event, current, "list")) {
@@ -254,7 +241,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   if (unbookable.length) gainsWarnings.push(`${unbookable.length} movement(s) that these tools cannot book: ${unbookable.slice(0, 10).map(row => `${wrapUntrustedOcr(row.reference)} (${row.type}, ${row.date.slice(0, 10)})`).join(", ")}. Check them with the owner and book them by hand (create_journal, document_number LY: followed by the reference).`);
   const coveredRows = covered && input.poolKey ? covered.rows(input.poolKey) : [];
   const projection = computeTradesProjection({
-    trades, gainsMap, existingRefs, ownRefCandidates, loggedIds, reporting_method: input.reporting_method, gains_method: input.gains_method, ledger,
+    trades, gainsMap, existingRefs, reporting_method: input.reporting_method, gains_method: input.gains_method, ledger,
     seedWarnings: [...relevantFxWarnings.map(warning => warning.text), ...gainsWarnings],
     gainsRows,
     ...input.accounts, poolKey: input.poolKey, conversions, ...(coveredRows.length ? { covered: coveredRows } : {}),

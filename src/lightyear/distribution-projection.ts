@@ -48,11 +48,6 @@ interface DistributionsProjectionParams {
   /** References whose rows differ in content (findConflictedDistributionReferences). */
   conflictedRefs: ReadonlySet<string>;
   /** row_index → journal ids that may be a legacy booking of the row. */
-  legacyCandidates?: ReadonlyMap<number, number[]>;
-  /** row_index → own-reference journals dated next to (not on) the row's date. */
-  ownRefCandidates?: ReadonlyMap<number, number[]>;
-  /** row_index of rows whose legacy-booking check hit the request budget. */
-  legacyCheckIncomplete?: ReadonlySet<number>;
   seedWarnings: string[];
   broker_account: number;
   broker_dimension_id?: number;
@@ -139,26 +134,18 @@ export function findConflictedDistributionReferences(rows: readonly LightyearDis
  * reference's journals as candidates.
  * A row of a non-conflicted, already-booked reference is a duplicate whether
  * or not it is auto-bookable today (its FX review warning is dropped).
- * Any other row goes to review, in this order, when a bare-reference journal
- * sits a day off it (`reference_journal_date_mismatch`, keeping an earlier
- * review reason in its message), when a legacy journal may book it
- * (`possible_existing_journal`), or when its legacy check did not finish
- * (`legacy_check_incomplete`, bookable rows only).
  */
 export function routeDistributionReviews(params: {
   rows: readonly LightyearDistribution[];
   existing: ExistingRefMatches;
   conflictedRefs: ReadonlySet<string>;
-  ownRefCandidates: ReadonlyMap<number, number[]>;
-  legacyCandidates: ReadonlyMap<number, number[]>;
-  incompleteRows: ReadonlySet<number>;
   warnings: string[];
 }): {
   distributions: LightyearDistribution[];
   alreadyBooked: (d: LightyearDistribution) => boolean;
   reviewCandidates: Map<number, number[]>;
 } {
-  const { existing, conflictedRefs, ownRefCandidates, legacyCandidates, incompleteRows, warnings } = params;
+  const { existing, conflictedRefs, warnings } = params;
   const clearedConflictRefs = new Set<string>();
   const conflictCandidates = new Map<number, number[]>();
   for (const reference of conflictedRefs) {
@@ -172,8 +159,7 @@ export function routeDistributionReviews(params: {
     const journalsByDate = existing.journalCountByRefDate.get(reference) ?? new Map<string, number>();
     const cleared = !existing.issues?.has(reference) && journalsByDate.size > 0 &&
       [...contentsByDate].every(([date, contents]) => journalsByDate.get(date) === contents.size) &&
-      [...journalsByDate.keys()].every(date => contentsByDate.has(date)) &&
-      refRows.every(d => !ownRefCandidates.has(d.row_index));
+      [...journalsByDate.keys()].every(date => contentsByDate.has(date));
     if (cleared) {
       clearedConflictRefs.add(reference);
       continue;
@@ -193,20 +179,13 @@ export function routeDistributionReviews(params: {
       return { ...d, fx_review_reason: fxReason("reference_journal_conflict", issue) };
     }
     if (existing.refs.has(d.reference)) return d;
-    if (ownRefCandidates.has(d.row_index)) {
-      const mismatch = fxReason("reference_journal_date_mismatch");
-      const earlier = d.fx_review_reason;
-      return { ...d, fx_review_reason: earlier ? { ...mismatch, message: `${mismatch.message} Also: ${earlier.message}` } : mismatch };
-    }
-    if (legacyCandidates.has(d.row_index)) return { ...d, fx_review_reason: fxReason("possible_existing_journal") };
-    if (incompleteRows.has(d.row_index) && isBookableDistribution(d)) return { ...d, fx_review_reason: fxReason("legacy_check_incomplete") };
     return d;
   });
-  const reviewCandidates = mergeCandidateMaps(legacyCandidates, ownRefCandidates, conflictCandidates);
+  const reviewCandidates = conflictCandidates;
   for (const d of distributions) {
     const reason = d.fx_review_reason;
     const ids = reviewCandidates.get(d.row_index);
-    if (ids && reason && (reason.code === "possible_existing_journal" || reason.code === "reference_journal_date_mismatch" || reason.code === "reference_journal_conflict")) {
+    if (ids && reason && reason.code === "reference_journal_conflict") {
       warnings.push(`${distributionWarning(d.reference, reason)} Candidate journal id(s): ${ids.join(", ")}.`);
     } else if (reason?.code === "legacy_check_incomplete") {
       warnings.push(distributionWarning(d.reference, reason));
@@ -216,21 +195,12 @@ export function routeDistributionReviews(params: {
   return { distributions, alreadyBooked, reviewCandidates };
 }
 
-/** Union of candidate-id maps keyed by row_index (ids ascending). */
-function mergeCandidateMaps(...maps: ReadonlyArray<ReadonlyMap<number, number[]>>): Map<number, number[]> {
-  const merged = new Map<number, number[]>();
-  for (const map of maps) {
-    for (const [row, ids] of map) merged.set(row, [...new Set([...(merged.get(row) ?? []), ...ids])].sort((a, b) => a - b));
-  }
-  return merged;
-}
-
 export function distributionManualResult(
   distribution: LightyearDistribution,
   reviewCandidates?: ReadonlyMap<number, number[]>,
 ): Record<string, unknown> {
   const code = distribution.fx_review_reason?.code;
-  const candidates = code === "possible_existing_journal" || code === "reference_journal_date_mismatch" || code === "reference_conflict" ||
+  const candidates = code === "reference_conflict" ||
       code === "reference_journal_conflict"
     ? reviewCandidates?.get(distribution.row_index)
     : distribution.candidate_journal_ids;
@@ -274,9 +244,6 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
     rows: params.distributions,
     existing: params.existing,
     conflictedRefs: params.conflictedRefs,
-    ownRefCandidates: params.ownRefCandidates ?? new Map(),
-    legacyCandidates: params.legacyCandidates ?? new Map(),
-    incompleteRows: params.legacyCheckIncomplete ?? new Set(),
     warnings,
   });
   const bookable = distributions.filter(isBookableDistribution);
