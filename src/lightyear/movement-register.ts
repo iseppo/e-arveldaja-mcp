@@ -101,9 +101,9 @@ export function recordMovements(scope: Scope, reading: readonly AccountStatement
   }
   const saved = new Map((movementRegister.read() ?? []).filter(record => isOf(record, scope)).map(record => [record.month, record]));
   movementRegister.upsert([...months].map(([month, rows]) => {
-    const before = saved.get(month), outside = Object.entries(before?.rows ?? {}).filter(([, value]) => value.slice(0, 10) < span.from || value.slice(0, 10) > span.to);
+    const before = saved.get(month);
     return { lightyear_account: scope.lightyear_account, broker_account: scope.broker_account, broker_dimension_id: scope.broker_dimension_id ?? null, month,
-      through: before && before.through > end ? before.through : end, rows: { ...Object.fromEntries(outside), ...rows } };
+      through: before && before.through > end ? before.through : end, rows: { ...before?.rows, ...rows } };
   }));
 }
 

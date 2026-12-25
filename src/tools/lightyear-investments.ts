@@ -1748,6 +1748,8 @@ export function registerLightyearTools(
       ownEntryAnswers.reset();
       const needed = await readingStart({ ...scope, lightyear_account: own }, since, async () => ({ journals: await api.journals.listAll(), history: savedHistory(), records: usdPoolStore.read() ?? [], answers: ownEntryAnswers.read() ?? [] }));
       if (span.from > needed.from) return { error: planErrorResult("lightyear_reading_start", [startsTooLate(span.from, needed, !source.activity), ...deleted.notes, ...deleted.holds].join(" ")) };
+      const present = new Set(reading.map(row => row.reference)), lost = needed.open.filter(({ key, date }) => !present.has(key) && date <= span.to);
+      if (lost.length) deleted.notes.push(`${lost.length} movement(s) of an earlier reading are not booked, and this reading does not show them: ${lost.slice(0, 20).map(({ key, date }) => `${wrapUntrustedOcr(key)} (${date})`).join("; ")}. Show the owner. A new start line after them closes them.`);
     }
     return run;
   };

@@ -85,7 +85,7 @@ export async function releaseDeleted(account: string | undefined, since: string,
     if (again.length) {
       const id = again[0]!.id!, detail = again.length > 1 ? undefined : await get(id).catch(() => undefined), title = titleOf(entry);
       // The title of a sale names the cost method.
-      const method = entry.row?.gains_method;
+      const method = entry.row?.gains_method ?? entry.events[0]?.gains_method;
       if (detail && (method === undefined || String(detail.title ?? "").includes(AVERAGE_COST_TITLE) === (method === "weighted_average")) && checkJournalDetail(detail, { journal_id: id, document_number: numberOf(entry), effective_date: entry.date, ...(title === undefined ? {} : { title }), postings: postingsOf(entry), broker: null, registration: "either" }) === "ok") {
         if (await change(({ row, events }) => {
           if (events.length) pool.upsert(events.map(event => ({ ...event, journal_id: id })));
