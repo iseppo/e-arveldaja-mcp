@@ -59,7 +59,7 @@ export interface LightyearTradesPlanInput {
   };
 }
 
-/** Rows that this source may not book, in order of date: those the other source booked as duplicates, the rest with the way out. */
+/** Movements that something else books already, or that wait for an answer, in order of date. */
 function listedRows(rows: ReadonlyArray<InvestmentTrade | PoolConversion>, outcomes: RowOutcomes): TradeResultRow[] {
   const other = (id: number | null, by: string) => by === "owner" ? `Entry ${id}, made by hand, books it (the owner's answer).` : `Journal ${id} books it.`;
   return rows.flatMap((row): TradeResultRow[] => {

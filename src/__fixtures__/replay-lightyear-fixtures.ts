@@ -160,15 +160,6 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       { ...TRADE_ACCOUNTS, file_path: registerFile, broker_dimension_id: 77 }, { pool: [], fetch: rateFetch("1.2") },
       { monthly_register: true, reporting_method: "efs_fair_value", skip_tickers: "BRICEKSP,TSLA" }, withBrokerDimension));
 
-    // A whole history from the first deposit, but Lightyear shows more USD than it leads to.
-    const wholeFile = statementFile(folder, "2026-10-01_2026-10-31", [
-      row("01/10/2026 09:00:00", "DT-FIRST", "", "", "Deposit", "", "EUR", "", "100", "", "", "100", ""),
-      row("30/10/2026 10:00:00", "CN-TESTIN1", "", "", "Conversion", "0", "EUR", "0", "-50.50", "1.188119", "0", "-50.50", "0"),
-      row("30/10/2026 10:00:00", "CN-TESTIN1", "", "", "Conversion", "0", "USD", "0", "60", "0.841667", "0", "60", "0"),
-    ]);
-    trades("the balance that Lightyear shows differs from the reading", await dryRun("book_lightyear_trades",
-      { ...TRADE_ACCOUNTS, file_path: wholeFile }, { pool: [] }, { usd_balance: { usd: 75, as_of: "2026-10-31" } }));
-
     // A pool-funded USD buy (realised FX on the pool part) beside booked distributions.
     const distributionRows = [
       row("01/10/2026 10:00:00", "IN-TESTFUND01", "ICSUSSDP", "IE00B44QSF52", "Distribution", "0", "USD", "0", "8.06", "0", "0.31", "7.75", "0"),
@@ -192,10 +183,10 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       { ...TRADE_ACCOUNTS, file_path: fundedFile }, { pool: workedPool, journals: workedJournals }));
     trades("USD rows waiting for the pool opening", await dryRun("book_lightyear_trades",
       { ...TRADE_ACCOUNTS, file_path: fundedFile, broker_dimension_id: 77 }, { pool: [], journals: workedJournals }, {}, withBrokerDimension));
-    // The purchase was booked by hand, so the pool holds USD that the statement no longer shows, and a later conversion waits.
-    const handBooked: Journal = { id: 503, document_number: "LY:OR-TESTBUY001", effective_date: "2026-10-19", registered: true, is_deleted: false,
+    // The owner answers that the purchase was booked by hand, and a later conversion follows.
+    const handBooked: Journal = { id: 503, document_number: "KD-503", effective_date: "2026-10-19", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1550, type: "D", amount: 356.35 }, { accounts_id: 1120, type: "C", amount: 356.35 }] };
-    trades("a new pool opening after a hand-booked purchase", await dryRun("book_lightyear_trades",
+    trades("a purchase booked by hand, with the owner's answer", await dryRun("book_lightyear_trades",
       { ...TRADE_ACCOUNTS, file_path: statementFile(folder, "2026-09-01_2026-10-30", [...fundedRows,
         row("20/10/2026 10:00:00", "CN-TESTLATER1", "", "", "Conversion", "0", "EUR", "0", "-89.19", "1.121201", "0", "-89.19", "0"),
         row("20/10/2026 10:00:00", "CN-TESTLATER1", "", "", "Conversion", "0", "USD", "0", "100.00", "0.8919", "0", "100.00", "0")]) },
@@ -322,11 +313,12 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
           complete_statement_confirmed: true, lots: [{ isin: EUR_ASSET.isin, reference: "OR-OPEN", acquired_on: "2026-02-02", quantity: "1", carrying_cents: 9000 }] },
       }));
       freshRules();
-      const crossSource = setupPoolTool<unknown>("book_lightyear_trades", mcpDefaults, {});
-      await crossSource.book({ mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1)]) });
-      const csvTwin = statementFile(folder, "2026-03-01_2026-03-19", [
+      const byOwner: Journal = { id: 82, document_number: "KD-9", effective_date: "2026-03-10", registered: true, is_deleted: false,
+        postings: [{ accounts_id: 1120, type: "C", amount: 101 }, { accounts_id: 1550, type: "D", amount: 101 }] };
+      const answered = setupPoolTool<unknown>("book_lightyear_trades", mcpDefaults, { journals: [byOwner] });
+      const ownFile = statementFile(folder, "2026-03-01_2026-03-19", [
         row("10/03/2026 10:00:00", "OR-CSVSAME", "SAP", EUR_ASSET.isin, "Buy", "1", "EUR", "100", "101", "0", "1", "100", "0")]);
-      // A recorded per-trade frequency, and an MCP order on a day that the CSV booked (listed).
+      // A recorded per-trade frequency, and an MCP order near another entry (listed).
       const nearMatch: Journal = { id: 81, document_number: "LY:OR-NEAR", effective_date: "2026-03-10", title: "Lightyear Buy: 2.000000 SAP",
         registered: true, is_deleted: false, postings: [{ accounts_id: 1120, type: "C", amount: 99.99 }, { accounts_id: 1550, type: "D", amount: 99.99 }] };
       trades("MCP order near a journal, frequency recorded", await dryRun("book_lightyear_trades", mcpDefaults, { journals: [nearMatch] }, {
@@ -335,10 +327,10 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
         saveLightyearBookingFrequency({ lightyear_account: "TESTACCT1", frequency: "per_trade", effective_from: "2026-03-01" });
         return env;
       }));
-      trades("register: a CSV trade booked from MCP activity", decodeAnswer((await crossSource.run({
-        file_path: csvTwin, monthly_register: true, reporting_method: "efs_fair_value", dry_run: true })).result));
+      trades("register: a purchase booked by hand", decodeAnswer((await answered.run({
+        file_path: ownFile, own_entries: [{ journal_id: 82, books: ["OR-CSVSAME"] }], monthly_register: true, reporting_method: "efs_fair_value", dry_run: true })).result));
       // A CSV sale valued from Lightyear's capital-gains file in a month that has a monthly journal: held with its valuation
-      // (src/lightyear/cross-source.ts holdTradeCommands).
+      // (src/lightyear/books.ts holdTradeCommands).
       freshRules();
       const monthFile = statementFile(folder, "2026-02-01_2026-02-28", [
         row("10/02/2026 10:00:00", "OR-CSVMONTH", "SAP", EUR_ASSET.isin, "Buy", "1", "EUR", "100", "101", "0", "1", "100", "0")]);

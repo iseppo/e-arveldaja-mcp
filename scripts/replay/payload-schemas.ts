@@ -1303,36 +1303,6 @@ const LightyearOwnEntryQuestionSchema = z.strictObject({
   ask: z.string(),
 });
 
-const UsdPoolOpeningDecisionSchema = z.strictObject({
-  code: z.literal("usd_pool_checkpoint_missing"),
-  title: z.literal("USD pool starting balance (one-time setup)"),
-  rows_waiting: z.number(),
-  earliest_waiting_date: z.string(),
-  as_of: z.string(),
-  statement_usd: z.number().nullable(),
-  recorded_usd: z.number().optional(),
-  recorded_eur: z.number().optional(),
-  lightyear_usd: z.number().optional(),
-  in_doubt: z.array(z.string()).optional(),
-  meaning: z.string(),
-  next_action: z.union([
-    z.strictObject({
-      tool: z.literal("book_lightyear_fx_revaluation"),
-      args: z.strictObject({
-        mode: z.literal("opening"),
-        as_of: z.string(),
-        broker_account: z.number(),
-        broker_dimension_id: z.number().optional(),
-        dry_run: z.literal(true),
-      }),
-    }),
-    z.strictObject({
-      tool: z.literal("book_lightyear_trades"),
-      args: z.strictObject({ usd_balance: z.strictObject({ as_of: z.string() }) }),
-    }),
-  ]),
-});
-
 const LightyearTradesPayloadSchema = z.strictObject({
   blocked_journal_ids: z.array(z.number()).optional(),
   blocked_journals: z.array(z.strictObject({
@@ -1478,7 +1448,7 @@ const LightyearTradesPayloadSchema = z.strictObject({
 })]),
   warnings: z.array(z.string()).optional(),
   suppressed_warnings: LightyearSuppressedWarningsSchema.optional(),
-  needs_decision: z.array(z.union([LightyearOwnEntryQuestionSchema, UsdPoolOpeningDecisionSchema])).optional(),
+  needs_decision: z.array(LightyearOwnEntryQuestionSchema).optional(),
   booking_frequency: JsonRecordSchema.optional(),
   mcp_held: z.array(JsonRecordSchema).optional(),
   plan_handle: z.string().optional(),

@@ -136,7 +136,7 @@ describe("P01/P03-P08 rendered business instructions", () => {
   it("asks only for missing Lightyear reports and distinguishes calculated from broker costs", () => {
     const body = render("lightyear-booking", "standard");
     for (const phrase of ["listAccounts", "listActivity", "bookedTime", "mcp_activity", "eligible_for_mixed_draft", "adjustment_id", "No download", "AccountStatement-LY-", "LightyearCapitalGainsStatement-",
-      "only for sales at the broker's cost", "AVERAGE_COST", "earlier_gains_method", "USD opening exception", "weighted_average", "closing_lots", "Do not trim", "superseded"]) {
+      "only for sales at the broker's cost", "AVERAGE_COST", "earlier_gains_method", "Start line.** Its preview compares the books", "weighted_average", "closing_lots", "Do not trim", "superseded"]) {
       expect(body).toContain(phrase);
     }
   });
@@ -145,7 +145,7 @@ describe("P01/P03-P08 rendered business instructions", () => {
     const body = render("lightyear-booking", "standard");
     for (const phrase of ["save_lightyear_booking_frequency", "ask the owner once", "Earlier entries stay", "A partly booked month is finished with its old frequency",
       "one-time opening-holdings reconciliation", "best started at the start of a financial year", "Never offer to rebook months in a closed or locked period",
-      "only if the owner explicitly asks", "One source per day", "mcp_held", "lightyear_mcp_unsupported"]) {
+      "only if the owner explicitly asks", "Start line: confirmed once by the owner", "The source can change at any time", "mcp_held", "own_entries"]) {
       expect(body).toContain(phrase);
     }
   });

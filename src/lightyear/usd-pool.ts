@@ -25,7 +25,7 @@ import {
  * All USD held at Lightyear — as cash or as ICSUSSDP units at 1.00 — sits in
  * the broker account/dimension at its EUR carrying value. The pool's carrying
  * value is tracked ONLY from its own event log (USD quantity and booked EUR
- * deltas) starting at an owner-approved opening checkpoint, never from the
+ * deltas) from the start line that the owner confirmed, never from the
  * ledger balance of the broker account (no plug).
  *
  * One pool per {@link PoolKey}, one serialized async lock per pool

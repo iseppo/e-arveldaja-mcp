@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 118136,
+    "toolsListBytes": 118192,
     "descriptionsBytes": 17132,
-    "inputSchemasBytes": 80356,
+    "inputSchemasBytes": 80412,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9657
@@ -4359,11 +4359,13 @@
                 "limited-vat.json",
                 "lightyear-usd-pool.json",
                 "lightyear-trade-history.json",
-                "lightyear-cost-method-periods.json"
+                "lightyear-cost-method-periods.json",
+                "lightyear-movements.json",
+                "lightyear-own-entries.json"
               ],
               "type": "string"
             },
-            "maxItems": 7,
+            "maxItems": 9,
             "type": "array"
           }
         },

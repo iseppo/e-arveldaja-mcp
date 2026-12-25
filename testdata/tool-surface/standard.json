@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 220476,
-    "descriptionsBytes": 31934,
-    "inputSchemasBytes": 156465,
+    "toolsListBytes": 218467,
+    "descriptionsBytes": 31574,
+    "inputSchemasBytes": 154816,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 16030
+      "bytes": 15058
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 13107,
@@ -5837,7 +5837,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD is kept as one pool at its average EUR cost: each conversion, purchase and sale moves it on its own, trades at the ECB rate. A starting balance that the reading does not prove is set once with book_lightyear_fx_revaluation. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD is kept as one pool at its average EUR cost: each conversion, purchase and sale moves it on its own, trades at the ECB rate. Needs the start line that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6136,7 +6136,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window ending yesterday UTC, without monthly_mixed. Monthly: a monthly_mixed draft with explicit cost_basis and verified account mapping. Pass the same activity on both calls. No CSV or gains file.",
+            "description": "Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window, without monthly_mixed. Monthly: a monthly_mixed draft with explicit cost_basis and verified account mapping. Pass the same activity on both calls. No CSV or gains file.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -6359,11 +6359,6 @@
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
             "type": "string"
           },
-          "rebind_mcp_account_id": {
-            "const": true,
-            "description": "MCP only, owner-approved. Lightyear changed the listAccounts id: replace the id bound to lightyear_account and broker account (else mcp_account_id_mismatch). Start the period after the last MCP booking.",
-            "type": "boolean"
-          },
           "reporting_method": {
             "description": "Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees. For monthly_eur_buys use its nested method only.",
             "enum": [
@@ -6375,28 +6370,6 @@
           "skip_tickers": {
             "description": "Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default.",
             "type": "string"
-          },
-          "source_switch_boundary_confirmed": {
-            "description": "Only after lightyear_source_switch_boundary: the owner compared the Lightyear activity before this period with the bookings, and nothing is missing.",
-            "type": "boolean"
-          },
-          "usd_balance": {
-            "additionalProperties": false,
-            "description": "Only when needs_decision asks for it, to start the USD pool: USD cash plus USD savings that Lightyear shows, without unpaid interest, at the end of the day it names. MCP: from getBalances right after the last page. File: the owner states it for as_of. Passed as given, this server cannot check it.",
-            "properties": {
-              "as_of": {
-                "type": "string"
-              },
-              "usd": {
-                "minimum": 0,
-                "type": "number"
-              }
-            },
-            "required": [
-              "usd",
-              "as_of"
-            ],
-            "type": "object"
           }
         },
         "required": [
@@ -6474,7 +6447,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window ending yesterday). Requires lightyear_account. USD income uses the ECB rate, as with the CSV.",
+            "description": "Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window). Requires lightyear_account. USD income uses the ECB rate, as with the CSV.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -6607,18 +6580,9 @@
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
             "type": "string"
           },
-          "rebind_mcp_account_id": {
-            "const": true,
-            "description": "MCP only, owner-approved. Lightyear changed the listAccounts id: replace the id bound to lightyear_account and broker account (else mcp_account_id_mismatch). Start the period after the last MCP booking.",
-            "type": "boolean"
-          },
           "reward_account": {
             "description": "Account for platform rewards/bonuses (default: auto-detect 'Muud finantstulud', standard 8600). Rewards are broker fee/campaign income, not securities income.",
             "type": "number"
-          },
-          "source_switch_boundary_confirmed": {
-            "description": "Only after lightyear_source_switch_boundary: the owner compared the Lightyear activity before this period with the bookings, and nothing is missing.",
-            "type": "boolean"
           },
           "tax_account": {
             "description": "Withheld tax receivable/expense account (for tax_amount from CSV)",
@@ -6641,7 +6605,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Lightyear USD cash-fund pool at the ECB rate. mode \"opening\" replays the statement to as_of (USD cash + ICSUSSDP units at 1.00, from an empty start) and stores the ECB-valued opening checkpoint after approval; a later opening, dated after every record the pool holds, supersedes the earlier one (the way past a statement row the pool cannot book, or after an upgrade from 0.64). The opening books nothing: its dry run returns the books' USD carrying value (books_carrying_value = registered broker account/dimension balance at as_of minus the EUR cash + BRICEKSP replayed from the statement) and carrying_value_difference (minus target_eur), or carrying_value_unavailable with the reason; show them to the owner before approval. That one-off difference is shown, not booked, and later revaluations measure from target_eur, so any correction is the owner's separate manual journal. mode \"revalue\" (default) revalues the pool's USD at the ECB rate of as_of: the replayed USD must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; zero difference records a journal-free checkpoint. DRY RUN by default; anything unproven is a review, never a plug. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Start line and USD valuation of a Lightyear account. mode \"opening\" stores the start line, once per account and again whenever a later start is needed: the end of a day (as_of) with the USD held then (cash + ICSUSSDP) and its EUR value. The booking tools never book a movement up to it. The dry run lists the movements up to that day that no known entry books (not_booked) and compares the books (books_carrying_value, carrying_value_difference); show both to the owner, who confirms. It books no journal. mode \"revalue\" (default) values the USD at the ECB rate of as_of: the replayed USD must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; without a difference only the valuation is recorded. DRY RUN by default; anything unproven is a review, never a plug. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6661,24 +6625,21 @@
             "description": "Dimension ID for broker account (accounts_dimensions_id)",
             "type": "number"
           },
-          "capital_gains_file": {
-            "description": "opening only: CapitalGainsStatement CSV path, to prove that a USD sale kept in USD has no matching capital-gains row (a re-opening past it).",
-            "type": "string"
-          },
-          "capital_gains_file_ref": {
-            "description": "opening only: opaque capital-gains file reference; exclusive with capital_gains_file.",
-            "type": "string"
+          "carrying_eur": {
+            "description": "opening only: the owner's EUR value of that USD in the books, when the preview suggests another one.",
+            "minimum": 0,
+            "type": "number"
           },
           "dry_run": {
             "description": "Preview without writing (default true)",
             "type": "boolean"
           },
           "expected_usd_holding": {
-            "description": "USD cash + ICSUSSDP value Lightyear shows for as_of. Required for revalue. For opening when the statement does not show it. If it does, both must agree.",
+            "description": "USD cash + ICSUSSDP value Lightyear shows for as_of. Required for revalue. For opening only when the reading does not show it. If it does, both must agree.",
             "type": "number"
           },
           "file_path": {
-            "description": "AccountStatement path/base64 input covering the interval since the last checkpoint (from the account's start for mode=opening). Provide exactly one of file_path, file_ref or mcp_activity.",
+            "description": "AccountStatement path/base64 input covering the time since the last valuation or start line (from the account's start for mode=opening). Provide exactly one of file_path, file_ref or mcp_activity.",
             "type": "string"
           },
           "file_ref": {
@@ -6696,7 +6657,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Instead of the file. revalue: a period from the last checkpoint through as_of or later. opening: read from 2020-01-01. Requires lightyear_account.",
+            "description": "Instead of the file. revalue: a period from the last valuation or start line through as_of or later. opening: read from 2020-01-01. Requires lightyear_account.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -6799,7 +6760,7 @@
             "type": "object"
           },
           "mode": {
-            "description": "\"opening\" sets (or, after every pool record, re-sets) the pool's opening checkpoint; \"revalue\" (default) revalues at the reporting date.",
+            "description": "\"opening\" stores the start line; \"revalue\" (default) values the USD at the reporting date.",
             "enum": [
               "opening",
               "revalue"
@@ -8080,11 +8041,13 @@
                 "limited-vat.json",
                 "lightyear-usd-pool.json",
                 "lightyear-trade-history.json",
-                "lightyear-cost-method-periods.json"
+                "lightyear-cost-method-periods.json",
+                "lightyear-movements.json",
+                "lightyear-own-entries.json"
               ],
               "type": "string"
             },
-            "maxItems": 7,
+            "maxItems": 9,
             "type": "array"
           }
         },

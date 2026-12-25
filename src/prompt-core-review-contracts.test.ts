@@ -336,7 +336,7 @@ describe("money prompt review 2026-11-07", () => {
 
   it("refreshes the Lightyear trade preview after prerequisite bookings before execution", () => {
     const body = render("lightyear-booking", "standard");
-    expect(body).toContain("After storing a pool opening or booking prerequisite distributions, run a fresh `book_lightyear_trades` dry run");
+    expect(body).toContain("After confirming a start line or booking prerequisite distributions, run a fresh `book_lightyear_trades` dry run");
     expect(body).toContain("Never execute the earlier trade handle after those prerequisites change");
     expect(body).toContain("Review the fresh trade plan completely and obtain approval for newly bookable or changed effects");
   });
@@ -371,9 +371,9 @@ describe("astra prompt review 2026-12-06", () => {
     expect(body).toContain("Keep the conclusion qualified until every such question is answered");
   });
 
-  it("never rebooks an already-booked Lightyear row when re-opening the pool", () => {
+  it("never rebooks an already-booked Lightyear row before a later start", () => {
     const body = render("lightyear-booking", "standard");
-    expect(body).toContain("mean the row is already booked, so keep (or correct) that journal and never create another");
+    expect(body).toContain("if there is one, keep (or correct) that journal and never create another");
     expect(body).toContain("Only a movement verified as missing from the books is booked by hand");
   });
 

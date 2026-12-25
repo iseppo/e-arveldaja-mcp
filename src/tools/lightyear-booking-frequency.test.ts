@@ -482,7 +482,7 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     expect(csv.exec.payload.created, JSON.stringify(csv.dry.payload)).toBe(1);
     tool.ledger.get(9001)!.registered = true;
     const second = await tool.book({ mcp_activity: activity([late("2026-03-10T10:00:00Z", "2026-03-12T09:00:00Z"), order("2026-03-15T10:00:00Z", "BUY", 50, 0)],
-      { from: "2026-03-11", read_from: "2026-03-10", through: "2026-03-19" }), reporting_method: "efs_fair_value", source_switch_boundary_confirmed: true,
+      { from: "2026-03-11", read_from: "2026-03-10", through: "2026-03-19" }), reporting_method: "efs_fair_value",
     cost_basis: { ...sign("MAR-11"), method: "fifo", as_of: "2026-03-10", lots: csv.exec.payload.cost_basis!.closing_lots } });
     expect(second.exec.payload.created, JSON.stringify(second.dry.payload)).toBe(1);
     expect((tool.created[1] as { effective_date?: string }).effective_date).toBe("2026-03-15");
