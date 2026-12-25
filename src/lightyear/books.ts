@@ -164,8 +164,9 @@ export function booksOf(params: {
     }
 
     // 2. Entries made by hand, and journals of ours that no movement explains.
+    // What an earlier version booked up to the start line holds nothing after it. An entry made by hand can.
     const own = new Map([...live.filter(journal => !claimed.has(journal.id!) && !stray.includes(journal)), ...stray]
-      .filter(journal => journal.effective_date).map(ownEntryOf).filter(entry => params.since === undefined || entry.date > params.since || isNear({ date: addUtcDays(params.since, 1) }, entry)).map(entry => [entry.id, entry] as const));
+      .filter(journal => journal.effective_date).map(ownEntryOf).filter(entry => params.since === undefined || entry.date > params.since || (!entry.number.startsWith("LY:") && isNear({ date: addUtcDays(params.since, 1) }, entry))).map(entry => [entry.id, entry] as const));
     const strays = new Set(stray.map(journal => journal.id!)), read = new Map<number, Promise<OwnEntry | undefined>>();
     /** Undefined when it is not on this account or only a bank transfer. Without a digest it could not be read. */
     const entryOf = (id: number) => {

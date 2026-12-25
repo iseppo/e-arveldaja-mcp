@@ -353,3 +353,10 @@ it("a lost record of an entry after the start line stops the run and names the w
   const after = await book(rows, { ...APRIL, withoutLots: false }, ["trades"], await open(rows, part, first, "2026-03-31"));
   expect(made(after), after.text).toHaveLength(2);
 });
+
+it.each(SOURCES.flatMap(source => ["LY:OR-OLD1", "LY:MONTH:TESTACCT1:2026-03", "KD-7"].map(number => [source, number] as const)))("an entry of an earlier version on the start day is not asked about, one made by hand is (%s, %s)", async (source, document_number) => {
+  const begin = start("fifo", null, [hand("2026-03-31", { 1550: 151, 1120: -151 }, { document_number, ...(document_number.includes("MONTH") ? { title: "Lightyear 2026-03 trades (1) efs_fair_value 0123456789abcdef01234567" } : {}) })]);
+  const after = await book(rowsOf([eurbuy("2026-04-02T09:00:00Z", 15100)]), { ...APRIL, source }, ["trades"], { ...begin, usd: 0, pool: [{ ...poolOpening(0, 0, "1.25", "2026-03-31"), start_line: true } as UsdPoolRecord] });
+  expect(made(after), after.text).toHaveLength(document_number === "KD-7" ? 0 : 1);
+  expect(after.text.includes("lightyear_own_entry")).toBe(document_number === "KD-7");
+});

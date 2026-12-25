@@ -204,7 +204,7 @@ export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
   usd_pool_fund_price_not_stable: "An ICSUSSDP row is not priced at exactly 1.00, so its units cannot be valued as USD cash.",
   usd_pool_opening_replay_unproven: "Replaying the statement drives USD cash or ICSUSSDP units negative, so it does not start from an empty USD position.",
   usd_pool_opening_exists: "A valuation, or USD that left, is already recorded after this day and depends on what was before it. Choose the last such day or a later one.",
-  usd_pool_opening_day: "The USD pool has to start again on another day than as_of.",
+  usd_pool_opening_day: "The start line cannot be confirmed like this.",
   usd_pool_before_opening: "This movement is dated up to the start line, so these tools do not book it: the USD of the start line already includes it. If the books do not have it, the owner books it by hand.",
   usd_pool_source_changed: "The statement now shows a USD pool row already logged in the USD pool with another time, role or USD amount than when it was logged; this and every later pool booking is refused until the difference is reviewed.",
   usd_pool_source_unbound: "An amount of this USD movement is not a whole number of cents, so it cannot be recognised later and is not booked. Book it by hand, then confirm a new start line (book_lightyear_fx_revaluation, mode \"opening\") with as_of on or after its day and the USD that Lightyear showed then. These tools book nothing up to that day.",
