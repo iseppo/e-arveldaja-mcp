@@ -255,7 +255,7 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
 
 /**
  * Opening lots at the end of `history.period.to`, computed as if every earlier trade had been booked with this method.
- * `later` are the rows of the period to book: a price jump there is a split question too.
+ * `later` are the rows read for the period to book: a price jump there is a split question too. Those dated before it are in `history`.
  */
 export async function openingFromHistory(history: { rows: AccountStatementRow[]; period: Year }, later: readonly AccountStatementRow[],
   options: Pick<Options, "splits" | "no_split_isins"> & { method: CostMethod; reporting_method: Options["reporting_method"] }, ecb?: EcbRateDeps) {
@@ -265,7 +265,7 @@ export async function openingFromHistory(history: { rows: AccountStatementRow[];
     throw new CostBasisError(`The split of ${inside.isin} falls inside the period to book. End that period on the day before ${inside.first_day}, and start the next one on ${inside.first_day} with its opening computed again.`);
   }
   checkSplits(splits, dayAfter(history.period.to));
-  const all = [...history.rows, ...later].map((row, row_index) => ({ ...row, row_index }));
+  const all = [...history.rows, ...later.filter(row => parseLightyearDate(row.date) > history.period.to)].map((row, row_index) => ({ ...row, row_index }));
   refuseUnexplainedSplit(withSplits(all, splits), new Map(all.map(row => [row.row_index, row])), options);
   const { rows } = withDealtRates(withSplits(history.rows, splits));
   const simulated = await simulatedHistory(rows, history.period, reporting_method, ecb);
