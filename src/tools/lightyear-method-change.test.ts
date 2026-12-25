@@ -1,22 +1,26 @@
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildAccountingRulesConnectionScope, initAccountingRulesConnection } from "../accounting-rules.js";
 import { readFileCapped } from "../bounded-read.js";
 import { HttpError } from "../http-client.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { POOL_KEY, poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { compareCostMethods } from "../lightyear/cost-comparison.js";
 import { costMethodPeriods, savePeriods, storedPeriods, validateCostMethodPeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
+import { defaultUsdPoolStore } from "../lightyear/usd-pool.js";
 import { journalReservations } from "../lightyear/journal-reservations.js";
 import { tradeHistory, tradeHistoryHold, validateTradeHistory, type TradeClaim, type TradeHistoryRow } from "../lightyear/trade-history.js";
 import type { Journal } from "../types/api.js";
+import { registerAccountingDataTransferTool, type AccountingDataImportPreviewPayload } from "./accounting-data-transfer.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
-vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
+vi.mock("../file-validation.js", async () => ({ ...await vi.importActual<typeof import("../file-validation.js")>("../file-validation.js"), resolveFileInput: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn() }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -1051,6 +1055,246 @@ describe("the saved method against the books, checked again before every write",
     expect(bought.payload.plan_handle, text(bought)).toBeDefined();
     expect(text(await tool.run({ ...purchase, ...january }))).toMatch(/Ask the user which method/);
     expect(text(await tool.run(sale("2026-02-10", "/tmp/annual-gains.csv")))).toMatch(/Ask the user which method/);
+  });
+
+  const closing = (period: string, extra: object = {}) => ({ ...close, title: `Aruandeperioodi tulemuse kinnitamine (periood: ${period})`, ...extra }) as Journal;
+  const saveJanuary = async (tool: Env) => {
+    await tool.book(empty("2026-01", { ...january, capital_gains_file: AVERAGE }));
+    expect(storedPeriods()).toEqual([fifo, since("2026-01-01")]);
+  };
+
+  it.each([
+    ["the broker's cost", false], ["a calculated cost", true],
+  ])("counts the registered replacement of a deleted draft with %s", async (_name, calculated) => {
+    const tool = env();
+    load([trade("2026-01-12", "Sell")]);
+    await ok(tool.book(calculated ? { file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("2", 10000)]) } : sale("2026-01-12", AVERAGE)));
+    const [[id, draft]] = [...tool.ledger] as [[number, Journal]];
+    tool.ledger.delete(id);
+    tool.ledger.set(19, { ...draft, id: 19, registered: true });
+    tool.api.journals.get.mockImplementation(async asked => asked === id ? { ...draft, is_deleted: true } : tool.ledger.get(asked)!);
+    expect(text(await tool.run(empty("2026-02", stated())))).toMatch(/OR-2026-01-12.*is recorded with weighted average/s);
+    // The method named in the message goes on.
+    if (!calculated) await ok(tool.book(sale("2026-03-10", AVERAGE)));
+  });
+
+  it("holds a saved change against the proven financial year, also beside an unreadable closing entry", async () => {
+    const tool = env();
+    await bookNovember(tool);
+    await saveJanuary(tool);
+    // An unreadable closing entry alone proves no other year.
+    tool.ledger.set(2, closing("01.07.2024-30.06.25", { id: 2 }));
+    expect((await tool.run(sale("2026-02-10", AVERAGE))).payload.plan_handle).toBeDefined();
+    tool.ledger.set(1, closing("01.07.2023-30.06.2024", { effective_date: "2024-06-30" }));
+    for (const extra of [{}, { ...january, ...stated() }]) {
+      const args = sale("2026-02-10", AVERAGE, extra);
+      const held = await tool.run({ ...args, file_path: file("2026-01-01", "2026-02-10") });
+      expect(held.payload.plan_handle).toBeUndefined();
+      expect(text(held)).toMatch(/financial year 2025-07-01 to 2026-06-30/);
+    }
+    // The way out for trades booked with the old method since the proven start.
+    await tool.book(empty("2026-07", { ...january, capital_gains_file: AVERAGE }));
+    expect(storedPeriods()).toEqual([fifo, since("2026-07-01")]);
+    await ok(tool.book(sale("2026-02-10")));
+    register(tool);
+    await ok(tool.book(sale("2026-07-10", AVERAGE)));
+  });
+
+  it("moves a wrong first day of a change to the proven start of the financial year", async () => {
+    const tool = env();
+    await ok(tool.book(sale("2025-05-09")));
+    register(tool);
+    load([trade("2026-01-12", "Sell")]);
+    const booked = await ok(tool.book({ file_path: file("2026-01-01", "2026-01-31"), cost_basis: basis("weighted_average", "2025-12-31", [lot("2", 10000)], { method_change: change }) }));
+    register(tool);
+    // As v0.64.0 left it.
+    const row = tradeHistory.read()!.find(saved => saved.date === "2026-01-12")!;
+    tradeHistory.upsert([{ ...row, method_change: change as TradeHistoryRow["method_change"] }]);
+    withoutPeriods();
+    tool.ledger.set(1, closing("01.07.2025-30.06.2026", { effective_date: "2026-06-30" }));
+    load([trade("2026-07-10", "Sell")]);
+    const july = { file_path: file("2026-07-01", "2026-07-31"), cost_basis: basis("weighted_average", "2026-06-30", booked.cost_basis!.closing_lots) };
+    expect(text(await tool.run(july))).toMatch(/from 2025-07-01: .*statement that starts on 2025-07-01.*capital_gains_method_change/s);
+    load([]);
+    const moved = await tool.book({ file_path: file("2025-07-01", "2025-07-01"), capital_gains_file: AVERAGE, ...january });
+    expect(moved.exec.payload.method_change?.status, text(moved.dry) + text(moved.exec)).toBe("recorded");
+    expect(storedPeriods()).toEqual([fifo, since("2025-07-01")]);
+    load([trade("2026-07-10", "Sell")]);
+    await ok(tool.book(july));
+  });
+
+  it("moves a change only when every trade and unfinished attempt agrees, and not by an older approval", async () => {
+    const tool = env();
+    await bookNovember(tool);
+    await saveJanuary(tool);
+    tool.ledger.set(1, close);
+    const restate = (from: string) => { load([]); return { file_path: file(from, from), capital_gains_file: AVERAGE, ...january }; };
+    expect(text(await tool.run(restate("2025-07-01")))).toMatch(/already recorded with FIFO/);
+    // Later, the new year starts in July 2026 and nobody used the new method before it.
+    const args = restate("2026-07-01");
+    const { plan_handle } = (await tool.run(args)).payload;
+    expect(plan_handle).toBeDefined();
+    await tool.book(empty("2026-01", stated()));
+    expect(text(await tool.run({ ...args, ...restate("2026-07-01"), dry_run: false, plan_handle }))).toContain("plan_drift");
+    expect(storedPeriods()).toEqual([fifo]);
+    tool.ledger.delete(1);
+    await saveJanuary(tool);
+    await lostSale(tool, sale("2026-02-10", AVERAGE));
+    tool.ledger.set(1, close);
+    expect(text(await tool.run(restate("2026-07-01")))).toMatch(/OR-2026-02-10.*weighted average.*earlier_gains_method \(FIFO\)/s);
+    await tool.book(empty("2026-03", stated()));
+    await tool.book(restate("2026-07-01"));
+    expect(storedPeriods()).toEqual([fifo, since("2026-07-01")]);
+  });
+
+  it.each([["moves the change", true], ["takes it back", false]])("corrects trades that fit no financial year, then %s", async (_name, later) => {
+    const tool = env();
+    await bookNovember(tool);
+    await ok(tool.book(sale("2026-01-12", AVERAGE, january)));
+    tool.ledger.set(1, close);
+    expect(text(await tool.run(sale("2026-02-10", AVERAGE)))).toMatch(/If neither fits, first correct the trades booked with weighted average since 2026-01-01.*earlier_gains_method \(FIFO\)/s);
+    const settle = () => empty(later ? "2026-07" : "2026-02", later ? { ...january, capital_gains_file: AVERAGE } : stated());
+    expect(text(await tool.run(settle()))).toMatch(later ? /correct the trades booked with weighted average before 2026-07-01/ : /OR-2026-01-12.*is recorded with weighted average/s);
+    for (const journal of tool.ledger.values()) if (journal.effective_date === "2026-01-12") journal.is_deleted = true;
+    await tool.book(settle());
+    expect(storedPeriods()).toEqual(later ? [fifo, since("2026-07-01")] : [fifo]);
+    await ok(tool.book(sale("2026-02-10")));
+  });
+
+  it("continues with the method named when a statement or a repeated change is refused", async () => {
+    const tool = env();
+    await bookNovember(tool);
+    expect(text(await tool.run(empty("2025-12", stated("weighted_average"))))).toMatch(/Continue with FIFO/);
+    await ok(tool.book(sale("2025-12-10")));
+    register(tool);
+    await ok(tool.book(sale("2026-01-12", AVERAGE, january)));
+    register(tool);
+    expect(text(await tool.run({ ...sale("2026-02-10", AVERAGE, january), file_path: file("2026-01-01", "2026-02-10") }))).toMatch(/Continue without method_change/);
+    await ok(tool.book(sale("2026-02-10", AVERAGE)));
+  });
+
+  it("settles a contradicting trade by deleting its draft or by giving the change again", async () => {
+    for (const route of ["delete", "change"]) {
+      const tool = env();
+      withoutPeriods();
+      tradeHistory.remove(tradeHistory.read()!.map(row => row.reference));
+      journalReservations.remove(journalReservations.read()!.map(row => row.reference));
+      await bookNovember(tool);
+      const late = await lostSale(tool, sale("2026-01-12", AVERAGE, january));
+      await tool.book(empty("2026-01", stated()));
+      expect(storedPeriods()).toEqual([fifo]);
+      tool.ledger.set(19, late);
+      const held = await tool.run(sale("2026-02-10"));
+      expect(text(held)).toMatch(/OR-2026-01-12.*Delete a mistaken draft.*give the change again/s);
+      if (route === "delete") {
+        late.is_deleted = true;
+        await ok(tool.book(sale("2026-02-10")));
+      } else {
+        await saveJanuary(tool);
+        await ok(tool.book(sale("2026-02-10", AVERAGE)));
+      }
+    }
+  });
+
+  it.each([
+    ["the closing entry is missing", { id: 1, document_number: "ARVE-1", title: "Tulu", effective_date: "2025-10-05", registered: true, postings: [{ type: "D", accounts_id: 1120, amount: 10 }, { type: "C", accounts_id: 8400, amount: 10 }] } as Journal, /annual report first/],
+    ["its period cannot be read", closing("01.01.2025-31.12.25", { effective_date: "2025-12-31" }), /DD\.MM\.YYYY/],
+  ])("accepts the change after the owner settles that %s", async (_name, first, message) => {
+    const tool = env([first]);
+    const accounts = await tool.api.readonly.getAccounts();
+    accounts.find((account: { id: number }) => account.id === 8400).account_type_est = "Tulud";
+    const args = { ...empty("2026-01", { ...january, capital_gains_file: AVERAGE }) };
+    expect(text(await tool.run(args))).toMatch(message);
+    tool.ledger.set(message.source.startsWith("annual") ? 2 : 1, closing("01.01.2025-31.12.2025", { id: 2, effective_date: "2025-12-31" }));
+    await tool.book(args);
+    expect(storedPeriods()).toEqual([fifo, since("2026-01-01")]);
+  });
+
+  describe("import of another computer's records", () => {
+    const names = ["lightyear-trade-history.json", "lightyear-cost-method-periods.json"] as const;
+    let root = "";
+    beforeEach(() => { root = mkdtempSync(join(tmpdir(), "ly-import-")); vi.stubEnv("EARVELDAJA_ALLOWED_PATHS", root); });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" }));
+      rmSync(root, { recursive: true, force: true });
+    });
+    const computer = (name: string) => {
+      vi.stubEnv("EARVELDAJA_CONFIG_DIR", join(root, name));
+      initAccountingRulesConnection(() => ({ name: "acme", stableIdentity: name, connectionCount: 1 }));
+      for (const store of [costMethodPeriods, tradeHistory, journalReservations, defaultUsdPoolStore]) store.reset();
+    };
+    const transfer = async (args: Record<string, unknown>) => {
+      const registered = { registerTool: vi.fn() };
+      registerAccountingDataTransferTool(registered as never, {
+        readonly: { getInvoiceInfo: async () => ({ invoice_company_name: "Acme OÜ" }), getVatInfo: async () => ({ vat_number: "EE100000001", tax_refnumber: "12345678" }) },
+        clients: { listAll: async () => [] }, journals: { apiBaseUrl: "https://rmp-api.rik.ee/v1", connectionFingerprint: "unused" },
+      } as never, context);
+      const result = await (registered.registerTool.mock.calls[0]![2] as (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }>)({ file_path: join(root, "export.json"), ...args });
+      return parseToolPayload<AccountingDataImportPreviewPayload>(result.content[0]!.text);
+    };
+    const context = createTestRuntimeSafetyContext();
+    const importAll = async (extra: object = {}) => {
+      const { plan_handle } = await transfer({ mode: "import", ...extra });
+      await transfer({ mode: "import", ...extra, execute: true, plan_handle });
+    };
+    /** FIFO in 2025 and weighted average from 2026 on one computer, only a statement of weighted average on the other. */
+    const twoComputers = async (exported = true) => {
+      const tool = env();
+      computer("here");
+      await tool.book(empty("2025-01", stated("weighted_average")));
+      computer("there");
+      await bookNovember(tool);
+      await ok(tool.book({ ...sale("2026-03-10", AVERAGE, january), file_path: file("2026-01-01", "2026-03-10") }));
+      register(tool);
+      if (!exported) withoutPeriods();
+      await transfer({ mode: "export" });
+      computer("here");
+      return tool;
+    };
+
+    it("holds trades that contradict the saved method, and takes the export's method when asked", async () => {
+      const tool = await twoComputers();
+      const held = await transfer({ mode: "import" });
+      expect(held.will_write.state_stores).toEqual([]);
+      expect(held.held).toContainEqual({ path: names[0], code: "cost_method_conflict" });
+      expect(held.notes.join(" ")).toMatch(/OR-2025-11-10.*FIFO.*weighted average.*lightyear-cost-method-periods\.json in replace_state_stores/s);
+      await importAll({ replace_state_stores: [names[1]] });
+      expect(storedPeriods()).toEqual([fifo, since("2026-01-01")]);
+      expect(tradeHistory.read()).toHaveLength(2);
+      await ok(tool.book(sale("2026-04-10", AVERAGE)));
+    });
+
+    it("imports an export without a saved method after the owner saves the same one here", async () => {
+      const tool = await twoComputers(false);
+      expect((await transfer({ mode: "import" })).notes.join(" ")).toMatch(/earlier_gains_method/);
+      await tool.book(empty("2026-01", { ...stated(), ...january, capital_gains_file: AVERAGE }));
+      expect(storedPeriods()).toEqual([fifo, since("2026-01-01")]);
+      await importAll();
+      await ok(tool.book(sale("2026-04-10", AVERAGE)));
+    });
+
+    it("imports a new export once the other computer has saved its method", async () => {
+      const tool = await twoComputers(false);
+      expect((await transfer({ mode: "import" })).notes.join(" ")).toMatch(/one statement with trades on the other computer.*replace_state_stores/s);
+      computer("there");
+      await ok(tool.book(sale("2026-04-10", AVERAGE)));
+      register(tool);
+      rmSync(join(root, "export.json"));
+      await transfer({ mode: "export" });
+      computer("here");
+      await importAll({ replace_state_stores: [names[1]] });
+      await ok(tool.book(sale("2026-05-10", AVERAGE)));
+    });
+
+    it("does not replace the method that this computer's own trades use", async () => {
+      const tool = await twoComputers();
+      await ok(tool.book(sale("2025-06-10", AVERAGE)));
+      const refused = await transfer({ mode: "import", replace_state_stores: [names[1]] });
+      expect(refused.held).toContainEqual({ path: names[1], code: "cost_method_conflict" });
+      expect(refused.will_write.state_stores).toEqual([]);
+      expect(refused.notes.join(" ")).toMatch(/OR-2025-06-10/);
+    });
   });
 });
 

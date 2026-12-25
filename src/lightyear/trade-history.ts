@@ -342,16 +342,22 @@ export interface MethodDecision {
  * cost without either, also when only its journal or USD pool record shows it.
  * A cash fund sold at par, as saved or as its own registered journal says, had
  * no cost calculated and counts for nothing, like a trade whose journal is deleted.
+ * A replacement of that journal speaks for itself, or keeps the row's method when its title shows none.
  */
-function methodEvidence(history: readonly TradeHistoryRow[], journals: readonly Journal[], pool: readonly UsdPoolRecord[]): MethodEvidence[] {
+function methodEvidence(rows: readonly TradeHistoryRow[], journals: readonly Journal[], pool: readonly UsdPoolRecord[]): MethodEvidence[] {
+  const showsMethod = (title: string) => title.startsWith("Lightyear Sell: ") && !reportingSuffix.test(title);
+  const deleted = new Set(journals.filter(j => j.is_deleted).map(j => j.id ?? null));
+  const silent = new Set(journals.filter(j => !j.is_deleted && !showsMethod(j.title ?? "") && !j.title?.startsWith("Lightyear Cash-Equivalent Sell: ")).map(j => j.document_number?.trim()));
+  const gone = rows.filter(h => deleted.has(h.journal_id) && !silent.has("LY:" + h.reference));
+  const goneRefs = new Set(gone.flatMap(historyRefs));
+  const history = rows.filter(h => !gone.includes(h));
   const known = new Set(history.flatMap(historyRefs));
   const ids = new Set(history.map(h => h.journal_id));
   const listed = new Set(journals.filter(j => !j.is_deleted).map(j => j.document_number?.trim()));
   const atPar = new Set(journals.filter(j => j.registered === true && !j.is_deleted && j.title?.startsWith("Lightyear Cash-Equivalent Sell: ")).map(j => j.id));
   const undated = "an unknown date"; // sorts after every date
-  const deleted = new Set(journals.filter(j => j.is_deleted).map(j => j.id ?? null));
   const found = new Map<string, MethodEvidence>();
-  for (const h of history) for (const r of deleted.has(h.journal_id) ? [] : h.mixed_summary?.rows ?? [{ ...h, tradeType: h.kind }]) {
+  for (const h of history) for (const r of h.mixed_summary?.rows ?? [{ ...h, tradeType: h.kind }]) {
     const sale = r.tradeType === "Sell";
     if (!r.cost_basis && (!sale || h.at_par || (h.journal_id && atPar.has(h.journal_id)))) continue;
     found.set(r.reference, { reference: r.reference, date: r.date, sale, method: r.cost_basis?.method ?? h.gains_method, journal_id: h.journal_id, booked: h.journal_id !== null || listed.has("LY:" + h.reference) });
@@ -360,13 +366,12 @@ function methodEvidence(history: readonly TradeHistoryRow[], journals: readonly 
     const number = String(j.document_number ?? "").trim();
     const reference = number.replace(/^LY:/i, "");
     const title = j.title ?? "";
-    if (!j.is_deleted && (isOrder(number) || /^LY:\S/i.test(number)) && !ids.has(j.id ?? null) && !known.has(reference) &&
-        title.startsWith("Lightyear Sell: ") && !reportingSuffix.test(title)) {
+    if (!j.is_deleted && (isOrder(number) || /^LY:\S/i.test(number)) && !ids.has(j.id ?? null) && !known.has(reference) && showsMethod(title)) {
       found.set(reference, { reference, date: j.effective_date?.slice(0, 10) || undated, sale: true, booked: true, ...(title.endsWith(AVERAGE_COST_TITLE) ? { method: "weighted_average" as const } : {}) });
     }
   }
   for (const e of pool) {
-    if (e.record !== "event" || e.kind !== "sell_in" || known.has(e.ref) || deleted.has(e.journal_id) || (found.has(e.ref) && !e.gains_method)) continue;
+    if (e.record !== "event" || e.kind !== "sell_in" || known.has(e.ref) || goneRefs.has(e.ref) || deleted.has(e.journal_id) || (found.has(e.ref) && !e.gains_method)) continue;
     found.set(e.ref, { reference: e.ref, date: e.effective_date ?? undated, sale: true, method: e.gains_method, journal_id: e.journal_id, booked: e.journal_id !== null || listed.has(e.document_number ?? "LY:" + e.ref) });
   }
   return [...found.values()].sort((a, b) => a.date.localeCompare(b.date));
@@ -411,8 +416,7 @@ const contradicts = (periods: readonly CostMethodPeriod[], e: MethodEvidence) =>
   e.booked && !!e.method && e.date > (periods[0]?.mixed_until ?? "") && periodAt(periods, e.date)!.method !== e.method;
 
 /** The saved periods, else those of the older records: v0.64.0 kept a change on its first trade. */
-function currentPeriods(history: readonly TradeHistoryRow[], evidence: readonly MethodEvidence[], used: CostMethod | undefined): CostMethodPeriod[] {
-  const stored = storedPeriods();
+function currentPeriods(history: readonly TradeHistoryRow[], evidence: readonly MethodEvidence[], used: CostMethod | undefined, stored = storedPeriods()): CostMethodPeriod[] {
   if (stored.length) return stored;
   const changes = history.flatMap(row => {
     const basis = rowCostBasis(row);
@@ -427,6 +431,15 @@ function currentPeriods(history: readonly TradeHistoryRow[], evidence: readonly 
 }
 
 const names = (method: CostMethod) => COST_METHOD_NAMES[method];
+
+/** For an import: the first trade that these periods would give another method than `own`, the periods it was booked under. */
+export function tradeAgainstPeriods(periods: readonly CostMethodPeriod[], history: readonly TradeHistoryRow[], pool: readonly UsdPoolRecord[], own: CostMethodPeriod[]): string | undefined {
+  if (!periods.length) return;
+  const evidence = methodEvidence(history, [], pool);
+  const used = currentPeriods(history, evidence, undefined, own);
+  const other = evidence.map(e => ({ ...e, method: e.method ?? periodAt(used, e.date)?.method })).find(e => contradicts(periods, e));
+  return other && `The trade ${sandboxExternalText("LY:" + other.reference)} of ${other.date} is booked with ${names(other.method!)}, but the cost method for that day would be ${names(periodAt(periods, other.date)!.method)}.`;
+}
 
 /**
  * The one rule: each trade uses the method of the company's period containing
@@ -459,7 +472,8 @@ export function planCostMethod(commands: readonly TradeClaim[], journals: readon
   let unfinished: string[] = [];
   if (stated && !saved && last?.method !== stated) {
     // An attempt without a journal binds nobody: its order stays held on its own.
-    const against = evidence.filter(e => e.booked && e.method && e.method !== stated && e.date >= (last?.from ?? "")).at(-1);
+    // Trades since a change in the same plan are the change's own to check.
+    const against = evidence.filter(e => e.booked && e.method && e.method !== stated && e.date >= (last?.from ?? "") && !(change && e.date >= change.from)).at(-1);
     if (against) return { hold: `earlier_gains_method says ${names(stated)}, but the trade ${sandboxExternalText("LY:" + against.reference)} (${against.date}) is recorded with ${names(against.method!)}. ` +
       `Only a method that no booked trade uses can be corrected. Continue with ${names(against.method!)}, or change the method at the start of a financial year.` };
     periods = last?.from ? periods.slice(0, -1) : [{ method: stated, from: null }];
@@ -484,7 +498,17 @@ export function planCostMethod(commands: readonly TradeClaim[], journals: readon
     if (old) return { hold: `The method cannot change from ${names(confirmed.from)} to ${names(to)} on ${from}: the trade of ${old.date} is already recorded with ${names(old.method ?? confirmed.from)}. ` +
       `One method applies to all securities and Lightyear accounts of a company for the whole financial year. Continue with ${names(old.method ?? confirmed.from)}.` + correction(periods.at(-1)) };
     if (!saved) {
-      const current = periods.at(-1);
+      let current = periods.at(-1);
+      // The owner moves the saved change to the proven first day of the financial year.
+      if (current?.from && current.method === to && from !== current.from && from > (periods.at(-2)!.from ?? "")) {
+        const { from: day } = current;
+        const late = evidence.find(e => e.date >= day && e.date < from && (e.method ?? to) === to);
+        if (late) return { hold: `The change to ${names(to)} cannot move from ${day} to ${from}: the trade ${sandboxExternalText("LY:" + late.reference)} of ${late.date} counts as ${names(to)}. Continue without method_change if ${day} is right. Otherwise: ` +
+          (late.booked ? `correct the trades booked with ${names(to)} before ${from} first (a draft can be deleted in e-arveldaja), then repeat the change.`
+            : `the books have no journal for that unfinished attempt, so check it first. If no trade is booked with ${names(to)}, take the change back with earlier_gains_method (${names(confirmed.from)}), then give the change again from ${from}.`) };
+        periods = periods.slice(0, -1);
+        current = periods.at(-1);
+      }
       if (current && (current.method !== confirmed.from || (current.from ?? "") >= from)) {
         return { hold: `The method change goes from ${names(confirmed.from)} to ${names(to)} on ${from}, but the company already uses ${names(current.method)}${current.from ? ` since ${current.from}` : ""}. Continue without method_change, or correct it.` + correction(current) };
       }
@@ -495,7 +519,8 @@ export function planCostMethod(commands: readonly TradeClaim[], journals: readon
   const other = periods.length ? evidence.find(e => contradicts(periods, e)) : undefined;
   if (other) return { hold: `The trade ${sandboxExternalText("LY:" + other.reference)} of ${other.date} is booked with ${names(other.method!)}, but the company's saved method for that day is ${names(periodAt(periods, other.date)!.method)}. ` +
     "One method applies to all securities and Lightyear accounts of a company for the whole financial year. Check the entry with the owner before booking anything else. " +
-    `Delete a mistaken draft in e-arveldaja and repeat the preview. If ${names(other.method!)} is the company's method and no trade is booked with another, the owner can say so with earlier_gains_method.` };
+    `Delete a mistaken draft in e-arveldaja and repeat the preview. If ${names(other.method!)} is the company's method and no trade is booked with another, the owner can say so with earlier_gains_method. ` +
+    `If the company changed to it at the start of that financial year, give the change again (capital_gains_method_change or cost_basis.method_change).` };
   const plan = () => ({ periods, ...(stated || change ? { before } : {}), ...(unfinished.length ? { unfinished } : {}) });
   if (!method) return plan();
   if (!periods.length) periods = [{ method, from: null }];

@@ -557,16 +557,12 @@ describe("accounting_data_transfer export → import", () => {
     const saved = resolve(resolveActiveRulesBundle()!.dir, methods);
     expect(JSON.parse(readFileSync(saved, "utf8"))).toEqual(periods.map(period => ({ ...period, connectionIdentity: "fp-new" })));
     seed("fp-new", "OR-LOCAL");
-    for (const store of [name, methods]) {
-      const refused = await dryRun(ACME, { file_path, replace_state_stores: [store] });
-      expect(refused.result.isError).toBe(true);
-    }
+    expect((await dryRun(ACME, { file_path, replace_state_stores: [name] })).result.isError).toBe(true);
     // A saved method that stays while only the trades arrive.
     writeFileSync(path, "[]");
     writeFileSync(saved, JSON.stringify([{ method: "weighted_average", from: null, connectionIdentity: "fp-new" }]));
     const kept = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, { file_path })).text);
     expect(kept.will_write.state_stores).toEqual([name]);
-    expect(kept.notes.join(" ")).toMatch(/already has a saved Lightyear cost method/);
     seed("fp-new", "OR-LOCAL");
     // The method belongs to the exported trades, not to other ones already here.
     rmSync(saved);

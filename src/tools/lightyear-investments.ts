@@ -1255,7 +1255,7 @@ async function reviewMethodChange(api: ApiContext, basis: Pick<CostBasisInput, "
   const year = await resolveFinancialYearContaining(api, start, { fresh });
   if (!year) return refused + `the books do not show which financial year ${start} belongs to. Close the previous financial year with e-arveldaja's annual report first (its closing entries name the period), then repeat the preview.`;
   const unread = year.unreadable_close;
-  if (unread) return refused + `the period in the title of closing entry ${unread.id} (${unread.effective_date}) cannot be read, so the start of the financial year is not certain. ` +
+  if (unread && year.period.source === "calendar") return refused + `the period in the title of closing entry ${unread.id} (${unread.effective_date}) cannot be read, so the start of the financial year is not certain. ` +
     "Check the entry in e-arveldaja: its title must name the period as DD.MM.YYYY-DD.MM.YYYY.";
   const { from, to: end, source } = year.period;
   if (from !== start) return refused + `${as_of} is not the last day of a financial year. The books show the financial year ${from} to ${end}. ` +
@@ -1272,14 +1272,21 @@ async function reviewMethodChange(api: ApiContext, basis: Pick<CostBasisInput, "
   };
 }
 
-/** A saved change stands only while the books agree that its first day starts a financial year. This plan's own change has its review. */
+/**
+ * A saved change stands only while the books agree that its first day starts a financial year. This plan's own change has its review.
+ * Beside an unreadable closing entry an assumed calendar year proves nothing, but a year that other closing entries name does.
+ */
 async function movedYearStart(api: ApiContext, plan: CostMethodPlan | undefined, own: CostMethodChangeReview | undefined, fresh: boolean): Promise<string | undefined> {
   for (const [i, { method, from }] of (plan?.periods ?? []).entries()) {
     const year = from && from !== own?.financial_year.from ? await resolveFinancialYearContaining(api, from, { fresh }) : undefined;
-    if (!year || year.unreadable_close || year.period.from === from) continue;
+    if (!year || year.period.from === from || (year.unreadable_close && year.period.source === "calendar")) continue;
     const old = COST_METHOD_NAMES[plan!.periods[i - 1]!.method];
-    return `The cost method was changed from ${old} to ${COST_METHOD_NAMES[method]} on ${from}, but the books now show the financial year ${year.period.from} to ${year.period.to}. The method can change only on the first day of a financial year. ` +
-      `Ask the owner to correct it: first correct the trades booked with ${COST_METHOD_NAMES[method]} since ${from} (a draft can be deleted in e-arveldaja), then take the change back with earlier_gains_method (${old}). A new change can start on the first day of a financial year.`;
+    const { from: first, to: end } = year.period;
+    const next = dayAfter(end);
+    return `The cost method was changed from ${old} to ${COST_METHOD_NAMES[method]} on ${from}, but the books now show the financial year ${first} to ${end}. The method can change only on the first day of a financial year. ` +
+      `Ask the owner to give the same change again from ${first}: a statement that starts on ${first}, also without new trades, with its gains report in ${COST_METHOD_NAMES[method]} and capital_gains_method_change. ` +
+      `If trades since ${first} are booked with ${old} and none with ${COST_METHOD_NAMES[method]} before ${next}, give it from ${next} instead. ` +
+      `If neither fits, first correct the trades booked with ${COST_METHOD_NAMES[method]} since ${from} (a draft can be deleted in e-arveldaja), then take the change back with earlier_gains_method (${old}).`;
   }
 }
 
