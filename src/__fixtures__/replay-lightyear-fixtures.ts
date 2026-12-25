@@ -291,7 +291,7 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
         file_path: csvTwin, monthly_register: true, reporting_method: "efs_fair_value", dry_run: true })).result));
       // A CSV sale valued from Lightyear's capital-gains file beside a same-day broker journal of the same sale booked from
       // another source: the cross-source duplicate, and the hold when the broker cash differs (both keep the sale's valuation,
-      // src/lightyear/cross-source.ts applyCrossSourceOutcome).
+      // src/lightyear/cross-source.ts holdTradeCommands).
       const saleFile = statementFile(folder, "2026-03-01_2026-03-19", [
         row("11/03/2026 10:00:00", "OR-CSVSALE", "SAP", EUR_ASSET.isin, "Sell", "1", "EUR", "120", "120", "0", "1", "119", "0")]);
       const gainsFile = join(folder, "CapitalGainsStatement-TESTACCT1-2026,FIFO.csv");

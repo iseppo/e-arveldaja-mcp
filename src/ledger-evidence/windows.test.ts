@@ -44,8 +44,6 @@ describe("evidence window table", () => {
       receipt_same_gross: "7 calendar_days",
       receipt_attachment_priority: "7 calendar_days",
       lightyear_legacy_distribution: "1 calendar_days",
-      lightyear_cross_source_trade: "1 calendar_days",
-      lightyear_cross_source_income_month: "1 calendar_days",
     });
   });
 
@@ -86,8 +84,6 @@ describe("evidence window table", () => {
       RECEIPT_SAME_GROSS_WINDOW_DAYS: "receipt_same_gross",
       RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS: "receipt_attachment_priority",
       LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS: "lightyear_legacy_distribution",
-      LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS: "lightyear_cross_source_trade",
-      LIGHTYEAR_INCOME_MONTH_PAD_DAYS: "lightyear_cross_source_income_month",
     };
     const exported = Object.keys(windows).filter(name => name !== "EVIDENCE_POLICIES").sort();
     expect(exported).toEqual(Object.keys(bindings).sort());
@@ -142,12 +138,6 @@ const WINDOW_LITERAL_PATTERNS: RegExp[] = [
 ];
 /** file → the exact (trimmed) matching lines allowed there, each with its reason. */
 const ALLOWED: Record<string, string[]> = {
-  // Month arithmetic: 32 days from the 1st always lands in the next month; the pad is LIGHTYEAR_INCOME_MONTH_PAD_DAYS.
-  "lightyear/cross-source.ts": [
-    // The day after the last booked one, named in a refusal text; not a matching window.
-    'isMcpReference(first.reference) ? "Lightyear MCP activity" : "the Account Statement CSV"} with a period that starts on ${shiftDay(last, 1)}.`',
-    "const nextMonth = shiftDay(`${month}-01`, 32).slice(0, 7) + \"-01\"; // 32: past any month end, not a window",
-  ],
   // Wise activity visibility vs booking date (±1 day): an input-consistency check, not a duplicate window.
   "wise/activity.ts": ["Math.abs(Date.parse(day) - Date.parse(visible.slice(0, 10))) <= 86_400_000;"],
   // ±1 integer-euro amount buckets of the invoice index (close_amount lookup), not days.
@@ -202,6 +192,6 @@ describe("window literal ratchet", () => {
     expect(windowLiteralLines("const gap = Math.abs(a - b); // <= 7 days")).toEqual([]);
     expect(windowLiteralLines("const from = shiftDay(`${month}-01`, -1);")).toHaveLength(1);
     expect(windowLiteralLines("const n = shiftDay(d, 1).slice(0, 7);")).toHaveLength(1);
-    expect(windowLiteralLines("const n = shiftDay(d, LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS).slice(0, 7);")).toEqual([]);
+    expect(windowLiteralLines("const n = shiftDay(d, LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS).slice(0, 7);")).toEqual([]);
   });
 });

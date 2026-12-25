@@ -18,9 +18,7 @@ import type { CamtSkippedRow, ParsedCamtEntry } from "../camt/types.js";
 import { businessDaysApart } from "../date-utils.js";
 import { matchesPurchaseAmountDate } from "../documents/duplicate-evidence.js";
 import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/windows.js";
-import { crossSourceDistributionHolds, crossSourceTradeCheck } from "../lightyear/cross-source.js";
 import { findOwnRefDateMismatches, indexJournalsByDay } from "../lightyear/journal-matching.js";
-import type { TradeCommand } from "../lightyear/trade-projection.js";
 import { parseMcpResponse } from "../mcp-json.js";
 import { findAttachedInvoice, newAttachmentCheckBudget } from "../receipts/already-booked.js";
 import { receiptAttachmentDigestStore, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
@@ -220,16 +218,7 @@ describe("S8 module-level boundary probes", () => {
     expect(floatCompare(1.02, 1)).toBe(false);
   });
 
-  // --- Lightyear (fixtures as in lightyear/cross-source.test.ts and journal-matching.test.ts) ---
-  const command = (reference: string, date: string, title: string, brokerCents: number) => ({
-    reference, date, title, ticker: "SAP", tradeType: "Buy",
-    postings: [{ accounts_id: 1120, type: "C", amount: brokerCents / 100 }, { accounts_id: 1550, type: "D", amount: brokerCents / 100 }],
-  }) as unknown as TradeCommand;
-  const unusedApi = { journals: { get: vi.fn(async () => { throw new Error("unused"); }) } } as unknown as ApiContext;
-  const csvJournal = (id: number, date: string, title: string, brokerCents: number, number = `LY:OR-CSV${id}`): Journal => ({
-    id, document_number: number, effective_date: date, title,
-    postings: [{ accounts_id: 1120, type: brokerCents < 0 ? "C" : "D", amount: Math.abs(brokerCents) / 100 }, { accounts_id: 1550, type: brokerCents < 0 ? "D" : "C", amount: Math.abs(brokerCents) / 100 }] });
-
+  // --- Lightyear (fixture as in journal-matching.test.ts) ---
   it("lightyear_legacy_distribution: an own reference on a journal ±1 day away is found", async () => {
     const found = (gap: number) => () => [...findOwnRefDateMismatches(
       indexJournalsByDay([{ id: 504, document_number: "OR-ABC123", effective_date: "2026-11-13", is_deleted: false, registered: true, postings: [] } as Journal]),
@@ -238,32 +227,6 @@ describe("S8 module-level boundary probes", () => {
     expect(found(1)()).toEqual([["OR-ABC123", [504]]]);
     expect(found(2)()).toEqual([]);
     both(await reached("lightyear_legacy_distribution", [at("widen", "journal 2 days off", found(2)), at("narrow", "journal 1 day off", found(1))]));
-  });
-
-  it("lightyear_cross_source_trade: an other-source trade journal ±1 day away holds the trade", async () => {
-    const held = (gap: number) => async () => {
-      const outcome = await crossSourceTradeCheck({ api: unusedApi, target: { broker_account: 1120 },
-        commands: [command("OR-MCP-A", "2026-03-10", "Lightyear Buy: 1.000000 SAP", 10100)],
-        journals: [csvJournal(3, addDays("2026-03-10", gap), "SAP purchase", -10100)] });
-      return { holds: [...outcome.holds.keys()], duplicates: [...outcome.duplicates.keys()] };
-    };
-    expect(await held(1)()).toEqual({ holds: ["OR-MCP-A"], duplicates: [] });
-    expect(await held(2)()).toEqual({ holds: [], duplicates: [] });
-    both(await reached("lightyear_cross_source_trade", [at("widen", "journal +2", held(2)), at("narrow", "journal +1", held(1))]));
-  });
-
-  it("lightyear_cross_source_income_month: the income month is padded by 1 day on each side", async () => {
-    const held = (date: string) => async () => [...(await crossSourceDistributionHolds({ api: unusedApi, target: { broker_account: 1120 },
-      rows: [{ row_index: 0, reference: "IN-MCP-ABC", date: "2026-03-20", net_eur: 8.5, bookable: true, type: "Dividend", ticker: "SAP", isin: "DE0007164600" }],
-      journals: [csvJournal(11, date, "Lightyear tulu: AMD (US0079031078)", 850, "LY:IN-CSV11")] })).entries()];
-    expect(await held("2026-02-28")()).toEqual([[0, [11]]]);
-    expect(await held("2026-02-27")()).toEqual([]);
-    expect(await held("2026-04-01")()).toEqual([[0, [11]]]);
-    expect(await held("2026-04-02")()).toEqual([]);
-    both(await reached("lightyear_cross_source_income_month", [
-      at("widen", "income 2 days before the month", held("2026-02-27")), at("widen", "income 2 days after the month", held("2026-04-02")),
-      at("narrow", "income 1 day before the month", held("2026-02-28")), at("narrow", "income 1 day after the month", held("2026-04-01")),
-    ]));
   });
 
   // --- Tools on the scenario fake ledger ---

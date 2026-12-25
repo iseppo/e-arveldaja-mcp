@@ -1,7 +1,7 @@
 import { isLhvIban } from "./lhv/lhv-tip.js";
 import { todayInTallinn } from "./local-date.js";
 import { effectiveLightyearBookingFrequency, getLightyearBookingFrequencyHistory } from "./accounting-rules.js";
-import { isMcpReference } from "./lightyear/cross-source.js";
+import { isMcpReference } from "./lightyear/day-source.js";
 import { tradeHistory } from "./lightyear/trade-history.js";
 import { defaultUsdPoolStore } from "./lightyear/usd-pool.js";
 import { readStatementBalances } from "./statement-balance-store.js";

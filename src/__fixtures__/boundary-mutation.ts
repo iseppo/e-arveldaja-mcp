@@ -222,8 +222,6 @@ export const BOUNDARY_REGISTRY: Record<EvidencePolicyName, BoundaryCoverage> = {
   receipt_same_gross: { harness: "scenario/window-boundary-probes.test.ts" },
   receipt_attachment_priority: { harness: "scenario/window-boundary-probes.test.ts" },
   lightyear_legacy_distribution: { harness: "scenario/window-boundary-probes.test.ts" },
-  lightyear_cross_source_trade: { harness: "scenario/window-boundary-probes.test.ts" },
-  lightyear_cross_source_income_month: { harness: "scenario/window-boundary-probes.test.ts" },
 };
 
 // ------------------------------------------------------ constant boundaries

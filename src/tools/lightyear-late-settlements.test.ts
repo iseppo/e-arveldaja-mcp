@@ -260,7 +260,7 @@ describe("income from Lightyear MCP across a month boundary", () => {
     expect(again.payload.duplicates_skipped).toBe(1);
   });
 
-  it("MINOR-6: month form refuses early USD income too, but not early EUR income already booked from the CSV", async () => {
+  it("MINOR-6: month form refuses early USD income too, but only lists early EUR income of a day that the CSV booked", async () => {
     const usdIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5, "USD"), bookedTime: "2026-02-01T08:00:00Z" };
     const usd = await distributions().run({ mcp_activity: activity([usdIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02" }) });
     expect(parseActivity(activity([usdIncome], { month: "2026-02" }))?.earlyIncome).toEqual([expect.objectContaining({ type: "DIVIDEND", ccy: "USD" })]);
@@ -272,16 +272,16 @@ describe("income from Lightyear MCP across a month boundary", () => {
     const switched = await distributions([csvIncome]).run({ mcp_activity: activity([eurIncome, dividend("2026-02-10T08:00:00Z", 4, 0)], { month: "2026-02" }) });
     expect((switched.payload as Payload).category, JSON.stringify(switched.payload)).not.toBe("lightyear_activity_review");
     expect(switched.payload.new_entries).toBe(1);
-    expect(JSON.stringify(switched.payload.warnings)).toContain("journal(s) 91 of the other Lightyear source");
+    expect(JSON.stringify(switched.payload.warnings)).toMatch(/dated 2026-01-31.*belongs to the Account Statement CSV: journal\(s\) 91 /);
   });
 
-  it("MINOR-2: an income row held for a journal of the other source names it in candidate_journal_ids", async () => {
+  it("MINOR-2: income of a day that belongs to the other source names its journal in candidate_journal_ids", async () => {
     const csvIncome: Journal = { id: 90, document_number: "LY:IN-CSV1", effective_date: "2026-03-09", title: "Lightyear Dividend", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1120, type: "D", amount: 8.5 }, { accounts_id: 8610, type: "D", amount: 1.5 }, { accounts_id: 8330, type: "C", amount: 10 }] };
     const tool = distributions([csvIncome]);
     const result = await tool.run({ mcp_activity: activity([dividend("2026-03-09T08:00:00Z", 10, 1.5), dividend("2026-03-12T08:00:00Z", 4, 0)]) });
-    const held = result.payload.results.find(row => (row as { review_reason?: { code?: string } }).review_reason?.code === "lightyear_other_source_journal");
+    const held = result.payload.results.find(row => (row as { review_reason?: { code?: string } }).review_reason?.code === "lightyear_other_source_day");
     expect(held, JSON.stringify(result.payload)).toMatchObject({ candidate_journal_ids: [90] });
-    expect(JSON.stringify(result.payload.warnings)).toContain("Candidate journal id(s): 90");
+    expect(JSON.stringify(result.payload.warnings)).toContain("journal(s) 90 ");
   });
 });

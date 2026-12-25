@@ -419,10 +419,10 @@ const TRADE_VALUATION = { cost_basis: z.number().optional(), gain_loss: z.number
  *  - would_create: a command's resultRow (computeTradesProjection, conversionPlannedRows, groupMonthlyBuys,
  *    groupMonthlyMixed) plus cost_basis_detail when the command carries reconciled lots;
  *  - would_record: a journal-free conversion_out (conversionPlannedRows: no fee and no FX, so no fx_result);
- *  - skipped: a projection hold (skip_reason, candidate_journal_ids on a reference mismatch), or a cross-source hold
- *    keeping the command's valuation (src/lightyear/cross-source.ts applyCrossSourceOutcome; it refuses pool commands
- *    and reconciled lots, so no pool, fx_result or cost_basis_detail);
- *  - duplicate: a cross-source duplicate (journal_id of the other source's journal, skip_reason).
+ *  - skipped: a projection hold (skip_reason, candidate_journal_ids on a reference mismatch), a row of a day that belongs to
+ *    the other source (closedDayRows, src/lightyear/trade-planner.ts), or a hold keeping the command's valuation
+ *    (src/lightyear/cross-source.ts holdTradeCommands; it refuses pool commands and reconciled lots);
+ *  - duplicate: a row of such a day that the other source booked (journal_id, skip_reason).
  */
 export const lightyearTradeRowSchema = z.union([
   z.strictObject({ ...ROW_BASE, status: z.literal("would_create"), ...TRADE_VALUATION, pool: tradeResultPoolSchema.optional(), fx_result: FX_RESULT.optional(),

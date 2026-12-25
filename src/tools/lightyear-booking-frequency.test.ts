@@ -240,7 +240,7 @@ describe("per-trade booking from Lightyear MCP activity", () => {
 });
 
 describe("CSV and MCP booking the same trade", () => {
-  it("skips an MCP trade already booked from the CSV, and holds a near match", async () => {
+  it("skips an MCP trade already booked from the CSV, and lists others up to the last day the CSV booked", async () => {
     const csvJournal = brokerJournal(80, "LY:OR-CSV1", "2026-03-10", "Lightyear Buy: 1.000000 SAP", -10100);
     const tool = trades([csvJournal]);
     const mcp_activity = activity([order("2026-03-10T10:00:00Z", "BUY", 100, 1)]);
@@ -251,7 +251,7 @@ describe("CSV and MCP booking the same trade", () => {
     expect(exec.result.isError).not.toBe(true);
     expect(tool.created).toHaveLength(0);
 
-    const different = trades([brokerJournal(81, "LY:OR-CSV2", "2026-03-10", "Lightyear Buy: 1.000000 SAP", -9999)]);
+    const different = trades([brokerJournal(81, "LY:OR-CSV2", "2026-03-10", "Lightyear Buy: 2.000000 SAP", -10100)]);
     const held = await different.run({ mcp_activity });
     expect(held.payload.results[0]).toMatchObject({ status: "skipped", candidate_journal_ids: [81] });
     const nextDay = trades([brokerJournal(82, "LY:OR-CSV3", "2026-03-11", "Lightyear Buy: 1.000000 SAP", -10100)]);
@@ -270,7 +270,7 @@ describe("CSV and MCP booking the same trade", () => {
 });
 
 describe("income from Lightyear MCP activity", () => {
-  it("books EUR income like the CSV, USD income at the ECB rate, and holds a CSV-booked twin", async () => {
+  it("books EUR income like the CSV, USD income at the ECB rate, and lists income of a day the CSV booked", async () => {
     const tool = distributions();
     const mcp_activity = activity([dividend("2026-03-09T08:00:00Z", 10, 1.5)]);
     const { dry, exec } = await tool.book({ mcp_activity });
@@ -295,7 +295,7 @@ describe("income from Lightyear MCP activity", () => {
     const csvIncome: Journal = { id: 90, document_number: "LY:IN-CSV1", effective_date: "2026-03-09", title: "Lightyear Dividend", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1120, type: "D", amount: 8.5 }, { accounts_id: 8610, type: "D", amount: 1.5 }, { accounts_id: 8330, type: "C", amount: 10 }] };
     const twin = await distributions([csvIncome]).run({ mcp_activity });
-    expect(JSON.stringify(twin.payload)).toContain("lightyear_other_source_journal");
+    expect(JSON.stringify(twin.payload)).toContain("lightyear_other_source_day");
     expect(twin.payload.new_entries).toBe(0);
   });
 });
@@ -382,7 +382,7 @@ describe("review fixes: windows, month edges and identities", () => {
     expect(tool.created).toHaveLength(1);
   });
 
-  it("M2: a monthly draft refuses a month-edge trade already booked per trade by the other source next day", async () => {
+  it("M2: a monthly draft refuses a month that the other source has gone past", async () => {
     const csvPerTrade = brokerJournal(101, "LY:OR-CSVEDGE", "2026-03-01", "Lightyear Buy: 1.000000 SAP [efs_micro_abridged_cost]", -10100);
     const refused = await trades([csvPerTrade]).run({
       mcp_activity: activity([order("2026-02-28T22:30:00Z", "BUY", 100, 1)], { month: "2026-02" }),
@@ -390,7 +390,7 @@ describe("review fixes: windows, month edges and identities", () => {
       cost_basis: { ...sign, method: "fifo", as_of: "2026-01-31", lots: [] },
     });
     expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_booking_frequency_mismatch");
-    expect(String((refused.payload as Payload).error)).toContain("journal 101");
+    expect(String((refused.payload as Payload).error)).toMatch(/2026-02-01 belongs to the Account Statement CSV: journal\(s\) 101 .*Book this day from the Account Statement CSV.*one journal per trade/s);
   });
 
   it("M2: a monthly MCP draft refuses an order filled the month before and settled in it that nothing books", async () => {
@@ -442,15 +442,18 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     ({ mcp_activity: activity(items, { month }), ...monthArgs(month, as_of, lots) });
   const csvMonth = (month: string, as_of: string, lots: unknown[] = []) => ({ file_path: csvFile(month), ...monthArgs(month, as_of, lots) });
 
-  it("MAJOR-1: MCP-monthly January then CSV-monthly February refuses a 31 Jan 22:30 UTC fill the CSV dates 1 Feb", async () => {
+  it("MAJOR-1: after an MCP-monthly January the CSV books February, and nothing of January", async () => {
     const tool = trades();
     const january = await tool.book(mcpMonth([order("2026-01-31T22:30:00Z", "BUY", 100, 1)], "2026-01", "2025-12-31"));
     expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
     statementRows = [csvRow("01/02/2026 00:30:00", "OR-CSVBAND"), csvRow("10/02/2026 10:00:00", "OR-CSVMID", 50)];
-    const february = await tool.run(csvMonth("2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots));
-    expect((february.payload as Payload).category, JSON.stringify(february.payload)).toBe("lightyear_booking_frequency_mismatch");
-    expect(String((february.payload as Payload).error)).toContain("OR-CSVBAND (journal 9001)");
-    expect(tool.created).toHaveLength(1);
+    tool.ledger.get(9001)!.registered = true;
+    const february = await tool.book(csvMonth("2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots));
+    expect(february.exec.payload.mixed_summary?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
+    statementRows = [csvRow("20/01/2026 10:00:00", "OR-CSVJAN")];
+    const again = await tool.run({ file_path: csvFile("2026-01") });
+    expect(again.payload.new_entries, JSON.stringify(again.payload)).toBe(0);
+    expect(again.payload.results[0]).toMatchObject({ status: "skipped", candidate_journal_ids: [9001] });
   });
 
   it("single source: pure CSV monthly books a 1 Feb 00:30 row after a CSV January", async () => {
@@ -522,7 +525,7 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     expect(exec.payload.mixed_summary?.journal_id, JSON.stringify(exec.payload)).toBe(9002);
   });
 
-  it("a CSV downloaded during its last day lacks a later fill of that day: the switch asks, and an overlapping window books it", async () => {
+  it("a CSV downloaded during its last day lacks a later fill of that day: the switch asks, and an overlapping window names it", async () => {
     const tool = trades();
     // The file ends on 31 January but was saved before the 18:00 fill, which also settled that day.
     statementRows = [csvRow("31/01/2026 10:00:00", "OR-CSVJAN")];
@@ -534,7 +537,11 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     const next = await tool.run({ mcp_activity: activity(items.slice(2), { from: "2026-02-01", through: "2026-03-19" }) });
     expect((next.payload as Payload).category, JSON.stringify(next.payload)).toBe("lightyear_source_switch_boundary");
     const overlap = await tool.book({ mcp_activity: activity(items, { from: "2026-01-31", through: "2026-03-19" }) });
-    expect(overlap.exec.payload.created, JSON.stringify(overlap.dry.payload)).toBe(2);
+    expect(overlap.exec.payload.created, JSON.stringify(overlap.dry.payload)).toBe(1);
+    expect(overlap.dry.payload.results).toEqual([
+      expect.objectContaining({ date: "2026-01-31", status: "duplicate", journal_id: 9001 }),
+      expect.objectContaining({ date: "2026-01-31", status: "skipped", skip_reason: expect.stringContaining("Book this day from the Account Statement CSV") }),
+      expect.objectContaining({ date: "2026-02-10", status: "would_create" })]);
   });
 
   it("MAJOR-2b: the first MCP window after CSV per-trade entries needs the confirmation unless it overlaps the CSV", async () => {

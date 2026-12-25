@@ -173,7 +173,7 @@ function readActivity(input: unknown) {
   const instruments = new Map<string,string>();
   let ignored = 0, later = 0, before = 0, last = Infinity;
   /** Month form: orders filled before the month but booked in it (not in this draft; see earlyOrders). */
-  const earlyOrders: Array<{ reference: string; date: string; ts: number; isin: string; side: "Buy" | "Sell"; quantity: number; ticker: string; ccy: string; cents: number }> = [];
+  const earlyOrders: Array<{ reference: string; date: string; side: "Buy" | "Sell"; quantity: number; ticker: string }> = [];
   /** Month form: income dated before the month but booked in it (not in this month's income; see book_lightyear_distributions). */
   const earlyIncome: Array<{ reference: string; date: string; type: string; ccy: string; cents: number; ticker: string; isin: string }> = [];
   /** Movements in another currency dated before the period: context for pairing, never booked from this period. */
@@ -221,9 +221,9 @@ function readActivity(input: unknown) {
         if (effective < from && execution && i.amount) {
           const amount = cents(i.amount, i.amount.currency);
           const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
-          earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective, ts: Math.floor(Date.parse(filled) / 1000), isin: security?.success ? security.data.isin : "",
+          earlyOrders.push({ reference: "OR-MCP-" + identity(i.amount.currency, amount).slice(0,32).toUpperCase(), date: effective,
             side: execution.side === "BUY" ? "Buy" : "Sell", quantity: execution.filledQuantity,
-            ticker: security?.success ? security.data.symbol : "", ccy: i.amount.currency, cents: amount });
+            ticker: security?.success ? security.data.symbol : "" });
         } else if (effective < from && i.amount && ["DIVIDEND", "INTEREST", "REWARD"].includes(i.type)) {
           const amount = cents(i.amount, i.amount.currency);
           const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
@@ -327,10 +327,6 @@ function readActivity(input: unknown) {
   /** Dated before the period, settled in it and not shown to be booked with something else. They need a period of their own. */
   const earlyForeign = earlyRows.filter(r => settledInside.has(r.reference) && !isFund(r) &&
     (r.type === "Conversion" ? !passing.has(r.reference) : data.month === undefined));
-  /** EUR cash of an early trade with a conversion of its own, to recognise its journal from the other source. */
-  const earlyCash = new Map(extractTrades(context, { fundingTickers: KNOWN_CASH_EQUIVALENT_TICKERS }).trades
-    .filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason)
-    .map(t => [t.reference, Math.round((t.type === "Buy" ? -(t.eur_amount + t.fx_fee_eur) : t.eur_amount) * 100)]));
   // USD without a conversion of its own counts as kept at Lightyear. For a recent movement that is not known yet.
   const settled = addUtcDays(data.booked_through, -SETTLEMENT_DAYS);
   const paired = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS)).distributions
@@ -355,7 +351,7 @@ function readActivity(input: unknown) {
   const soldUsd = new Set(events.filter(e => e.role === "conversion_out").map(e => e.ref));
   // Trades and USD movements pair and book by the statement rules. What cannot be proved is held there.
   const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || rows.some(r => soldUsd.has(r.reference))) && !held.size;
-  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, earlyForeign, earlyCash, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),

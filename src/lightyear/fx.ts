@@ -31,7 +31,8 @@ export type FxReviewCode =
   | "reference_missing"
   | "reference_journal_conflict"
   | "possible_existing_journal"
-  | "lightyear_other_source_journal"
+  | "lightyear_other_source_day"
+  | "lightyear_conversion_claimed"
   | "lightyear_mcp_unsupported"
   | "reference_journal_date_mismatch"
   | "legacy_check_incomplete"
@@ -75,7 +76,8 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   reference_missing: "This statement row has an empty Reference, so it has no LY: document number for duplicate detection; it is not booked automatically. Check the row against the original export (a re-export may carry the reference). Book it by hand with create_journal on its statement date only after confirming it is not already booked.",
   reference_journal_conflict: "A journal claims this reference but its date or postings do not agree or could not be verified. Reconcile it before proceeding. No new journal was created for this row.",
   reference_conflict: "Several statement rows share this reference with differing content; none is booked automatically. Book each row by hand with create_journal on its statement date, with document_number LY: followed by the reference (e.g. LY:RW-ABC123). The rows count as booked once every row date has exactly one such journal per differing row and no journal for the reference sits on another date.",
-  lightyear_other_source_journal: "A Lightyear income journal booked from the other source (Account Statement CSV or Lightyear MCP activity) in the same month names the same instrument or debits the broker account with the same net amount; it may be this row. Not booked automatically. Compare the journal with this row; if it is the same income, leave it and do not book this row. Use one source per period.",
+  lightyear_other_source_day: "Not booked, because this source may not book this day.",
+  lightyear_conversion_claimed: "Not booked. Another booking has, or may have, the currency conversion that belongs here. Compare the named journal with the movements of that day together with the owner. If this row is missing in the books, book it by hand with create_journal and document_number LY: followed by its reference.",
   lightyear_mcp_unsupported: "A currency conversion can take up to 7 days to appear in Lightyear MCP activity, so it is not known yet whether this income stayed in USD. Not booked. Book it 7 days after its date with a period that includes that day.",
   possible_existing_journal: "A journal without this Lightyear reference already debits the broker account with the same net amount on or next to this date; it may be a legacy booking of this row. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",
   reference_journal_date_mismatch: "A journal numbered with this row's bare Lightyear reference exists within a day of the row's date but not on it (e.g. on the settlement day); it may be this row's booking. Its amounts are not checked. Not booked automatically — if it is this row, set its document_number to LY: followed by this row's reference (e.g. LY:RW-ABC123); if it is unrelated, book this row by hand with create_journal and that document_number.",

@@ -92,13 +92,17 @@ export interface PoolConversion {
   };
 }
 
-/** The statement's conversion_out conversions (pool roles on only when cash-fund tickers are skipped). */
-export function extractPoolConversions(rows: AccountStatementRow[], extraction: TradeExtractionResult, fundingTickers: ReadonlySet<string>): PoolConversion[] {
-  if (fundingTickers.size === 0) return [];
+/** The statement's conversion_out conversions (pool roles on only when cash-fund tickers are skipped), and the EUR→USD ones that no purchase uses. */
+export function extractPoolConversions(rows: AccountStatementRow[], extraction: TradeExtractionResult, fundingTickers: ReadonlySet<string>): { conversions: PoolConversion[]; unsupported: Array<{ reference: string; date: string }> } {
+  if (fundingTickers.size === 0) return { conversions: [], unsupported: [] };
   const distributions = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, fundingTickers));
   const { events } = statementPoolEvents(rows, extraction, distributions, fundingTickers);
   const refs = [...new Set(events.filter(event => event.role === "conversion_out").map(event => event.ref))];
-  return refs.map(ref => {
+  const unsupported = new Map(events.flatMap(({ role, row_index }) => {
+    const row = role === "unsupported" ? rows.find(candidate => candidate.row_index === row_index && candidate.type === "Conversion") : undefined;
+    return row ? [[row.reference, { reference: row.reference, date: statementDay(row.date) ?? "" }] as const] : [];
+  }));
+  const conversions = refs.map((ref): PoolConversion => {
     const group = rows.filter(row => row.reference === ref);
     const conversionRows = group.filter(row => row.type === "Conversion");
     const usdRows = conversionRows.filter(row => normalizedCurrency(row.ccy) === "USD");
@@ -109,6 +113,7 @@ export function extractPoolConversions(rows: AccountStatementRow[], extraction: 
       ts: lightyearTimestampSeconds(anchor.date) ?? 0,
       usd_gross_cents: 0, eur_net_cents: 0, fee_eur_cents: 0, legs: conversionLegsFromRows(conversionRows, ref), review_reason: null,
     };
+    if (anchor.held_by !== undefined) { conversion.review_reason = fxReason("lightyear_conversion_claimed", anchor.held_by); return conversion; }
     // A same-reference row that is not one of the two legs (another trade, a third leg) holds it (T-FC9).
     if (group.length !== conversionRows.length) { conversion.review_reason = fxReason("reference_conflict"); return conversion; }
     if (conversionRows.length !== 2 || usdRows.length !== 1 || eurRows.length !== 1 || conversion.legs === null) {
@@ -134,6 +139,7 @@ export function extractPoolConversions(rows: AccountStatementRow[], extraction: 
     conversion.fee_eur_cents = usdFee > 0 ? divideHalfUp(BigInt(usdFee) * BigInt(eurNet), BigInt(usdNet)) : eurFee;
     return conversion;
   });
+  return { conversions, unsupported: [...unsupported.values()] };
 }
 
 /** A pool buy's EUR amounts from its converted part and the ECB value of its pool part; not ok when the investment rounds to ≤ 0. */
@@ -183,9 +189,11 @@ export async function valuePoolTrades(params: {
   const { pool } = params;
   let conversions = params.conversions;
   if (pool.length === 0 && conversions.length === 0) return;
+  /** Held because of another booking: that reason stays, whatever else the pool finds. */
+  const claimed = (reason: FxReviewReason | null) => reason?.code === "lightyear_conversion_claimed";
   const reviewAll = (code: FxReviewCode, guidance?: string) => {
-    for (const trade of pool) trade.fx_review_reason = fxReason(code, guidance);
-    for (const conversion of conversions) conversion.review_reason = fxReason(code, guidance);
+    for (const trade of pool) if (!claimed(trade.fx_review_reason)) trade.fx_review_reason = fxReason(code, guidance);
+    for (const conversion of conversions) if (!claimed(conversion.review_reason)) conversion.review_reason = fxReason(code, guidance);
   };
   // No pool key or store: a pool-affecting trade is a review, never booked unlogged (FC3).
   if (params.key === null) return reviewAll("usd_pool_account_unknown");
@@ -292,7 +300,7 @@ export async function valuePoolTrades(params: {
   for (const projected of projectPool(snapshot ?? emptySnapshot(), [...tradeCommands, ...conversionCommands])) {
     const conversion = conversionByRef.get(projected.ref);
     if (conversion) {
-      if (!projected.ok) { conversion.review_reason = projectedReason(projected.ref, projected.code as FxReviewCode); continue; }
+      if (!projected.ok) { if (!claimed(conversion.review_reason)) conversion.review_reason = projectedReason(projected.ref, projected.code as FxReviewCode); continue; }
       const relief = projected.relief_eur_cents!;
       conversion.valuation = {
         relief_eur_cents: relief,
@@ -306,7 +314,7 @@ export async function valuePoolTrades(params: {
     }
     const entry = prepared.get(projected.ref)!;
     const trade = entry.trade;
-    if (!projected.ok) { trade.fx_review_reason = projectedReason(projected.ref, projected.code as FxReviewCode); continue; }
+    if (!projected.ok) { if (!claimed(trade.fx_review_reason)) trade.fx_review_reason = projectedReason(projected.ref, projected.code as FxReviewCode); continue; }
     const tradePool = trade.pool!;
     const ecb = entry.ecb!;
     const ecbCents = entry.ecbCents!;

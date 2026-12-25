@@ -9,6 +9,9 @@ import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "../__fixtures__/lightyear-pool-harness.js";
 import { twinConversion, twinIncome, twinOrder, twinPages, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
+import { parseActivity } from "../lightyear/mcp-activity.js";
+import { statementConversions } from "../lightyear/conversion-facts.js";
+import { parseAccountStatement } from "../lightyear/csv.js";
 import type { Journal } from "../types/api.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -22,7 +25,7 @@ vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 const books = vi.hoisted(() => ({ ignored: false }));
 vi.mock("../lightyear/booked-conversions.js", async () => {
   const actual = await vi.importActual<typeof import("../lightyear/booked-conversions.js")>("../lightyear/booked-conversions.js");
-  return { ...actual, withBookedConversions: vi.fn(async (...given: Parameters<typeof actual.withBookedConversions>) => books.ignored ? { rows: given[0], unclear: [] } : actual.withBookedConversions(...given)) };
+  return { ...actual, withBookedConversions: vi.fn(async (...given: Parameters<typeof actual.withBookedConversions>) => books.ignored ? given[0] : actual.withBookedConversions(...given)) };
 });
 
 const TODAY = "2026-10-31";
@@ -98,23 +101,6 @@ const user: Record<Kind, { twin: Twin | null; tool: keyof typeof TOOLS; pool: nu
   standalone: { twin: null, tool: "trades", pool: 0 },
   monthly: { twin: twinOrder("2026-03-10T15:00:00Z", "Sell", "MSFT", 0.5, 70, 1), tool: "trades", pool: 3400, monthly: true },
 };
-const kinds = Object.keys(owner) as Kind[];
-type Books = "saved" | "saved without facts" | "journal only";
-type Outcome = "booked" | "nothing left" | "held";
-/** A movement booked without the conversion, or held by a rule that has nothing to do with it. */
-function expected(before: Source, after: Source, first: Kind, second: Kind, saved: Books): Outcome {
-  // A month in one journal stands alone: its trades are not added to or taken out of it, and it takes no month that has entries of its own.
-  if ((first === "monthly" && second !== "income") || (second === "monthly" && first !== "income")) return "held";
-  // Income of 08:30 comes too late once the conversion of 09:00 has left the pool.
-  if (first === "standalone" && second === "income") return "held";
-  // Lots go on from the last closing day, so a day is not read twice with them. From MCP every sale needs lots.
-  if ((after === "mcp" && second === "sale" && first === "buy") || (first === "sale" && second !== "income" && (before === "mcp" || after === "mcp"))) return "held";
-  // The saved history is gone although the journals name their cost method or month.
-  if (saved === "journal only" && second === "income" && (first === "monthly" || (first === "sale" && before === "mcp"))) return "held";
-  // A month from MCP is not booked beside a conversion claimed from the CSV.
-  if (saved !== "journal only" && second === "monthly" && before === "csv" && after === "mcp") return "held";
-  return second === "standalone" ? "nothing left" : "booked";
-}
 const broker = (env: Env) => env.created[0]!.postings!.filter(posting => posting.accounts_id === 1120).map(posting => [posting.type, posting.amount]);
 async function bookOwner(first: Kind, usd: number, source: Source) {
   const { twins, conversion, ...booking } = owner[first](usd);
@@ -124,66 +110,173 @@ async function bookOwner(first: Kind, usd: number, source: Source) {
   return { start, twins, conversion };
 }
 
-describe.each([["csv", "mcp"], ["mcp", "csv"], ["csv", "csv"], ["mcp", "mcp"]] as const)("a booked conversion is never available to anything else (%s, then %s)", (before, after) => {
-  const cases = kinds.flatMap(first => kinds.flatMap(second => ([34, 33.99] as const).flatMap(usd => (["saved", "saved without facts", "journal only"] as const).map(saved => ({ first, second, usd, saved })))))
-    .filter(({ first, second, usd, saved }) =>
-      // MCP months take only conversions of exactly the trade's amount.
-      !(first === "monthly" && before === "mcp" && usd !== 34) &&
-      (before === after ? saved === "saved" && usd === 34 : saved === "saved" || (usd === 33.99 && first !== "monthly" && second !== "monthly") || (usd === 34 && (first === "monthly") !== (second === "monthly") && (first === "income" || second === "income"))));
+/** Conversions of the reading that neither the saved history, a pool event or a journal, nor this answer accounts for. */
+function lost(source: Source, twins: readonly Twin[], env: Env, shown: string): string[] {
+  const rows = source === "csv" ? parseAccountStatement(lightyearStatementCsv(twinRows(twins))) : parseActivity(args("trades", "mcp", twins, false).mcp_activity)!.rows;
+  const saved = new Set(claimed()), known = JSON.stringify([events(env), [...env.ledger.values()].map(journal => journal.document_number), history()]) + shown;
+  return statementConversions(rows).flatMap(({ reference, facts }) => known.includes(reference) || saved.has(facts) ? [] : [reference]);
+}
+const text = (...payloads: unknown[]) => JSON.stringify(payloads);
+const MORNING = "2026-03-10T09:00:00Z", NEXT = "2026-03-10T09:00:15Z";
 
-  it.each(cases)("$first, then $second, USD $usd, $saved", async ({ first, second, usd, saved }) => {
-    const { start, twins } = await bookOwner(first, usd, before), next = user[second];
-    const claims = claimed();
-    expect(claims).toHaveLength(first === "standalone" ? 0 : 1);
-    if (saved === "saved without facts") tradeHistory.replace(history().map(({ conversion_facts: _facts, ...row }) => row));
-    if (saved === "journal only") tradeHistory.replace([]);
-    const recorded = JSON.stringify(history()), logged = JSON.stringify(events(start)), balance = pool(start);
-
+describe.each(["csv", "mcp"] as const)("one source: what could have used a booked conversion is held, never booked another way (%s)", source => {
+  // Income of 08:30 comes before the conversion, the sale of 15:00 after it: pairing within a day ignores the order for trades.
+  const cases = (["income", "sale", "standalone"] as const).flatMap(first => (["income", "sale"] as const).map(second => [first, second] as const));
+  it.each([...cases, ["buy", "buy"] as const].flatMap(([first, second]) => [34, 33.99].map(usd => [first, second, usd] as const)))("%s, then %s (USD %d)", async (first, second, usd) => {
+    const { start, twins } = await bookOwner(first, usd, source), next = user[second];
+    const recorded = text(history()), logged = text(events(start)), all = [...twins, next.twin!];
     const env = tool(next.tool, start);
-    const { dry, exec } = await env.book(args(next.tool, after, [...twins, ...(next.twin ? [next.twin] : [])], !!next.monthly));
-    const shown = JSON.stringify([dry.payload, exec.payload]), outcome = expected(before, after, first, second, saved);
-    if (outcome === "booked") {
-      expect(env.created, shown).toHaveLength(1);
-      expect(pool(env)).toBe(balance + next.pool);
-      // 34 USD at the ECB rate 1.20, or from the pool at 0.90.
-      expect(broker(env)).toEqual([second === "buy" ? ["C", 30.6] : ["D", 28.33]]);
-      expect(claimed().filter(facts => claims.includes(facts))).toHaveLength(saved === "saved" ? claims.length : 0);
-    } else {
-      expect(env.created, shown).toHaveLength(0);
-      expect(JSON.stringify(events(env))).toBe(logged);
-      expect(JSON.stringify(history())).toBe(recorded);
-      if (outcome === "nothing left") expect(dry.payload.category, shown).toBeUndefined();
-      else expect(shown).toMatch(/lightyear_(trade_history|cost_basis|monthly)_review|lightyear_booking_frequency_mismatch|usd_pool_backdated_event|invalid_conversion_pair/);
+    const { dry, exec } = await env.book(args(next.tool, source, all, false));
+    const shown = text(dry.payload, exec.payload);
+    expect(env.created, shown).toHaveLength(0);
+    expect(text(events(env))).toBe(logged);
+    expect(text(history())).toBe(recorded);
+    // With lots, a sale from MCP of an already booked day stops before the reading is paired.
+    if (!(source === "mcp" && first === "sale" && second === "sale")) expect(shown).toMatch(/It could have used the conversion of .* on 2026-03-10 at 09:00:15 UTC, which journal\(s\) 9001 already includes/);
+    expect(lost(source, all, env, shown)).toEqual([]);
+  });
+
+  it.each(["income", "sale"] as const)("%s, then a purchase that the conversion cannot have paid", async first => {
+    const { start, twins } = await bookOwner(first, 34, source);
+    if (source === "mcp" && first === "sale") return;
+    const env = tool("trades", start), all = [...twins, user.buy.twin!];
+    const { dry } = await env.book(args("trades", source, all, false));
+    expect(env.created, text(dry.payload)).toHaveLength(1);
+    expect(broker(env)).toEqual([["C", 30.6]]);
+    expect(pool(env)).toBe(100000 - 3400);
+  });
+
+  it("round 4, B3: the morning's dividend is held when the trades were booked first and the sale took its conversion", async () => {
+    for (const usd of [34, 33.99]) {
+      process.env.EARVELDAJA_RULES_DIR = join(mkdtempSync(join(tmpdir(), "ly-owner-")), "accounting-rules");
+      resetAccountingRulesCache();
+      const twins = [twinIncome(MORNING, "Dividend", "USD", usd === 34 ? 40 : 39.99, 6), twinConversion(NEXT, "USD", usd, 27.2), twinOrder("2026-03-10T15:00:00Z", "Sell", "AMD", 0.25, 140, 1)];
+      const trades = tool("trades"), first = await trades.book(args("trades", source, twins, false));
+      expect(trades.created, text(first.dry.payload)).toHaveLength(1);
+      expect(history()).toEqual([expect.objectContaining({ kind: "Sell", conversion_reference: expect.any(String) })]);
+      const income = tool("distributions", trades), { dry, exec } = await income.book(args("distributions", source, twins, false));
+      const shown = text(first.dry.payload, dry.payload, exec.payload);
+      expect(income.created, shown).toHaveLength(0);
+      expect(events(income)).toEqual([]);
+      expect(shown).toMatch(/which journal\(s\) 9001 already includes/);
+      expect(lost(source, twins, income, shown)).toEqual([]);
     }
+  });
+
+  it("round 4, MAJOR: a later conversion of income that kept its USD is booked by itself", async () => {
+    const early = [twinIncome(MORNING, "Dividend", "USD", 40, 6), twinConversion(NEXT, "USD", 34, 28.33), twinIncome("2026-03-10T10:00:00Z", "Interest", "USD", 34)];
+    const income = tool("distributions"), first = await income.book(args("distributions", source, early, false));
+    expect(income.created, text(first.dry.payload)).toHaveLength(2);
+    expect(events(income)).toEqual([expect.objectContaining({ kind: "distribution_in", usd_cents: 3400 })]);
+    const all = [...early, twinConversion("2026-03-10T16:00:00Z", "USD", 34, 28.33)];
+    const again = tool("distributions", income);
+    expect((await again.book(args("distributions", source, all, false))).exec.payload.new_entries).toBe(0);
+    const trades = tool("trades", again), { dry } = await trades.book(args("trades", source, all, false));
+    expect(events(trades).map(event => [event.kind, event.usd_cents]), text(dry.payload)).toEqual([["distribution_in", 3400], ["conversion_out", -3400]]);
+    expect(pool(trades)).toBe(100000);
+    expect(lost(source, all, trades, text(dry.payload))).toEqual([]);
+  });
+
+  it("round 4, B1: a cash-fund distribution is held beside a conversion that has its own journal", async () => {
+    const { start, conversion } = await bookOwner("standalone", 34, source);
+    tradeHistory.replace([]);
+    const all = [twinIncome(MORNING, "Distribution", "USD", 34), conversion];
+    const income = tool("distributions", start), { dry, exec } = await income.book(args("distributions", source, all, false));
+    expect(income.created, text(dry.payload)).toHaveLength(0);
+    expect(text(dry.payload, exec.payload)).toContain("which journal(s) 9001 already includes");
+    expect(pool(income)).toBe(100000 - 3400);
   });
 });
 
-describe("the examples of review round 3", () => {
-  it("a sale that keeps its USD does not take the conversion of the morning's dividend", async () => {
-    const morning = [twinIncome("2026-03-10T09:00:00Z", "Dividend", "USD", 40, 6), twinConversion("2026-03-10T09:00:15Z", "USD", 34, 27.2)];
-    const income = tool("distributions");
-    expect((await income.book(args("distributions", "csv", morning, false))).exec.payload.new_entries).toBe(1);
-    const trades = tool("trades", income);
-    const { dry } = await trades.book(args("trades", "mcp", [...morning, twinOrder("2026-03-10T15:00:00Z", "Sell", "AMD", 0.25, 140, 1)], false));
-    expect(trades.created, JSON.stringify(dry.payload)).toHaveLength(1);
-    expect(events(trades)).toEqual([expect.objectContaining({ kind: "sell_in", usd_cents: 3400, eur_cents: 2833 })]);
-    expect(pool(trades)).toBe(103400);
+describe("one source: an income journal with a bare number and no saved history (round 3 and round 4, B2)", () => {
+  const legacy = (twin: Twin, net: number, tax: number, prefix: string): Env => ({ store: tool("trades").store, ledger: new Map([[50, { id: 50, title: "Dividend", document_number: `${prefix}${twin.rows[0]![1]}`, effective_date: "2026-03-10", registered: true, is_deleted: false,
+    postings: [{ accounts_id: 1120, type: "D", amount: net }, ...(tax ? [{ accounts_id: 8610, type: "D", amount: tax }] : []), { accounts_id: 8320, type: "C", amount: net + tax }] } as Journal]]) } as unknown as Env);
+
+  it.each(["", "LY:"])("a later sale is held, and the conversion stays with the income (%s)", async prefix => {
+    const income = twinIncome(MORNING, "Interest", "USD", 34), all = [income, twinConversion(NEXT, "USD", 34, 27.2), twinOrder("2026-03-10T15:00:00Z", "Sell", "AMD", 0.25, 140, 1)];
+    const trades = tool("trades", legacy(income, 27.2, 0, prefix)), { dry } = await trades.book(args("trades", "csv", all, false));
+    expect(trades.created, text(dry.payload)).toHaveLength(0);
+    expect(events(trades)).toEqual([]);
+    expect(text(dry.payload)).toContain("which journal(s) 50 already includes");
   });
 
-  it.each(["saved", "journal only"] as const)("an old booking that took a conversion from before the income, a cent apart, keeps it (%s)", async saved => {
-    const twins = [twinConversion("2026-03-10T08:00:00Z", "USD", 33.99, 27.2), twinIncome("2026-03-10T09:00:00Z", "Dividend", "USD", 40, 6)];
-    const reference = twins[1]!.rows[0]![1]!;
-    const journal: Journal = { id: 50, title: "Lightyear tulu: AMD (US0079031078)", document_number: `LY:${reference}`, effective_date: "2026-03-10", registered: true, is_deleted: false,
-      postings: [{ accounts_id: 1120, type: "D", amount: 27.2 }, { accounts_id: 8610, type: "D", amount: 4.8 }, { accounts_id: 8320, type: "C", amount: 32 }] };
-    if (saved === "saved") tradeHistory.upsert([{ reference, conversion_reference: twins[0]!.rows[0]![1]!, date: "2026-03-10", journal_id: 50, kind: "Distribution", ticker: "", isin: "",
-      postings: journal.postings!.map(posting => ({ accounts_id: posting.accounts_id, accounts_dimensions_id: null, type: posting.type as "D" | "C", amount_cents: Math.round(posting.amount * 100) })) }]);
-    for (const source of ["csv", "mcp"] as const) {
-      const trades = tool("trades", { store: tool("trades").store, ledger: new Map([[50, journal]]) } as unknown as Env);
-      const { dry } = await trades.book(args("trades", source, twins, false));
-      expect(trades.created, JSON.stringify(dry.payload)).toHaveLength(0);
-      expect(events(trades)).toEqual([]);
-    }
+  it.each(["", "LY:"])("a conversion a cent apart and before the income is not booked by itself (%s)", async prefix => {
+    const income = twinIncome(MORNING, "Dividend", "USD", 40, 6), all = [twinConversion("2026-03-10T08:00:00Z", "USD", 33.99, 27.2), income];
+    const trades = tool("trades", legacy(income, 27.2, 4.8, prefix)), { dry } = await trades.book(args("trades", "csv", all, false));
+    expect(trades.created, text(dry.payload)).toHaveLength(0);
+    expect(events(trades)).toEqual([]);
   });
+
+  it("a conversion that the journal may have used, but with another amount, is held and named", async () => {
+    const income = twinIncome(MORNING, "Dividend", "USD", 40, 6), all = [twinConversion("2026-03-10T08:00:00Z", "USD", 33.99, 27.2), income];
+    const trades = tool("trades", legacy(income, 26, 4.8, "")), { dry } = await trades.book(args("trades", "csv", all, false));
+    expect(trades.created, text(dry.payload)).toHaveLength(0);
+    expect(text(dry.payload)).toContain("journal(s) 50 may already include the conversion of 33.99 USD on 2026-03-10 at 08:00:00 UTC");
+    expect(lost("csv", all, trades, text(dry.payload))).toEqual([]);
+  });
+});
+
+describe.each([["csv", "mcp"], ["mcp", "csv"]] as const)("a day belongs to one source (%s, then %s)", (before, after) => {
+  const later = (kind: "income" | "sale" | "buy") => ({ income: twinIncome("2026-03-12T08:30:00Z", "Interest", "USD", 34), sale: twinOrder("2026-03-12T15:00:00Z", "Sell", "MSFT", 0.5, 70, 1), buy: twinOrder("2026-03-12T09:00:20Z", "Buy", "MSFT", 0.5, 66, 1) })[kind];
+  const saved = ["saved", "journal only"] as const;
+  const cases = (["income", "buy", "sale", "standalone"] as const).flatMap(first => (["income", "buy", "sale"] as const).flatMap(second => saved.map(books => ({ first, second, books }))));
+
+  it.each(cases)("$first, then $second: the same day is only listed, the next one booked ($books)", async ({ first, second, books: kept }) => {
+    const { start, twins } = await bookOwner(first, 34, before), next = user[second];
+    if (kept === "journal only") tradeHistory.replace([]);
+    const logged = text(events(start)), all = [...twins, next.twin!];
+    const same = tool(next.tool, start), { dry, exec } = await same.book(args(next.tool, after, all, false));
+    const shown = text(dry.payload, exec.payload);
+    expect(same.created, shown).toHaveLength(0);
+    expect(text(events(same))).toBe(logged);
+    // Sales of an earlier day stop a run with lots. Everything else is listed with the way out.
+    expect(shown).toMatch(before === "csv" ? /2026-03-10 belongs to the Account Statement CSV.*Book this day from the Account Statement CSV/ : /2026-03-10 belongs to Lightyear MCP activity.*Book this day from Lightyear MCP activity/);
+
+    const own = tool(next.tool, start), balance = pool(start);
+    // Sales from MCP need lots, and lots go on from the last closing day. Without the saved history nothing goes on from a sale with lots.
+    if (second === "sale" || (first === "sale" && (second === "buy" || (kept === "journal only" && before === "mcp")))) return;
+    const booking = await own.book(args(next.tool, after, [...twins, later(second)], false));
+    expect(own.created, text(booking.dry.payload)).toHaveLength(1);
+    expect(own.created[0]).toHaveProperty("effective_date", "2026-03-12");
+    expect(pool(own)).toBe(balance + (second === "buy" ? -3400 : 3400));
+  });
+
+  it("holds the half of a conversion and its purchase that lies on this side of midnight", async () => {
+    const earlier = tool("trades"), day = twinOrder("2026-03-10T10:00:00Z", "Buy", "AMD", 0.5, 132, 1);
+    expect((await earlier.book(args("trades", before, [day], false))).exec.payload.created).toBe(1);
+    const all = [day, twinConversion("2026-03-10T23:59:50Z", "EUR", 27.3, 34, 0.1), twinOrder("2026-03-11T00:00:05Z", "Buy", "MSFT", 0.5, 66, 1)];
+    const env = tool("trades", earlier), logged = text(events(env)), { dry, exec } = await env.book(args("trades", after, all, false));
+    expect(env.created, text(dry.payload)).toHaveLength(0);
+    expect(text(events(env))).toBe(logged);
+    expect(text(dry.payload)).toContain("on the other side of midnight");
+    expect(lost(after, all, env, text(dry.payload, exec.payload))).toEqual([]);
+  });
+});
+
+it("a day that both sources booked, and a month mixed under 0.64, belong to neither", async () => {
+  const journal = (id: number, document_number: string, effective_date: string) => [id, { id, title: "Lightyear", document_number, effective_date, registered: true, is_deleted: false,
+    postings: [{ accounts_id: 1120, type: "C", amount: 10 }, { accounts_id: 1550, type: "D", amount: 10 }] } as Journal] as const;
+  const day = [journal(50, "LY:OR-CSV1", "2026-03-10"), journal(51, "LY:OR-MCP-0123456789ABCDEF0123456789ABCDEF", "2026-03-10")];
+  const month = [journal(60, "LY:MONTH:TESTACCT1:2026-03", "2026-03-31"), journal(51, "LY:OR-MCP-0123456789ABCDEF0123456789ABCDEF", "2026-03-20")];
+  for (const [ledger, named] of [[day, /2026-03-10 belongs to neither Lightyear source.*journal\(s\) 50, 51.*Compare this row with those journals.*book it by hand with create_journal and document_number LY:/], [month, /2026-03-10 belongs to neither Lightyear source.*journal\(s\) 51, 60.*book it by hand/]] as const) {
+    for (const source of ["csv", "mcp"] as const) {
+      const env = tool("trades", { store: tool("trades").store, ledger: new Map(ledger) } as unknown as Env);
+      const { payload } = await env.run(args("trades", source, [user.buy.twin!], false));
+      expect(payload.new_entries, text(payload)).toBe(0);
+      expect(text(payload)).toMatch(named);
+    }
+  }
+});
+
+it("a journal made by hand closes only its own day, and only for MCP", async () => {
+  const ledger = new Map([[50, { id: 50, title: "aktsiad", document_number: "KD-7", effective_date: "2026-03-10", registered: true, is_deleted: false,
+    postings: [{ accounts_id: 1120, type: "C", amount: 10 }, { accounts_id: 1550, type: "D", amount: 10 }] } as Journal]]);
+  const twins = [twinOrder("2026-03-09T10:00:00Z", "Buy", "AMD", 0.25, 132, 1), user.buy.twin!];
+  const from = async (source: Source) => { const env = tool("trades", { store: tool("trades").store, ledger } as unknown as Env); return (await env.run(args("trades", source, twins, false))).payload; };
+  const mcp = await from("mcp");
+  expect(mcp.new_entries, text(mcp)).toBe(1);
+  expect(text(mcp)).toMatch(/On 2026-03-10 journal\(s\) 50 on the Lightyear broker account has no Lightyear reference.*book it by hand/);
+  expect((await from("csv")).new_entries).toBe(2);
 });
 
 describe("the check directly before a write does not depend on the pairing", () => {

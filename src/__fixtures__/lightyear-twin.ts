@@ -49,12 +49,12 @@ export function twinConversion(time: string, from: "EUR" | "USD", paid: number, 
       details: { fromAmount: money(paid, from), toAmount: money(received, to), rate, fee: money(fee, from) } },
   };
 }
-export function twinIncome(time: string, kind: "Dividend" | "Interest", currency: "EUR" | "USD", gross: number, tax = 0, bookedTime = time): Twin {
-  const security: TwinSecurity = currency === "USD" ? "AMD" : "SAP", shown = kind === "Dividend";
+export function twinIncome(time: string, kind: "Dividend" | "Interest" | "Distribution", currency: "EUR" | "USD", gross: number, tax = 0, bookedTime = time): Twin {
+  const fund = kind === "Distribution", security: TwinSecurity = fund ? "ICSUSSDP" : currency === "USD" ? "AMD" : "SAP", shown = kind !== "Interest";
   return {
     rows: [[csvTime(time), `IN-${time.replace(/\D/g, "")}`, shown ? security : "", shown ? SECURITIES[security].isin : "", kind, "", currency, "", printed(gross), "0", "0", printed(gross - tax), printed(tax)]],
-    item: { type: kind.toUpperCase(), state: "COMPLETE", time, bookedTime, ...(shown ? { instrumentId: security } : {}), amount: money(gross - tax, currency),
-      details: { grossAmount: money(gross, currency), netAmount: money(gross - tax, currency), taxAmount: money(tax, currency), originalCurrency: currency, payoutCurrency: currency } },
+    item: { type: fund ? "INTEREST" : kind.toUpperCase(), state: "COMPLETE", time, bookedTime, ...(shown ? { instrumentId: security } : {}), amount: money(gross - tax, currency),
+      details: { grossAmount: money(gross, currency), netAmount: money(gross - tax, currency), taxAmount: money(tax, currency), originalCurrency: currency, payoutCurrency: currency, ...(fund ? { isSavingsInstrument: true } : {}) } },
   };
 }
 export function twinDeposit(time: string, amount: number): Twin {

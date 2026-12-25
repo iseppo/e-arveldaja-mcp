@@ -49,8 +49,6 @@ interface DistributionsProjectionParams {
   ownRefCandidates?: ReadonlyMap<number, number[]>;
   /** row_index of rows whose legacy-booking check hit the request budget. */
   legacyCheckIncomplete?: ReadonlySet<number>;
-  /** row_index → journals of the other Lightyear source (CSV / MCP) that may book the row. */
-  otherSourceCandidates?: ReadonlyMap<number, number[]>;
   seedWarnings: string[];
   broker_account: number;
   broker_dimension_id?: number;
@@ -150,7 +148,6 @@ export function routeDistributionReviews(params: {
   ownRefCandidates: ReadonlyMap<number, number[]>;
   legacyCandidates: ReadonlyMap<number, number[]>;
   incompleteRows: ReadonlySet<number>;
-  otherSourceCandidates?: ReadonlyMap<number, number[]>;
   warnings: string[];
 }): {
   distributions: LightyearDistribution[];
@@ -201,12 +198,11 @@ export function routeDistributionReviews(params: {
     if (incompleteRows.has(d.row_index) && isBookableDistribution(d)) return { ...d, fx_review_reason: fxReason("legacy_check_incomplete") };
     return d;
   });
-  const reviewCandidates = mergeCandidateMaps(legacyCandidates, ownRefCandidates, conflictCandidates, params.otherSourceCandidates ?? new Map());
+  const reviewCandidates = mergeCandidateMaps(legacyCandidates, ownRefCandidates, conflictCandidates);
   for (const d of distributions) {
     const reason = d.fx_review_reason;
     const ids = reviewCandidates.get(d.row_index);
-    if (ids && reason && (reason.code === "possible_existing_journal" || reason.code === "reference_journal_date_mismatch" || reason.code === "reference_journal_conflict" ||
-        reason.code === "lightyear_other_source_journal")) {
+    if (ids && reason && (reason.code === "possible_existing_journal" || reason.code === "reference_journal_date_mismatch" || reason.code === "reference_journal_conflict")) {
       warnings.push(`${distributionWarning(d.reference, reason)} Candidate journal id(s): ${ids.join(", ")}.`);
     } else if (reason?.code === "legacy_check_incomplete") {
       warnings.push(distributionWarning(d.reference, reason));
@@ -231,9 +227,9 @@ export function distributionManualResult(
 ): Record<string, unknown> {
   const code = distribution.fx_review_reason?.code;
   const candidates = code === "possible_existing_journal" || code === "reference_journal_date_mismatch" || code === "reference_conflict" ||
-      code === "reference_journal_conflict" || code === "lightyear_other_source_journal"
+      code === "reference_journal_conflict"
     ? reviewCandidates?.get(distribution.row_index)
-    : undefined;
+    : distribution.candidate_journal_ids;
   return {
     ...distributionSourceFields(distribution),
     status: "manual_review",
@@ -263,6 +259,10 @@ export function distributionPostings(dist: LightyearDistribution, params: Pick<D
   return postings;
 }
 
+export function distributionTitle({ ticker, isin, type }: Pick<LightyearDistribution, "ticker" | "isin" | "type">): string {
+  return `Lightyear tulu: ${ticker ? `${ticker} (${isin})` : type === "Reward" ? "boonus" : "intress"}`;
+}
+
 export function computeDistributionsProjection(params: DistributionsProjectionParams): DistributionsProjection {
   const existingRefs = params.existing.refs;
   const warnings: string[] = [...params.seedWarnings];
@@ -273,7 +273,6 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
     ownRefCandidates: params.ownRefCandidates ?? new Map(),
     legacyCandidates: params.legacyCandidates ?? new Map(),
     incompleteRows: params.legacyCheckIncomplete ?? new Set(),
-    otherSourceCandidates: params.otherSourceCandidates,
     warnings,
   });
   const bookable = distributions.filter(isBookableDistribution);
@@ -306,9 +305,7 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
     const grossEur = dist.gross_eur;
     if (netEur === null || taxEur === null || feeEur === null || grossEur === null) continue;
     const postings = distributionPostings(dist, params);
-    const title = dist.ticker
-      ? `Lightyear tulu: ${dist.ticker} (${dist.isin})`
-      : `Lightyear tulu: ${dist.type === "Reward" ? "boonus" : "intress"}`;
+    const title = distributionTitle(dist);
     commands.push({
       reference: dist.reference,
       ...(dist.fx_provenance?.source === "statement_conversion"

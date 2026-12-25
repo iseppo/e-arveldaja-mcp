@@ -19,7 +19,6 @@ import {
   type DistributionsProjection,
 } from "./distribution-projection.js";
 import { BookingGuard } from "../booking-guard.js";
-import { crossSourceDistributionHolds } from "./cross-source.js";
 import {
   findDistributionOwnRefMismatches,
   checkExistingReferences,
@@ -114,11 +113,11 @@ export interface LightyearDistributionsPlanInput {
   rows: AccountStatementRow[];
   distributions: LightyearDistribution[];
   warnings: string[];
-  /** Journals that may already have used the conversion of an income, by its reference: held like income of the other source. */
-  unclearConversions?: ReadonlyMap<string, number[]>;
   inLock: boolean;
   /** The chart, for the legacy-booking check. */
   chart: Account[];
+  /** Turns income of days this source may not book into review rows, and leaves out what the other source booked (day-source.ts). */
+  withoutClosedDays?: (distributions: LightyearDistribution[], journals: readonly Journal[]) => Promise<{ distributions: LightyearDistribution[]; warnings: string[] }>;
   accounts: {
     broker_account: number; broker_dimension_id?: number; income_account: number; interest_account: number;
     fund_distribution_account: number; reward_account: number; tax_account?: number; fee_account: number;
@@ -129,8 +128,9 @@ export interface LightyearDistributionsPlanInput {
 export async function planLightyearDistributions(input: LightyearDistributionsPlanInput): Promise<{ projection: DistributionsProjection; guard: BookingGuard }> {
   const { api, rows, accounts } = input;
   const guard = await BookingGuard.load(api);
-  const existing = resolveExistingRefs(guard.journals, input.distributions.map(d => ({ reference: d.reference, date: d.date })));
-  const distinct = new Map(input.distributions.filter(d => existing.refs.has(d.reference))
+  const { distributions: own, warnings } = await input.withoutClosedDays?.(input.distributions, guard.journals) ?? { distributions: input.distributions, warnings: [] };
+  const existing = resolveExistingRefs(guard.journals, own.map(d => ({ reference: d.reference, date: d.date })));
+  const distinct = new Map(own.filter(d => existing.refs.has(d.reference))
     .map(d => [JSON.stringify([d.reference, distributionContentKey(d)]), d]));
   // The booking fills an account's only dimension (validateProjectedPostings), so
   // the expected postings get the same fill before they are compared. Without the
@@ -147,19 +147,7 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
     return { reference: d.reference, date: d.date, cash: d.net_eur, postings: distributionPostings(d, accounts), filled_postings: filled };
   }), accounts);
   // Even conflicting earlier bookings reserve the reference and never route into the pool.
-  const otherSource = await crossSourceDistributionHolds({
-    api, journals: guard.journals, target: accounts, ownReferences: new Set(rows.map(row => row.reference)),
-    rows: input.distributions.filter(d => !existing.refs.has(d.reference))
-      .map(d => ({ row_index: d.row_index, reference: d.reference, date: d.date, net_eur: d.net_eur, bookable: isBookableDistribution(d),
-        type: d.type, ticker: d.ticker, isin: d.isin })),
-  });
-  for (const d of input.distributions) {
-    const ids = input.unclearConversions?.get(d.reference);
-    if (ids && !existing.refs.has(d.reference)) otherSource.set(d.row_index, [...new Set([...(otherSource.get(d.row_index) ?? []), ...ids])].sort((a, b) => a - b));
-  }
-  // The candidate ids go to candidate_journal_ids (result row, warning and plan fingerprint).
-  const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference))
-    .map(d => otherSource.has(d.row_index) ? { ...d, fx_review_reason: fxReason("lightyear_other_source_journal") } : d);
+  const unbooked = own.filter(d => !existing.refs.has(d.reference));
   const pool = await routeDistributionPool({ api, journals: guard.journals, store: input.store, key: input.poolKey, rows, distributions: unbooked, inLock: input.inLock });
   const ordinaryHolds = poolHoldsForOrdinaryRows(input.store, new Set(pool.distributions
     .filter(d => !pool.poolEvents.has(d.row_index) && isBookableDistribution(d))
@@ -168,7 +156,7 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
     const hold = ordinaryHolds.get(d.reference);
     return [d.row_index, hold ? { ...d, fx_review_reason: hold } : d];
   }));
-  const distributions = input.distributions.map(d => routedByIndex.get(d.row_index) ?? d);
+  const distributions = own.map(d => routedByIndex.get(d.row_index) ?? d);
   const conflictedRefs = findConflictedDistributionReferences(distributions);
   const dayIndex = indexJournalsByDay(guard.journals);
   const ownRefCandidates = findDistributionOwnRefMismatches(dayIndex, distributions, existing, conflictedRefs);
@@ -177,7 +165,7 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
   );
   const projection = computeDistributionsProjection({
     distributions, existing, conflictedRefs,
-    legacyCandidates: legacy.candidates, ownRefCandidates, legacyCheckIncomplete: legacy.incomplete, otherSourceCandidates: otherSource, seedWarnings: input.warnings,
+    legacyCandidates: legacy.candidates, ownRefCandidates, legacyCheckIncomplete: legacy.incomplete, seedWarnings: [...input.warnings, ...warnings],
     ...accounts, poolEvents: pool.poolEvents,
   });
   return { projection, guard };

@@ -225,6 +225,9 @@ export function lightyearFundingTickers(skipSet: ReadonlySet<string>): Set<strin
 }
 
 export const FUNDING_WINDOW_SECONDS = 60;
+export function withinFundingWindow(ts: number, convTs: number): boolean {
+  return Math.abs(ts - convTs) <= FUNDING_WINDOW_SECONDS;
+}
 
 export function fxReviewWarning(
   tradeReference: string,
@@ -302,7 +305,7 @@ function assignOneToOne(
       const ts = tradeTs.get(index) ?? null;
       for (const candidate of candidates.get(index)!) {
         const convTs = conversionTs.get(candidate.ref) ?? null;
-        if (ts !== null && convTs !== null && Math.abs(ts - convTs) <= FUNDING_WINDOW_SECONDS) near.push([index, candidate.ref]);
+        if (ts !== null && convTs !== null && withinFundingWindow(ts, convTs)) near.push([index, candidate.ref]);
       }
     }
     const tradeDegree = new Map<number, number>();
@@ -371,7 +374,10 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
   /** The one rule for booked conversions: only the movement that used it can have it, and that movement has no other. */
   const users = bookedConversionUsers(rows);
   const settled = new Set(users.values());
-  const usable: UsableConversion = (conversion, trade) => users.has(conversion) ? users.get(conversion) === trade : !settled.has(trade);
+  /** Rows the books hold, and movements whose USD stayed at Lightyear: no conversion for them and none from them. */
+  const heldBy = new Map(rows.flatMap(row => row.held_by !== undefined ? [[row.reference, row.held_by] as const] : []));
+  const without = new Set([...heldBy.keys(), ...rows.flatMap(row => row.kept_usd ? [row.reference] : [])]);
+  const usable: UsableConversion = (conversion, trade) => !without.has(conversion) && !without.has(trade) && (users.has(conversion) ? users.get(conversion) === trade : !settled.has(trade));
 
   const consumedConversions = new Set<string>();
   const fxWarnings: TradeExtractionWarning[] = [];
@@ -461,7 +467,7 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
     if (state === "ambiguous") poolTradeState.set(row.row_index, "ambiguous");
     const ref = assignment.pairs.get(index);
     if (ref === undefined) {
-      failures.set(trade, { reason: fxReason("invalid_conversion_pair") });
+      failures.set(trade, { reason: heldBy.has(trade.reference) ? fxReason("lightyear_conversion_claimed", heldBy.get(trade.reference)) : fxReason("invalid_conversion_pair") });
       continue;
     }
     poolTradeState.set(row.row_index, "paired");
@@ -534,6 +540,10 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
   const traded = new Set(trades.map(trade => trade.reference));
   const present = new Set(rows.map(row => row.reference));
   for (const [ref, user] of users) if ((traded.has(user) || !present.has(user)) && !conversionPairing.has(ref) && !fundedConversionRefs.has(ref)) conversionPairing.set(ref, "ambiguous");
+
+  for (const row of rows) if (row.type === "Conversion" && row.held_by !== undefined && normalizedCurrency(row.ccy) !== "EUR") {
+    fxWarnings.push({ reference: row.reference, ticker: "", text: fxReviewWarning(row.reference, fxReason("lightyear_conversion_claimed", row.held_by)) });
+  }
 
   // Keep the original reservation even when the price or tax is wrong.
   // Releasing a paired conversion here could fund another order. A held
@@ -613,7 +623,8 @@ function poolTradePass(
     edges.set(entry.trade, linked);
     for (const conversion of linked) conversionDegree.set(conversion.ref, (conversionDegree.get(conversion.ref) ?? 0) + 1);
   }
-  const markPool = (entry: typeof prepared[number], pool: TradePool, reason: FxReviewReason = fxReason("usd_pool_funded")) => {
+  const markPool = (entry: typeof prepared[number], pool: TradePool, valued: FxReviewReason = fxReason("usd_pool_funded")) => {
+    const reason = entry.trade.fx_review_reason?.code === "lightyear_conversion_claimed" ? entry.trade.fx_review_reason : valued;
     entry.trade.pool = pool;
     entry.trade.fx_review_reason = reason;
     fxWarnings[entry.warningIndex] = { reference: entry.trade.reference, ticker: entry.trade.ticker, text: fxReviewWarning(entry.trade.reference, reason, pool.conversion_ref ?? undefined) };

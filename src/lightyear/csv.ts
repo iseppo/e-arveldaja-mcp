@@ -26,6 +26,10 @@ export interface AccountStatementRow {
   tax_amount: number;
   /** Set by the server on both rows of a conversion that is already booked: the movement that used it, or the conversion itself (booked-conversions.ts). No other movement gets it. */
   used_by?: string;
+  /** Set by the server: the USD pool log says that this movement kept its USD, so no conversion belongs to it. */
+  kept_usd?: true;
+  /** Set by the server: held, because another booking has or may have the conversion (booked-conversions.ts). Says which one. */
+  held_by?: string;
   /** Set by the server: `fx_rate` was taken from the dealt amounts, because the printed rate is too short for them (dealt-rates.ts). */
   rate_from_amounts?: true;
 }

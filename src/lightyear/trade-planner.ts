@@ -2,7 +2,7 @@ import type { ValidateUsdPoolParams } from "./usd-pool.js";
 import type { MonthlySummary } from "./monthly-buys.js";
 import { CostBasisLedger, CostBasisError, type CostBasisInput, type CostMethod } from "./cost-basis.js";
 import type { ApiContext } from "../tools/crud-tools.js";
-import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, statementReferences, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
+import { conflictsWithLoggedEvent, eventJournalGuidance, poolKeyId, poolRecordsFor, statementReferences, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type PoolKey, type UsdPoolStore } from "./usd-pool.js";
 import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
 import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
@@ -12,9 +12,10 @@ import {
   withinProceedsTolerance,
   matchSellsToCapitalGains,
   poolCommandReadiness,
+  type TradeResultRow,
   type TradesProjection,
 } from "./trade-projection.js";
-import { classifyTradeIntrinsicReadiness, extractTrades, fxReviewWarning } from "./trade-extraction.js";
+import { classifyTradeIntrinsicReadiness, extractTrades, fxReviewWarning, type InvestmentTrade } from "./trade-extraction.js";
 import { BookingGuard } from "../booking-guard.js";
 import { extractPoolConversions, valuePoolTrades } from "./trade-valuation.js";
 import { checkExistingReferences, findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
@@ -22,6 +23,9 @@ import { fxReason, normalizedCurrency, type FxReviewCode, type FxReviewReason } 
 import { USD_POOL_OPENING_WAITING_MESSAGE, usdPoolOpeningDecision } from "./pool-barrier.js";
 import { toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { poolHoldsForOrdinaryRows } from "./pool-records.js";
+import { bookedByOtherSource, type ClosedDay } from "./cross-source.js";
+import type { Journal } from "../types/api.js";
+import { wrapUntrustedOcr } from "../mcp-json.js";
 
 /** Inputs of one trades run after its files are read (shared by book_lightyear_trades and the Q5 rebuild). */
 export interface LightyearTradesPlanInput {
@@ -42,12 +46,26 @@ export interface LightyearTradesPlanInput {
   frozen?: FrozenFxOutcomes;
   ecb?: EcbRateDeps;
   inLock: boolean;
+  /** Days this source may not book (day-source.ts). What is not booked on them is listed, never booked. */
+  closed?: (days: Iterable<string>, journals: readonly Journal[]) => Promise<ReadonlyMap<string, ClosedDay>>;
   /** Read-only cost comparison only: EUR→USD conversions already in the simulated pool. */
   conversionsIn?: ReadonlySet<string>;
   accounts: {
     investment_account: number; investment_dimension_id?: number; broker_account: number; broker_dimension_id?: number;
     gainAccount: number; lossAccount: number; feeAccount: number; fxAccount: number;
   };
+}
+
+/** Rows of days that this source may not book, in order of date: those the other source clearly booked as duplicates, the rest with the way out. */
+function closedDayRows(rows: ReadonlyArray<InvestmentTrade | { reference: string; date: string }>, closed: (row: { reference: string; date: string }) => ClosedDay, journals: readonly Journal[]): TradeResultRow[] {
+  const isTrade = (row: InvestmentTrade | { reference: string; date: string }): row is InvestmentTrade => "ticker" in row;
+  const booked = bookedByOtherSource(journals, rows.filter(isTrade).map(row => ({ reference: row.reference, date: row.date, title: `Lightyear ${row.type}: ${row.quantity.toFixed(6)} ${row.ticker}` })));
+  return rows.map((row): TradeResultRow => {
+    const id = booked.get(row.reference), { message, ids } = closed(row);
+    return { reference: row.reference, ticker: isTrade(row) ? row.ticker : "", type: isTrade(row) ? row.type : "Conversion", date: row.date, eur_amount: 0,
+      ...(id !== undefined ? { status: "duplicate", journal_id: id, skip_reason: `Journal ${id} of the other Lightyear source has the same day, security, side and quantity.` }
+        : { status: "skipped", skip_reason: message, candidate_journal_ids: ids }) };
+  }).sort((a, b) => a.date.localeCompare(b.date));
 }
 
 /** The trades projection of one run: existing-journal checks, FIFO match, USD-pool valuation, journals. */
@@ -58,16 +76,28 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   }
   const ledger = input.cost_basis === undefined ? undefined : new CostBasisLedger(input.cost_basis, input.period, rows, skipSet);
   const extraction = extractTrades(rows, { fundingTickers });
-  const trades = extraction.trades.filter(t => !skipSet.has(t.ticker));
+  let trades = extraction.trades.filter(t => !skipSet.has(t.ticker));
   const gainsWarnings: string[] = [];
   const guard = await BookingGuard.load(api);
   // USD→EUR conversions no trade or distribution claims relieve the pool (plan Q4).
-  const statementConversions = extractPoolConversions(rows, extraction, fundingTickers);
+  const found = extractPoolConversions(rows, extraction, fundingTickers);
+  let statementConversions = found.conversions;
   const existing = resolveExistingRefs(guard.journals, [
     ...trades.map(t => ({ reference: t.reference, date: t.date })),
-    ...statementConversions.map(c => ({ reference: c.reference, date: c.date })),
+    ...[...statementConversions, ...found.unsupported].map(c => ({ reference: c.reference, date: c.date })),
   ]);
   const existingRefs = existing.refs;
+  const recorded = new Set((input.store.read() ?? []).flatMap(record => record.record === "event" ? [record.ref] : []));
+  const unbooked = [...trades, ...statementConversions, ...found.unsupported].filter(row => !existingRefs.has(row.reference) && !recorded.has(row.reference));
+  const closedDays = await input.closed?.(unbooked.map(row => row.date), guard.journals);
+  const closed = (row: { reference: string; date: string }) => existingRefs.has(row.reference) || recorded.has(row.reference) ? undefined : closedDays?.get(row.date);
+  const listed = closedDayRows([...trades, ...statementConversions, ...found.unsupported].filter(closed), row => closed(row)!, guard.journals);
+  if (ledger && listed.length) {
+    const last = listed.at(-1)!;
+    throw new CostBasisError(`${last.skip_reason} Positions cannot be carried past an order that is not booked here. Start the period after ${last.date}, with opening lots as of that day.`);
+  }
+  trades = trades.filter(trade => !closed(trade));
+  statementConversions = statementConversions.filter(conversion => !closed(conversion));
   if (ledger && trades.some(t => existingRefs.has(t.reference))) {
     throw new CostBasisError("The statement contains earlier bookings. Reconcile them and restart with the following period's opening positions.");
   }
@@ -166,6 +196,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const relevantFxWarnings = extraction.warnings.filter(warning => {
     if (skipSet.has(warning.ticker)) { suppressedWarnings.skipped_ticker += 1; return false; }
     if (existingRefs.has(warning.reference)) { suppressedWarnings.already_booked += 1; return false; }
+    if (listed.some(row => row.reference === warning.reference)) return false;
     return !poolRefs.has(warning.reference);
   });
   for (const trade of poolTrades) {
@@ -198,6 +229,19 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     ...input.accounts, poolKey: input.poolKey, conversions,
   });
   projection.suppressedWarnings = suppressedWarnings;
+  // No purchase uses it, and the USD pool does not take it. Without a pool command nothing else would say so.
+  const opening = input.poolKey && poolRecordsFor(input.store.read() ?? [], input.poolKey).opening?.as_of;
+  for (const row of input.conversionsIn ? [] : found.unsupported) {
+    if (existingRefs.has(row.reference) || closed(row) || (opening && row.date <= opening)) continue;
+    projection.warnings.push(`${wrapUntrustedOcr(row.reference)}: this conversion of ${row.date} into another currency belongs to no purchase in this reading. It is not booked.`);
+  }
+  if (listed.length) {
+    const date = (entry: TradesProjection["planned"][number]) => entry.kind === "command" ? entry.command.date : entry.row.date;
+    projection.planned = [...listed.map(row => ({ kind: "result" as const, row })), ...projection.planned].sort((a, b) => date(a).localeCompare(date(b)));
+    projection.totalTrades += listed.filter(row => row.type !== "Conversion").length;
+    const open = listed.filter(row => row.status !== "duplicate");
+    if (open.length) projection.warnings.push(`${open.length} movement(s) on days that this source may not book were not recognised as booked: ${[...new Set(open.map(row => row.skip_reason))].slice(0, 5).join(" ")}`);
+  }
   if (usdPoolOpening) projection.usdPoolOpening = usdPoolOpening;
   const poolRows = toPoolStatementRows(rows);
   for (const command of projection.commands) if (command.poolEvent) command.poolEvent = withPoolSource(command.poolEvent, poolRows);

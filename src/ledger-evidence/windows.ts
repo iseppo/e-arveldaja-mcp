@@ -156,14 +156,6 @@ export const EVIDENCE_POLICIES = {
     value: 1, unit: "calendar_days",
     question: "Around a Lightyear distribution's date, where may a hand-booked non-LY: journal of its net amount already book it?",
   },
-  lightyear_cross_source_trade: {
-    value: 1, unit: "calendar_days",
-    question: "How far apart may the CSV and MCP sources date the same trade (safety margin; both use UTC)?",
-  },
-  lightyear_cross_source_income_month: {
-    value: 1, unit: "calendar_days",
-    question: "How many days either side of an income row's calendar month may the other Lightyear source's income journal be dated (safety margin; both use UTC)?",
-  },
 } satisfies Record<string, EvidencePolicy>;
 
 export type EvidencePolicyName = keyof typeof EVIDENCE_POLICIES;
@@ -197,5 +189,3 @@ export const READING_MARKER_GROSS_TOLERANCE = EVIDENCE_POLICIES.reading_indeterm
 export const RECEIPT_SAME_GROSS_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_same_gross.value;
 export const RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_attachment_priority.value;
 export const LIGHTYEAR_LEGACY_DISTRIBUTION_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_legacy_distribution.value;
-export const LIGHTYEAR_CROSS_SOURCE_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_cross_source_trade.value;
-export const LIGHTYEAR_INCOME_MONTH_PAD_DAYS = EVIDENCE_POLICIES.lightyear_cross_source_income_month.value;

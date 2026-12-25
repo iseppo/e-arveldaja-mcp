@@ -3,7 +3,7 @@ import { classifyStatementPool, poolSourceDigest, type PoolStatementRow } from "
 import type { PendingPoolEvent } from "./projection-types.js";
 import { extractTrades, tradeReservedConversionRefsWithFunding, type TradeExtractionResult } from "./trade-extraction.js";
 import { extractDistributions, type DistributionExtractionResult } from "./distribution-extraction.js";
-import { isMcpReference } from "./cross-source.js";
+import { isMcpReference } from "./day-source.js";
 import type { StatementPoolEvent, UsdPoolRecord } from "./usd-pool.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
 

@@ -58,6 +58,8 @@ export interface LightyearDistribution {
   tax_eur: number | null;
   fx_provenance: DistributionFxProvenance | null;
   fx_review_reason: FxReviewReason | null;
+  /** Journals that the review reason is about. */
+  candidate_journal_ids?: number[];
 }
 
 export interface DistributionExtractionResult {
@@ -191,7 +193,7 @@ export function extractDistributions(
     const nominalFailure = day === null
       ? fxReason("invalid_date")
       : nominalDistributionFailure(source, distribution.currency);
-    const canProbe = day !== null && distribution.currency !== "" && distribution.currency !== "EUR" && isFinitePositive(distribution.net_amount);
+    const canProbe = !source.kept_usd && day !== null && distribution.currency !== "" && distribution.currency !== "EUR" && isFinitePositive(distribution.net_amount);
     const received = lightyearTimestampSeconds(source.date);
     /** A conversion before the income cannot have converted it. */
     const possible = (reference: string): boolean => conversionInOrder(source.type, received, conversionTimes.get(reference) ?? null);
@@ -206,6 +208,11 @@ export function extractDistributions(
     availableCandidates.set(distribution, available);
     if (nominalFailure) {
       distribution.fx_review_reason = nominalFailure;
+      continue;
+    }
+    if (source.held_by !== undefined) {
+      rawCandidates.set(distribution, { count: 2, uniqueReference: null });
+      distribution.fx_review_reason = fxReason("lightyear_conversion_claimed", source.held_by);
       continue;
     }
     if (distribution.currency === "EUR") {
@@ -240,7 +247,7 @@ export function extractDistributions(
   const ownerCounts = new Map<string, 0 | 1 | 2>();
 
   const consumedConversionRefs = new Set<string>(claims.values());
-  const settled = new Set(claims.keys());
+  const settled = new Set([...claims.keys(), ...sourceRows.flatMap(row => row.kept_usd || row.held_by !== undefined ? [row.reference] : [])]);
   for (const distribution of distributions) {
     const rawProbe = rawCandidates.get(distribution) ?? { count: 0, uniqueReference: null };
     if (distribution.currency !== "EUR" && distribution.currency !== "" && rawProbe.count === 0) {

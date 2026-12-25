@@ -342,7 +342,7 @@ function addReferenceToBucket(
   index.buckets.set(key, references);
 }
 
-/** Conversions that can still be used. One the books gave to a movement (`used_by`) is never a candidate. */
+/** Conversions that can still be used. One the books gave to a movement (`used_by`) or that is held (`held_by`) is never a candidate. */
 export function buildConversionCandidateIndex(
   rows: AccountStatementRow[],
   excludedReferences: ReadonlySet<string> = new Set(),
@@ -352,7 +352,7 @@ export function buildConversionCandidateIndex(
     evidenceByReference: new Map(),
   };
   for (const row of rows) {
-    if (row.type !== "Conversion" || row.used_by !== undefined || excludedReferences.has(row.reference)) continue;
+    if (row.type !== "Conversion" || row.used_by !== undefined || row.held_by !== undefined || excludedReferences.has(row.reference)) continue;
     const day = statementDay(row.date);
     const currency = normalizedCurrency(row.ccy);
     const amount = Math.abs(row.gross_amount);
@@ -446,7 +446,7 @@ export function countCappedDistributionOwners(
   candidateRows: readonly AccountStatementRow[],
   distributionIndex: DistributionCandidateIndex,
   sourceRowsByIndex: ReadonlyMap<number, AccountStatementRow>,
-  /** Income that is already booked with another conversion. */
+  /** Income that is booked with another conversion or without one, or held. */
   settled: ReadonlySet<string> = new Set(),
 ): 0 | 1 | 2 {
   let first: LightyearDistribution | null = null;
@@ -488,7 +488,7 @@ export function collectTradeReservedConversionRefs(
   const processedStrictProbes = new Set<string>();
   const processedLegacyProbes = new Set<string>();
   for (const trade of rows) {
-    if (trade.type !== "Buy" && trade.type !== "Sell") continue;
+    if ((trade.type !== "Buy" && trade.type !== "Sell") || trade.kept_usd) continue;
     const day = statementDay(trade.date);
     // The conversion is built around the cash that moves in the trade currency:
     // the gross for a buy and the net for a sell, since the fee sits inside the
