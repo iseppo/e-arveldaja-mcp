@@ -1298,17 +1298,25 @@ const UsdPoolOpeningDecisionSchema = z.strictObject({
   statement_usd: z.number().nullable(),
   recorded_usd: z.number().optional(),
   recorded_eur: z.number().optional(),
+  lightyear_usd: z.number().optional(),
+  in_doubt: z.array(z.string()).optional(),
   meaning: z.string(),
-  next_action: z.strictObject({
-  tool: z.literal("book_lightyear_fx_revaluation"),
-  args: z.strictObject({
-  mode: z.literal("opening"),
-  as_of: z.string(),
-  broker_account: z.number(),
-  broker_dimension_id: z.number().optional(),
-  dry_run: z.literal(true),
-}),
-}),
+  next_action: z.union([
+    z.strictObject({
+      tool: z.literal("book_lightyear_fx_revaluation"),
+      args: z.strictObject({
+        mode: z.literal("opening"),
+        as_of: z.string(),
+        broker_account: z.number(),
+        broker_dimension_id: z.number().optional(),
+        dry_run: z.literal(true),
+      }),
+    }),
+    z.strictObject({
+      tool: z.literal("book_lightyear_trades"),
+      args: z.strictObject({ usd_balance: z.strictObject({ as_of: z.string() }) }),
+    }),
+  ]),
 });
 
 const LightyearTradesPayloadSchema = z.strictObject({

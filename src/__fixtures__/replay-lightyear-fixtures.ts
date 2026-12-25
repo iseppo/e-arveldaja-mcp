@@ -160,6 +160,15 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       { ...TRADE_ACCOUNTS, file_path: registerFile, broker_dimension_id: 77 }, { pool: [], fetch: rateFetch("1.2") },
       { monthly_register: true, reporting_method: "efs_fair_value", skip_tickers: "BRICEKSP,TSLA" }, withBrokerDimension));
 
+    // A whole history from the first deposit, but Lightyear shows more USD than it leads to.
+    const wholeFile = statementFile(folder, "2026-10-01_2026-10-31", [
+      row("01/10/2026 09:00:00", "DT-FIRST", "", "", "Deposit", "", "EUR", "", "100", "", "", "100", ""),
+      row("30/10/2026 10:00:00", "CN-TESTIN1", "", "", "Conversion", "0", "EUR", "0", "-50.50", "1.188119", "0", "-50.50", "0"),
+      row("30/10/2026 10:00:00", "CN-TESTIN1", "", "", "Conversion", "0", "USD", "0", "60", "0.841667", "0", "60", "0"),
+    ]);
+    trades("the balance that Lightyear shows differs from the reading", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, file_path: wholeFile }, { pool: [] }, { usd_balance: { usd: 75, as_of: "2026-10-31" } }));
+
     // A pool-funded USD buy (realised FX on the pool part) beside booked distributions.
     const distributionRows = [
       row("01/10/2026 10:00:00", "IN-TESTFUND01", "ICSUSSDP", "IE00B44QSF52", "Distribution", "0", "USD", "0", "8.06", "0", "0.31", "7.75", "0"),

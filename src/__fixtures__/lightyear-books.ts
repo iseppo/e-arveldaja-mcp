@@ -33,7 +33,7 @@ export function forgetBooks(): void {
 // ---- the tools -----------------------------------------------------------------
 export type Payload = Record<string, unknown> & {
   plan_handle?: string; error?: string; status?: string; cost_basis?: { closing_lots?: Array<{ carrying_cents: number }> };
-  needs_decision?: Array<{ as_of: string; statement_usd: number | null; next_action: { args: Record<string, unknown> } }>;
+  needs_decision?: Array<{ as_of: string; meaning?: string; statement_usd: number | null; next_action: { tool: string; args: Record<string, unknown> }; in_doubt?: string[] }>;
 };
 type Env = PoolToolEnv<Payload>;
 type Name = "trades" | "distributions" | "revaluation";
@@ -49,6 +49,8 @@ export interface Books {
   journals?: readonly Journal[]; pool?: UsdPoolRecord[];
   /** How often the owner confirmed a starting balance. */
   confirmed?: number;
+  /** The USD that Lightyear shows, once the tools have asked for it. */
+  balance?: { usd: number; as_of: string };
 }
 const account = { lightyear_account: "TESTACCT1", broker_account: 1120, file_path: undefined };
 /** Journals that have nothing to do with Lightyear, or are gone. None may change anything. */
@@ -106,16 +108,18 @@ export function input({ source, from, through, readFrom = "2026-02-15", readTo =
   return { file_path: path };
 }
 const sign = (from: string) => ({ complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: `OPEN-${from}` });
+/** The USD at Lightyear at the end of a day. */
+export const usdOn = (rows: readonly Row[], before: Pick<Books, "usd">, as_of: string) => rows.filter(row => row.at.slice(0, 10) <= as_of).reduce((sum, row) => sum + row.usd, before.usd ?? 0);
 /** Runs both tools until neither has anything new. Every draft is confirmed before the next call, and a starting balance that the tools ask for. */
-export async function book(rows: readonly Row[], part: Part, order: Order, begin: Books, { changed = false, first = [] as readonly Twin[] } = {}): Promise<Books> {
+export async function book(rows: readonly Row[], part: Part, order: Order, begin: Books, { changed = false, first = [] as readonly Twin[], shows = (as_of: string) => usdOn(rows, begin, as_of) } = {}): Promise<Books> {
   let now: Books = { ...begin, text: "" };
   const given = () => input(part, rows, first);
   for (let round = 0; round < 5; round++) {
-    const before = [now.env?.store.read()?.length ?? 0, now.env?.ledger.size ?? 0], asked = now.confirmed ?? 0;
+    const before = [now.env?.store.read()?.length ?? 0, now.env?.ledger.size ?? 0], asked = now.confirmed ?? 0, { balance } = now;
     now.text = "";
     for (const name of order) {
       const env = tool(name, now);
-      const args = name === "distributions" ? given() : { ...given(), ...(changed && part.source === "mcp" ? { source_switch_boundary_confirmed: true } : {}), ...(part.skip ? { skip_tickers: part.skip } : {}),
+      const args = name === "distributions" ? given() : { ...given(), ...(changed && part.source === "mcp" ? { source_switch_boundary_confirmed: true } : {}), ...(part.skip ? { skip_tickers: part.skip } : {}), ...(now.balance ? { usd_balance: now.balance } : {}),
         ...(part.monthly ? { monthly_mixed: { ...sign(part.from), month: part.from.slice(0, 7) } } : {}),
         reporting_method: "efs_fair_value", ...(part.withoutLots ? {} : { cost_basis: { ...sign(part.from), method: begin.method, as_of: dayBefore(part.from), lots: begin.lots } }) };
       const { dry, exec } = await env.book(args), error = dry.payload.error;
@@ -124,10 +128,12 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
       now = { ...now, env, text: now.text + said, log: (now.log ?? "") + said };
       // Once everything is booked, positions cannot start from the same opening again.
       if (name === "trades") now = { ...now, refused: !!error && !/contains earlier bookings|overlaps an earlier booking/.test(error), lots: dry.payload.cost_basis?.closing_lots ?? now.lots };
-      const decision = dry.payload.needs_decision?.[0], asOf = decision?.as_of ?? (error && /mode "opening" and as_of (\d{4}-\d\d-\d\d)/.exec(error)?.[1]);
+      const decision = dry.payload.needs_decision?.[0], shownFor = /with usd_balance: .*?as_of (\d{4}-\d\d-\d\d)/.exec(decision ? String(decision.meaning) : error ?? "")?.[1];
+      if (shownFor && !now.balance) { now = { ...now, balance: { usd: shows(shownFor) / 100, as_of: shownFor } }; continue; }
+      const asOf = decision?.as_of ?? (error && /mode "opening" and as_of (\d{4}-\d\d-\d\d)/.exec(error)?.[1]);
       if (asOf && now.confirmed === (begin.confirmed ?? undefined)) now = await open(rows, part, now, asOf, first);
     }
-    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === asked) break;
+    if (round > 0 && now.env!.store.read()!.length === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === asked && now.balance === balance) break;
   }
   if (process.env.LY_SEED) console.log(JSON.stringify(part), order.join(), content(now), [...now.text.matchAll(/"(?:error|skip_reason)":"[^"]{0,420}|FX review.{0,200}/g)].map(match => match[0]));
   return now;
@@ -137,8 +143,7 @@ export async function open(rows: readonly Row[], part: Part, before: Books, as_o
   const env = tool("revaluation", before), args = { ...input(part, rows, first), mode: "opening", as_of };
   let { dry, exec } = await env.book(args);
   if (dry.payload.status === "review" || dry.payload.error) {
-    const usd = rows.filter(row => row.at.slice(0, 10) <= as_of).reduce((sum, row) => sum + row.usd, before.usd ?? 0);
-    ({ dry, exec } = await env.book({ ...args, expected_usd_holding: usd / 100 }));
+    ({ dry, exec } = await env.book({ ...args, expected_usd_holding: usdOn(rows, before, as_of) / 100 }));
   }
   return { ...before, env, confirmed: (before.confirmed ?? 0) + 1, text: before.text + JSON.stringify([dry.payload, exec.payload]) };
 }

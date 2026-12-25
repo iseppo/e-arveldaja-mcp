@@ -41,7 +41,7 @@ import { loadPoolRecords, statementEventHold } from "./pool-records.js";
 import { addUtcDays } from "../date-utils.js";
 import { checkpointOrder, compareOrder, eventOrder, statementDayOf } from "./pool-order.js";
 import { poolSourceDigest, statementOrder } from "./pool-statement.js";
-import { openingInstruction, type PoolOpeningPlan } from "./pool-opening.js";
+import { openingInstruction, openingRecords, openingWaits, type PoolOpeningPlan } from "./pool-opening.js";
 
 /**
  * Statement coverage since a pool checkpoint (C4/C5): the file-name period runs
@@ -202,14 +202,14 @@ export async function valuePoolTrades(params: {
   const statement = statementPool(params.rows);
   const loaded = await loadPoolRecords(params.api, params.store, key, params.inLock, statement.rows);
   if (!loaded.ok) return reviewAll(loaded.code, loaded.eventJournalIssue || loaded.deletedCheckpointId !== undefined ? loaded.detail : undefined);
-  const start = params.opening?.checkpoint, records = start ? [...loaded.records, start] : loaded.records;
+  const start = openingRecords(params.opening), records = [...loaded.records, ...start];
   const view = poolRecordsFor(records, key);
   // A journal-free conversion has no LY: journal to mark it booked: its committed pool event does.
   const recordedFree = new Set(view.events.filter(event => event.journal_id === null && event.source_evidence).map(event => event.ref));
   for (const conversion of conversions) if (recordedFree.has(conversion.reference)) conversion.recorded = true;
   conversions = conversions.filter(conversion => conversion.recorded !== true);
   if (pool.length === 0 && conversions.length === 0) return;
-  if (params.opening && !start) {
+  if (openingWaits(params.opening)) {
     const { as_of } = params.opening, wait = fxReason("usd_pool_checkpoint_missing", openingInstruction(params.opening));
     for (const trade of pool) trade.fx_review_reason = trade.date <= as_of ? fxReason("usd_pool_before_opening") : wait;
     for (const conversion of conversions) conversion.review_reason = conversion.date <= as_of ? fxReason("usd_pool_before_opening") : wait;
@@ -251,7 +251,7 @@ export async function valuePoolTrades(params: {
     const until = orders.reduce((latest, order) => compareOrder(order, latest) > 0 ? order : latest);
     const validated = await validateUsdPool({
       verifyMixedHistory: params.verifyMixedHistory,
-      api: params.api, store: start ? { ...params.store, read: () => records } : params.store, key, until, newRecords: orders, statement: { ...statement, period: params.period },
+      api: params.api, store: start.length ? { ...params.store, read: () => records } : params.store, key, until, newRecords: orders, statement: { ...statement, period: params.period },
       plannedRefs: new Set([...subjects.keys(), ...others.keys()]),
       requireRegistered: false,
     });

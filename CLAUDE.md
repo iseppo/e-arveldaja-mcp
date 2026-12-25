@@ -947,8 +947,16 @@ the statement before `skip_tickers` or the split between the two tools leaves an
 **Where the pool starts** (`src/lightyear/pool-opening.ts`, `planPoolOpening`; part of the normal preview and approval, one line):
 
 - `start` (no opening yet): the end of the day before the first USD movement. Automatic only when the reading holds the whole
-  history from a first deposit and shows zero USD (`isWholeHistory`); otherwise the owner confirms the balance once.
-  Income logged earlier without an opening enters once, at its booked EUR value.
+  history from a first deposit and shows zero USD (`isWholeHistory`), and the USD of all its movements equals to the cent the USD that Lightyear shows
+  (`usd_balance` of `book_lightyear_trades`, `checkBalance`: USD that never moved leaves no row). `needs_decision` asks for that balance, for the day the
+  reading ends: MCP `booked_through` (movements after the period count too, `laterUsd`), CSV the end of its period; another day is refused. It is asserted
+  by the caller, not verified, like `short_pages`; the preview line shows the figure. When they differ nothing opens: `in_doubt` names the movements of the
+  last seven days, and the owner reads again a week later or confirms the opening. The same check guards every transition that rests on a replay from an
+  empty account (not one from an earlier checkpoint); `mode: "opening"` is the owner's own check and skips it.
+- Income that is booked but missing from the pool log (`adopted`, `bookedIncome`) enters once, at the broker debit of its journal: exactly one registered
+  EUR journal `LY:<ref>`, after every record of the pool. It is saved with the first booking or valuation (plan kind `adopt` when the pool has its opening).
+  Several journals, a draft, no EUR on the broker account, or an equal conversion on the same day (0.64 may have booked both in one entry) are not taken
+  over: the row counts as booked by an earlier version (T0) and the message names it.
 - `transition` (books made up to 0.64): T0 is derived, not stored: the last day with a booked USD movement that the pool log does not hold in full
   (its own journal, saved history, or a day of the other source); a monthly journal counts to its month's end. Nothing up to T0 is booked again (`usd_pool_before_opening`, listed). When
   the statement and the old records hold the same USD, the new opening keeps their EUR value (`basis: "carried"`). When they differ, the owner confirms:

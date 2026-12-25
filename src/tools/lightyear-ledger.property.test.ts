@@ -43,6 +43,7 @@ async function broken(rows: Row[], split: string, opening: number | null, method
   const usd = opening ?? 0, before = { usd, eur: usd * 0.9 }, first = opening === null ? { first: [deposit("2026-03-01T08:00:00Z")] } : {}, read = opening === null ? { readFrom: "2020-01-01" } : {};
   const begin = (noise: typeof NOISE = []) => start(method, opening, noise), run = (part: Part, order: typeof FORWARD | typeof BACK, from: Books, changed = false) => book(rows, { ...(part.source === "mcp" ? read : {}), ...part }, order, from, { ...first, changed });
   const { payable } = usdAfter(rows, usd), base = await run(CSV, FORWARD, begin()), found = conserved(base, rows, before);
+  if ((base.confirmed ?? 0) + (base.balance ? 1 : 0) > (opening === null ? 1 : 0)) found.push("10 the owner is asked too often");
   // All are booked when the account could pay them in order.
   if (payable && rows.some(row => row.kind !== "fund" && times(base, row) === 0)) found.push("1 not booked although payable");
   // Nothing depends on the order of the tools, the source or unrelated journals, and a replay adds nothing.
@@ -63,6 +64,14 @@ async function broken(rows: Row[], split: string, opening: number | null, method
   } else {
     const refused = await run(MCP, FORWARD, begin());
     if (!/activity_identical_items/.test(refused.text) || journals(refused).length || events(refused).length) found.push("3 equal MCP items are not refused");
+  }
+  // Income that an earlier version booked without a USD pool enters it later, once, as if it had always been there.
+  if (!rows.some(row => row.kind === "income" && rows.some(other => other.kind === "out" && day(other) === day(row) && Math.abs(other.usd + row.usd) <= 1))) {
+    const income = await book(rows, CSV, ["distributions"], begin(), first), kept = journals(income).map(journal => ({ ...journal, registered: true }));
+    // It is saved with the first trade (or the month-end valuation, see the opening tests). Until then nothing has left the pool.
+    const later = await run(CSV, FORWARD, { ...begin(), journals: kept, ...(opening === null ? {} : { pool: records(income).filter(record => record.record === "checkpoint") }) });
+    const waits = !events(later).length && events(base).every(event => event.kind === "distribution_in");
+    if (!waits && !same(later, base)) found.push("9 income without a pool record");
   }
   // A security left out of a run holds what comes after it.
   const skipped = await book(rows, { ...CSV, withoutLots: true, skip: "MSFT" }, FORWARD, begin(), first);
@@ -129,16 +138,19 @@ it(`keeps them in books that 0.64.0 made, over ${seeds.length} random histories`
   for (const source of ["csv", "mcp"] as const) {
     if (source === "mcp" && twins(rows)) continue;
     let books = oldBooks(name);
+    // What 0.64.0 held as a whole is booked first, as the owner would.
+    if (!books.journals!.length) { books = await book(march, whole, FORWARD, books); books = { ...books, journals: journals(books) }; }
     const made = structuredClone(books.journals!), from = dayAfter(whole.through);
     // As at any month end: the USD is valued, after a new start of the pool where the tool asks for one.
-    if (books.pool!.length) {
+    if (books.pool?.length) {
       const closed = await revalue(rows, whole, books, usd), asOf = /mode \\+"opening\\+" and as_of (\d{4}-\d\d-\d\d)/.exec(closed.text)?.[1];
       books = asOf ? await revalue(rows, whole, await open(rows, whole, closed, asOf), usd) : closed;
       if (!records(books).some(record => record.record === "checkpoint" && record.kind === "revaluation")) { found.push(`${source}: March does not close`); continue; }
     }
     const asked = books.confirmed ?? 0, state = books.env ? held(books) : EMPTY, broker = books.env ? onAccount(books, 1120) : signed(made.flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === 1120)));
     const after = await book(rows, { source, from, through: "2026-04-30" }, seed % 3 ? FORWARD : BACK, books, { changed: true });
-    if ((after.confirmed ?? 0) > 1) found.push(`${source}: more than one confirmation (${asked} before April)`);
+    // The owner is asked at most once: to confirm the balance, or to state it for a file.
+    if ((after.confirmed ?? 0) + (source === "csv" && after.balance ? 1 : 0) > 1) found.push(`${source}: more than one confirmation (${asked} before April)`);
     // MCP has its own references. Its books are compared with those of the CSV below.
     if (source === "csv") {
       found.push(...conserved(after, april, state, broker, { lots: false }));

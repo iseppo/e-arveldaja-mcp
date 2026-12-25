@@ -79,7 +79,7 @@ import {
   withUsdHistoryLock,
   type OpeningReplaySummary,
   type PoolKey,
-  type UsdPoolCheckpoint,
+  type UsdPoolCheckpoint, type UsdPoolRecord,
   type UsdPoolEvent,
   type UsdPoolStore,
 } from "../lightyear/usd-pool.js";
@@ -118,7 +118,7 @@ import {
   firstPoolBarrier,
   type PoolBarrier,
 } from "../lightyear/pool-barrier.js";
-import { openingInstruction, openingLine, planPoolOpening, type PoolOpeningPlan, type UsdPoolOpeningDecision } from "../lightyear/pool-opening.js";
+import { openingInstruction, openingLines, openingRecords, openingWaits, planPoolOpening, type LightyearBalance, type PoolOpeningPlan, type UsdPoolOpeningDecision } from "../lightyear/pool-opening.js";
 import {
   distributionManualResult,
   distributionSourceFields,
@@ -716,7 +716,7 @@ function dropPoolIntent<C>(pool: LightyearPoolExecution<C>, event: PendingPoolEv
 }
 
 /** Openings and valuations without a journal. Nothing else is written before them. */
-function recordCheckpoints(store: UsdPoolStore, records: readonly UsdPoolCheckpoint[]) {
+function recordCheckpoints(store: UsdPoolStore, records: readonly UsdPoolRecord[]) {
   try {
     store.upsert(records.map(record => ({ ...record, recorded_at: new Date().toISOString() })));
     return undefined;
@@ -1666,8 +1666,8 @@ type FxRevaluationEvaluation =
   | { kind: "review"; code: FxReviewCode; detail?: string; deletedCheckpointId?: number; externalDetail?: boolean }
   | { kind: "already_booked"; checkpoint: UsdPoolCheckpoint; draft?: LightyearPendingDuplicateJournal }
   | { kind: "opening"; checkpoint: UsdPoolCheckpoint; replay: OpeningReplaySummary | null; supersedes: string | null; barrier: PoolBarrier | null; recorded?: PoolOpeningPlan["recorded"] }
-  | { kind: "checkpoint_only"; opening?: UsdPoolCheckpoint; opening_line?: string; checkpoint: UsdPoolCheckpoint; carrying_eur_cents: number; snapshot_digest: string }
-  | { kind: "journal"; opening?: UsdPoolCheckpoint; opening_line?: string; checkpoint: UsdPoolCheckpoint; carrying_eur_cents: number; snapshot_digest: string; command: FxRevaluationCommand; event: PendingPoolEvent };
+  | { kind: "checkpoint_only"; opening?: UsdPoolRecord[]; opening_line?: string; checkpoint: UsdPoolCheckpoint; carrying_eur_cents: number; snapshot_digest: string }
+  | { kind: "journal"; opening?: UsdPoolRecord[]; opening_line?: string; checkpoint: UsdPoolCheckpoint; carrying_eur_cents: number; snapshot_digest: string; command: FxRevaluationCommand; event: PendingPoolEvent };
 
 export type LightyearFxRevaluationStatus =
   | "would_store_opening" | "opening_stored"
@@ -1770,7 +1770,7 @@ export function registerLightyearTools(
   const wholeReading = (activity: LightyearActivity, account: string | undefined) => ({
     rows: asBooked(coveredRows(activity).map((row, row_index) => ({ ...row, row_index })), account), period: { from: activity.readFrom, to: activity.period.to } });
   /** Where the USD pool starts, from what is logged, what is booked and what the reading shows. */
-  const poolStart = (source: { key: PoolKey; rows: readonly AccountStatementRow[]; activity: LightyearActivity | undefined; period: { from: string; to: string } | null; readFrom?: string }) =>
+  const poolStart = (source: { key: PoolKey; rows: readonly AccountStatementRow[]; activity: LightyearActivity | undefined; period: { from: string; to: string } | null; readFrom?: string; balance?: LightyearBalance | "owner"; readTo?: string }) =>
     async (journals: readonly Journal[]): Promise<PoolOpeningPlan | undefined> => {
       const { key, rows, activity, period } = source, target = { broker_account: key.broker_account, ...(key.broker_dimension_id === null ? {} : { broker_dimension_id: key.broker_dimension_id }) };
       const reading = activity ? wholeReading(activity, key.lightyear_account).rows : rows;
@@ -1781,7 +1781,8 @@ export function registerLightyearTools(
       } catch { /* the trade history hold names it */ }
       return planPoolOpening({ api, store: usdPoolStore, key, records: usdPoolStore.read() ?? [], journals, history, rows, reading, period, verifyMixedHistory,
         days: daysOf(key.lightyear_account, target, activity ? "mcp" : "csv", journals, reading),
-        readFrom: activity?.readFrom ?? source.readFrom ?? period?.from ?? null, mayStartAccount: !activity || activity.readFrom <= HISTORY_FROM });
+        readFrom: activity?.readFrom ?? source.readFrom ?? period?.from ?? null, mayStartAccount: !activity || activity.readFrom <= HISTORY_FROM,
+        balance: source.balance, readTo: source.readTo ?? activity?.evidence.booked_through ?? period?.to ?? null, later: activity?.laterUsd });
     };
   /** What the other source logged in the USD pool keeps that reference. */
   const asBooked = (rows: AccountStatementRow[], account: string | undefined) => withLoggedReferences(rows, usdPoolStore.read() ?? [], account);
@@ -2264,13 +2265,15 @@ export function registerLightyearTools(
       monthly_eur_buys: monthlyBuysSchema.optional().describe("Opt in to one month-end draft. Require explicit lightyear_account and a complete original export for one closed month containing only direct EUR purchases of listed equities. Confirm the applicable EFS method with the owner. Micro abridged cost capitalizes fees. Fair value expenses fees. No filters, sales, FX or annual aggregation."),
       fx_account: z.number().optional().describe("Realised FX gain/loss account for USD paid out of the USD pool (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500)."),
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. CHZELUU) required for monthly_eur_buys even when present in the file name. Also used for the USD pool when the statement's file name does not carry it."),
+      usd_balance: z.object({ usd: z.number().nonnegative(), as_of: z.string().refine(isStrictDate, "YYYY-MM-DD") }).strict().optional()
+        .describe("Only when needs_decision asks for it, to start the USD pool: USD cash plus USD savings that Lightyear shows, without unpaid interest, at the end of the day it names. MCP: from getBalances right after the last page. File: the owner states it for as_of. Passed as given, this server cannot check it."),
       source_switch_boundary_confirmed: z.boolean().optional().describe("MCP only. After a booking from the Account Statement CSV: the owner checked that every fill of the day before this period is booked. Asked for when needed."),
       rebind_mcp_account_id: z.literal(true).optional().describe("MCP only, owner-approved. Lightyear changed the listAccounts id: replace the id bound to lightyear_account and broker account (else mcp_account_id_mismatch). Start the period after the last MCP booking."),
       dry_run: z.boolean().optional().describe("Preview without creating entries (default true)"),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
     },
     { ...batch, openWorldHint: true, title: "Book Lightyear Trades" },
-    async ({ file_path, file_ref, capital_gains_file, capital_gains_file_ref, capital_gains_method, capital_gains_method_change, earlier_gains_method, investment_account, investment_dimension_id, broker_account, broker_dimension_id, gain_loss_account, loss_account, fee_account, skip_tickers, fx_account, lightyear_account, monthly_eur_buys, reporting_method, monthly_register, cost_basis: cost_basis_argument, monthly_mixed, mcp_activity, source_switch_boundary_confirmed, rebind_mcp_account_id, dry_run, plan_handle }) => {
+    async ({ file_path, file_ref, capital_gains_file, capital_gains_file_ref, capital_gains_method, capital_gains_method_change, earlier_gains_method, investment_account, investment_dimension_id, broker_account, broker_dimension_id, gain_loss_account, loss_account, fee_account, skip_tickers, fx_account, lightyear_account, monthly_eur_buys, reporting_method, monthly_register, cost_basis: cost_basis_argument, monthly_mixed, mcp_activity, usd_balance, source_switch_boundary_confirmed, rebind_mcp_account_id, dry_run, plan_handle }) => {
       const isDryRun = dry_run !== false;
       const skipInput = skip_tickers?.trim() || [...KNOWN_CASH_EQUIVALENT_TICKERS].join(",");
       const skipSet = skipInput.toLowerCase() === "none"
@@ -2374,6 +2377,7 @@ export function registerLightyearTools(
         earlier_gains_method,
         fx_account,
         lightyear_account: lightyear_account?.toUpperCase(),
+        usd_balance,
         source_switch_boundary_confirmed,
         rebind_mcp_account_id,
       }) as PlanRecord;
@@ -2590,7 +2594,7 @@ export function registerLightyearTools(
           return { error: toolError({ error: keyResolution.error, category: "invalid_arguments", retry: "never", mutation_occurred: false }) };
         }
         const period = activity?.period ?? statementPeriodFromFileName(path ?? file_path);
-        const start = keyResolution.key ? poolStart({ key: keyResolution.key, rows, activity, period }) : undefined;
+        const start = keyResolution.key ? poolStart({ key: keyResolution.key, rows, activity, period, ...(usd_balance ? { balance: { usd_cents: Math.round(usd_balance.usd * 100), as_of: usd_balance.as_of } } : {}) }) : undefined;
         if (activity) {
           const early = await unbookedEarly(activity, account, row => ["Buy", "Sell", "Conversion"].includes(row.type) && !skipSet.has(row.ticker), { broker_account, broker_dimension_id }, notes, start);
           if (early) return { error: planErrorResult("lightyear_activity_review", early) };
@@ -2885,7 +2889,7 @@ export function registerLightyearTools(
       const guard = await BookingGuard.load(api);
       const poolNotes: string[] = [];
       if (projection.poolOpening) {
-        const failed = recordCheckpoints(usdPoolStore, [projection.poolOpening]);
+        const failed = recordCheckpoints(usdPoolStore, projection.poolOpening);
         if (failed) return failed;
       }
       const methodChange = cost_basis?.method_change ?? capital_gains_method_change;
@@ -3176,7 +3180,7 @@ export function registerLightyearTools(
         }
         const { projection, guard } = await planLightyearDistributions({
           api, store: usdPoolStore, poolKey: keyResolution.key, rows, distributions: read.distributions, warnings, inLock,
-          ...(keyResolution.key ? { poolOpening: poolStart({ key: keyResolution.key, rows, activity, period: activity?.period ?? statementPeriodFromFileName(snapshot?.canonicalPath() ?? file_path) }) } : {}),
+          ...(keyResolution.key ? { poolOpening: poolStart({ key: keyResolution.key, rows, activity, period: activity?.period ?? statementPeriodFromFileName(snapshot?.canonicalPath() ?? file_path), balance: "owner" }) } : {}),
           withoutClosedDays: (distributions, journals) => withoutClosedDays(distributions, read, journals), chart: accounts,
           accounts: { broker_account, broker_dimension_id, income_account, interest_account, fund_distribution_account, reward_account, tax_account, fee_account },
         });
@@ -3452,7 +3456,7 @@ export function registerLightyearTools(
           let start: PoolOpeningPlan | undefined;
           try {
             api.journals.invalidateListCache();
-            start = await poolStart({ key, rows: activity ? asBooked(activity.rows, key.lightyear_account) : rows, activity, period: { from: dayAfter(as_of), to: dayAfter(as_of) }, readFrom: period?.from })(await api.journals.listAll());
+            start = await poolStart({ key, rows: activity ? asBooked(activity.rows, key.lightyear_account) : rows, activity, period: { from: dayAfter(as_of), to: dayAfter(as_of) }, readFrom: period?.from, balance: "owner" })(await api.journals.listAll());
           } catch (error) {
             if (!(error instanceof HttpError)) throw error;
             return review("usd_pool_validation_unavailable");
@@ -3554,17 +3558,17 @@ export function registerLightyearTools(
         if (!sameDate && sameNumber.length > 0) return review("fx_revaluation_conflict", documentNumber);
         // 2. Never back-dated.
         if (!sameDate && view.checkpoints.some(c => compareOrder(checkpointOrder(c.kind, c.as_of), checkpointOrder("revaluation", as_of)) >= 0)) return review("usd_pool_checkpoint_after_date");
-        const until = sameDate ? undefined : await poolStart({ key, rows: rows.filter(row => parseLightyearDate(row.date) <= as_of), activity, period })(journals);
+        const until = sameDate ? undefined : await poolStart({ key, rows: rows.filter(row => parseLightyearDate(row.date) <= as_of), activity, period, balance: { usd_cents: expectedCents!, as_of }, readTo: as_of })(journals);
         if (until?.kind === "transition" && until.as_of > as_of) {
           return review("usd_pool_opening_day", `Movements up to ${until.as_of} were booked by an earlier version, so the USD can be valued from that day on.`);
         }
         const start = until && until.as_of <= as_of ? until : undefined;
-        if (start && !start.checkpoint) return review("usd_pool_checkpoint_missing", openingInstruction(start));
-        const opening = start?.checkpoint && { opening: start.checkpoint, opening_line: openingLine({ ...start, checkpoint: start.checkpoint }) };
+        if (openingWaits(start)) return review("usd_pool_checkpoint_missing", openingInstruction(start));
+        const opening = start && openingRecords(start).length ? { opening: openingRecords(start), opening_line: openingLines(start).join(" ") } : undefined;
         // 3. Whole chain, registered journals, completeness.
         const order = checkpointOrder("revaluation", as_of);
         const validated = await validateUsdPool({
-          api, store: opening ? { ...usdPoolStore, read: () => [...loaded.records, opening.opening] } : usdPoolStore, key, until: order, newRecords: sameDate ? [] : [order],
+          api, store: opening ? { ...usdPoolStore, read: () => [...loaded.records, ...opening.opening] } : usdPoolStore, key, until: order, newRecords: sameDate ? [] : [order],
           statement: { ...statementPool(rows), period },
           requireRegistered: true, verifyMixedHistory,
         });
@@ -3788,13 +3792,13 @@ export function registerLightyearTools(
         if (evaluation.kind === "opening" || evaluation.kind === "checkpoint_only") {
           const binding = bindAccount?.(true);
           if (binding) return planErrorResult(binding.code, binding.message);
-          const failed = recordCheckpoints(usdPoolStore, [...(evaluation.kind === "checkpoint_only" && evaluation.opening ? [evaluation.opening] : []), evaluation.checkpoint]);
+          const failed = recordCheckpoints(usdPoolStore, [...(evaluation.kind === "checkpoint_only" && evaluation.opening ? evaluation.opening : []), evaluation.checkpoint]);
           if (failed) return failed;
           return { content: [{ type: "text", text: toMcpJson(render(result, evaluation.kind === "opening" ? "opening_stored" : "checkpoint_recorded")) }] };
         }
         if (evaluation.kind !== "journal") return planErrorResult("plan_drift", "The reviewed revaluation no longer applies.");
         if (evaluation.opening) {
-          const failed = recordCheckpoints(usdPoolStore, [evaluation.opening]);
+          const failed = recordCheckpoints(usdPoolStore, evaluation.opening);
           if (failed) return failed;
         }
         const guard = await BookingGuard.load(api);

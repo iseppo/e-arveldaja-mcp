@@ -16,9 +16,11 @@ import { getStatementRowCashDelta } from "./statement-cash.js";
 const MAX_PAGES = 200;
 const PAGE_SIZE = 50;
 /** Days in which a movement can still settle and only then appear in listActivity. */
-const SETTLEMENT_DAYS = 7;
+export const SETTLEMENT_DAYS = 7;
 /** Before Lightyear took its first customers: a reading from here leaves nothing out at the beginning. */
 export const HISTORY_FROM = "2020-01-01";
+/** A USD movement for the comparison with the balance (pool-opening.ts). `usd_cents` is null when the amount cannot be read. */
+export interface UsdMove { day: string; name: string; usd_cents: number | null }
 const ACTIVITY_REF = /^LYA-[0-9a-f]{32}$/;
 
 // The host has access to the user's Lightyear connection. This server cannot
@@ -178,6 +180,8 @@ function readActivity(input: unknown) {
   const earlyRows: AccountStatementRow[] = [];
   /** EUR movements before the period that are not in `rows`, as far as they can be read. Only compared with the books, never booked from here. */
   const comparedRows: AccountStatementRow[] = [];
+  /** USD movements after the period: they belong to the balance that Lightyear shows now. */
+  const laterUsd: UsdMove[] = [];
   /** Those of them that settled inside the period. */
   const settledInside = new Set<string>();
   const readFrom = data.read_from ?? from;
@@ -218,6 +222,11 @@ function readActivity(input: unknown) {
       compared = effective < from && !early && (booked < from || data.month !== undefined);
       if (booked >= from && (effective > to || (effective < from && data.month !== undefined))) {
         later++;
+        if (effective > to && !i.type.startsWith("SAVINGS_")) {
+          const legs = i.type === "CONVERSION" ? conversion.safeParse(i.details) : undefined, given = legs ? legs.data && [legs.data.toAmount, { ...legs.data.fromAmount, amount: -legs.data.fromAmount.amount }] : i.amount && [i.amount];
+          const usd_cents = given ? moneyToSafeCents(given.reduce((sum, { amount, currency }) => sum + (currency === "USD" ? amount : 0), 0)) : null;
+          if (usd_cents !== 0) laterUsd.push({ day: effective, name: i.type.toLowerCase().replace(/[^a-z]+/g, " "), usd_cents });
+        }
         if (effective < from && execution && i.amount) {
           const amount = cents(i.amount, i.amount.currency);
           const security = i.instrumentId ? instrument.safeParse(page.instruments[i.instrumentId]) : undefined;
@@ -330,7 +339,7 @@ function readActivity(input: unknown) {
   const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
     reason: `USD is booked in the order of its time, and an earlier movement can take up to ${SETTLEMENT_DAYS} days to appear. Book it from ${addUtcDays(parseLightyearDate(r.date), SETTLEMENT_DAYS)} on, with a period that includes its day.` }));
   const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || exchanged) && !held.size;
-  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, settledInside: settledInside as ReadonlySet<string>, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyRows, comparedRows, laterUsd, settledInside: settledInside as ReadonlySet<string>, earlyForeign, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),

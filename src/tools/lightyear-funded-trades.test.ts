@@ -267,9 +267,9 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
       title: "USD pool starting balance (one-time setup)",
       rows_waiting: 4,
       earliest_waiting_date: "2026-10-19",
-      // The distributions of 01–02.10 are in the books, but not in the pool: it starts after them.
-      as_of: "2026-10-02",
-      next_action: { tool: "book_lightyear_fx_revaluation", args: { mode: "opening", as_of: "2026-10-02", broker_account: 1120, dry_run: true } },
+      // The distributions of 01–02.10 are in the books, but not in the pool: it starts before them and takes them over.
+      as_of: "2026-09-30",
+      next_action: { tool: "book_lightyear_fx_revaluation", args: { mode: "opening", as_of: "2026-09-30", broker_account: 1120, dry_run: true } },
     })]);
     expect(dry.payload.needs_decision![0]!.meaning).toContain("Do not book them by hand");
     // The long instruction is said once, in the decision, not per row.
@@ -278,11 +278,11 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
     expect(resultFor(dry.payload, "OR-TESTBUY001")!.skip_reason).toContain("see needs_decision");
   });
 
-  it("the pool starts after the last booked USD movement, so an unbooked one before it is named", async () => {
+  it("the pool starts before the first USD movement, so an unbooked income is not left out of it", async () => {
     loadStatement([...DISTRIBUTIONS, FUNDING_SELL, ...CONVERSION, FUNDED_BUY]);
     // IN-TESTFUND01 (01.10) is unbooked, DD-TESTNVDA01 (02.10) booked by hand.
     const dry = await setup({ pool: [], journals: [poolJournal(502, "DD-TESTNVDA01", 116)] }).run({ dry_run: true });
-    expect(dry.payload.needs_decision![0]).toMatchObject({ rows_waiting: 2, earliest_waiting_date: "2026-10-19", as_of: "2026-10-02" });
+    expect(dry.payload.needs_decision![0]).toMatchObject({ rows_waiting: 2, earliest_waiting_date: "2026-10-19", as_of: "2026-09-30" });
   });
 
   it("no needs_decision once the opening exists", async () => {

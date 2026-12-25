@@ -13,7 +13,7 @@ import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency, typ
 import type { LightyearSuppressedWarnings, LyPosting, PendingPoolEvent } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
 import type { UsdPoolOpeningDecision } from "./pool-opening.js";
-import { conversionEvidenceDigest, eventJournalGuidance, type ConversionEvidence, type PoolKey, type UsdPoolCheckpoint } from "./usd-pool.js";
+import { conversionEvidenceDigest, eventJournalGuidance, type ConversionEvidence, type PoolKey, type UsdPoolRecord } from "./usd-pool.js";
 import type { PoolConversion } from "./trade-valuation.js";
 import { isStrictDate } from "../strict-date.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -360,7 +360,7 @@ export interface TradesProjection {
   /** Rows waiting for the USD pool opening, aggregated into one owner decision. */
   usdPoolOpening?: UsdPoolOpeningDecision;
   /** The start of the USD pool that this plan stores before its first booking. */
-  poolOpening?: UsdPoolCheckpoint;
+  poolOpening?: UsdPoolRecord[];
   /** The recorded booking frequency of the touched months (tool payload only). */
   bookingFrequency?: Record<string, unknown>;
   /** Lightyear MCP rows held from per-trade booking (tool payload only). */

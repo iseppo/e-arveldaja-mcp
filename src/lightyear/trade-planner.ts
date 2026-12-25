@@ -20,7 +20,7 @@ import { BookingGuard } from "../booking-guard.js";
 import { extractPoolConversions, valuePoolTrades } from "./trade-valuation.js";
 import { checkExistingReferences, findOwnRefDateMismatches, indexJournalsByDay, resolveExistingRefs } from "./journal-matching.js";
 import { fxReason, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "./fx.js";
-import { openingLine, usdPoolOpeningDecision, type PoolOpeningPlan } from "./pool-opening.js";
+import { openingLines, openingRecords, openingWaits, usdPoolOpeningDecision, type PoolOpeningPlan } from "./pool-opening.js";
 import { statementPool, toPoolStatementRows, withPoolSource } from "./statement-events.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { statementDay } from "./conversion-reservations.js";
@@ -182,7 +182,7 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
   const waitingTrades = poolTrades.filter(t => isWaiting(t.fx_review_reason) && readiness.held.get(t.reference) !== "reference_conflict" && readiness.held.get(t.reference) !== "reference_journal_date_mismatch");
   const waitingConversions = conversions.filter(c => isWaiting(c.review_reason) && !ownRefCandidates.has(c.reference));
   const waitingDates = [...waitingTrades.map(t => t.date), ...waitingConversions.map(c => c.date)];
-  const usdPoolOpening = waitingDates.length > 0 && opening
+  const usdPoolOpening = waitingDates.length > 0 && openingWaits(opening)
     ? usdPoolOpeningDecision(opening, waitingDates, { account: input.accounts.broker_account, dimensionId: input.accounts.broker_dimension_id })
     : undefined;
   // With opening positions a held row ends the run, and its text is all that the answer has.
@@ -257,9 +257,9 @@ export async function planLightyearTrades(input: LightyearTradesPlanInput): Prom
     if (open.length) projection.warnings.push(`${open.length} movement(s) on days that this source may not book were not recognised as booked: ${[...new Set(open.map(row => row.skip_reason))].slice(0, 5).join(" ")}`);
   }
   if (usdPoolOpening) projection.usdPoolOpening = usdPoolOpening;
-  if (opening?.checkpoint && projection.commands.some(command => command.poolEvent)) {
-    projection.poolOpening = opening.checkpoint;
-    projection.warnings.unshift(openingLine({ ...opening, checkpoint: opening.checkpoint }));
+  if (opening && openingRecords(opening).length && !openingWaits(opening) && projection.commands.some(command => command.poolEvent)) {
+    projection.poolOpening = openingRecords(opening);
+    projection.warnings.unshift(...openingLines(opening));
   }
   const poolRows = toPoolStatementRows(rows);
   for (const command of projection.commands) if (command.poolEvent) command.poolEvent = withPoolSource(command.poolEvent, poolRows);
