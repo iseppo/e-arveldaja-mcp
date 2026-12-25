@@ -26,6 +26,16 @@ export function twinOrder(time: string, side: "Buy" | "Sell", security: TwinSecu
         totalCostOrProceeds: money(cash, currency), fees: fee ? { EXECUTION_FEE: money(fee, currency) } : {}, conversions: [] } },
   };
 }
+/** An investment plan's execution: several orders in one item, whose outer amount covers them all. */
+export function twinPlan(orders: readonly Twin[], bookedTime: string): Twin {
+  const total = orders.reduce((sum, { item }) => sum + (item.amount as { amount: number }).amount, 0), first = orders[0]!.item;
+  return {
+    rows: twinRows(orders),
+    item: { type: "INVESTMENT_PLAN_ORDER", state: "COMPLETE", time: first.time, bookedTime, amount: money(total, (first.amount as { currency: string }).currency),
+      details: { investmentPlanId: "plan-example", side: "BUY", requestedAmount: first.amount, fees: {}, fillTime: first.time,
+        orders: orders.map(({ item }) => ({ instrumentId: item.instrumentId, state: "COMPLETE", details: item.details })) } },
+  };
+}
 /** `paid` leaves in `from`, fee included; `received` arrives in the other currency. */
 export function twinConversion(time: string, from: "EUR" | "USD", paid: number, received: number, fee = 0, bookedTime = time): Twin {
   const to = from === "EUR" ? "USD" : "EUR", rate = received / (paid - fee), ref = `CN-${time.replace(/\D/g, "")}`;

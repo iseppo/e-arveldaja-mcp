@@ -7,7 +7,7 @@ import { readFileCapped } from "../bounded-read.js";
 import { resetAccountingRulesCache } from "../accounting-rules.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "../__fixtures__/lightyear-pool-harness.js";
-import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinPlan, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
 import type { Journal } from "../types/api.js";
 import type { LightyearDistributionsPayload, LightyearFxRevaluationPayload, LightyearTradesPayload } from "./lightyear-investments.js";
 
@@ -173,6 +173,28 @@ describe("USD kept at Lightyear from MCP activity", () => {
   });
 });
 
+describe("an investment plan's execution", () => {
+  const plan = twinPlan([twinOrder("2026-03-10T10:56:41Z", "Buy", "SAP", 0.25, 100), twinOrder("2026-03-10T10:56:42Z", "Buy", "SAP", 0.5, 101)], "2026-03-10T10:56:40Z");
+
+  it("is booked as its single purchases, like the CSV", async () => {
+    const results = [];
+    for (const source of both) {
+      freshCompany();
+      const trades = tool<LightyearTradesPayload>("trades");
+      const { exec, dry } = await trades.book(input(source, [twinDeposit("2026-03-09T09:00:00Z", 500), plan], "2026-03-01", "2026-03-31"));
+      expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(2);
+      results.push(booked(trades.created));
+    }
+    expect(results[1]).toEqual(results[0]);
+  });
+
+  it("is refused when its orders do not add up to its amount", async () => {
+    const wrong = { ...plan, item: { ...plan.item, amount: { amount: -80, currency: "EUR" } } };
+    const { payload } = await tool<Payload>("trades").run(input("mcp", [wrong], "2026-03-01", "2026-03-31"));
+    expect(String(payload.error)).toMatch(/INVESTMENT_PLAN_ORDER.*do not add up/s);
+  });
+});
+
 describe("what is not known yet, or lies before the period", () => {
   it("does not treat a USD purchase of the last seven days as paid from the pool", async () => {
     const recent = [twinOrder("2026-10-27T15:00:00Z", "Buy", "AMD", 2, 100, 1), twinOrder("2026-10-05T10:00:00Z", "Buy", "SAP", 1, 50)];
@@ -228,6 +250,21 @@ describe("an incomplete reading never looks complete", () => {
     const short = { page: 0, response: { ...pages[0]!.response, items: pages[0]!.response.items.slice(0, 40) } };
     expect((await parser.run({ mcp_activity: { ...window, pages: [short, ...pages.slice(1)] } })).payload.code).toBe("activity_page_size");
     expect((await parser.run({ mcp_activity: { activity_ref: `LYA-${"0".repeat(32)}` } })).payload.code).toBe("activity_ref_expired");
+  });
+
+  it("accepts a page with fewer items only once it was read again", async () => {
+    // Lightyear counts an entry that it does not show: page 1 has 49 items although more follow.
+    const parser = parse();
+    const shown = pages.map((page, index) => index === 1 ? { ...page, response: { ...page.response, items: page.response.items.slice(1) } } : page);
+    const first = await parser.run({ mcp_activity: { ...window, pages: shown.slice(0, 1) } });
+    const activity_ref = /LYA-[a-f0-9]{32}/.exec(String(first.payload.error))![0];
+    const refused = await parser.run({ mcp_activity: { activity_ref, pages: shown.slice(1, 2) } });
+    expect(refused.payload.code).toBe("activity_page_size");
+    expect(String(refused.payload.error)).toMatch(/Read page 1 again .*short_pages \[1\]/);
+    const kept = await parser.run({ mcp_activity: { activity_ref, pages: shown.slice(1, 2), short_pages: [1] } });
+    expect(kept.payload.code).toBe("activity_page_missing");
+    const whole = await parser.run({ mcp_activity: { activity_ref: /LYA-[a-f0-9]{32}/.exec(String(kept.payload.error))![0], pages: shown.slice(2) } });
+    expect(whole.payload.mcp_activity, JSON.stringify(whole.payload)).toMatchObject({ pages: 3, short_pages: [1] });
   });
 
   it("reads the pages from files", async () => {

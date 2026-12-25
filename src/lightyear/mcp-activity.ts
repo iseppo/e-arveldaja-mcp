@@ -31,6 +31,8 @@ const fullActivitySchema = z.object({
   booked_through: z.string().describe("Inclusive listActivity to day, UTC. Include later settlements."),
   pages: z.array(z.object({ page: z.number().int().nonnegative(), response: z.unknown() }).strict()).min(1).max(MAX_PAGES)
     .describe("All unfiltered listActivity pages, size 50, zero-based. response is the original object with instruments, items, hasMore."),
+  short_pages: z.array(z.number().int().nonnegative()).max(MAX_PAGES).optional()
+    .describe("Only after activity_page_size: numbers of the pages that you read again and that again have fewer than 50 items although more follow."),
   reconciled: z.literal(true).optional().describe("For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings."),
 }).strict();
 export const activitySchema = fullActivitySchema.partial({ account_id: true, booked_through: true, pages: true }).extend({
@@ -68,6 +70,26 @@ const cancelledOther = z.object({ fee: zeroMoney.optional(), taxAmount: z.never(
 const conversion = z.object({ taxAmount: z.never().optional(), fromAmount: money, toAmount: money, rate: z.number().positive(), fee: money, waivedFee: money.optional() });
 const income = z.object({ grossAmount: money, netAmount: money, taxAmount: money.optional(), fee: money.optional(),
   originalCurrency: z.string(), payoutCurrency: z.string(), isSavingsInstrument: z.boolean().optional(), conversion: z.never().optional() });
+/** Orders executed together: the outer amount already covers them, so they are read one by one and must add up to it. */
+const grouped = z.object({ taxAmount: z.never().optional(), orders: z.array(z.object({ instrumentId: z.string(), state: z.string(), details: z.unknown() })).min(1) });
+const groupedPart = z.object({ side: z.enum(["BUY", "SELL"]), totalCostOrProceeds: money, fillTime: z.string() });
+type ActivityItem = z.infer<typeof itemSchema>;
+function singleOrders(item: ActivityItem): ActivityItem[] {
+  if (!["INVESTMENT_PLAN_ORDER", "ORDER_DRAFT"].includes(item.type) || item.state !== "COMPLETE" || !item.amount) return [item];
+  const parts = grouped.safeParse(item.details);
+  if (!parts.success) return [item];
+  const orders = parts.data.orders.map(({ instrumentId, state, details }): ActivityItem => {
+    const part = groupedPart.safeParse(details);
+    if (!part.success) return { type: "ORDER", state, time: item.time, bookedTime: item.bookedTime, instrumentId, details };
+    const { side, totalCostOrProceeds, fillTime } = part.data;
+    return { type: "ORDER", state, time: fillTime, bookedTime: item.bookedTime, instrumentId, details,
+      amount: { ...totalCostOrProceeds, amount: side === "BUY" ? -totalCostOrProceeds.amount : totalCostOrProceeds.amount } };
+  });
+  const { currency } = item.amount;
+  const total = orders.reduce((sum, { amount }) => sum + (amount ? amount.currency === currency ? Math.round(amount.amount * 100) : NaN : 0), 0);
+  // Left as it is, the item is refused by name below.
+  return total === Math.round(item.amount.amount * 100) ? orders : [item];
+}
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 function requireEvidence(ok: unknown): asserts ok {
   if (!ok) throw new Error("Unverified Lightyear activity");
@@ -96,8 +118,10 @@ function readPages(data: ActivityInput, from: string | undefined) {
     if (entry.page !== index) throw missing(index);
     const page = pageSchema.parse(entry.response);
     const last = index === data.pages.length - 1;
-    if (page.hasMore && page.items.length !== PAGE_SIZE) {
-      throw new ActivityCheckError("activity_page_size", `Page ${index} has ${page.items.length} items although more follow. Read every page with size ${PAGE_SIZE} and pass each answer whole.`);
+    // Lightyear counts entries it does not show, so a full page can have 49 items. It looks the same as an answer cut short.
+    if (page.hasMore && page.items.length !== PAGE_SIZE && !data.short_pages?.includes(index)) {
+      throw new ActivityCheckError("activity_page_size", `Page ${index} has ${page.items.length} items although more follow. Read page ${index} again with size ${PAGE_SIZE} and pass the answer whole. ` +
+        `If Lightyear again gives ${page.items.length}, it leaves out an entry that it does not show: pass that page with short_pages [${index}].`);
     }
     if (page.hasMore && last) throw missing(index + 1);
     if (!page.hasMore && !last) throw new ActivityCheckError("activity_pages_inconsistent", `Page ${index} says it is the last one, but more pages were passed. Read all pages again in one go.`);
@@ -159,7 +183,7 @@ function readActivity(input: unknown) {
     throw new ActivityCheckError("activity_not_read_from", `The pages were read from ${readFrom}, but the period starts on ${from}. Read listActivity again with from ${from}.`);
   }
   for (const page of readPages(data, readFrom)) {
-    for (const i of page.items) try {
+    for (const i of page.items.flatMap(singleOrders)) try {
       const booked = utc(i.bookedTime);
       if (booked < readFrom || booked > data.booked_through) {
         throw new ActivityCheckError("activity_outside_period", `The activity has an item booked on ${booked}, outside ${readFrom} to ${data.booked_through}. Pass the pages of one reading with exactly these dates.`);
@@ -321,7 +345,7 @@ function readActivity(input: unknown) {
   return { rows: all, perTradeRows, perTradeHeld, earlyOrders, earlyIncome, earlyForeign, earlyCash, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
-      account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored,
+      account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),
       [data.month !== undefined ? "outside_month" : "outside_window"]:later, ...(data.month === undefined ? { before_window: before } : {}), trade_count:trades.length, per_trade_held: perTradeHeld.length, eligible_for_mixed_draft:eligible,
       note: [
         "Local references. Check the account, cash, positions and late settlements.",
@@ -380,12 +404,13 @@ async function loadActivity(raw: unknown, scope: string, readFile: (path: string
       return fail("activity_file_unreadable", "A page file could not be read. Use absolute paths of .json files in an allowed folder, each holding one unchanged listActivity response.");
     }
   }
-  const { month, from, through, reconciled } = given;
+  const { month, from, through, reconciled, short_pages = [] } = given;
+  const short = [...new Set([...(earlier?.data.short_pages ?? []), ...short_pages])];
   const period = month !== undefined || from !== undefined || through !== undefined ? { month, from, through }
     : { month: earlier?.data.month, from: earlier?.data.from, through: earlier?.data.through };
   const complete = fullActivitySchema.safeParse(stripUndefinedDeep({ ...period, reconciled, read_from: earlier?.read_from ?? given.read_from,
     account_id: earlier?.data.account_id ?? given.account_id, booked_through: earlier?.data.booked_through ?? given.booked_through,
-    pages: [...known, ...added] }));
+    pages: [...known, ...added], short_pages: short.length ? short : undefined }));
   if (!complete.success) return fail("activity_input_invalid", "Pass account_id, month (or from and through), booked_through and pages, or an activity_ref.");
   const input = complete.data;
   const readFrom = firstDay(input);
