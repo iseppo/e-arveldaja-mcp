@@ -315,6 +315,14 @@ export const CONSTANT_BOUNDARIES = {
     scope: "the window is one-sided: a conversion after the buy is outside at any distance (the `conversion.ts <= ts` bound, probed at 0 and +1 s as stated decisions)",
     harness: "scenario/constant-boundary-probes.test.ts",
   },
+  lightyear_mcp_recent_pair: {
+    module: "lightyear/mcp-activity.ts", constant: "FUNDING_WINDOW_SECONDS", definedIn: "lightyear/trade-extraction.ts", value: 60, unit: "seconds",
+    site: "Math.abs(time(leg) - time(index!)) <= FUNDING_WINDOW_SECONDS",
+    decision: "MCP activity: within SETTLEMENT_DAYS a USD trade and its only conversion are booked only when they are at most 60 s apart, else both are held",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "a same-amount group of several trades or conversions is decided by the statement pairing site first (lightyear_statement_pairing), which already asks for 60 s",
+    harness: "scenario/constant-boundary-probes.test.ts",
+  },
   lightyear_identity_proceeds: {
     module: "lightyear/trade-projection.ts", constant: "IDENTITY_PROCEEDS_RELATIVE_BOUND", value: 0.01, unit: "ratio",
     site: "withinProceedsTolerance(consideration, gains[idx]!.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND)",

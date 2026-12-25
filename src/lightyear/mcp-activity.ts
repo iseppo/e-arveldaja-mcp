@@ -333,8 +333,8 @@ function readActivity(input: unknown) {
   const paired = extractDistributions(rows, tradeReservedConversionRefsWithFunding(rows, KNOWN_CASH_EQUIVALENT_TICKERS)).distributions
     .filter(d => d.fx_provenance?.source === "statement_conversion");
   // Farther apart a pair holds only while nothing nearer appears, so a recent one waits too.
-  const near = ([index, ...others]: number[]) => others.every(other =>
-    Math.abs(lightyearTimestampSeconds(rows[other]!.date)! - lightyearTimestampSeconds(rows[index!]!.date)!) <= FUNDING_WINDOW_SECONDS);
+  const time = (index: number) => lightyearTimestampSeconds(rows[index]!.date)!;
+  const near = ([index, ...conversion]: number[]) => conversion.every(leg => Math.abs(time(leg) - time(index!)) <= FUNDING_WINDOW_SECONDS);
   const converted = new Set([
     ...trades.filter(t => t.ccy !== "EUR" && !t.pool && !t.fx_review_reason).map(t => [t.row_index, ...t.conversion_row_indexes]),
     ...paired.map(d => [d.row_index, ...(d.fx_provenance?.source === "statement_conversion" ? d.fx_provenance.conversion_row_indexes : [])]),

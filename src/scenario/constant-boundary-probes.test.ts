@@ -6,10 +6,12 @@ import { describe, expect, it } from "vitest";
 import { moduleFiles } from "../../scripts/architecture-ast.js";
 import { assertConstantBoundary, CONSTANT_BOUNDARIES, movedSite, rewrittenModuleSource, type ConstantBoundary, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
 import { createWorld, LHV_A } from "../__fixtures__/bank-scenario-world.js";
+import { twinConversion, twinOrder, twinPages } from "../__fixtures__/lightyear-twin.js";
 import type { AccountStatementRow } from "../lightyear/csv.js";
 import * as tradeExtraction from "../lightyear/trade-extraction.js";
 
 type TradeExtraction = typeof import("../lightyear/trade-extraction.js");
+type McpActivity = typeof import("../lightyear/mcp-activity.js");
 type BalanceCheck = typeof import("../statement-balance-check.js");
 type TradeProjection = typeof import("../lightyear/trade-projection.js");
 
@@ -160,6 +162,16 @@ describe("S8 constant boundaries (Astra EV #7)", () => {
         { [-61]: relief("CN-SYNFUND2"), [-60]: FUNDED_AMBIGUOUS, 0: relief("CN-SYNFUND1"), 1: relief(null) }, FUNDING_TICKERS),
     ]);
     expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "negative multi"]);
+  });
+
+  it("lightyear_mcp_recent_pair: a recent USD trade and its only conversion wait unless they are within ±60 s", async () => {
+    const probes: Array<ConstantProbe<McpActivity>> = [[-61, 2], [-60, 0], [60, 0], [61, 2]].map(([offset, held]) => ({
+      id: `recent USD purchase, conversion ${offset} s`, offset: offset!, group: "single", expected: { held },
+      run: (module: McpActivity) => ({ held: module.parseActivity({ account_id: "acct-example", month: "2026-02", booked_through: "2026-03-02",
+        pages: twinPages([twinOrder("2026-02-27T17:00:00Z", "Buy", "AMD", 1, 100), twinConversion(`2026-02-27T${clock(17 * 3600 + offset!)}Z`, "EUR", 80, 100)]) })?.perTradeHeld.length }),
+    }));
+    const reach = await assertConstantBoundary("lightyear_mcp_recent_pair", probes);
+    expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "positive single"]);
   });
 
   it("lightyear_identity_proceeds: an FX sell takes its exact-identity gains row only within 1 % of the row's proceeds (Astra EV2 D)", async () => {
