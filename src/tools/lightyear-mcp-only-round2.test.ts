@@ -11,7 +11,7 @@ import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinRows
 import { mcpAccountBindings } from "../lightyear/mcp-account-binding.js";
 import { tradeHistory } from "../lightyear/trade-history.js";
 import type { Journal } from "../types/api.js";
-import type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-investments.js";
+import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => {
   const actual = await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js");

@@ -164,11 +164,13 @@ describe("S8 constant boundaries (Astra EV #7)", () => {
     expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "negative multi"]);
   });
 
-  it("lightyear_mcp_recent_pair: a recent USD trade and its only conversion wait unless they are within ±60 s", async () => {
+  it("lightyear_mcp_recent_pair: a recent USD trade and its only conversion wait unless they are within 60 s in their order", async () => {
     const probes: Array<ConstantProbe<McpActivity>> = [[-61, 2], [-60, 0], [60, 0], [61, 2]].map(([offset, held]) => ({
-      id: `recent USD purchase, conversion ${offset} s`, offset: offset!, group: "single", expected: { held },
+      // Money is exchanged before a purchase and after a sale. The wrong order waits at any distance (lightyear-mcp-only-round2.test.ts, B2).
+      id: `recent USD ${offset! < 0 ? "purchase" : "sale"}, conversion ${offset} s`, offset: offset!, group: "single", expected: { held },
       run: (module: McpActivity) => ({ held: module.parseActivity({ account_id: "acct-example", month: "2026-02", booked_through: "2026-03-02",
-        pages: twinPages([twinOrder("2026-02-27T17:00:00Z", "Buy", "AMD", 1, 100), twinConversion(`2026-02-27T${clock(17 * 3600 + offset!)}Z`, "EUR", 80, 100)]) })?.perTradeHeld.length }),
+        pages: twinPages([twinOrder("2026-02-27T17:00:00Z", offset! < 0 ? "Buy" : "Sell", "AMD", 1, 100),
+          offset! < 0 ? twinConversion(`2026-02-27T${clock(17 * 3600 + offset!)}Z`, "EUR", 80, 100) : twinConversion(`2026-02-27T${clock(17 * 3600 + offset!)}Z`, "USD", 100, 80)]) })?.perTradeHeld.length }),
     }));
     const reach = await assertConstantBoundary("lightyear_mcp_recent_pair", probes);
     expect(reach.pairs.map(pair => `${pair.side} ${pair.group}`)).toEqual(["negative single", "positive single"]);

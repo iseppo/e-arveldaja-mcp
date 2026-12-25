@@ -261,7 +261,8 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
         mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1), mcpOrder("2026-03-16T15:00:01Z", "BUY", 100, 1, "USD", "usd")]),
       }));
       // The opening computed from the whole history, before the owner confirms it (again after another figure was confirmed).
-      trades("MCP opening question", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
+      for (const dimensions of [{}, { investment_dimension_id: 31, broker_dimension_id: 32 }]) trades("MCP opening question", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
+        ...dimensions,
         mcp_activity: { ...mcpActivity([mcpOrder("2026-02-10T10:00:00Z", "BUY", 100, 1), mcpDeposit("2026-02-09T10:00:00Z", 500)]), read_from: "2020-01-01" },
         reporting_method: "efs_micro_abridged_cost",
         cost_basis: { method: "fifo", as_of: "2026-02-28", reconciliation_id: "LY-2026-02", complete_statement_confirmed: true, opening_from_history: {
