@@ -9,10 +9,11 @@ export const MAX_ACTIVE_EXECUTION_PLANS = 128;
 export const MAX_EXECUTION_PLAN_TOMBSTONES = 512;
 
 const MAX_PLAN_DEPTH = 16;
-const MAX_PLAN_NODES = 10_000;
+// Room for 300 Lightyear purchases, each with its conversion.
+const MAX_PLAN_NODES = 25_000;
 const MAX_PLAN_ARRAY_ITEMS = 5_000;
 const MAX_PLAN_OBJECT_KEYS = 2_000;
-const MAX_PLAN_STRING_CHARS = 262_144;
+const MAX_PLAN_STRING_CHARS = 524_288;
 const MAX_PLAN_CANONICAL_BYTES = 1_048_576;
 const MAX_COMMANDS = 5_000;
 const COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._/-]{0,127}$/;

@@ -349,7 +349,7 @@ describe("ExecutionPlanStore", () => {
     for (let depth = 0; depth < 18; depth += 1) deep = [deep];
     expectCode(() => runtime.planStore.issue("test", input({ liveSnapshot: deep as never })), "plan_data_invalid");
     expectCode(() => runtime.planStore.issue("test", input({ liveSnapshot: Array(5_001).fill(null) })), "plan_data_invalid");
-    expectCode(() => runtime.planStore.issue("test", input({ liveSnapshot: "x".repeat(262_145) })), "plan_data_invalid");
+    expectCode(() => runtime.planStore.issue("test", input({ liveSnapshot: "x".repeat(524_289) })), "plan_data_invalid");
   });
 
   it("retains the queried expired classification under bounded simultaneous-expiry churn", () => {
