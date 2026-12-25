@@ -578,6 +578,7 @@ describe("the same amounts from both sources", () => {
     const twins = [twinConversion("2026-03-12T14:59:58Z", "EUR", 89.05, 103, 0.3, undefined, 1.16054), twinOrder("2026-03-12T15:00:00Z", "Buy", "AMD", 1, 100, 3)];
     const results = [];
     for (const source of both) {
+      freshCompany();
       const trades = tool<LightyearTradesPayload>("trades");
       const { dry, exec } = await trades.book(input(source, twins, ...MARCH));
       expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);

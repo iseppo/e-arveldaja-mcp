@@ -114,6 +114,8 @@ export interface LightyearDistributionsPlanInput {
   rows: AccountStatementRow[];
   distributions: LightyearDistribution[];
   warnings: string[];
+  /** Journals that may already have used the conversion of an income, by its reference: held like income of the other source. */
+  unclearConversions?: ReadonlyMap<string, number[]>;
   inLock: boolean;
   /** The chart, for the legacy-booking check. */
   chart: Account[];
@@ -151,6 +153,10 @@ export async function planLightyearDistributions(input: LightyearDistributionsPl
       .map(d => ({ row_index: d.row_index, reference: d.reference, date: d.date, net_eur: d.net_eur, bookable: isBookableDistribution(d),
         type: d.type, ticker: d.ticker, isin: d.isin })),
   });
+  for (const d of input.distributions) {
+    const ids = input.unclearConversions?.get(d.reference);
+    if (ids && !existing.refs.has(d.reference)) otherSource.set(d.row_index, [...new Set([...(otherSource.get(d.row_index) ?? []), ...ids])].sort((a, b) => a - b));
+  }
   // The candidate ids go to candidate_journal_ids (result row, warning and plan fingerprint).
   const unbooked = input.distributions.filter(d => !existing.refs.has(d.reference))
     .map(d => otherSource.has(d.row_index) ? { ...d, fx_review_reason: fxReason("lightyear_other_source_journal") } : d);

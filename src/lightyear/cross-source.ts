@@ -31,7 +31,8 @@ export function isMcpReference(reference: string): boolean {
   return MCP_REF.test(reference);
 }
 
-function titleKey(title: string | undefined): string | undefined {
+/** Side, quantity and ticker from a title this tool writes. */
+export function titleKey(title: string | undefined): string | undefined {
   const match = TITLE.exec(title ?? "");
   if (!match) return undefined;
   return [match[1] === "Buy" ? "Buy" : "Sell", match[2], match[3]].join("|");
@@ -56,7 +57,7 @@ export interface CrossSourceOutcome {
 }
 
 /** Side and instrument from a title this tool writes; the ticker without an exchange suffix (SAP.DE = SAP). */
-function sideInstrument(title: string | undefined): string | undefined {
+export function sideInstrument(title: string | undefined): string | undefined {
   const match = SIDE_INSTRUMENT.exec(title ?? "");
   if (!match) return undefined;
   return (match[1] === "Buy" ? "Buy" : "Sell") + "|" + match[2]!.toUpperCase().split(/[.:]/)[0];
@@ -342,11 +343,11 @@ export async function frequencyJournals(params: {
   return { monthly, per_trade: perTrade, unverified };
 }
 
-const NON_INCOME_REF = /^LY:(?:OR|CN|DT|WL|MONTH)[-:]/;
+export const NON_INCOME_REF = /^LY:(?:OR|CN|DT|WL|MONTH)[-:]/;
 
 type IncomeNames = { type?: string; ticker?: string; isin?: string };
 /** Whether an income journal of this tool names the row's instrument. */
-function namesIncome(title: string, row: IncomeNames): boolean {
+export function namesIncome(title: string, row: IncomeNames): boolean {
   const ticker = (value: string) => value.trim().toUpperCase().split(/[.:\s]/)[0];
   const named = /^Lightyear tulu: (.*)$/.exec(title.trim())?.[1];
   if (named === undefined) return false;
@@ -359,31 +360,17 @@ function namesIncome(title: string, row: IncomeNames): boolean {
 export async function journalBrokerCents(api: ApiContext, journal: Journal, target: { broker_account: number; broker_dimension_id?: number }): Promise<number | undefined> {
   try {
     const detail = journal.postings?.length ? journal : await api.journals.get(journal.id!);
-    return detail.postings?.length ? brokerCents(detail.postings, detail, target) : undefined;
+    return detail?.postings?.length ? brokerCents(detail.postings, detail, target) : undefined;
   } catch (error) {
     if (!(error instanceof HttpError || error instanceof CostBasisError)) throw error;
     return undefined;
   }
 }
 
-/** Live journals of the other source for income of this day and instrument, with the broker cash each moves (absent when unreadable). */
-export async function otherSourceIncome(params: {
-  api: ApiContext;
-  journals: readonly Journal[];
-  row: { reference: string; date: string } & IncomeNames;
-  target: { broker_account: number; broker_dimension_id?: number };
-}): Promise<Array<{ id: number; reference: string; cents?: number }>> {
-  const found: Array<{ id: number; reference: string; cents?: number }> = [];
-  for (const journal of params.journals) {
-    const number = String(journal.document_number ?? "").trim(), title = String(journal.title ?? "");
-    if (journal.is_deleted || typeof journal.id !== "number" || journal.effective_date?.slice(0, 10) !== params.row.date || !number.startsWith("LY:") ||
-        NON_INCOME_REF.test(number) || isMcpReference(number) === isMcpReference(params.row.reference)) continue;
-    // A title changed by hand does not say which income it is.
-    if (title.startsWith("Lightyear tulu: ") && !namesIncome(title, params.row)) continue;
-    const cents = await journalBrokerCents(params.api, journal, params.target);
-    found.push({ id: journal.id, reference: plainReference(journal), ...(cents === undefined ? {} : { cents }) });
-  }
-  return found;
+/** The same from the postings saved with a claim. */
+export function savedBrokerCents(postings: ReadonlyArray<{ accounts_id: number; accounts_dimensions_id: number | null; type: string; amount_cents: number }>, target: { broker_account: number; broker_dimension_id?: number }): number {
+  return postings.filter(posting => posting.accounts_id === target.broker_account && (target.broker_dimension_id === undefined || posting.accounts_dimensions_id === target.broker_dimension_id))
+    .reduce((sum, posting) => sum + (posting.type === "D" ? posting.amount_cents : -posting.amount_cents), 0);
 }
 
 /**

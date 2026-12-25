@@ -11,7 +11,8 @@ import type { Journal } from "../types/api.js";
 import { monthEnd, monthlySummary, monthlyTitle, type MonthlySummary } from "./monthly-buys.js";
 import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
 import type { PoolPosting, UsdPoolRecord, UsdPoolStore } from "./usd-pool.js";
-import { lightyearTimestampSeconds } from "./csv.js";
+import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
+import { readConversionFacts, statementConversions, validConversionFacts, type ConversionFacts } from "./conversion-facts.js";
 import { isMcpReference } from "./cross-source.js";
 import { mixedRefs, mixedTitle, validMixed, type MixedMonth, type MixedSummary } from "./monthly-mixed.js";
 import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, methodChangeSchema, type CostBasisSummary, type CostMethod, type MethodChange, type OrderCostBasis, type PositionCheckpoint } from "./cost-basis.js";
@@ -28,6 +29,8 @@ export interface TradeHistoryRow {
   /** A cash fund sold at par: no cost was calculated, so the sale says nothing about the method. */
   at_par?: true;
   conversion_reference?: string;
+  /** What each claimed conversion is, by its reference here: the other source names it differently. Missing on older rows. */
+  conversion_facts?: Record<string, ConversionFacts>;
   reporting_method?: MonthlySummary["reporting_method"];
   reference: string;
   date: string;
@@ -135,6 +138,8 @@ export function validateTradeHistory(rows: readonly TradeHistoryRow[]): TradeHis
         (row.at_par !== undefined && (row.at_par !== true || !["Sell", "Mixed"].includes(row.kind) || row.gains_method !== undefined || rowCostBasis(row) !== undefined)) ||
         (row.conversion_reference !== undefined && (typeof row.conversion_reference !== "string" ||
           !row.conversion_reference.trim() || row.kind === "Monthly" || row.kind === "Mixed")) ||
+        (row.conversion_facts !== undefined && (typeof row.conversion_facts !== "object" || row.conversion_facts === null ||
+          Object.entries(row.conversion_facts).some(([ref, facts]) => !historyRefs(row).includes(ref) || !validConversionFacts(facts)))) ||
         (row.kind === "Distribution" && (!row.conversion_reference || row.reporting_method !== undefined)) ||
         (row.reporting_method !== undefined && (row.kind === "Monthly" || row.kind === "Mixed" ||
         !["efs_micro_abridged_cost", "efs_fair_value"].includes(row.reporting_method) ||
@@ -170,6 +175,7 @@ export interface TradeClaim {
   gains_method?: CostMethod;
   at_par?: true;
   conversion_reference?: string;
+  conversion_facts?: Record<string, ConversionFacts>;
   prior_orders_sha256?: string;
   mixed?: MixedMonth;
   cost_basis?: OrderCostBasis;
@@ -832,6 +838,39 @@ export function tradeHistoryHold(
   return undefined;
 }
 
+/** Save with each command what its conversions are, so that the other source recognises them later. */
+export function bindConversionFacts(commands: readonly TradeClaim[], rows: readonly AccountStatementRow[]): void {
+  const facts = new Map(statementConversions(rows).map(conversion => [conversion.reference, conversion.facts]));
+  for (const command of commands) {
+    const own = [...orderRefs(command)].flatMap(reference => facts.has(reference) ? [[reference, facts.get(reference)!] as const] : []);
+    if (own.length) command.conversion_facts = Object.fromEntries(own);
+  }
+}
+
+/**
+ * Last safety net directly before a write, whatever the pairing decided: the conversion of this command is already claimed
+ * under the other source's name. A claim saved without facts counts when its own entry moved the same EUR that day.
+ * Two references of one source are two conversions, also when they are equal.
+ */
+export function conversionBookedElsewhere(command: TradeClaim, history: readonly TradeHistoryRow[], records: readonly UsdPoolRecord[]): string | undefined {
+  for (const [reference, facts] of Object.entries(command.conversion_facts ?? {})) {
+    const { ts, eur, usd } = readConversionFacts(facts);
+    const on = (date: string) => new Date(ts * 1000).toISOString().startsWith(date);
+    const other = (name: string) => isMcpReference(name) !== isMcpReference(reference);
+    const moved = (postings: ReadonlyArray<{ type: string; amount_cents: number }>) =>
+      postings.some(posting => posting.type === (eur > 0 ? "D" : "C") && posting.amount_cents === Math.abs(eur));
+    const claim = history.find(row => Object.entries(row.conversion_facts ?? {}).some(([name, saved]) => other(name) && saved === facts) ||
+      (!row.conversion_facts && (row.mixed_summary
+        ? row.mixed_summary.rows.some(member => member.conversion_reference && other(member.conversion_reference) && on(member.date) && moved(member.postings.map(([, , type, amount_cents]) => ({ type, amount_cents }))))
+        : !!row.conversion_reference && other(row.conversion_reference) && on(row.date) && moved(row.postings))));
+    const event = claim ? undefined : records.find(record => record.record === "event" && record.kind === "conversion_out" && other(record.ref) && record.ts === ts && record.usd_cents === usd);
+    const found = claim ?? (event?.record === "event" ? { reference: event.ref, journal_id: event.journal_id } : undefined);
+    if (found) return `The currency conversion of ${command.date} that ${sandboxExternalText("LY:" + command.reference)} would use is already booked with ${sandboxExternalText("LY:" + found.reference)} (${
+      found.journal_id === null ? "no journal id" : "journal " + found.journal_id}). The two Lightyear sources name it differently. Nothing is booked. Compare the two with the owner.`;
+  }
+  return undefined;
+}
+
 /** Reserve before POST. USD-funded trades already have a durable pool intent. */
 export function reserveTrade(command: TradeClaim, postings: PoolPosting[]): TradeHistoryRow | undefined {
   const kind = command.tradeType ?? (command.conversion_reference ? "Distribution" : undefined);
@@ -843,6 +882,7 @@ export function reserveTrade(command: TradeClaim, postings: PoolPosting[]): Trad
     ...(command.gains_method ? { gains_method: command.gains_method } : {}),
     ...(command.at_par ? { at_par: command.at_par } : {}),
     ...(command.conversion_reference ? { conversion_reference: command.conversion_reference } : {}),
+    ...(command.conversion_facts ? { conversion_facts: command.conversion_facts } : {}),
     isin: command.isin ?? "", ticker: command.ticker ?? "", journal_id: null, postings,
     ...(command.monthly ? { monthly_summary: command.monthly } : {}),
     ...(command.mixed ? { mixed_summary: command.mixed.summary } : {}),

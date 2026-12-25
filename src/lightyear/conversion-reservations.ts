@@ -59,7 +59,8 @@ interface ConversionCandidateIndex {
   evidenceByReference: Map<string, AccountStatementRow[]>;
 }
 
-function hasExactCandidateResidual(left: number, right: number): boolean {
+/** The cent by which a conversion and the income it exchanged may differ. */
+export function hasExactCandidateResidual(left: number, right: number): boolean {
   if (!Number.isFinite(left) || !Number.isFinite(right)) return false;
   const residual = Math.abs(Math.abs(left) - Math.abs(right));
   return Number.isFinite(residual) && residual <= strictCandidateResidualTolerance(left, right);
@@ -341,6 +342,7 @@ function addReferenceToBucket(
   index.buckets.set(key, references);
 }
 
+/** Conversions that can still be used. One the books gave to a movement (`used_by`) is never a candidate. */
 export function buildConversionCandidateIndex(
   rows: AccountStatementRow[],
   excludedReferences: ReadonlySet<string> = new Set(),
@@ -350,7 +352,7 @@ export function buildConversionCandidateIndex(
     evidenceByReference: new Map(),
   };
   for (const row of rows) {
-    if (row.type !== "Conversion" || excludedReferences.has(row.reference)) continue;
+    if (row.type !== "Conversion" || row.used_by !== undefined || excludedReferences.has(row.reference)) continue;
     const day = statementDay(row.date);
     const currency = normalizedCurrency(row.ccy);
     const amount = Math.abs(row.gross_amount);
@@ -444,6 +446,8 @@ export function countCappedDistributionOwners(
   candidateRows: readonly AccountStatementRow[],
   distributionIndex: DistributionCandidateIndex,
   sourceRowsByIndex: ReadonlyMap<number, AccountStatementRow>,
+  /** Income that is already booked with another conversion. */
+  settled: ReadonlySet<string> = new Set(),
 ): 0 | 1 | 2 {
   let first: LightyearDistribution | null = null;
   const converted = conversionTime(candidateRows);
@@ -462,8 +466,7 @@ export function countCappedDistributionOwners(
           !hasExactCandidateResidual(distribution.net_amount, amount)
         ) continue;
         if (distribution === first) continue;
-        // Booked with another conversion.
-        if (source.booked_with_conversion !== undefined) continue;
+        if (settled.has(source.reference)) continue;
         if (!conversionInOrder(source.type, lightyearTimestampSeconds(source.date), converted)) continue;
         if (first === null) {
           first = distribution;

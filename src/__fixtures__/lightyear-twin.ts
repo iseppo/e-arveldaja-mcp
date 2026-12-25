@@ -5,6 +5,7 @@
  */
 const SECURITIES = {
   AMD: { type: "COMMON_STOCK", currency: "USD", symbol: "AMD", isin: "US0079031078" },
+  MSFT: { type: "COMMON_STOCK", currency: "USD", symbol: "MSFT", isin: "US5949181045" },
   SAP: { type: "COMMON_STOCK", currency: "EUR", symbol: "SAP", isin: "DE0007164600" },
   ICSUSSDP: { type: "FUND", currency: "USD", symbol: "ICSUSSDP", isin: "IE00B44QSF52" },
 } as const;

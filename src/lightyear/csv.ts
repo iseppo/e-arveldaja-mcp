@@ -24,8 +24,8 @@ export interface AccountStatementRow {
   fee: number;
   net_amount: number;
   tax_amount: number;
-  /** Set by the server: the conversion this booked income used, by the books (booked-conversions.ts). Keeps that pair. */
-  booked_with_conversion?: string;
+  /** Set by the server on both rows of a conversion that is already booked: the movement that used it, or the conversion itself (booked-conversions.ts). No other movement gets it. */
+  used_by?: string;
   /** Set by the server: `fx_rate` was taken from the dealt amounts, because the printed rate is too short for them (dealt-rates.ts). */
   rate_from_amounts?: true;
 }

@@ -24,6 +24,7 @@ import type { PoolPairing } from "./pool-statement.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { collectTradeReservedConversionRefs, rawStatementDatePrefix, statementDay } from "./conversion-reservations.js";
+import { bookedConversionUsers } from "./conversion-facts.js";
 import { validOrderAmounts } from "./cost-basis.js";
 
 export interface InvestmentTrade {
@@ -367,6 +368,10 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
     }
   }
   const fundingTickers = options.fundingTickers ?? new Set<string>();
+  /** The one rule for booked conversions: only the movement that used it can have it, and that movement has no other. */
+  const users = bookedConversionUsers(rows);
+  const settled = new Set(users.values());
+  const usable: UsableConversion = (conversion, trade) => users.has(conversion) ? users.get(conversion) === trade : !settled.has(trade);
 
   const consumedConversions = new Set<string>();
   const fxWarnings: TradeExtractionWarning[] = [];
@@ -430,6 +435,7 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
     const orderDatePrefix = row.date.split(/[\sT]/)[0];
     const list: Array<{ ref: string; ts: number | null; exact: boolean }> = [];
     for (const [ref, conversionRows] of conversionsByRef) {
+      if (!usable(ref, row.reference)) continue;
       const matching = conversionRows.find(conversionRow =>
         normalizedCurrency(conversionRow.ccy) === tradeCurrency &&
         conversionRow.date.split(/[\sT]/)[0] === orderDatePrefix &&
@@ -521,9 +527,13 @@ export function extractTrades(rows: AccountStatementRow[], options: TradeExtract
   const claimed = new Set<string>([...consumedConversions, ...conversionPairing.keys()]);
   const fundedConversionRefs = new Set<string>();
   if (fundingTickers.size > 0 && unpairedBuys.length > 0) {
-    poolTradePass(conversionsByRef, claimed, unpairedBuys, fxWarnings, fundedConversionRefs, conversionPairing, poolTradeState);
+    poolTradePass(conversionsByRef, claimed, usable, unpairedBuys, fxWarnings, fundedConversionRefs, conversionPairing, poolTradeState);
     for (const ref of fundedConversionRefs) consumedConversions.add(ref);
   }
+  // Booked with a trade that does not pair with it any more, or with a movement that these rows lack: held, never a movement of its own.
+  const traded = new Set(trades.map(trade => trade.reference));
+  const present = new Set(rows.map(row => row.reference));
+  for (const [ref, user] of users) if ((traded.has(user) || !present.has(user)) && !conversionPairing.has(ref) && !fundedConversionRefs.has(ref)) conversionPairing.set(ref, "ambiguous");
 
   // Keep the original reservation even when the price or tax is wrong.
   // Releasing a paired conversion here could fund another order. A held
@@ -559,6 +569,8 @@ function orientationImmaterial(eur: AccountStatementRow, usd: AccountStatementRo
     moneyToSafeCents(e * r) === uc && moneyToSafeCents(e / r) === uc);
 }
 
+type UsableConversion = (conversion: string, trade: string) => boolean;
+
 /**
  * Pool stages (plan Q3, §2 "Pairing" 2–3) over the USD trades the 1:1 stage
  * left: a sell keeps its net in the pool (sell_in); a buy links to a remaining
@@ -571,6 +583,7 @@ function orientationImmaterial(eur: AccountStatementRow, usd: AccountStatementRo
 function poolTradePass(
   conversionsByRef: ReadonlyMap<string, AccountStatementRow[]>,
   claimed: ReadonlySet<string>,
+  usable: UsableConversion,
   unpaired: ReadonlyArray<{ trade: InvestmentTrade; row: AccountStatementRow; warningIndex: number }>,
   fxWarnings: TradeExtractionWarning[],
   fundedConversionRefs: Set<string>,
@@ -596,7 +609,7 @@ function poolTradePass(
     if (ts === null || grossCents === null || feeCents === null || netCents === null) continue;
     prepared.push({ ...entry, ts, grossCents, feeCents, netCents });
     if (entry.row.type !== "Buy") continue;
-    const linked = incoming.filter(conversion => conversion.ts >= ts - FUNDING_WINDOW_SECONDS && conversion.ts <= ts && conversion.grossCents < grossCents);
+    const linked = incoming.filter(conversion => usable(conversion.ref, entry.row.reference) && conversion.ts >= ts - FUNDING_WINDOW_SECONDS && conversion.ts <= ts && conversion.grossCents < grossCents);
     edges.set(entry.trade, linked);
     for (const conversion of linked) conversionDegree.set(conversion.ref, (conversionDegree.get(conversion.ref) ?? 0) + 1);
   }
@@ -660,7 +673,7 @@ function poolTradePass(
 /** Conversions a distribution must never claim: trade-reserved by amount plus the funded pass's (C4 1b). */
 export function tradeReservedConversionRefsWithFunding(rows: AccountStatementRow[], fundingTickers: ReadonlySet<string>, extraction = extractTrades(rows, { fundingTickers })): ReadonlySet<string> {
   const reserved = new Set(collectTradeReservedConversionRefs(rows));
-  // Conversions the 1:1 stage paired or blocked as ambiguous are never a distribution's (plan Q2).
-  for (const ref of [...extraction.fundedConversionRefs, ...extraction.poolPairing.conversions.keys()]) reserved.add(ref);
+  // Conversions the 1:1 stage paired or blocked as ambiguous are never a distribution's (plan Q2), nor is a booked one.
+  for (const ref of [...extraction.fundedConversionRefs, ...extraction.poolPairing.conversions.keys(), ...bookedConversionUsers(rows).keys()]) reserved.add(ref);
   return reserved;
 }
