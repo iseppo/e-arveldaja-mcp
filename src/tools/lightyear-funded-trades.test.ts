@@ -281,10 +281,12 @@ describe("book_lightyear_trades — buys paid from the USD pool", () => {
   it("the pool starts before the first USD movement, so an unbooked income is not left out of it", async () => {
     loadStatement([...DISTRIBUTIONS, FUNDING_SELL, ...CONVERSION, FUNDED_BUY]);
     // IN-TESTFUND01 (01.10) is unbooked, DD-TESTNVDA01 (02.10) booked by hand.
-    const dry = await setup({ pool: [], journals: [poolJournal(502, "DD-TESTNVDA01", 116)] }).run({ dry_run: true });
+    const env = setup({ pool: [], journals: [poolJournal(502, "DD-TESTNVDA01", 116)] }), asked = await env.run({ dry_run: true });
     // About the entry made by hand the owner is asked first.
-    expect(dry.payload.needs_decision!.map(({ code }) => code)).toEqual(["lightyear_own_entry", "usd_pool_checkpoint_missing"]);
-    expect(dry.payload.needs_decision![1]).toMatchObject({ rows_waiting: 2, earliest_waiting_date: "2026-10-19", as_of: "2026-09-30" });
+    expect(asked.payload.needs_decision!.map(({ code }) => code)).toEqual(["lightyear_own_entry", "usd_pool_checkpoint_missing"]);
+    const dry = await env.run({ dry_run: true, own_entries: [{ journal_id: 502, books: ["DD-TESTNVDA01"] }] });
+    expect(dry.payload.needs_decision).toHaveLength(1);
+    expect(dry.payload.needs_decision![0]).toMatchObject({ rows_waiting: 2, earliest_waiting_date: "2026-10-19", as_of: "2026-09-30" });
   });
 
   it("no needs_decision once the opening exists", async () => {
