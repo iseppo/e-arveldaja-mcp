@@ -343,6 +343,7 @@ export interface MethodDecision {
  * A cash fund sold at par, as saved or as its own registered journal says, had
  * no cost calculated and counts for nothing, like a trade whose journal is deleted.
  * A replacement of that journal speaks for itself, or keeps the row's method when its title shows none.
+ * A plain title says FIFO only if the deleted sale was recorded with FIFO; otherwise the method is unknown.
  */
 function methodEvidence(rows: readonly TradeHistoryRow[], journals: readonly Journal[], pool: readonly UsdPoolRecord[]): MethodEvidence[] {
   const showsMethod = (title: string) => title.startsWith("Lightyear Sell: ") && !reportingSuffix.test(title);
@@ -351,6 +352,10 @@ function methodEvidence(rows: readonly TradeHistoryRow[], journals: readonly Jou
   const gone = rows.filter(h => deleted.has(h.journal_id) && !silent.has("LY:" + h.reference));
   const goneRefs = new Set(gone.flatMap(historyRefs));
   const history = rows.filter(h => !gone.includes(h));
+  const goneFifo = new Set([
+    ...gone.filter(h => (h.gains_method ?? h.cost_basis?.method) === "fifo").map(h => h.reference),
+    ...pool.flatMap(e => e.record === "event" && e.kind === "sell_in" && e.gains_method === "fifo" && deleted.has(e.journal_id) ? [e.ref] : []),
+  ]);
   const known = new Set(history.flatMap(historyRefs));
   const ids = new Set(history.map(h => h.journal_id));
   const listed = new Set(journals.filter(j => !j.is_deleted).map(j => j.document_number?.trim()));
@@ -367,7 +372,8 @@ function methodEvidence(rows: readonly TradeHistoryRow[], journals: readonly Jou
     const reference = number.replace(/^LY:/i, "");
     const title = j.title ?? "";
     if (!j.is_deleted && (isOrder(number) || /^LY:\S/i.test(number)) && !ids.has(j.id ?? null) && !known.has(reference) && showsMethod(title)) {
-      found.set(reference, { reference, date: j.effective_date?.slice(0, 10) || undated, sale: true, booked: true, ...(title.endsWith(AVERAGE_COST_TITLE) ? { method: "weighted_average" as const } : {}) });
+      const method = title.endsWith(AVERAGE_COST_TITLE) ? "weighted_average" : goneFifo.has(reference) ? "fifo" : undefined;
+      found.set(reference, { reference, date: j.effective_date?.slice(0, 10) || undated, sale: true, booked: true, ...(method ? { method } : {}) });
     }
   }
   for (const e of pool) {

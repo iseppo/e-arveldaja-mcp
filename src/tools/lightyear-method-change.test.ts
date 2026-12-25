@@ -1078,6 +1078,18 @@ describe("the saved method against the books, checked again before every write",
     if (!calculated) await ok(tool.book(sale("2026-03-10", AVERAGE)));
   });
 
+  it.each([["paid out in EUR", false], ["kept in USD", true]])("counts the registered replacement of a deleted FIFO draft, %s", async (_name, usd) => {
+    const tool = env();
+    const args = sale("2026-01-12", FIFO);
+    if (usd) load([["12/01/2026 10:00:00", "OR-2026-01-12", "AMD", isin, "Sell", "1", "USD", "125", "125", "0", "0", "125", "0"]], gains("2026-01-12"));
+    await ok(tool.book(args));
+    const [[id, draft]] = [...tool.ledger] as [[number, Journal]];
+    tool.ledger.delete(id);
+    tool.ledger.set(19, { ...draft, id: 19, registered: true });
+    tool.api.journals.get.mockImplementation(async asked => asked === id ? { ...draft, is_deleted: true } : tool.ledger.get(asked)!);
+    expect(text(await tool.run(empty("2026-02", stated("weighted_average"))))).toMatch(/OR-2026-01-12.*is recorded with FIFO/s);
+  });
+
   it("holds a saved change against the proven financial year, also beside an unreadable closing entry", async () => {
     const tool = env();
     await bookNovember(tool);
