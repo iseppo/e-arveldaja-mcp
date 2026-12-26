@@ -33,7 +33,7 @@ const DEFAULT_FUND_DISTRIBUTION_ACCOUNT = 8320;
 
 export function registerLightyearDistributions(server: McpServer, { api, runtimeSafetyContext, deps, bundleRequirement }: LightyearToolContext): void {
   registerTool(server, "book_lightyear_distributions",
-    "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. Income in another currency has the EUR value of its own conversion on the statement, if there is one. Otherwise, and always for USD, it has the ECB reference rate of its day. The rates are part of the reviewed plan." + bundleRequirement,
+    "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. Income in another currency has the EUR value of its own conversion on the statement, if there is one. Otherwise, and always for USD, it has the ECB reference rate of its day. The rates are part of the reviewed plan. For hand entries check the net after withholding. Missing gross income or tax holds later USD payments." + bundleRequirement,
     {
       file_path: z.string().optional().describe("AccountStatement path/base64 input. Provide exactly one of file_path, file_ref or mcp_activity."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),

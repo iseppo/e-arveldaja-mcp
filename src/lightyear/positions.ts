@@ -32,7 +32,7 @@ export const samePositions = (a: readonly Lot[], b: readonly Lot[], method: Open
 const quantityOf = (row: AccountStatementRow) => row.quantity_text ?? String(row.quantity), name = (reference: string) => wrapUntrustedOcr("LY:" + reference) ?? "", euros = (cents: number) => (cents / 100).toFixed(2);
 
 interface PositionInput {
-  investment_account: number; investment_dimension_id?: number;
+  investment_account: number; investment_dimension_id?: number; feeAccount?: number; fxAccount?: number;
   failed?: Failed;
   opening?: Opening;
   since?: string;
@@ -51,7 +51,7 @@ interface PositionInput {
 export function replayPositions(input: PositionInput): Positions {
   const orders = [...input.orders].sort((a, b) => a.trade.date.localeCompare(b.trade.date) || a.trade.datetime.localeCompare(b.trade.datetime) || a.trade.reference.localeCompare(b.trade.reference));
   const { opening, coverage } = input, as_of = opening?.as_of ?? input.since!, method = opening?.method;
-  const { amount, hold, verify } = investmentAmounts(input.coverage, orders, input.investment_account, input.investment_dimension_id, as_of, input.failed);
+  const { amount, hold, verify } = investmentAmounts(input.coverage, orders, input, as_of, input.failed);
   // A broker report supplies the cost, but an unresolved earlier order still holds a sale.
   const source = opening && { method: opening.method, as_of, reconciliation_id: opening.reconciliation_id };
   const positions = new Map<string, Lot[]>(), blocked = new Map<string, string>(), costs = new Map<string, Cost>(), notes: string[] = [];

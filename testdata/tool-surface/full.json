@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 264504,
-    "descriptionsBytes": 36754,
-    "inputSchemasBytes": 191011,
+    "toolsListBytes": 264852,
+    "descriptionsBytes": 36858,
+    "inputSchemasBytes": 191255,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 14742
+      "bytes": 14848
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 13107,
@@ -6388,7 +6388,7 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
+            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, including a debit shared by brokers, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
             "properties": {
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -6770,7 +6770,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6838,7 +6838,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. Income in another currency has the EUR value of its own conversion on the statement, if there is one. Otherwise, and always for USD, it has the ECB reference rate of its day. The rates are part of the reviewed plan. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. Income in another currency has the EUR value of its own conversion on the statement, if there is one. Otherwise, and always for USD, it has the ECB reference rate of its day. The rates are part of the reviewed plan. For hand entries check the net after withholding. Missing gross income or tax holds later USD payments. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7001,7 +7001,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -7243,7 +7243,7 @@
             "type": "integer"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {

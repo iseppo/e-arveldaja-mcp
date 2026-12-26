@@ -59,6 +59,8 @@ export interface Run {
 }
 export interface RunFailure { code: string; message: string }
 
+const incomeAccounts = (chart: Account[]) => new Set(chart.filter(a => a.account_type_est === "Tulud" && a.id !== 8500).map(a => a.id));
+
 // A name or an amount can prompt a question. Only coverage can assign the entry.
 type ReadEvidence = Omit<Parameters<typeof coverageOf>[0], keyof Parameters<Hints>[1]> & { rates: FrozenFxOutcomes };
 function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Account[], reading?: Reading, frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps): Hints {
@@ -108,7 +110,7 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
     if (postings.some(p => brokers.has(p.accounts_id))) return false;
     const title = normal(text);
     // A ticker first seen today cannot make old unrelated journals part of the confirmed opening.
-    if (journal.effective_date >= start.seen_from && (words.some(w => securities.has(w)) || [...names].some(name => title.includes(name)))) return true;
+    if ((journal.effective_date > start.as_of || !journal.registered || journal.id! > start.last_journal_id || start.supporting?.includes(journal.id!)) && (words.some(w => securities.has(w)) || [...names].some(name => title.includes(name)))) return true;
     if (!priced) {
       const days = candidates.flatMap(m => m.usd !== undefined && (m.trade || m.kind === "income") && !rates[fxOutcomeKey("USD", m.date)] ? [m.date] : []);
       if (days.length) Object.assign(rates, await ratesOf(scope, days, frozen, ecb));
@@ -190,7 +192,7 @@ export async function openRun(input: {
   const days = knownRows.flatMap(m => m.date > since && m.usd !== undefined && (m.kind === "trade" || m.kind === "income") ? [m.date] : []);
   const rates = await ratesOf(scope, [...days, ...valuations.map(f => f.day)], input.frozen, input.ecb);
   const dimensions = await api.readonly.getAccountDimensions();
-  const source = { scope, start, covered, list, lots: factsOf("lots", scope)[0], known: knownRows, isCovered, valuations, given: input.given, rates,
+  const source = { scope, start, covered, list, income: incomeAccounts(chart), lots: factsOf("lots", scope)[0], known: knownRows, isCovered, valuations, given: input.given, rates,
     banks: new Set((await resolveBankDimensionsSafe({ readonly: { getBankAccounts: () => api.readonly.getBankAccounts(), getAccountDimensions: async () => dimensions } })).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)) };
   let lookup: Hints | undefined;
   const hints: Hints = (...args) => (lookup ??= handHints(source, listed, chart, reading, input.frozen, input.ecb))(...args);
@@ -260,17 +262,22 @@ export async function valuedRun({ start, rows, odd, coverage, startIssue, valuat
     if (event.ts === null) { steps.push({ key: event.ref, date: "", order: { ts: endOfDaySeconds(since), rank: 2, ref: event.ref }, usd: 0, held: fxReason("usd_pool_row_unplaceable") }); continue; }
     const day = statementDayOf(event.ts), base = { key: event.ref, date: day, order: statementOrder(event)!, usd: event.usd ?? 0 };
     if (imprecise.has(event.ref)) { steps.push({ ...base, held: fxReason("usd_pool_source_unbound") }); continue; }
-    const conversion = conversions.get(event.ref);
+    // A hand withdrawal can settle an income payment directly to the bank.
+    if (event.usd !== null && (event.role === "buy_relief" || event.usd < 0 && rows[event.row_index]?.type === "Withdrawal")) {
+      steps.push({ ...base, cash: 0, value: "average" }); continue;
+    }
     if (event.usd === null || event.role === "unsupported") { steps.push(event.usd === null ? base : { ...base, cash: 0 }); continue; }
+    const conversion = conversions.get(event.ref);
     if (conversion) {
       if (conversion.review_reason) { steps.push({ ...base, held: conversion.review_reason }); continue; }
       const isIn = conversion.usd_cents > 0;
       steps.push({ ...base, usd: conversion.usd_cents, cash: conversion.eur_cents, fee: conversion.fee_eur_cents, value: isIn ? { cents: -conversion.eur_cents - conversion.fee_eur_cents } : "average" });
       continue;
     }
-    if (event.role === "buy_relief") { steps.push({ ...base, cash: 0, value: "average" }); continue; }
     const rate = rateOn(day), cents = rate === undefined ? null : usdCentsToEurCents(event.usd, rate);
-    steps.push({ ...base, cash: 0, ...(cents === null ? {} : { value: { cents } }) });
+    const gross = event.role === "distribution_in" ? coverage.movements.get(event.ref)?.gross : undefined;
+    steps.push({ ...base, cash: 0, ...(cents === null ? {} : { value: { cents } }),
+      gross: rate && gross !== undefined && gross !== event.usd ? usdCentsToEurCents(gross, rate) ?? undefined : undefined });
   }
   for (const row of valued) steps.push(valuationStep(row.date));
 
@@ -291,7 +298,7 @@ export async function openingCoverage(api: ApiContext, scope: AccountScope, rows
   // Rebuilding from the latest rows would lose the versions that the owner answered about.
   const list = previous ? read : withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
   const chart = await api.readonly.getAccounts();
-  const source = { scope, start, covered, list, given, known: movements(rows), valuations: factsOf("valuation", scope),
+  const source = { scope, start, covered, list, given, income: incomeAccounts(chart), known: movements(rows), valuations: factsOf("valuation", scope),
     isCovered: coveredAccounts(chart), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)), rates: {}, ...(!previous ? { earlier: rows } : {}) };
   const hints = handHints(source, rows, chart, reading, frozen, ecb);
   const evidence = await brokerJournals(api, journals, scope, start, hints);

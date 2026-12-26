@@ -2,29 +2,13 @@
 
 ## [Unreleased]
 
-**Lightyear checks for income already accrued before the start.** Identify both the accrual and the receipt so income is credited once. Named payments on custom accounts are checked too.
+**Lightyear checks what each part of a hand entry covers.** Confirming the broker balance settles cash through that day. Confirming holdings settles the investment postings. If the same entry records interest or a dividend still to be collected, identify the accrual and the later collection together. The tools use the verified EUR values of foreign postings and check the receipt after withholding. If only the gross receipt or tax was booked, the income and later USD spending wait for the missing part.
 
-**Lightyear asks for confirmed purchase costs before a sale** if a hand entry combines trades, a purchase spans several entries or a separate entry changes its cost. This applies to FIFO and weighted average. The tool shows the entries, the earliest date to reconcile and the investment balance. Confirm the lots once after the correction and before the sale. A change to the supporting journals requires fresh approval.
+For FIFO and weighted average, a hand purchase can supply its cost only when one investment debit belongs to that purchase alone and the payment explains it. A combined debit for two brokers, a shared fee or a correction requires confirmed lots. The sale preview gives the entries, the earliest reconciliation date and the investment balance. Confirm the affected holdings after those entries and before selling. Other securities can continue.
 
-The tools check that a hand purchase was paid and flag a deleted journal even if its correction remains. At the first opening, purchases already included in the balance stay silent. You can exclude an unrelated draft. A hand entry numbered with LY can still be an accrual, including one for the gross dividend before withholding.
+A dividend or sale can pay directly for a purchase. Tax can use up a dividend, and an exchange gain can cover a fee. For income paid straight to the company bank, identify both the income and its withdrawal. You can exclude an unrelated draft. A correction, late settlement or changed journal can reopen a balance, a valuation or a decision about an entry. An older export cannot replace amounts from days it does not cover.
 
-**Lightyear checks the same journals for income, trades and currency valuation.** If the bank received a dividend or interest directly, identify both the income and the withdrawal on the existing journal. Mark an entry unrelated only if it covers no Lightyear movement, including payments still settling. That answer lasts until the entry changes.
-
-A separate correction to an earlier investment can require fresh confirmation of the opening lots. If the books change after approval, preview again. FIFO keeps separate purchase costs from hand entries when they can be matched and asks for reconciled lots when they cannot. Currency valuation now uses the account’s automatic dimension.
-
-**Lightyear recognises entries with no broker line.** A dividend or sale can pay directly for a purchase. Tax can use up a dividend, and an exchange gain can cover the fee. The tools show possible matches for you to identify before booking. If Lightyear corrects a time, compare the two movements and identify which one the entry covers.
-
-The tools now check the investment entries behind opening lots, including earlier purchases. They keep each purchase at its own cost and split a shared fee only when it agrees with the statement. A missing part of an entry needs reconciliation. Different broker dimensions stay separate, and a withdrawal that spends the last dollar ends that dollar balance even between two monthly purchases.
-
-If a change of cost method from version 0.64 was lost, you can restore its documented first day with `restore_from`. After changing API keys, wait for company identification before importing into a folder with existing company records.
-
-**Lightyear checks confirmed balances and holdings against the books.** If someone edits, moves or deletes an entry, the tools ask for a new confirmation when it affects the start or the cost of a sale. A late settlement or a corrected order can also reopen a valuation. The tools check it before using those dollars in a later month.
-
-The tools keep separate costs for purchases booked in separate entries, even when they share a fee. They use the selected investment dimension. When a monthly entry spends the last dollar, any euro difference stays separate until valuation. If you confirm a new start, you can give that part of the total as `residual_eur`.
-
-**Lightyear checks a whole journal before using its amounts.** A shorter booking period no longer shifts costs between purchases. A missing or disputed movement can hold a later sale or USD payment. Check the named entries and reconcile the holdings before continuing. If FIFO purchases in the same second have different costs and the order matters, confirm the lots in acquisition order.
-
-An older export cannot replace amounts from days it does not prove. Corrections can require a fresh confirmation of the starting balance, lots or a valuation that needed no journal. A valuation without a live journal can be withdrawn after approval. The tools also recognise monthly entries with no broker line and keep journal titles within the 100-character limit.
+Currency valuation uses the broker account’s dimension. When a payment spends the last dollar, any euro difference stays separate until valuation. If you confirm a new start, include that part of the total as `residual_eur`. You can restore the documented first day of a lost change of cost method from version 0.64 with `restore_from`. After changing API keys, wait for company identification before importing into a folder with existing company records.
 
 **Lightyear MCP now covers the full booking process.** The assistant can read purchases, sales, exchanges and income, calculate opening holdings, compare FIFO with weighted average and value the dollars you keep at Lightyear. You can also use CSV and switch sources between readings.
 
@@ -50,7 +34,7 @@ A journal number now carries the movement reference or a short code for each mon
 
 **The assistant now asks you what an entry you made by hand contains, instead of guessing.** Before, it compared amounts. An entry for a purchase together with its currency exchange, or income booked on the day the money arrived, was missed, and the same movement could be booked twice. Now an entry of your own on the Lightyear account holds the trades, exchanges and income that it could contain. You are asked once which of them it covers, or none, and the answer is remembered. Several entries can cover one movement. If you change the entry, or another movement appears that it could contain, you are asked again. Bank rows confirmed as a deposit or a withdrawal never cause a question.
 
-For `lightyear_own_entry` in `needs_decision`, pass `journal_id`, `question_id` and `books` in `own_entries`. The owner approves this answer with the plan. A single USD movement can take the journal’s broker value. When a combined hand entry differs from the calculated total, later USD spending waits for correction or a new start.
+For `lightyear_own_entry` in `needs_decision`, pass `journal_id`, `question_id` and `books` in `own_entries`. The owner approves this answer with the plan. When a combined hand entry differs from the calculated total, later USD spending waits for correction or a new start.
 
 **Deleted journals are checked against the live books.** A deleted entry can be booked again. Part of a group still present requires review. If a valuation journal is deleted, repeat the valuation or use `mode: "drop"` after approval. If e-arveldaja gave no clear answer to a write, all Lightyear writes wait for the journal or the owner’s confirmation that it is absent.
 

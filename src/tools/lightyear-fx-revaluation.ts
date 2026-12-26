@@ -258,7 +258,8 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           const state = coverage.of(reference);
           return known.list.get(reference)?.changed !== "gone" || (state.state === "booked" && state.by === "owner");
         });
-        const whole = (!previous || upTo.some(row => parseLightyearDate(row.date) <= sinceDay)) && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
+        const first = upTo.map(row => parseLightyearDate(row.date)).sort()[0];
+        const whole = (!previous || first && first <= (previous.first_movement ?? previous.seen_from)) && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
         const later = previous && known.covered >= as_of && ![...coverage.movements.values()].some(row => row.date <= sinceDay)
           ? upTo.filter(row => coverage.movements.has(row.reference)) : undefined;
         // A disputed amount might already be in the opening. Only the owner can settle the new quantity.
@@ -303,10 +304,10 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           ledger_sha256: startDigest(throughDay, scope, as_of, coverage), ...(residual ? { residual_cents: residual } : {}),
           ...(outcome.ok && held !== 0 ? { rate: outcome.rate.rate, rate_date: outcome.rate.rate_date } : { rate: "1", rate_date: as_of }),
           supporting: throughDay.flatMap(j => evidence.possible.has(j.id!) ? [j.id!] : []),
-          last_journal_id: journals.reduce((max, journal) => Math.max(max, journal.id ?? 0), 0), seen_from,
+          first_movement: [first, previous?.first_movement].sort()[0], last_journal_id: journals.reduce((max, journal) => Math.max(max, journal.id ?? 0), 0), seen_from,
           before, versions: before.map(coverage.version),
         };
-        const first = reading.rows.map(row => parseLightyearDate(row.date)).sort()[0], page = not_booked_page ?? (list.length <= 20 ? 1 : undefined);
+        const page = not_booked_page ?? (list.length <= 20 ? 1 : undefined);
         const carrying = openingCarryingValue(!!evidence.unread.length, upTo, as_of, scope, journals, eur), warnings = residualNotes(start);
         if ("carrying_value_difference" in carrying && carrying.carrying_value_difference === 0) start.balanced = true;
         const shown: Shown = {

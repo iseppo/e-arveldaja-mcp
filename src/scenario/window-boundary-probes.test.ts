@@ -19,6 +19,7 @@ import { businessDaysApart } from "../date-utils.js";
 import { matchesPurchaseAmountDate } from "../documents/duplicate-evidence.js";
 import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/windows.js";
 import { isNear, isReplacement, possibleAmount } from "../lightyear/coverage.js";
+import { netReceipt } from "../lightyear/allocation.js";
 import { neededFrom } from "../lightyear/movement-list.js";
 import { completeThroughOf } from "../lightyear/settlement.js";
 import { parseMcpResponse } from "../mcp-json.js";
@@ -230,6 +231,12 @@ describe("S8 module-level boundary probes", () => {
     const matches = (cents: number) => () => possibleAmount(10000, cents);
     expect([matches(9998)(), matches(10003)()]).toEqual([true, false]);
     both(await reached("lightyear_hand_amount", [at("widen", "outside", matches(10003)), at("narrow", "inside", matches(9998))]));
+  });
+  it("lightyear_usd_income: a hand receipt must be close to the ECB net and nearer to net than gross", async () => {
+    const matches = (cents: number) => () => netReceipt(cents, 10000, 12000);
+    expect([9499, 9500, 10500, 10501].map(x => matches(x)())).toEqual([false, true, true, false]);
+    expect([10049, 10050, 10051].map(x => netReceipt(x, 10000, 10100))).toEqual([true, false, false]);
+    both(await reached("lightyear_usd_income", [at("widen", "outside", matches(10501)), at("narrow", "inside", matches(9500))]));
   });
   it("lightyear_replacement: corrected timestamp", async () => {
     const fill = (day: number) => ({ count: 1, rows: [{ date: `0${day}/03/2026 10:00:00`, type: "Buy" as const, ccy: "EUR", ticker: "SAP", isin: "DE0007164600", quantity: 1, reference: "order", gross_amount: -100, net_amount: -100, fee: 0, tax_amount: 0, price_per_share: 100, fx_rate: 1 }] });

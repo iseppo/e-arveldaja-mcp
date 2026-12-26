@@ -226,7 +226,8 @@ describe("corrections to a row in an entry made by hand", () => {
 
   it.each(["csv", "mcp"] as const)("uses the latest %s amount after confirmation and asks again on another change", async source => {
     const first = await seed(), rows = [income(12000), buy], part = { ...MARCH, source };
-    expect(held(first)).toEqual({ usd: 10000, eur: 9600 });
+    expect(first.text).toMatch(/96\.00 EUR instead of the net 80\.00 EUR/);
+    expect(held(first)).toEqual({ usd: 0, eur: 0 });
     const waiting = await book(rows, part, BOTH, first);
     expect(made(waiting)).toEqual([]);
     expect(waiting.text).toContain("latest reading");
@@ -303,7 +304,8 @@ describe("USD income in an entry made by hand", () => {
     const rows = rowsOf([income, income, { at: "2026-03-20T11:00:00Z", kind: "buy", usd: 5000 }]);
     const part = { ...MARCH, source }, own = new Map([[8960, rows.slice(0, 1)]]);
     const first = await book(rows.slice(0, 1), { ...part, own }, BOTH, start("fifo", 0, [hand("2026-03-12", { 1120: 160, 8400: -160 })]));
-    expect(held(first)).toEqual({ usd: 10000, eur: 16000 });
+    expect(first.text).toMatch(/160\.00 EUR instead of the net 80\.00 EUR/);
+    expect(held(first)).toEqual({ usd: 0, eur: 0 });
     const again = await book(rows, part, BOTH, first);
     expect(again.text).toContain("lightyear_own_entry");
     expect(again.text).toContain("2 movements");

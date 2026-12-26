@@ -118,7 +118,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     for (const reference of planned) { const valued = replay.of(reference); if (valued?.ok === false) held.set(reference, valued.reason); }
     {
       positions = replayPositions({ opening, since: run.since, orders, debitOf, coverage: run.coverage, failed: replay.failed, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])),
-        investment_account: accounts.investment_account, investment_dimension_id: accounts.investment_dimension_id, through: period.to });
+        ...accounts, through: period.to });
       for (const reference of planned) { const cost = positions.of(reference); if (cost?.ok === false && !held.has(reference)) held.set(reference, { ...fxReason("cost_basis_unresolved"), message: cost.message }); }
     }
     if (held.size === before) break;

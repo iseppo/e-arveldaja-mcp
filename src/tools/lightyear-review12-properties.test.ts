@@ -178,7 +178,10 @@ it(`S9: each dimension retains its own investment across ${trials} histories`, a
     const args = { investment_dimension_id: 33 };
     const saved = await h.call({ ...args, ...reading([row], mar, source), cost_basis: basis }, "trades",
       { 8960: [purchaseKey(date).replace("USD-AMD", "EUR-SAP")] });
-    expect(saved.result.cost_basis?.closing_lots, saved.text).toMatchObject([{ carrying_cents: cost * 100 }]);
+    expect(saved.text).toMatch(/confirm.*lots/i);
+    const lots = [{ isin: "DE0007164600", acquired_on: date, quantity: "1", carrying_cents: cost * 100, reference: "SAP" }];
+    const confirmed = await h.call({ ...args, ...reading([row], mar, source), cost_basis: { ...basis, as_of: mar, lots } });
+    expect(confirmed.result.cost_basis?.closing_lots, confirmed.text).toMatchObject([{ carrying_cents: cost * 100 }]);
     await h.check(1, -cost * 100, 0, 0, [cost * 100], 33);
     const sold = await h.call({ ...args, ...reading([row, order(day(5), "SAP", cost + 10, "Sell")], jun, source) });
     expect(sold.result.cost_basis?.closing_lots, sold.text).toEqual([]);

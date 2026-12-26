@@ -25,7 +25,7 @@
 // - ECB rate lookback/lookahead and the Wise activity visibility-vs-booking
 //   date check: input validity, not identity.
 
-export type EvidenceWindowUnit = "calendar_days" | "business_days" | "eur";
+export type EvidenceWindowUnit = "calendar_days" | "business_days" | "eur" | "basis_points";
 
 export interface EvidencePolicy {
   readonly value: number;
@@ -153,7 +153,8 @@ export const EVIDENCE_POLICIES = {
 
   // --- Lightyear ---
   lightyear_overlap: { value: 14, unit: "calendar_days", question: "How many days must the next reading include again to catch late settlement?" },
-  lightyear_hand_amount: { value: 0.02, unit: "eur", question: "Can this investment posting be the order, allowing for rounding?" },
+  lightyear_hand_amount: { value: 0.02, unit: "eur", question: "Can this investment or income posting be the movement, allowing for rounding?" },
+  lightyear_usd_income: { value: 500, unit: "basis_points", question: "How far may a hand receipt differ from the ECB value of the net USD income?" },
   lightyear_replacement: { value: 1, unit: "calendar_days", question: "How far can a corrected timestamp move an otherwise identical fill?" },
   lightyear_entry_before: { value: 62, unit: "calendar_days", question: "How many days before a hand journal can a candidate movement fall?" },
   lightyear_entry_after: { value: 7, unit: "calendar_days", question: "How many days after a hand journal can a candidate movement fall?" },
@@ -196,6 +197,7 @@ export const RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS = EVIDENCE_POLICIES.receipt
 export const LIGHTYEAR_SETTLEMENT_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_settlement.value;
 export const LIGHTYEAR_OVERLAP_DAYS = EVIDENCE_POLICIES.lightyear_overlap.value;
 export const LIGHTYEAR_HAND_AMOUNT = EVIDENCE_POLICIES.lightyear_hand_amount.value;
+export const LIGHTYEAR_USD_INCOME = EVIDENCE_POLICIES.lightyear_usd_income.value;
 export const LIGHTYEAR_REPLACEMENT_DAYS = EVIDENCE_POLICIES.lightyear_replacement.value;
 export const LIGHTYEAR_ENTRY_BEFORE_DAYS = EVIDENCE_POLICIES.lightyear_entry_before.value;
 export const LIGHTYEAR_ENTRY_AFTER_DAYS = EVIDENCE_POLICIES.lightyear_entry_after.value;

@@ -90,11 +90,10 @@ it.each([true, false])("b1: a second bank's investment cannot increase the purch
   }
   const target = dimensions ? { investment_dimension_id: 33 } : {};
   const saved = await call(start("fifo", 0, [entry]), rows, march, { ...basis(), ...target }, "trades", buys);
-  let sold = await call(saved, rows, april, target);
-  if (!dimensions) {
-    waits(sold, /confirm.*lots/i);
-    sold = await call(sold, rows, april, basis([{ isin: "DE0007164600", acquired_on: "2026-03-10", quantity: "1", reference: "SAP", carrying_cents: 15000 }], march));
-  } else expect(sold.env.created[0]?.postings).toContainEqual({ accounts_id: 1550, type: "C", amount: 150, accounts_dimensions_id: 33 });
+  const held = await call(saved, rows, april, target);
+  waits(held, /confirm.*lots/i);
+  const sold = await call(held, rows, april, { ...target, ...basis([{ isin: "DE0007164600", acquired_on: "2026-03-10", quantity: "1", reference: "SAP", carrying_cents: 15000 }], march) });
+  if (dimensions) expect(sold.env.created[0]?.postings).toContainEqual({ accounts_id: 1550, type: "C", amount: 150, accounts_dimensions_id: 33 });
   postings(sold, { 1120: 200, 1550: -150, 8330: -50 });
 });
 

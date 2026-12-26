@@ -225,8 +225,13 @@ export const records = (books: Books) => books.env!.store.read();
 /** The valuations of the USD that the owner approved. */
 export const valuations = (_: Books) => factsOf("valuation");
 export const journals = (books: Books) => [...books.env!.ledger.values()].filter(journal => !foreign(journal.id));
-export const signed = (postings: ReadonlyArray<{ type?: string; amount?: number; is_deleted?: boolean }> | undefined) => (postings ?? []).filter(p => !p.is_deleted).reduce((sum, { type, amount }) => sum + (type === "D" ? 1 : -1) * Math.round(amount! * 100), 0);
-export const onAccount = (books: Books, id: number) => signed(journals(books).filter(j => !j.is_deleted).flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === id)));
+type Line = { type?: string; amount?: number; base_amount?: number; is_deleted?: boolean; cl_currencies_id?: string };
+// A foreign amount without a EUR value must fail the equality, even if the nominal happens to match.
+const euros = (p: Line, currency = "EUR") => p.base_amount ?? ((p.cl_currencies_id || currency) === "EUR" ? p.amount! : NaN);
+export const signed = (postings: readonly Line[] | undefined, currency?: string) => (postings ?? []).filter(p => !p.is_deleted)
+  .reduce((sum, p) => sum + (p.type === "D" ? 1 : -1) * Math.round(euros(p, currency) * 100), 0);
+const journalCents = (j: Journal, id: number) => signed(j.postings?.filter(p => p.accounts_id === id), j.cl_currencies_id);
+export const onAccount = (books: Books, id: number) => journals(books).filter(j => !j.is_deleted).reduce((sum, j) => sum + journalCents(j, id), 0);
 export const sums = (books: Books) => JSON.stringify([1120, 1550, 8320, 8330, 8335, 8400, 8500, 8610].map(id => onAccount(books, id)));
 /** The confirmed start, when there is one. */
 export const openings = (_: Books) => factsOf("start");
@@ -251,7 +256,8 @@ export const held = (books: Books): Held => books.settled!.held;
 const perSecurity = (lots: SavedLot[]) => [...lots].sort((a, b) => a.isin.localeCompare(b.isin));
 /** Everything the books hold, without references: the two sources have their own. */
 export const content = (books: Books) => [
-  ...journals(books).filter(j => !j.is_deleted).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title, (journal.postings ?? []).filter(p => !p.is_deleted).map(({ accounts_id, accounts_dimensions_id, type, amount }) => [accounts_id, accounts_dimensions_id ?? null, type, amount]).sort()])),
+  ...journals(books).filter(j => !j.is_deleted).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title,
+    (journal.postings ?? []).filter(p => !p.is_deleted).map(p => [p.accounts_id, p.accounts_dimensions_id ?? null, p.type, euros(p, journal.cl_currencies_id)]).sort()])),
   JSON.stringify(held(books)),
   JSON.stringify(perSecurity(books.lots as SavedLot[]).map(({ isin, reference, acquired_on, quantity, carrying_cents }) => [isin, reference, acquired_on, Number(quantity), carrying_cents])),
 ].sort();
@@ -306,12 +312,13 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   for (const journal of journals(books)) {
     if (journal.is_deleted) continue;
     if (journal.postings?.some(p => !p.is_deleted && p.accounts_id === 8610 && p.accounts_dimensions_id != null)) found.push("2 tax dimension");
+    if (journal.postings?.some(p => !p.is_deleted && (p.accounts_id === 8320 || p.accounts_id === 8400) && p.accounts_dimensions_id != null)) found.push("2 income dimension");
     if (journal.postings?.some(p => !p.is_deleted && p.accounts_id === 1120 && (p.accounts_dimensions_id ?? null) !== brokerDimension)) found.push("2 broker dimension");
     if (journal.postings?.some(p => !p.is_deleted && p.accounts_id === 1550 && (p.accounts_dimensions_id ?? null) !== investmentDimension)) found.push("2 investment dimension");
     const expected = steps.get(baseNumber(String(journal.document_number)));
     if (!expected) continue;
     const { step, income } = expected;
-    const cents = (account: number) => signed(journal.postings?.filter(posting => posting.accounts_id === account));
+    const cents = (account: number) => journalCents(journal, account);
     if (cents(1120) !== step.broker) found.push("2 broker by movement");
     if (cents(8500) !== step.fx) found.push("2 exchange result by movement");
     if (step.tax !== undefined && (cents(8610) !== step.tax || cents(income) !== -step.broker - step.tax || cents(income === 8400 ? 8320 : 8400))) found.push("2 income or tax by movement");
@@ -348,7 +355,7 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (lots) {
     for (const journal of journals(books)) {
       const key = baseNumber(String(journal.document_number)).slice(3), expected = amounts.get(key), result = results.get(key);
-      const amount = (id: number) => signed(journal.postings?.filter(posting => posting.accounts_id === id));
+      const amount = (id: number) => journalCents(journal, id);
       if (expected !== undefined && amount(1550) !== expected) found.push("2 investment by security");
       if (result && (amount(8335) !== result.expense || amount(8330) !== -result.gain)) found.push("2 fees or realised gains by movement");
     }
@@ -356,7 +363,7 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
     if (!books.refused && detail(positions) !== detail(books.lots as SavedLot[])) found.push("2 lot detail");
   }
   if (moved(8335) !== model.fees + losses || moved(8330) !== -gains) found.push("2 fees or realised gains");
-  if (journals(books).some(journal => signed(journal.postings) !== 0)) found.push("2 unbalanced journal");
+  if (journals(books).some(j => !j.is_deleted && signed(j.postings, j.cl_currencies_id) !== 0)) found.push("2 unbalanced journal");
   if (lots && !books.refused && onAccount(books, 1550) !== books.lots.reduce<number>((sum, lot) => sum + (lot as { carrying_cents: number }).carrying_cents, 0) - LOT_CENTS) found.push("2 lots");
   if (books.unopened) found.push("6 an opening that is asked for is refused");
   if ((books.confirmed ?? 0) > 1) found.push("6 more than one confirmation");

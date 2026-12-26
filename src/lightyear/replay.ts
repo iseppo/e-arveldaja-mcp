@@ -19,6 +19,8 @@ export interface UsdStep {
   usd: number;
   /** Signed EUR cents that the same movement moves as cash on the broker account. Undefined when they are not known. */
   cash?: number;
+  /** Gross income valued at the same ECB rate as the net receipt. */
+  gross?: number;
   /** A fee needs its own posting even when the exchange result cancels it out. */
   fee?: number;
   /**
@@ -61,7 +63,7 @@ export function replayUsd(input: {
   const { coverage, planned, start } = input, from: HeldUsd = { usd_cents: start.usd_cents, eur_cents: start.eur_cents, ...(start.residual_cents ? { residual_cents: start.residual_cents } : {}) };
   const steps = [...input.steps].sort((a, b) => compareOrder(a.order, b.order)), byKey = new Map(steps.map(step => [step.key, step]));
   const initial = input.startIssue ? { key: "start", reason: { ...fxReason("usd_pool_prerequisite_unbooked"), message: input.startIssue } } : undefined;
-  const { result, failed } = allocate(coverage, steps.map(row => ({ row, key: row.key, cash: row.cash })), (amount, groupOf, emptied) => {
+  const { result, failed } = allocate(coverage, steps, (amount, groupOf, emptied) => {
     const state: HeldUsd = { ...from }, results = new Map<string, Valued>(), days: Array<{ step: UsdStep; after: HeldUsd; open?: { key: string; reason: FxReviewReason } }> = [];
     const others: Array<{ id: number; ledger: number; now: number }> = [];
     const reopened = new Map<string, string>();
