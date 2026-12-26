@@ -1,3 +1,4 @@
+import { isPosting } from "./journal-evidence.js";
 import { z } from "zod";
 import { dayAfter, dayBefore } from "../financial-period.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -151,7 +152,7 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
     // Whatever booking would hold leaves the figures incomplete.
     const [held] = simulated.reviews;
     if (held || !simulated.trades.cost_basis) throw new CostBasisError(`The history cannot be calculated. ${wrapUntrustedOcr(held?.reference ?? "") ?? ""}: ${held?.reason ?? "The closing positions are not known."}`);
-    const exchange = simulated.journals.flatMap(journal => journal.postings).filter(posting => posting.accounts_id === accounts.fx_account)
+    const exchange = simulated.journals.flatMap(journal => journal.postings).filter(posting => isPosting(posting, accounts.fx_account))
       .reduce((sum, posting) => sum + (posting.type === "D" ? -posting.amount_cents : posting.amount_cents), 0);
     const kept = simulated.replay.at(period.to);
     return { ...simulated.trades, pool: { usd: kept.usd_cents, eur: kept.eur_cents, exchange } };

@@ -1,13 +1,19 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import type { Account, Journal } from "../types/api.js";
+import { validatePostingDimensions } from "../account-validation.js";
+import type { Account, Journal, Posting } from "../types/api.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import { ecbSeries, fxOutcomeKey, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isStrictDate } from "../strict-date.js";
 import { changed, accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
-import { brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { canonicalPoolPostings, isPosting } from "./journal-evidence.js";
+import { replayPositions, type Opening } from "./positions.js";
+import { matchSellsToCapitalGains } from "./trade-projection.js";
+import { investmentDebit } from "./trade-planner.js";
+import { isNear, possibleAmount, type Hints, brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
+import { parseLightyearDate, type CapitalGainsRow, type AccountStatementRow } from "./csv.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
-import { coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, showsTheSame, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
+import { brokerReferences, coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, showsTheSame, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
+import { incomeOf } from "./distribution-planner.js";
 import { movements } from "./movements.js";
 import { coveredAccounts, type IsCovered } from "./numbers.js";
 import { endOfDaySeconds, statementDayOf } from "./pool-order.js";
@@ -41,6 +47,8 @@ export interface Run {
   coverage: Coverage;
   /** Every journal of the company. */
   journals: readonly Journal[];
+  hints?: Hints;
+  dimensionOf?(account: number): number | undefined;
   snapshot: ReadonlyMap<number, string>;
   resolvedWrites: ReadonlySet<string>;
   isCovered: IsCovered;
@@ -52,10 +60,75 @@ export interface Run {
 }
 export interface RunFailure { code: string; message: string }
 
+export interface Targets {
+  investment_account?: number; investment_dimension_id?: number; opening?: Opening; gainsRows?: CapitalGainsRow[] | null; micro?: boolean;
+  feeAccount?: number; fxAccount?: number; tax_account?: number; credit?(type: AccountStatementRow["type"], chart: Account[]): number;
+}
+
+// A purchase and its funding can cancel on the broker account. Only the owner can identify such an entry.
+type ReadEvidence = Omit<Parameters<typeof coverageOf>[0], keyof Parameters<Hints>[1]> & { rates: FrozenFxOutcomes };
+function handHints(source: ReadEvidence, withheld: ReadonlyMap<string, number>, rows: AccountStatementRow[], target: Targets, chart: Account[], dimension: NonNullable<Run["dimensionOf"]>): Hints {
+  const { known, scope, start, rates } = source, since = start.as_of;
+  const { investment_account = 1550, investment_dimension_id = dimension(investment_account), opening = factsOf("lots", scope)[0] } = target;
+  const fee = target.feeAccount ?? 8335, fx = target.fxAccount ?? 8500;
+  const orders = known.flatMap(({ trade }) => trade && trade.date > since ? [{ trade, row: rows[trade.row_index]! }] : []);
+  const amounts = new Map(orders.map(({ trade }) => [trade.reference, trade.type === "Buy" ? [investmentDebit(trade, rates), investmentDebit(trade, rates, true)] : []]));
+  const sales = new Map(factsOf("sale_cost", scope).map(f => [f.key, f.cost_cents]));
+  const byKey = new Map(rows.map(row => [row.reference, row]));
+  const candidates = known.filter(m => !m.part_of && m.date > since && m.kind !== "none");
+  let costs: ReturnType<typeof replayPositions> | undefined;
+  if (target.gainsRows) for (const [key, gain] of matchSellsToCapitalGains(orders.flatMap(({ trade }) => trade.type === "Sell" ? [trade] : []), target.gainsRows))
+    sales.set(key, Math.round(gain.cost_basis_eur * 100));
+  let assigned: Coverage | undefined, cash: Replay | undefined;
+  return async (journal, direct) => {
+    const confirmed = () => assigned ??= coverageOf({ ...source, ...direct });
+    const number = journal.document_number?.trim() ?? "", text = (number + " " + (journal.title ?? "")).toUpperCase();
+    const words = new Set([...text.split(/[^A-Z0-9]+/), ...text.split(/[^A-Z0-9._+:/-]+/)]);
+    const date = journal.effective_date.slice(0, 10), postings = journal.postings ?? [];
+    const investment = postings.some(p => isPosting(p, investment_account, investment_dimension_id));
+    let lines: ReturnType<typeof canonicalPoolPostings>;
+    try { lines = canonicalPoolPostings(postings, journal); } catch { lines = []; }
+    const pair = (debit: number, credit: number, amount: number) => amount > 0 && lines.length === 2 &&
+      lines.every(p => p.amount_cents === amount && (p.type === "D" ? isPosting(p, debit, dimension(debit)) : isPosting(p, credit, dimension(credit))));
+    const matches = candidates.filter(m => {
+      const row = byKey.get(m.reference)!;
+      if (number.startsWith("LY:") && brokerReferences(source.list.get(m.reference)!).includes(number.slice(3))) return true;
+      if (!isNear(m, { date })) return false;
+      if (m.kind === "conversion") return pair(fee, fx, m.fee ?? 0);
+      if (m.kind === "income" && withheld.has(m.reference))
+        return pair(target.tax_account ?? 8610, target.credit?.(row.type, chart) ?? 8320, withheld.get(m.reference)!);
+      if (!m.trade) return false;
+      if (["LY", "LIGHTYEAR", row.ticker, row.isin].some(word => word && words.has(word.toUpperCase()))) return true;
+      if (!investment) return false;
+      const buy = row.type === "Buy";
+      if (!buy && opening && !sales.has(m.reference)) {
+        costs ??= replayPositions({ investment_account, investment_dimension_id, opening, orders, since, through: "9999-12-31",
+          coverage: confirmed(), counterparts: [[scope.broker_account, scope.broker_dimension_id], [fee, dimension(fee)], [fx, dimension(fx)]],
+          principalOf: target.micro ? trade => investmentDebit(trade, rates) : undefined, planned: new Set(amounts.keys()), held: new Map(), debitOf: trade => investmentDebit(trade, rates, target.micro) });
+        const cost = costs.of(m.reference);
+        if (cost?.ok) sales.set(m.reference, cost.basis.carrying_cents);
+      }
+      const expected = buy ? amounts.get(m.reference)! : [sales.get(m.reference)];
+      return lines.some(p => isPosting(p, investment_account, investment_dimension_id) && p.type === (buy ? "D" : "C") &&
+        expected.some(value => value !== undefined && possibleAmount(p.amount_cents, value)));
+    });
+    // The fee may coincide while the exchange result differs. Check it at the actual pool cost.
+    if (!cash && matches.some(m => m.kind === "conversion")) {
+      const preview = await valuedRun({ start, rows, odd: [], coverage: confirmed(), ratesOf: async () => rates });
+      cash = preview.replay(new Set(candidates.map(m => m.reference)));
+    }
+    return matches.filter(m => {
+      const value = m.kind === "conversion" && cash?.of(m.reference);
+      return !value || !value.ok || value.eur === -(m.eur ?? 0);
+    }).map(m => m.reference);
+  };
+}
+
 /** `scope.lightyear_account` is undefined when the file does not name it: then the broker account has to have one start only. */
 export async function openRun(input: {
   api: ApiContext;
   scope: AnyScope;
+  targets?: Targets;
   /** What was read. Without it the saved movements are used as they are. */
   reading?: Reading;
   isFile?: boolean;
@@ -89,18 +162,42 @@ export async function openRun(input: {
   // A row without a day or a name cannot be kept: it is only in this reading.
   const odd = (reading?.rows ?? []).filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date)));
   const valuations = factsOf("valuation", scope).filter(fact => fact.day > since);
-  const evidence = await brokerJournals(api, journals, scope, start);
-  const coverage = coverageOf({
-    scope, start, covered, list, known: knownRows, isCovered, valuations, ...(input.given ? { given: input.given } : {}),
-    ...evidence, banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId }) => accountId)),
-  });
+  const days = knownRows.flatMap(m => m.date > since && m.usd !== undefined && (m.kind === "trade" || m.kind === "income") ? [m.date] : []);
+  let rates = await ratesOf(scope, [...days, ...valuations.map(f => f.day)], input.frozen, input.ecb);
+  const withheld = new Map<string, number>();
+  if (listed.some(row => row.net_amount === 0 && row.tax_amount > 0)) {
+    const income = await incomeOf({ rows: listed, since, odd, rates }, { from: since, to: covered }, input.ecb, input.frozen);
+    rates = income.fxOutcomes;
+    for (const row of income.distributions) if (row.net_eur === 0 && row.tax_eur && row.tax_eur === row.gross_eur)
+      withheld.set(row.reference, Math.round(row.tax_eur * 100));
+  }
+  const dimensions = await api.readonly.getAccountDimensions(), cache = new Map<number, number | undefined>();
+  const dimensionOf = (account: number) => {
+    if (!cache.has(account)) {
+      const posting: Posting = { accounts_id: account, type: "D", amount: 0 };
+      validatePostingDimensions([posting], chart, dimensions);
+      cache.set(account, posting.accounts_dimensions_id ?? undefined);
+    }
+    return cache.get(account);
+  };
+  const source = { scope, start, covered, list, known: knownRows, isCovered, valuations, given: input.given, rates,
+    banks: new Set((await resolveBankDimensionsSafe({ readonly: { getBankAccounts: () => api.readonly.getBankAccounts(), getAccountDimensions: async () => dimensions } })).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)) };
+  let lookup: Hints | undefined;
+  const hints: Hints = (...args) => (lookup ??= handHints(source, withheld, listed, input.targets ?? {}, chart, dimensionOf))(...args);
+  const evidence = await brokerJournals(api, journals, scope, start, hints);
+  const coverage = coverageOf({ ...source, ...evidence });
 
   const rows = coverage.superseded.size ? listed.filter(row => !coverage.superseded.has(row.reference)).map((row, row_index) => ({ ...row, row_index })) : listed;
-  const startIssue = start.ledger_sha256 && changed(start, startDigest(evidence.journals, scope, since, coverage))
+  const startIssue = start.versions && start.before.some(key => !list.has(key))
+    ? `The saved movements through ${since} are incomplete. Restore the movement list or confirm the start again with mode "opening" and the reconciled carrying_eur.`
+    : start.ledger_sha256 && changed(start, startDigest(evidence.journals, scope, since, coverage))
     ? `Broker postings up to ${since} changed. Check those entries and confirm the start again with mode "opening" and the reconciled carrying_eur, or identify any entry for a later movement with own_entries.` : undefined;
-  const parts = await valuedRun({ start, rows, odd, coverage, startIssue, ...(input.valuation === undefined ? {} : { valuation: input.valuation }), ratesOf: days => ratesOf(scope, days, input.frozen, input.ecb) });
+  const parts = await valuedRun({ start, rows, odd, coverage, startIssue, ...(input.valuation === undefined ? {} : { valuation: input.valuation }), ratesOf: async days => {
+    const missing = days.filter(day => !rates[fxOutcomeKey("USD", day)]);
+    return missing.length ? { ...rates, ...await ratesOf(scope, missing, input.frozen, input.ecb) } : rates;
+  } });
   return {
-    ...parts, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
+    ...parts, hints, dimensionOf, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     save: (facts = []) => {
       saveMovements(scope, list, since, covered);
       const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
@@ -110,7 +207,7 @@ export async function openRun(input: {
       accountFacts.upsert([...used, ...manual, ...coverage.answers, ...facts]);
       // Rejected or deleted report sales can be booked again at a calculated cost.
       const stale = facts.some(row => row.kind === "lots") ? factsOf("sale_cost", scope).filter(row => coverage.of(row.key).state === "open") : [];
-      removeFacts([...coverage.replaced, ...done, ...stale], journals);
+      removeFacts([...done, ...stale], journals);
     },
   };
 }

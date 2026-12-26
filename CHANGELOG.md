@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+**Lightyear recognises entries with no broker line.** A dividend or sale can pay directly for a purchase. Tax can use up a dividend, and an exchange gain can cover the fee. The tools show possible matches for you to identify before booking. If Lightyear corrects a time, compare the two movements and identify which one the entry covers.
+
+The tools now check the investment entries behind opening lots, including earlier purchases. They keep each purchase at its own cost and split a shared fee only when it agrees with the statement. A missing part of an entry needs reconciliation. Different broker dimensions stay separate, and a withdrawal that spends the last dollar ends that dollar balance even between two monthly purchases.
+
+If a change of cost method from version 0.64 was lost, you can restore its documented first day with `restore_from`. After changing API keys, wait for company identification before importing into a folder with existing company records.
+
 **Lightyear checks confirmed balances and holdings against the books.** If someone edits, moves or deletes an entry, the tools ask for a new confirmation when it affects the start or the cost of a sale. A late settlement or a corrected order can also reopen a valuation. The tools check it before using those dollars in a later month.
 
 The tools keep separate costs for purchases booked in separate entries, even when they share a fee. They use the selected investment dimension. When a monthly entry spends the last dollar, any euro difference stays separate until valuation. If you confirm a new start, you can give that part of the total as `residual_eur`.

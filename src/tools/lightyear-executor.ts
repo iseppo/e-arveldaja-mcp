@@ -70,7 +70,7 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
   const { api, run, costMethod } = params, { scope, isCovered } = run;
   const commands = params.commands.map(command => ({ ...command, title: journalTitle(command.title) }));
   const guard = await BookingGuard.load(api), createdByIndex: CreatedByIndex = new Map();
-  const onBroker = async (journals: readonly Journal[]) => { const { journals: read, unread } = await brokerJournals(api, journals, scope, run.start); return new Map([...read.map(journal => [journal.id!, journal] as const), ...unread.map(journal => [journal.id!, undefined] as const)]); };
+  const onBroker = async (journals: readonly Journal[]) => { const { journals: read, unread } = await brokerJournals(api, journals, scope, run.start, run.hints); return new Map([...read.map(journal => [journal.id!, journal] as const), ...unread.map(journal => [journal.id!, undefined] as const)]); };
   const known = new Map(run.snapshot);
   const numbers = commands.map(command => withDigest(params.numberOf?.(command) ?? `LY:${command.reference}`, command.date, command.postings, isCovered));
   let isSaved = false;

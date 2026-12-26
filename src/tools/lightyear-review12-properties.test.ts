@@ -1,13 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, conserved, files, forgetBooks, input, journals, rateOf, settled, start, TODAY, tool, type Books } from "../__fixtures__/lightyear-books.js";
+import { book, conserved, files, forgetBooks, journals, rateOf, start, TODAY } from "../__fixtures__/lightyear-books.js";
 import { valued } from "../__fixtures__/lightyear-ledger-model.js";
-import { movement, random } from "../__fixtures__/lightyear-moves.js";
+import { movement } from "../__fixtures__/lightyear-moves.js";
 import { seeds } from "../__fixtures__/lightyear-seeds.js";
-import { twinDeposit, twinOrder, twinConversion, twinIncome, type Twin } from "../__fixtures__/lightyear-twin.js";
-import { BANK_JOURNAL, poolOpening } from "../__fixtures__/lightyear-pool-harness.js";
-import type { Journal } from "../types/api.js";
+import { twinDeposit, twinOrder, twinConversion, twinIncome } from "../__fixtures__/lightyear-twin.js";
+import { apr, at, basis, buy, generate, hand, history, jun, mar, may, monthly, order, posting, purchaseKey, reading, trials, value } from "../__fixtures__/lightyear-property-history.js";
 
 vi.mock("../bounded-read.js", async () => {
   const actual = await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js");
@@ -23,23 +22,6 @@ beforeEach(() => {
   vi.mocked(readFileCapped).mockImplementation(async (path: unknown) => Buffer.from(files.get(String(path)) ?? "", "utf8"));
 });
 afterEach(forgetBooks);
-
-
-const mar = "2026-03-31", apr = "2026-04-30", may = "2026-05-31", jun = "2026-06-30";
-const basis = { method: "fifo", as_of: "2026-02-28", complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: "FEB", lots: [] };
-const at = (day: string) => day + "T09:00:00Z";
-const reading = (rows: Twin[], through = apr, source: "mcp" | "csv" = "mcp") => input({ from: source === "csv" ? "2026-02-15" : "2026-03-01", through, source }, [], rows);
-const order = (day: string, symbol: "SAP" | "AMD", price: number, side: "Buy" | "Sell" = "Buy") => twinOrder(at(day), side, symbol, 1, price);
-const buy = (day: string, dollars: number) => order(day, "AMD", dollars);
-const value = (as_of: string, dollars: number) => ({ mode: "revalue", as_of, expected_usd_holding: dollars });
-const monthly = (month: string, rows: Twin[]) => ({ ...input({ source: "mcp", from: "2026-03-01", through: may, month }, [], rows),
-  monthly_mixed: { complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: basis.reconciliation_id, month } });
-const posting = (accounts_id: number, amount: number, dimension?: number) => ({
-  accounts_id, amount: Math.abs(amount), type: amount < 0 ? "C" : "D", ...(dimension ? { accounts_dimensions_id: dimension } : {}),
-});
-const hand = (id: number, effective_date: string, ...postings: ReturnType<typeof posting>[]) => ({
-  id, effective_date, postings, document_number: "K-" + id, registered: true, is_deleted: false, operation_type: "ENTRY",
-} as unknown as Journal);
 
 it("b minor 2: swapping sale fees and gains preserves all totals but fails conservation", async () => {
   const rows = [100, 50].map((fee, i) => movement({ id: i + 1, kind: "sell", at: at(i ? "2026-03-12" : "2026-03-10"), usd: 5000, fee }));
@@ -62,59 +44,6 @@ it("b minor 3: a residual at zero USD survives later spending in the independent
   expect(model.eur).toBe(1000);
 });
 
-// Integer cents and independently specified journal counts. Only observed balances come from replay.
-function history(seed: number, openingUsd: number, openingEur: number, entries: Journal[] = []) {
-  let books: Books = { ...start("fifo", openingUsd, entries), opening: poolOpening(openingUsd, openingEur, "1.25", basis.as_of) };
-  const ledger = () => books.env!.ledger;
-  const live = () => [...ledger().values()].filter(j => !j.is_deleted && j.id !== BANK_JOURNAL.id);
-  let context = "";
-  return {
-    ledger, live,
-    async call(args: Record<string, unknown>, name: "trades" | "distributions" | "revaluation" = "trades", assign?: Record<number, string[]>) {
-      const env = tool(name, books);
-      for (const account of await env.api.readonly.getAccounts()) account.account_type_est = account.id < 2000 ? "Varad" : "Tulud";
-      if (args.investment_dimension_id) {
-        (await env.api.readonly.getAccounts()).find((a: { id: number }) => a.id === 1550)!.allows_dimensions = true;
-        env.api.readonly.getAccountDimensions.mockResolvedValue([...(await env.api.readonly.getAccountDimensions()),
-          ...[33, 34].map(id => ({ accounts_id: 1550, id, is_deleted: false, title_est: "Investment " + id }))]);
-      }
-      const data = { ...(name === "trades" ? { reporting_method: "efs_fair_value" } : {}), ...args };
-      let dry = (await env.run({ ...data, dry_run: true })).payload;
-      if (assign) {
-        const own_entries = dry.needs_decision?.filter(q => q.journal_id && assign[q.journal_id]).map(q => ({
-          journal_id: q.journal_id, question_id: q.question_id, books: assign[q.journal_id!],
-        }));
-        expect(own_entries, JSON.stringify(dry)).toHaveLength(Object.keys(assign).length);
-        Object.assign(data, { own_entries });
-        dry = (await env.run({ ...data, dry_run: true })).payload;
-      }
-      const result = dry.plan_handle ? (await env.run({ ...data, dry_run: false, plan_handle: dry.plan_handle })).payload : dry;
-      books = { ...books, env };
-      context = JSON.stringify({ seed, dry, result });
-      return { result, dry, text: context, created: env.created };
-    },
-    async check(count: number, cash: number, usd: number, eur: number, lots: number[], dimension?: number) {
-      const lines = live().flatMap(j => j.postings!);
-      const total = (account: number) => lines.reduce((s, p) => p.accounts_id === account && (account !== 1550 || !dimension || p.accounts_dimensions_id === dimension)
-        ? s + Math.round(p.amount! * 100) * (p.type === "D" ? 1 : -1) : s, 0);
-      expect(live(), context).toHaveLength(count);
-      expect(new Set(live().map(j => j.document_number)).size, context).toBe(count);
-      expect(total(1120) + openingEur, context).toBe(cash + eur);
-      expect(total(1550), context).toBe(lots.reduce((a, b) => a + b, 0));
-      const actual = await settled(books.env!, []);
-      expect(actual.held, context).toEqual({ usd, eur });
-      if (!dimension) expect((actual.positions ?? []).map(l => l.carrying_cents), context).toEqual(lots);
-    },
-  };
-}
-
-const generate = (seed: number) => {
-  const rng = random(seed), pick = (min: number, span: number) => min + Math.floor(rng() * span);
-  const day = (month: number) => "2026-0" + month + "-" + pick(12, 16);
-  return { pick, day, cost: 10 * pick(2, 20), source: seed % 2 ? "csv" as const : "mcp" as const };
-};
-const purchaseKey = (day: string) => "OR-" + day.replaceAll("-", "") + "T090000-BUY-USD-AMD-1";
-const trials = seeds.length;
 
 it(`S1: moving a hand journal off the broker cannot duplicate its investment in ${trials} histories`, async () => {
   for (const seed of seeds) {

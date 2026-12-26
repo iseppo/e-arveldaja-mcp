@@ -1,3 +1,4 @@
+import { isPosting } from "./journal-evidence.js";
 import { LockBusyError } from "../file-lock.js";
 import { sandboxExternalText } from "../external-text-renderer.js";
 import { isStrictDate } from "../strict-date.js";
@@ -51,8 +52,7 @@ export function methodEvidence(journals: readonly Journal[]): MethodEvidence[] {
     const named = title.includes(AVERAGE_COST_TITLE) ? "weighted_average" : title.includes(methodTitle("fifo")) ? "fifo" : undefined;
     const saved = costs.filter(cost => (claim?.kind === "movement" ? cost.key === claim.key :
       claim?.kind === "month" && claim.account === cost.lightyear_account && claim.members.includes(memberHash(cost.key))) &&
-      (!journal.postings?.length || journal.postings.some(posting => !posting.is_deleted && posting.accounts_id === cost.broker_account &&
-        (cost.broker_dimension_id === null || posting.accounts_dimensions_id === cost.broker_dimension_id))));
+      (!journal.postings?.length || journal.postings.some(posting => isPosting(posting, cost.broker_account, cost.broker_dimension_id))));
     if (saved.length) return saved.map(cost => ({ reference: cost.key, date: cost.day, sale: true, method: named ?? cost.method }));
     if (claim?.kind === "month" || reportingSuffix.test(title)) {
       return named ? [{ reference, date, sale: title.startsWith("Lightyear Sell: "), method: named }] : [];
@@ -171,8 +171,11 @@ export function planCostMethod(trades: readonly MethodTrade[], shown: readonly M
     const { from, confirmed } = change;
     const to = change.method;
     if (confirmed.from === to) return { hold: `The method change names ${names(to)} as both the old and the new method.` };
-    // Sales without a recorded method were booked with the old one.
-    const old = evidence.find(e => e.date >= from && (e.method ?? confirmed.from) !== to);
+    if (confirmed.restore_from && (from > (decision.since ?? "") || stated || (!saved && last?.from && last.method === to))) {
+      return { hold: "Use restore_from only for a lost change on or before the confirmed start. Omit earlier_gains_method. For an existing change continue without method_change." };
+    }
+    // The owner can identify old unmarked sales, but cannot contradict a recorded method.
+    const old = evidence.find(e => e.date >= from && (e.method ?? (confirmed.restore_from && e.date <= decision.since! ? to : confirmed.from)) !== to);
     if (old) return { hold: `The method cannot change from ${names(confirmed.from)} to ${names(to)} on ${from}: the trade of ${old.date} is already recorded with ${names(old.method ?? confirmed.from)}. ` +
       `One method applies to all securities and Lightyear accounts of a company for the whole financial year. Continue with ${names(old.method ?? confirmed.from)}.` + correction(periods.at(-1)) };
     if (!saved) {
@@ -208,7 +211,8 @@ export function planCostMethod(trades: readonly MethodTrade[], shown: readonly M
     return { hold: `This plan uses ${names(method)}, but the company's trades of ${date} are recorded with ${names(period.method)}. ` + (next
       ? `The company changed to ${names(next.method)} only on ${next.from}, the start of a financial year. Book earlier trades with ${names(period.method)}, in a separate statement.`
       : `One method applies to all securities and Lightyear accounts of a company and cannot change within a financial year. Continue with ${names(period.method)}. ` +
-        "Only at the start of a financial year can the owner change it for a documented reason (RTJ 1 p 69-73): opening as_of = the last day of the previous financial year, with cost_basis.method_change, or a statement from the first day of the year with capital_gains_method_change." + correction(period)) };
+        "Only at the start of a financial year can the owner change it for a documented reason (RTJ 1 p 69-73): opening as_of = the last day of the previous financial year, with cost_basis.method_change, or a statement from the first day of the year with capital_gains_method_change. " +
+        "If the change was lost and predates the confirmed start, give its first day in restore_from in that change." + correction(period)) };
   }
   const start = periodAt(periods, trades.at(-1)?.date ?? "")?.from ?? "";
   const recorded = recordedMethod(evidence.filter(e => e.date >= start));

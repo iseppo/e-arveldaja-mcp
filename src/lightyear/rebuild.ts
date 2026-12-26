@@ -14,7 +14,7 @@ import type { ReportingMethod } from "./cost-basis.js";
 import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
 import { incomeOf, planLightyearDistributions } from "./distribution-planner.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
-import { canonicalPoolPostings, isEurJournal, type PoolPosting } from "./journal-evidence.js";
+import { canonicalPoolPostings, isEurJournal, isPosting, type PoolPosting } from "./journal-evidence.js";
 import { baseNumber, withDigest } from "./numbers.js";
 import { statementDayOf } from "./pool-order.js";
 import type { Opening } from "./positions.js";
@@ -311,9 +311,9 @@ type ScopedPosting = { accounts_id: number; accounts_dimensions_id: number | nul
 
 function inScope(posting: { accounts_id: number; accounts_dimensions_id?: number | null }, scope: CompareScope): boolean {
   if (!scope.accounts.includes(posting.accounts_id)) return false;
-  if (posting.accounts_id === scope.broker_account && scope.broker_dimension_id !== undefined) return posting.accounts_dimensions_id === scope.broker_dimension_id;
-  if (posting.accounts_id === scope.investment_account && scope.investment_dimension_id !== undefined) return posting.accounts_dimensions_id === scope.investment_dimension_id;
-  return true;
+  if (posting.accounts_id === scope.broker_account) return isPosting(posting, scope.broker_account, scope.broker_dimension_id);
+  if (posting.accounts_id === scope.investment_account) return isPosting(posting, scope.investment_account, scope.investment_dimension_id);
+  return isPosting(posting, posting.accounts_id);
 }
 
 function signed(posting: ScopedPosting): number {
@@ -357,7 +357,7 @@ export function compareWithBooks(
     if (postings.length === 0) continue;
     const month = journal.effective_date.slice(0, 7);
     if (journal.operation_type === "TRANSACTION") {
-      const broker = postings.filter(posting => posting.accounts_id === scope.broker_account).reduce((sum, posting) => sum + signed(posting), 0);
+      const broker = postings.filter(posting => isPosting(posting, scope.broker_account, scope.broker_dimension_id)).reduce((sum, posting) => sum + signed(posting), 0);
       if (broker !== 0) transfers.set(month, (transfers.get(month) ?? 0) + broker);
       continue;
     }
@@ -491,7 +491,7 @@ export function renderRebuildReport(meta: { args: RebuildArgs; opening: RebuildO
   const fxByMonth = new Map<string, number>();
   for (const journal of sim.journals) {
     for (const posting of journal.postings) {
-      if (posting.accounts_id !== 8500) continue;
+      if (!isPosting(posting, 8500)) continue;
       const month = journal.date.slice(0, 7);
       fxByMonth.set(month, (fxByMonth.get(month) ?? 0) + (posting.type === "D" ? posting.amount_cents : -posting.amount_cents));
     }

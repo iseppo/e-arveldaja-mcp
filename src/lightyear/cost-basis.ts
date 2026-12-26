@@ -16,7 +16,8 @@ const lot = z.object({
 
 const method = z.enum(["fifo", "weighted_average"]);
 export const methodChangeSchema = z.object({
-  from: method.describe("The method used so far. Sales from the broker's gains file are fifo."),
+  from: method.describe("The company's method before the change."),
+  restore_from: date.refine(isStrictDate).optional().describe("For a lost decision only. Give the first day of the financial year when the method changed, on or before the confirmed start. The owner confirms that all sales since that date through the start used the new method, including sales with no method in the title."),
   reason: z.string().regex(/^\S[^\r\n]{4,199}$/).describe("The owner's reason: changed rules, or why the new method presents the company more objectively."),
   comparatives_considered: z.literal(true).describe("Owner considered the prior-year comparatives and opening retained earnings (RTJ 1 p 69-73)."),
 }).strict();
@@ -31,7 +32,7 @@ export const costBasisSchema = z.object({
   method: method.describe("One method for all the company's securities and Lightyear accounts, kept from year to year."),
   as_of: date,
   reconciliation_id: id,
-  method_change: methodChangeSchema.optional().describe("Owner-confirmed change of method, once, with the first trades of a financial year. as_of = last day of the previous financial year."),
+  method_change: methodChangeSchema.optional().describe("Owner-confirmed change of method. Use as_of at the previous financial year end. With restore_from, give the reconciled lots as of the confirmed start or later."),
   balances_and_fees_reconciled: z.literal(true).describe("Owner verified the preceding day's quantities and EUR carrying cents including fees and all valuation adjustments. Same-day FIFO lots are in acquisition order."),
   complete_statement_confirmed: z.literal(true).describe("All movements for this portfolio are present, with no separate valuation adjustments, corporate actions or missing orders in this interval."),
   lots: z.array(lot).max(2000).describe("Remaining opening lots, oldest first per ISIN. Empty only for a verified empty opening. Weighted average accepts one combined position per ISIN or complete individual lots."),

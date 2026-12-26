@@ -2,7 +2,6 @@ import { resolveFrozenFxOutcomes } from "../fx/ecb-rates.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { ApiContext } from "./crud-tools.js";
-import type { Journal } from "../types/api.js";
 import { DEFAULT_OTHER_FINANCIAL_INCOME_ACCOUNT } from "../accounting-defaults.js";
 import {
   describeAccountingRuleScope, getLightyearBookingFrequencyHistory, saveLightyearBookingFrequency, type LightyearBookingFrequencyEntry, type SaveLightyearBookingFrequencyResult,
@@ -21,7 +20,9 @@ import { compareCostMethods, costComparisonSchema } from "../lightyear/cost-comp
 import { parseAccountStatement, parseCapitalGains, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
 import { extractDistributions, isBookableDistribution, sumBookableDistributionGrossEur } from "../lightyear/distribution-extraction.js";
 import { fxReason, MAX_UNAMBIGUOUS_MONEY_CENTS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "../lightyear/fx.js";
+import { isPosting } from "../lightyear/journal-evidence.js";
 import { activityHelp, activitySchema, wholeHistory } from "../lightyear/mcp-activity.js";
+import { coveredAccounts, isUnchanged } from "../lightyear/numbers.js";
 import { rowName } from "../lightyear/start.js";
 import { reconcileHandledStatementCash } from "../lightyear/statement-cash.js";
 import { statementPool } from "../lightyear/statement-events.js";
@@ -32,7 +33,7 @@ import { resolveFinancialYearContaining } from "./annual-report.js";
 import { registerLightyearDistributions } from "./lightyear-distributions.js";
 import { registerLightyearFxRevaluation } from "./lightyear-fx-revaluation.js";
 import { renderPortfolioTicker, sandboxResultRow } from "./lightyear-payloads.js";
-import { fileInputSource, LIGHTYEAR_ACCOUNT_RE, onceByName, outstanding, planErrorResult, readActivity, readCsvSnapshot, readSource, runOf, type LightyearToolDeps } from "./lightyear-support.js";
+import { fileInputSource, LIGHTYEAR_ACCOUNT_RE, onceByName, outstanding, planErrorResult, readActivity, readCsvSnapshot, readSource, resolvedDimension, runOf, type LightyearToolDeps } from "./lightyear-support.js";
 import { bookingFrequencyView, registerLightyearTrades } from "./lightyear-trades.js";
 
 export type { LightyearToolDeps } from "./lightyear-support.js";
@@ -144,23 +145,25 @@ function reviewRequiredTradeDto(trade: InvestmentTrade, reason: FxReviewReason):
   };
 }
 
-/**
- * Journals that show with which frequency the months from `fromMonth` on were booked for one Lightyear account. Monthly:
- * `LY:MONTH:<account>:<YYYY-MM>`. Per trade: every order or conversion number (`LY:OR-…`, `OR-…`, `LY:CN-…`), unless its journal
- * posts to the broker account under another dimension only, so it is clearly of another Lightyear account.
- */
-function frequencyJournals(journals: readonly Journal[], account: string, broker: { broker_account: number; broker_dimension_id?: number }, fromMonth: string) {
-  const monthly = new Map<string, number[]>(), per_trade = new Map<string, number[]>(), prefix = `LY:MONTH:${account}:`;
-  const add = (map: Map<string, number[]>, month: string, id: number) => { if (month >= fromMonth) map.set(month, [...(map.get(month) ?? []), id]); };
-  for (const journal of journals) {
-    if (journal.is_deleted || typeof journal.id !== "number") continue;
-    const number = String(journal.document_number ?? "").trim();
-    if (number.startsWith(prefix)) { add(monthly, number.slice(prefix.length, prefix.length + 7), journal.id); continue; }
-    if (!/^(?:LY:)?(?:OR|CN)-/.test(number)) continue;
-    const onBroker = (journal.postings ?? []).filter(posting => posting.is_deleted !== true && posting.accounts_id === broker.broker_account);
-    if (!onBroker.length || broker.broker_dimension_id === undefined || onBroker.some(posting => posting.accounts_dimensions_id === broker.broker_dimension_id)) add(per_trade, journal.effective_date?.slice(0, 7) ?? "", journal.id);
+async function frequencyJournals(api: ApiContext, account: string, broker: number, dimension: number | undefined, fromMonth: string, monthly: boolean) {
+  const found = new Map<string, number[]>(), prefix = `LY:MONTH:${account}:`;
+  const target = await resolvedDimension(api, broker, dimension), covered = coveredAccounts(await api.readonly.getAccounts());
+  for (const row of await api.journals.listAll()) {
+    if (row.is_deleted || typeof row.id !== "number") continue;
+    const number = String(row.document_number ?? "").trim();
+    if (monthly ? !/^(?:LY:)?(?:OR|CN)-/.test(number) : !number.startsWith(prefix)) continue;
+    const month = monthly ? row.effective_date?.slice(0, 7) ?? "" : number.slice(prefix.length, prefix.length + 7);
+    if (month < fromMonth) continue;
+    // A legacy or edited number alone cannot prove that the posting was always on another account.
+    if (monthly) {
+      const journal = row.postings?.length ? row : await api.journals.get(row.id);
+      const assets = (journal.postings ?? []).filter(p => !p.is_deleted && covered(p.accounts_id));
+      if (assets.length && !assets.some(p => isPosting(p, broker, target)) &&
+        (assets.some(p => p.accounts_id === broker) || isUnchanged(journal, covered))) continue;
+    }
+    found.set(month, [...(found.get(month) ?? []), row.id]);
   }
-  return { monthly, per_trade };
+  return found;
 }
 
 export function registerLightyearTools(
@@ -530,8 +533,8 @@ export function registerLightyearTools(
       if (newest && effective_from < newest.effective_from) {
         return refuse("lightyear_booking_frequency_backdated", `Account ${account} already has ${newest.frequency} from ${newest.effective_from}. A change can start on or after that date; earlier entries stay as recorded.`);
       }
-      const found = frequencyJournals(await api.journals.listAll(), account, { broker_account, ...(broker_dimension_id !== undefined ? { broker_dimension_id } : {}) }, effective_from.slice(0, 7));
-      const [first] = [...(frequency === "monthly" ? found.per_trade : found.monthly).entries()].sort(([a], [b]) => a.localeCompare(b));
+      const found = await frequencyJournals(api, account, broker_account, broker_dimension_id, effective_from.slice(0, 7), frequency === "monthly");
+      const [first] = [...found].sort(([a], [b]) => a.localeCompare(b));
       if (first) {
         return refuse("lightyear_booking_frequency_partial_month", `${first[0]} already has ${frequency === "monthly" ? "individual trade" : "monthly"} journals for this account (${first[1].join(", ")}). ` +
           `A partly booked month is finished with its old frequency. Start ${frequency} from the first day of the next full month without such journals. Earlier entries are not rebooked.`);

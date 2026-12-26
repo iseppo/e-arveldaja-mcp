@@ -14,6 +14,7 @@ import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { PlanData, PlanRecord } from "../plan-store.js";
 import { toolError } from "../tool-error.js";
 import { extractDistributions, isBookableDistribution, type LightyearDistribution } from "../lightyear/distribution-extraction.js";
+import { incomeAccount } from "../lightyear/distribution-projection.js";
 import { incomeOf, planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
 import { fxReason } from "../lightyear/fx.js";
@@ -95,7 +96,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
           if (!(error instanceof HttpError)) throw error;
           return { error: planErrorResult("lightyear_history_unavailable", "Cannot read the broker account and its dimensions. Retry before booking.") };
         }
-        const run = await runOf({ api, source, scope, answers: args, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
+        const run = await runOf({ api, source, scope, answers: args, targets: { tax_account, credit: (type, chart) => incomeAccount(type, { income_account, ...accountsOf(chart, []) }) }, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
         if ("error" in run) return run;
         const income = await incomeOf(run, { from: source.period.from, to: source.period.to }, deps.ecb, frozen);
         // Income of the last days is shown, never booked.

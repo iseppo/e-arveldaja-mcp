@@ -26,7 +26,7 @@ const ours = (id: number, date: string, base: string, amounts: Record<number, nu
 interface World { rows: readonly Row[]; journals?: Journal[]; unread?: Journal[]; saved?: AnswerFact[]; given?: GivenAnswer[]; valuations?: string[]; start?: Partial<StartFact>; list?: (list: MovementList) => MovementList; through?: string }
 const world = ({ rows, journals = [], unread = [], saved = [], given, valuations = [], start: more = {}, list: change = list => list, through = COVERED }: World) => {
   const { list } = withReading(new Map(), { rows: statement(rows), from: "2026-02-01", through }, S, S), used = change(list);
-  return coverageOf({ scope: SCOPE, start: { ...start, ...more }, covered: through, list: used, known: movements([...used.values()].flatMap(latestRows).map((row, row_index) => ({ ...row, row_index }))), journals, unread, isCovered: covered, banks: new Set([1020]), saved, ...(given ? { given } : {}),
+  return coverageOf({ scope: SCOPE, start: { ...start, ...more }, covered: through, list: used, known: movements([...used.values()].flatMap(latestRows).map((row, row_index) => ({ ...row, row_index }))), journals, unread, isCovered: covered, banks: new Set(["1020/"]), saved, ...(given ? { given } : {}),
     valuations: valuations.map((day): ValuationFact => ({ ...SCOPE, kind: "valuation", day, has_journal: true })) });
 };
 const [buy, other] = rowsOf({ at: "2026-03-10T09:00:00Z", kind: "eurbuy", usd: 15100 }, { at: "2026-03-20T09:00:00Z", kind: "eurbuy", usd: 17100 }) as [Row, Row], KEY = keyOf(buy), OTHER = keyOf(other), rows = [buy, other];
@@ -111,7 +111,7 @@ describe("entries made by hand", () => {
     expect(broken.of(KEY)).toMatchObject({ state: "disputed", ids: [201, 202] });
     const again = answered(left, { 201: [KEY] });
     expect(again.of(KEY)).toMatchObject({ state: "booked", ids: [201] });
-    expect(again.replaced.map(answer => answer.journal_id)).toEqual([202]);
+    expect(again.groups).toMatchObject([{ ids: [201], changed: [202], broker_cents: -15000 }]);
     expect(answered(left, { 201: [] }).of(KEY)).toEqual({ state: "open" });
   });
   it("up to the start are asked about when they came after it was confirmed", () => {

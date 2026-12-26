@@ -61,7 +61,7 @@ export function replayUsd(input: {
   const { coverage, planned, start } = input, from: HeldUsd = { usd_cents: start.usd_cents, eur_cents: start.eur_cents, ...(start.residual_cents ? { residual_cents: start.residual_cents } : {}) };
   const steps = [...input.steps].sort((a, b) => compareOrder(a.order, b.order)), byKey = new Map(steps.map(step => [step.key, step]));
   const initial = input.startIssue ? { key: "start", reason: { ...fxReason("usd_pool_prerequisite_unbooked"), message: input.startIssue } } : undefined;
-  const { result, failed } = allocate(coverage, steps.map(row => ({ row, key: row.key, cash: row.cash })), "broker", undefined, (amount, groupOf) => {
+  const { result, failed } = allocate(coverage, steps.map(row => ({ row, key: row.key, cash: row.cash })), "broker", undefined, (amount, groupOf, emptied) => {
     const state: HeldUsd = { ...from }, results = new Map<string, Valued>(), days: Array<{ step: UsdStep; after: HeldUsd; open?: { key: string; reason: FxReviewReason } }> = [];
     const others: Array<{ id: number; ledger: number; now: number }> = [];
     const reopened = new Map<string, string>();
@@ -89,13 +89,13 @@ export function replayUsd(input: {
         // A valuation approved before the late row may never have cleared the difference.
         const valued = typeof step.value === "object" && "rate" in step.value && eur === own;
         if (state.usd_cents === 0 || valued) delete state.residual_cents;
-        if (state.usd_cents === 0 && step.usd < 0) emptyDay = step.date;
+        if (state.usd_cents === 0 && step.usd < 0) { emptyDay = step.date; emptied(); }
       };
       if (booked.state === "booked") {
         // A valuation approved without a journal always contributed zero to the ledger.
         const eur = !booked.ids.length && step.usd === 0 ? 0
           : !group ? `Entry ${booked.ids.join(" and ")} has no verifiable EUR amount. ${correct}`
-          : amount(step, typeof own === "number" && !(open && (step.value === "average" || step.usd === 0)) ? own : undefined, step.value === "average", state.usd_cents + step.usd === 0);
+          : amount(step, typeof own === "number" && !(open && (step.value === "average" || step.usd === 0)) ? own : undefined, step.value === "average");
         if (typeof eur === "string") hold({ ...fxReason("usd_pool_prerequisite_unbooked"), message: eur });
         else {
           if (group?.by === "tool" && typeof own === "number" && open === undefined && own !== eur) others.push({ id: group.ids[0]!, ledger: eur, now: own });

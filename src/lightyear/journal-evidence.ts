@@ -12,6 +12,9 @@ export interface PoolPosting {
 
 type BrokerScope = { broker_account: number; broker_dimension_id: number | null };
 
+export const isPosting = (p: Pick<Posting, "accounts_id" | "accounts_dimensions_id" | "is_deleted">, account: number, dimension: number | null = null) =>
+  !p.is_deleted && p.accounts_id === account && (p.accounts_dimensions_id ?? null) === dimension;
+
 /** A selected journal ID and the original approval. Null broker means an ordinary EUR command. */
 export interface JournalExpectation {
   title?: string;
@@ -60,8 +63,7 @@ function samePostings(a: readonly PoolPosting[], b: readonly PoolPosting[]): boo
 export function journalBrokerNetCents(journal: Journal, key: BrokerScope): number {
   let total = 0;
   for (const posting of journal.postings ?? []) {
-    if (posting.is_deleted === true || posting.accounts_id !== key.broker_account) continue;
-    if (key.broker_dimension_id !== null && posting.accounts_dimensions_id !== key.broker_dimension_id) continue;
+    if (!isPosting(posting, key.broker_account, key.broker_dimension_id)) continue;
     const cents = Math.round(verifiedPostingEurAmount(posting, journal) * 100);
     total += posting.type === "C" ? -cents : cents;
   }

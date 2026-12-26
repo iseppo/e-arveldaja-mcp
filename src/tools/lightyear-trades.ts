@@ -1,3 +1,4 @@
+import { isPosting } from "../lightyear/journal-evidence.js";
 import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -128,8 +129,7 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
       const row = run.coverage.movements.get(key);
       return row && row.date > run.since && !row.is_cash_fund && purchases.has(key);
     });
-    if (buys && !group.journals.some(journal => journal.postings?.some(posting => !posting.is_deleted &&
-      posting.accounts_id === target.account && (posting.accounts_dimensions_id ?? null) === target.dimension))) {
+    if (buys && !group.journals.some(journal => journal.postings?.some(posting => isPosting(posting, target.account, target.dimension)))) {
       throw new CostBasisError(`The investment account or dimension differs from entry ${group.ids.join(", ")}. For an account transfer, confirm a new start with reconciled lots after the transfer.`);
     }
   }
@@ -164,7 +164,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       capital_gains_file: z.string().optional().describe("Lightyear gains CSV for sales, exported with the company's cost method (FIFO or average cost). Omit when using reconciled cost_basis."),
       capital_gains_file_ref: z.string().optional().describe("Opaque Lightyear capital-gains file reference; exclusive with capital_gains_file."),
       capital_gains_method: z.enum(["fifo", "weighted_average"]).optional().describe("Only when the gains file's name does not end with FIFO or AVERAGE_COST: the method the user confirms choosing at export."),
-      capital_gains_method_change: methodChangeSchema.optional().describe("As cost_basis.method_change, for sales from a gains file. The statement starts on the first day of the financial year."),
+      capital_gains_method_change: methodChangeSchema.optional().describe("As cost_basis.method_change, for sales from a gains file. Start the statement on the first day of the financial year unless restoring a lost decision with restore_from."),
       earlier_gains_method: earlierGainsMethodSchema.optional().describe("Only when a refusal asks for it: the method the company has used until now, stated by the owner."),
       investment_account: z.number().describe("Investment/securities account (e.g. 1550 Finantsinvesteeringud)"),
       investment_dimension_id: z.number().optional().describe("Dimension ID for investment account (accounts_dimensions_id)"),
@@ -259,24 +259,22 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       }
       if (accountErrors.length > 0) return toolError({ error: "Account validation failed", details: accountErrors, hint: "Use list_accounts to find correct account numbers." });
       const calculate = !hasGainsFile && reporting_method && args.skip_tickers === undefined;
-      const dimension = calculate ? await resolvedDimension(api, investment_account, investment_dimension_id) : investment_dimension_id ?? null;
+      const dimension = await resolvedDimension(api, investment_account, investment_dimension_id);
       const accounts = { investment_account, ...(dimension === null ? {} : { investment_dimension_id: dimension }), broker_account, ...(broker_dimension_id === undefined ? {} : { broker_dimension_id }), gainAccount, lossAccount, feeAccount, fxAccount };
 
       /** The same for the preview and the execute, which passes the approved sources and rates. */
       const build = async (bindings: readonly unknown[] = [], frozen?: FrozenFxOutcomes) => {
         const source = await readSource({ runtimeSafetyContext, ...(activity && input ? { activity, input } : {}), file: activity ? {} : fileInputSource(file_path, file_ref), ...(file_path === undefined ? {} : { file_path }), binding: bindings[0], ...(lightyear_account === undefined ? {} : { lightyear_account }), ...(args.statement_exported_on === undefined ? {} : { exported_on: args.statement_exported_on }) });
         if ("error" in source) return source;
-        const run = await runOf({ api, source, scope: await scopeOf(api, source.account, broker_account, broker_dimension_id), answers: args, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
-        if ("error" in run) return run;
-        const { lightyear_account: account } = run.scope, snapshots: FileInputSnapshot[] = source.snapshot ? [source.snapshot] : [], sourcePaths: PlanData[] = source.bound ? [source.bound] : [];
+        const snapshots: FileInputSnapshot[] = source.snapshot ? [source.snapshot] : [], sourcePaths: PlanData[] = source.bound ? [source.bound] : [];
 
         // Lightyear's gains report, for sales at the broker's cost.
-        let gainsRows: CapitalGainsRow[] | null = null, gainsMethod: CostMethod | undefined;
+        let gainsPath: string | undefined, gainsRows: CapitalGainsRow[] | null = null, gainsMethod: CostMethod | undefined;
         const askMethod = () => ({ error: planErrorResult("lightyear_cost_method_review", "The gains file's name does not show its cost method (Lightyear ends it with FIFO or AVERAGE_COST), and neither does its content. " +
           "Ask the user which method was chosen when exporting it, and pass the answer in capital_gains_method. Never guess it.") });
         if (hasGainsFile) {
           const gainsSource = fileInputSource(capital_gains_file, capital_gains_file_ref), snapshot = await readCsvSnapshot(gainsSource, FILE_REFERENCE_OPERATIONS.lightyearGains, runtimeSafetyContext, bindings[1]), path = snapshot.canonicalPath() ?? capital_gains_file;
-          if (gainsAccountConflict(path, account)) return { error: invalidArguments("The capital gains file names another Lightyear account. Select the matching export.") };
+          gainsPath = path;
           const named = gainsMethodFromFileName(path);
           gainsMethod = capital_gains_method ?? named ?? undefined;
           if (!gainsMethod && capital_gains_method_change) return askMethod();
@@ -285,6 +283,12 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           gainsRows = parseCapitalGains(snapshot.text());
           snapshots.push(snapshot);
         }
+
+        const run = await runOf({ api, source, scope: await scopeOf(api, source.account, broker_account, broker_dimension_id), answers: args,
+          targets: { ...accounts, opening: cost_basis, gainsRows, micro: reporting_method === "efs_micro_abridged_cost" }, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
+        if ("error" in run) return run;
+        const { lightyear_account: account } = run.scope;
+        if (hasGainsFile && gainsAccountConflict(gainsPath, account)) return { error: invalidArguments("The capital gains file names another Lightyear account. Select the matching export.") };
 
         // One frequency in a month.
         let history: LightyearBookingFrequencyEntry[];
@@ -328,7 +332,8 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
 
         // The company's cost method.
         const change = cost_basis?.method_change ?? capital_gains_method_change, first = source.named && (source.named.from > run.since ? source.named.from : dayAfter(run.since));
-        const basis = cost_basis ?? (gainsMethod && first ? { method: gainsMethod, as_of: dayBefore(first) } : undefined);
+        const basis = change?.restore_from ? { method: cost_basis?.method ?? gainsMethod!, as_of: dayBefore(change.restore_from) }
+          : cost_basis ?? (gainsMethod && first ? { method: gainsMethod, as_of: dayBefore(first) } : undefined);
         if (change && !basis) return { error: planErrorResult("lightyear_cost_method_review", "Use the original account statement with its dates in the file name, starting on the first day of the financial year.") };
         const decision: MethodDecision = {
           since: run.since,

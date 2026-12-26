@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 262554,
+    "toolsListBytes": 263481,
     "descriptionsBytes": 36706,
-    "inputSchemasBytes": 189109,
+    "inputSchemasBytes": 190036,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 13562
+      "bytes": 14343
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 13107,
@@ -6353,7 +6353,7 @@
           },
           "capital_gains_method_change": {
             "additionalProperties": false,
-            "description": "As cost_basis.method_change, for sales from a gains file. The statement starts on the first day of the financial year.",
+            "description": "As cost_basis.method_change, for sales from a gains file. Start the statement on the first day of the financial year unless restoring a lost decision with restore_from.",
             "properties": {
               "comparatives_considered": {
                 "const": true,
@@ -6361,7 +6361,7 @@
                 "type": "boolean"
               },
               "from": {
-                "description": "The method used so far. Sales from the broker's gains file are fifo.",
+                "description": "The company's method before the change.",
                 "enum": [
                   "fifo",
                   "weighted_average"
@@ -6371,6 +6371,11 @@
               "reason": {
                 "description": "The owner's reason: changed rules, or why the new method presents the company more objectively.",
                 "pattern": "^\\S[^\\r\\n]{4,199}$",
+                "type": "string"
+              },
+              "restore_from": {
+                "description": "For a lost decision only. Give the first day of the financial year when the method changed, on or before the confirmed start. The owner confirms that all sales since that date through the start used the new method, including sales with no method in the title.",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
               }
             },
@@ -6448,7 +6453,7 @@
               },
               "method_change": {
                 "additionalProperties": false,
-                "description": "Owner-confirmed change of method, once, with the first trades of a financial year. as_of = last day of the previous financial year.",
+                "description": "Owner-confirmed change of method. Use as_of at the previous financial year end. With restore_from, give the reconciled lots as of the confirmed start or later.",
                 "properties": {
                   "comparatives_considered": {
                     "const": true,
@@ -6456,7 +6461,7 @@
                     "type": "boolean"
                   },
                   "from": {
-                    "description": "The method used so far. Sales from the broker's gains file are fifo.",
+                    "description": "The company's method before the change.",
                     "enum": [
                       "fifo",
                       "weighted_average"
@@ -6466,6 +6471,11 @@
                   "reason": {
                     "description": "The owner's reason: changed rules, or why the new method presents the company more objectively.",
                     "pattern": "^\\S[^\\r\\n]{4,199}$",
+                    "type": "string"
+                  },
+                  "restore_from": {
+                    "description": "For a lost decision only. Give the first day of the financial year when the method changed, on or before the confirmed start. The owner confirms that all sales since that date through the start used the new method, including sales with no method in the title.",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                     "type": "string"
                   }
                 },
@@ -6760,7 +6770,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check corrected and vanished rows together. Changes to the entry or movements can require a new answer.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check entries without a broker line too. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6991,7 +7001,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check corrected and vanished rows together. Changes to the entry or movements can require a new answer.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check entries without a broker line too. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -7233,7 +7243,7 @@
             "type": "integer"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check corrected and vanished rows together. Changes to the entry or movements can require a new answer.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check entries without a broker line too. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {

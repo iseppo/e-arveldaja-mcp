@@ -29,7 +29,7 @@ const rowsOf = (specs: ReadonlyArray<Omit<Spec, "id">>, first = 1): Row[] => spe
 const MARCH: Part = { source: "csv", from: "2026-03-01", through: "2026-03-31", withoutLots: true };
 /** Signed EUR amounts by account. */
 const hand = (effective_date: string, amounts: Record<number, number>, more: Partial<Journal> = {}): Journal => ({ id: 8960, document_number: "KD-7", title: "Käsitsi", operation_type: "ENTRY", effective_date, registered: true, is_deleted: false,
-  postings: Object.entries(amounts).map(([id, amount]) => ({ accounts_id: Number(id), type: amount < 0 ? "C" : "D", amount: Math.abs(amount) })), ...more } as unknown as Journal);
+  postings: Object.entries(amounts).map(([id, amount]) => ({ accounts_id: Number(id), ...(Number(id) === 1020 ? { accounts_dimensions_id: 71 } : {}), type: amount < 0 ? "C" : "D", amount: Math.abs(amount) })), ...more } as unknown as Journal);
 const made = (books: Books) => journals(books).filter(journal => journal.id! < 8900 || journal.id! >= 9000);
 
 describe("findings of round 8", () => {
@@ -139,11 +139,13 @@ describe("what the owner says about an entry made by hand", () => {
       expect([payload.category, payload.error], name).toEqual(["lightyear_own_entries", expect.stringMatching(message)]);
     }
   });
-  it("is not needed for deposits, withdrawals, exchange valuations and entries outside the days", async () => {
+  it("asks only about the matching brokerless purchase among transfers, valuations and entries outside the days", async () => {
     const other = [hand("2026-03-10", { 1120: 151, 1020: -151 }, { operation_type: "TRANSACTION" }), hand("2026-03-10", { 1120: -151, 1020: 151 }, { id: 8961, document_number: null, operation_type: "TRANSACTION" }), hand("2026-03-31", { 1120: -3, 8500: 3 }, { id: 8962, document_number: withDigest("LY-FX:TESTACCT1:USD:2026-03-31", "2026-03-31", hand("2026-03-31", { 1120: -3, 8500: 3 }).postings!, () => true) }),
       hand("2026-03-02", { 1550: 151, 1120: -151 }, { id: 8963 }), hand("2026-05-20", { 1550: 151, 1120: -151 }, { id: 8964 }), hand("2026-03-10", { 1550: 151, 1020: -151 }, { id: 8965 }), hand("2026-03-10", { 1550: 151, 1120: -151 }, { id: 8966, is_deleted: true })];
     const books = await book(rows, MARCH, BOTH, start("fifo", 0, other));
-    expect([asks(books), made(books).length], books.text).toEqual([false, 3]);
+    expect([asks(books), made(books).length], books.text).toEqual([true, 0]);
+    const answered = await book(rows, { ...MARCH, own: new Map([[8965, []]]) }, BOTH, books);
+    expect([asks(answered), made(answered).length], answered.text).toEqual([false, 3]);
   });
 });
 

@@ -222,6 +222,8 @@ export const BOUNDARY_REGISTRY: Record<EvidencePolicyName, BoundaryCoverage> = {
   receipt_same_gross: { harness: "scenario/window-boundary-probes.test.ts" },
   receipt_attachment_priority: { harness: "scenario/window-boundary-probes.test.ts" },
   lightyear_overlap: { harness: "scenario/window-boundary-probes.test.ts" },
+  lightyear_hand_amount: { harness: "scenario/window-boundary-probes.test.ts" },
+  lightyear_replacement: { harness: "scenario/window-boundary-probes.test.ts" },
   lightyear_entry_before: { harness: "scenario/window-boundary-probes.test.ts" },
   lightyear_entry_after: { harness: "scenario/window-boundary-probes.test.ts" },
   lightyear_settlement: { harness: "scenario/window-boundary-probes.test.ts" },

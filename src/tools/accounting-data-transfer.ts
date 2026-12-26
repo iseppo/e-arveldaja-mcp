@@ -705,6 +705,11 @@ function serializedState(dir: string, name: StateStoreFile, records: Record<stri
   const path = resolve(dir, name);
   const existing = readStoreRecords(path, name) ?? [];
   const identity = getBundleRecordIdentity().stableIdentity;
+  // A later registry lookup would merge both copies and invalidate the Lightyear history.
+  if (isLightyearFile(name) && records.length && !identity.startsWith("company:") &&
+    existing.some(row => String(row.connectionIdentity).startsWith("company:"))) {
+    throw new TransferRefusal("lightyear_company_unconfirmed", "This folder already contains company-stamped Lightyear history. Wait for company identification after a key change and preview the import again, or import into a fresh rules folder.");
+  }
   // Other connections' records stay; this connection's are replaced by the
   // imported ones, restamped to the active connection.
   const next = [...existing.filter(record => !isOwn(record, name)), ...records.map(record => ({ ...record, connectionIdentity: identity }))];

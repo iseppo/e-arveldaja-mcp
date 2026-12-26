@@ -102,12 +102,15 @@ export function distributionManualResult(distribution: LightyearDistribution): R
   };
 }
 
+export function incomeAccount(type: LightyearDistribution["type"], accounts: Pick<DistributionsProjectionParams,
+  "income_account" | "interest_account" | "fund_distribution_account" | "reward_account">) {
+  return type === "Reward" ? accounts.reward_account : type === "Interest" ? accounts.interest_account
+    : type === "Distribution" ? accounts.fund_distribution_account : accounts.income_account;
+}
+
 export function distributionPostings(dist: LightyearDistribution, params: Pick<DistributionsProjectionParams,
   "broker_account" | "broker_dimension_id" | "income_account" | "interest_account" | "fund_distribution_account" | "reward_account" | "tax_account" | "fee_account">): LyPosting[] {
-  const {
-    broker_account, broker_dimension_id, income_account, interest_account,
-    fund_distribution_account, reward_account, tax_account, fee_account,
-  } = params;
+  const { broker_account, broker_dimension_id, tax_account, fee_account } = params;
   const { net_eur: netEur, tax_eur: taxEur, fee_eur: feeEur, gross_eur: grossEur } = dist;
   if (netEur === null || taxEur === null || feeEur === null || grossEur === null) return [];
   const brokerDim = broker_dimension_id ? { accounts_dimensions_id: broker_dimension_id } : {};
@@ -115,11 +118,7 @@ export function distributionPostings(dist: LightyearDistribution, params: Pick<D
   if (netEur > 0) postings.push({ accounts_id: broker_account, ...brokerDim, type: "D", amount: netEur });
   if (taxEur > 0 && tax_account) postings.push({ accounts_id: tax_account, type: "D", amount: taxEur });
   if (feeEur > 0) postings.push({ accounts_id: fee_account, type: "D", amount: feeEur });
-  const creditAccount = dist.type === "Reward" ? reward_account
-    : dist.type === "Interest" ? interest_account
-      : dist.type === "Distribution" ? fund_distribution_account
-        : income_account;
-  postings.push({ accounts_id: creditAccount, type: "C", amount: grossEur });
+  postings.push({ accounts_id: incomeAccount(dist.type, params), type: "C", amount: grossEur });
   return postings;
 }
 

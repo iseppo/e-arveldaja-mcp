@@ -1,3 +1,4 @@
+import { isPosting } from "../lightyear/journal-evidence.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -79,7 +80,7 @@ async function openingCarryingValue(
   if (other.length > 0) return unavailable("other_currency_cash", `Lightyear holds ${other.join(", ")} cash at as_of, which the broker balance carries at an unknown EUR value.`);
   let journals: Journal[];
   try {
-    const read = await brokerJournals(api, listed, { ...scope, broker_dimension_id: null }, { as_of: asOf, last_journal_id: 0 });
+    const read = await brokerJournals(api, listed, scope, { as_of: asOf, last_journal_id: 0 }, j => isOpeningBalanceJournal(j) ? ["INITIAL"] : []);
     if (read.unread.length) throw new Error("unread");
     journals = read.journals;
   } catch {
@@ -89,11 +90,11 @@ async function openingCarryingValue(
   let brokerCents = 0;
   try {
     if (broker.dimensionId !== undefined && journals.some(j => isOpeningBalanceJournal(j) && j.registered && !j.is_deleted && j.effective_date <= asOf
-      && (j.postings ?? []).some(p => !p.is_deleted && p.accounts_id === broker.account && p.accounts_dimensions_id == null && verifiedPostingEurAmount(p, j) !== 0))) {
+      && (j.postings ?? []).some(p => isPosting(p, broker.account) && verifiedPostingEurAmount(p, j) !== 0))) {
       return unavailable("opening_balance_unattributed", "The API INITIAL opening balance posts to the broker account without a dimension, so the dimension's balance is incomplete.");
     }
     for (const posting of listAccountDimensionPostings(journals, broker.account, { dateTo: asOf, dimensionId: broker.dimensionId })) {
-      if (broker.dimensionId !== undefined && posting.accounts_dimensions_id !== broker.dimensionId) continue;
+      if ((posting.accounts_dimensions_id ?? null) !== scope.broker_dimension_id) continue;
       brokerCents += Math.round(posting.amount * 100) * (posting.type === "D" ? 1 : -1);
     }
   } catch (error) {
@@ -171,7 +172,7 @@ function groupsOf(rows: readonly AccountStatementRow[]): NotBookedGroup[] {
   return [...groups.values()].sort((a, b) => a.year.localeCompare(b.year) || a.kind.localeCompare(b.kind));
 }
 
-const journalHash = (journals: Journal[]) => createHash("sha256").update(JSON.stringify(journals.map(brokerDigest).sort())).digest("hex");
+const journalHash = (journals: readonly Journal[]) => createHash("sha256").update(JSON.stringify(journals.map(brokerDigest).sort())).digest("hex");
 
 export function registerLightyearFxRevaluation(server: McpServer, { api, runtimeSafetyContext, deps, bundleRequirement }: LightyearToolContext): void {
   registerTool(server, "book_lightyear_fx_revaluation",
@@ -339,7 +340,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
               if (!isOfAccount(row, scope)) return true;
               if (row.kind === "start" || row.kind === "lots") return false;
               if (row.kind === "rate" || row.kind === "valuation" || row.kind === "sale_cost" || row.kind === "brokerless") return row.day > as_of;
-              if (row.kind === "answer") return row.date >= neededFrom(as_of);
+              if (row.kind === "answer") return row.date >= neededFrom(as_of) || row.books.some(key => key.startsWith("OR-"));
               return true;
             });
             accountFacts.replace([...keep, start]);
@@ -380,7 +381,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         // A proposed earlier valuation cannot invalidate a later approval to make room for itself.
         const later = [...run.coverage.movements.values()].find(row => row.kind === "valuation" && row.date > as_of && run.coverage.of(row.reference).state === "booked");
         if (!isKnown && later) return stop("usd_pool_checkpoint_after_date", later.date);
-        const { journals, drafts: pending } = await brokerJournals(api, run.journals, scope, run.start), drafts = pending.filter(journal => journal.effective_date.slice(0, 10) <= as_of).map(journal => journal.id!);
+        const { journals } = run.coverage, drafts = journals.filter(journal => !journal.registered && journal.effective_date.slice(0, 10) <= as_of).map(journal => journal.id!);
         if (drafts.length) return stop("usd_pool_event_unregistered", `journal(s) ${drafts.slice(0, 20).join(", ")}${drafts.length > 20 ? ` and ${drafts.length - 20} more` : ""}`);
         // A monthly entry can book a movement before its own effective day.
         const future = run.coverage.groups.find(group => group.journals.some(journal => journal.effective_date.slice(0, 10) > as_of) &&
@@ -425,7 +426,13 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         if (state.state === "booked" && state.ids.length) return review(scope, "fx_revaluation_conflict", `Journal ${state.ids.join(", ")} still books this valuation. Delete it first if the owner does not want it.`);
         return {
           scope, bound: { facts }, shown: { status: "would_drop", document_number: number, note: `After approval the USD counts as not valued on ${as_of}. No journal is deleted.` },
-          execute: () => { removeFacts([...facts, ...factsOf("answer", scope).filter(a => a.books.includes(key)), ...factsOf("unfinished").filter(row => run.resolvedWrites.has(row.number))], run.journals); return Promise.resolve({ status: "dropped", document_number: number }); },
+          execute: () => {
+            const answers = factsOf("answer", scope).filter(a => a.books.includes(key) || a.former?.includes(key))
+              .map(a => ({ ...a, books: a.books.filter(k => k !== key), former: (a.former ?? []).filter(k => k !== key) }));
+            accountFacts.upsert(answers.filter(a => a.books.length || a.former.length));
+            removeFacts([...facts, ...answers.filter(a => !a.books.length && !a.former.length), ...factsOf("unfinished").filter(row => run.resolvedWrites.has(row.number))], run.journals);
+            return Promise.resolve({ status: "dropped", document_number: number });
+          },
         };
       };
 

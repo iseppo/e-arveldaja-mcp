@@ -2,7 +2,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { LotsFact } from "./account-facts.js";
 import { decimal, units, validStatementOrder, type OrderCostBasis } from "./cost-basis.js";
 import type { Coverage } from "./coverage.js";
-import { allocate, reconcile, type Failed } from "./allocation.js";
+import { allocate, reconcile, type Failed, type Investment } from "./allocation.js";
 import type { AccountStatementRow } from "./csv.js";
 import type { InvestmentTrade } from "./trade-extraction.js";
 
@@ -31,7 +31,7 @@ export const samePositions = (a: readonly Lot[], b: readonly Lot[], method: Open
 
 const quantityOf = (row: AccountStatementRow) => row.quantity_text ?? String(row.quantity), name = (reference: string) => wrapUntrustedOcr("LY:" + reference) ?? "", euros = (cents: number) => (cents / 100).toFixed(2);
 
-interface PositionInput {
+interface PositionInput extends Investment<InvestmentTrade> {
   failed?: Failed;
   opening?: Opening;
   since?: string;
@@ -43,9 +43,6 @@ interface PositionInput {
   planned: ReadonlySet<string>;
   /** Why an order cannot be booked, whatever is before it. */
   held: ReadonlyMap<string, string>;
-  investment_account: number;
-  investment_dimension_id?: number;
-  counterparts?: number[];
   /** Closing positions are reported at this day, but allocation uses the whole history. */
   through: string;
 }
@@ -111,7 +108,8 @@ function walk(input: PositionInput, amount: (row: InvestmentTrade, calculated?: 
     const open = [...blocked.values()][0] ?? [...positions.values()].map(held => tied(held)).find(Boolean);
     return { lots, ...(open ? { open } : {}) };
   };
-  let closing: ReturnType<typeof snapshot> | undefined;
+  let closing: ReturnType<typeof snapshot> | undefined = opening && as_of > input.through
+    ? { lots: [], open: `The confirmed lots are for ${as_of}. Preview through that day or later.` } : undefined;
 
   for (const { trade, row } of orders) {
     if (!closing && trade.date > input.through) closing = snapshot();

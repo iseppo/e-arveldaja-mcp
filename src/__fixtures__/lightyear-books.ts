@@ -227,8 +227,8 @@ export const sums = (books: Books) => JSON.stringify([1120, 1550, 8320, 8330, 83
 export const openings = (_: Books) => factsOf("start");
 /** The USD and its EUR value as the tools work them out, and the conversions that need no entry. */
 export interface Settled { positions?: SavedLot[]; held: Held; free: ReadonlySet<string>; answers: ReturnType<typeof factsOf<"answer">> }
-export async function settled(env: Env, rows: readonly Row[]): Promise<Settled> {
-  const { lightyear_account, broker_account } = account, scope = { lightyear_account, broker_account, broker_dimension_id: null };
+export async function settled(env: Env, rows: readonly Row[], brokerDimension?: number, micro = false): Promise<Settled> {
+  const { lightyear_account, broker_account } = account, scope = { lightyear_account, broker_account, broker_dimension_id: brokerDimension ?? null };
   const run = await openRun({ api: env.api as unknown as Parameters<typeof openRun>[0]["api"], scope, ecb: { fetch: env.fetch, today: () => TODAY, now: () => new Date(`${TODAY}T08:00:00Z`), cache: new Map() } });
   if ("code" in run) return { held: EMPTY, free: new Set(), answers: [] };
   const replay = run.replay(new Set()), { usd_cents: usd, eur_cents: eur } = replay.at("9999-12-31");
@@ -237,7 +237,8 @@ export async function settled(env: Env, rows: readonly Row[]): Promise<Settled> 
   const positions = opening && replayPositions({
     opening, coverage: run.coverage, investment_account: 1550, through: run.covered, planned: new Set(), held: new Map(),
     orders: extractTrades(run.rows).trades.filter(trade => !trade.cash_equivalent).map(trade => ({ trade, row: run.rows[trade.row_index]! })),
-    debitOf: trade => investmentDebit(trade, run.rates), failed: replay.failed,
+    debitOf: trade => investmentDebit(trade, run.rates, micro), failed: replay.failed,
+    principalOf: micro ? trade => investmentDebit(trade, run.rates) : undefined,
   }).lots;
   return { ...(positions ? { positions } : {}), held: { usd, eur }, answers: factsOf("answer"), free: new Set(rows.filter(isFree).map(keyOf)) };
 }
@@ -293,7 +294,6 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (after.eur !== model.eur) found.push("2 EUR value of the USD");
   if (moved(8500) !== model.fx) found.push("2 exchange result");
   if (after.usd < 0) found.push("2 USD below zero");
-  if (after.usd === 0 && after.eur !== 0) found.push("2 EUR left without USD");
   if (moved(1120) !== model.broker) found.push("2 broker account");
   const steps = new Map(booked.map(row => [`LY:${keyOf(row)}`, model.steps.get(row.id)!]));
   for (const journal of journals(books)) {
@@ -302,6 +302,7 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
     const cents = (account: number) => signed(journal.postings?.filter(posting => posting.accounts_id === account));
     if (cents(1120) !== step.broker) found.push("2 broker by movement");
     if (cents(8500) !== step.fx) found.push("2 exchange result by movement");
+    if (step.tax !== undefined && (cents(8610) !== step.tax || cents(8320) + cents(8400) !== -step.broker - step.tax)) found.push("2 income or tax by movement");
   }
   if (moved(8320) + moved(8400) !== -model.income) found.push("2 income");
   if (moved(8610) !== model.tax) found.push("2 withheld tax");

@@ -1290,6 +1290,7 @@ const LightyearTradesPayloadSchema = z.strictObject({
     to: z.enum(["fifo", "weighted_average"]),
     reason: z.string(),
     comparatives_considered: z.literal(true),
+    restore_from: z.string().optional(),
     as_of: z.string(),
     financial_year: z.strictObject({ from: z.string(), to: z.string(), source: z.string() }),
     other_lightyear_accounts: z.array(z.string()).optional(),

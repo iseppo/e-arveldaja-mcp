@@ -1,3 +1,4 @@
+import { isPosting } from "./journal-evidence.js";
 import { addUtcDays } from "../date-utils.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { Journal } from "../types/api.js";
@@ -26,7 +27,7 @@ export function startOf(scope: AnyScope): StartFact | undefined {
  * itself what it books, as everything up to version 0.64. The start can never be before that day.
  */
 export function lastEntryDay(journals: readonly Journal[], scope: AnyScope, only?: "earlier"): string | undefined {
-  const isOn = (journal: Journal) => !journal.postings?.length || journal.postings.some(posting => posting.is_deleted !== true && posting.accounts_id === scope.broker_account && (scope.broker_dimension_id === null || posting.accounts_dimensions_id === scope.broker_dimension_id));
+  const isOn = (journal: Journal) => !journal.postings?.length || journal.postings.some(posting => isPosting(posting, scope.broker_account, scope.broker_dimension_id));
   return [...earlierDays(scope), ...journals.flatMap(journal => {
     const number = String(journal.document_number ?? "").trim();
     return !journal.is_deleted && journal.effective_date && /^(?:LY:|LY-FX:|(?:OR|CN|IN|RW|DD)-)/.test(number) && !(only && numberDigest(number)) && isOn(journal) ? [journal.effective_date.slice(0, 10)] : [];

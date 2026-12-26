@@ -18,7 +18,7 @@ import type { CamtSkippedRow, ParsedCamtEntry } from "../camt/types.js";
 import { businessDaysApart } from "../date-utils.js";
 import { matchesPurchaseAmountDate } from "../documents/duplicate-evidence.js";
 import { EVIDENCE_POLICIES, type EvidencePolicyName } from "../ledger-evidence/windows.js";
-import { isNear } from "../lightyear/coverage.js";
+import { isNear, isReplacement, possibleAmount } from "../lightyear/coverage.js";
 import { neededFrom } from "../lightyear/movement-list.js";
 import { completeThroughOf } from "../lightyear/settlement.js";
 import { parseMcpResponse } from "../mcp-json.js";
@@ -226,6 +226,17 @@ describe("S8 module-level boundary probes", () => {
     both(await reached("lightyear_overlap", [at("widen", "14 days", overlaps(13)), at("narrow", "13 days", overlaps(12))]));
   });
 
+  it("lightyear_hand_amount: rounding in a hand purchase", async () => {
+    const matches = (cents: number) => () => possibleAmount(10000, cents);
+    expect([matches(9998)(), matches(10003)()]).toEqual([true, false]);
+    both(await reached("lightyear_hand_amount", [at("widen", "outside", matches(10003)), at("narrow", "inside", matches(9998))]));
+  });
+  it("lightyear_replacement: corrected timestamp", async () => {
+    const fill = (day: number) => ({ count: 1, rows: [{ date: `0${day}/03/2026 10:00:00`, type: "Buy" as const, ccy: "EUR", ticker: "SAP", isin: "DE0007164600", quantity: 1, reference: "order", gross_amount: -100, net_amount: -100, fee: 0, tax_amount: 0, price_per_share: 100, fx_rate: 1 }] });
+    const matches = (day: number) => () => isReplacement(fill(1), fill(day));
+    expect([matches(2)(), matches(3)()]).toEqual([true, false]);
+    both(await reached("lightyear_replacement", [at("widen", "outside", matches(3)), at("narrow", "inside", matches(2))]));
+  });
   it("lightyear_entry_before: candidate window", async () => {
     const date = "2026-05-01", matches = (gap: number) => () => isNear({ date: addDays(date, gap) }, { date });
     expect([matches(-62)(), matches(-63)()]).toEqual([true, false]);

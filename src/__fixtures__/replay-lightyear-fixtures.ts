@@ -298,6 +298,13 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
           lots: [{ isin: "DE0007164600", reference: "OR-OPEN", acquired_on: "2025-09-12", quantity: "2", carrying_cents: 6000 }] } }));
     }
 
+    trades("restore a lost change before the confirmed start", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, file_path: newYearFile, reporting_method: "efs_fair_value" },
+      { journals: [otherSale], pool: [poolOpening(0, 0, "1", "2026-01-05")] },
+      { cost_basis: { ...signoff, method: "weighted_average", as_of: "2026-01-05",
+        method_change: { from: "fifo", restore_from: "2026-01-01", reason: "Average cost presents frequent trades more fairly", comparatives_considered: true },
+        lots: [{ isin: "DE0007164600", reference: "OR-OPEN", acquired_on: "2025-09-12", quantity: "2", carrying_cents: 6000 }] } }));
+
     // Lightyear MCP activity: an EUR buy, a USD buy without its conversion (held), a sale with reconciled cost basis.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-03-20T12:00:00Z"));
@@ -374,6 +381,10 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       return id === 9002 ? { ...journal, postings: journal.postings!.map(p => ({ ...p, cl_currencies_id: "EUR", base_amount: p.amount })) } : journal;
     });
     distributions("rerun: earlier drafts pending", decodeAnswer((await income.run({ ...incomeArgs, dry_run: true })).result));
+    // Keep every booked row visible. The additional inconsistent dividend gives a review without a plan.
+    const extraReview = statementFile(folder, "2026-09-01_2026-10-30", [...incomeRows,
+      row("04/10/2026 10:00:00", "DD-TESTCHECK", "SAP", "DE0007164600", "Dividend", "0", "EUR", "0", "5", "", "0", "4", "0.5")]);
+    distributions("earlier drafts pending beside a new review", decodeAnswer((await income.run({ ...incomeArgs, file_path: extraReview, dry_run: true })).result));
     const unvaluedArgs = { broker_dimension_id: 77, file_path: statementFile(folder, "2026-09-01_2026-10-30", distributionRows) };
     distributions("rerun unvalued: earlier drafts pending", await runWithoutRates(income, unvaluedArgs));
     income.api.journals.get.mockImplementation(async (id: number) => {

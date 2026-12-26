@@ -63,9 +63,16 @@ describe("a journal made by hand holds the row of a CSV that it may book", () =>
     expect(after.text).toMatch(/own_entries: \[\{ journal_id: 8960/);
   });
   it.each([["an entry of more than two months later", entry(8960, "2026-05-12", -151)],
-    ["another account", entry(8960, "2026-03-10", -151, { postings: [{ accounts_id: 1020, type: "C", amount: 151 }, { accounts_id: 1550, type: "D", amount: 151 }] } as Partial<Journal>)],
     ["a deleted entry", entry(8960, "2026-03-10", -151, { is_deleted: true })]])("%s holds nothing", async (_, journal) => {
     const after = await book(purchase, part, BOTH, start("fifo", 100000, [journal]));
+    expect(journals(after), after.text).toHaveLength(1);
+  });
+  it("asks about the same investment debit against another account before booking", async () => {
+    const journal = entry(8960, "2026-03-10", -151, { postings: [{ accounts_id: 1020, type: "C", amount: 151 }, { accounts_id: 1550, type: "D", amount: 151 }] } as Partial<Journal>);
+    const held = await book(purchase, part, BOTH, start("fifo", 100000, [journal]));
+    expect(journals(held), held.text).toHaveLength(0);
+    expect(held.text).toMatch(/own_entries: \[\{ journal_id: 8960/);
+    const after = await book(purchase, { ...part, own: new Map([[8960, []]]) }, BOTH, held);
     expect(journals(after), after.text).toHaveLength(1);
   });
   it("between two equal purchases nothing shows which one is booked, so both are held", async () => {

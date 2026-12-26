@@ -1,3 +1,4 @@
+import { isPosting } from "./journal-evidence.js";
 import { createHash } from "node:crypto";
 import type { Journal } from "../types/api.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
@@ -38,7 +39,11 @@ export interface SaleCostFact extends AccountScope { kind: "sale_cost"; key: str
 /** A journal that was sent and of which nobody knows yet whether e-arveldaja has it. */
 export interface UnfinishedFact extends AccountScope { kind: "unfinished"; number: string; date: string; at: string }
 /** What the owner said that an entry made by hand books. `digest`: the entry as the owner saw it. `shown`: the movements shown with it. */
-export interface AnswerFact extends AccountScope { kind: "answer"; journal_id: number; date: string; digest: string; books: string[]; shown: string[]; versions?: string[] }
+export interface AnswerFact extends AccountScope {
+  kind: "answer"; journal_id: number; date: string; digest: string; books: string[]; shown: string[]; versions?: string[];
+  /** Movements assigned before an edit or reassignment, and other journals missing when the owner answered. */
+  former?: string[]; missing?: string[];
+}
 interface BrokerlessFact extends AccountScope { kind: "brokerless"; id: number; number: string; day: string }
 export type AccountFact = BrokerlessFact | StartFact | LotsFact | ReadingFact | ValuationFact | RateFact | SaleCostFact | UnfinishedFact | AnswerFact;
 
@@ -47,8 +52,7 @@ export const evidenceDigest = (value: unknown) => createHash("sha256").update(JS
 export const changed = (fact: { ledger_sha256?: string } | AnswerFact, digest: string | undefined) => ("digest" in fact ? fact.digest : fact.ledger_sha256) !== digest;
 export const balanceDigest = (balance: { usd_cents: number; eur_cents: number }) => evidenceDigest([balance.usd_cents, balance.eur_cents]);
 export function ledgerDigest(journals: readonly Journal[], account: number, dimension: number | null, members?: unknown) {
-  const lines = journals.flatMap(j => j.is_deleted ? [] : (j.postings ?? []).filter(p => !p.is_deleted && p.accounts_id === account &&
-    (dimension === null || p.accounts_dimensions_id === dimension)).map(p => [j.id, j.effective_date.slice(0, 10), p.accounts_dimensions_id, p.type, p.amount, p.base_amount, p.cl_currencies_id, j.cl_currencies_id]));
+  const lines = journals.flatMap(j => j.is_deleted ? [] : (j.postings ?? []).filter(p => isPosting(p, account, dimension)).map(p => [j.id, j.effective_date.slice(0, 10), p.accounts_dimensions_id, p.type, p.amount, p.base_amount, p.cl_currencies_id, j.cl_currencies_id]));
   return evidenceDigest([account, dimension, members, lines.sort()]);
 }
 
@@ -71,7 +75,8 @@ export function isAccountFact(row: AccountFact): boolean {
     case "rate": return isStrictDate(row.day) && rate(row);
     case "sale_cost": return typeof row.key === "string" && isStrictDate(row.day) && method(row.method) && cents(row.cost_cents) && row.cost_cents >= 0;
     case "unfinished": return typeof row.number === "string" && isStrictDate(row.date) && typeof row.at === "string";
-    case "answer": return cents(row.journal_id) && isStrictDate(row.date) && /^[a-f0-9]{64}$/.test(row.digest) && keys(row.books) && keys(row.shown) && (row.versions === undefined || keys(row.versions));
+    case "answer": return cents(row.journal_id) && isStrictDate(row.date) && /^[a-f0-9]{64}$/.test(row.digest) && keys(row.books) && keys(row.shown) && (row.versions === undefined || keys(row.versions)) &&
+      (row.former === undefined || keys(row.former)) && (row.missing === undefined || keys(row.missing));
     default: return false;
   }
 }
@@ -110,9 +115,9 @@ export function openWrites(journals: readonly Journal[], isCovered: IsCovered, g
   const all = factsOf("unfinished"), done = all.filter(write => { const journal = live.get(write.number); return gone.includes(write.number) || (journal !== undefined && isUnchanged(journal, isCovered)); });
   return { open: all.filter(write => !done.includes(write)), done };
 }
-// A zero-net month could become invisible if the owner renumbers it after registration.
+// A zero-net month can disappear after renumbering. A copy can match income down to the cent.
 export function rememberBrokerless({ lightyear_account, broker_account, broker_dimension_id }: AccountScope, journal?: Journal) {
-  if (journal?.id && journal.document_number && journal.postings?.length && !journal.postings.some(p => p.accounts_id === broker_account))
+  if (journal?.id && journal.document_number && journal.postings?.length && (/^LY:IN-/.test(journal.document_number) || !journal.postings.some(p => isPosting(p, broker_account, broker_dimension_id))))
     accountFacts.upsert([{ lightyear_account, broker_account, broker_dimension_id, kind: "brokerless", id: journal.id, number: String(journal.document_number).trim(), day: journal.effective_date.slice(0, 10) }]);
 }
 export function removeFacts(facts: readonly AccountFact[], journals: readonly Journal[] = []) {

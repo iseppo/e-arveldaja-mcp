@@ -230,6 +230,23 @@ describe("accounting_data_transfer export → import", () => {
     expect(accountFacts.read()).toEqual([]);
   });
 
+  it("b minor 2 waits for company identification after key rotation before importing into the same folder", async () => {
+    process.env.EARVELDAJA_RULES_DIR = join(useMachine("a", "fp-old"), "bundle");
+    const company = { key: "a".repeat(64), fingerprints: ["fp-old", "fp-new"] };
+    initAccountingRulesConnection(() => ({ name: "acme", stableIdentity: "fp-old", company }));
+    accountFacts.upsert([usdOpening()]);
+    saveReading();
+    const file_path = await exportFrom(ACME);
+    useMachine("a", "fp-new");
+    const held = await dryRun(ACME, { file_path });
+    expect(held.text).toContain("lightyear_company_unconfirmed");
+    initAccountingRulesConnection(() => ({ name: "acme", stableIdentity: "fp-new", company }));
+    const retry = await dryRun(ACME, { file_path });
+    expect(parseToolPayload<AccountingDataImportPreviewPayload>(retry.text).held).toEqual([]);
+    expect(factsOf("start")).toEqual([usdOpening()]);
+    expect(movementStore.read()).toHaveLength(1);
+  });
+
   it("uses the same USD history after verified company migration and key rotation", () => {
     useMachine("a", "fp-old");
     accountFacts.upsert([usdOpening()]);
