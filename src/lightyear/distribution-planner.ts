@@ -2,6 +2,7 @@ import { resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from
 import { extractDistributions, isBookableDistribution, type LightyearDistribution } from "./distribution-extraction.js";
 import { computeDistributionsProjection, type DistributionsProjection } from "./distribution-projection.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
+import type { Replay } from "./replay.js";
 import type { Run } from "./run.js";
 import { tradeReservedConversionRefs } from "./trade-extraction.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -36,7 +37,7 @@ export interface LightyearDistributionsPlanInput {
 }
 
 /** Income to book. What comes in has a value of its own, so it never waits for what is before it. */
-export function planLightyearDistributions({ run, distributions, warnings, accounts }: LightyearDistributionsPlanInput): DistributionsProjection {
+export function planLightyearDistributions({ run, distributions, warnings, accounts }: LightyearDistributionsPlanInput): DistributionsProjection & { replay: Replay } {
   const { coverage } = run, booked = new Map<string, number[]>(), notes: string[] = [];
   const rows = distributions.map((row): LightyearDistribution => {
     const state = row.reference.trim() === "" ? undefined : coverage.of(row.reference);
@@ -51,5 +52,5 @@ export function planLightyearDistributions({ run, distributions, warnings, accou
   if (disputed.length) notes.push(`${disputed.length} row(s) are held: ${[...new Set(disputed.map(row => `${wrapUntrustedOcr(row.reference)}: ${row.fx_review_reason!.message}`))].slice(0, 5).join(" ")}`);
   const projection = computeDistributionsProjection({ distributions: checked, booked, seedWarnings: [...warnings, ...notes, ...coverage.notes, ...replay.notes], ...accounts });
   if (coverage.questions.length) projection.ownEntries = coverage.questions;
-  return projection;
+  return { ...projection, replay };
 }

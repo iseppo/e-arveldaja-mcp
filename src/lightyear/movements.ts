@@ -37,6 +37,6 @@ export function movements(reading: readonly AccountStatementRow[]): Movement[] {
   return [...known, ...rows.filter(row => !seen.has(row.reference)).map((row): Movement => {
     const transfer = row.type === "Deposit" || row.type === "Withdrawal";
     return { ...(parts.has(row.reference) ? { part_of: parts.get(row.reference)! } : {}), reference: row.reference, date: parseLightyearDate(row.date),
-      kind: transfer && !isUsd(row.ccy) ? "none" : "other", ...(transfer && row.ccy === "EUR" ? { eur: cents(row.net_amount), title: row.type } : {}) };
+      kind: transfer && !isUsd(row.ccy) ? "none" : "other", ...(transfer ? { title: row.type, ...(isUsd(row.ccy) ? { usd: cents(row.net_amount) } : row.ccy === "EUR" ? { eur: cents(row.net_amount) } : {}) } : {}) };
   })];
 }

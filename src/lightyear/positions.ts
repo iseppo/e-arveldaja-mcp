@@ -44,6 +44,8 @@ interface PositionInput {
   /** Why an order cannot be booked, whatever is before it. */
   held: ReadonlyMap<string, string>;
   investment_account: number;
+  investment_dimension_id?: number;
+  counterparts?: number[];
   /** Closing positions are reported at this day, but allocation uses the whole history. */
   through: string;
 }
@@ -51,7 +53,7 @@ interface PositionInput {
 export function replayPositions(input: PositionInput): Positions {
   const orders = [...input.orders].sort((a, b) => a.trade.date.localeCompare(b.trade.date) || a.trade.datetime.localeCompare(b.trade.datetime) || a.trade.reference.localeCompare(b.trade.reference));
   const members = orders.map(({ trade }) => ({ row: trade, key: trade.reference, security: trade.isin + trade.type, debit: trade.type === "Buy" ? input.debitOf(trade) : undefined }));
-  const { result } = allocate(input.coverage, members, input.investment_account, input.failed,
+  const { result } = allocate(input.coverage, members, input, input.failed,
     amount => walk({ ...input, orders }, amount));
   return result;
 }
@@ -70,10 +72,11 @@ function walk(input: PositionInput, amount: (row: InvestmentTrade, calculated?: 
       let total = units(first.quantity), unequal = false;
       while (second && i < held.length && acquired.get(held[i]!.reference) === second) {
         const next = held[i++]!;
-        unequal ||= BigInt(first.carrying_cents) * units(next.quantity) !== BigInt(next.carrying_cents) * units(first.quantity);
+        // Even at equal unit prices a fractional disposal rounds separately for each lot.
+        unequal ||= first.carrying_cents !== next.carrying_cents || units(next.quantity) !== units(first.quantity);
         total += units(next.quantity);
       }
-      if (unequal && (sold === undefined || sold < total)) return `Purchases of ${first.isin} in the same second have different costs. Confirm the lots in acquisition order with cost_basis after the purchases on ${first.acquired_on} and before the sale. For a sale that day, book it by hand and confirm the closing lots.`;
+      if (unequal && (sold === undefined || sold < total)) return `Purchases of ${first.isin} in the same second have different costs or quantities. Confirm the lots in acquisition order with cost_basis after the purchases on ${first.acquired_on} and before the sale. For a sale that day, book it by hand and confirm the closing lots.`;
       if (sold !== undefined) sold -= total;
     }
   };

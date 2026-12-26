@@ -13,14 +13,14 @@ import { completeThroughOf, SETTLES_WITHIN } from "./settlement.js";
  */
 type StatementRow = Omit<AccountStatementRow, "row_index" | "file_row">;
 /** `count`: how many movements have this key; two cannot be told apart. `changed`: what a later reading showed instead. */
-export interface ListedMovement { rows: StatementRow[]; count: number; changed?: StatementRow[] | "gone"; references?: string[] }
+export interface ListedMovement { rows: StatementRow[]; count: number; changed?: StatementRow[] | "gone"; references?: string[]; last?: StatementRow[] }
 export type MovementList = Map<string, ListedMovement>;
 
 // A row takes one line in the file, so that years of movements fit.
-const FIELDS = ["date", "reference", "broker_reference", "ticker", "isin", "type", "quantity", "quantity_text", "ccy", "price_per_share", "gross_amount", "fx_rate", "fee", "net_amount", "tax_amount", "rate_from_amounts"] as const satisfies ReadonlyArray<keyof StatementRow>;
+const FIELDS = ["date", "reference", "broker_reference", "ticker", "isin", "type", "quantity", "quantity_text", "ccy", "price_per_share", "gross_amount", "fx_rate", "fee", "net_amount", "tax_amount", "rate_from_amounts", "booked_on"] as const satisfies ReadonlyArray<keyof StatementRow>;
 const pack = (row: StatementRow) => JSON.stringify(FIELDS.map(field => row[field] ?? null));
 const unpack = (line: string) => Object.fromEntries((JSON.parse(line) as unknown[]).flatMap((value, index) => value === null ? [] : [[FIELDS[index]!, value]])) as unknown as StatementRow;
-export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone"; references?: string[] }> }
+export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone"; references?: string[]; last?: string[] }> }
 function isPacked(lines: unknown, key: string, month: string): lines is string[] {
   return Array.isArray(lines) && lines.length > 0 && lines.every(line => {
     try {
@@ -30,13 +30,14 @@ function isPacked(lines: unknown, key: string, month: string): lines is string[]
         [row.type, row.ccy, row.ticker, row.isin].every(text => typeof text === "string") &&
         [row.broker_reference, row.quantity_text].every(text => text === undefined || typeof text === "string") &&
         [row.quantity, row.price_per_share, row.gross_amount, row.fee, row.fx_rate, row.net_amount, row.tax_amount].every(Number.isFinite) &&
-        (row.rate_from_amounts === undefined || row.rate_from_amounts === true);
+        (row.rate_from_amounts === undefined || row.rate_from_amounts === true) && (row.booked_on === undefined || isStrictDate(row.booked_on));
     } catch { return false; }
   });
 }
 export const isMovementMonth = (row: MovementMonth) => !!row && typeof row.lightyear_account === "string" && Number.isSafeInteger(row.broker_account) && (row.broker_dimension_id === null || Number.isSafeInteger(row.broker_dimension_id)) && /^\d{4}-\d{2}$/.test(row.month) &&
   typeof row.movements === "object" && row.movements !== null && !Array.isArray(row.movements) && Object.entries(row.movements).every(([key, entry]) => entry &&
     (entry.references === undefined || (Array.isArray(entry.references) && entry.references.every(ref => typeof ref === "string"))) &&
+    (entry.last === undefined || (entry.changed === "gone" && isPacked(entry.last, key, row.month))) &&
     isPacked(entry.rows, key, row.month) && Number.isSafeInteger(entry.count) && entry.count > 0 && (entry.changed === undefined || entry.changed === "gone" || isPacked(entry.changed, key, row.month)));
 const monthKey = (row: AccountScope & { month: string }) => [row.lightyear_account, row.broker_account, row.broker_dimension_id, row.month].join("|");
 export function validateMovementMonths(rows: readonly MovementMonth[]): MovementMonth[] {
@@ -52,13 +53,13 @@ export const movementStore = createConnectionScopedBundleStore<MovementMonth>({
 
 export const dayOf = (movement: Pick<ListedMovement, "rows">) => parseLightyearDate(movement.rows[0]!.date);
 /** What the owner is asked to confirm. If the movement vanishes, keep its last known amounts. */
-export const latestRows = (entry: ListedMovement) => Array.isArray(entry.changed) ? entry.changed : entry.rows;
+export const latestRows = (entry: ListedMovement) => Array.isArray(entry.changed) ? entry.changed : entry.last ?? entry.rows;
 const referencesOf = (rows: StatementRow[]) => rows.flatMap(row => row.broker_reference || []);
 export const brokerReferences = (entry: ListedMovement) => entry.references ?? referencesOf(entry.rows);
 export function savedMovements(scope: AccountScope): MovementList {
   movementStore.reset();
   return new Map((movementStore.read() ?? []).filter(row => isOfAccount(row, scope)).flatMap(({ movements }) => Object.entries(movements).map(([key, entry]) =>
-    [key, { rows: entry.rows.map(unpack), count: entry.count, references: entry.references, ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
+    [key, { rows: entry.rows.map(unpack), count: entry.count, references: entry.references, last: entry.last?.map(unpack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
 }
 
 // Keep existing answers for valid quantities, but notice a correction within the same nine-place key.
@@ -74,6 +75,8 @@ export const showsTheSame = (one: readonly StatementRow[], other: readonly State
 
 /** The first day that a reading has to show, when everything up to `covered` is known: movements can appear for two weeks. */
 export const neededFrom = (covered: string) => addUtcDays(covered, 1 - LIGHTYEAR_OVERLAP_DAYS);
+/** The overlap also keeps older fills that only settled after the start. */
+export const inOverlap = (row: StatementRow, first: string, since: string) => parseLightyearDate(row.date) >= first || (row.booked_on ?? "") > since;
 
 /** `from`: the first day read. `through`: the last day on which nothing can appear any more. */
 export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string }
@@ -90,7 +93,7 @@ export function withReading(list: MovementList, reading: Reading, since: string,
   for (const row of reading.rows) groups.set(row.reference, [...groups.get(row.reference) ?? [], row]);
   for (const [key, group] of groups) {
     const day = parseLightyearDate(group[0]!.date);
-    if (key.trim() === "" || !isStrictDate(day) || day < first || day > reading.through) continue;
+    if (key.trim() === "" || !isStrictDate(day) || day > reading.through || !group.some(row => inOverlap(row, first, since))) continue;
     const rows = group.map(({ row_index: _, file_row: __, ...row }): StatementRow => row), count = rows.every(row => row.type === "Conversion")
       ? Math.max(Math.ceil(rows.length / 2), new Set(rows.flatMap(row => row.broker_reference ?? [])).size) : rows.length, known = next.get(key);
     if (!known) { next.set(key, { rows, count }); if (day <= covered) added.push(key); continue; }
@@ -101,7 +104,7 @@ export function withReading(list: MovementList, reading: Reading, since: string,
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);
-    if (day >= reading.from && day <= reading.through && !groups.has(key) && isMovementKey(key)) next.set(key, { ...entry, rows: latestRows(entry), changed: "gone" });
+    if (day >= reading.from && day <= reading.through && !groups.has(key) && isMovementKey(key)) next.set(key, { ...entry, ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), changed: "gone" });
   }
   return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added };
 }
@@ -118,9 +121,9 @@ export function saveMovements(scope: AccountScope, list: MovementList, since: st
   const months = new Map<string, MovementMonth["movements"]>(), first = neededFrom(since);
   for (const [key, entry] of list) {
     const day = dayOf(entry);
-    if (day < first) continue;
+    if (!entry.rows.some(row => inOverlap(row, first, since))) continue;
     const month = months.get(day.slice(0, 7)) ?? {};
-    month[key] = { rows: entry.rows.map(pack), count: entry.count, references: entry.references, ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
+    month[key] = { rows: entry.rows.map(pack), count: entry.count, references: entry.references, last: entry.last?.map(pack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
     months.set(day.slice(0, 7), month);
   }
   const others = (movementStore.read() ?? []).filter(row => !isOfAccount(row, scope));

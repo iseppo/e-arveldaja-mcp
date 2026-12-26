@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Journal } from "../types/api.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -16,7 +17,7 @@ export interface SavedLot { isin: string; reference: string; acquired_on: string
 export interface StartFact extends AccountScope {
   kind: "start"; as_of: string; usd_cents: number; eur_cents: number;
   /** Part of the total EUR left from a prior zero USD balance, pending valuation. */
-  residual_cents?: number;
+  residual_cents?: number; ledger_sha256?: string;
   /** Where the EUR value comes from. */
   basis: "ecb" | "carried" | "owner"; rate: string; rate_date: string;
   /** The highest journal id at that time. A later journal dated up to the start is asked about. */
@@ -25,11 +26,11 @@ export interface StartFact extends AccountScope {
   seen_from: string; before: string[]; versions?: string[];
 }
 /** The owner's confirmed positions at the end of a day, from the start on. */
-export interface LotsFact extends AccountScope { kind: "lots"; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[]; orders_sha256?: string }
+export interface LotsFact extends AccountScope { kind: "lots"; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[]; ledger_sha256?: string }
 /** Up to this day everything has been read, and nothing can appear any more. */
 export interface ReadingFact extends AccountScope { kind: "reading"; covered_through: string; movement_count?: number }
 /** A valuation of the USD that the owner approved, with a journal or without. */
-export interface ValuationFact extends AccountScope { kind: "valuation"; day: string; has_journal: boolean; usd_cents?: number; eur_cents?: number }
+export interface ValuationFact extends AccountScope { kind: "valuation"; day: string; has_journal: boolean; ledger_sha256?: string; usd_cents?: number; eur_cents?: number }
 /** The ECB rate (USD for 1 EUR) that these tools used for a day. */
 export interface RateFact extends AccountScope { kind: "rate"; day: string; rate: string; rate_date: string }
 /** The cost of a sale from Lightyear's report, which cannot be worked out here. */
@@ -38,19 +39,31 @@ export interface SaleCostFact extends AccountScope { kind: "sale_cost"; key: str
 export interface UnfinishedFact extends AccountScope { kind: "unfinished"; number: string; date: string; at: string }
 /** What the owner said that an entry made by hand books. `digest`: the entry as the owner saw it. `shown`: the movements shown with it. */
 export interface AnswerFact extends AccountScope { kind: "answer"; journal_id: number; date: string; digest: string; books: string[]; shown: string[]; versions?: string[] }
-export type AccountFact = StartFact | LotsFact | ReadingFact | ValuationFact | RateFact | SaleCostFact | UnfinishedFact | AnswerFact;
+interface BrokerlessFact extends AccountScope { kind: "brokerless"; id: number; number: string; day: string }
+export type AccountFact = BrokerlessFact | StartFact | LotsFact | ReadingFact | ValuationFact | RateFact | SaleCostFact | UnfinishedFact | AnswerFact;
+
+// Bind each confirmation to the evidence used when consuming it.
+export const evidenceDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export const changed = (fact: { ledger_sha256?: string } | AnswerFact, digest: string | undefined) => ("digest" in fact ? fact.digest : fact.ledger_sha256) !== digest;
+export const balanceDigest = (balance: { usd_cents: number; eur_cents: number }) => evidenceDigest([balance.usd_cents, balance.eur_cents]);
+export function ledgerDigest(journals: readonly Journal[], account: number, dimension: number | null, members?: unknown) {
+  const lines = journals.flatMap(j => j.is_deleted ? [] : (j.postings ?? []).filter(p => !p.is_deleted && p.accounts_id === account &&
+    (dimension === null || p.accounts_dimensions_id === dimension)).map(p => [j.id, j.effective_date.slice(0, 10), p.accounts_dimensions_id, p.type, p.amount, p.base_amount, p.cl_currencies_id, j.cl_currencies_id]));
+  return evidenceDigest([account, dimension, members, lines.sort()]);
+}
 
 const cents = (value: unknown) => Number.isSafeInteger(value), keys = (value: unknown) => Array.isArray(value) && value.every(key => typeof key === "string"), method = (value: unknown) => value === "fifo" || value === "weighted_average";
 const rate = (row: { rate: unknown; rate_date: unknown }) => typeof row.rate === "string" && /^\d+(\.\d+)?$/.test(row.rate) && Number(row.rate) > 0 && Number.isFinite(Number(row.rate)) && isStrictDate(row.rate_date as string);
 export function isAccountFact(row: AccountFact): boolean {
   if (!row || typeof row.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(row.lightyear_account) || !cents(row.broker_account) || (row.broker_dimension_id !== null && !cents(row.broker_dimension_id))) return false;
+  if ("ledger_sha256" in row && row.ledger_sha256 !== undefined && !/^[a-f0-9]{64}$/.test(row.ledger_sha256)) return false;
   switch (row.kind) {
+    case "brokerless": return cents(row.id) && typeof row.number === "string" && isStrictDate(row.day);
     case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&
       (row.residual_cents === undefined || (cents(row.residual_cents) && cents(row.eur_cents - row.residual_cents))) &&
       ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before) &&
       (row.versions === undefined || (keys(row.versions) && row.versions.length === row.before.length));
     case "lots": return isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) &&
-      (row.orders_sha256 === undefined || /^[a-f0-9]{64}$/.test(row.orders_sha256)) &&
       row.lots.every(lot => lot && typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && lot.acquired_on <= row.as_of &&
         typeof lot.quantity === "string" && /^\d{1,15}(\.\d{1,9})?$/.test(lot.quantity) && Number(lot.quantity) > 0 && cents(lot.carrying_cents) && lot.carrying_cents >= 0);
     case "reading": return isStrictDate(row.covered_through) && (row.movement_count === undefined || (cents(row.movement_count) && row.movement_count >= 0));
@@ -62,7 +75,7 @@ export function isAccountFact(row: AccountFact): boolean {
     default: return false;
   }
 }
-const nameOf = (row: AccountFact) => row.kind === "valuation" || row.kind === "rate" ? row.day : row.kind === "sale_cost" ? row.key : row.kind === "unfinished" ? row.number : row.kind === "answer" ? String(row.journal_id) : "";
+const nameOf = (row: AccountFact) => row.kind === "brokerless" ? String(row.id) : row.kind === "valuation" || row.kind === "rate" ? row.day : row.kind === "sale_cost" ? row.key : row.kind === "unfinished" ? row.number : row.kind === "answer" ? String(row.journal_id) : "";
 export const factKey = (row: AccountFact) => [row.lightyear_account, row.broker_account, row.broker_dimension_id, row.kind, nameOf(row)].join("|");
 export function validateAccountFacts(rows: readonly AccountFact[]): AccountFact[] {
   if (!rows.every(isAccountFact) || new Set(rows.map(factKey)).size !== rows.length) throw new Error("Invalid Lightyear account facts.");
@@ -97,7 +110,16 @@ export function openWrites(journals: readonly Journal[], isCovered: IsCovered, g
   const all = factsOf("unfinished"), done = all.filter(write => { const journal = live.get(write.number); return gone.includes(write.number) || (journal !== undefined && isUnchanged(journal, isCovered)); });
   return { open: all.filter(write => !done.includes(write)), done };
 }
-export const removeFacts = (facts: readonly AccountFact[]) => { if (facts.length) accountFacts.remove(facts.map(factKey)); };
+// A zero-net month could become invisible if the owner renumbers it after registration.
+export function rememberBrokerless({ lightyear_account, broker_account, broker_dimension_id }: AccountScope, journal?: Journal) {
+  if (journal?.id && journal.document_number && journal.postings?.length && !journal.postings.some(p => p.accounts_id === broker_account))
+    accountFacts.upsert([{ lightyear_account, broker_account, broker_dimension_id, kind: "brokerless", id: journal.id, number: String(journal.document_number).trim(), day: journal.effective_date.slice(0, 10) }]);
+}
+export function removeFacts(facts: readonly AccountFact[], journals: readonly Journal[] = []) {
+  for (const fact of facts) if (fact.kind === "unfinished")
+    rememberBrokerless(fact, journals.find(j => !j.is_deleted && String(j.document_number).trim() === fact.number));
+  if (facts.length) accountFacts.remove(facts.map(factKey));
+}
 export const openWritesText = (open: readonly UnfinishedFact[]) => `Nothing is booked, because e-arveldaja gave no clear answer to ${open.length} earlier entr${open.length === 1 ? "y" : "ies"} of these tools: ` +
   `${open.map(write => `${write.lightyear_account} ${wrapUntrustedOcr(write.number)} dated ${write.date}, sent ${write.at.slice(0, 16).replace("T", " ")} UTC`).join("; ")}. ` +
   "Repeat this preview in a few minutes: when e-arveldaja shows the entry, the bookings go on by themselves. If the owner has looked and the entry is not there, pass its number in not_booked.";

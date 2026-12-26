@@ -47,7 +47,7 @@ export const LIGHTYEAR_ACCOUNT_RE = /^[A-Z0-9]{3,32}$/;
 // ---- Arguments of the booking tools ------------------------------------------
 export const answerShape = {
   own_entries: z.array(z.object({ journal_id: z.number().int().positive(), question_id: z.string().min(1), books: z.array(z.string().min(1)) }).strict()).min(1).optional()
-    .describe("For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. A change to the entry or movements can require a new answer."),
+    .describe("For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check corrected and vanished rows together. Changes to the entry or movements can require a new answer."),
   not_booked: z.array(z.string().min(1)).min(1).optional()
     .describe("Only after lightyear_write_unfinished: the document numbers that the owner has looked for in e-arveldaja and not found."),
   statement_exported_on: z.string().optional()
@@ -183,18 +183,17 @@ export const approvedAnswers = ({ start, snapshot, coverage }: Run, duplicates: 
 export function needsBooking(coverage: Coverage, replay: Replay, key: string) {
   const row = coverage.movements.get(key);
   if (!row || row.is_cash_fund) return false;
-  const { state } = coverage.of(key);
+  const { state } = replay.state(key);
   return state === "disputed" || (state === "open" && !replay.of(key)?.ok);
 }
 
-export function outstanding(run: Run) {
-  const replay = run.replay(new Set());
+export function outstanding(run: Run, replay: Replay) {
   return [...run.coverage.movements.values()].filter(row => row.date <= run.covered && needsBooking(run.coverage, replay, row.reference));
 }
 
 /** Movements after the start that are not booked, and that this run neither books nor lists. */
-export function stillOpen(run: Run, shown: ReadonlySet<string>): string[] {
-  const open = outstanding(run).filter(row => !shown.has(row.reference)).sort((a, b) => a.date.localeCompare(b.date));
+export function stillOpen(run: Run, replay: Replay, shown: ReadonlySet<string>): string[] {
+  const open = outstanding(run, replay).filter(row => !shown.has(row.reference)).sort((a, b) => a.date.localeCompare(b.date));
   const name = ({ reference, date, title }: (typeof open)[number]) => { const state = run.coverage.of(reference); return `${wrapUntrustedOcr(reference)} (${date}${title ? " " + wrapUntrustedOcr(title) : ""}${state.state === "disputed" ? state.asked ? ", waits for an answer" : ", held" : ""})`; };
   return open.length ? [`${open.length} other movement(s) of this account are not booked yet: ${open.slice(0, 20).map(name).join("; ")}${open.length > 20 ? ` and ${open.length - 20} more` : ""}. ` +
     "Trades and conversions are booked with book_lightyear_trades, income with book_lightyear_distributions."] : [];

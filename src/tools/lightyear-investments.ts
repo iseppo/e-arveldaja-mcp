@@ -372,10 +372,10 @@ export function registerLightyearTools(
         const from = date_from ?? activity?.period.from ?? source.period.from;
         if (!run) warnings.push(`The books could not be compared with what is dated before ${from}. The booking tools do it again.`);
         else {
-          const earlier = new Set(outstanding(run).filter(row => row.date < from).map(row => row.reference));
+          const replay = run.replay(new Set()), earlier = new Set(outstanding(run, replay).filter(row => row.date < from).map(row => row.reference));
           const missing = onceByName(run.rows).filter(row => earlier.has(row.reference));
           if (missing.length) warnings.push(`${missing.length} movement(s) dated before ${from} are not booked: ${missing.slice(0, 20).map(rowName).join("; ")}. Book them with a period that includes them.`);
-          warnings.push(...run.coverage.notes, ...run.replay(new Set()).notes);
+          warnings.push(...run.coverage.notes, ...replay.notes);
         }
       }
       if (activity) {

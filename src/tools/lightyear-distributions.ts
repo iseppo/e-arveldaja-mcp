@@ -110,9 +110,9 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
         const projection = planLightyearDistributions({
           run, distributions, accounts: { broker_account, ...(broker_dimension_id === undefined ? {} : { broker_dimension_id }), income_account, ...resolved, ...(tax_account === undefined ? {} : { tax_account }), fee_account },
           warnings: [...income.warnings, ...readingNotes(run, source, activity?.rows ?? source.rows, activity ? "9999-12-31" : run.covered), ...unknownTypesWarning(source.rows),
-            ...(held.length ? [`${held.length} recent income row(s) are held (lightyear_mcp_unsupported): an earlier movement may still appear. Book them later.`] : []),
-            ...stillOpen(run, new Set([...distributions.map(row => row.reference), ...conversions]))],
+            ...(held.length ? [`${held.length} recent income row(s) are held (lightyear_mcp_unsupported): an earlier movement may still appear. Book them later.`] : [])],
         });
+        projection.warnings.push(...stillOpen(run, projection.replay, new Set([...distributions.map(row => row.reference), ...conversions])));
         const wrong = await validateProjectedPostings(api, chart, projection.commands);
         if (wrong.length) return { error: toolError({ error: "Account validation failed", details: wrong }) };
         return {

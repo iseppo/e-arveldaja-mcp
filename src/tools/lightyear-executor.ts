@@ -10,7 +10,7 @@ import { classifyMutationFailure } from "../mutation-outcome.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { PlanExecutionReport } from "../plan-execution.js";
 import type { PlanData } from "../plan-store.js";
-import { beginWrite, endWrite, factsOf, type AccountFact } from "../lightyear/account-facts.js";
+import { rememberBrokerless, beginWrite, endWrite, factsOf, type AccountFact } from "../lightyear/account-facts.js";
 import { methodEvidence, planCostMethod, type CostMethodPlan, type MethodDecision, type MethodTrade } from "../lightyear/cost-method.js";
 import { savePeriods } from "../lightyear/cost-method-periods.js";
 import { brokerJournals, brokerDigest } from "../lightyear/coverage.js";
@@ -144,6 +144,7 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
         const journal = await api.journals.get(journal_id);
         const expected = { journal_id, document_number: formatDocNumber(key), title: command.title, effective_date: command.date, postings: canonicalPoolPostings(command.postings), broker: null, registration: "either" as const };
         if (!isUnchanged(journal, isCovered) || checkJournalDetail(journal, expected) !== "ok") throw new Error("The entry differs from the approved one.");
+        rememberBrokerless(scope, journal);
         known.set(journal_id, brokerDigest(journal));
         endWrite(scope, number);
       } catch {
@@ -161,7 +162,8 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
 /** What the owner has to do when the bookings stopped. */
 export function executionNotes(report: PlanExecutionReport): string[] {
   const code = report.stop_reason?.code;
-  if (code === "lightyear_books_changed" || code === "duplicate_appeared") return ["The entries on the Lightyear account changed after the approval, so the rest was not booked. Make a new preview."];
+  if (code === "duplicate_appeared") return ["A live entry has this number. Check it with the owner. If it books another movement, give it its own number in e-arveldaja before repeating the preview."];
+  if (code === "lightyear_books_changed") return ["The entries on the Lightyear account changed after the approval, so the rest was not booked. Make a new preview."];
   if (code === "lightyear_reservation_failed") return ["The rules folder of the company could not be written, so nothing more was sent. Check the folder (EARVELDAJA_RULES_DIR), then make a new preview."];
   if (code === "lightyear_entry_unverified") return ["The last entry was created, but reading it back did not show it as approved, so the rest was not booked. Do not confirm it yet. Compare it with the plan (get_journal), then make a new preview."];
   return [];

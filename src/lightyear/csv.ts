@@ -27,6 +27,8 @@ export interface AccountStatementRow {
   reference: string;
   /** What the broker calls it (OR-xxx, CN-xxx, DT-xxx, WL-xxx, IN-xxx, RW-xxx). Tells two movements with one key apart. */
   broker_reference?: string;
+  /** MCP selects by settlement day, which can be later than the movement. */
+  booked_on?: string;
   ticker: string;
   isin: string;
   type: "Buy" | "Sell" | "Conversion" | "Deposit" | "Withdrawal" | "Distribution" | "Dividend" | "Interest" | "Reward";

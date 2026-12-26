@@ -3,8 +3,8 @@ import type { Account, Journal } from "../types/api.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import { ecbSeries, fxOutcomeKey, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isStrictDate } from "../strict-date.js";
-import { accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
-import { brokerSnapshot, brokerJournals, coverageOf, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
+import { changed, accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
+import { brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
 import { coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, showsTheSame, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
@@ -85,17 +85,20 @@ export async function openRun(input: {
   if (reading && reading.from > neededFrom(before) && reading.through > before) return { code: "lightyear_reading_start", message: startsTooLate(reading.from, before, input.isFile === true) + (before === since ? " If the movements cannot be recovered, confirm a new start." : "") };
 
   const { list, covered, added } = reading ? withReading(saved, reading, since, before) : { list: saved, covered: before, added: [] };
-  const rows = rowsOfList(list, reading, covered), knownRows = movements(rows);
+  const listed = rowsOfList(list, reading, covered), knownRows = movements(listed);
   // A row without a day or a name cannot be kept: it is only in this reading.
   const odd = (reading?.rows ?? []).filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date)));
   const valuations = factsOf("valuation", scope).filter(fact => fact.day > since);
   const evidence = await brokerJournals(api, journals, scope, start);
   const coverage = coverageOf({
-    scope, start, covered, list, known: knownRows, isCovered, valuations, saved: factsOf("answer", scope), ...(input.given ? { given: input.given } : {}),
+    scope, start, covered, list, known: knownRows, isCovered, valuations, ...(input.given ? { given: input.given } : {}),
     ...evidence, banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId }) => accountId)),
   });
 
-  const parts = await valuedRun({ start, rows, odd, coverage, valuations, ...(input.valuation === undefined ? {} : { valuation: input.valuation }), ratesOf: days => ratesOf(scope, days, input.frozen, input.ecb) });
+  const rows = coverage.superseded.size ? listed.filter(row => !coverage.superseded.has(row.reference)).map((row, row_index) => ({ ...row, row_index })) : listed;
+  const startIssue = start.ledger_sha256 && changed(start, startDigest(evidence.journals, scope, since, coverage))
+    ? `Broker postings up to ${since} changed. Check those entries and confirm the start again with mode "opening" and the reconciled carrying_eur, or identify any entry for a later movement with own_entries.` : undefined;
+  const parts = await valuedRun({ start, rows, odd, coverage, startIssue, ...(input.valuation === undefined ? {} : { valuation: input.valuation }), ratesOf: days => ratesOf(scope, days, input.frozen, input.ecb) });
   return {
     ...parts, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     save: (facts = []) => {
@@ -107,7 +110,7 @@ export async function openRun(input: {
       accountFacts.upsert([...used, ...manual, ...coverage.answers, ...facts]);
       // Rejected or deleted report sales can be booked again at a calculated cost.
       const stale = facts.some(row => row.kind === "lots") ? factsOf("sale_cost", scope).filter(row => coverage.of(row.key).state === "open") : [];
-      removeFacts([...coverage.replaced, ...done, ...stale]);
+      removeFacts([...coverage.replaced, ...done, ...stale], journals);
     },
   };
 }
@@ -121,13 +124,13 @@ export async function runOver(input: { start: StartFact; rows: readonly AccountS
   const reading: Reading = { rows: input.rows, from: neededFrom(since), through: input.through }, { list } = withReading(new Map(), reading, since, since);
   const rows = rowsOfList(list, reading, input.through), odd = input.rows.filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date))), isCovered = () => true;
   const coverage = coverageOf({ scope, start, covered: input.through, list, known: movements(rows), isCovered, valuations: [], saved: [], journals: [...journals], unread: [], banks: new Set() });
-  const parts = await valuedRun({ start, rows, odd, coverage, valuations: [], ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
+  const parts = await valuedRun({ start, rows, odd, coverage, ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
   return { ...parts, scope, chart: [], start, since, covered: input.through, rows, odd, later: [], added: [], coverage, journals, snapshot: brokerSnapshot({ journals, unread: [] }), resolvedWrites: new Set(), isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
 }
 
 /** What the USD is worth in EUR at every step after the start. */
-export async function valuedRun({ start, rows, odd, coverage, valuations, valuation: newDay, ratesOf: load }: {
-  start: StartFact; rows: AccountStatementRow[]; odd: AccountStatementRow[]; coverage: Coverage; valuations: ReadonlyArray<{ has_journal: boolean }>; valuation?: string;
+export async function valuedRun({ start, rows, odd, coverage, startIssue, valuation: newDay, ratesOf: load }: {
+  start: StartFact; rows: AccountStatementRow[]; odd: AccountStatementRow[]; coverage: Coverage; startIssue?: string; valuation?: string;
   ratesOf(days: string[]): Promise<FrozenFxOutcomes>;
 }): Promise<Pick<Run, "rates" | "replay">> {
   const since = start.as_of, pool = statementPool([...rows, ...odd.map((row, index) => ({ ...row, row_index: rows.length + index }))]), after = pool.events.filter(event => event.ts === null || statementDayOf(event.ts) > since || coverage.movements.has(event.ref));
@@ -163,12 +166,11 @@ export async function valuedRun({ start, rows, odd, coverage, valuations, valuat
     steps.push({ ...base, cash: 0, ...(cents === null ? {} : { value: { cents } }) });
   }
   for (const row of valued) steps.push(valuationStep(row.date));
-  if (valuations.some(fact => !fact.has_journal)) coverage.checkBalances(replayUsd({ start, coverage, steps, planned: new Set() }).at);
 
   return {
     rates,
     replay: (planned, held = new Map(), valuation) => replayUsd({
-      start, coverage, planned: valuation === undefined ? planned : new Set([...planned, VALUATION + valuation]),
+      start, coverage, startIssue, planned: valuation === undefined ? planned : new Set([...planned, VALUATION + valuation]),
       steps: [...steps, ...(valuation === undefined || steps.some(step => step.key === VALUATION + valuation) ? [] : [valuationStep(valuation)])].map(step => held.has(step.key) ? { ...step, held: held.get(step.key)! } : step),
     }),
   };

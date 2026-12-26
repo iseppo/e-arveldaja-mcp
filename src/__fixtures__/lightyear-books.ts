@@ -306,7 +306,7 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (moved(8320) + moved(8400) !== -model.income) found.push("2 income");
   if (moved(8610) !== model.tax) found.push("2 withheld tax");
   // Each synthetic order is for one share. Work out its cost independently, including each residual cent.
-  const positions = LOTS.map(row => ({ ...row })), amounts = new Map<string, number>();
+  const positions = LOTS.map(row => ({ ...row })), amounts = new Map<string, number>(), results = new Map<string, { expense: number; gain: number }>();
   let gains = 0, losses = 0;
   for (const row of booked.slice().sort((a, b) => a.at.localeCompare(b.at))) {
     if (!["sell", "buy", "eurbuy"].includes(row.kind)) continue;
@@ -322,8 +322,10 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
       gains += Math.max(0, gain);
       losses += Math.max(0, -gain);
       amounts.set(keyOf(row), -cost);
+      results.set(keyOf(row), { expense: fee + Math.max(0, -gain), gain: Math.max(0, gain) });
     } else {
       amounts.set(keyOf(row), amount - fee);
+      results.set(keyOf(row), { expense: fee, gain: 0 });
       if (books.method === "weighted_average" && first) {
         first.quantity = String(Number(first.quantity) + 1);
         first.carrying_cents += amount - fee;
@@ -332,8 +334,10 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   }
   if (lots) {
     for (const journal of journals(books)) {
-      const expected = amounts.get(baseNumber(String(journal.document_number)).slice(3));
-      if (expected !== undefined && signed(journal.postings?.filter(posting => posting.accounts_id === 1550)) !== expected) found.push("2 investment by security");
+      const key = baseNumber(String(journal.document_number)).slice(3), expected = amounts.get(key), result = results.get(key);
+      const amount = (id: number) => signed(journal.postings?.filter(posting => posting.accounts_id === id));
+      if (expected !== undefined && amount(1550) !== expected) found.push("2 investment by security");
+      if (result && (amount(8335) !== result.expense || amount(8330) !== -result.gain)) found.push("2 fees or realised gains by movement");
     }
     const detail = (items: SavedLot[]) => JSON.stringify(items.map(({ isin, acquired_on, quantity, carrying_cents }) => [isin, acquired_on, Number(quantity), carrying_cents]).sort());
     if (!books.refused && detail(positions) !== detail(books.lots as SavedLot[])) found.push("2 lot detail");

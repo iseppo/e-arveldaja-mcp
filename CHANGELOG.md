@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**Lightyear checks confirmed balances and holdings against the books.** If someone edits, moves or deletes an entry, the tools ask for a new confirmation when it affects the start or the cost of a sale. A late settlement or a corrected order can also reopen a valuation. The tools check it before using those dollars in a later month.
+
+The tools keep separate costs for purchases booked in separate entries, even when they share a fee. They use the selected investment dimension. When a monthly entry spends the last dollar, any euro difference stays separate until valuation. If you confirm a new start, you can give that part of the total as `residual_eur`.
+
 **Lightyear checks a whole journal before using its amounts.** A shorter booking period no longer shifts costs between purchases. A missing or disputed movement can hold a later sale or USD payment. Check the named entries and reconcile the holdings before continuing. If FIFO purchases in the same second have different costs and the order matters, confirm the lots in acquisition order.
 
 An older export cannot replace amounts from days it does not prove. Corrections can require a fresh confirmation of the starting balance, lots or a valuation that needed no journal. A valuation without a live journal can be withdrawn after approval. The tools also recognise monthly entries with no broker line and keep journal titles within the 100-character limit.

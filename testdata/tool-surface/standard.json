@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 217997,
+    "toolsListBytes": 218435,
     "descriptionsBytes": 31164,
-    "inputSchemasBytes": 154767,
+    "inputSchemasBytes": 155205,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 13487
+      "bytes": 13562
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 13107,
@@ -5901,7 +5901,7 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Confirm again after a correction. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
+            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Confirm lots again if orders or their investment postings change. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
             "properties": {
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -6278,7 +6278,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. A change to the entry or movements can require a new answer.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check corrected and vanished rows together. Changes to the entry or movements can require a new answer.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6509,7 +6509,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. A change to the entry or movements can require a new answer.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check corrected and vanished rows together. Changes to the entry or movements can require a new answer.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6727,7 +6727,7 @@
             "type": "object"
           },
           "mode": {
-            "description": "opening confirms the start. revalue (default) values the USD, including a zero balance with EUR left. drop withdraws a valuation without a live journal. Use no file for drop.",
+            "description": "opening confirms the start. Repeat it on the same day if older broker postings changed. revalue (default) values the USD, including a zero balance with EUR left. drop withdraws a valuation without a live journal. Use no file for drop.",
             "enum": [
               "opening",
               "revalue",
@@ -6751,7 +6751,7 @@
             "type": "integer"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. A change to the entry or movements can require a new answer.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check corrected and vanished rows together. Changes to the entry or movements can require a new answer.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6785,6 +6785,10 @@
           "plan_handle": {
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
             "type": "string"
+          },
+          "residual_eur": {
+            "description": "Opening only. Part of carrying_eur left when USD last reached zero, still awaiting valuation. Give the signed EUR amount so it stays separate from the cost of new USD.",
+            "type": "number"
           },
           "statement_exported_on": {
             "description": "CSV only: the day the owner exported the file (YYYY-MM-DD, never guessed). Without it the last 7 days of the file wait. An export that goes on to today needs no such answer.",

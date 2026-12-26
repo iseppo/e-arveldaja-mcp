@@ -130,7 +130,7 @@ function readPages(data: ActivityInput, from: string | undefined) {
     return page;
   });
 }
-function readActivity(input: unknown) {
+function readActivity(input: unknown, whole = false) {
   const data = fullActivitySchema.parse(input);
   const todayUtc = utcToday();
   requireEvidence(isStrictDate(data.booked_through));
@@ -200,7 +200,7 @@ function readActivity(input: unknown) {
       if (execution) requireEvidence(day <= effective && effective <= booked);
       const date = effective.split("-").reverse().join("/") + " " + filled.slice(11,19);
       // What is dated outside the period belongs to a period of its own (wholeReading shows it). A window also takes the EUR movements that settled in it.
-      if (effective > to || (effective < from && (data.month !== undefined || booked < from || i.type === "CONVERSION" || i.amount?.currency !== "EUR"))) {
+      if (effective > to || booked < from || (!whole && effective < from && (data.month !== undefined || i.type === "CONVERSION" || i.amount?.currency !== "EUR"))) {
         if (booked >= from) later++;
         continue;
       }
@@ -223,7 +223,7 @@ function readActivity(input: unknown) {
         fields: Partial<AccountStatementRow> = {}) => {
         // One name per item, until its key replaces it below.
         const reference = `${prefix}-${digest(id).slice(0, 32)}-${alike}`;
-        rows.push({ row_index: rows.length, date, type, reference, ticker: security?.symbol ?? "", isin: security?.isin ?? "",
+        rows.push({ row_index: rows.length, date, type, reference, ...(whole && booked > effective ? { booked_on: booked } : {}), ticker: security?.symbol ?? "", isin: security?.isin ?? "",
         quantity: 0, price_per_share: 0, gross_amount: gross/100, net_amount: net/100, ccy,
         fee: fee/100, tax_amount: 0, fx_rate: 0, ...fields });
       };
@@ -263,7 +263,7 @@ function readActivity(input: unknown) {
       } else {
         const d = z.object({amount:money,fee:money.optional()}).parse(i.details);
         const deposit = i.type === "DEPOSIT";
-        requireEvidence((deposit || i.type === "WITHDRAWAL") && ccy === "EUR" && (deposit ? amount > 0 : amount < 0) &&
+        requireEvidence((deposit || i.type === "WITHDRAWAL") && (ccy === "EUR" || ccy === "USD") && (deposit ? amount > 0 : amount < 0) &&
           cents(d.amount,ccy) === Math.abs(amount) && (!d.fee || cents(d.fee,ccy) === 0));
         add(deposit?"DT":"WL",deposit?"Deposit":"Withdrawal",amount,amount,0);
       }
@@ -431,7 +431,8 @@ export function wholeReading(activity: LightyearActivity, input: ActivityInput, 
   const first = from > activity.readFrom ? from : activity.readFrom, last = addUtcDays(input.booked_through, -1);
   if (first > last) return [];
   try {
-    return renumbered(readActivity({ ...input, month: undefined, from: first, through: last }).rows.filter(row => parseLightyearDate(row.date) >= first));
+    // listActivity selects by booking date. A settlement may reach back before read_from.
+    return readActivity({ ...input, month: undefined, from: first, through: last }, true).rows;
   } catch (error) {
     throw error instanceof ActivityCheckError ? new CostBasisError(error.message) : error;
   }

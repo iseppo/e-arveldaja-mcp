@@ -1,6 +1,7 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { allocate, correct, type Failed } from "./allocation.js";
-import type { Coverage } from "./coverage.js";
+import { balanceDigest, changed } from "./account-facts.js";
+import type { Coverage, State } from "./coverage.js";
 import { fxReason, type FxReviewCode, type FxReviewReason } from "./fx.js";
 import { compareOrder, type PoolOrder } from "./pool-order.js";
 import { relieveCents, usdCentsToEurCents } from "./usd-pool.js";
@@ -35,6 +36,7 @@ export type Valued =
   | { ok: false; reason: FxReviewReason; /** The held movement that this one waits for. */ first?: string };
 export interface Replay {
   failed: Failed;
+  state(key: string): State;
   /** Only for movements that no journal books yet. */
   of(key: string): Valued | undefined;
   /** What is held at the end of a day, and the first movement up to then that is not settled. */
@@ -51,16 +53,19 @@ export function residualNotes(balance: HeldUsd, day?: string): string[] {
 export function replayUsd(input: {
   start: HeldUsd;
   steps: readonly UsdStep[];
-  coverage: Pick<Coverage, "of" | "groups" | "movements">;
+  coverage: Pick<Coverage, "of" | "groups" | "movements"> & Partial<Pick<Coverage, "checkpoints">>;
+  startIssue?: string;
   /** Movements that this run books. */
   planned: ReadonlySet<string>;
 }): Replay {
   const { coverage, planned, start } = input, from: HeldUsd = { usd_cents: start.usd_cents, eur_cents: start.eur_cents, ...(start.residual_cents ? { residual_cents: start.residual_cents } : {}) };
   const steps = [...input.steps].sort((a, b) => compareOrder(a.order, b.order)), byKey = new Map(steps.map(step => [step.key, step]));
+  const initial = input.startIssue ? { key: "start", reason: { ...fxReason("usd_pool_prerequisite_unbooked"), message: input.startIssue } } : undefined;
   const { result, failed } = allocate(coverage, steps.map(row => ({ row, key: row.key, cash: row.cash })), "broker", undefined, (amount, groupOf) => {
     const state: HeldUsd = { ...from }, results = new Map<string, Valued>(), days: Array<{ step: UsdStep; after: HeldUsd; open?: { key: string; reason: FxReviewReason } }> = [];
     const others: Array<{ id: number; ledger: number; now: number }> = [];
-    let open: { key: string; reason: FxReviewReason } | undefined, emptyDay: string | undefined;
+    const reopened = new Map<string, string>();
+    let open: { key: string; reason: FxReviewReason } | undefined = initial, emptyDay: string | undefined;
     const worth = ({ usd, value }: UsdStep): number | FxReviewCode => {
       if (value === undefined) return "usd_pool_unsupported_event";
       if (value === "average") { const relief = relieveCents(state, -usd); return relief.ok ? -relief.value : relief.code; }
@@ -70,7 +75,13 @@ export function replayUsd(input: {
       return cents === null ? "usd_pool_validation_unavailable" : cents - state.eur_cents;
     };
     for (const step of steps) {
-      const booked = coverage.of(step.key), group = groupOf.get(step.key), own = worth(step), hold = (reason: FxReviewReason) => { open ??= { key: step.key, reason }; };
+      let booked = coverage.of(step.key);
+      const group = groupOf.get(step.key), own = worth(step), hold = (reason: FxReviewReason) => { open ??= { key: step.key, reason }; };
+      const checkpoint = coverage.checkpoints?.get(step.key);
+      if (!open && checkpoint && booked.state === "booked" && !booked.ids.length && (own !== 0 || changed(checkpoint, balanceDigest(state)))) {
+        reopened.set(step.key, `The balance approved for ${step.date} changed. Revalue that day or withdraw the approval with mode "drop".`);
+        booked = { state: "open" };
+      }
       const apply = (eur: number) => {
         if (state.usd_cents === 0 && state.eur_cents) state.residual_cents = state.eur_cents;
         state.usd_cents += step.usd;
@@ -84,7 +95,7 @@ export function replayUsd(input: {
         // A valuation approved without a journal always contributed zero to the ledger.
         const eur = !booked.ids.length && step.usd === 0 ? 0
           : !group ? `Entry ${booked.ids.join(" and ")} has no verifiable EUR amount. ${correct}`
-          : amount(step, typeof own === "number" && !(open && (step.value === "average" || step.usd === 0)) ? own : undefined);
+          : amount(step, typeof own === "number" && !(open && (step.value === "average" || step.usd === 0)) ? own : undefined, step.value === "average", state.usd_cents + step.usd === 0);
         if (typeof eur === "string") hold({ ...fxReason("usd_pool_prerequisite_unbooked"), message: eur });
         else {
           if (group?.by === "tool" && typeof own === "number" && open === undefined && own !== eur) others.push({ id: group.ids[0]!, ledger: eur, now: own });
@@ -94,10 +105,11 @@ export function replayUsd(input: {
         // An exchange without a fee or a difference needs no journal, whoever asks.
         const needsNone = booked.state === "open" && step.held === undefined && step.cash !== undefined && typeof own === "number" && step.usd !== 0 && step.cash !== 0 && !step.fee && own + step.cash === 0;
         const isNew = needsNone || planned.has(step.key), ownReason = booked.state === "disputed" ? { ...fxReason("usd_pool_prerequisite_unbooked"), message: booked.message }
+          : !isNew && reopened.has(step.key) ? { ...fxReason("usd_pool_prerequisite_unbooked"), message: reopened.get(step.key)! }
           : step.held ?? (step.value === undefined ? fxReason("usd_pool_unsupported_event") : isNew ? undefined : fxReason("usd_pool_prerequisite_unbooked"));
         // What comes in has a value of its own, whatever is missing before it.
         if (ownReason === undefined && open !== undefined && (step.value === "average" || step.usd === 0)) results.set(step.key, { ok: false, first: open.key,
-          reason: fxReason("usd_pool_prerequisite_failed", `The first held row is ${wrap("LY:" + open.key)} of ${byKey.get(open.key)!.date || "unknown time"}: ${open.reason.message}`) });
+          reason: fxReason("usd_pool_prerequisite_failed", `The first held row is ${wrap("LY:" + open.key)} of ${byKey.get(open.key)?.date || "unknown time"}: ${open.reason.message}`) });
         else if (ownReason !== undefined || typeof own !== "number") { const reason = ownReason ?? fxReason(own as FxReviewCode); hold(reason); results.set(step.key, { ok: false, reason }); }
         else {
           results.set(step.key, { ok: true, eur: own, before: { ...state } });
@@ -106,15 +118,16 @@ export function replayUsd(input: {
       }
       days.push({ step, after: { ...state }, ...(open ? { open } : {}) });
     }
-    return { results, days, others, emptyDay };
+    return { results, days, others, emptyDay, reopened };
   });
-  const { others } = result, notes = [...failed.values()];
+  const { others } = result, notes = [...failed.values(), ...result.reopened.values(), ...(initial ? [initial.reason.message] : [])];
   if (others.length) notes.push(`${others.length} entr${others.length === 1 ? "y" : "ies"} of these tools hold another EUR value for the USD than all movements and rates give now, because something came later: ${others.slice(0, 5).map(({ id, ledger, now }) => `entry ${id} ${euros(ledger)} EUR, now ${euros(now)} EUR`).join("; ")}${others.length > 5 ? `; and ${others.length - 5} more` : ""}. ` +
     "Posted amounts stay as they are.");
   notes.push(...residualNotes(result.days.at(-1)?.after ?? from, result.emptyDay));
   return {
+    state: key => result.reopened.has(key) ? { state: "open" } : coverage.of(key),
     failed, of: key => result.results.get(key),
-    at: day => { const last = result.days.filter(({ step }) => step.date <= day).at(-1); return { ...(last?.after ?? from), ...(last?.open ? { open: last.open } : {}) }; },
+    at: day => { const last = result.days.filter(({ step }) => step.date <= day).at(-1); return { ...(last?.after ?? from), ...(last?.open || initial ? { open: last?.open ?? initial } : {}) }; },
     notes,
   };
 }

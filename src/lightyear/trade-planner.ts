@@ -5,6 +5,7 @@ import type { State } from "./coverage.js";
 import { parseLightyearDate, type CapitalGainsRow } from "./csv.js";
 import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "./fx.js";
 import { replayPositions, type Opening, type Positions } from "./positions.js";
+import type { Replay } from "./replay.js";
 import type { Run } from "./run.js";
 import { classifyTradeIntrinsicReadiness, extractTrades, fxReviewWarning, type InvestmentTrade } from "./trade-extraction.js";
 import { computeTradesProjection, IDENTITY_PROCEEDS_RELATIVE_BOUND, matchSellsToCapitalGains, withinProceedsTolerance, type TradeResultRow, type TradesProjection } from "./trade-projection.js";
@@ -49,7 +50,7 @@ export function investmentDebit(trade: InvestmentTrade, rates: Run["rates"], isM
 }
 
 /** What each open movement is worth, which of them can be booked now, and their journals. */
-export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProjection {
+export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProjection & { replay: Replay } {
   const { run, period, opening, reporting_method, gainsRows, skipSet, accounts } = input;
   if (opening && (!reporting_method || gainsRows !== null)) throw new CostBasisError("Select the reporting method and supply reconciled opening lots without a broker gains file.");
   const { of } = run.coverage, warnings: string[] = [], isMicro = reporting_method === "efs_micro_abridged_cost";
@@ -105,7 +106,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const rowOf = new Map(rows.map(row => [row.reference, row]));
   const debitOf = (trade: InvestmentTrade) => investmentDebit(trade, run.rates, isMicro);
   const orders = all.filter(trade => !isOdd(trade)).map(trade => ({ trade, row: rows[trade.row_index]! }));
-  let replay = run.replay(new Set()), positions: Positions | undefined;
+  let replay: Replay, positions: Positions | undefined;
   for (;;) {
     const planned = new Set([...open, ...openConversions].filter(row => {
       if (held.has(row.reference)) return false;
@@ -116,7 +117,8 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     replay = run.replay(planned, held);
     for (const reference of planned) { const valued = replay.of(reference); if (valued?.ok === false) held.set(reference, valued.reason); }
     {
-      positions = replayPositions({ opening, since: run.since, orders, debitOf, coverage: run.coverage, failed: replay.failed, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])), investment_account: accounts.investment_account, through: period.to });
+      positions = replayPositions({ opening, since: run.since, orders, debitOf, coverage: run.coverage, failed: replay.failed, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])),
+        investment_account: accounts.investment_account, investment_dimension_id: accounts.investment_dimension_id, counterparts: [accounts.broker_account, accounts.feeAccount, accounts.fxAccount], through: period.to });
       for (const reference of planned) { const cost = positions.of(reference); if (cost?.ok === false && !held.has(reference)) held.set(reference, { ...fxReason("cost_basis_unresolved"), message: cost.message }); }
     }
     if (held.size === before) break;
@@ -160,5 +162,5 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const saleCosts = projection.commands.flatMap((command): SaleCostFact[] => command.tradeType === "Sell" && !command.at_par && !command.cost_basis && command.resultRow.cost_basis !== undefined
     ? [{ ...run.scope, kind: "sale_cost", key: command.reference, day: command.date, method: input.gains_method ?? "fifo", cost_cents: Math.round(command.resultRow.cost_basis * 100) }] : []);
   projection.facts = [...saleCosts satisfies AccountFact[], ...(opening ? [{ ...run.scope, kind: "lots" as const, ...opening }] : [])];
-  return projection;
+  return { ...projection, replay };
 }
