@@ -1,13 +1,12 @@
+import { refOf, bookedIncome } from "../__fixtures__/lightyear-pool-view.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv, parseLightyearRowsForTest } from "../__fixtures__/lightyear-rows.js";
 import {
   POOL_STATEMENT_PATH,
-  poolDistribution,
-  sourceDigestOf,
-  poolJournal,
   poolOpening,
+  poolJournal,
   setupPoolTool,
 } from "../__fixtures__/lightyear-pool-harness.js";
 import { statementPool } from "../lightyear/statement-events.js";
@@ -24,7 +23,9 @@ vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 const mockedReadFileCapped = vi.mocked(readFileCapped);
 const mockedResolveFileInput = vi.mocked(resolveFileInput);
 
+let statementRows: string[][];
 function load(rows: string[][]): void {
+  statementRows = rows;
   mockedReadFileCapped.mockResolvedValue(Buffer.from(lightyearStatementCsv(rows), "utf8"));
 }
 
@@ -42,7 +43,7 @@ function tradesTool(options: Parameters<typeof setupPoolTool>[2] = {}) {
 }
 
 function reviewCode(payload: LightyearTradesPayload, reference: string): string | undefined {
-  const text = (payload.warnings ?? []).find(warning => warning.includes(reference));
+  const text = (payload.warnings ?? []).find(warning => warning.includes(refOf(statementRows, reference)));
   return text ? /FX review \[([a-z_]+)\]/.exec(text)?.[1] : undefined;
 }
 
@@ -120,18 +121,20 @@ describe("USD pool roles: every USD row has one, from its own type", () => {
       load(rows);
       const env = tradesTool({ pool: [poolOpening(10000, 9000, "1.1111111111")] });
       const dry = await env.run({ dry_run: true });
-      expect(reviewCode(dry.payload, "OR-TESTUNBY")).toBe("usd_pool_row_unplaceable");
+      expect(reviewCode(dry.payload, "OR-TESTUNBY")).toBe("usd_pool_prerequisite_failed");
+      expect(dry.payload.results[0]!.skip_reason).toContain("unknown time");
+      expect(dry.payload.results[0]!.skip_reason).toMatch(date ? /WL-TESTUNPL[^]*does not give a unique movement key[^]*Check its time/ : /WL-TESTUNPL[^]*no valid date and time/);
       expect(dry.payload.created).toBe(0);
     }
   });
 
   it("what arrives in a second comes before what leaves in it", async () => {
     const dividend = ["19/10/2026 14:43:49", "DD-TESTMIX", "AMD", "US0079031078", "Dividend", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"];
-    const pool = [poolOpening(10000, 9000, "1.1111111111"), poolDistribution("DD-TESTMIX", "2026-10-19T14:43:49Z", 10000, 8000, 601, 8330, sourceDigestOf([dividend], "DD-TESTMIX"))];
+    const pool = [poolOpening(10000, 9000, "1.1111111111")];
     // 200 USD at EUR 170 in the second of the purchase, whether it comes with the dividend or one second later.
     for (const second of ["49", "50"]) {
       load([dividend, buy(`19/10/2026 14:43:${second}`, "OR-TESTMXBY1", "50.00"), buy("20/10/2026 10:00:10", "OR-TESTMXBY2", "10.00")]);
-      const dry = await tradesTool({ pool, journals: [poolJournal(601, "DD-TESTMIX", 8000, 8330)] }).run({ dry_run: true });
+      const dry = await tradesTool({ pool, journals: [bookedIncome([dividend], 601, "DD-TESTMIX", 8000, 8330)] }).run({ dry_run: true });
       expect(dry.payload.results.map(row => row.pool?.relief_eur)).toEqual([42.5, 8.5]);
     }
   });
@@ -140,7 +143,8 @@ describe("USD pool roles: every USD row has one, from its own type", () => {
     for (const [price, fee] of [["1.0001", "0"], ["1", "0.01"]] as const) {
       load([fundSell("19/10/2026 14:43:15", "OR-TESTPRSW", "100.00", price, fee), buy("19/10/2026 14:43:49", "OR-TESTPRBY", fee === "0" ? "100.00" : "99.99")]);
       const dry = await tradesTool({ pool: [poolOpening(10000, 9000, "1.1111111111")] }).run({ dry_run: true });
-      expect(reviewCode(dry.payload, "OR-TESTPRBY")).toBe("usd_pool_fund_price_not_stable");
+      expect(reviewCode(dry.payload, "OR-TESTPRBY")).toBe("usd_pool_prerequisite_failed");
+      expect(dry.payload.results[0]!.skip_reason).toContain("not priced at exactly 1.00");
     }
   });
 
@@ -153,14 +157,15 @@ describe("USD pool roles: every USD row has one, from its own type", () => {
     // Opening 100 USD / €90; the conversion (booked by the same plan, Q4) relieves 50 USD / €45, so the 20 USD buy
     // relieves 20 × 45 / 50 = €18.00 (not 20 × 90 / 100 from the stale balance — the same here — nor a guess).
     const dry = await tradesTool({ pool: [poolOpening(10000, 9000, "1.1111111111")] }).run({ dry_run: true });
-    expect(dry.payload.results.find(row => String(row.reference).includes("CN-TESTD2V"))).toMatchObject({ status: "would_create", pool: { kind: "conversion_out", relief_eur: 45 } });
-    expect(dry.payload.results.find(row => String(row.reference).includes("OR-TESTD2VBY"))).toMatchObject({ status: "would_create", pool: { relief_eur: 18 } });
+    expect(dry.payload.results.find(row => String(row.reference).includes(refOf(statementRows, "CN-TESTD2V")))).toMatchObject({ status: "would_create", pool: { kind: "conversion_out", relief_eur: 45 } });
+    expect(dry.payload.results.find(row => String(row.reference).includes(refOf(statementRows, "OR-TESTD2VBY")))).toMatchObject({ status: "would_create", pool: { relief_eur: 18 } });
     // Booked by hand, the pool does not hold it, so nothing after it can be valued.
     const outside = await tradesTool({
       pool: [poolOpening(10000, 9000, "1.1111111111")],
-      journals: [{ id: 801, document_number: "LY:CN-TESTD2V", effective_date: "2026-10-12", registered: true, is_deleted: false, postings: [] }],
+      journals: [{ id: 801, document_number: "LY:CN-TESTD2V", effective_date: "2026-10-12", registered: true, is_deleted: false, postings: poolJournal(801, "CN-TESTD2V", 250).postings! }],
     }).run({ dry_run: true });
-    expect(reviewCode(outside.payload, "OR-TESTD2VBY")).toBe("usd_pool_prerequisite_failed");
+    expect(outside.payload.results.find(row => String(row.reference).includes(refOf(statementRows, "OR-TESTD2VBY")))).toMatchObject({ status: "skipped" });
+    expect(outside.payload.needs_decision).toMatchObject([{ journal_id: 801 }]);
   });
 
   it("the summaries value USD trades at the ECB rate of their day, as the bookings do", async () => {

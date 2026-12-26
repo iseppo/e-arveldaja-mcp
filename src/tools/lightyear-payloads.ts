@@ -90,7 +90,8 @@ const snapshotOf = (journal: Journal, reference: string): LightyearPendingDuplic
   })),
 });
 /** The drafts that book these rows already. */
-export const pendingDrafts = ({ groups }: Pick<Coverage, "groups">, keys: ReadonlySet<string>): LightyearPendingDuplicateJournal[] => groups.flatMap(group => {
+export const pendingDrafts = ({ groups, questions }: Pick<Coverage, "groups" | "questions">, keys: ReadonlySet<string>): LightyearPendingDuplicateJournal[] => groups.flatMap(group => {
+  if (questions.some(question => question.rows.some(row => row.entries?.some(id => group.ids.includes(id))))) return [];
   const key = group.keys.find(member => keys.has(member));
   return key === undefined ? [] : group.journals.filter(journal => journal.registered !== true).map(journal => snapshotOf(journal, key));
 });

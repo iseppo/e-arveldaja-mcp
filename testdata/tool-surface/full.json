@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 262586,
-    "descriptionsBytes": 37116,
-    "inputSchemasBytes": 188720,
+    "toolsListBytes": 262283,
+    "descriptionsBytes": 36993,
+    "inputSchemasBytes": 188545,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 15058
+      "bytes": 13426
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 13107,
@@ -6203,7 +6203,7 @@
               },
               "reconciled": {
                 "const": true,
-                "description": "For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings.",
+                "description": "For drafts only. Owner checked account mapping, complete executions, cash, positions and prior bookings.",
                 "type": "boolean"
               },
               "short_pages": {
@@ -6319,7 +6319,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Book Lightyear stock Buy/Sell trades. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or moving weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_register reviews individual drafts. monthly_mixed groups one closed month of trades and conversions. monthly_eur_buys covers direct EUR listed equity purchases only. USD is kept as one pool at its average EUR cost: each conversion, purchase and sale moves it on its own, trades at the ECB rate. Needs the start line that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost: each conversion, purchase and sale moves it on its own, trades at the ECB rate. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6383,13 +6383,8 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Reconciled opening holdings (lots, or opening_from_history with MCP) and FIFO or moving weighted average. Requires explicit reporting_method and complete statement or eligible MCP activity. No gains file or custom filters.",
+            "description": "Once: the reconciled opening holdings (lots, or opening_from_history with MCP) and FIFO or weighted average. They are saved and carried on. Requires explicit reporting_method. No gains file or custom filters.",
             "properties": {
-              "adjustment_id": {
-                "description": "Only for a documented change to the prior closing positions (e.g. split or valuation). Use a separate, unique adjustment record and a fresh reconciliation ID.",
-                "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
-                "type": "string"
-              },
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                 "type": "string"
@@ -6453,7 +6448,7 @@
               },
               "method_change": {
                 "additionalProperties": false,
-                "description": "Owner-confirmed change of method, once, with the first trades of a financial year. as_of = last day of the previous financial year. If closing lots were recorded before, also a fresh reconciliation_id and an adjustment_id.",
+                "description": "Owner-confirmed change of method, once, with the first trades of a financial year. as_of = last day of the previous financial year.",
                 "properties": {
                   "comparatives_considered": {
                     "const": true,
@@ -6592,7 +6587,7 @@
             "type": "string"
           },
           "fx_account": {
-            "description": "Realised FX gain/loss account for USD paid out of the USD pool (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500).",
+            "description": "Realised FX gain/loss account for USD paid out (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500).",
             "type": "number"
           },
           "gain_loss_account": {
@@ -6608,7 +6603,7 @@
             "type": "number"
           },
           "lightyear_account": {
-            "description": "Lightyear account id (e.g. EXAMPLE) required for monthly_eur_buys even when present in the file name. Also used for the USD pool when the statement's file name does not carry it.",
+            "description": "Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           },
@@ -6618,7 +6613,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window, without monthly_mixed. Monthly: a monthly_mixed draft with explicit cost_basis and verified account mapping. Pass the same activity on both calls. No CSV or gains file.",
+            "description": "Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window, without monthly_mixed. Monthly: with monthly_mixed. Pass the same activity on both calls. No CSV or gains file.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -6699,7 +6694,7 @@
               },
               "reconciled": {
                 "const": true,
-                "description": "For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings.",
+                "description": "For drafts only. Owner checked account mapping, complete executions, cash, positions and prior bookings.",
                 "type": "boolean"
               },
               "short_pages": {
@@ -6720,65 +6715,9 @@
             },
             "type": "object"
           },
-          "monthly_eur_buys": {
-            "additionalProperties": false,
-            "description": "Opt in to one month-end draft. Require explicit lightyear_account and a complete original export for one closed month containing only direct EUR purchases of listed equities. Confirm the applicable EFS method with the owner. Micro abridged cost capitalizes fees. Fair value expenses fees. No filters, sales, FX or annual aggregation.",
-            "properties": {
-              "complete_statement_confirmed": {
-                "const": true,
-                "type": "boolean"
-              },
-              "listed_equities_confirmed": {
-                "const": true,
-                "type": "boolean"
-              },
-              "month": {
-                "pattern": "^\\d{4}-\\d{2}$",
-                "type": "string"
-              },
-              "reporting_method": {
-                "enum": [
-                  "efs_micro_abridged_cost",
-                  "efs_fair_value"
-                ],
-                "type": "string"
-              },
-              "transition": {
-                "additionalProperties": false,
-                "description": "First switch from individual trades only. Supply the previous month-end, reconciliation record ID and explicit sign-off on cash, positions, carrying values and fees. Never use to change accounting policy.",
-                "properties": {
-                  "balances_and_fees_reconciled": {
-                    "const": true,
-                    "type": "boolean"
-                  },
-                  "reconciliation_id": {
-                    "pattern": "^[A-Z0-9][A-Z0-9._-]{0,47}$",
-                    "type": "string"
-                  },
-                  "through": {
-                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "through",
-                  "reconciliation_id",
-                  "balances_and_fees_reconciled"
-                ],
-                "type": "object"
-              }
-            },
-            "required": [
-              "month",
-              "reporting_method",
-              "complete_statement_confirmed",
-              "listed_equities_confirmed"
-            ],
-            "type": "object"
-          },
           "monthly_mixed": {
             "additionalProperties": false,
-            "description": "One month-end draft for trades and related conversions. Requires a complete closed month, lightyear_account and reporting_method. Distributions and transfers remain separate.",
+            "description": "One month-end entry for all trades and conversions of a closed month. Requires reporting_method. Income and transfers remain separate.",
             "properties": {
               "balances_and_fees_reconciled": {
                 "const": true,
@@ -6805,13 +6744,23 @@
             ],
             "type": "object"
           },
-          "monthly_register": {
-            "const": true,
-            "description": "Review original mixed month or year-to-date statements by month, account and dimension. Requires reporting_method. Keeps separate event drafts and the USD pool. Exclusive with monthly_eur_buys.",
-            "type": "boolean"
+          "monthly_page": {
+            "description": "With monthly_mixed: the page of the month's list to show.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "not_booked": {
+            "description": "Only after lightyear_write_unfinished: the document numbers that the owner has looked for in e-arveldaja and not found.",
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
           },
           "own_entries": {
-            "description": "Only when needs_decision asks about entries made by hand: the owner's complete answer for each entry. Saved with the plan and not asked again.",
+            "description": "Only when needs_decision asks about entries on the Lightyear account: for each one its journal_id, its question_id as given there, and the references that the owner says it books (empty when none). Saved with the plan and not asked again.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6826,10 +6775,15 @@
                   "exclusiveMinimum": 0,
                   "maximum": 9007199254740991,
                   "type": "integer"
+                },
+                "question_id": {
+                  "minLength": 1,
+                  "type": "string"
                 }
               },
               "required": [
                 "journal_id",
+                "question_id",
                 "books"
               ],
               "type": "object"
@@ -6842,7 +6796,7 @@
             "type": "string"
           },
           "reporting_method": {
-            "description": "Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees. For monthly_eur_buys use its nested method only.",
+            "description": "Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees.",
             "enum": [
               "efs_micro_abridged_cost",
               "efs_fair_value"
@@ -6851,6 +6805,10 @@
           },
           "skip_tickers": {
             "description": "Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default.",
+            "type": "string"
+          },
+          "statement_exported_on": {
+            "description": "CSV only: the day the owner exported the file (YYYY-MM-DD, never guessed). Without it the last 7 days of the file wait. An export that goes on to today needs no such answer.",
             "type": "string"
           }
         },
@@ -6870,7 +6828,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. USD income is valued at the ECB reference rate of its statement day and logged in the USD pool. The rate (or the failed lookup) is bound into the reviewed plan and execute never refetches. With fx_source=\"ecb\" the same rate values other foreign income that has no conversion on the statement. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. Income in another currency has the EUR value of its own conversion on the statement, if there is one. Otherwise, and always for USD, it has the ECB reference rate of its day. The rates are part of the reviewed plan. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6906,14 +6864,6 @@
             "description": "Account for fund Distribution rows — both Lightyear cash funds (BRICEKSP, ICSUSSDP) alike (default: auto-detect 'Tulu fondiosakute ümberhindlusest', standard 8320).",
             "type": "number"
           },
-          "fx_source": {
-            "description": "Rate source for income in a currency other than EUR and USD: \"statement\" (default) needs its Lightyear conversion; \"ecb\" values income without a conversion at the ECB rate of its statement day, as USD always is (weekend/holiday: last earlier published rate). Today's rate is never final.",
-            "enum": [
-              "statement",
-              "ecb"
-            ],
-            "type": "string"
-          },
           "income_account": {
             "description": "Income account for Dividend rows (dividends from directly-held shares → 8330 'Tulu aktsiatelt ja osadelt'). Fund Distribution rows use fund_distribution_account and Interest rows use interest_account.",
             "type": "number"
@@ -6923,13 +6873,13 @@
             "type": "number"
           },
           "lightyear_account": {
-            "description": "Lightyear account id (e.g. EXAMPLE) for the USD pool when the statement's file name does not carry it.",
+            "description": "Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window). Requires lightyear_account. USD income uses the ECB rate, as with the CSV.",
+            "description": "Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window). Requires lightyear_account.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -7010,7 +6960,7 @@
               },
               "reconciled": {
                 "const": true,
-                "description": "For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings.",
+                "description": "For drafts only. Owner checked account mapping, complete executions, cash, positions and prior bookings.",
                 "type": "boolean"
               },
               "short_pages": {
@@ -7031,8 +6981,17 @@
             },
             "type": "object"
           },
+          "not_booked": {
+            "description": "Only after lightyear_write_unfinished: the document numbers that the owner has looked for in e-arveldaja and not found.",
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
           "own_entries": {
-            "description": "Only when needs_decision asks about entries made by hand: the owner's complete answer for each entry. Saved with the plan and not asked again.",
+            "description": "Only when needs_decision asks about entries on the Lightyear account: for each one its journal_id, its question_id as given there, and the references that the owner says it books (empty when none). Saved with the plan and not asked again.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -7047,10 +7006,15 @@
                   "exclusiveMinimum": 0,
                   "maximum": 9007199254740991,
                   "type": "integer"
+                },
+                "question_id": {
+                  "minLength": 1,
+                  "type": "string"
                 }
               },
               "required": [
                 "journal_id",
+                "question_id",
                 "books"
               ],
               "type": "object"
@@ -7065,6 +7029,10 @@
           "reward_account": {
             "description": "Account for platform rewards/bonuses (default: auto-detect 'Muud finantstulud', standard 8600). Rewards are broker fee/campaign income, not securities income.",
             "type": "number"
+          },
+          "statement_exported_on": {
+            "description": "CSV only: the day the owner exported the file (YYYY-MM-DD, never guessed). Without it the last 7 days of the file wait. An export that goes on to today needs no such answer.",
+            "type": "string"
           },
           "tax_account": {
             "description": "Withheld tax receivable/expense account (for tax_amount from CSV)",
@@ -7087,7 +7055,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Start line and USD valuation of a Lightyear account. mode \"opening\" stores the start line, once per account and again whenever a later start is needed: the end of a day (as_of) with the USD held then (cash + ICSUSSDP) and its EUR value. The booking tools never book a movement up to it. The dry run lists the movements up to that day that no known entry books (not_booked) and compares the books (books_carrying_value, carrying_value_difference); show both to the owner, who confirms. It books no journal. mode \"revalue\" (default) values the USD at the ECB rate of as_of: the replayed USD must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; without a difference only the valuation is recorded. DRY RUN by default; anything unproven is a review, never a plug. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Start and USD valuation of a Lightyear account. mode \"opening\" stores the start, once per account and again whenever a later start is needed: the end of a day (as_of) with the USD held then (cash + ICSUSSDP) and its EUR value. The booking tools never book a movement up to it. The dry run counts the movements up to that day that no known entry books (not_booked_by_year) and compares the books (books_carrying_value, carrying_value_difference); show both to the owner, who confirms. It books no journal. mode \"revalue\" (default) values the USD at the ECB rate of as_of: the USD worked out must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; without a difference only the valuation is recorded. mode \"drop\" takes back a valuation whose journal was deleted. DRY RUN by default; anything unproven is a review, never a plug. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7100,7 +7068,7 @@
             "type": "string"
           },
           "broker_account": {
-            "description": "Broker cash account holding the pool (e.g. 1020 / 1120 Lightyear konto)",
+            "description": "Broker cash account holding the USD (e.g. 1020 / 1120 Lightyear konto)",
             "type": "number"
           },
           "broker_dimension_id": {
@@ -7121,7 +7089,7 @@
             "type": "number"
           },
           "file_path": {
-            "description": "AccountStatement path/base64 input covering the time since the last valuation or start line (from the account's start for mode=opening). Provide exactly one of file_path, file_ref or mcp_activity.",
+            "description": "AccountStatement path/base64 input. For opening best from the account's first day. Provide exactly one of file_path, file_ref or mcp_activity.",
             "type": "string"
           },
           "file_ref": {
@@ -7139,7 +7107,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Instead of the file. revalue: a period from the last valuation or start line through as_of or later. opening: read from 2020-01-01. Requires lightyear_account.",
+            "description": "Instead of the file. revalue: a period through as_of or later. opening: read from 2020-01-01. Requires lightyear_account.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -7220,7 +7188,7 @@
               },
               "reconciled": {
                 "const": true,
-                "description": "For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings.",
+                "description": "For drafts only. Owner checked account mapping, complete executions, cash, positions and prior bookings.",
                 "type": "boolean"
               },
               "short_pages": {
@@ -7242,15 +7210,67 @@
             "type": "object"
           },
           "mode": {
-            "description": "\"opening\" stores the start line; \"revalue\" (default) values the USD at the reporting date.",
+            "description": "\"opening\" stores the start; \"revalue\" (default) values the USD at the reporting date; \"drop\" takes back a valuation of as_of whose journal was deleted (no file).",
             "enum": [
               "opening",
-              "revalue"
+              "revalue",
+              "drop"
             ],
             "type": "string"
           },
+          "not_booked": {
+            "description": "Only after lightyear_write_unfinished: the document numbers that the owner has looked for in e-arveldaja and not found.",
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "not_booked_page": {
+            "description": "opening only: list the not booked movements, 100 on a page.",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "own_entries": {
+            "description": "Only when needs_decision asks about entries on the Lightyear account: for each one its journal_id, its question_id as given there, and the references that the owner says it books (empty when none). Saved with the plan and not asked again.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "books": {
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "journal_id": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "question_id": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "journal_id",
+                "question_id",
+                "books"
+              ],
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
           "plan_handle": {
             "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
+            "type": "string"
+          },
+          "statement_exported_on": {
+            "description": "CSV only: the day the owner exported the file (YYYY-MM-DD, never guessed). Without it the last 7 days of the file wait. An export that goes on to today needs no such answer.",
             "type": "string"
           }
         },
@@ -7261,7 +7281,7 @@
         "type": "object"
       },
       "name": "book_lightyear_fx_revaluation",
-      "title": "Revalue Lightyear USD Pool"
+      "title": "Revalue Lightyear USD"
     },
     {
       "annotations": {
@@ -7459,7 +7479,7 @@
               },
               "reconciled": {
                 "const": true,
-                "description": "For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings.",
+                "description": "For drafts only. Owner checked account mapping, complete executions, cash, positions and prior bookings.",
                 "type": "boolean"
               },
               "short_pages": {
@@ -9622,7 +9642,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Move this company's local MCP data (saved booking and annual-report rules, plus local state: statement balances, receipt digests, CAMT acknowledgements, limited-VAT settings, Lightyear USD pool) to another machine or a new API key. export = write one .json file (new file only, 0600; no credentials). import = dry run (per file new / identical / differs, row-level rule diffs, state record counts) → owner approval → execute:true + plan_handle. Refused for another company (company_mismatch). Existing state is never overwritten unless named in replace_state_stores; a differing rule file is written only when named in apply_rule_files. Nothing is changed in e-arveldaja.",
+      "description": "Move this company's local MCP data (saved booking and annual-report rules, plus local state: statement balances, receipt digests, CAMT acknowledgements, limited-VAT settings, Lightyear start, movements and cost method) to another machine or a new API key. export = write one .json file (new file only, 0600; no credentials). import = dry run (per file new / identical / differs, row-level rule diffs, state record counts) → owner approval → execute:true + plan_handle. Refused for another company (company_mismatch). Existing state is never overwritten unless named in replace_state_stores; a differing rule file is written only when named in apply_rule_files. Nothing is changed in e-arveldaja.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -9671,9 +9691,9 @@
                 "limited-vat.json",
                 "lightyear-usd-pool.json",
                 "lightyear-trade-history.json",
+                "lightyear-movement-list.json",
                 "lightyear-cost-method-periods.json",
-                "lightyear-movements.json",
-                "lightyear-own-entries.json"
+                "lightyear-account.json"
               ],
               "type": "string"
             },

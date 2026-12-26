@@ -7,6 +7,7 @@ import { validateAccounts } from "../account-validation.js";
 import { batch } from "../annotations.js";
 import { storedSourceBindings } from "../file-input-snapshot.js";
 import { readFrozenFxOutcomes, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { HttpError } from "../http-client.js";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson } from "../mcp-json.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
@@ -66,6 +67,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
         const interest_account = resolveAccountByName(chart, /^intressitulu hoiustelt$/i, DEFAULT_INTEREST_INCOME_ACCOUNT, args.interest_account);
         const fund_distribution_account = resolveAccountByName(chart, /^tulu fondiosakute ümberhindlusest$/i, DEFAULT_FUND_DISTRIBUTION_ACCOUNT, args.fund_distribution_account);
         const needsTax = bookable.some(row => (row.tax_eur ?? 0) > 0), needsFee = bookable.some(row => (row.fee_eur ?? 0) > 0);
+        if (!bookable.length) return { reward_account, interest_account, fund_distribution_account, needsTax, errors: [] };
         const errors = validateAccounts(chart, [
           { id: broker_account, label: "Broker account", rejectEquity: true },
           { id: income_account, label: "Income account", rejectEquity: true },
@@ -87,14 +89,20 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
       const build = async (binding?: unknown, frozen?: FrozenFxOutcomes) => {
         const source = await readSource({ runtimeSafetyContext, ...(activity && input ? { activity, input } : {}), file: activity ? {} : fileInputSource(file_path, file_ref), ...(file_path === undefined ? {} : { file_path }), binding, ...(lightyear_account === undefined ? {} : { lightyear_account }), ...(args.statement_exported_on === undefined ? {} : { exported_on: args.statement_exported_on }) });
         if ("error" in source) return source;
-        const run = await runOf({ api, source, scope: await scopeOf(api, source.account, broker_account, broker_dimension_id), answers: args, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
+        let scope;
+        try { scope = await scopeOf(api, source.account, broker_account, broker_dimension_id); }
+        catch (error) {
+          if (!(error instanceof HttpError)) throw error;
+          return { error: planErrorResult("lightyear_history_unavailable", "Cannot read the broker account and its dimensions. Retry before booking.") };
+        }
+        const run = await runOf({ api, source, scope, answers: args, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
         if ("error" in run) return run;
         const income = await incomeOf(run, { from: source.period.from, to: source.period.to }, deps.ecb, frozen);
         // Income of the last days is shown, never booked.
         const recent = new Map(activity?.perTradeHeld.map(row => [row.reference, row.reason]));
         const held = activity ? extractDistributions(activity.rows, new Set()).distributions.filter(row => recent.has(row.reference))
           .map(row => ({ ...row, gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null, fx_review_reason: { ...fxReason("lightyear_mcp_unsupported"), message: recent.get(row.reference)! } })) : [];
-        const distributions = [...income.distributions, ...held], chart = await api.readonly.getAccounts();
+        const distributions = [...income.distributions, ...held], chart = run.chart;
         const { needsTax, errors, ...resolved } = accountsOf(chart, distributions);
         if (errors.length) return { error: toolError({ error: "Account validation failed", details: errors }) };
         if (!tax_account && needsTax) return { error: toolError({ error: "tax_account is required when distributions include withheld tax", hint: "Provide tax_account so tax_amount can be booked separately for Lightyear distributions." }) };
@@ -108,18 +116,21 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
         const wrong = await validateProjectedPostings(api, chart, projection.commands);
         if (wrong.length) return { error: toolError({ error: "Account validation failed", details: wrong }) };
         return {
-          source, run, projection, resolved, fxOutcomes: income.fxOutcomes, fingerprint: distributionsFingerprint(projection, { ...normalizedArgs, ...approvedAnswers(run) }),
+          source, run, projection, resolved, fxOutcomes: income.fxOutcomes, fingerprint: distributionsFingerprint(projection, { ...normalizedArgs, ...approvedAnswers(run, projection.duplicates) }),
           pendingDuplicates: pendingDrafts(run.coverage, new Set(projection.duplicates.map(row => row.reference))),
         };
       };
       const answer = (payload: LightyearDistributionsPayload) => ({ content: [{ type: "text" as const, text: toMcpJson(payload) }] });
       const execute = (plan?: StoredPlan) => executeLocked(api, async () => {
-        const built = plan ? await build(storedSourceBindings(plan.privatePayload)[0], readFrozenFxOutcomes(plan.privatePayload)) : await build();
+        const built = plan ? await build(storedSourceBindings(plan.privatePayload)[0], readFrozenFxOutcomes(plan.privatePayload)) : await build(undefined, {});
         if ("error" in built) return built.error;
         const { source, run, projection, fingerprint, pendingDuplicates } = built;
+        if (projection.distributionsInOrder.some(row => row.fx_review_reason?.code === "fx_rate_unbound" && !projection.booked.has(row.reference))) {
+          return planErrorResult(plan ? "plan_drift" : "plan_handle_required", "fx_rate_unbound: this income needs the rates approved in a reviewed plan. Make a new preview.");
+        }
         const drift = plan ? planDrift(plan, source.snapshot ? [source.snapshot] : [], fingerprint) : undefined;
         if (drift) return drift;
-        if (!plan && projection.commands.length) return planErrorResult("plan_handle_required", "A reviewed execution-plan handle from the Lightyear distributions dry run is required to create journal entries.");
+        if (!plan && (projection.commands.length || run.coverage.answers.length)) return planErrorResult("plan_handle_required", "A reviewed execution-plan handle from the Lightyear distributions dry run is required to create journal entries.");
         const execution = await executeLightyearJournals({
           api, run, commands: projection.commands, commandId: lightyearDistributionCommandId, category: LIGHTYEAR_DISTRIBUTION_CREATE_CATEGORY, tool: "book_lightyear_distributions",
           auditDetails: command => ({ effective_date: command.date, ...command.sourceFields, postings: command.postings.map(posting => ({ ...posting })) }),
@@ -131,12 +142,12 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
         const { plan, error } = consumePlan(runtimeSafetyContext, LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN, plan_handle, normalizedArgs);
         return error ?? execute(plan);
       }
+      if (dry_run === false) return execute();
       const built = await build();
       if ("error" in built) return built.error;
       const { source, run, projection } = built;
       // An answer about an entry made by hand is approved like a booking, with the entry as the owner saw it.
       const nothing = !projection.commands.length && !run.coverage.answers.length;
-      if (dry_run === false) return nothing ? execute() : planErrorResult("plan_handle_required", "A reviewed execution-plan handle from the Lightyear distributions dry run is required to create journal entries.");
       const planHandle = nothing ? undefined : runtimeSafetyContext.planStore.issue(LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN, buildLightyearExecutionPlanInput({
         normalizedArgs,
         sourceIdentities: source.snapshot ? [sourceIdentityRecord(source.snapshot)] : [],

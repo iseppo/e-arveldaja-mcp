@@ -1,8 +1,9 @@
+import { LockBusyError } from "../file-lock.js";
 import { sandboxExternalText } from "../external-text-renderer.js";
 import { isStrictDate } from "../strict-date.js";
 import type { Journal } from "../types/api.js";
 import { factsOf } from "./account-facts.js";
-import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, type CostMethod, type MethodChange } from "./cost-basis.js";
+import { AVERAGE_COST_TITLE, COST_METHOD_NAMES, methodTitle, type CostMethod, type MethodChange } from "./cost-basis.js";
 import { periodAfter, periodAt, storedPeriods, type CostMethodPeriod } from "./cost-method-periods.js";
 import { earlierPoolStore, earlierTrades, type EarlierPoolRecord, type EarlierTrade } from "./earlier-records.js";
 import { memberHash } from "./movement-key.js";
@@ -29,6 +30,8 @@ export interface MethodDecision {
   change?: { method: CostMethod; from: string; confirmed: MethodChange };
   /** During execution the approved periods are already saved. */
   saved?: boolean;
+  /** A confirmed start replaces the former adjustment of earlier positions. */
+  since?: string;
 }
 
 const reportingSuffix = / \[(?:efs_micro_abridged_cost|efs_fair_value)\]$/, undated = "an unknown date"; // sorts after every date
@@ -40,16 +43,21 @@ const showsMethod = (title: string) => title.startsWith("Lightyear Sell: ") && !
  * counts for nothing. A deleted journal is no evidence.
  */
 export function methodEvidence(journals: readonly Journal[]): MethodEvidence[] {
-  const positions = factsOf("lots"), costs = factsOf("sale_cost"), byKey = new Map(costs.map(cost => [cost.key, cost])), byHash = new Map(costs.map(cost => [memberHash(cost.key), cost]));
+  const costs = factsOf("sale_cost");
   return journals.filter(journal => !journal.is_deleted).flatMap((journal): MethodEvidence[] => {
-    const number = baseNumber(String(journal.document_number ?? "")), claim = claimOf(number), title = journal.title ?? "", date = journal.effective_date?.slice(0, 10) || undated, reference = number.replace(/^LY:/i, "");
-    const own = claim?.kind === "movement" ? [byKey.get(claim.key)] : claim?.kind === "month" ? claim.members.map(member => byHash.get(member)) : [], saved = own.flatMap(cost => cost ? [{ reference: cost.key, date: cost.day, sale: true, method: cost.method }] : []);
-    if (saved.length) return saved;
-    if (claim?.kind === "month" || (/^(?:LY:)?OR-/i.test(number) && reportingSuffix.test(title))) {
-      const lots = positions.find(row => date > row.as_of && (journal.postings ?? []).some(posting => posting.is_deleted !== true && posting.accounts_id === row.broker_account && (row.broker_dimension_id === null || posting.accounts_dimensions_id === row.broker_dimension_id)));
-      return lots ? [{ reference, date, sale: title.startsWith("Lightyear Sell: "), method: lots.method }] : [];
+    const number = baseNumber(String(journal.document_number ?? "")), claim = claimOf(number);
+    const title = journal.title ?? "", date = journal.effective_date?.slice(0, 10) || undated, reference = number.replace(/^LY:/i, "");
+    if (!/^(?:LY:\S|OR-)/i.test(number) || title.startsWith("Lightyear Cash-Equivalent Sell: ")) return [];
+    const named = title.includes(AVERAGE_COST_TITLE) ? "weighted_average" : title.includes(methodTitle("fifo")) ? "fifo" : undefined;
+    const saved = costs.filter(cost => (claim?.kind === "movement" ? cost.key === claim.key :
+      claim?.kind === "month" && claim.account === cost.lightyear_account && claim.members.includes(memberHash(cost.key))) &&
+      (!journal.postings?.length || journal.postings.some(posting => !posting.is_deleted && posting.accounts_id === cost.broker_account &&
+        (cost.broker_dimension_id === null || posting.accounts_dimensions_id === cost.broker_dimension_id))));
+    if (saved.length) return saved.map(cost => ({ reference: cost.key, date: cost.day, sale: true, method: named ?? cost.method }));
+    if (claim?.kind === "month" || reportingSuffix.test(title)) {
+      return named ? [{ reference, date, sale: title.startsWith("Lightyear Sell: "), method: named }] : [];
     }
-    return /^(?:LY:\S|OR-)/i.test(number) && showsMethod(title) ? [{ reference, date, sale: true, ...(title.includes(AVERAGE_COST_TITLE) ? { method: "weighted_average" as const } : {}) }] : [];
+    return showsMethod(title) ? [{ reference, date, sale: true, ...(named ? { method: named } : {}) }] : [];
   }).sort((a, b) => a.date.localeCompare(b.date));
 }
 
@@ -130,11 +138,21 @@ const names = (method: CostMethod) => COST_METHOD_NAMES[method];
  * its day. Returns the periods to save before the first journal, or the hold.
  */
 export function planCostMethod(trades: readonly MethodTrade[], shown: readonly MethodEvidence[], decision: MethodDecision = {}): CostMethodPlan | { hold: string } {
-  const method = trades.find(t => t.cost_basis)?.cost_basis?.method ?? trades.find(t => t.gains_method)?.gains_method ?? (trades.length ? "fifo" : undefined);
+  const basis = trades.find(t => t.cost_basis)?.cost_basis;
+  const method = basis?.method ?? trades.find(t => t.gains_method)?.gains_method ?? (trades.length ? "fifo" : undefined);
   const { stated, change, saved } = decision;
   if (!method && !stated && !change) return { periods: [] };
-  const evidence = shown, known = storedPeriods().length > 0;
-  let periods = currentPeriods(evidence, change?.confirmed.from ?? method);
+  const evidence = shown;
+  let periods: CostMethodPeriod[];
+  let known: boolean;
+  try {
+    const stored = storedPeriods();
+    periods = currentPeriods(evidence, change?.confirmed.from ?? method, stored);
+    known = stored.length > 0;
+  } catch (error) {
+    if (error instanceof LockBusyError) throw error;
+    return { hold: "Lightyear cost method periods are unavailable. Restore the company history and repeat the preview." };
+  }
   const before = periods;
   const last = periods.at(-1);
   if (stated && !saved && last?.method !== stated) {
@@ -196,9 +214,9 @@ export function planCostMethod(trades: readonly MethodTrade[], shown: readonly M
   }
   const start = periodAt(periods, trades.at(-1)?.date ?? "")?.from ?? "";
   const recorded = recordedMethod(evidence.filter(e => e.date >= start));
-  if (recorded?.conflict && !stated && !known) {
+  if (recorded?.conflict && !stated && (basis ? recorded.conflict > (decision.since ?? "") : !known)) {
     return { hold: `The books contradict themselves: the trades of ${recorded.date} are recorded with ${recorded.methods.map(names).join(" and ")}, but a sale of ${recorded.conflict} has a FIFO cost and no recorded change of method. ` +
-      "Check that sale with the owner. Correct its cost to the company's method with a documented entry, then repeat. " +
+      "Check that sale with the owner. Correct its cost to the company's method with a documented entry, then confirm a new start with the corrected opening lots. " +
       "If it was booked from a gains report exported with average cost, the owner can say so once with earlier_gains_method." };
   }
   return plan();

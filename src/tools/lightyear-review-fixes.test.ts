@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
-import { setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { poolOpening, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
@@ -30,7 +30,7 @@ const afterDays = <T extends typeof buy | typeof dividend>(item: T, days: number
   return { ...item, time: at, bookedTime: at, details: { ...item.details, ...("fillTime" in item.details ? { fillTime: at } : {}) } };
 };
 function window(item: unknown, account_id: string) {
-  return { account_id, from: "2026-03-01", through: "2026-03-19", booked_through: new Date().toISOString().slice(0, 10), reconciled: true,
+  return { account_id, read_from: "2025-12-18", from: "2026-03-01", through: "2026-03-19", booked_through: new Date().toISOString().slice(0, 10), reconciled: true,
     pages: [{ page: 0, response: { hasMore: false, items: [item].flat(),
       instruments: { asset: { type: "COMMON_STOCK", currency: "EUR", symbol: "AMD", isin: "US0079031078" } } } }] };
 }
@@ -50,7 +50,7 @@ describe("the Lightyear account id says nothing about what is booked", () => {
     ["trades", "book_lightyear_trades", tradeArgs, buy],
     ["income", "book_lightyear_distributions", incomeArgs, dividend],
   ] as const)("%s: the same movement read under another id is a duplicate, a later one is booked", async (_label, toolName, args, item) => {
-    const tool = setupPoolTool<Trades & Income>(toolName, args);
+    const tool = setupPoolTool<Trades & Income>(toolName, args, { pool: [poolOpening(0, 0, "1")] });
     await tool.book({ mcp_activity: window(item, "acct-example") });
     expect(tool.created).toHaveLength(1);
     tool.ledger.get(9001)!.registered = true;
@@ -69,27 +69,27 @@ describe("Lightyear CSV rows the booking tools do not handle", () => {
 
   it("warns about unknown and mis-cased types in both booking tools (L-m1)", async () => {
     vi.mocked(readFileCapped).mockResolvedValue(Buffer.from(lightyearStatementCsv([validBuy, fee, upper])));
-    const trades = await setupPoolTool<Trades>("book_lightyear_trades", csvTradeArgs).run();
+    const trades = await setupPoolTool<Trades>("book_lightyear_trades", csvTradeArgs, { pool: [poolOpening(0, 0, "1")] }).run();
     expect(trades.payload.new_entries).toBe(1);
     const warning = (trades.payload.warnings ?? []).find(w => w.includes("neither book_lightyear_trades nor book_lightyear_distributions"));
     expect(warning).toContain("2 statement row(s)");
     expect(warning).toContain("BUY");
     expect(warning).toContain("Fee");
 
-    const income = await setupPoolTool<Income>("book_lightyear_distributions", csvIncomeArgs).run();
+    const income = await setupPoolTool<Income>("book_lightyear_distributions", csvIncomeArgs, { pool: [poolOpening(0, 0, "1")] }).run();
     expect((income.payload.warnings ?? []).some(w => w.includes("2 statement row(s)"))).toBe(true);
   });
 
   it("does not warn when every type is known", async () => {
     vi.mocked(readFileCapped).mockResolvedValue(Buffer.from(lightyearStatementCsv([validBuy])));
-    const trades = await setupPoolTool<Trades>("book_lightyear_trades", csvTradeArgs).run();
+    const trades = await setupPoolTool<Trades>("book_lightyear_trades", csvTradeArgs, { pool: [poolOpening(0, 0, "1")] }).run();
     expect((trades.payload.warnings ?? []).some(w => w.includes("neither book_lightyear_trades"))).toBe(false);
   });
 
   it("routes a trade with an empty Reference to review instead of a create (L-m2)", async () => {
     const blank = [validBuy[0]!, "", ...validBuy.slice(2)];
     vi.mocked(readFileCapped).mockResolvedValue(Buffer.from(lightyearStatementCsv([blank, blank, validBuy])));
-    const tool = setupPoolTool<Trades>("book_lightyear_trades", csvTradeArgs);
+    const tool = setupPoolTool<Trades>("book_lightyear_trades", csvTradeArgs, { pool: [poolOpening(0, 0, "1")] });
     const { dry, exec } = await tool.book();
     expect(dry.payload.duplicates_skipped).toBe(0);
     expect(dry.payload.results.filter(row => row.status === "would_create")).toHaveLength(1);
@@ -99,6 +99,6 @@ describe("Lightyear CSV rows the booking tools do not handle", () => {
     expect((dry.payload.warnings ?? []).some(w => w.includes("[reference_missing]"))).toBe(true);
     expect(exec.payload.created).toBe(1);
     expect(exec.payload.execution_report?.status).not.toBe("partial_execution");
-    expect(tool.created.map(j => j.document_number)).toEqual(["LY:OR-AAA1111111"]);
+    expect(tool.created.map(j => j.document_number)).toEqual([expect.stringMatching(/^LY:OR-20260310T100000-BUY-EUR-AMD-1 #[a-f0-9]{12}$/)]);
   });
 });

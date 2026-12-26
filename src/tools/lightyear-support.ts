@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { LightyearPlanDrift } from "./lightyear-executor.js";
 import { z } from "zod";
 import type { ApiContext } from "./crud-tools.js";
 import type { Account } from "../types/api.js";
@@ -140,7 +142,10 @@ export async function scopeOf(api: ApiContext, account: string | undefined, brok
 
 /** The run of a booking tool, or why nothing can be booked. */
 export async function runOf(params: { api: ApiContext; source: Source | undefined; scope: AnyScope; answers: AnswerArguments; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps; valuation?: string }): Promise<Run | { error: ToolError }> {
-  const { api, source, scope, answers } = params, start = startOf(scope);
+  const { api, source, scope, answers } = params;
+  let start;
+  try { start = startOf(scope); }
+  catch { return { error: planErrorResult("lightyear_history_unavailable", "The saved Lightyear account facts cannot be read. Restore the company’s rules folder (EARVELDAJA_RULES_DIR or the .data folder beside EARVELDAJA_RULES_FILE) before booking.") }; }
   const reading = source?.reading(start?.as_of);
   const run = await openRun({
     api, scope, ...(reading ? { reading } : {}), isFile: source?.snapshot !== undefined,
@@ -158,11 +163,34 @@ export function readingNotes(run: Run, source: Source, shown: readonly AccountSt
   return [...source.notes, ...outsideNotes(shown, run.since, through), ...(added.length ? [`${added.length} movement(s) appeared on days that were read before: ${added.slice(0, 20).map(rowName).join("; ")}${added.length > 20 ? ` and ${added.length - 20} more` : ""}.`] : [])];
 }
 /** The owner's answers as part of what is approved, with the entries as they were shown. */
-export const approvedAnswers = ({ coverage: { answers } }: Run): PlanRecord => answers.length ? { own_answers: answers.map(({ journal_id, digest, books }) => ({ journal_id, digest, books })) } : {};
+export const approvedAnswers = ({ start, snapshot, coverage }: Run, duplicates: readonly { reference: string }[] = []): PlanRecord => {
+  const { answers, questions } = coverage;
+  const entries = duplicates.flatMap(({ reference }) => {
+    const state = coverage.of(reference);
+    return state.state === "booked" ? state.ids.map(id => [id, snapshot.get(id)]) : [];
+  });
+  const disputes = [...coverage.movements.keys()].filter(key => coverage.of(key).state === "disputed").sort();
+  return {
+    start: stripUndefinedDeep(start) as PlanData,
+    broker_journals_sha256: createHash("sha256").update(JSON.stringify([entries, disputes])).digest("hex"),
+    ...(questions.length ? { questions: questions.map(question => question.question_id) } : {}),
+    ...(answers.length ? { own_answers: answers.map(({ journal_id, digest, books }) => ({ journal_id, digest, books })) } : {}),
+  };
+};
+
+/** With no new bookings replay can still settle an exchange with no fee or exchange result. */
+export function outstanding(run: Run) {
+  const replay = run.replay(new Set());
+  return [...run.coverage.movements.values()].filter(row => {
+    if (row.is_cash_fund || row.date > run.covered) return false;
+    const state = run.coverage.of(row.reference);
+    return state.state === "disputed" || (state.state === "open" && replay.of(row.reference)?.ok !== true);
+  });
+}
 
 /** Movements after the start that are not booked, and that this run neither books nor lists. */
 export function stillOpen(run: Run, shown: ReadonlySet<string>): string[] {
-  const open = [...run.coverage.movements.values()].filter(row => row.date <= run.covered && !shown.has(row.reference) && ["open", "disputed"].includes(run.coverage.of(row.reference).state)).sort((a, b) => a.date.localeCompare(b.date));
+  const open = outstanding(run).filter(row => !shown.has(row.reference)).sort((a, b) => a.date.localeCompare(b.date));
   const name = ({ reference, date, title }: (typeof open)[number]) => { const state = run.coverage.of(reference); return `${wrapUntrustedOcr(reference)} (${date}${title ? " " + wrapUntrustedOcr(title) : ""}${state.state === "disputed" ? state.asked ? ", waits for an answer" : ", held" : ""})`; };
   return open.length ? [`${open.length} other movement(s) of this account are not booked yet: ${open.slice(0, 20).map(name).join("; ")}${open.length > 20 ? ` and ${open.length - 20} more` : ""}. ` +
     "Trades and conversions are booked with book_lightyear_trades, income with book_lightyear_distributions."] : [];
@@ -243,6 +271,7 @@ export async function executeLocked(api: ApiContext, run: () => Promise<ToolErro
   try {
     return await withLightyearLock(poolConnectionIdentity(api.journals.connectionFingerprint), () => { started = true; api.journals.invalidateListCache(); return run(); });
   } catch (error) {
+    if (error instanceof LightyearPlanDrift) return planErrorResult("plan_drift", "The books or financial year changed since the plan was reviewed. Nothing was saved or booked. Run a fresh preview.");
     if (!started && error instanceof LockBusyError) return planErrorResult("lock_busy", "Another Lightyear booking is running. The plan was consumed. Wait for the other one to finish, then obtain a fresh preview and approval.");
     if (error instanceof FileInputSnapshotError) return sourceReReadDrift(error);
     if (error instanceof CostBasisError) return planErrorResult("plan_drift", error.message);

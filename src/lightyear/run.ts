@@ -1,10 +1,10 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import type { Journal } from "../types/api.js";
+import type { Account, Journal } from "../types/api.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import { ecbSeries, fxOutcomeKey, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isStrictDate } from "../strict-date.js";
 import { accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
-import { brokerJournals, coverageOf, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
+import { brokerSnapshot, brokerJournals, coverageOf, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
 import { coveredThrough, dayOf, neededFrom, saveMovements, savedMovements, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
@@ -25,6 +25,7 @@ import { usdCentsToEurCents } from "./usd-pool.js";
  */
 export interface Run {
   scope: AccountScope;
+  chart: Account[];
   start: StartFact;
   since: string;
   /** Everything up to this day is known, and nothing can appear any more. */
@@ -40,6 +41,8 @@ export interface Run {
   coverage: Coverage;
   /** Every journal of the company. */
   journals: readonly Journal[];
+  snapshot: ReadonlyMap<number, string>;
+  resolvedWrites: ReadonlySet<string>;
   isCovered: IsCovered;
   rates: FrozenFxOutcomes;
   /** The EUR value of the USD, when the `planned` movements are booked too. `held`: why others cannot be. */
@@ -66,32 +69,42 @@ export async function openRun(input: {
   /** Another start, to look at the books before it is confirmed. */
   start?: StartFact;
 }): Promise<Run | RunFailure> {
-  const { api, reading } = input, isCovered = coveredAccounts(await api.readonly.getAccounts()), journals = await api.journals.listAll();
+  const { api, reading } = input, chart = await api.readonly.getAccounts(), isCovered = coveredAccounts(chart);
+  api.journals.invalidateListCache?.();
+  const pending = new Set(factsOf("unfinished").map(write => write.number));
+  const journals = await Promise.all((await api.journals.listAll()).map(async journal => {
+    if (journal.postings?.length || journal.is_deleted || !pending.has(journal.document_number?.trim() ?? "")) return journal;
+    const detail = await api.journals.get(journal.id!).catch(() => undefined);
+    return detail?.id === journal.id ? detail ?? journal : journal;
+  }));
   const { open, done } = openWrites(journals, isCovered, input.not_booked);
   if (open.length) return { code: "lightyear_write_unfinished", message: openWritesText(open) };
   const start = input.start ?? startOf(input.scope);
   if (!start) return { code: "lightyear_start_missing", message: startMissing(reading?.rows ?? [], lastEntryDay(journals, input.scope), reading?.through ?? "") };
-  const since = start.as_of, scope: AccountScope = { lightyear_account: start.lightyear_account, broker_account: start.broker_account, broker_dimension_id: start.broker_dimension_id }, before = coveredThrough(scope, since);
-  if (reading && reading.from > neededFrom(before) && reading.through > before) return { code: "lightyear_reading_start", message: startsTooLate(reading.from, before, input.isFile === true) };
+  const since = start.as_of, scope: AccountScope = { lightyear_account: start.lightyear_account, broker_account: start.broker_account, broker_dimension_id: start.broker_dimension_id }, saved = savedMovements(scope), before = coveredThrough(scope, since, saved);
+  if (reading && reading.from > neededFrom(before) && reading.through > before) return { code: "lightyear_reading_start", message: startsTooLate(reading.from, before, input.isFile === true) + (before === since ? " If the movements cannot be recovered, confirm a new start." : "") };
 
-  const saved = savedMovements(scope), { list, covered, added } = reading ? withReading(saved, reading, since, before) : { list: saved, covered: before, added: [] };
+  const { list, covered, added } = reading ? withReading(saved, reading, since, before) : { list: saved, covered: before, added: [] };
   const rows = rowsOfList(list, reading, covered), knownRows = movements(rows);
   // A row without a day or a name cannot be kept: it is only in this reading.
   const odd = (reading?.rows ?? []).filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date)));
   const valuations = factsOf("valuation", scope).filter(fact => fact.day > since);
+  const evidence = await brokerJournals(api, journals, scope, start);
   const coverage = coverageOf({
     scope, start, covered, list, known: knownRows, isCovered, valuations, saved: factsOf("answer", scope), ...(input.given ? { given: input.given } : {}),
-    ...await brokerJournals(api, journals, scope, start), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId }) => accountId)),
+    ...evidence, banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId }) => accountId)),
   });
 
   const parts = await valuedRun({ start, rows, odd, coverage, valuations, ...(input.valuation === undefined ? {} : { valuation: input.valuation }), ratesOf: days => ratesOf(scope, days, input.frozen, input.ecb) });
   return {
-    ...parts, scope, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, isCovered,
+    ...parts, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     save: (facts = []) => {
       saveMovements(scope, list, since, covered);
       const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
       accountFacts.upsert([...used, ...coverage.answers, ...facts]);
-      removeFacts([...coverage.replaced, ...done]);
+      // Rejected or deleted report sales can be booked again at a calculated cost.
+      const stale = facts.some(row => row.kind === "lots") ? factsOf("sale_cost", scope).filter(row => coverage.of(row.key).state === "open") : [];
+      removeFacts([...coverage.replaced, ...done, ...stale]);
     },
   };
 }
@@ -106,7 +119,7 @@ export async function runOver(input: { start: StartFact; rows: readonly AccountS
   const rows = rowsOfList(list, reading, input.through), odd = input.rows.filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date))), isCovered = () => true;
   const coverage = coverageOf({ scope, start, covered: input.through, list, known: movements(rows), isCovered, valuations: [], saved: [], journals: [...journals], unread: [], banks: new Set() });
   const parts = await valuedRun({ start, rows, odd, coverage, valuations: [], ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
-  return { ...parts, scope, start, since, covered: input.through, rows, odd, later: [], added: [], coverage, journals, isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
+  return { ...parts, scope, chart: [], start, since, covered: input.through, rows, odd, later: [], added: [], coverage, journals, snapshot: brokerSnapshot({ journals, unread: [] }), resolvedWrites: new Set(), isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
 }
 
 /** What the USD is worth in EUR at every step after the start. */
@@ -114,7 +127,7 @@ async function valuedRun({ start, rows, odd, coverage, valuations, valuation: ne
   start: StartFact; rows: AccountStatementRow[]; odd: AccountStatementRow[]; coverage: Coverage; valuations: ReadonlyArray<{ day: string }>; valuation?: string;
   ratesOf(days: string[]): Promise<FrozenFxOutcomes>;
 }): Promise<Pick<Run, "rates" | "replay">> {
-  const since = start.as_of, pool = statementPool([...rows, ...odd.map((row, index) => ({ ...row, row_index: rows.length + index }))]), after = pool.events.filter(event => event.ts === null || statementDayOf(event.ts) > since);
+  const since = start.as_of, pool = statementPool([...rows, ...odd.map((row, index) => ({ ...row, row_index: rows.length + index }))]), after = pool.events.filter(event => event.ts === null || statementDayOf(event.ts) > since || coverage.movements.has(event.ref));
   const days = after.flatMap(event => event.ts !== null && ["distribution_in", "sell_in", "buy_relief"].includes(event.role) ? [statementDayOf(event.ts)] : []);
   const valued = [...coverage.movements.values()].filter(row => row.kind === "valuation" && (coverage.of(row.reference).state !== "open" || valuations.some(fact => fact.day === row.date)));
   const rates = await load([...days, ...valued.map(row => row.date), ...(newDay === undefined ? [] : [newDay])]);
@@ -122,35 +135,37 @@ async function valuedRun({ start, rows, odd, coverage, valuations, valuation: ne
   const rateOn = (day: string) => { const outcome = replayFrozenFx(rates, "USD", day); return outcome.ok ? outcome.rate.rate : undefined; };
   const valuationStep = (day: string): UsdStep => { const rate = rateOn(day); return { key: VALUATION + day, date: day, order: { ts: endOfDaySeconds(day), rank: 2, ref: day }, usd: 0, cash: 0, ...(rate === undefined ? {} : { value: { rate } }) }; };
 
-  const steps = new Map<string, UsdStep>();
+  const steps: UsdStep[] = [];
+  const imprecise = new Set(rows.filter(row => row.ccy === "USD" && [row.gross_amount, row.net_amount, row.fee, row.tax_amount].some(amount => Math.round(amount * 100) / 100 !== amount)).map(row => row.reference));
   for (const event of after) {
     if (event.role === "sweep") {
       const bad = checkSweeps([event], pool.rows, { after: { ts: -Infinity, rank: 0, ref: "" }, until: { ts: Infinity, rank: 2, ref: "" } });
-      if (!bad.ok) steps.set(event.ref, { key: event.ref, date: statementDayOf(event.ts!), order: statementOrder(event)!, usd: 0, held: fxReason("usd_pool_fund_price_not_stable") });
+      if (!bad.ok) steps.push({ key: event.ref, date: statementDayOf(event.ts!), order: statementOrder(event)!, usd: 0, held: fxReason("usd_pool_fund_price_not_stable") });
       continue;
     }
     // Nobody knows where it belongs, so everything after the start waits for it.
-    if (event.ts === null) { steps.set(event.ref, { key: event.ref, date: since, order: { ts: endOfDaySeconds(since), rank: 2, ref: event.ref }, usd: 0, held: fxReason("usd_pool_row_unplaceable") }); continue; }
+    if (event.ts === null) { steps.push({ key: event.ref, date: "", order: { ts: endOfDaySeconds(since), rank: 2, ref: event.ref }, usd: 0, held: fxReason("usd_pool_row_unplaceable") }); continue; }
     const day = statementDayOf(event.ts), base = { key: event.ref, date: day, order: statementOrder(event)!, usd: event.usd ?? 0 };
+    if (imprecise.has(event.ref)) { steps.push({ ...base, held: fxReason("usd_pool_source_unbound") }); continue; }
     const conversion = conversions.get(event.ref);
-    if (event.usd === null || event.role === "unsupported") { steps.set(event.ref, base); continue; }
+    if (event.usd === null || event.role === "unsupported") { steps.push(event.usd === null ? base : { ...base, cash: 0 }); continue; }
     if (conversion) {
-      if (conversion.review_reason) { steps.set(event.ref, { ...base, held: conversion.review_reason }); continue; }
+      if (conversion.review_reason) { steps.push({ ...base, held: conversion.review_reason }); continue; }
       const isIn = conversion.usd_cents > 0;
-      steps.set(event.ref, { ...base, usd: conversion.usd_cents, cash: conversion.eur_cents, value: isIn ? { cents: -conversion.eur_cents - conversion.fee_eur_cents } : "average" });
+      steps.push({ ...base, usd: conversion.usd_cents, cash: conversion.eur_cents, fee: conversion.fee_eur_cents, value: isIn ? { cents: -conversion.eur_cents - conversion.fee_eur_cents } : "average" });
       continue;
     }
-    if (event.role === "buy_relief") { steps.set(event.ref, { ...base, cash: 0, value: "average" }); continue; }
+    if (event.role === "buy_relief") { steps.push({ ...base, cash: 0, value: "average" }); continue; }
     const rate = rateOn(day), cents = rate === undefined ? null : usdCentsToEurCents(event.usd, rate);
-    steps.set(event.ref, { ...base, cash: 0, ...(cents === null ? {} : { value: { cents } }) });
+    steps.push({ ...base, cash: 0, ...(cents === null ? {} : { value: { cents } }) });
   }
-  for (const row of valued) steps.set(row.reference, valuationStep(row.date));
+  for (const row of valued) steps.push(valuationStep(row.date));
 
   return {
     rates,
     replay: (planned, held = new Map(), valuation) => replayUsd({
       start, coverage, planned: valuation === undefined ? planned : new Set([...planned, VALUATION + valuation]),
-      steps: [...steps.values(), ...(valuation === undefined || steps.has(VALUATION + valuation) ? [] : [valuationStep(valuation)])].map(step => held.has(step.key) ? { ...step, held: held.get(step.key)! } : step),
+      steps: [...steps, ...(valuation === undefined || steps.some(step => step.key === VALUATION + valuation) ? [] : [valuationStep(valuation)])].map(step => held.has(step.key) ? { ...step, held: held.get(step.key)! } : step),
     }),
   };
 }
@@ -166,7 +181,7 @@ function rowsOfList(list: MovementList, reading: Reading | undefined, covered: s
   for (const key of list.keys()) if (!taken.has(key)) order.push(key);
   return order.flatMap((key): Array<Omit<AccountStatementRow, "row_index">> => {
     const entry = list.get(key)!, own = taken.get(key);
-    return dayOf(entry) > covered ? [] : own && entry.changed === undefined ? own : entry.rows;
+    return dayOf(entry) > covered ? [] : own && entry.changed === undefined && own.length >= entry.rows.length ? own : entry.rows;
   }).map((row, row_index) => ({ ...row, row_index, ...("row_index" in row ? { file_row: row.file_row ?? (row as AccountStatementRow).row_index } : {}) }));
 }
 

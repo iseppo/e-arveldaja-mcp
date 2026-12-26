@@ -17,7 +17,7 @@ import type { PlanRecord } from "../plan-store.js";
 import type { PoolConversion } from "./trade-valuation.js";
 import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import { statementDay } from "./conversion-reservations.js";
-import { AVERAGE_COST_TITLE, type CostMethod, type CostMethodChangeReview, type CostBasisSummary, type OrderCostBasis, type ReportingMethod } from "./cost-basis.js";
+import { AVERAGE_COST_TITLE, methodTitle, type CostMethod, type CostMethodChangeReview, type CostBasisSummary, type OrderCostBasis, type ReportingMethod } from "./cost-basis.js";
 
 /**
  * Match sell trades to capital gains entries by date + ticker + quantity + proceeds.
@@ -371,7 +371,6 @@ interface TradesProjectionParams {
   reporting_method?: ReportingMethod;
   trades: InvestmentTrade[];
   gainsMap: ReadonlyMap<string, CapitalGainsRow>;
-  existingRefs: Set<string>;
 
   seedWarnings: string[];
   gainsRows: readonly CapitalGainsRow[] | null;
@@ -393,30 +392,6 @@ export function tradeContent(t: InvestmentTrade): string {
   return JSON.stringify([
     t.broker_reference ?? "", t.datetime, t.ticker, t.isin, t.type, t.quantity, t.ccy, t.price_per_share, t.gross_amount_ccy, t.fee_eur,
   ]);
-}
-
-/**
- * Unbooked trades grouped by reference, and the references whose rows differ
- * in content: those cannot share one `LY:{ref}` journal, so every row goes to
- * review.
- */
-export function groupUnbookedTradesByReference(
-  trades: readonly InvestmentTrade[],
-  existingRefs: ReadonlySet<string>,
-): { byRef: Map<string, InvestmentTrade[]>; conflictedRefs: Set<string> } {
-  const byRef = new Map<string, InvestmentTrade[]>();
-  for (const t of trades) {
-    // Empty references are reviewed row by row (`reference_missing`), never grouped.
-    if (existingRefs.has(t.reference) || t.reference.trim() === "") continue;
-    const group = byRef.get(t.reference) ?? [];
-    group.push(t);
-    byRef.set(t.reference, group);
-  }
-  const conflictedRefs = new Set<string>();
-  for (const [reference, group] of byRef) {
-    if (group.some(t => tradeContent(t) !== tradeContent(group[0]!))) conflictedRefs.add(reference);
-  }
-  return { byRef, conflictedRefs };
 }
 
 /** A planned row with its place in the pool's order. */
@@ -490,16 +465,11 @@ function conversionPlannedRows(
 
 export function computeTradesProjection(params: TradesProjectionParams): TradesProjection {
   const {
-    trades, gainsMap, existingRefs, investment_account, investment_dimension_id,
+    trades, gainsMap, investment_account, investment_dimension_id,
     broker_account, broker_dimension_id, gainAccount, lossAccount, feeAccount,
   } = params;
 
-  // Same-reference rows collapse only when their statement content is identical
-  // (a re-exported row); the kept row is the first one that is intrinsically
-  // ready, so a review-required copy never blocks a bookable one. Differing
-  // same-reference rows cannot share one `LY:{ref}` journal, so all go to review.
   const warnings: string[] = [...params.seedWarnings];
-  const { byRef, conflictedRefs } = groupUnbookedTradesByReference(trades, existingRefs);
   // A date that is not a real calendar day (31/02/2026, a non-DD/MM/YYYY token)
   // would otherwise flow verbatim into the journal's effective_date, so such a
   // trade is routed to review (it still owns its paired conversion).
@@ -509,23 +479,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       : t.pool?.valuation && t.fx_review_reason === null
         ? { kind: "ready", converted_trade_fee_eur: t.pool.valuation.fee_eur_cents / 100 }
         : classifyTradeIntrinsicReadiness(t);
-  const keptTrades = new Set<InvestmentTrade>();
-  for (const [reference, group] of byRef) {
-    if (conflictedRefs.has(reference)) {
-      warnings.push(fxReviewWarning(reference, fxReason("reference_conflict")));
-      continue;
-    }
-    keptTrades.add(group.find(t => bookingReadiness(t).kind === "ready") ?? group[0]!);
-  }
-  const newTrades: InvestmentTrade[] = [];
-  const duplicates: Array<{ reference: string; ticker: string; date: string }> = [];
-  for (const t of trades) {
-    if (keptTrades.has(t) || conflictedRefs.has(t.reference) || t.reference.trim() === "") {
-      newTrades.push(t);
-    } else {
-      duplicates.push({ reference: t.reference, ticker: t.ticker, date: t.date });
-    }
-  }
+  const newTrades = [...trades];
   // Within one second, commands follow the order the USD pool projection values in, so execution and
   // the conversion merge below use that same order (review 2026-11-01 #5).
   newTrades.sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime) ||
@@ -539,13 +493,6 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   const investmentDim = investment_dimension_id ? { accounts_dimensions_id: investment_dimension_id } : {};
 
   for (const trade of newTrades) {
-    if (conflictedRefs.has(trade.reference)) {
-      planned.push({ kind: "result", row: {
-        reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
-        eur_amount: 0, status: "skipped", skip_reason: FX_REVIEW_MESSAGES.reference_conflict,
-      } });
-      continue;
-    }
     if (capitalize && trade.type === "Sell" && !params.costs) {
       const reason = fxReason("micro_sale_carrying_value");
       if (trade.fx_review_reason?.code !== reason.code) warnings.push(fxReviewWarning(trade.reference, reason));
@@ -846,6 +793,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     const basis = params.costs?.get(command.reference);
     if (basis) {
       command.cost_basis = basis;
+      command.title += methodTitle(basis.method);
       command.reviewProjection = { ...command.reviewProjection, cost_basis_detail: basis, isin: command.isin! };
       command.auditDetails.cost_basis_detail = basis;
     }
@@ -870,7 +818,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   }
 
   return {
-    planned, commands, duplicates, warnings,
+    planned, commands, duplicates: [], warnings,
     accounts: { investment: investment_account, broker: broker_account, gain: gainAccount, loss: lossAccount, fee: feeAccount },
     totalTrades: trades.length,
     newEntries: commands.length,

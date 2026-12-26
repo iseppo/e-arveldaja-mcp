@@ -38,11 +38,11 @@ import { receiptAttachmentDigestStore, RECEIPT_ATTACHMENT_DIGEST_FILE } from "..
 import { camtReviewAcknowledgementStore, CAMT_REVIEW_ACKNOWLEDGEMENT_FILE } from "../camt/review-acknowledgement-store.js";
 import { limitedVatStore, LIMITED_VAT_STORE_FILE } from "../company-vat-status.js";
 import { LockBusyError } from "../file-lock.js";
-import { accountFacts, factsOf, isAccountFact, type AccountFact } from "../lightyear/account-facts.js";
+import { accountFacts, factsOf, isAccountFact, validateAccountFacts, type AccountFact } from "../lightyear/account-facts.js";
 import { costMethodPeriods, COST_METHOD_PERIODS_FILE, validateCostMethodPeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
 import { EARLIER_POOL_FILE, EARLIER_TRADES_FILE, earlierPoolStore, earlierTradeStore, isEarlierPoolRecord, isEarlierTrade, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
 import { withLightyearLock } from "../lightyear/history-lock.js";
-import { isMovementMonth, movementStore } from "../lightyear/movement-list.js";
+import { isMovementMonth, movementStore, validateMovementMonths, type MovementMonth } from "../lightyear/movement-list.js";
 import type { ExecutionPlanInput, PlanRecord } from "../plan-store.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { ApiContext } from "./crud-tools.js";
@@ -96,7 +96,7 @@ function stateRecordShapeOk(name: StateStoreFile, r: Record<string, unknown>): b
     case "limited-vat.json": return typeof r.key === "string" && typeof r.kind === "string";
     case "lightyear-usd-pool.json": return isEarlierPoolRecord(r as unknown as EarlierPoolRecord);
     case "lightyear-trade-history.json": return isEarlierTrade(r as unknown as EarlierTrade);
-    case "lightyear-movement-list.json": return isMovementMonth(r as unknown as Parameters<typeof isMovementMonth>[0]);
+    case "lightyear-movement-list.json": return isMovementMonth(r as unknown as MovementMonth);
     case "lightyear-cost-method-periods.json": return typeof r.method === "string";
     case "lightyear-account.json": return isAccountFact(r as unknown as AccountFact);
   }
@@ -524,17 +524,19 @@ function parseStateContent(name: StateStoreFile, content: string): Record<string
       throw new TransferRefusal("import_file_invalid", `${name} record ${index} is not an object.`);
     }
     const value = record as Record<string, unknown>;
-    if (Object.keys(value).some(key => UNSAFE_KEYS.has(key)) || !stateRecordShapeOk(name, value)) {
+    let valid = false;
+    try { valid = !Object.keys(value).some(key => UNSAFE_KEYS.has(key)) && stateRecordShapeOk(name, value); } catch { /* malformed nested record */ }
+    if (!valid) {
       throw new TransferRefusal("import_file_invalid", `${name} record ${index} does not have the expected shape.`);
     }
     return stripStamp(value);
   });
-  if (name === COST_METHOD_PERIODS_FILE) {
-    try {
-      validateCostMethodPeriods(rows as unknown as CostMethodPeriod[]);
-    } catch {
-      throw new TransferRefusal("import_file_invalid", "Invalid Lightyear cost method periods. Check the original company export.");
-    }
+  try {
+    if (name === COST_METHOD_PERIODS_FILE) validateCostMethodPeriods(rows as unknown as CostMethodPeriod[]);
+    if (name === "lightyear-account.json") validateAccountFacts(rows as unknown as AccountFact[]);
+    if (name === "lightyear-movement-list.json") validateMovementMonths(rows as unknown as MovementMonth[]);
+  } catch {
+    throw new TransferRefusal("import_file_invalid", `Invalid records in ${name}. Check the original company export.`);
   }
   return rows;
 }
@@ -657,7 +659,10 @@ function buildImportPlan(
       if (approved) plan.ruleWrites.push({ rel: file.path, content: file.content });
     } else {
       const name = file.path as StateStoreFile;
-      const imported = parseStateContent(name, file.content);
+      // Without a movement list a covered day would hide the gap in the new installation.
+      const records = parseStateContent(name, file.content);
+      const imported = name === "lightyear-account.json" && !names.has("lightyear-movement-list.json")
+        ? records.filter(row => row.kind !== "reading") : records;
       const local = readOwnStateRecords(dir, name).own;
       const base = { name, imported_records: imported.length, local_records: local.length };
       // Records of another API server (live vs demo) never describe this server's ledger.
@@ -691,10 +696,12 @@ function buildImportPlan(
   holdLightyear(plan);
   const order = (name: StateStoreFile) => STATE_STORE_FILES.indexOf(name);
   plan.stateWrites.sort((a, b) => order(a.name) - order(b.name));
+  // Include the other connections' rows and the new stamps in the size check before the first write.
+  for (const write of plan.stateWrites) serializedState(dir, write.name, write.records);
   return plan;
 }
 
-function writeStateStore(dir: string, name: StateStoreFile, records: Record<string, unknown>[]): void {
+function serializedState(dir: string, name: StateStoreFile, records: Record<string, unknown>[]): string {
   const path = resolve(dir, name);
   const existing = readStoreRecords(path, name) ?? [];
   const identity = getBundleRecordIdentity().stableIdentity;
@@ -703,9 +710,9 @@ function writeStateStore(dir: string, name: StateStoreFile, records: Record<stri
   const next = [...existing.filter(record => !isOwn(record, name)), ...records.map(record => ({ ...record, connectionIdentity: identity }))];
   const serialized = JSON.stringify(next, null, 2);
   if (Buffer.byteLength(serialized, "utf8") > MAX_JSON_INPUT_SIZE) {
-    throw new Error(`${name} would exceed the maximum size of ${MAX_JSON_INPUT_SIZE} bytes; not written.`);
+    throw new TransferRefusal("import_file_invalid", `${name} would exceed the maximum size of ${MAX_JSON_INPUT_SIZE} bytes; not written.`);
   }
-  writePrivateFile(path, serialized);
+  return serialized;
 }
 
 function resetStateCaches(): void {
@@ -907,7 +914,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         writeImportedRuleFiles(bundle, plan.ruleWrites, plan.ruleWrites.map(w => `imported ${w.rel} (company data import)`));
       }
       for (const write of plan.stateWrites) {
-        writeStateStore(bundle.dir, write.name, write.records);
+        writePrivateFile(resolve(bundle.dir, write.name), serializedState(bundle.dir, write.name, write.records));
       }
       return { plan };
     });

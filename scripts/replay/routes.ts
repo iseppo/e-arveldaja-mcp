@@ -94,7 +94,7 @@ const equalCount = (label: string, count: number | undefined, listed: number, pa
  *    answer has approved_command_digest; without one no plan;
  *  - exact match and inter-account (src/banking/reconciliation/executor.ts prepareExactConfirm, prepareInterAccount):
  *    always issued, also with no proposed confirmation or pair;
- *  - Lightyear: trade_run and distribution_run always (plan_handle: canonical handle); monthly_inspection,
+ *  - Lightyear: trade_run and distribution_run always (plan_handle: canonical handle);
  *    opening_question and zero_bookable never (the key is omitted, so it is an unknown key there).
  */
 const planAnchor = (issued: (payload: never) => boolean) => (payload: unknown): Issue[] => {
@@ -236,24 +236,8 @@ const INTER_EXECUTE_ONLY = [
 ];
 /** buildBatchExecutionContract gets no needs_review from buildInterAccountPayload; renderExactMatchPayload's skipped are its salary_payment_rows. */
 const INTER_EMPTY = ["execution.needs_review"];
-/**
- * src/tools/lightyear-investments.ts render*Payload: execution_report only with input.executionReport, usd_pool_notes only
- * from historyNotes (both passed by the EXECUTED renders only).
- * A dry run takes previewConfirmationFields, i.e. draftConfirmationFields over no result rows: no created ids
- * (unconfirmed_journal_ids, next_actions) and no result row to give a blocked journal its approved date.
- */
-const LIGHTYEAR_EXECUTE_ONLY = ["execution_report", "unconfirmed_journal_ids", "next_actions", "blocked_journals[].approved_effective_date", "usd_pool_notes",
-  // loadPendingDuplicateJournals in preview (no includeAll) lists a draft only when it is logged in the pool, unreadable,
-  // ambiguous, a retry candidate or unresolved; every case but a clean logged draft sets confirmation_blocked, and
-  // draftConfirmationFields moves blocked drafts to blocked_journals. A listed pending draft therefore never has these.
-  ...["confirmation_blocked", "recorded_journal_id", "history_guidance", "snapshot_mismatch", "postings_unavailable"].map(key => `pending_duplicate_journals[].${key}`)];
-/**
- * renderTradesPayload: the month journal id comes from createdByIndex (execute), and a result row is marked
- * confirmation_blocked only by the execute branch (no projection row carries it), so renderMonthlyRegister
- * cannot copy one in a dry run.
- */
-const LIGHTYEAR_TRADES_EXECUTE_ONLY = [...LIGHTYEAR_EXECUTE_ONLY, "mixed_summary.journal_id", "monthly_summary.journal_id", "method_change.status",
-  "monthly_register.months[].events[].confirmation_blocked"];
+const LIGHTYEAR_EXECUTE_ONLY = ["execution_report", "unconfirmed_journal_ids", "next_actions", "blocked_journals", "blocked_journal_ids"];
+const LIGHTYEAR_TRADES_EXECUTE_ONLY = [...LIGHTYEAR_EXECUTE_ONLY, "method_change.status"];
 /**
  * src/workflow-response.ts remapHiddenGranularWorkflowEnvelope adds these only for an action
  * src/tool-profile.ts projectActionForProfile blocked on a guided profile; replay runs profile full.
@@ -414,14 +398,11 @@ const FX_RESULT = z.strictObject({ account: z.number(), amount: z.number(), kind
 /** Valuation fields of a planned trade (src/lightyear/trade-projection.ts TradeResultRow). */
 const TRADE_VALUATION = { cost_basis: z.number().optional(), gain_loss: z.number().optional(), lightyear_capital_gains_eur: z.number().optional() };
 /**
- * Dry-run trade rows (src/tools/lightyear-investments.ts renderTradesPayload; execute-only status, journal ids and
+ * Dry-run trade rows (src/tools/lightyear-payloads.ts renderTradesPayload; execute-only status, journal ids and
  * upstream_detail come only from createdByIndex):
- *  - would_create: a command's resultRow (computeTradesProjection, conversionPlannedRows, groupMonthlyBuys,
- *    groupMonthlyMixed) plus cost_basis_detail when the command carries reconciled lots;
- *  - would_record: a journal-free conversion (conversionPlannedRows: no fee and no FX, so no fx_result);
- *  - skipped: a projection hold (skip_reason, candidate_journal_ids on a reference mismatch), a row that waits
- *    for the owner's answer (listedRows, src/lightyear/trade-planner.ts), or a hold keeping the command's valuation
- *    (src/lightyear/books.ts holdTradeCommands; it refuses pool commands and reconciled lots);
+ *  - would_create: a command's resultRow plus cost_basis_detail when it carries reconciled lots;
+ *  - no_entry_needed: a journal-free conversion (conversionPlannedRows: no fee and no FX, so no fx_result);
+ *  - skipped: a projection hold or a row waiting for the owner's answer. Only commands carry a sale valuation.
  *  - duplicate: a row that another entry books (listedRows: journal_id, skip_reason).
  */
 export const lightyearTradeRowSchema = z.union([
@@ -429,14 +410,12 @@ export const lightyearTradeRowSchema = z.union([
     cost_basis_detail: orderCostBasisSchema.optional() }),
   // src/lightyear/trade-projection.ts:449,477-481: a conversion's base row has ticker "", and its pool names the conversion
   // and the relief only (no ECB comparison, which the sell and buy branches add).
-  z.strictObject({ ...ROW_BASE, ticker: z.literal(""), status: z.literal("would_record"),
+  z.strictObject({ ...ROW_BASE, ticker: z.literal(""), status: z.literal("no_entry_needed"),
     pool: tradeResultPoolSchema.omit({ pool_ecb_eur: true, ecb: true, fx_rate_text: true }).extend({ kind: z.enum(["conversion_in", "conversion_out"]), conversion_reference: z.string() }) }),
-  z.strictObject({ ...ROW_BASE, status: z.literal("skipped"), skip_reason: z.string(), candidate_journal_ids: z.array(z.number()).optional(), ...TRADE_VALUATION }),
-  z.strictObject({ ...ROW_BASE, status: z.literal("duplicate"), journal_id: z.number(), skip_reason: z.string() }),
+  z.strictObject({ ...ROW_BASE, status: z.literal("skipped"), skip_reason: z.string(), candidate_journal_ids: z.array(z.number()).optional() }),
+  z.strictObject({ ...ROW_BASE, status: z.literal("duplicate"), journal_id: z.number().optional(), skip_reason: z.string() }),
 ]);
-/** The monthly inspection's one row: groupMonthlyBuys' resultRow marked duplicate of the existing monthly journal. */
-const monthlyInspectionRow = z.strictObject({ ...ROW_BASE, ticker: z.literal(""), type: z.literal("Monthly"), status: z.literal("duplicate"), journal_id: z.number(), cost_basis: z.number() });
-/** src/tools/lightyear-investments.ts bookingFrequencyView. */
+/** src/tools/lightyear-trades.ts bookingFrequencyView. */
 const BOOKING_FREQUENCY = z.enum(["per_trade", "monthly"]);
 const bookingFrequencySchema = refined(z.strictObject({
   lightyear_account: z.string().nullable(),
@@ -454,68 +433,33 @@ const mcpHeldRow = z.strictObject({ reference: z.string(), type: z.string(), dat
 const lightyearTradesConcrete = lightyearTradesPayloadSchema.extend({
   mode: z.literal("DRY_RUN"),
   results: z.array(lightyearTradeRowSchema),
+  month: z.strictObject({
+    month: z.string(), lightyear_account: z.string(), reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]), reconciliation_id: z.string(),
+    details_sha256: z.string().regex(/^[a-f0-9]{64}$/), pages: z.number(), page: z.number(), buys: z.number(), sells: z.number(), conversions: z.number(),
+    rows: z.array(z.strictObject({ reference: z.string(), date: z.string(), type: z.string(), ticker: z.string(), isin: z.string(), eur_amount: z.number(),
+      quantity: z.number().optional(), cost_basis: z.number().optional(), gain_loss: z.number().optional(), usd: z.number().optional(), postings: z.array(z.string()) })),
+    postings: lightyearTradesPayloadSchema.shape.month.unwrap().shape.postings,
+  }).optional(),
   booking_frequency: bookingFrequencySchema.optional(),
   mcp_held: z.array(mcpHeldRow).optional(),
 });
 
 type TradesFull = z.infer<typeof lightyearTradesConcrete>;
 /**
- * Variant `trade_run` (src/tools/lightyear-investments.ts, the renderTradesPayload answer after
+ * Variant `trade_run` (src/tools/lightyear-trades.ts, the renderTradesPayload answer after
  * planStore.issue): always a plan handle; every duplicate is listed in duplicate_refs.
  */
 const tradeRun = refined(omitPaths(lightyearTradesConcrete.extend({ plan_handle: PLAN_HANDLE }), LIGHTYEAR_TRADES_EXECUTE_ONLY), (payload: TradesFull) =>
   equalCount("duplicates_skipped", payload.duplicates_skipped, payload.duplicate_refs.length, ["duplicates_skipped"]));
 /**
- * Variant `monthly_inspection` (src/tools/lightyear-investments.ts `built.inspection`: a dry run whose monthly
- * journal already exists and inspectMonthlyDuplicate proves it): no plan handle, the one monthly row marked
- * duplicate with the inspected journal id, monthly_summary.journal_id that same id, created and new_entries 0, and
- * pending_duplicate_journal_ids that id alone when it is unregistered (no pending snapshots: the inspection does
- * not load them). Its duplicate count is the duplicate rows plus the listed refs.
- */
-const MONTHLY_INSPECTION_ABSENT = ["plan_handle", "pending_duplicate_journals", "blocked_journal_ids", "blocked_journals",
-  // renderTradesPayload gets no register and no reportingMethod (src/tools/lightyear-investments.ts `built.inspection`);
-  // monthly_eur_buys refuses reporting_method, cost_basis (it needs reporting_method; method_change is part of it), mcp_activity, monthly_register and
-  // skip_tickers (lightyear-investments.ts argument checks), so no cost basis, MCP hold or suppressed skip; monthlySummary
-  // (src/lightyear/monthly-buys.ts) admits EUR buys only, so no USD pool opening decision and no mixed summary.
-  "reporting_method", "cost_basis", "method_change", "monthly_register", "mixed_summary", "mcp_held", "needs_decision", "suppressed_warnings",
-  // The inspection returns before releaseDeletedTradeClaims (the only warning an EUR-buys month can get), and monthlySummary
-  // refuses the rows behind every other warning (non-buys, foreign currency, conversions): no warnings.
-  "warnings"];
-const inspectionBase = omitPaths(lightyearTradesConcrete, [...LIGHTYEAR_EXECUTE_ONLY, ...MONTHLY_INSPECTION_ABSENT]);
-const monthlyInspection = refined(inspectionBase.extend({
-  // groupMonthlyBuys (src/lightyear/monthly-buys.ts) refuses a projection with duplicates: the list is always empty.
-  duplicate_refs: z.array(z.never()),
-  // renderTradesPayload without reportingMethod: the monthly policy's capitalized fees (no FX conversion fee), else expensed.
-  fee_policy: z.union([
-    z.strictObject({ trade_fee: z.literal("expensed"), fx_conversion_fee: z.literal("expensed"), account: z.number(), cost_basis: z.literal("fee_exclusive") }),
-    z.strictObject({ trade_fee: z.literal("capitalized"), fx_conversion_fee: z.literal("not_applicable"), account: z.number(), cost_basis: z.literal("fee_inclusive") }),
-  ]),
-  results: z.array(monthlyInspectionRow),
-  monthly_summary: lightyearTradesConcrete.shape.monthly_summary.unwrap().extend({ journal_id: z.number() }),
-  created: z.literal(0),
-  new_entries: z.literal(0),
-}), payload => {
-  const [row] = payload.results;
-  const id = payload.monthly_summary.journal_id;
-  return [
-    ...payload.results.length === 1 ? [] : [{ message: `${payload.results.length} result rows, the inspection lists its one monthly row`, path: ["results"] }],
-    ...row === undefined || row.journal_id === id ? [] : [{ message: "results[0].journal_id is not monthly_summary.journal_id", path: ["results", 0, "journal_id"] }],
-    ...row === undefined || `LY:${row.reference}` === payload.monthly_summary.document_number ? []
-      : [{ message: "results[0].reference does not name monthly_summary.document_number", path: ["results", 0, "reference"] }],
-    ...equalCount("duplicates_skipped", payload.duplicates_skipped,
-      payload.duplicate_refs.length + payload.results.filter(item => item.status === "duplicate").length, ["duplicates_skipped"]),
-    ...payload.pending_duplicate_journal_ids === undefined || (payload.pending_duplicate_journal_ids.length === 1 && payload.pending_duplicate_journal_ids[0] === id) ? []
-      : [{ message: "pending_duplicate_journal_ids is not the inspected journal alone", path: ["pending_duplicate_journal_ids"] }],
-  ];
-});
-/**
- * Variant `opening_question` (src/tools/lightyear-investments.ts, cost_basis.opening_from_history before the owner's
+ * Variant `opening_question` (src/tools/lightyear-trades.ts, cost_basis.opening_from_history before the owner's
  * confirmation): the computed opening holdings, no plan handle and nothing else of a trade run.
  */
 const openingQuestion = refined(z.strictObject({
   status: z.literal("opening_confirmation_required"), mutation_occurred: z.literal(false),
   method: z.enum(["fifo", "weighted_average"]), as_of: z.string(), reconciliation_id: z.string(),
   opening_confirmation: z.string().regex(/^[a-f0-9]{64}$/),
+  lots: z.array(z.strictObject({ isin: z.string(), reference: z.string(), acquired_on: z.string(), quantity: z.string(), carrying_cents: z.number() })),
   holdings: z.array(z.strictObject({ isin: z.string(), ticker: z.string(), quantity: z.string(), carrying_eur: z.number() })),
   total_carrying_eur: z.number(),
   splits: z.array(z.strictObject({ isin: z.string(), first_day: z.string(), new_shares: z.number(), old_shares: z.number() })).optional(),
@@ -525,7 +469,7 @@ const openingQuestion = refined(z.strictObject({
   next_action: z.string(),
 }), payload => Math.round(payload.holdings.reduce((sum, holding) => sum + holding.carrying_eur, 0) * 100) === Math.round(payload.total_carrying_eur * 100) ? []
   : [{ message: "total_carrying_eur is not the sum of the holdings", path: ["total_carrying_eur"] }]);
-const tradesInner = z.union([tradeRun, monthlyInspection, openingQuestion]);
+const tradesInner = z.union([tradeRun, openingQuestion]);
 
 /** src/lightyear/distribution-projection.ts distributionSourceFields (fx_provenance: src/lightyear/fx.ts DistributionFxProvenance). */
 const DISTRIBUTION_SOURCE = {
@@ -541,7 +485,7 @@ const DISTRIBUTION_SOURCE = {
   fx_rate_text: z.string().optional(),
 };
 /**
- * Dry-run distribution rows (renderDistributionsPayload, zeroBookableResponse): a bookable row
+ * Dry-run distribution rows (renderDistributionsPayload): a bookable row
  * (distributionSourceFields + would_create) or a review row (distributionManualResult: review_reason
  * = the row's fx_review_reason, candidate_journal_ids for the journal-matching codes).
  */
@@ -555,8 +499,8 @@ type DistributionsFull = z.infer<typeof lightyearDistributionsConcrete>;
 const reviewCount = (payload: DistributionsFull) =>
   equalCount("review_required", payload.review_required, payload.results.filter(row => row.status === "manual_review").length, ["review_required"]);
 /**
- * src/tools/lightyear-investments.ts previewConfirmationFields: every plan-issuing distributions dry run ends its note
- * with this instruction, and zeroBookableResponse never gives it. The variants share every other field (a run whose rows
+ * src/tools/lightyear-payloads.ts previewConfirmationFields: every plan-issuing distributions dry run ends its note
+ * with this instruction, and a dry run without a plan never gives it. The variants share every other field (a run whose rows
  * are all booked lists none of them), so the note is what tells a no-plan answer given a handle from a plan answer.
  */
 const DISTRIBUTION_PLAN_NOTE = "Set dry_run=false and pass the plan_handle from this reviewed dry run to create journal entries. The plan handle is not approval — review the plan first.";
@@ -566,26 +510,9 @@ const planNote = (issued: boolean) => (payload: { note?: string }): Issue[] =>
 /** Variant `distribution_run` (renderDistributionsPayload after planStore.issue): always a plan handle. */
 const distributionRun = refined(omitPaths(lightyearDistributionsConcrete.extend({ plan_handle: PLAN_HANDLE }), LIGHTYEAR_EXECUTE_ONLY),
   payload => [...reviewCount(payload), ...planNote(true)(payload)]);
-/**
- * Variant `zero_bookable` (zeroBookableResponse, DRY_RUN): no bookable row, so no plan and nothing to create;
- * every listed row is a review row. Its pending drafts come from loadPendingDuplicateJournals with includeAll, so a
- * listed (unblocked) draft may carry snapshot_mismatch or postings_unavailable; draftConfirmationFields gets no
- * created row, so no confirm list, no next_actions and no approved date on a blocked journal.
- */
-const zeroBookable = refined(omitPaths(lightyearDistributionsConcrete.extend({ bookable_distributions: z.literal(0), new_entries: z.literal(0),
-  // Every row is distributionManualResult (src/lightyear/distribution-projection.ts): manual_review only. Either an entry made
-  // by hand holds a valued row (lightyear_own_entry, always with that entry), or extraction left the row unbookable, and src/lightyear/distribution-extraction.ts sets fx_provenance only after every
-  // check a bookable row passes (or nulls it with the review reason), and the EUR amounts likewise: no provenance, no
-  // fx_rate_text, no EUR amount.
-  results: z.array(z.union([
-    lightyearDistributionRowSchema.options[1].omit({ fx_rate_text: true })
-      .extend({ fx_provenance: z.null(), gross_eur: z.null(), tax_eur: z.null(), fee_eur: z.null(), net_eur: z.null() }),
-    lightyearDistributionRowSchema.options[1].extend({ review_reason: z.strictObject({ code: z.literal("lightyear_own_entry"), message: z.string() }), candidate_journal_ids: z.array(z.number()),
-      gross_eur: z.number(), tax_eur: z.number(), fee_eur: z.number(), net_eur: z.number(), fx_provenance: DISTRIBUTION_SOURCE.fx_provenance }),
-  ])) }),
-  ["execution_report", "unconfirmed_journal_ids", "next_actions", "blocked_journals[].approved_effective_date", "usd_pool_notes", "plan_handle",
-    // A blocked draft moves to blocked_journals, and these come only with confirmation_blocked (loadPendingDuplicateJournals).
-    ...["confirmation_blocked", "recorded_journal_id", "history_guidance"].map(key => `pending_duplicate_journals[].${key}`)]),
+/** No new entries or answers to approve. Existing bookings can still be listed. */
+const zeroBookable = refined(omitPaths(lightyearDistributionsConcrete.extend({ new_entries: z.literal(0),
+  results: z.array(lightyearDistributionRowSchema.options[1]) }), [...LIGHTYEAR_EXECUTE_ONLY, "plan_handle"]),
 (payload: DistributionsFull) => [
   ...reviewCount(payload),
   ...payload.results.every(row => row.status === "manual_review") ? [] : [{ message: "a zero-bookable answer lists a bookable row", path: ["results"] }],
@@ -703,7 +630,7 @@ export const ROUTES: Readonly<Record<RouteId, ReplayRoute>> = {
   reconcile_inter_account_transfers: { id: "reconcile_inter_account_transfers", tool: "reconcile_inter_account_transfers", inner: "inter_account", schema: interInner },
   auto_confirm_exact_matches: { id: "auto_confirm_exact_matches", tool: "auto_confirm_exact_matches", inner: "exact_match", schema: exactInner },
   book_lightyear_trades: { id: "book_lightyear_trades", tool: "book_lightyear_trades", inner: "lightyear_trades", schema: tradesInner,
-    variants: ["trade_run", "monthly_inspection", "opening_question"] },
+    variants: ["trade_run", "opening_question"] },
   book_lightyear_distributions: { id: "book_lightyear_distributions", tool: "book_lightyear_distributions", inner: "lightyear_distributions",
     schema: distributionsInner, variants: ["distribution_run", "zero_bookable"] },
 };

@@ -4,7 +4,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { PlanRecord } from "../plan-store.js";
 import { parseStrictMonth } from "../strict-date.js";
-import type { ReportingMethod } from "./cost-basis.js";
+import { methodTitle, type ReportingMethod } from "./cost-basis.js";
 import { moneyToSafeCents } from "./fx.js";
 import { monthReference } from "./movement-key.js";
 import type { LyPosting } from "./projection-types.js";
@@ -25,7 +25,7 @@ export function monthEnd(month: string): string {
 }
 
 /** One movement of a monthly entry, as the owner reads it. */
-export type MonthRow = { reference: string; date: string; type: string; ticker: string; isin: string; eur_amount: number; cost_basis?: number; gain_loss?: number; usd?: number; postings: string[] };
+export type MonthRow = { reference: string; date: string; type: string; ticker: string; isin: string; quantity?: number; eur_amount: number; cost_basis?: number; gain_loss?: number; usd?: number; postings: string[] };
 export const MONTH_PAGE = 40;
 
 /** Each side by itself. Netting would hide turnover, fees and realised losses. */
@@ -51,18 +51,31 @@ export function groupMonth(projection: TradesProjection, options: unknown, run: 
   if (date > run.covered) return `Everything up to ${run.covered} is known, but the month ends on ${date}. Repeat with a reading that goes on for at least 7 days after it.`;
   const booked = projection.planned.find(entry => entry.kind === "result" && entry.row.status === "duplicate"), held = projection.planned.find(entry => entry.kind === "result" && entry.row.status === "skipped");
   if (!projection.commands.length && !held) return undefined;
-  if (booked?.kind === "result") return `${wrapUntrustedOcr(booked.row.reference)}: ${booked.row.skip_reason} One entry cannot be made of a month that is partly booked. Book the rest of such a month with one entry per trade.`;
+  if (booked?.kind === "result") {
+    const remaining = projection.planned.flatMap(entry => entry.kind === "command" ? [entry.command.reference] : entry.row.status === "skipped" ? [entry.row.reference] : []);
+    const names = remaining.slice(0, 20).map(key => wrapUntrustedOcr(key)).join(", ");
+    return `${wrapUntrustedOcr(booked.row.reference)}: ${booked.row.skip_reason} One entry cannot be made of a month that is partly booked. Still unbooked: ${names}${remaining.length > 20 ? ` and ${remaining.length - 20} more` : ""}.`;
+  }
   if (held?.kind === "result") return `${wrapUntrustedOcr(held.row.reference)} (${held.row.type}, ${held.row.date}) cannot be booked yet: ${held.row.skip_reason} One entry has to hold the whole month.`;
   const { commands } = projection;
   const reference = monthReference(account, month, commands.map(command => command.reference)), postings = totals(commands);
   if (!postings) return "The amounts of the month are too large to add up exactly. Book it with one entry per trade.";
+  const orders = new Map(run.rows.filter(row => row.type === "Buy" || row.type === "Sell").map(row => [row.reference, row]));
+  for (const command of commands) {
+    const order = orders.get(command.reference);
+    if (!order) continue;
+    if (order.ccy === "EUR" && ![0, 1].includes(order.fx_rate)) return `${wrapUntrustedOcr(order.reference)}: an EUR trade cannot have a foreign exchange rate.`;
+    if (!order.isin.trim()) return `${wrapUntrustedOcr(order.reference)}: the ISIN of the security is missing.`;
+  }
   const rows = commands.map((command): MonthRow => ({
     reference: command.reference, date: command.date, type: command.tradeType, ticker: command.ticker, isin: command.isin ?? "", eur_amount: command.resultRow.eur_amount,
+    ...(orders.has(command.reference) ? { quantity: orders.get(command.reference)!.quantity } : {}),
     ...(command.resultRow.cost_basis === undefined ? {} : { cost_basis: command.resultRow.cost_basis }), ...(command.resultRow.gain_loss === undefined ? {} : { gain_loss: command.resultRow.gain_loss }), ...(command.resultRow.pool ? { usd: command.resultRow.pool.pool_usd } : {}),
     postings: command.postings.map(posting => `${posting.type} ${posting.accounts_id}${posting.accounts_dimensions_id === undefined ? "" : `/${posting.accounts_dimensions_id}`} ${posting.amount.toFixed(2)}`),
   }));
   const details_sha256 = createHash("sha256").update(canonicalPlanJson(rows)).digest("hex"), sells = commands.filter(command => command.tradeType === "Sell"), gains_method = sells.find(command => command.gains_method)?.gains_method;
-  const title = `Lightyear ${month} trades (${rows.length}) ${reporting_method} ${details_sha256.slice(0, 24)}`;
+  const method = commands.find(command => command.cost_basis)?.cost_basis?.method ?? gains_method;
+  const title = `Lightyear ${month} trades (${rows.length}) ${reporting_method} ${details_sha256.slice(0, 24)}${method ? methodTitle(method) : ""}`;
   const count = (type: string) => rows.filter(row => row.type === type).length;
   const summary = { month, lightyear_account: account, reporting_method, reconciliation_id: parsed.data.reconciliation_id, buys: count("Buy"), sells: count("Sell"), conversions: count("Conversion"), details_sha256 };
   const command: TradeCommand = {

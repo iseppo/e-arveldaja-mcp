@@ -23,7 +23,7 @@ If the user says they recently changed data in the e-arveldaja web UI or asks fo
 
 ## Step 0: Offer fresh data from connected sources
 
-First run `accounting_inbox` with mode "scan" and read `source_updates` (if it is unavailable, check the company's bank accounts: LHV = IBAN starting EE..77, Wise = name Wise or BIC TRWI). If the company uses LHV, Wise or Lightyear and that provider's MCP tools are in your tool list, offer once per conversation, before the checklist, in one grouped question with the recommended default yes, to fetch the month's updates through those MCPs. Follow the **Accounting Inbox** workflow's Step 1b. Under the monthly Lightyear frequency the month's trades become bookable once the month has ended; under per-trade they are bookable through yesterday UTC. Never fetch without the owner's yes.
+First run `accounting_inbox` with mode "scan" and read `source_updates` (if it is unavailable, check the company's bank accounts: LHV = IBAN starting EE..77, Wise = name Wise or BIC TRWI). If the company uses LHV, Wise or Lightyear and that provider's MCP tools are in your tool list, offer once per conversation, before the checklist, in one grouped question with the recommended default yes, to fetch the month's updates through those MCPs. Follow the **Accounting Inbox** workflow's Step 1b. Lightyear bookings use complete days through seven days before the UTC reading date. A monthly entry waits until that includes the whole month. Never fetch without the owner's yes.
 
 ## Step 1: Run the checklist
 

@@ -34,7 +34,7 @@ const fullActivitySchema = z.object({
     .describe("All unfiltered listActivity pages, size 50, zero-based. response is the original object with instruments, items, hasMore."),
   short_pages: z.array(z.number().int().nonnegative()).max(MAX_PAGES).optional()
     .describe("Only after activity_page_size: numbers of the pages that you read again and that again have fewer than 50 items although more follow."),
-  reconciled: z.literal(true).optional().describe("For drafts only. Owner checked account mapping, complete executions, cash and positions, FX links and prior bookings."),
+  reconciled: z.literal(true).optional().describe("For drafts only. Owner checked account mapping, complete executions, cash, positions and prior bookings."),
 }).strict();
 export const activitySchema = fullActivitySchema.partial({ account_id: true, booked_through: true, pages: true }).extend({
   page_files: z.array(z.object({ page: z.number().int().nonnegative(), path: z.string().min(1).max(4096) }).strict()).min(1).max(MAX_PAGES).optional()
@@ -140,7 +140,7 @@ function readActivity(input: unknown) {
     from = data.month + "-01"; to = monthEnd(data.month);
     if (data.booked_through < to) {
       throw new ActivityCheckError("month_not_closed",
-        `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: readable from ${to}, bookable from ${addUtcDays(to, 1)} UTC (booking needs the month end before today). For a part of a month use from/through instead of month.`);
+        `booked_through ${data.booked_through} is before the month end ${to}. A month can be read only once it has ended: readable from ${to}, bookable from ${completeFrom(to)} UTC (allow for late settlements). For a part of a month use from/through instead of month.`);
     }
   } else {
     // A window replaces the closed-month rule with an equivalent guarantee:

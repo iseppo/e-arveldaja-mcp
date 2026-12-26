@@ -1,3 +1,4 @@
+import { LIGHTYEAR_OVERLAP_DAYS } from "../ledger-evidence/windows.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate } from "../strict-date.js";
@@ -19,19 +20,33 @@ export type MovementList = Map<string, ListedMovement>;
 const FIELDS = ["date", "reference", "broker_reference", "ticker", "isin", "type", "quantity", "quantity_text", "ccy", "price_per_share", "gross_amount", "fx_rate", "fee", "net_amount", "tax_amount", "rate_from_amounts"] as const satisfies ReadonlyArray<keyof StatementRow>;
 const pack = (row: StatementRow) => JSON.stringify(FIELDS.map(field => row[field] ?? null));
 const unpack = (line: string) => Object.fromEntries((JSON.parse(line) as unknown[]).flatMap((value, index) => value === null ? [] : [[FIELDS[index]!, value]])) as unknown as StatementRow;
-interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone" }> }
-const isPacked = (lines: unknown): lines is string[] => Array.isArray(lines) && lines.length > 0 && lines.every(line => { try { const row = unpack(line); return typeof row.date === "string" && typeof row.reference === "string" && typeof row.type === "string" && Number.isFinite(row.net_amount); } catch { return false; } });
-export const isMovementMonth = (row: MovementMonth) => typeof row.lightyear_account === "string" && Number.isSafeInteger(row.broker_account) && (row.broker_dimension_id === null || Number.isSafeInteger(row.broker_dimension_id)) && /^\d{4}-\d{2}$/.test(row.month) &&
-  typeof row.movements === "object" && row.movements !== null && Object.values(row.movements).every(entry => isPacked(entry.rows) && Number.isSafeInteger(entry.count) && entry.count > 0 && (entry.changed === undefined || entry.changed === "gone" || isPacked(entry.changed)));
+export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone" }> }
+function isPacked(lines: unknown, key: string, month: string): lines is string[] {
+  return Array.isArray(lines) && lines.length > 0 && lines.every(line => {
+    try {
+      if (typeof line !== "string") return false;
+      const row = unpack(line), day = parseLightyearDate(row.date);
+      return isStrictDate(day) && day.slice(0, 7) === month && row.reference === key && key.trim() !== "" &&
+        [row.type, row.ccy, row.ticker, row.isin].every(text => typeof text === "string") &&
+        [row.broker_reference, row.quantity_text].every(text => text === undefined || typeof text === "string") &&
+        [row.quantity, row.price_per_share, row.gross_amount, row.fee, row.fx_rate, row.net_amount, row.tax_amount].every(Number.isFinite) &&
+        (row.rate_from_amounts === undefined || row.rate_from_amounts === true);
+    } catch { return false; }
+  });
+}
+export const isMovementMonth = (row: MovementMonth) => !!row && typeof row.lightyear_account === "string" && Number.isSafeInteger(row.broker_account) && (row.broker_dimension_id === null || Number.isSafeInteger(row.broker_dimension_id)) && /^\d{4}-\d{2}$/.test(row.month) &&
+  typeof row.movements === "object" && row.movements !== null && !Array.isArray(row.movements) && Object.entries(row.movements).every(([key, entry]) => entry &&
+    isPacked(entry.rows, key, row.month) && Number.isSafeInteger(entry.count) && entry.count > 0 && (entry.changed === undefined || entry.changed === "gone" || isPacked(entry.changed, key, row.month)));
 const monthKey = (row: AccountScope & { month: string }) => [row.lightyear_account, row.broker_account, row.broker_dimension_id, row.month].join("|");
+export function validateMovementMonths(rows: readonly MovementMonth[]): MovementMonth[] {
+  if (!rows.every(isMovementMonth) || new Set(rows.map(monthKey)).size !== rows.length) throw new Error("Invalid Lightyear movements.");
+  return [...rows];
+}
 export const movementStore = createConnectionScopedBundleStore<MovementMonth>({
   besideRulesFile: true,
   fileName: "lightyear-movement-list.json", label: "Lightyear movements that were read",
   keyOf: monthKey, maxEntries: Number.MAX_SAFE_INTEGER,
-  normalizeOwn: rows => {
-    if (!rows.every(isMovementMonth)) throw new Error("Invalid Lightyear movements.");
-    return [...rows];
-  },
+  normalizeOwn: validateMovementMonths,
 });
 
 export const dayOf = (movement: Pick<ListedMovement, "rows">) => parseLightyearDate(movement.rows[0]!.date);
@@ -42,12 +57,11 @@ export function savedMovements(scope: AccountScope): MovementList {
 }
 
 /** What an entry is made from, and both sources show. The printed rate and price have other decimals in each of them. */
-const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows.map(row => [row.type, row.ccy, row.ticker, row.quantity.toFixed(9), ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
+export const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows.map(row => [row.type, row.ccy, row.ticker, row.quantity.toFixed(9), ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
 export const showsTheSame = (one: readonly StatementRow[], other: readonly StatementRow[]) => factsShown(one) === factsShown(other);
 
 /** The first day that a reading has to show, when everything up to `covered` is known: movements can appear for two weeks. */
-const OVERLAP = 14;
-export const neededFrom = (covered: string) => addUtcDays(covered, 1 - OVERLAP);
+export const neededFrom = (covered: string) => addUtcDays(covered, 1 - LIGHTYEAR_OVERLAP_DAYS);
 
 /** `from`: the first day read. `through`: the last day on which nothing can appear any more. */
 export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string }
@@ -65,11 +79,12 @@ export function withReading(list: MovementList, reading: Reading, since: string,
   for (const [key, group] of groups) {
     const day = parseLightyearDate(group[0]!.date);
     if (key.trim() === "" || !isStrictDate(day) || day < first || day > reading.through) continue;
-    const rows = group.map(({ row_index: _, file_row: __, ...row }): StatementRow => row), count = Math.max(1, new Set(rows.flatMap(row => row.broker_reference ?? [])).size), known = next.get(key);
+    const rows = group.map(({ row_index: _, file_row: __, ...row }): StatementRow => row), count = rows.every(row => row.type === "Conversion")
+      ? Math.max(Math.ceil(rows.length / 2), new Set(rows.flatMap(row => row.broker_reference ?? [])).size) : rows.length, known = next.get(key);
     if (!known) { next.set(key, { rows, count }); if (day <= covered) added.push(key); continue; }
     const { changed: _, ...entry } = known;
     // A key that two movements share says nothing about one of them.
-    next.set(key, { ...entry, count: Math.max(count, known.count), ...(count > 1 || known.count > 1 || showsTheSame(known.rows, rows) ? {} : { changed: rows }) });
+    next.set(key, { ...entry, rows: count > known.count ? rows : entry.rows, count: Math.max(count, known.count), ...(count > 1 || known.count > 1 || showsTheSame(known.rows, rows) ? {} : { changed: rows }) });
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);
@@ -78,7 +93,13 @@ export function withReading(list: MovementList, reading: Reading, since: string,
   return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added };
 }
 
-export const coveredThrough = (scope: AccountScope, since: string) => { const saved = factsOf("reading", scope)[0]?.covered_through; return saved !== undefined && saved > since ? saved : since; };
+export function coveredThrough(scope: AccountScope, since: string, list?: MovementList): string {
+  const saved = factsOf("reading", scope)[0];
+  if (!saved || saved.covered_through <= since) return since;
+  // A lost list cannot vouch for a day, even when the file of account facts survived.
+  if (saved.movement_count !== undefined && saved.movement_count !== (list ?? savedMovements(scope)).size) return since;
+  return saved.covered_through;
+}
 /** Months that lie wholly more than two weeks before the start are not needed. */
 export function saveMovements(scope: AccountScope, list: MovementList, since: string, covered_through: string): void {
   const months = new Map<string, MovementMonth["movements"]>(), first = neededFrom(since);
@@ -92,7 +113,7 @@ export function saveMovements(scope: AccountScope, list: MovementList, since: st
   const others = (movementStore.read() ?? []).filter(row => !isOfAccount(row, scope));
   movementStore.replace([...others, ...[...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, movements]) => ({ ...scope, month, movements }))]);
   // Last: without the movements the days are not known.
-  accountFacts.upsert([{ ...scope, kind: "reading", covered_through }]);
+  accountFacts.upsert([{ ...scope, kind: "reading", covered_through, movement_count: [...months.values()].reduce((count, month) => count + Object.keys(month).length, 0) }]);
 }
 
 /** Why a reading that starts later is refused. */

@@ -7,7 +7,7 @@ import { HttpClient } from "../http-client.js";
 import type { Config } from "../config.js";
 import type { Account, AccountDimension, Journal, Posting } from "../types/api.js";
 import { validatePostingDimensions } from "../account-validation.js";
-import { dayAfter } from "../financial-period.js";
+import { addUtcDays } from "../date-utils.js";
 import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import type { StartFact } from "./account-facts.js";
 import type { ReportingMethod } from "./cost-basis.js";
@@ -16,6 +16,7 @@ import { incomeOf, planLightyearDistributions } from "./distribution-planner.js"
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
 import { canonicalPoolPostings, isEurJournal, type PoolPosting } from "./journal-evidence.js";
 import { baseNumber, withDigest } from "./numbers.js";
+import { statementDayOf } from "./pool-order.js";
 import type { Opening } from "./positions.js";
 import type { LyPosting } from "./projection-types.js";
 import type { Replay } from "./replay.js";
@@ -123,7 +124,7 @@ export interface SimulateParams {
 
 function rowDay(row: AccountStatementRow): string | null {
   const ts = lightyearTimestampSeconds(row.date);
-  return ts === null ? null : new Date(ts * 1000).toISOString().slice(0, 10);
+  return ts === null ? null : statementDayOf(ts);
 }
 
 function cents(amount: number): number {
@@ -151,7 +152,7 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
   const { accounts, opening, rows } = params, ledger: Journal[] = [], journals: ProposedJournal[] = [], reviews: RebuildReview[] = [], warnings: string[] = [];
   const start: StartFact = {
     kind: "start", lightyear_account: params.lightyearAccount.toUpperCase(), broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id ?? null,
-    as_of: opening.as_of, usd_cents: opening.usd_cents, eur_cents: opening.eur_cents, basis: "ecb", rate: opening.rate, rate_date: opening.as_of, last_journal_id: 0, seen_from: dayAfter(opening.as_of), before: [],
+    as_of: opening.as_of, usd_cents: opening.usd_cents, eur_cents: opening.eur_cents, basis: "ecb", rate: opening.rate, rate_date: opening.as_of, last_journal_id: 0, seen_from: addUtcDays(opening.as_of, 1), before: [],
   };
   const look = () => runOver({ start, rows, through: params.period.to, journals: ledger, ...(params.frozen ? { frozen: params.frozen } : {}), ...(params.ecb ? { ecb: params.ecb } : {}) });
   type Command = { reference: string; date: string; title: string; postings: LyPosting[] };
@@ -166,7 +167,7 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
     }
   };
 
-  const first = await look(), period = { from: dayAfter(opening.as_of), to: params.period.to };
+  const first = await look(), period = { from: addUtcDays(opening.as_of, 1), to: params.period.to };
   const { distributions, warnings: valued } = await incomeOf(first, period, params.ecb, params.frozen);
   const income = planLightyearDistributions({
     run: first, distributions, warnings: valued,
@@ -188,11 +189,18 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
       gainAccount: accounts.gain_account, lossAccount: accounts.loss_account, feeAccount: accounts.trade_fee_account, fxAccount: accounts.fx_account,
     },
   });
-  book("trade", trades.commands);
+  // A later starting export cannot say how much USD was available to spend.
+  const gap = params.period.from > period.from;
+  if (!gap) book("trade", trades.commands);
+  const missing = (reference: string) => {
+    warnings.push(`${reference}: FX review [usd_pool_statement_gap] — the export starts after ${period.from}.`);
+    reviews.push({ reference, source: "trade", status: "skipped", reason: "usd_pool_statement_gap" });
+  };
   for (const entry of trades.planned) {
-    if (entry.kind !== "result") continue;
+    if (entry.kind === "command") { if (gap) missing(entry.command.reference); continue; }
     const { reference, date, status, skip_reason } = entry.row;
-    if (status === "no_entry_needed") journals.push({ document_number: `LY:${reference}`, date, source: "trade", journal_free: true, postings: [] });
+    if (gap && status === "no_entry_needed") missing(reference);
+    else if (status === "no_entry_needed") journals.push({ document_number: `LY:${reference}`, date, source: "trade", journal_free: true, postings: [] });
     else reviews.push({ reference, source: "trade", status, ...(skip_reason !== undefined ? { reason: skip_reason } : {}) });
   }
   warnings.push(...trades.warnings);
@@ -210,7 +218,7 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
     return day === null || (day > opening.as_of && day <= params.to);
   });
   const gainsRows = params.gainsCsv === null ? null : parseCapitalGains(params.gainsCsv);
-  const replayFrom = new Date(Date.parse(`${opening.as_of}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  const replayFrom = addUtcDays(opening.as_of, 1);
   // The export's own coverage, never the replay/report bounds (rr-lightyear #1): the declared period, else
   // what its rows prove — a row at or before the opening (as book_lightyear_trades without a file-name
   // period), otherwise coverage starts at its first row. The production gap check reads this period.

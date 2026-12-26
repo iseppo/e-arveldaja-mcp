@@ -7,7 +7,7 @@ import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { resetAccountingRulesCache, saveLightyearBookingFrequency } from "../accounting-rules.js";
-import { tradeHistory } from "../lightyear/trade-history.js";
+import { savedMovements } from "../lightyear/movement-list.js";
 import { useMovementKeys } from "../__fixtures__/lightyear-names.js";
 import type { Journal } from "../types/api.js";
 import type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-investments.js";
@@ -52,7 +52,7 @@ function dividend(time: string, gross: number, tax: number, currency = "EUR") {
 /** Items newest first by bookedTime, as listActivity returns them. */
 function activity(items: Array<{ bookedTime: string }>, window: Record<string, string> = { from: "2026-03-01", through: "2026-03-19" }) {
   const sorted = [...items].sort((a, b) => b.bookedTime.localeCompare(a.bookedTime));
-  return { account_id: "acct-example", booked_through: TODAY, reconciled: true, ...window,
+  return { account_id: "acct-example", booked_through: TODAY, reconciled: true, read_from: "2025-12-18", ...window,
     pages: [{ page: 0, response: { hasMore: false, items: sorted, instruments: { eur: EUR_ASSET, usd: USD_ASSET, fund: FUND_ASSET } } }] };
 }
 
@@ -96,7 +96,7 @@ const sign = (reconciliation_id: string) => ({ complete_statement_confirmed: tru
 const late = (fill: string, booked: string, value = 100) => ({ ...order(fill, "BUY", value, 1), bookedTime: booked });
 const monthArgs = (month: string, as_of: string, lots: unknown[] = []) => ({ reporting_method: "efs_micro_abridged_cost",
   monthly_mixed: { ...sign(`${month}-OPEN`), month }, cost_basis: { ...sign(`${month}-OPEN`), method: "fifo", as_of, lots } });
-const mcpMonth = (items: Array<{ bookedTime: string }>, month: string, as_of: string, lots: unknown[] = [], read_from = month + "-01") =>
+const mcpMonth = (items: Array<{ bookedTime: string }>, month: string, as_of: string, lots: unknown[] = [], read_from = "2025-12-18") =>
   ({ mcp_activity: activity(items, { month, read_from }), ...monthArgs(month, as_of, lots) });
 const fifo = (id: string, as_of: string, lots: unknown[] = []) => ({ reporting_method: "efs_fair_value", cost_basis: { ...sign(id), method: "fifo", as_of, lots } });
 
@@ -106,10 +106,10 @@ describe("a fill that settled after its month was read", () => {
     const lateJan = late("2026-01-31T20:00:00Z", "2026-02-01T08:00:00Z", 50);
     // January was read before lateJan settled: it is not in January's pages.
     const january = await tool.book(mcpMonth([order("2026-01-10T10:00:00Z", "BUY", 100, 1)], "2026-01", "2025-12-31"));
-    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    expect(january.exec.payload.month?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
     tool.ledger.get(9001)!.registered = true;
     const february = await tool.run(mcpMonth([lateJan, order("2026-02-10T10:00:00Z", "BUY", 100, 1)], "2026-02", "2026-01-31",
-      january.exec.payload.cost_basis!.closing_lots, "2026-01-31"));
+      january.exec.payload.cost_basis!.closing_lots, "2026-01-18"));
     expect((february.payload as Payload).category, JSON.stringify(february.payload)).toBe("lightyear_cost_basis_review");
     expect(String((february.payload as Payload).error)).toContain("2026-01-31 Buy SAP 50.00 EUR");
     expect(tool.created).toHaveLength(1);
@@ -121,37 +121,38 @@ describe("a fill that settled after its month was read", () => {
     expect(january.exec.payload.created, JSON.stringify(january.dry.payload)).toBe(1);
     const lateJan = late("2026-01-31T20:00:00Z", "2026-02-01T08:00:00Z", 50);
     const items = [lateJan, order("2026-02-10T10:00:00Z", "BUY", 100, 1)];
-    const refused = await tool.run({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-31" }) });
+    const refused = await tool.run({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-17" }) });
     expect(JSON.stringify(refused.payload), "named").toContain("OR-20260131T200000-BUY-EUR-SAP-1");
     expect(tool.created).toHaveLength(1);
     // A window that includes its fill day books it; then February's month form books the rest.
     const window = await tool.book({ mcp_activity: activity([lateJan], { from: "2026-01-31", through: "2026-01-31" }) });
     expect(window.exec.payload.created, JSON.stringify(window.dry.payload)).toBe(1);
-    const february = await tool.book({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-31" }) });
+    const february = await tool.book({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-17" }) });
     expect(february.exec.payload.created, JSON.stringify(february.dry.payload)).toBe(1);
     expect(tool.created).toHaveLength(3);
   });
 });
 
 describe("cost_basis windows and fills dated before the window", () => {
-  it("BLOCKER-2: a preview keeps the claim of a cost_basis trade whose journal was deleted, so the next window cannot pass continuity", async () => {
+  it("BLOCKER-2: a preview reopens a deleted trade without losing its row, and checks the next opening", async () => {
     const tool = trades();
     const items = [order("2026-03-02T10:00:00Z", "BUY", 100, 1), order("2026-03-03T10:00:00Z", "BUY", 50, 0)];
     const w1 = await tool.book({ mcp_activity: activity(items, { from: "2026-03-01", through: "2026-03-05" }), ...fifo("W1", "2026-02-28") });
     expect(w1.exec.payload.created, JSON.stringify(w1.dry.payload)).toBe(2);
     for (const journal of tool.ledger.values()) journal.registered = true;
-    tradeHistory.reset();
-    const first = tradeHistory.read()!.find(row => row.kind === "Buy" && row.cost_basis && !row.position_checkpoint)!;
-    expect(first, "a non-final cost_basis row").toBeDefined();
-    tool.ledger.get(first.journal_id!)!.is_deleted = true;
+    const key = "OR-20260302T100000-BUY-EUR-SAP-1";
+    const first = [...tool.ledger.values()].find(journal => journal.document_number?.includes(key));
+    expect(first?.id).toBe(9001);
+    first!.is_deleted = true;
     const again = await tool.run({ mcp_activity: activity(items, { from: "2026-03-01", through: "2026-03-05" }) });
-    expect(again.payload.new_entries, JSON.stringify(again.payload)).toBe(0);
-    expect(JSON.stringify(again.payload)).toMatch(/journal 9001\) was deleted in e-arveldaja, but later entries were calculated from it: journal 9002/);
-    tradeHistory.reset();
-    expect(tradeHistory.read()!.map(row => row.reference)).toContain(first.reference);
-    const w2 = await tool.run({ mcp_activity: activity([order("2026-03-10T10:00:00Z", "BUY", 30, 0)], { from: "2026-03-06", through: "2026-03-12" }),
+    expect(again.payload.new_entries, JSON.stringify(again.payload)).toBe(1);
+    expect(again.payload.results[0]).toMatchObject({ status: "would_create", reference: expect.stringContaining(key) });
+    expect(again.payload.duplicates_skipped).toBe(1);
+    expect(savedMovements({ lightyear_account: ACCOUNT, broker_account: 1120, broker_dimension_id: null }).has(key)).toBe(true);
+    const w2 = await tool.run({ mcp_activity: activity([order("2026-03-10T10:00:00Z", "BUY", 30, 0), ...items], { from: "2026-03-06", through: "2026-03-12" }),
       ...fifo("W2", "2026-03-05", w1.exec.payload.cost_basis!.closing_lots) });
-    expect((w2.payload as Payload).category, JSON.stringify(w2.payload)).toBe("lightyear_reading_start");
+    expect((w2.payload as Payload).category, JSON.stringify(w2.payload)).toBe("lightyear_cost_basis_review");
+    expect(JSON.stringify(w2.payload)).toContain(key);
     expect(tool.created).toHaveLength(2);
   });
 
@@ -184,9 +185,9 @@ describe("cost_basis windows and fills dated before the window", () => {
     const tool = trades("2026-01-31");
     const lateFeb = late("2026-02-28T15:00:00Z", "2026-03-02T08:00:00Z", 50);
     const february = await tool.book(mcpMonth([order("2026-02-10T10:00:00Z", "BUY", 100, 1), lateFeb], "2026-02", "2026-01-31"));
-    expect(february.exec.payload.mixed_summary?.journal_id, JSON.stringify(february.dry.payload)).toBe(9001);
+    expect(february.exec.payload.month?.journal_id, JSON.stringify(february.dry.payload)).toBe(9001);
     tool.ledger.get(9001)!.registered = true;
-    const march = await tool.book({ mcp_activity: activity([lateFeb, order("2026-03-10T10:00:00Z", "BUY", 30, 0)], { from: "2026-03-01", through: "2026-03-19" }),
+    const march = await tool.book({ mcp_activity: activity([order("2026-02-10T10:00:00Z", "BUY", 100, 1), lateFeb, order("2026-03-10T10:00:00Z", "BUY", 30, 0)], { from: "2026-03-01", through: "2026-03-19" }),
       reporting_method: "efs_micro_abridged_cost", cost_basis: { ...sign("MAR-OPEN"), method: "fifo", as_of: "2026-02-28", lots: february.exec.payload.cost_basis!.closing_lots } });
     expect(march.exec.payload.created, JSON.stringify(march.dry.payload)).toBe(1);
     expect((tool.created[1] as { effective_date?: string }).effective_date).toBe("2026-03-10");
@@ -199,9 +200,9 @@ describe("the frequency check without and around the account", () => {
 
   it("MINOR-4: a renamed CSV without lightyear_account is refused when a frequency is recorded for its month", async () => {
     saveLightyearBookingFrequency({ lightyear_account: ACCOUNT, frequency: "monthly", effective_from: "2026-03-01" });
-    statementRows = [csvRow("10/03/2026 10:00:00", "OR-CSVREN")];
+    statementRows = [csvRow("24/02/2026 10:00:00", "OR-BEFORE"), csvRow("10/03/2026 10:00:00", "OR-CSVREN")];
     const tool = setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", { ...tradeArgs, lightyear_account: undefined }, { pool: [poolOpening(0, 0, "1.1", "2026-03-09")] });
-    const refused = await tool.run({ file_path: "/tmp/march.csv" });
+    const refused = await tool.run({ file_path: "/tmp/march.csv", statement_exported_on: TODAY });
     expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_booking_frequency_mismatch");
     expect(String((refused.payload as Payload).error)).toContain("is monthly from 2026-03-01");
     expect(tool.created).toHaveLength(0);
@@ -236,7 +237,7 @@ describe("income from Lightyear MCP across a month boundary", () => {
     const tool = distributions("2026-01-30");
     const lateIncome = { ...dividend("2026-01-31T22:30:00Z", 10, 1.5), bookedTime: "2026-02-01T08:00:00Z" };
     const items = [lateIncome, dividend("2026-02-10T08:00:00Z", 4, 0)];
-    const month = await tool.run({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-31" }) });
+    const month = await tool.run({ mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-17" }) });
     expect(JSON.stringify(month.payload), "named").toContain("IN-20260131T223000-DIVIDEND-EUR-SAP");
     const window = await tool.book({ mcp_activity: activity(items, { from: "2026-01-31", through: "2026-02-28" }) });
     expect(window.exec.payload.new_entries, JSON.stringify(window.dry.payload)).toBe(2);

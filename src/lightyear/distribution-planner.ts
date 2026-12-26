@@ -49,7 +49,7 @@ export function planLightyearDistributions({ run, distributions, warnings, accou
   const checked = rows.map((row): LightyearDistribution => { const valued = booked.has(row.reference) || !isBookableDistribution(row) ? undefined : replay.of(row.reference); return valued?.ok === false ? { ...row, fx_review_reason: valued.reason } : row; });
   const disputed = checked.filter(row => row.fx_review_reason && ["lightyear_own_entry", "reference_journal_conflict"].includes(row.fx_review_reason.code));
   if (disputed.length) notes.push(`${disputed.length} row(s) are held: ${[...new Set(disputed.map(row => `${wrapUntrustedOcr(row.reference)}: ${row.fx_review_reason!.message}`))].slice(0, 5).join(" ")}`);
-  const projection = computeDistributionsProjection({ distributions: checked, booked, seedWarnings: [...warnings, ...notes, ...coverage.notes], ...accounts });
+  const projection = computeDistributionsProjection({ distributions: checked, booked, seedWarnings: [...warnings, ...notes, ...coverage.notes, ...replay.notes], ...accounts });
   if (coverage.questions.length) projection.ownEntries = coverage.questions;
   return projection;
 }

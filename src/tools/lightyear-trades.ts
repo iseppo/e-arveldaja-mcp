@@ -26,7 +26,6 @@ import { parseCapitalGains, type CapitalGainsRow } from "../lightyear/csv.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "../lightyear/fx.js";
 import { activityHelp, activitySchema, wholeHistory } from "../lightyear/mcp-activity.js";
 import { groupMonth, monthEnd, monthlyMixedSchema } from "../lightyear/monthly-mixed.js";
-import { claimOf } from "../lightyear/numbers.js";
 import { samePositions, type Opening } from "../lightyear/positions.js";
 import type { Run } from "../lightyear/run.js";
 import { rowName } from "../lightyear/start.js";
@@ -35,7 +34,7 @@ import type { TradeResultRow, TradesProjection } from "../lightyear/trade-projec
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { gainsAccountConflict, gainsMethodFromFileName } from "../lightyear/file-names.js";
 import { resolveFinancialYearContaining } from "./annual-report.js";
-import { CostMethodDrift, executeLightyearJournals, executionNotes } from "./lightyear-executor.js";
+import { executeLightyearJournals, executionNotes } from "./lightyear-executor.js";
 import { pendingDrafts, renderTradesPayload } from "./lightyear-payloads.js";
 import { buildLightyearExecutionPlanInput, LIGHTYEAR_TRADE_CREATE_CATEGORY, LIGHTYEAR_TRADES_PLAN_DOMAIN, lightyearTradeCommandId } from "./lightyear-plan.js";
 import {
@@ -111,17 +110,33 @@ function bookingFrequencyMismatch(history: readonly LightyearBookingFrequencyEnt
 }
 
 /** The confirmed positions that a plan is calculated from: the saved ones, unless the owner gives the first ones or changes the method. */
-function openingOf(run: Run, given: CostBasisInput | undefined, planned: (opening: Opening, to: string) => TradesProjection): Opening | undefined {
+function openingOf(run: Run, given: CostBasisInput | undefined, target: { account: number; dimension: number | null }, planned: (opening: Opening, to: string) => TradesProjection): Opening | undefined {
   const fact = factsOf("lots", run.scope).find(row => row.as_of >= run.since), saved = fact && { as_of: fact.as_of, method: fact.method, reconciliation_id: fact.reconciliation_id, lots: fact.lots };
+  if (!given && !saved) return undefined;
+  const report = new Set(factsOf("sale_cost", run.scope).filter(row => row.day > run.since).map(row => row.key));
+  const purchases = new Set(run.rows.filter(row => row.type === "Buy").map(row => row.reference));
+  for (const group of run.coverage.groups) {
+    if (group.keys.some(key => report.has(key))) throw new CostBasisError("A sale since the start uses the cost from a gains report. Confirm a new start on or after that sale with reconciled lots before calculating costs.");
+    if (!saved || group.by !== "tool") continue;
+    const buys = group.keys.some(key => {
+      const row = run.coverage.movements.get(key);
+      return row && row.date > saved.as_of && !row.is_cash_fund && purchases.has(key);
+    });
+    if (buys && !group.journals.some(journal => journal.postings?.some(posting => !posting.is_deleted &&
+      posting.accounts_id === target.account && (posting.accounts_dimensions_id ?? null) === target.dimension))) {
+      throw new CostBasisError(`The investment account or dimension differs from entry ${group.ids.join(", ")}. For an account transfer, confirm a new start with reconciled lots after the transfer.`);
+    }
+  }
   if (!given) return saved;
   const { as_of, method, reconciliation_id, lots } = openingLots(given), opening: Opening = { as_of, method, reconciliation_id, lots };
   if (as_of < run.since) throw new CostBasisError(`The opening lots must be those of the start line (${run.since}) or of a later day.`);
-  if (!saved || given.method_change || method !== saved.method) {
-    const early = [...run.coverage.movements.values()].filter(row => row.kind === "trade" && row.date <= as_of && !["booked", "none"].includes(run.coverage.of(row.reference).state)), rows = new Map(run.rows.map(row => [row.reference, row]));
+  if (as_of > run.covered) throw new CostBasisError(`The opening lots cannot be later than ${run.covered}, the last complete day of the reading.`);
+  if (!saved || as_of > saved.as_of || given.method_change || method !== saved.method) {
+    const early = [...run.coverage.movements.values()].filter(row => row.kind === "trade" && !row.is_cash_fund && row.date > run.since && row.date <= as_of && !["booked", "none"].includes(run.coverage.of(row.reference).state)), rows = new Map(run.rows.map(row => [row.reference, row]));
     if (early.length) throw new CostBasisError(`${early.length} trade(s) dated up to ${as_of}, the day of the opening lots, are not booked: ${early.slice(0, 10).map(row => rowName(rows.get(row.reference)!)).join("; ")}. The lots do not cover them, so nothing is booked. ` +
       "Book them first, with opening lots from before them. Once they are in the books, the opening lots must include them.");
-    return opening;
   }
+  if (!saved || given.method_change || method !== saved.method) return opening;
   // The same positions given again, or those of a later day as an earlier answer returned them.
   const wayOut = `The positions of ${saved.as_of} are saved and carried on from there, so cost_basis can be left out. If the saved ones are wrong, confirm a new start (book_lightyear_fx_revaluation, mode "opening") and give the positions of that day.`;
   if (as_of < saved.as_of) throw new CostBasisError(`These opening lots are from ${as_of}. ${wayOut}`);
@@ -168,6 +183,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       const skipInput = args.skip_tickers?.trim() || [...KNOWN_CASH_EQUIVALENT_TICKERS].join(",");
       const skipSet = skipInput.toLowerCase() === "none" ? new Set<string>() : new Set(skipInput.split(",").map(ticker => ticker.trim()).filter(Boolean));
       const hasGainsFile = Boolean(capital_gains_file || capital_gains_file_ref), { activity, input, failure } = await readActivity(api, runtimeSafetyContext, mcp_activity);
+      if (reporting_method !== undefined && !["efs_micro_abridged_cost", "efs_fair_value"].includes(reporting_method)) return planErrorResult("lightyear_reporting_method", "Choose efs_micro_abridged_cost or efs_fair_value.");
       if (mcp_activity !== undefined && (!activity || !input || !activity.reconciled || !lightyear_account || [file_path, file_ref, capital_gains_file, capital_gains_file_ref].some(value => value !== undefined) || (monthly_mixed === undefined
         ? !activity.evidence.current_coverage : !activity.evidence.eligible_for_mixed_draft || !("month" in activity.evidence) || monthly_mixed.month !== activity.evidence.month))) {
         return planErrorResult("lightyear_activity_review", (failure ? `${failure.code}: ${failure.reason} ` : "") + (monthly_mixed === undefined
@@ -212,6 +228,8 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       if (cost_basis !== undefined && (!reporting_method || hasGainsFile || args.skip_tickers !== undefined)) {
         return planErrorResult("lightyear_cost_basis_review", "Use reconciled opening lots, a complete statement and an explicit reporting method. Omit the broker gains file and ticker filters.");
       }
+      if (earlier_gains_method && !earlierGainsMethodSchema.safeParse(earlier_gains_method).success) return planErrorResult("lightyear_cost_method_review", "earlier_gains_method requires the owner's confirmation of the earlier method.");
+      if (capital_gains_method_change && !methodChangeSchema.safeParse(capital_gains_method_change).success) return planErrorResult("lightyear_cost_method_review", "Confirm the change of method, its reason and consideration of the comparative figures.");
       if (!hasGainsFile && (capital_gains_method !== undefined || capital_gains_method_change !== undefined)) return planErrorResult("lightyear_cost_method_review", "capital_gains_method and capital_gains_method_change need a gains file.");
       if (monthly_mixed !== undefined && (!reporting_method || args.skip_tickers !== undefined || (cost_basis && cost_basis.reconciliation_id !== monthly_mixed.reconciliation_id))) {
         return planErrorResult("lightyear_monthly_review", "Use a complete month with one reconciliation ID and reporting method. Omit ticker filters.");
@@ -262,11 +280,8 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         // One frequency in a month.
         let history: LightyearBookingFrequencyEntry[];
         try { history = frequencyHistory(account); } catch (error) { return { error: planErrorResult("lightyear_booking_frequency_unreadable", error instanceof Error ? error.message : String(error)) }; }
-        const monthly = new Map<string, number[]>();
-        for (const journal of run.journals) { const claim = journal.is_deleted ? undefined : claimOf(String(journal.document_number ?? "")); if (claim?.kind === "month" && claim.account.toUpperCase() === account) monthly.set(claim.month, [...monthly.get(claim.month) ?? [], journal.id!]); }
         const hold: LightyearTradesPlanInput["hold"] = monthly_mixed ? undefined : (date, isTrade) => {
-          const month = date.slice(0, 7), ids = monthly.get(month);
-          if (ids) return { ids, message: `The month ${month} already has a monthly Lightyear journal for this account (${ids.join(", ")}). Finish a month with one frequency; do not add individual entries to it.` };
+          const month = date.slice(0, 7);
           // A fill dated before the window settled after the previous window was read.
           return isTrade && activity?.window && date < activity.period.from && effectiveLightyearBookingFrequency(history, month)?.frequency === "monthly"
             ? { ids: [], message: `Filled on ${date} (UTC), before this window, and settled after the previous read. ${month} is booked as one monthly journal: check that this trade is in it. Not booked individually.` } : undefined;
@@ -276,9 +291,27 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         const planWith = (opening: Opening | undefined, days: { from: string; to: string }) => planLightyearTrades({
           run, period: days, ...(opening ? { opening } : {}), ...(reporting_method ? { reporting_method } : {}), gainsRows, ...(gainsMethod ? { gains_method: gainsMethod } : {}), skipSet, accounts, ...(hold ? { hold } : {}),
         });
-        const opening = hasGainsFile || !reporting_method || args.skip_tickers !== undefined ? undefined : openingOf(run, cost_basis, (from, to) => planWith(from, { from: dayAfter(run.since), to }));
+        let opening: Opening | undefined;
+        try {
+          if (!hasGainsFile && reporting_method && args.skip_tickers === undefined) opening = openingOf(run, cost_basis, { account: investment_account, dimension: await resolvedDimension(api, investment_account, investment_dimension_id) }, (from, to) => planWith(from, { from: dayAfter(run.since), to }));
+        } catch (error) {
+          if (!(error instanceof CostBasisError)) throw error;
+          return { error: toolError({ error: error.message, category: "lightyear_cost_basis_review", retry: "never", mutation_occurred: false, needs_decision: run.coverage.questions }) };
+        }
         const projection = planWith(opening, period);
         if (projection.gainsMethodMissing) return askMethod();
+        // Fee treatment changes the carrying value, including on future sales. Renaming a journal does not change it.
+        const policy = reporting_method ?? "efs_fair_value";
+        const conflict = run.journals.find(journal => {
+          if (journal.is_deleted || !journal.effective_date || journal.effective_date.slice(0, 10) <= run.since) return false;
+          const title = journal.title ?? "";
+          const prior = /^Lightyear (?:Buy: .* \[|\d{4}-\d{2} trades \(\d+\) )(efs_micro_abridged_cost|efs_fair_value)\b/.exec(title)?.[1] ??
+            (title.startsWith("Lightyear Buy: ") ? "efs_fair_value" : undefined);
+          return prior && prior !== policy;
+        });
+        if (conflict && projection.commands.some(command => command.tradeType === "Buy" || command.tradeType === "Sell")) {
+          return { error: planErrorResult("lightyear_cost_basis_review", `The proposed fee treatment conflicts with earlier trades (entry ${conflict.id}). Reconcile the company's reporting method and prior carrying values before continuing. A gains file alone does not establish their carrying value.`) };
+        }
         const shown = new Set(projection.planned.flatMap(entry => entry.kind === "command" ? [entry.command.reference, entry.command.conversion_reference ?? ""] : [entry.row.reference]));
         projection.warnings.push(...month ? source.notes : readingNotes(run, source, source.rows), ...unknownTypesWarning(source.rows), ...stillOpen(run, shown));
         const pendingDuplicates = pendingDrafts(run.coverage, new Set(projection.duplicates.map(row => row.reference)));
@@ -288,6 +321,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         const basis = cost_basis ?? (gainsMethod && first ? { method: gainsMethod, as_of: dayBefore(first) } : undefined);
         if (change && !basis) return { error: planErrorResult("lightyear_cost_method_review", "Use the original account statement with its dates in the file name, starting on the first day of the financial year.") };
         const decision: MethodDecision = {
+          since: run.since,
           ...(earlier_gains_method ? { stated: earlier_gains_method.method } : {}),
           ...(change && basis ? { change: { method: basis.method, from: dayAfter(basis.as_of), confirmed: change } } : {}),
         };
@@ -320,7 +354,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
             projection.warnings.push("Lightyear MCP activity has no capital gains report. To book sales from MCP, reconcile the opening holdings once (cost_basis as of the day before the window) or use the Account Statement CSV route with its capital gains file.");
           }
         }
-        return { run, projection, decision, trades, snapshots, sourcePaths, pendingDuplicates, fxOutcomes: run.rates, fingerprint: tradesFingerprint(projection, { ...normalizedArgs, ...approvedAnswers(run) }) };
+        return { run, projection, decision, trades, snapshots, sourcePaths, pendingDuplicates, fxOutcomes: run.rates, fingerprint: tradesFingerprint(projection, { ...normalizedArgs, ...approvedAnswers(run, projection.duplicates) }) };
       };
       const view = { ...(reporting_method ? { reportingMethod: reporting_method as ReportingMethod } : {}), ...(monthly_page === undefined ? {} : { page: monthly_page }) };
 
@@ -357,23 +391,17 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         if ("error" in built) return built.error;
         const { run, projection, decision, trades, snapshots, fingerprint, pendingDuplicates } = built, drift = planDrift(plan, snapshots, fingerprint), change = cost_basis?.method_change ?? capital_gains_method_change;
         if (drift) return drift;
-        let execution;
-        try {
-          execution = await executeLightyearJournals({
-            api, run, commands: projection.commands, commandId: lightyearTradeCommandId, category: LIGHTYEAR_TRADE_CREATE_CATEGORY, tool: "book_lightyear_trades",
-            auditDetails: command => command.auditDetails, facts: projection.facts ?? [],
-            ...(projection.costMethod ? { costMethod: { plan: projection.costMethod, decision, trades } } : {}),
-            ...(projection.costMethod?.periods.some(period => period.from) ? { stillAllowed: async () => {
-              if (await movedYearStart(api, projection.costMethod, projection.methodChange, false)) return false;
-              if (!change) return true;
-              const { to: method, as_of } = projection.methodChange!, review = await reviewMethodChange(api, { method, as_of }, change, undefined, false);
-              return typeof review !== "string" && canonicalPlanJson(review.financial_year) === canonicalPlanJson(projection.methodChange?.financial_year);
-            } } : {}),
-          });
-        } catch (error) {
-          if (error instanceof CostMethodDrift) return planErrorResult("plan_drift", "The company's trades or financial year changed since the plan was reviewed, so the cost method was not saved. Nothing was booked. Run a fresh preview.");
-          throw error;
-        }
+        const execution = await executeLightyearJournals({
+          api, run, commands: projection.commands, commandId: lightyearTradeCommandId, category: LIGHTYEAR_TRADE_CREATE_CATEGORY, tool: "book_lightyear_trades",
+          auditDetails: command => command.auditDetails, facts: projection.facts ?? [],
+          ...(projection.costMethod ? { costMethod: { plan: projection.costMethod, decision, trades } } : {}),
+          ...(projection.costMethod?.periods.some(period => period.from) ? { stillAllowed: async () => {
+            if (await movedYearStart(api, projection.costMethod, projection.methodChange, false)) return false;
+            if (!change) return true;
+            const { to: method, as_of } = projection.methodChange!, review = await reviewMethodChange(api, { method, as_of }, change, undefined, false);
+            return typeof review !== "string" && canonicalPlanJson(review.financial_year) === canonicalPlanJson(projection.methodChange?.financial_year);
+          } } : {}),
+        });
         return { content: [{ type: "text" as const, text: toMcpJson(renderTradesPayload({
           mode: "EXECUTED", projection, ...view, methodSaved: decision.saved === true, ...execution, notes: executionNotes(execution.executionReport), pendingDuplicates,
         })) }] };

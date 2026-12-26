@@ -97,7 +97,7 @@ describe("P01/P03-P08 rendered business instructions", () => {
     expect(schema("receipt-batch").parse({ file_ref: ref })).toEqual({ file_ref: ref });
   });
   it("distinguishes monthly exports and final USD previews", () => {
-    expect(render("accounting-inbox", "standard")).toContain("exact monthly Lightyear export");
+    expect(render("accounting-inbox", "standard")).toContain("export through today with the requested overlap");
     const ly = render("lightyear-booking", "standard");
     expect(ly).toContain("final trade preview");
     expect(ly).toContain("TSD lisa 7");
@@ -135,7 +135,7 @@ describe("P01/P03-P08 rendered business instructions", () => {
 
   it("asks only for missing Lightyear reports and distinguishes calculated from broker costs", () => {
     const body = render("lightyear-booking", "standard");
-    for (const phrase of ["listAccounts", "listActivity", "bookedTime", "mcp_activity", "eligible_for_mixed_draft", "adjustment_id", "No download", "AccountStatement-LY-", "LightyearCapitalGainsStatement-",
+    for (const phrase of ["listAccounts", "listActivity", "bookedTime", "mcp_activity", "eligible_for_mixed_draft", "confirm a new start with reconciled lots", "statement_exported_on", "No download", "AccountStatement-LY-", "LightyearCapitalGainsStatement-",
       "only for sales at the broker's cost", "AVERAGE_COST", "earlier_gains_method", "Start line.** Its preview compares the books", "weighted_average", "closing_lots", "Do not trim", "superseded"]) {
       expect(body).toContain(phrase);
     }

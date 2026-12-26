@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Account, Journal, Posting } from "../types/api.js";
-import { canonicalPoolPostings } from "./journal-evidence.js";
+import { canonicalPoolPostings, isEurJournal } from "./journal-evidence.js";
 import { isMovementKey, MONTH_NUMBER } from "./movement-key.js";
 
 /**
@@ -31,7 +31,7 @@ export const withDigest = (base: string, date: string, postings: Postings, isCov
 /** Whether the journal still holds what its number promises. */
 export function isUnchanged(journal: Journal, isCovered: IsCovered): boolean {
   const number = String(journal.document_number ?? ""), digest = numberDigest(number);
-  if (digest === undefined || !journal.effective_date || !journal.postings?.length) return false;
+  if (digest === undefined || !journal.effective_date || !journal.postings?.length || !isEurJournal(journal)) return false;
   try { return journalDigest(baseNumber(number), journal.effective_date, journal.postings, isCovered, journal) === digest; }
   catch { return false; }
 }

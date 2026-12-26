@@ -11,8 +11,7 @@ export function endOfDaySeconds(day: string): number {
 // ---- ordering -----------------------------------------------------------------
 
 /**
- * Total order: ts, then USD arriving before USD leaving before a checkpoint, then the smaller amount, then ref. The
- * references of the two sources differ, so the amount comes first: the average cost of each must not depend on the source.
+ * Total order: ts, then USD arriving before USD leaving before a checkpoint, then the shared movement key.
  * A checkpoint stands at its day's last second (23:59:59), so an event in that second
  * belongs to the day it closes (astra review 2026-11-04 #3).
  */
@@ -25,7 +24,7 @@ export interface PoolOrder {
 }
 
 export function compareOrder(a: PoolOrder, b: PoolOrder): number {
-  return a.ts - b.ts || a.rank - b.rank || (a.usd ?? 0) - (b.usd ?? 0) || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0);
+  return a.ts - b.ts || a.rank - b.rank || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0);
 }
 
 /** `usd`: the USD cents that the event moves, positive into the pool. */

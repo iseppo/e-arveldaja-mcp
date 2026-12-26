@@ -9,6 +9,7 @@ import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "../__fixtures__/lightyear-pool-harness.js";
 import { twinConversion, twinDeposit, twinOrder, twinPages, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { useMovementKeys } from "../__fixtures__/lightyear-names.js";
+import { openRun } from "../lightyear/run.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -48,7 +49,7 @@ const both: Source[] = ["csv", "mcp"];
 const account = { lightyear_account: "TESTACCT1", broker_account: 1120 };
 const TOOLS = {
   trades: ["book_lightyear_trades", { ...account, investment_account: 1550, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335, fx_account: 8500 }],
-  distributions: ["book_lightyear_distributions", { ...account, income_account: 8320, tax_account: 8610, fx_source: "ecb" }],
+  distributions: ["book_lightyear_distributions", { ...account, income_account: 8320, tax_account: 8610 }],
   revaluation: ["book_lightyear_fx_revaluation", { ...account, fx_account: 8500 }],
   summary: ["lightyear_portfolio_summary", {}],
 } as const;
@@ -60,18 +61,22 @@ function tool<P>(name: keyof typeof TOOLS, before?: PoolToolEnv<unknown>, pool: 
   });
 }
 function input(source: Source, twins: readonly Twin[], from: string, through: string, readFrom?: string, today = TODAY): Record<string, unknown> {
-  if (source === "mcp") return { mcp_activity: { account_id: "acct-example", booked_through: today, reconciled: true, from, through, ...(readFrom ? { read_from: readFrom } : {}), pages: twinPages(twins) } };
-  const path = `/tmp/AccountStatement-LY-TESTACCT1-${from}_${through}_en.csv`;
+  if (source === "mcp") return { mcp_activity: { account_id: "acct-example", booked_through: today, reconciled: true, from, through, read_from: readFrom ?? (from < "2026-03-01" ? from : "2026-02-15"), pages: twinPages(twins) } };
+  const path = `/tmp/AccountStatement-LY-TESTACCT1-${from < "2026-03-01" ? from : "2026-02-15"}_${through}_en.csv`;
   files.set(path, lightyearStatementCsv(twinRows(twins)));
-  return { file_path: path };
+  return { file_path: path, statement_exported_on: today };
 }
 const MARCH = ["2026-03-01", "2026-03-31"] as const;
-const events = (env: PoolToolEnv<unknown>) => (env.store.read() ?? []).filter(record => record.record === "event");
 const month = (args: Record<string, unknown>, value: string) => {
   const { from: _from, through: _through, ...rest } = (args.mcp_activity ?? {}) as Record<string, unknown>;
   return args.mcp_activity ? { ...args, mcp_activity: { ...rest, month: value } } : args;
 };
 const sign = { complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: "OPEN" };
+const replay = async (env: PoolToolEnv<unknown>) => {
+  const run = await openRun({ api: env.api as unknown as Parameters<typeof openRun>[0]["api"], scope: { ...account, broker_dimension_id: null }, ecb: { fetch: env.fetch, today: () => TODAY, now: () => new Date(`${TODAY}T08:00:00Z`), cache: new Map() } });
+  if ("code" in run) throw new Error(run.message);
+  return run.replay(new Set()).at(TODAY);
+};
 const cost = (reporting_method = "efs_micro_abridged_cost") => ({ reporting_method, cost_basis: { ...sign, method: "fifo", as_of: "2026-02-28", lots: [] } });
 
 describe("B2: USD of the last seven days waits, because an earlier movement can still appear", () => {
@@ -133,7 +138,8 @@ describe("B4: a large conversion whose printed rate misses its amounts", () => {
       freshCompany();
       const env = tool<LightyearTradesPayload>("trades"), { dry } = await env.book({ ...input(source, march.slice(1), ...MARCH), ...cost("efs_fair_value") });
       // EUR 1640.50 for USD 1700, the fee of 5.76 beside it.
-      expect(events(env), JSON.stringify(dry.payload)).toContainEqual(expect.objectContaining({ kind: "conversion_in", usd_cents: 170000, eur_cents: 164050 }));
+        const credit = Math.round(244050 * 170000 / 270000);
+      expect(await replay(env), JSON.stringify(dry.payload)).toEqual({ usd_cents: 100000, eur_cents: 244050 - credit });
       expect(env.created[0]!.postings).toEqual([{ accounts_id: 8335, type: "D", amount: 5.76 }, { accounts_id: 1120, type: "C", amount: 5.76 }]);
       expect(env.created[1]!.postings).toContainEqual(expect.objectContaining({ accounts_id: 1550, type: "D", amount: 1415.84 }));
     }
@@ -149,7 +155,8 @@ describe("a printed inverse rate that is cut off by a whole last decimal", () =>
 
   it.each(both)("is booked at the dealt amounts (%s)", async source => {
     const env = tool<LightyearTradesPayload>("trades"), { dry } = await env.book(input(source, pair("2026-03-10"), ...MARCH));
-    expect(events(env), JSON.stringify(dry.payload)).toEqual([expect.objectContaining({ usd_cents: 582500, eur_cents: 500000 }), expect.objectContaining({ kind: "buy_relief", usd_cents: -582500 })]);
+    expect(env.created, JSON.stringify(dry.payload)).toHaveLength(2);
+    expect(await replay(env)).toEqual({ usd_cents: 100000, eur_cents: 580000 - Math.round(580000 * 582500 / 682500) });
   });
 
   it("does not hide a rate that contradicts the amounts", async () => {
@@ -172,24 +179,24 @@ describe("B6 and B7: monthly entries", () => {
       reporting_method: "efs_micro_abridged_cost", monthly_mixed: { ...sign, month: "2026-03" } });
     expect(exec.payload.mode, JSON.stringify([dry.payload, exec.payload])).toBe("EXECUTED");
     expect(trades.created).toHaveLength(0);
-    expect(events(trades)).toEqual([expect.objectContaining({ kind: "conversion_out", state: "committed", usd_cents: -3400, eur_cents: -2720 })]);
+    expect(await replay(trades)).toEqual({ usd_cents: 96600, eur_cents: 77280 });
   });
 
   it.each(["USD", "EUR"] as const)("goes on after a CSV month that holds the late %s purchase", async ccy => {
     const late = ccy === "USD" ? twinOrder("2026-03-31T15:00:00Z", "Buy", "AMD", 1, 100, 1, "2026-04-02T07:00:00Z") : twinOrder("2026-03-31T15:00:00Z", "Buy", "SAP", 2, 100, 1, "2026-04-02T07:00:00Z");
     const trades = tool<LightyearTradesPayload>("trades");
     const march = await trades.book({ ...input("csv", [late], ...MARCH), ...cost(), monthly_mixed: { ...sign, month: "2026-03" } });
-    expect(march.exec.payload.mixed_summary, JSON.stringify([march.dry.payload, march.exec.payload])).toMatchObject({ month: "2026-03" });
+    expect(march.exec.payload.month, JSON.stringify([march.dry.payload, march.exec.payload])).toMatchObject({ month: "2026-03" });
     const april = twinOrder("2026-04-10T10:00:00Z", "Buy", "SAP", 1, 50);
     const missing = twinOrder("2026-03-31T17:00:00Z", "Buy", "SAP", 3, 100, 1, "2026-04-02T07:00:01Z");
     const lots = march.dry.payload.cost_basis!.closing_lots;
-    const next = (twins: readonly Twin[]) => ({ ...month(input("mcp", twins, "2026-04-01", "2026-04-30", "2026-03-31"), "2026-04"), reporting_method: "efs_micro_abridged_cost",
+    const next = (twins: readonly Twin[]) => ({ ...month(input("mcp", twins, "2026-04-01", "2026-04-30", "2026-03-18"), "2026-04"), reporting_method: "efs_micro_abridged_cost",
       monthly_mixed: { ...sign, month: "2026-04" }, cost_basis: { ...sign, method: "fifo", as_of: "2026-03-31", lots } });
     const refused = await tool<Payload>("trades", trades).run(next([late, missing, april]));
     expect(refused.payload.category, JSON.stringify(refused.payload)).toBe("lightyear_cost_basis_review");
     expect(String(refused.payload.error)).toMatch(/2026-03-31 Buy SAP 300\.00 EUR.*Book them first/s);
     const second = tool<LightyearTradesPayload>("trades", trades);
     const { dry, exec } = await second.book(next([late, april]));
-    expect(exec.payload.mixed_summary, JSON.stringify([dry.payload, exec.payload])).toMatchObject({ month: "2026-04" });
+    expect(exec.payload.month, JSON.stringify([dry.payload, exec.payload])).toMatchObject({ month: "2026-04" });
   });
 });

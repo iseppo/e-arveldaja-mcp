@@ -2,7 +2,7 @@ import { afterEach, beforeEach, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import {
-  book, byHand, conserved, dayAfter, dayBefore, deposit, EMPTY, events, files, forgetBooks, held, journals, MARCH_FIRST, MARCH_LAST, NOISE, OLD_BOOKS, oldBooks, onAccount, open, records, revalue, same, signed, start, sums, times, TODAY,
+  book, byHand, conserved, dayAfter, dayBefore, deposit, EMPTY, files, forgetBooks, held, journals, MARCH_FIRST, MARCH_LAST, NOISE, OLD_BOOKS, oldBooks, onAccount, open, openings, valuations, revalue, same, signed, start, sums, times, TODAY,
   withLaterSale, type Books, type Method, type Part,
   named, sharedKeys,
 } from "../__fixtures__/lightyear-books.js";
@@ -54,7 +54,7 @@ async function broken(rows: Row[], split: string, opening: number | null, method
   for (const row of sharedKeys(rows)) if (times(base, row) || !named(base, row)) found.push("3 two movements with one name");
   // Somebody booked a day by hand: nothing of that day is booked, and everything not booked is named.
   const hand = await book(rows, { ...MCP, ...read, withoutLots: true }, FORWARD, start(method, opening, [byHand(split)]), first);
-  if (journals(hand).some(journal => journal.effective_date === split) || events(hand).some(event => new Date(event.ts * 1000).toISOString().slice(0, 10) === split)) found.push("7 booked on a day booked by hand");
+  if (journals(hand).some(journal => journal.effective_date === split) || rows.some(row => day(row) === split && times(hand, row) > 0)) found.push("7 booked on a day booked by hand");
   if (held(hand).usd < 0) found.push("7 USD below zero");
   // Lightyear shows a movement only once it has settled. What a first reading could not show changes nothing.
   const early = await inTwoReadings(rows, split, begin(), { ...read }, first);
@@ -66,13 +66,13 @@ async function broken(rows: Row[], split: string, opening: number | null, method
   await check("5 monthly", run({ ...CSV, monthly: true }, FORWARD, begin()), (one, other) => sums(one) === sums(other) && JSON.stringify(held(one)) === JSON.stringify(held(other)));
   // The period split at a day, also with a change of source there, and with a reading that starts too late.
   const part: Part = { source: "csv", from: MARCH_FIRST, through: dayBefore(split) }, earlier = rows.filter(row => day(row) < split), until = usdAfter(earlier, usd);
-  const kinds = (books: Books) => events(books).map(event => JSON.stringify([event.kind, event.ts, event.usd_cents])).sort();
+  const kinds = (books: Books) => rows.filter(row => times(books, row)).map(row => JSON.stringify([row.kind, row.at, row.usd, row.id])).sort();
   const seconds: Books[] = [];
   for (const [name, second] of [["4 split", { source: "csv", from: split, through: MARCH_LAST }], ["4 change of source", { source: "mcp", from: split, through: MARCH_LAST }], ["4 reading too short", { source: "mcp", from: split, through: MARCH_LAST, readFrom: split }]] as const) {
     let one = await run(part, BACK, begin());
     if (opening !== null || earlier.some(row => row.usd !== 0)) {
       one = await revalue(rows, part, one, until.usd, first.first);
-      if (!records(one).some(record => record.record === "checkpoint" && record.kind === "revaluation")) { found.push("4 USD does not reconcile at the split"); break; }
+      if (!valuations(one).length) { found.push("4 USD does not reconcile at the split"); break; }
     }
     const both = await run(second, FORWARD, one);
     if (name === "4 reading too short") { if (!kinds(both).every(entry => kinds(base).includes(entry))) found.push(name); }
@@ -122,10 +122,13 @@ it(`keeps them in books that 0.64.0 made, over ${seeds.length} random histories`
     if (!books.journals!.length) { books = await book(march, whole, FORWARD, books); books = { ...books, journals: journals(books) }; }
     const made = structuredClone(books.journals!), from = dayAfter(whole.through);
     // As at any month end: the USD is valued, after a new start of the pool where the tool asks for one.
-    if (books.pool?.length) {
-      const closed = await revalue(rows, whole, books, usd), asOf = /mode \\+"opening\\+" and as_of (\d{4}-\d\d-\d\d)/.exec(closed.text)?.[1];
-      books = asOf ? await revalue(rows, whole, await open(rows, whole, closed, asOf), usd) : closed;
-      if (!records(books).some(record => record.record === "checkpoint" && record.kind === "revaluation")) { found.push(`${source}: March does not close`); continue; }
+    if (!books.env) {
+      books = await open(rows, whole, books, whole.through);
+      const closing = openings(books)[0];
+      if (!closing || closing.as_of !== whole.through || closing.usd_cents !== usd) { found.push(`${source}: March does not close`); continue; }
+    } else {
+      books = await revalue(rows, whole, books, usd);
+      if (!valuations(books).some(row => row.day === whole.through)) { found.push(`${source}: March does not close`); continue; }
     }
     const asked = books.confirmed ?? 0, state = books.env ? held(books) : EMPTY, on = (id: number) => books.env ? onAccount(books, id) : signed(made.flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === id)));
     const after = await book(rows, { source, from, through: "2026-04-30" }, seed % 3 ? FORWARD : BACK, books);

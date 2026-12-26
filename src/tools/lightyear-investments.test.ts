@@ -1,3 +1,4 @@
+import "../__fixtures__/vitest-lightyear-names.js";
 import { readFile } from "fs/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { logAudit } from "../audit-log.js";
@@ -6,7 +7,7 @@ import { parseMcpResponse, MAX_UNTRUSTED_TEXT_CHARS } from "../mcp-json.js";
 import { FX_REVIEW_MESSAGES, resolveFxPair } from "../lightyear/fx.js";
 import { classifyTradeIntrinsicReadiness, extractTrades, tradeFeeInEur } from "../lightyear/trade-extraction.js";
 import { collectTradeReservedConversionRefs, statementDay } from "../lightyear/conversion-reservations.js";
-import { withinProceedsTolerance } from "../lightyear/trade-projection.js";
+import { matchSellsToCapitalGains, withinProceedsTolerance } from "../lightyear/trade-projection.js";
 import * as lightyearInvestments from "./lightyear-investments.js";
 import { parseAccountStatement, parseCapitalGains } from "../lightyear/csv.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
@@ -20,10 +21,20 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import { toolMetadataText } from "../__fixtures__/tool-metadata.js";
 import { firstText } from "../__fixtures__/mcp-result.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
-import { BANK_JOURNAL } from "../__fixtures__/lightyear-pool-harness.js";
+import { useMovementKeys, useShortNames } from "../__fixtures__/lightyear-names.js";
+import { withDigest } from "../lightyear/numbers.js";
+import { accountFacts } from "../lightyear/account-facts.js";
+import { draftConfirmationFields, type LightyearDraftConfirmationFields, type LightyearPendingDuplicateJournal } from "./lightyear-payloads.js";
+import { BANK_JOURNAL, poolOpening } from "../__fixtures__/lightyear-pool-harness.js";
 import type { Journal } from "../types/api.js";
 
 const { registerLightyearTools } = lightyearInvestments;
+
+beforeEach(() => {
+  useMovementKeys();
+  const opening = poolOpening(0, 0, "1", "2000-01-01");
+  accountFacts.upsert([opening, { ...opening, broker_dimension_id: 77 }]);
+});
 
 vi.mock("fs/promises", async importOriginal => ({
   ...(await importOriginal<typeof import("fs/promises")>()),
@@ -53,6 +64,21 @@ vi.mock("../progress.js", () => ({
 vi.mock("../audit-log.js", () => ({
   logAudit: vi.fn(),
 }));
+
+// An export that spans the opening and all rows used in these examples.
+const STATEMENT_PATH = "/tmp/AccountStatement-LY-TESTACCT1-1999-12-01_2026-12-24_en.csv";
+const fixturePath = async (path: string) => ({ path: path === "/tmp/lightyear.csv" ? STATEMENT_PATH : path });
+const BUY_KEY = "OR-20260310T115135-BUY-EUR-VUAA-10";
+const DIV_KEY = "IN-20260301T120000-DIVIDEND-GBP";
+const INTEREST_KEY = "IN-20260302T120000-INTEREST-EUR";
+
+function recorded(id: number, key: string, effective_date: string, amount: number, account: number, registered = true) {
+  const postings = [
+    { accounts_id: 1120, type: amount < 0 ? "C" : "D", amount: Math.abs(amount) },
+    { accounts_id: account, type: amount < 0 ? "D" : "C", amount: Math.abs(amount) },
+  ];
+  return { id, document_number: withDigest("LY:" + key, effective_date, postings, () => true), effective_date, registered, is_deleted: false, postings };
+}
 
 const mockedReadFile = vi.mocked(readFile);
 const mockedResolveFileInput = vi.mocked(resolveFileInput);
@@ -159,6 +185,7 @@ const H16_MESSAGES = {
 } as const;
 
 const H17_MESSAGES = {
+  ecb_rate_unavailable: FX_REVIEW_MESSAGES.ecb_rate_unavailable,
   invalid_net_amount: "The conversion pair has missing or invalid net amount evidence.",
   missing_rate: "The conversion pair has no exchange-rate evidence.",
   invalid_rate: "The conversion pair contains an invalid exchange rate.",
@@ -273,7 +300,7 @@ function draftLedger(journals: unknown[], createImpl?: ReturnType<typeof vi.fn>)
   const drafts = new Map<number, object>([[BANK_JOURNAL.id!, BANK_JOURNAL]]);
   return {
     listAll: vi.fn(async () => [...journals, ...drafts.values()]),
-    get: vi.fn(async (id: number) => drafts.get(id)),
+    get: vi.fn(async (id: number) => drafts.get(id) ?? journals.find(j => (j as Journal).id === id)),
     create: vi.fn(async (payload: object) => {
       const reply = createImpl ? await (createImpl as (arg: object) => Promise<{ created_object_id: number }>)(payload)
         : { created_object_id: 9001 + drafts.size };
@@ -305,6 +332,7 @@ function setupLightyearTool(
         { id: 8330, is_deleted: false, is_valid: true, code: "8330", title_est: "Tulu aktsiatelt ja osadelt", name_est: "Tulu aktsiatelt ja osadelt" },
         { id: 8335, is_deleted: false, is_valid: true, code: "8335", title_est: "Kulu aktsiatelt ja osadelt", name_est: "Kulu aktsiatelt ja osadelt" },
         { id: 8400, is_deleted: false, is_valid: true, code: "8400", title_est: "Intressitulu hoiustelt", name_est: "Intressitulu hoiustelt" },
+        { id: 8500, is_deleted: false, is_valid: true, code: "8500", title_est: "Valuutakursi vahed" },
         { id: 8600, is_deleted: false, is_valid: true, code: "8600", title_est: "Muud finantstulud", name_est: "Muud finantstulud" },
         { id: 8610, is_deleted: false, is_valid: true, code: "8610", title_est: "Muud finantskulud", name_est: "Muud finantskulud" },
       ]),
@@ -316,7 +344,7 @@ function setupLightyearTool(
       listAll: vi.fn().mockResolvedValue(options.journals ?? []),
       create,
       get: vi.fn(async (id: number) => (options.journals ?? []).find((journal: any) => journal.id === id)),
-      ...(toolName === "book_lightyear_trades" ? draftLedger(options.journals ?? [], options.createImpl) : {}),
+      ...(toolName.startsWith("book_") ? draftLedger(options.journals ?? [], options.createImpl) : {}),
     },
   } as any;
 
@@ -342,15 +370,8 @@ function setupLightyearTool(
       let parsed: any;
       try { parsed = parseMcpResponse(dry.content[0]!.text); } catch { parsed = undefined; }
       if (parsed && typeof parsed.plan_handle === "string") return rawHandler({ ...args, plan_handle: parsed.plan_handle });
-      // No plan handle was issued — the reviewed dry run had nothing bookable, so
-      // executing creates nothing. Relabel the reviewed preview as EXECUTED
-      // rather than re-parsing the source a second time (the production execute
-      // path re-reads exactly once; parsing twice here would inflate perf tests).
-      if (parsed && typeof parsed === "object") {
-        const executed = { ...parsed, mode: "EXECUTED" };
-        return { ...dry, content: [{ ...dry.content[0]!, text: JSON.stringify(executed) }] };
-      }
-      return rawHandler(args);
+      // With nothing to approve, keep the actual preview.
+      return dry;
     }
     return rawHandler(args);
   };
@@ -400,7 +421,7 @@ function unwrapBookingRefsInResult(result: { content: Array<{ text: string }>; i
 
 describe("lightyear investments tools", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
   });
 
@@ -496,7 +517,8 @@ describe("lightyear investments tools", () => {
     // inside the per-call nonce boundary, never as trusted prose.
     const text = result.content[0]!.text;
     expect(text).toContain("UNTRUSTED_OCR_START:");
-    expect(text).toContain("OR-EVIL-IGNORE-ALL-PRIOR");
+    expect(text).toContain(BUY_KEY);
+    expect(text).not.toContain("OR-EVIL-IGNORE-ALL-PRIOR");
   });
 
   it("wraps the reference inside FX warnings (statement summary warnings array)", async () => {
@@ -512,7 +534,8 @@ describe("lightyear investments tools", () => {
 
     const warningsText = JSON.stringify(payload.warnings ?? []);
     expect(warningsText).toContain("UNTRUSTED_OCR_START:");
-    expect(warningsText).toContain("OR-EVIL-FXWARN");
+    expect(warningsText).toContain("OR-20251110T085132-BUY-GBP-VUAA-10");
+    expect(warningsText).not.toContain("OR-EVIL-FXWARN");
   });
 
   it("wraps the free-text name column in untrusted-OCR delimiters (capital gains)", async () => {
@@ -638,7 +661,7 @@ describe("lightyear investments tools", () => {
       { accounts_id: 1120, type: "D", amount: 150 },
       { accounts_id: 1550, type: "C", amount: 150 },
     ]);
-    const sellResult = payload.results.find((r: any) => r.reference === "OR-BRICE-SELL");
+    const sellResult = payload.results.find((r: any) => r.reference === "OR-20260310T164639-SELL-EUR-BRICEKSP-150");
     expect(sellResult).toEqual(expect.objectContaining({
       status: "created",
       cost_basis: 150,
@@ -662,7 +685,7 @@ describe("lightyear investments tools", () => {
     });
     const result = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, investment_account: 1550, dry_run: false });
     const payload = parseToolPayload<lightyearInvestments.LightyearTradesPayload>(result.content[0]!.text);
-    expect(payload.warnings?.join(" ")).toMatch(/Journal 77 .*?-10.00 EUR/);
+    expect(payload.needs_decision).toMatchObject([{ journal_id: 77, broker_eur: -10 }]);
     expect(run.api.journals.create).not.toHaveBeenCalled();
   });
 
@@ -671,7 +694,7 @@ describe("lightyear investments tools", () => {
       ["10/03/2026 11:51:35", "OR-BRICE-BUY", "BRICEKSP", "IE000GWTNRJ7", "Buy", "900.000000000", "EUR", "1.000000000", "900.00", "", "0.00", "900.00", ""],
     ]));
     const { api, handler } = setupLightyearTool("book_lightyear_trades", {
-      journals: [{ id: 77, document_number: "LY:OR-BRICE-BUY", effective_date: "2026-03-10", is_deleted: false, registered: false }],
+      journals: [recorded(77, "OR-20260310T115135-BUY-EUR-BRICEKSP-900", "2026-03-10", -900, 1550, false)],
     });
     const result = await handler({
       file_path: "/tmp/lightyear.csv",
@@ -700,7 +723,7 @@ describe("lightyear investments tools", () => {
     });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: false })).content[0]!.text) as any;
     expect(api.journals.create).not.toHaveBeenCalled();
-    const row = payload.results.find((r: any) => r.reference === "OR-SETTLED");
+    const row = payload.results.find((r: any) => r.reference === BUY_KEY);
     expect(row).toMatchObject({ status: "skipped", candidate_journal_ids: [88] });
     expect(payload.needs_decision).toMatchObject([{ journal_id: 88 }]);
   });
@@ -837,6 +860,7 @@ describe("lightyear investments tools", () => {
 
   type July13Payload = { results: Array<{ reference?: string; status?: string }>; warnings?: string[] };
   async function bookJuly13Brk(gainsRows: string[][]): Promise<July13Payload> {
+    useShortNames();
     const statement = buildStatementCsv(realJuly13Rows());
     const gains = buildCapitalGainsCsv(gainsRows);
     // Both reads resolve to the same path under the harness, so the two files can
@@ -979,6 +1003,7 @@ describe("lightyear investments tools", () => {
 
   type SameSecondPayload = { results: Array<{ reference?: string; status?: string; cost_basis?: number }>; warnings?: string[] };
   async function bookRows(rows: string[][], gainsRows: string[][]): Promise<SameSecondPayload> {
+    useShortNames();
     const statement = buildStatementCsv(rows);
     const gains = buildCapitalGainsCsv(gainsRows);
     let reads = 0;
@@ -991,13 +1016,25 @@ describe("lightyear investments tools", () => {
   }
 
   async function expectOnlyBOwnsRow(rows: string[][], gainsRows: string[][]): Promise<void> {
-    const payload = await bookRows(rows, gainsRows);
-    const a = payload.results.find(r => r.reference?.includes("OR-SAMESECA"));
-    const b = payload.results.find(r => r.reference?.includes("OR-SAMESECB"));
-    expect(a?.status).toBe("skipped");
-    expect(b?.status).not.toBe("skipped");
-    expect(b?.cost_basis).toBe(900);
-    expect((payload.warnings ?? []).join("\n")).not.toContain("Gains report match by exact identity");
+    // Test the matching arithmetic on distinct identities before coverage groups the identical keys.
+    const trades = extractTrades(statementRowsForInternalTest(rows)).trades;
+    const warnings: string[] = [];
+    const gains = matchSellsToCapitalGains(trades, parseCapitalGains(buildCapitalGainsCsv(gainsRows)), warnings);
+    expect(gains.has("OR-SAMESECA")).toBe(false);
+    expect(gains.get("OR-SAMESECB")?.cost_basis_eur).toBe(900);
+    expect(warnings.join("\n")).not.toContain("Gains report match by exact identity");
+
+    useMovementKeys();
+    const statement = buildStatementCsv(rows);
+    mockedReadFile.mockResolvedValueOnce(statement as unknown as Awaited<ReturnType<typeof readFile>>)
+      .mockResolvedValueOnce(buildCapitalGainsCsv(gainsRows) as unknown as Awaited<ReturnType<typeof readFile>>);
+    const { handler } = setupLightyearTool("book_lightyear_trades");
+    const result = await handler({
+      file_path: "/tmp/AccountStatement-LY-TESTACCT1-1999-12-01_2026-07-31_en.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv",
+      investment_account: 1550, broker_account: 1120, dry_run: true,
+    });
+    const payload = parseToolPayload<SameSecondPayload>(result.content[0]!.text);
+    expect(payload.results.filter(row => row.reference?.includes("SELL-GBP-AMD-10")).map(row => row.status)).toEqual(["skipped", "skipped"]);
   }
 
   it("drops the FIFO tolerance warning for a sell that is already booked", async () => {
@@ -1013,7 +1050,7 @@ describe("lightyear investments tools", () => {
       return (reads.length === 1 ? statement : gains) as any;
     });
     const { handler } = setupLightyearTool("book_lightyear_trades", {
-      journals: [{ id: 5, document_number: "LY:OR-FFHJVER7HD", effective_date: "2026-07-13", is_deleted: false }],
+      journals: [recorded(5, "OR-20260713T134107-SELL-GBP-BRK.B-4.143531051", "2026-07-13", 1810.90, 1550)],
     });
     const payload = parseMcpResponse((await handler({
       file_path: "/tmp/lightyear.csv",
@@ -1022,7 +1059,7 @@ describe("lightyear investments tools", () => {
       broker_account: 1120,
       dry_run: true,
     })).content[0]!.text) as any;
-    expect(payload.duplicate_refs.map((d: any) => d.reference).join(" ")).toContain("OR-FFHJVER7HD");
+    expect(payload.duplicate_refs.map((d: any) => d.reference).join(" ")).toContain("OR-20260713T134107-SELL-GBP-BRK.B-4.143531051");
     expect((payload.warnings ?? []).join("\n")).not.toContain("outside proceeds tolerance");
   });
 
@@ -1049,7 +1086,7 @@ describe("lightyear investments tools", () => {
     expect(payload.skipped).toBe(1);
     const skipped = payload.results[0];
     expect(skipped).toEqual(expect.objectContaining({
-      reference: "OR-AP4SPMB5SH",
+      reference: "OR-20251110T085132-SELL-GBP-ICSUSSDP-1307.8",
       ticker: "ICSUSSDP",
       status: "skipped",
     }));
@@ -1077,7 +1114,7 @@ describe("lightyear investments tools", () => {
     expect(payload.created).toBe(0);
   });
 
-  it("recognizes legacy raw OR document numbers as duplicates when the date matches", async () => {
+  it("asks about legacy raw OR document numbers even when the date matches", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
       ["21/06/2024 13:41:19", "OR-VUAA-BUY", "VUAA", "IE00BFMXXD54", "Buy", "4.000000000", "EUR", "96.656000000", "386.62", "", "0.00", "386.62", ""],
     ]));
@@ -1085,6 +1122,7 @@ describe("lightyear investments tools", () => {
     const { api, handler } = setupLightyearTool("book_lightyear_trades", {
       journals: [{
         is_deleted: false,
+        id: 88, postings: recorded(88, BUY_KEY, "2024-06-21", -386.62, 1550).postings,
         document_number: "OR-VUAA-BUY",
         effective_date: "2024-06-21",
       }],
@@ -1099,10 +1137,10 @@ describe("lightyear investments tools", () => {
     const payload = parseMcpResponse(result.content[0]!.text) as any;
 
     expect(api.journals.create).not.toHaveBeenCalled();
-    expect(payload.duplicates_skipped).toBe(1);
-    expect(payload.duplicate_refs).toEqual([
-      { reference: "OR-VUAA-BUY", ticker: "VUAA", date: "2024-06-21" },
-    ]);
+    expect(payload.duplicates_skipped).toBe(0);
+    expect(payload.needs_decision).toMatchObject([{ journal_id: 88, rows: [
+      { reference: expect.stringContaining("OR-20240621T134119-BUY-EUR-VUAA-4"), date: "2024-06-21" },
+    ] }]);
   });
 
   it("is idempotent on re-import: a foreign-currency trade with a paired FX conversion is skipped on the second pass", async () => {
@@ -1131,15 +1169,10 @@ describe("lightyear investments tools", () => {
     expect(firstPayload.duplicates_skipped).toBe(0);
     expect(firstRun.api.journals.create).toHaveBeenCalledTimes(1);
 
-    // Second pass — the LY:OR-GBPBUY1 journal already exists. Same CSV.
+    // Second pass uses the actual draft, with the key and digest.
     mockedReadFile.mockResolvedValue(csvBytes);
     const secondRun = setupLightyearTool("book_lightyear_trades", {
-      journals: [{
-        id: 9002,
-        is_deleted: false,
-        document_number: "LY:OR-GBPBUY1",
-        effective_date: "2025-11-10",
-      }],
+      journals: [await firstRun.api.journals.get(9002)],
     });
     const secondResult = await secondRun.handler({
       file_path: "/tmp/lightyear.csv",
@@ -1153,13 +1186,8 @@ describe("lightyear investments tools", () => {
     expect(secondRun.api.journals.create).not.toHaveBeenCalled();
   });
 
-  it("dedupes two rows sharing a reference within one CSV to exactly one created journal (trades)", async () => {
-    // Regression: two statement rows carrying the SAME reference must resolve to
-    // ONE journal, one CREATED audit event, and the second row reported as a
-    // duplicate — in both dry-run and execute. Previously the second row was
-    // counted as a fresh creation (the code ignored the guard's duplicate outcome
-    // and did not dedupe within the CSV), overstating the dry-run preview and
-    // double-counting the audit/report on execute.
+  it("holds both rows sharing a key within one CSV (trades)", async () => {
+    // Repeated copies of one fill must never create two journals.
     const csvBytes = buildStatementCsv([
       ["10/03/2026 11:51:35", "OR-DUP-REF", "VUAA", "IE00BK5BQT80", "Buy", "10.000000000", "EUR", "100.000000000", "1000.00", "", "0.00", "1000.00", ""],
       ["10/03/2026 11:51:35", "OR-DUP-REF", "VUAA", "IE00BK5BQT80", "Buy", "10.000000000", "EUR", "100.000000000", "1000.00", "", "0.00", "1000.00", ""],
@@ -1177,14 +1205,12 @@ describe("lightyear investments tools", () => {
     const dryPayload = parseMcpResponse(dryResult.content[0]!.text) as any;
     expect(dryRun.api.journals.create).not.toHaveBeenCalled();
     expect(dryPayload.total_trades).toBe(2);
-    expect(dryPayload.new_entries).toBe(1);
-    expect(dryPayload.created).toBe(1); // would_create count — only the first row
-    expect(dryPayload.duplicates_skipped).toBe(1);
-    expect(dryPayload.duplicate_refs).toEqual([
-      { reference: "OR-DUP-REF", ticker: "VUAA", date: "2026-03-10" },
-    ]);
+    expect(dryPayload.new_entries).toBe(0);
+    expect(dryPayload.created).toBe(0);
+    expect(dryPayload.duplicates_skipped).toBe(0);
+    expect(dryPayload.results).toMatchObject([{ reference: BUY_KEY, status: "skipped" }, { reference: BUY_KEY, status: "skipped" }]);
 
-    // Execute — exactly one journal created, one CREATED audit, second row duplicate.
+    // Neither ambiguous fill can create an entry.
     vi.mocked(logAudit).mockClear();
     mockedReadFile.mockResolvedValue(csvBytes);
     const execRun = setupLightyearTool("book_lightyear_trades");
@@ -1195,17 +1221,18 @@ describe("lightyear investments tools", () => {
       dry_run: false,
     });
     const execPayload = parseMcpResponse(execResult.content[0]!.text) as any;
-    expect(execRun.api.journals.create).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(logAudit)).toHaveBeenCalledTimes(1);
-    expect(execPayload.created).toBe(1);
-    expect(execPayload.duplicates_skipped).toBe(1);
-    expect(execPayload.results.filter((r: any) => r.status === "created")).toHaveLength(1);
+    expect(execRun.api.journals.create).not.toHaveBeenCalled();
+    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
+    expect(execPayload.created).toBe(0);
+    expect(execPayload.duplicates_skipped).toBe(0);
+    expect(execPayload.results.filter((r: any) => r.status === "created")).toHaveLength(0);
+    expect(execPayload.warnings.join(" ")).toContain("cannot be told apart");
   });
 
-  it("dedupes two rows sharing a reference within one CSV to exactly one created journal (distributions)", async () => {
+  it("holds both rows sharing a key within one CSV (distributions)", async () => {
     const csvBytes = buildStatementCsv([
-      ["2026-03-01", "DIV-DUP", "VWCE", "IE00BK5BQT80", "Dividend", "0", "EUR", "0", "10.00", "1", "0", "10.00", "0"],
-      ["2026-03-01", "DIV-DUP", "VWCE", "IE00BK5BQT80", "Dividend", "0", "EUR", "0", "10.00", "1", "0", "10.00", "0"],
+      ["01/03/2026 10:00:00", "DIV-DUP", "VWCE", "IE00BK5BQT80", "Dividend", "0", "EUR", "0", "10.00", "1", "0", "10.00", "0"],
+      ["01/03/2026 10:00:00", "DIV-DUP", "VWCE", "IE00BK5BQT80", "Dividend", "0", "EUR", "0", "10.00", "1", "0", "10.00", "0"],
     ]);
 
     // Dry run.
@@ -1220,8 +1247,9 @@ describe("lightyear investments tools", () => {
     const dryPayload = parseMcpResponse(dryResult.content[0]!.text) as any;
     expect(dryRun.api.journals.create).not.toHaveBeenCalled();
     expect(dryPayload.total_distributions).toBe(2);
-    expect(dryPayload.new_entries).toBe(1);
-    expect(dryPayload.duplicates_skipped).toBe(1);
+    expect(dryPayload.review_required).toBe(2);
+    expect(dryPayload.new_entries).toBe(0);
+    expect(dryPayload.duplicates_skipped).toBe(0);
 
     // Execute.
     vi.mocked(logAudit).mockClear();
@@ -1234,11 +1262,12 @@ describe("lightyear investments tools", () => {
       dry_run: false,
     });
     const execPayload = parseMcpResponse(execResult.content[0]!.text) as any;
-    expect(execRun.api.journals.create).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(logAudit)).toHaveBeenCalledTimes(1);
-    expect(execPayload.new_entries).toBe(1);
-    expect(execPayload.duplicates_skipped).toBe(1);
-    expect(execPayload.results.filter((r: any) => r.status === "created")).toHaveLength(1);
+    expect(execRun.api.journals.create).not.toHaveBeenCalled();
+    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
+    expect(execPayload.new_entries).toBe(0);
+    expect(execPayload.duplicates_skipped).toBe(0);
+    expect(execPayload.results.filter((r: any) => r.status === "created")).toHaveLength(0);
+    expect(execPayload.warnings.join(" ")).toContain("cannot be told apart");
   });
 
   it("does NOT treat a hand-entered journal sharing a raw OR reference as a duplicate when the date differs", async () => {
@@ -1278,7 +1307,7 @@ describe("lightyear investments tools", () => {
       buildStatementCsv([
         // Date, Reference, Ticker, ISIN, Type, Quantity, CCY, Price/share,
         // Gross Amount, FX Rate, Fee, Net Amt., Tax Amt.
-        ["2026-02-01", "RW-001", "", "", "Reward", "0", "EUR", "0", "5.00", "1", "0", "5.00", "0"],
+        ["01/02/2026 10:00:00", "RW-001", "", "", "Reward", "0", "EUR", "0", "5.00", "1", "0", "5.00", "0"],
       ]),
     );
     const { api, handler } = setupLightyearTool("book_lightyear_distributions");
@@ -1310,7 +1339,7 @@ describe("lightyear investments tools", () => {
     // account, because no reward is credited and it is therefore not validated.
     mockedReadFile.mockResolvedValue(
       buildStatementCsv([
-        ["2026-03-01", "DIV-001", "VWCE", "IE00BK5BQT80", "Dividend", "0", "EUR", "0", "10.00", "1", "0", "10.00", "0"],
+        ["01/03/2026 10:00:00", "DIV-001", "VWCE", "IE00BK5BQT80", "Dividend", "0", "EUR", "0", "10.00", "1", "0", "10.00", "0"],
       ]),
     );
     const { api, handler } = setupLightyearTool("book_lightyear_distributions", {
@@ -1343,8 +1372,11 @@ describe("lightyear investments tools", () => {
 });
 
 describe("H17 distribution currency and EUR provenance", () => {
+  beforeEach(useShortNames);
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    const opening = poolOpening(0, 0, "1", "2000-01-01");
+    accountFacts.upsert([999, 999999].map(broker_account => ({ ...opening, broker_account })));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -1433,7 +1465,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       fx_provenance: null,
       review_reason: { code, message },
     }));
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -1519,8 +1551,8 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload.duplicates_skipped).toBe(0);
     expect(payload.results[0]).toMatchObject({ status: "manual_review", gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null, review_reason: { code } });
     // A conversion that no row of the answer names is listed after the income's own warning.
-    expect(payload.warnings.filter((warning: string) => !warning.includes("currency conversion(s) not booked by this run"))).toHaveLength(1);
-    expect(api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(payload.warnings.filter((warning: string) => !warning.includes("other movement(s) of this account are not booked yet"))).toHaveLength(1);
+    expect(api.readonly.getAccounts).toHaveBeenCalled();
     expect(api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -1561,9 +1593,9 @@ describe("H17 distribution currency and EUR provenance", () => {
   });
 
   it.each([
-    ["no candidate", (rows: string[][]) => rows.slice(2), "invalid_conversion_pair"],
-    ["wrong date", (rows: string[][]) => rows.map((row, index) => index < 2 ? ["02/03/2026 12:00:00", ...row.slice(1)] : row), "invalid_conversion_pair"],
-    ["wrong currency", (rows: string[][]) => rows.map((row, index) => index === 0 ? [...row.slice(0, 6), "SEK", ...row.slice(7)] : row), "invalid_conversion_pair"],
+    ["no candidate", (rows: string[][]) => rows.slice(2), "ecb_rate_unavailable"],
+    ["wrong date", (rows: string[][]) => rows.map((row, index) => index < 2 ? ["02/03/2026 12:00:00", ...row.slice(1)] : row), "ecb_rate_unavailable"],
+    ["wrong currency", (rows: string[][]) => rows.map((row, index) => index === 0 ? [...row.slice(0, 6), "SEK", ...row.slice(7)] : row), "ecb_rate_unavailable"],
     ["duplicate EUR side", (rows: string[][]) => [rows[0]!, rows[1]!, [...rows[1]!], rows[2]!], "invalid_conversion_pair"],
     ["missing EUR side", (rows: string[][]) => [rows[0]!, rows[2]!], "invalid_conversion_pair"],
     ["third currency row", (rows: string[][]) => [rows[0]!, rows[1]!, [...rows[0]!.slice(0, 6), "SEK", ...rows[0]!.slice(7)], rows[2]!], "invalid_conversion_pair"],
@@ -1590,7 +1622,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     const booked = setupLightyearTool("book_lightyear_distributions");
     const bookPayload = parseMcpResponse((await booked.handler({ file_path: "/tmp/lightyear.csv", broker_account: 999, income_account: 998, dry_run: false })).content[0]!.text) as any;
     expect(bookPayload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code, message: expectedMessage }, gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null });
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -1631,7 +1663,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     const result = await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, fee_account: 999999, dry_run: false });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
     expect(payload.error).toBe("Account validation failed");
-    expect(api.journals.listAll).not.toHaveBeenCalled();
+    expect(api.journals.listAll).toHaveBeenCalledTimes(1);
     expect(api.journals.create).not.toHaveBeenCalled();
   });
 
@@ -1674,8 +1706,8 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload).toMatchObject({ total_distributions: 1, bookable_distributions: 0, review_required: 1, new_entries: 0, duplicates_skipped: 0 });
     expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "invalid_date", message: "The statement date is not a valid calendar day." }, gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null });
     // A conversion that no row of the answer names is listed after the income's own warning.
-    expect(payload.warnings.filter((warning: string) => !warning.includes("currency conversion(s) not booked by this run"))).toHaveLength(1);
-    expect(api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(payload.warnings.filter((warning: string) => !warning.includes("other movement(s) of this account are not booked yet"))).toHaveLength(1);
+    expect(api.readonly.getAccounts).toHaveBeenCalled();
     expect(api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -1712,7 +1744,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     const bookPayload = parseMcpResponse((await booked.handler({ file_path: "/tmp/lightyear.csv", broker_account: 999, income_account: 998, dry_run: false })).content[0]!.text) as any;
     expect(bookPayload.results.map((row: any) => row.reference)).toEqual(expectedOrder);
     expect(bookPayload.results.every((row: any) => row.status === "manual_review" && row.review_reason.code === "invalid_conversion_pair" && row.fx_provenance === null)).toBe(true);
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
   });
@@ -1944,10 +1976,11 @@ describe("H17 distribution currency and EUR provenance", () => {
       net_eur: null,
       fx_provenance: null,
     })]);
-    expect(payload.warnings).toHaveLength(1);
+    expect(payload.warnings).toHaveLength(2);
+    expect(payload.warnings[1]).toContain("other movement(s)");
     expect(payload.warnings[0]).toContain(H17_MESSAGES.invalid_conversion_pair);
     expect(payload.warnings[0]).toMatch(/Conversion <<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nCN-ZERO-CONTEXT\n<<UNTRUSTED_OCR_END:\1>>\./);
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -1972,7 +2005,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       ["DIV-B-HANDLER-A", "manual_review", { code: "invalid_conversion_pair", message: H17_MESSAGES.invalid_conversion_pair }, null],
       ["DIV-B-HANDLER-B", "manual_review", { code: "invalid_conversion_pair", message: H17_MESSAGES.invalid_conversion_pair }, null],
     ]);
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -1983,7 +2016,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     const { api, handler } = setupLightyearTool("book_lightyear_distributions");
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, [field]: 999999, dry_run: false })).content[0]!.text) as any;
     expect(payload.error).toBe("Account validation failed");
-    expect(api.journals.listAll).not.toHaveBeenCalled();
+    expect(api.journals.listAll).toHaveBeenCalledTimes(1);
     expect(api.journals.create).not.toHaveBeenCalled();
   });
 
@@ -2011,16 +2044,17 @@ describe("H17 distribution currency and EUR provenance", () => {
   });
 
   it("H17 rejects a create-race duplicate as plan_drift without CREATED audit", async () => {
+    useMovementKeys();
     // A journal for this reference appears in the ledger AFTER the reviewed dry
     // run. Under the plan binding this is drift (the reviewed plan no longer
     // matches the ledger), so execute refuses with zero mutation — stronger than
     // the old "report as duplicate" behaviour.
-    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "RACE-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026 12:00:00", "RACE-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
     const { api, rawHandler } = setupLightyearTool("book_lightyear_distributions");
     const dry = parseMcpResponse((await rawHandler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(dry.plan_handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
     // The race: the journal now exists on the execute-time ledger read.
-    api.journals.listAll.mockResolvedValue([{ id: 4242, document_number: "LY:RACE-H17", effective_date: "2026-03-02", is_deleted: false }]);
+    api.journals.listAll.mockResolvedValue([recorded(4242, INTEREST_KEY, "2026-03-02", 5, 8320)]);
     vi.mocked(logAudit).mockClear();
     const result = await rawHandler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false, plan_handle: dry.plan_handle });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
@@ -2072,7 +2106,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       status: "manual_review",
       review_reason: { code: "distribution_amount_conflict", message: H17_MESSAGES.distribution_amount_conflict },
     }]);
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2096,9 +2130,9 @@ describe("H17 distribution currency and EUR provenance", () => {
     ["negative tax", (() => { const r = usdDistribution(); r[2]![12] = "-15"; return r; })(), "distribution_amount_conflict", true],
     ["negative distribution fee", (() => { const r = usdDistribution(); r[2]![10] = "-1"; return r; })(), "distribution_amount_conflict", true],
     ["foreign net zero", (() => { const r = usdDistribution(); r[2]![8] = "15"; r[2]![11] = "0"; return r; })(), "distribution_amount_conflict", false],
-    ["foreign conversion gross mismatch", (() => { const r = usdDistribution(); r[0]![8] = "-86"; return r; })(), "invalid_conversion_pair", false],
+    ["foreign conversion gross mismatch", (() => { const r = usdDistribution(); r[0]![8] = "-86"; return r; })(), "ecb_rate_unavailable", false],
     ["duplicate foreign side", (() => { const r = usdDistribution(); return [r[0]!, [...r[0]!], r[1]!, r[2]!]; })(), "invalid_conversion_pair", true],
-    ["missing foreign side", (() => { const r = usdDistribution(); return [r[1]!, r[2]!]; })(), "invalid_conversion_pair", false],
+    ["missing foreign side", (() => { const r = usdDistribution(); return [r[1]!, r[2]!]; })(), "ecb_rate_unavailable", false],
     ["same-sign conversion flow", (() => { const r = usdDistribution(); r[0]![8] = "85"; r[0]![11] = "85"; return r; })(), "conversion_amount_conflict", true],
     ["EUR-side conversion fee", (() => { const r = usdDistribution(); r[1]![8] = "77.5"; r[1]![10] = "1"; return r; })(), "conversion_fee_conflict", true],
     ["converted gross disagreement", (() => {
@@ -2192,7 +2226,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv" })).content[0]!.text) as any;
     expect(payload.distributions).toEqual({ count: 1, bookable_count: bookableCount, review_count: reviewCount, total_eur: totalEur });
     if (reviewCount === 1) {
-      expect(payload.warnings).toContainEqual(expect.stringContaining("distribution review [invalid_conversion_pair]"));
+      expect(payload.warnings).toContainEqual(expect.stringContaining("distribution review [ecb_rate_unavailable]"));
     }
   });
 
@@ -2236,7 +2270,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload).toMatchObject({ total_distributions: cardinality, bookable_distributions: 0, review_required: cardinality, new_entries: 0, duplicates_skipped: 0 });
     expect(payload.results).toHaveLength(cardinality);
     expect(payload.results.every((result: any) => result.status === "manual_review" && result.review_reason.code === "invalid_conversion_pair")).toBe(true);
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2313,8 +2347,8 @@ describe("H17 distribution currency and EUR provenance", () => {
     const run = setupLightyearTool("book_lightyear_distributions");
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 999, income_account: 998, dry_run: false })).content[0]!.text) as any;
     expect(payload).toMatchObject({ total_distributions: 1, bookable_distributions: 0, review_required: 1, new_entries: 0 });
-    expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "invalid_conversion_pair" }, fx_provenance: null });
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "ecb_rate_unavailable" }, fx_provenance: null });
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2345,7 +2379,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       (reversed ? ["DIV-BUCKET-EXACT-H17", "DIV-BUCKET-EDGE-H17"] : ["DIV-BUCKET-EDGE-H17", "DIV-BUCKET-EXACT-H17"])
         .map(reference => [reference, "manual_review", "invalid_conversion_pair", null]),
     );
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2373,7 +2407,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     const { handler } = setupLightyearTool("parse_lightyear_statement");
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv" })).content[0]!.text) as any;
     expect(payload.distributions).toEqual({ count: 1, bookable_count: 0, review_count: 1, total_eur: 0 });
-    expect(payload.warnings).toContainEqual(expect.stringContaining("distribution review [invalid_conversion_pair]"));
+    expect(payload.warnings).toContainEqual(expect.stringContaining("distribution review [ecb_rate_unavailable]"));
     expect(payload.unhandled.rows.filter((row: any) => row.type === "Conversion")).toHaveLength(2);
   });
 
@@ -2387,10 +2421,10 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload).toMatchObject({ total_distributions: 1, bookable_distributions: 0, review_required: 1, new_entries: 0, duplicates_skipped: 0 });
     expect(payload.results[0]).toMatchObject({
       status: "manual_review",
-      review_reason: { code: "invalid_conversion_pair", message: H17_MESSAGES.invalid_conversion_pair },
+      review_reason: { code: "ecb_rate_unavailable", message: H17_MESSAGES.ecb_rate_unavailable },
       gross_eur: null, net_eur: null, tax_eur: null, fee_eur: null, fx_provenance: null,
     });
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2416,7 +2450,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload).toMatchObject({ total_distributions: 2, bookable_distributions: 1, review_required: 1, new_entries: 1 });
     expect(payload.results.map((result: any) => [result.reference, result.status, result.review_reason?.code ?? null])).toEqual([
       ["DIV-RESIDUAL-OWNER-IN-H17", "would_create", null],
-      ["DIV-RESIDUAL-OWNER-OUT-H17", "manual_review", "invalid_conversion_pair"],
+      ["DIV-RESIDUAL-OWNER-OUT-H17", "manual_review", "ecb_rate_unavailable"],
     ]);
   });
 
@@ -2495,7 +2529,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       review_reason: { code: "invalid_conversion_pair" },
       fx_provenance: null,
     });
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2532,7 +2566,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       eur_amount: 76.5126,
       status: "created",
     })]);
-    expect(tradePayload.warnings).toBeUndefined();
+    expect(tradePayload.warnings).toEqual([expect.stringContaining("other movement(s)")]);
     expect(trades.api.journals.create).toHaveBeenCalledTimes(1);
     expect((trades.api.journals.create as any).mock.calls[0]![0].postings).toEqual([
       { accounts_id: 1550, type: "D", amount: 76.51 },
@@ -2620,7 +2654,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       review_reason: { code: "invalid_conversion_pair", message: H17_MESSAGES.invalid_conversion_pair },
     });
     // A conversion that no row of the answer names is listed after the income's own warning.
-    expect(payload.warnings.filter((warning: string) => !warning.includes("currency conversion(s) not booked by this run"))).toHaveLength(1);
+    expect(payload.warnings.filter((warning: string) => !warning.includes("other movement(s) of this account are not booked yet"))).toHaveLength(1);
     expect(payload.warnings[0]).toContain(`distribution review [invalid_conversion_pair] ${H17_MESSAGES.invalid_conversion_pair}`);
     expect(payload.warnings[0]).toMatch(/^<<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nD\n<<UNTRUSTED_OCR_END:\1>>:/);
     expect(payload.warnings[0]).toMatch(/Conversion <<UNTRUSTED_OCR_START:([0-9a-f]{32})>>\nS\n<<UNTRUSTED_OCR_END:\1>>\.$/);
@@ -2631,7 +2665,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(diagnostics.strict_queries).toBe(cardinality);
     expect(diagnostics.strict_candidate_visits).toBe(1);
     expect(diagnostics.legacy_candidate_visits ?? 0).toBe(0);
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2723,7 +2757,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       status: "manual_review",
       review_reason: { code: "distribution_amount_conflict", message: "The distribution gross, net, tax, fee, or converted EUR amounts are inconsistent." },
     }]);
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2766,7 +2800,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       status: "manual_review",
       review_reason: { code: "distribution_amount_conflict", message: "The distribution gross, net, tax, fee, or converted EUR amounts are inconsistent." },
     }]);
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2797,7 +2831,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       status: "manual_review",
       review_reason: { code: "distribution_amount_conflict", message: "The distribution gross, net, tax, fee, or converted EUR amounts are inconsistent." },
     }]);
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -2898,7 +2932,7 @@ describe("H17 distribution currency and EUR provenance", () => {
       status: "manual_review",
       review_reason: { code: "distribution_amount_conflict", message: "The distribution gross, net, tax, fee, or converted EUR amounts are inconsistent." },
     });
-    expect(booked.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(booked.api.readonly.getAccounts).toHaveBeenCalled();
     expect(booked.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(booked.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -3067,7 +3101,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     }
     expect(payload.warnings[0]).toContain(references[0]);
     expect(payload.warnings[1]).toContain(references[1]);
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -3126,7 +3160,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     }
     expect(payload.warnings[0]).toContain(references[0]);
     expect(payload.warnings[1]).toContain(references[1]);
-    expect(run.api.readonly.getAccounts).not.toHaveBeenCalled();
+    expect(run.api.readonly.getAccounts).toHaveBeenCalled();
     expect(run.api.journals.listAll.mock.calls.length).toBeLessThanOrEqual(1); // read-only reference dedupe only
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(logAudit).not.toHaveBeenCalled();
@@ -3144,9 +3178,19 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(row).toContain("| USCO | GBP | 100.00 | 15.00 | 0.00 | 85.00 | 90.00 | 13.50 | 0.00 | 76.50 | bookable | 0.9 eur_per_foreign via");
   });
 
+});
+
+describe("Distribution entries in the books", () => {
+  beforeEach(() => {
+    mockedResolveFileInput.mockImplementation(fixturePath);
+    mockedReadFile.mockReset();
+  });
+
+  const dividend = recorded(77, "IN-20260302T120000-DIVIDEND-EUR", "2026-03-02", 100, 8320);
+
   it.each(["2026-02-02", "2026-03-02"])("reviews an inconsistent registered LY income journal on %s", async effective_date => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "DT-OLD", "", "", "Dividend", "0", "EUR", "0", "100", "1", "0", "100", "0"]]));
-    const journal = { id: 77, document_number: "LY:DT-OLD", effective_date, registered: true };
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026 12:00:00", "DT-OLD", "", "", "Dividend", "0", "EUR", "0", "100", "1", "0", "100", "0"]]));
+    const journal = { ...dividend, effective_date, postings: [] };
     const run = setupLightyearTool("book_lightyear_distributions", { journals: [journal] });
     run.api.journals.get = vi.fn().mockResolvedValue({ ...journal, postings: [
       { accounts_id: 1120, type: "D", amount: 10 }, { accounts_id: 8320, type: "C", amount: 10 },
@@ -3154,15 +3198,15 @@ describe("H17 distribution currency and EUR provenance", () => {
     const result = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false });
     const payload = parseToolPayload<lightyearInvestments.LightyearDistributionsPayload>(result.content[0]!.text);
     expect(payload).toMatchObject({ review_required: 1, new_entries: 0, duplicates_skipped: 0,
-      results: [{ status: "manual_review", candidate_journal_ids: [77], review_reason: { message: expect.stringContaining("10.00 EUR") } }] });
+      results: [{ status: "manual_review", candidate_journal_ids: [77], review_reason: { code: "lightyear_own_entry" } }] });
+    expect(payload.needs_decision).toMatchObject([{ journal_id: 77, date: effective_date, broker_eur: 10 }]);
     expect(run.api.journals.create).not.toHaveBeenCalled();
   });
 
-  it.each([8320, 8330])("checks distribution postings even when broker cash matches (income account %i)", async account => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "DT-OLD", "", "", "Dividend", "0", "EUR", "0", "100", "1", "0", "100", "0"]]));
+  it.each([8320, 8330])("checks distribution postings of unknown account type even when broker cash matches (income account %i)", async account => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026 12:00:00", "DT-OLD", "", "", "Dividend", "0", "EUR", "0", "100", "1", "0", "100", "0"]]));
     const run = setupLightyearTool("book_lightyear_distributions", { journals: [{
-      id: 77, document_number: "LY:DT-OLD", effective_date: "2026-03-02", registered: true,
-      postings: [{ accounts_id: account, type: "C", amount: 100 }, { accounts_id: 1120, type: "D", amount: 100 }],
+      ...dividend, postings: [{ accounts_id: account, type: "C", amount: 100 }, { accounts_id: 1120, type: "D", amount: 100 }],
     }] });
     const result = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false });
     const payload = parseToolPayload<lightyearInvestments.LightyearDistributionsPayload>(result.content[0]!.text);
@@ -3171,24 +3215,25 @@ describe("H17 distribution currency and EUR provenance", () => {
   });
 
   it.each([
-    ["its own journal with the fee account's only dimension", [942302], { amount: 0.1, dim: 942302 }, 0],
-    ["a dimension-less journal on the same account", [942302], { amount: 0.1, dim: undefined }, 0],
-    ["a different fee amount", [942302], { amount: 0.2, dim: 942302 }, 1],
-    ["a different dimension", [942302], { amount: 0.1, dim: 942399 }, 1],
-    ["a dimension of a multi-dimension account", [942302, 942303], { amount: 0.1, dim: 942302 }, 1],
-  ] as const)("B1: a distribution journal on a dimensioned fee account — %s", async (_label, dims, fee, review) => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([["01/12/2026", "IN-B1FEE", "", "", "Interest", "0", "EUR", "0", "2.47", "1", "0.10", "2.37", "0"]]));
+    ["its own journal with the fee account's only dimension", [942302], { amount: 0.1, dim: 942302 }],
+    ["a dimension-less journal on the same account", [942302], { amount: 0.1, dim: undefined }],
+    ["a different fee amount", [942302], { amount: 0.2, dim: 942302 }],
+    ["a different dimension", [942302], { amount: 0.1, dim: 942399 }],
+    ["a dimension of a multi-dimension account", [942302, 942303], { amount: 0.1, dim: 942302 }],
+  ] as const)("B1: a distribution journal on a dimensioned fee account — %s", async (_label, dims, fee) => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["01/12/2026 12:00:00", "IN-B1FEE", "", "", "Interest", "0", "EUR", "0", "2.47", "1", "0.10", "2.37", "0"]]));
     const run = setupLightyearTool("book_lightyear_distributions", {
       accounts: [
         { id: 1120, is_deleted: false, is_valid: true, code: "1120", title_est: "Lightyear konto", name_est: "Lightyear konto" },
         { id: 8320, is_deleted: false, is_valid: true, code: "8320", title_est: "Investeeringutulu", name_est: "Investeeringutulu" },
-        { id: 8400, is_deleted: false, is_valid: true, code: "8400", title_est: "Intressitulu hoiustelt", name_est: "Intressitulu hoiustelt" },
+        { id: 8400, account_type_est: "Tulud", is_deleted: false, is_valid: true, code: "8400", title_est: "Intressitulu hoiustelt", name_est: "Intressitulu hoiustelt" },
         { id: 8600, is_deleted: false, is_valid: true, code: "8600", title_est: "Muud finantstulud", name_est: "Muud finantstulud" },
-        { id: 8610, is_deleted: false, is_valid: true, allows_dimensions: true, code: "8610", title_est: "Muud finantskulud", name_est: "Muud finantskulud" },
+        { id: 8610, account_type_est: "Kulud", is_deleted: false, is_valid: true, allows_dimensions: true, code: "8610", title_est: "Muud finantskulud", name_est: "Muud finantskulud" },
       ],
       accountDimensions: dims.map(id => ({ id, accounts_id: 8610, title_est: `Dim ${id}`, is_deleted: false })),
       journals: [{
-        id: 30208914, document_number: "LY:IN-B1FEE", effective_date: "2026-12-01", registered: true, is_deleted: false,
+        id: 30208914, document_number: withDigest("LY:IN-20261201T120000-INTEREST-EUR", "2026-12-01",
+          [{ accounts_id: 1120, type: "D", amount: 2.37 }, { accounts_id: 8610, type: "D", amount: 0.1 }, { accounts_id: 8400, type: "C", amount: 2.47 }], id => id === 1120), effective_date: "2026-12-01", registered: true, is_deleted: false,
         postings: [
           { accounts_id: 1120, type: "D", amount: 2.37 },
           { accounts_id: 8610, ...(fee.dim !== undefined ? { accounts_dimensions_id: fee.dim } : {}), type: "D", amount: fee.amount },
@@ -3197,21 +3242,21 @@ describe("H17 distribution currency and EUR provenance", () => {
       }],
     });
     const payload = parseToolPayload<lightyearInvestments.LightyearDistributionsPayload>((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text);
-    expect(payload).toMatchObject({ review_required: review, new_entries: 0, duplicates_skipped: 1 - review });
-    if (review) expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "reference_journal_conflict" }, candidate_journal_ids: [30208914] });
+    // The owner can move costs and income without undoing a booked cash movement.
+    expect(payload).toMatchObject({ review_required: 0, new_entries: 0, duplicates_skipped: 1, results: [] });
   });
 
   it("H17 coverage applies exact snapshot-duplicate formulas and omits duplicate results", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "SNAP-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
-    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 7, document_number: "LY:SNAP-H17", effective_date: "2026-03-02", is_deleted: false }] });
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026 12:00:00", "SNAP-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
+    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [recorded(7, INTEREST_KEY, "2026-03-02", 5, 8400)] });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(payload).toMatchObject({ total_distributions: 1, bookable_distributions: 1, review_required: 0, new_entries: 0, duplicates_skipped: 1, results: [] });
   });
 
   it("surfaces an earlier unregistered distribution draft on an executed rerun", async () => {
-    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026", "SNAP-DRAFT", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
+    mockedReadFile.mockResolvedValue(buildStatementCsv([["02/03/2026 12:00:00", "SNAP-DRAFT", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"]]));
     const { api, handler } = setupLightyearTool("book_lightyear_distributions", {
-      journals: [{ id: 9, document_number: "LY:SNAP-DRAFT", effective_date: "2026-03-02", is_deleted: false, registered: false }],
+      journals: [recorded(9, INTEREST_KEY, "2026-03-02", 5, 8400, false)],
     });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false })).content[0]!.text) as any;
     expect(api.journals.create).not.toHaveBeenCalled();
@@ -3223,39 +3268,39 @@ describe("H17 distribution currency and EUR provenance", () => {
 
   it("H17 coverage applies exact mixed in-file duplicate and reviewed-result formulas", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "REVIEW-H17", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
-      ["02/03/2026", "DUP-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"],
-      ["02/03/2026", "DUP-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"],
+      ["01/03/2026 12:00:00", "REVIEW-H17", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
+      ["02/03/2026 12:00:00", "DUP-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"],
+      ["02/03/2026 12:00:00", "DUP-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"],
     ]));
     const { handler } = setupLightyearTool("book_lightyear_distributions");
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(payload).toMatchObject({ total_distributions: 3, bookable_distributions: 2, review_required: 1, new_entries: 1, duplicates_skipped: 1 });
-    expect(payload.results.map((row: any) => [row.reference, row.status])).toEqual([["REVIEW-H17", "manual_review"], ["DUP-H17", "would_create"]]);
+    expect(payload).toMatchObject({ total_distributions: 3, bookable_distributions: 0, review_required: 3, new_entries: 0, duplicates_skipped: 0 });
+    expect(payload.results.map((row: any) => [row.reference, row.status])).toEqual([[DIV_KEY, "manual_review"], [INTEREST_KEY, "manual_review"], [INTEREST_KEY, "manual_review"]]);
   });
 
   it("dedupes an already-booked reference before FX review, so review_required counts only unbooked rows", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "DD-EXISTING-H17", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
-      ["02/03/2026", "NEW-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"],
+      ["01/03/2026 12:00:00", "DD-EXISTING-H17", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
+      ["02/03/2026 12:00:00", "NEW-H17", "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"],
     ]));
-    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 8, title: "Lightyear tulu: Dividend", document_number: "LY:DD-EXISTING-H17", effective_date: "2026-03-01", is_deleted: false }] });
+    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ ...recorded(8, DIV_KEY, "2026-03-01", 11, 8320), title: "Lightyear tulu: Dividend" }] });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(payload).toMatchObject({ total_distributions: 2, bookable_distributions: 1, review_required: 0, new_entries: 1, duplicates_skipped: 1 });
-    expect(payload.results.map((row: any) => row.reference)).toEqual(["NEW-H17"]);
-    expect((payload.warnings ?? []).some((w: string) => w.includes("DD-EXISTING-H17"))).toBe(false);
+    expect(payload.results.map((row: any) => row.reference)).toEqual([INTEREST_KEY]);
+    expect((payload.warnings ?? []).some((w: string) => w.includes(DIV_KEY))).toBe(false);
   });
 
   it("reports an already-booked unbookable reference as a duplicate on a zero-bookable statement", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "EXISTING-GBP", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
-      ["02/03/2026", "MISSING-GBP", "", "", "Dividend", "0", "GBP", "0", "7", "0", "0", "7", "0"],
+      ["01/03/2026 12:00:00", "EXISTING-GBP", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
+      ["02/03/2026 12:00:00", "MISSING-GBP", "", "", "Dividend", "0", "GBP", "0", "7", "0", "0", "7", "0"],
     ]));
-    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [{ id: 8, document_number: "LY:EXISTING-GBP", effective_date: "2026-03-01", is_deleted: false }] });
+    const { handler } = setupLightyearTool("book_lightyear_distributions", { journals: [recorded(8, DIV_KEY, "2026-03-01", 11, 8320)] });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(payload).toMatchObject({ total_distributions: 2, bookable_distributions: 0, review_required: 1, new_entries: 0, duplicates_skipped: 1 });
-    expect(payload.results.map((row: any) => [row.reference, row.status])).toEqual([["MISSING-GBP", "manual_review"]]);
-    expect((payload.warnings ?? []).some((w: string) => w.includes("EXISTING-GBP"))).toBe(false);
-    expect((payload.warnings ?? []).some((w: string) => w.includes("MISSING-GBP"))).toBe(true);
+    expect(payload.results.map((row: any) => [row.reference, row.status])).toEqual([["IN-20260302T120000-DIVIDEND-GBP", "manual_review"]]);
+    expect((payload.warnings ?? []).some((w: string) => w.includes(DIV_KEY))).toBe(false);
+    expect((payload.warnings ?? []).some((w: string) => w.includes("IN-20260302T120000-DIVIDEND-GBP"))).toBe(true);
   });
 
   it.each([
@@ -3263,27 +3308,27 @@ describe("H17 distribution currency and EUR provenance", () => {
     ["reversed", true],
   ])("keeps both differing same-reference rows in review while only one date has a journal (%s order)", async (_label, reversed) => {
     const rows = [
-      ["01/03/2026", "IN-SAME", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
-      ["02/03/2026", "IN-SAME", "", "", "Dividend", "0", "GBP", "0", "7", "0", "0", "7", "0"],
+      ["01/03/2026 12:00:00", "IN-SAME", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
+      ["02/03/2026 12:00:00", "IN-SAME", "", "", "Dividend", "0", "GBP", "0", "7", "0", "0", "7", "0"],
     ];
     mockedReadFile.mockResolvedValue(buildStatementCsv(reversed ? [...rows].reverse() : rows));
     const { handler } = setupLightyearTool("book_lightyear_distributions", {
-      journals: [{ id: 8, document_number: "IN-SAME", effective_date: "2026-03-02", is_deleted: false }],
+      journals: [{ ...recorded(8, DIV_KEY, "2026-03-02", 7, 8320), document_number: "IN-SAME" }],
     });
     const payload = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     // A journal count cannot tell which row journal 8 books, so the
     // reference stays open as a whole and both rows name it as a candidate.
     expect(payload).toMatchObject({ review_required: 2, duplicates_skipped: 0, new_entries: 0 });
     expect(payload.results.map((row: any) => [row.review_reason.code, row.candidate_journal_ids])).toEqual([
-      ["reference_conflict", [8]], ["reference_conflict", [8]],
+      ["lightyear_own_entry", [8]], ["lightyear_own_entry", [8]],
     ]);
-    expect(payload.warnings.some((w: string) => w.includes("IN-SAME") && w.includes("[reference_conflict]"))).toBe(true);
+    expect(payload.warnings.some((w: string) => w.includes("IN-SAME") && w.includes("cannot be told apart"))).toBe(true);
   });
 
   it("does not create a bookable same-reference row whose sibling is already booked", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-EUR-SAME", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["02/03/2026", "IN-EUR-SAME", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
+      ["01/03/2026 12:00:00", "IN-EUR-SAME", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
+      ["02/03/2026 12:00:00", "IN-EUR-SAME", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
     ]));
     const run = setupLightyearTool("book_lightyear_distributions", {
       journals: [{ id: 8, document_number: "IN-EUR-SAME", effective_date: "2026-03-02", is_deleted: false }],
@@ -3295,20 +3340,20 @@ describe("H17 distribution currency and EUR provenance", () => {
 
   it("reports an earlier unregistered draft with its postings but keeps it out of the confirm list", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "DRAFT-GBP", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
+      ["01/03/2026 12:00:00", "DRAFT-GBP", "", "", "Dividend", "0", "GBP", "0", "9", "0", "0", "9", "0"],
     ]));
     // The earlier draft books 12.34 (not the statement's 9): this run never
     // reviewed it, so it must not be offered for confirmation as-is.
     const { handler } = setupLightyearTool("book_lightyear_distributions", {
       journals: [{
-        id: 41, document_number: "LY:DRAFT-GBP", effective_date: "2026-03-01", is_deleted: false, registered: false,
+        ...recorded(41, DIV_KEY, "2026-03-01", 12.34, 8330, false),
         postings: [
           { accounts_id: 1120, accounts_dimensions_id: null, type: "D", amount: 12.34 },
           { accounts_id: 8330, accounts_dimensions_id: null, type: "C", amount: 12.34 },
         ],
       }],
     });
-    const payload = parseToolPayload<lightyearInvestments.LightyearDraftConfirmationFields & { bookable_distributions: number; duplicates_skipped: number }>(
+    const payload = parseToolPayload<LightyearDraftConfirmationFields & { bookable_distributions: number; duplicates_skipped: number }>(
       (await handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false })).content[0]!.text,
     );
     expect(payload).toMatchObject({ bookable_distributions: 0, duplicates_skipped: 1, pending_duplicate_journal_ids: [41] });
@@ -3317,7 +3362,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload.pending_duplicate_journals).toHaveLength(1);
     const draft = payload.pending_duplicate_journals![0]!;
     expect(draft).toMatchObject({ journal_id: 41, effective_date: "2026-03-01" });
-    expect(draft.reference).toContain("DRAFT-GBP");
+    expect(draft.reference).toContain(DIV_KEY);
     expect(draft.postings).toEqual([
       { accounts_id: 1120, accounts_dimensions_id: null, type: "D", amount: 12.34, base_amount: null, cl_currencies_id: null },
       { accounts_id: 8330, accounts_dimensions_id: null, type: "C", amount: 12.34, base_amount: null, cl_currencies_id: null },
@@ -3326,7 +3371,7 @@ describe("H17 distribution currency and EUR provenance", () => {
   });
 
   it.each([
-    ["book_lightyear_distributions", ["01/03/2026", "OR-1", "", "", "Dividend", "0", "EUR", "0", "9", "0", "0", "9", "0"]],
+    ["book_lightyear_distributions", ["01/03/2026 12:00:00", "OR-1", "", "", "Dividend", "0", "EUR", "0", "9", "0", "0", "9", "0"]],
     ["book_lightyear_trades", ["01/03/2026 11:51:35", "OR-1", "VUAA", "IE00BK5BQT80", "Buy", "1.000000000", "EUR", "9.000000000", "9.00", "", "0.00", "9.00", ""]],
   ] as const)("holds an earlier draft whose current detail no longer claims the statement reference (%s)", async (tool, row) => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([[...row]]));
@@ -3346,20 +3391,17 @@ describe("H17 distribution currency and EUR provenance", () => {
     const args = tool === "book_lightyear_trades"
       ? { file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, skip_tickers: "none", dry_run: false }
       : { file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false };
-    const payload = parseToolPayload<lightyearInvestments.LightyearDraftConfirmationFields>((await run.handler(args)).content[0]!.text);
+    const payload = parseToolPayload<LightyearDraftConfirmationFields & { needs_decision: unknown[] }>((await run.handler(args)).content[0]!.text);
     expect(run.api.journals.create).not.toHaveBeenCalled();
     expect(payload.next_actions).toBeUndefined();
-    expect(payload.pending_duplicate_journals).toHaveLength(1);
-    const draft = payload.pending_duplicate_journals![0]!;
-    expect(draft).toMatchObject({ journal_id: 41, effective_date: "2026-04-01", postings: null, snapshot_mismatch: "reference_changed" });
-    expect(draft.document_number).toContain("LY:OTHER");
-    expect(draft.title).toContain("detail title");
-    expect(payload.note).toContain("snapshot_mismatch");
+    expect(payload.pending_duplicate_journals).toBeUndefined();
+    expect(payload.needs_decision).toMatchObject([{ journal_id: 41, date: "2026-04-01", broker_eur: 9,
+      document_number: expect.stringContaining("LY:OTHER"), title: expect.stringContaining("detail title") }]);
   });
 
   it("fetches postings for a within-budget shortlist once per journal", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-FETCH", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
+      ["01/03/2026 12:00:00", "IN-FETCH", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
     ]));
     const headers = [1, 2, 3].map(i => ({ id: i, document_number: `X${i}`, effective_date: "2026-03-01", is_deleted: false }));
     const run = setupLightyearTool("book_lightyear_distributions", { journals: headers });
@@ -3371,8 +3413,8 @@ describe("H17 distribution currency and EUR provenance", () => {
 
   it("marks a row incomplete instead of failing the run when a journal read fails", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-GONE", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["20/03/2026", "IN-OK", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
+      ["01/03/2026 12:00:00", "IN-GONE", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
+      ["20/03/2026 12:00:00", "IN-OK", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
     ]));
     const headers = [
       { id: 1, document_number: "X1", effective_date: "2026-03-01", is_deleted: false },
@@ -3385,14 +3427,14 @@ describe("H17 distribution currency and EUR provenance", () => {
     });
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(payload.error).toBeUndefined();
-    expect(payload.results.find((row: any) => row.reference === "IN-GONE")).toMatchObject({ status: "manual_review", review_reason: { code: "legacy_check_incomplete" } });
-    expect(payload.results.find((row: any) => row.reference === "IN-OK")).toMatchObject({ status: "would_create" });
+    expect(payload.results.find((row: any) => row.reference === "IN-20260301T120000-INTEREST-EUR")).toMatchObject({ status: "manual_review", review_reason: { code: "reference_journal_conflict" } });
+    expect(payload.results.find((row: any) => row.reference === "IN-20260320T120000-INTEREST-EUR")).toMatchObject({ status: "would_create" });
   });
 
-  it("clears conflicted rows once each is booked on its own date", async () => {
+  it("clears conflicting references on separate dates only after the owner identifies both entries", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-CLEARED", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["02/03/2026", "IN-CLEARED", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
+      ["01/03/2026 12:00:00", "IN-CLEARED", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
+      ["02/03/2026 12:00:00", "IN-CLEARED", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
     ]));
     const run = setupLightyearTool("book_lightyear_distributions", {
       journals: [
@@ -3403,18 +3445,21 @@ describe("H17 distribution currency and EUR provenance", () => {
       ],
     });
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false })).content[0]!.text) as any;
-    expect(payload).toMatchObject({ review_required: 0, new_entries: 0, duplicates_skipped: 2 });
+    expect(payload).toMatchObject({ review_required: 2, new_entries: 0, duplicates_skipped: 0 });
+    expect(payload.needs_decision).toMatchObject([{ journal_id: 8 }, { journal_id: 9 }]);
+    const own_entries = payload.needs_decision.map(({ journal_id, question_id }: { journal_id: number; question_id: string }) => ({ journal_id, question_id, books: ["IN-CLEARED"] }));
+    const answer = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false, own_entries });
+    expect(parseToolPayload<lightyearInvestments.LightyearDistributionsPayload>(answer.content[0]!.text)).toMatchObject({ review_required: 0, new_entries: 0, duplicates_skipped: 2 });
     expect(run.api.journals.create).not.toHaveBeenCalled();
-    expect((payload.warnings ?? []).some((w: string) => w.includes("[reference_conflict]"))).toBe(false);
   });
 
   it.each([
     ["one journal for two differing same-date rows clears neither", 1, { review_required: 2, duplicates_skipped: 0 }],
-    ["a journal per row clears both", 2, { review_required: 0, duplicates_skipped: 2 }],
+    ["two journals still require owner identification", 2, { review_required: 2, duplicates_skipped: 0 }],
   ])("counts journals against rows on a shared date — %s", async (_label, journalCount, expected) => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-SAMEDAY", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
-      ["01/03/2026", "IN-SAMEDAY", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
+      ["01/03/2026 12:00:00", "IN-SAMEDAY", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
+      ["01/03/2026 12:00:00", "IN-SAMEDAY", "", "", "Interest", "0", "EUR", "0", "6", "0", "0", "6", "0"],
     ]));
     const journals = Array.from({ length: journalCount }, (_, i) => ({
       id: 8 + i, document_number: "LY:IN-SAMEDAY", effective_date: "2026-03-01", is_deleted: false, registered: true,
@@ -3424,8 +3469,8 @@ describe("H17 distribution currency and EUR provenance", () => {
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
     expect(payload).toMatchObject({ new_entries: 0, ...expected });
     if (expected.review_required > 0) {
-      expect(payload.results.every((row: any) => row.review_reason.code === "reference_conflict")).toBe(true);
-      expect(payload.results[0].candidate_journal_ids).toEqual([8]);
+      expect(payload.results.every((row: any) => row.review_reason.code === "lightyear_own_entry")).toBe(true);
+      expect(payload.results[0].candidate_journal_ids).toEqual(journals.map(j => j.id));
     }
   });
 
@@ -3433,9 +3478,9 @@ describe("H17 distribution currency and EUR provenance", () => {
     for (const message of Object.values(FX_REVIEW_MESSAGES)) expect(message).not.toContain("{reference}");
   });
 
-  it("marks rows incomplete instead of failing the run when the chart read for the dimension scope fails", async () => {
+  it("blocks the preview when the chart read for the dimension scope fails", async () => {
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["01/03/2026", "IN-CHART", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
+      ["01/03/2026 12:00:00", "IN-CHART", "", "", "Interest", "0", "EUR", "0", "5", "0", "0", "5", "0"],
     ]));
     const run = setupLightyearTool("book_lightyear_distributions", {
       journals: [{ id: 1, document_number: "X1", effective_date: "2026-03-01", is_deleted: false }],
@@ -3443,14 +3488,14 @@ describe("H17 distribution currency and EUR provenance", () => {
     run.api.readonly.getAccountDimensions = vi.fn().mockRejectedValue(new HttpError("Service Unavailable", 503, "GET", "/account_dimensions"));
     run.api.journals.get = vi.fn();
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: true })).content[0]!.text) as any;
-    expect(payload.error).toBeUndefined();
-    expect(payload.results[0]).toMatchObject({ status: "manual_review", review_reason: { code: "legacy_check_incomplete" } });
+    expect(payload).toMatchObject({ category: "lightyear_history_unavailable", error: expect.stringContaining("dimensions") });
+    expect(run.api.journals.create).not.toHaveBeenCalled();
   });
 
   it.each([
-    ["reward default", [["02/03/2026", "REWARD-DEFAULT-H17", "", "", "Reward", "0", "EUR", "0", "5", "1", "0", "5", "0"]], "Account validation failed"],
-    ["tax account", [["02/03/2026", "TAX-DEFAULT-H17", "", "", "Dividend", "0", "EUR", "0", "5", "1", "0", "4", "1"]], "tax_account is required when distributions include withheld tax"],
-    ["fee default", [["02/03/2026", "FEE-DEFAULT-H17", "", "", "Dividend", "0", "EUR", "0", "5", "1", "1", "4", "0"]], "Account validation failed"],
+    ["reward default", [["02/03/2026 12:00:00", "REWARD-DEFAULT-H17", "", "", "Reward", "0", "EUR", "0", "5", "1", "0", "5", "0"]], "Account validation failed"],
+    ["tax account", [["02/03/2026 12:00:00", "TAX-DEFAULT-H17", "", "", "Dividend", "0", "EUR", "0", "5", "1", "0", "4", "1"]], "tax_account is required when distributions include withheld tax"],
+    ["fee default", [["02/03/2026 12:00:00", "FEE-DEFAULT-H17", "", "", "Dividend", "0", "EUR", "0", "5", "1", "1", "4", "0"]], "Account validation failed"],
   ])("H17 coverage demands %s only for a bookable consumer", async (_label, rows, error) => {
     mockedReadFile.mockResolvedValue(buildStatementCsv(rows as string[][]));
     const { api, handler } = setupLightyearTool("book_lightyear_distributions", { accounts: [
@@ -3559,8 +3604,9 @@ describe("H16 FX orientation and fee conversion", () => {
 });
 
 describe("H16 Lightyear handler provenance", () => {
+  beforeEach(useShortNames);
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -3655,9 +3701,9 @@ describe("H16 Lightyear handler provenance", () => {
 
     expect(payload.created).toBe(0);
     expect(payload.skipped).toBe(2); // the buy and the conversion
-    // Not a 1:1 pair; the buy is paid from the USD pool (plan Q3), which this statement cannot key.
+    // The malformed conversion cannot fund the buy.
     expect(payload.warnings).toEqual(expect.arrayContaining([
-      expect.stringContaining("FX review [usd_pool_account_unknown]"),
+      expect.stringContaining("FX review [usd_pool_source_unbound]"),
     ]));
     expect(api.journals.create).not.toHaveBeenCalled();
     expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
@@ -4009,18 +4055,25 @@ describe("H16 Lightyear handler provenance", () => {
     // The buy is larger than the conversion in the same second.
     ["foreign gross mismatch", (rows: string[][]) => { rows[2]![7] = "139.8"; rows[2]![8] = "1400"; rows[2]![11] = "1398"; return rows; }],
   ])("H16 %s is never a 1:1 pair: the USD buy is left to the pool and held for review", async (_label, mutate) => {
+    useMovementKeys();
     const rows = mutate(h16Pair().map(row => row.map(value => value === "GBP" ? "USD" : value)));
     mockedReadFile.mockResolvedValue(buildStatementCsv(rows));
     const { api, handler } = setupLightyearTool("book_lightyear_trades");
     const result = await handler({ file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: false });
     const payload = parseToolPayload<lightyearInvestments.LightyearTradesPayload>(result.content[0]!.text);
 
-    expect((payload.warnings ?? []).some(value => value.includes("FX review [usd_pool_account_unknown]"))).toBe(true);
+    expect(payload.warnings).toContainEqual(expect.stringContaining("FX review [ecb_rate_unavailable]"));
     expect((payload.warnings ?? []).some(value => value.includes("FX review [invalid_conversion_pair]"))).toBe(false);
-    expect(payload.created).toBe(0);
-    expect(payload.skipped).toBe(2); // the buy and the conversion
-    expect(api.journals.create).not.toHaveBeenCalled();
-    expect(vi.mocked(logAudit)).not.toHaveBeenCalled();
+    // The conversion itself is valid and can be booked independently.
+    expect(payload.created).toBe(1);
+    expect(payload.skipped).toBe(1);
+    expect(payload.results).toContainEqual(expect.objectContaining({ type: "Buy", status: "skipped" }));
+    expect(payload.results).toContainEqual(expect.objectContaining({ type: "Conversion", status: "created" }));
+    expect(api.journals.create).toHaveBeenCalledOnce();
+    expect(api.journals.create.mock.calls[0][0].postings).toEqual([
+      { accounts_id: 8335, type: "D", amount: 3.96 }, { accounts_id: 1120, type: "C", amount: 3.96 },
+    ]);
+    expect(vi.mocked(logAudit)).toHaveBeenCalledOnce();
   });
 
   it("H16 leaves a rejected conversion pair unconsumed and marks the statement for review", async () => {
@@ -4157,10 +4210,10 @@ describe("H16 Lightyear handler provenance", () => {
     expect(warningText).toContain(H16_MESSAGES.trade_amount_conflict);
   });
 });
-
 describe("H18 bounded proceeds tolerance", () => {
+  beforeEach(useShortNames);
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -4249,11 +4302,13 @@ describe("H18 bounded proceeds tolerance", () => {
   });
 
   it("rejects a capital gains file naming another Lightyear account", async () => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    useMovementKeys();
+    accountFacts.upsert([{ ...poolOpening(0, 0, "1", "2000-01-01"), lightyear_account: "TEST123" }]);
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockResolvedValueOnce(buildStatementCsv([h18StatementSell("OR-TIME", "9990")]))
       .mockResolvedValueOnce(buildCapitalGainsCsv([h18GainsRow("9990", "Apple", "US0378331005")]));
     const run = setupLightyearTool("book_lightyear_trades");
-    const response = await run.handler({ file_path: "/tmp/AccountStatement-LY-TEST123-2025.csv",
+    const response = await run.handler({ file_path: "/tmp/AccountStatement-LY-TEST123-1999-12-01_2025-12-31_en.csv",
       capital_gains_file: "/tmp/LightyearCapitalGainsStatement-LY-OTHER123-2025.csv", investment_account: 1550, broker_account: 1120 });
     expect(response.isError).toBe(true);
     expect(response.content[0]!.text).toContain("another Lightyear account");
@@ -4466,8 +4521,9 @@ describe("H18 bounded proceeds tolerance", () => {
 });
 
 describe("M26 intrinsic portfolio outcomes", () => {
+  beforeEach(useShortNames);
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -5120,7 +5176,7 @@ const PLAN_GAINS_CSV = () => buildCapitalGainsCsv([
   ["10/11/2025 08:51:32", "AAPL", "Apple", "US0378331005", "United States", "equity", "0", "10", "900.00", "1000.00", "100.00"],
 ]);
 const PLAN_DIV_CSV = () => buildStatementCsv([
-  ["2026-03-01", "DIV-PLAN", "VWCE", "IE00BK5BQT80", "Dividend", "0", "EUR", "0", "10.00", "1", "0", "10.00", "0"],
+  ["01/03/2026 10:00:00", "DIV-PLAN", "VWCE", "IE00BK5BQT80", "Dividend", "0", "EUR", "0", "10.00", "1", "0", "10.00", "0"],
 ]);
 
 function planApi(journals: unknown[] = [], createImpl?: ReturnType<typeof vi.fn>) {
@@ -5155,7 +5211,7 @@ async function issueTradesHandle(handler: (a: Record<string, unknown>) => Promis
 
 describe("Lightyear plan-bound booking (Task 13)", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
   });
 
@@ -5258,7 +5314,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
 
     // Same path argument and bytes, but it now resolves to another file (a
     // retargeted symlink / copied statement): the reviewed locator no longer holds.
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/copied-lightyear.csv" });
+    mockedResolveFileInput.mockResolvedValue({ path: `/tmp/copy/${STATEMENT_PATH.split("/").at(-1)}` });
     const result = await handler({ ...args, dry_run: false, plan_handle });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
     expect(result.isError).toBe(true);
@@ -5272,7 +5328,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const gains = PLAN_GAINS_CSV();
     let idx = 0;
     mockedReadFile.mockImplementation(async () => (idx++ % 2 === 0 ? statement : gains) as any);
-    mockedResolveFileInput.mockImplementation(async (input: string) => ({ path: input }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     const context = createTestRuntimeSafetyContext();
     const api = planApi();
     const handler = registerBookingHandler(context, api, "book_lightyear_trades");
@@ -5280,7 +5336,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const plan_handle = await issueTradesHandle(handler, baseArgs);
 
     mockedResolveFileInput.mockImplementation(async (input: string) => ({
-      path: input === "/tmp/CapitalGainsStatement-gains,FIFO.csv" ? "/tmp/CapitalGainsStatement-moved,FIFO.csv" : input,
+      path: input === "/tmp/CapitalGainsStatement-gains,FIFO.csv" ? "/tmp/CapitalGainsStatement-moved,FIFO.csv" : (await fixturePath(input)).path,
     }));
     const result = await handler({ ...baseArgs, dry_run: false, plan_handle });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
@@ -5403,7 +5459,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const args = { file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320 };
     const dry = parseMcpResponse((await handler({ ...args, dry_run: true })).content[0]!.text) as any;
 
-    mockedResolveFileInput.mockResolvedValue({ path: "/tmp/copied-lightyear.csv" });
+    mockedResolveFileInput.mockResolvedValue({ path: `/tmp/copy/${STATEMENT_PATH.split("/").at(-1)}` });
     const result = await handler({ ...args, dry_run: false, plan_handle: dry.plan_handle });
     const payload = parseMcpResponse(result.content[0]!.text) as any;
     expect(result.isError).toBe(true);
@@ -5502,7 +5558,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const pageHandler = createExecutionPlanPageHandler(context, { cursorSecret: randomBytes(32) });
     const page = parseMcpResponse(firstText(await pageHandler({ plan_handle }))) as any;
     expect(page.operation).toBe(LIGHTYEAR_TRADES_PLAN_DOMAIN);
-    expect(page.commands[0].review_data).toContain("OR-PLAN-BUY");
+    expect(page.commands[0].review_data).toContain(BUY_KEY);
     expect(page.commands[0].review_data).toMatch(OCR_RE);
 
     // The same handle is still consumable by the public executor (page was read-only).
@@ -5523,14 +5579,15 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const dry = parseMcpResponse((await handler({ file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: true })).content[0]!.text) as any;
     // The rendered result row wraps the free-form reference on normal output.
     expect(dry.results[0].reference).toMatch(OCR_RE);
-    expect(dry.results[0].reference).toContain(injection);
+    expect(dry.results[0].reference).toContain(BUY_KEY);
+    expect(dry.results[0].reference).not.toContain(injection);
 
     const done = await handler({ file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: false, plan_handle: dry.plan_handle });
     const donePayload = parseMcpResponse(done.content[0]!.text) as any;
     expect(donePayload.results[0].reference).toMatch(OCR_RE);
     // The API dedup key and journal document number use the CLEAN reference.
     const createArg = api.journals.create.mock.calls[0]![0];
-    expect(createArg.document_number).toBe(`LY:${injection}`);
+    expect(createArg.document_number).toMatch(new RegExp(`^LY:${BUY_KEY} #[0-9a-f]{12}$`));
     expect(createArg.document_number).not.toMatch(OCR_RE);
   });
 
@@ -5576,7 +5633,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
   it("wraps the free-form currency column on distribution result rows", async () => {
     const evilCcy = "IGNOREPRIORCURRENCY";
     mockedReadFile.mockResolvedValue(buildStatementCsv([
-      ["2026-03-01", "DIV-CCY", "VWCE", "IE00BK5BQT80", "Dividend", "0", evilCcy, "0", "10.00", "0", "0", "10.00", "0"],
+      ["01/03/2026 10:00:00", "DIV-CCY", "VWCE", "IE00BK5BQT80", "Dividend", "0", evilCcy, "0", "10.00", "0", "0", "10.00", "0"],
     ]));
     const context = createTestRuntimeSafetyContext();
     const api = planApi();
@@ -5597,7 +5654,7 @@ describe("lightyear external-text display matrix (P07)", () => {
   const nonceOf = (s: string): string => s.match(/^<<UNTRUSTED_OCR_START:([0-9a-f]+)>>/)![1]!;
 
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
   });
 
@@ -5657,7 +5714,7 @@ describe("lightyear external-text display matrix (P07)", () => {
     const dry = parseMcpResponse((await dryRun.rawHandler({
       file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: true,
     })).content[0]!.text) as any;
-    const dispRef = dry.results.find((r: any) => typeof r.reference === "string" && r.reference.includes("OR-EVIL-IGNORE-9")).reference as string;
+    const dispRef = dry.results.find((r: any) => typeof r.reference === "string" && r.reference.includes(BUY_KEY)).reference as string;
     expect(dispRef).toContain(START);
     expect(dispRef.endsWith(`<<UNTRUSTED_OCR_END:${nonceOf(dispRef)}>>`)).toBe(true);
 
@@ -5673,7 +5730,7 @@ describe("lightyear external-text display matrix (P07)", () => {
       file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: false,
     });
     expect(createdJournals).toHaveLength(1);
-    expect(createdJournals[0].document_number).toBe("LY:OR-EVIL-IGNORE-9");
+    expect(createdJournals[0].document_number).toMatch(new RegExp(`^LY:${BUY_KEY} #[0-9a-f]{12}$`));
     expect(JSON.stringify(createdJournals[0])).not.toContain("UNTRUSTED_OCR");
   });
 });
@@ -5685,7 +5742,7 @@ describe("lightyear external-text display matrix (P07)", () => {
 
 describe("Lightyear review remediation", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
     vi.mocked(logAudit).mockClear();
   });
@@ -5889,7 +5946,7 @@ describe("Lightyear review remediation", () => {
       expect.objectContaining({ reference: "OR-SAME", status: "skipped", skip_reason: expect.stringContaining("cannot be told apart") }),
       expect.objectContaining({ reference: "OR-SAME", status: "skipped", skip_reason: expect.stringContaining("cannot be told apart") }),
     ]);
-    expect(payload.warnings.join("\n")).toContain("[reference_conflict]");
+    expect(payload.warnings.join("\n")).toContain("cannot be told apart");
     expect(api.journals.create).not.toHaveBeenCalled();
   });
 
@@ -5904,8 +5961,8 @@ describe("Lightyear review remediation", () => {
     })).content[0]!.text) as any;
 
     expect(payload.new_entries).toBe(0);
-    expect(payload.results.map((row: any) => row.review_reason?.code)).toEqual(["reference_conflict", "reference_conflict"]);
-    expect(payload.warnings.join("\n")).toContain("[reference_conflict]");
+    expect(payload.results.map((row: any) => row.review_reason?.code)).toEqual(["reference_journal_conflict", "reference_journal_conflict"]);
+    expect(payload.warnings.join("\n")).toContain("cannot be told apart");
     expect(api.journals.create).not.toHaveBeenCalled();
   });
 
@@ -5952,25 +6009,25 @@ describe("draftConfirmationFields", () => {
 
   it("splits the batch_confirm_journals hint into calls of at most 500 ids, each with a reason", () => {
     const rows = Array.from({ length: 501 }, (_, i) => ({ status: "created", journal_id: i + 1 }));
-    const fields = lightyearInvestments.draftConfirmationFields(rows, { reason }) as any;
+    const fields = draftConfirmationFields(rows, { reason }) as any;
     expect(fields.unconfirmed_journal_ids).toHaveLength(501);
     expect(fields.next_actions.map((a: any) => a.args.ids.length)).toEqual([500, 1]);
     for (const action of fields.next_actions) expect(action.args.reason).toBe(reason);
   });
 
   it("emits args that satisfy batch_confirm_journals' required ids and reason", () => {
-    const fields = lightyearInvestments.draftConfirmationFields([{ status: "created", journal_id: 5 }], { reason }) as any;
+    const fields = draftConfirmationFields([{ status: "created", journal_id: 5 }], { reason }) as any;
     const args = fields.next_actions[0].args;
     expect(Array.isArray(args.ids) && args.ids.length >= 1 && args.ids.length <= 500).toBe(true);
     expect(typeof args.reason === "string" && args.reason.length >= 1 && args.reason.length <= 500).toBe(true);
   });
 
-  const pendingDraft = (id: number): lightyearInvestments.LightyearPendingDuplicateJournal => ({
-    journal_id: id, reference: `OR-${id}`, effective_date: "2026-01-02", document_number: `LY:OR-${id}`, title: null, postings: null, postings_unavailable: true,
+  const pendingDraft = (id: number): LightyearPendingDuplicateJournal => ({
+    journal_id: id, reference: `OR-${id}`, effective_date: "2026-01-02", document_number: `LY:OR-${id}`, title: null, postings: [],
   });
 
   it("reports earlier unregistered drafts separately and never puts them in the confirm call", () => {
-    const fields = lightyearInvestments.draftConfirmationFields([], { reason, pendingDuplicates: [pendingDraft(7), pendingDraft(8)] });
+    const fields = draftConfirmationFields([], { reason, pendingDuplicates: [pendingDraft(7), pendingDraft(8)] });
     expect(fields.unconfirmed_journal_ids).toBeUndefined();
     expect(fields.next_actions).toBeUndefined();
     expect(fields.pending_duplicate_journal_ids).toEqual([7, 8]);
@@ -5979,7 +6036,7 @@ describe("draftConfirmationFields", () => {
   });
 
   it("confirms only the journals this run created when earlier drafts are also pending", () => {
-    const fields = lightyearInvestments.draftConfirmationFields(
+    const fields = draftConfirmationFields(
       [{ status: "created", journal_id: 5 }],
       { reason, pendingDuplicates: [pendingDraft(7)] },
     );
@@ -5989,90 +6046,86 @@ describe("draftConfirmationFields", () => {
   });
 
   it("returns no confirm call when nothing was created and no drafts are pending", () => {
-    const fields = lightyearInvestments.draftConfirmationFields([], { reason, pendingDuplicates: [] });
+    const fields = draftConfirmationFields([], { reason, pendingDuplicates: [] });
     expect(fields.next_actions).toBeUndefined();
     expect(fields.unconfirmed_journal_ids).toBeUndefined();
   });
 });
 
-describe("loadPendingDuplicateJournals", () => {
-  const base = { is_deleted: false, postings: [] } as const;
-  it("returns only unregistered journals matching LY:{ref} or a same-date raw ref", async () => {
-    const journals = [
-      { ...base, id: 1, document_number: "LY:OR-1", effective_date: "2026-01-02", registered: false },
-      { ...base, id: 2, document_number: "LY:OR-2", effective_date: "2026-01-03", registered: true },
-      { ...base, id: 3, document_number: "OR-3", effective_date: "2026-01-04", registered: false },
-      { ...base, id: 4, document_number: "OR-4", effective_date: "2026-02-01", registered: false },
-      { ...base, id: 5, document_number: "LY:OR-5", effective_date: "2026-01-05", registered: false, is_deleted: true },
-    ] as any;
-    const get = vi.fn(async (id: number) => ({
-      ...journals.find((j: { id: number }) => j.id === id), postings: [{ accounts_id: 1120, type: "D" as const, amount: 5 }],
-    }));
-    const api = { journals: { get } } as unknown as Parameters<typeof lightyearInvestments.loadPendingDuplicateJournals>[0];
-    const pending = await lightyearInvestments.loadPendingDuplicateJournals(api, journals, [
-      { reference: "OR-1", date: "2026-01-02" },
-      { reference: "OR-2", date: "2026-01-03" },
-      { reference: "OR-3", date: "2026-01-04" },
-      { reference: "OR-4", date: "2026-01-06" },
-      { reference: "OR-5", date: "2026-01-05" },
+describe("drafts in the distribution preview", () => {
+  const interest = (id: number) => ["02/01/2026 10:00:" + String(id).padStart(2, "0"), "IN-" + id, "", "", "Interest", "0", "EUR", "0", "5", "1", "0", "5", "0"];
+  const entry = (id: number) => recorded(id, "IN-20260102T1000" + String(id).padStart(2, "0") + "-INTEREST-EUR", "2026-01-02", 5, 8400, false);
+  async function review(details: ReturnType<typeof entry>[], change: (value: ReturnType<typeof entry>) => object = value => value) {
+    mockedResolveFileInput.mockImplementation(fixturePath);
+    mockedReadFile.mockResolvedValue(buildStatementCsv(details.map(row => interest(row.id))));
+    const journals = details.map(row => ({ ...row, title: "old", postings: [] }));
+    const run = setupLightyearTool("book_lightyear_distributions", { journals });
+    const get = vi.fn(async (id: number) => change(details[id - 1]!));
+    run.api.journals.get = get;
+    const result = await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320 });
+    const payload = parseToolPayload<lightyearInvestments.LightyearDistributionsPayload>(result.content[0]!.text);
+    expect(payload.next_actions).toBeUndefined();
+    expect(run.api.journals.create).not.toHaveBeenCalled();
+    return { payload, get };
+  }
+
+  it("reports only current unregistered drafts with intact numbers, asking about bare references", async () => {
+    const { payload, get } = await review([
+      entry(1), { ...entry(2), registered: true },
+      { ...entry(3), document_number: "IN-3" }, { ...entry(4), document_number: "IN-4", effective_date: "2026-02-01" },
+      { ...entry(5), is_deleted: true },
     ]);
-    expect(pending.map(j => j.journal_id)).toEqual([1, 3]);
-    // The list omitted postings, so each draft's detail was read.
-    expect(get.mock.calls.map(c => c[0])).toEqual([1, 3]);
-    expect(pending[0]!.postings).toEqual([
+    expect(payload.pending_duplicate_journal_ids).toBeUndefined();
+    expect(JSON.stringify(payload)).toContain("Entry 1 includes an unconfirmed draft");
+    expect(payload.needs_decision?.map(row => row.journal_id)).toEqual([3, 4]);
+    expect(get.mock.calls.map(c => c[0])).toEqual([1, 2, 3, 4]);
+    const { payload: clear } = await review([entry(1), { ...entry(2), registered: true }, { ...entry(3), is_deleted: true }]);
+    expect(clear.pending_duplicate_journal_ids).toEqual([1]);
+    expect(clear.pending_duplicate_journals![0]!.postings).toEqual([
       { accounts_id: 1120, accounts_dimensions_id: null, type: "D", amount: 5, base_amount: null, cl_currencies_id: null },
+      { accounts_id: 8400, accounts_dimensions_id: null, type: "C", amount: 5, base_amount: null, cl_currencies_id: null },
     ]);
   });
 
   it.each([
-    [{ id: 8 }, "journal_id_changed"],
-    [{ registered: true }, "registered_since_listing"],
-    [{ is_deleted: true }, "deleted_since_listing"],
-    [{ document_number: "LY:OR-9" }, "reference_changed"],
-    [{ document_number: "OR-1", effective_date: "2026-01-03" }, "reference_changed"],
-  ] as const)("holds a draft whose detail differs from the list entry (%o)", async (change, code) => {
-    const journals: Journal[] = [{ id: 1, document_number: "LY:OR-1", effective_date: "2026-01-02", registered: false, is_deleted: false, postings: [] }];
-    const get = vi.fn(async () => ({ ...journals[0], ...change, postings: [{ accounts_id: 1120, type: "D" as const, amount: 5 }] }));
-    const api = { journals: { get } } as unknown as Parameters<typeof lightyearInvestments.loadPendingDuplicateJournals>[0];
-    const pending = await lightyearInvestments.loadPendingDuplicateJournals(api, journals, [{ reference: "OR-1", date: "2026-01-02" }]);
-    expect(pending).toHaveLength(1);
-    expect(pending[0]).toMatchObject({ journal_id: 1, postings: null, snapshot_mismatch: code });
-    expect(pending[0]!.postings_unavailable).toBeUndefined();
+    [{ id: 8 }, "unreadable"],
+    [{ registered: true }, "registered"],
+    [{ is_deleted: true }, "deleted"],
+    [{ document_number: "LY:OR-9" }, "ask"],
+    [{ document_number: "IN-1", effective_date: "2026-01-03" }, "ask"],
+  ] as const)("never suggests a draft whose detail differs from the list entry (%o)", async (change, state) => {
+    const { payload } = await review([entry(1)], row => ({ ...row, ...change }));
+    expect(payload.pending_duplicate_journals).toBeUndefined();
+    expect(payload.new_entries).toBe(state === "deleted" ? 1 : 0);
+    expect(payload.duplicates_skipped).toBe(state === "registered" ? 1 : 0);
+    expect(payload.review_required).toBe(state === "unreadable" || state === "ask" ? 1 : 0);
+    if (state === "ask") expect(payload.needs_decision).toMatchObject([{ journal_id: 1 }]);
   });
 
   it("takes date, document number and title from the same detail snapshot as the postings", async () => {
-    const journals: Journal[] = [{ id: 1, document_number: "LY:OR-1", effective_date: "2026-01-02", title: "old", registered: false, is_deleted: false, postings: [] }];
-    const get = vi.fn(async () => ({ ...journals[0], effective_date: "2026-01-05", title: "new", postings: [{ accounts_id: 1120, type: "D" as const, amount: 5 }] }));
-    const api = { journals: { get } } as unknown as Parameters<typeof lightyearInvestments.loadPendingDuplicateJournals>[0];
-    const pending = await lightyearInvestments.loadPendingDuplicateJournals(api, journals, [{ reference: "OR-1", date: "2026-01-02" }]);
-    expect(pending[0]).toMatchObject({ effective_date: "2026-01-05" });
-    expect(pending[0]!.title).toContain("new");
-    expect(pending[0]!.snapshot_mismatch).toBeUndefined();
+    const { payload } = await review([entry(1)], row => ({ ...row, effective_date: "2026-01-05", title: "new" }));
+    expect(payload.pending_duplicate_journals).toBeUndefined();
+    expect(payload.needs_decision).toMatchObject([{ journal_id: 1, date: "2026-01-05", title: expect.stringContaining("new"), broker_eur: 5, document_number: expect.stringContaining(entry(1).document_number) }]);
   });
 
-  it("marks postings unavailable when the detail read fails or the budget is spent", async () => {
-    const count = lightyearInvestments.PENDING_DUPLICATE_DETAIL_LIMIT + 1;
-    const journals = Array.from({ length: count }, (_, i) => ({
-      id: i + 1, document_number: `LY:OR-${i + 1}`, effective_date: "2026-01-02", registered: false, is_deleted: false, postings: [],
-    }));
-    const get = vi.fn(async (id: number) => {
-      if (id === 1) throw new Error("boom");
-      return { ...journals[id - 1]!, postings: [{ accounts_id: 1120, type: "D" as const, amount: 1 }] };
+  it("holds an unreadable draft and checks all other details beyond the former budget", async () => {
+    const count = 51;
+    const { payload, get } = await review(Array.from({ length: count }, (_, i) => entry(i + 1)), row => {
+      if (row.id === 1) throw new HttpError("Unavailable", 503, "GET", "/journals/1");
+      return row;
     });
-    const api = { journals: { get } } as unknown as Parameters<typeof lightyearInvestments.loadPendingDuplicateJournals>[0];
-    const pending = await lightyearInvestments.loadPendingDuplicateJournals(
-      api, journals, journals.map(j => ({ reference: j.document_number.slice(3), date: j.effective_date })),
-    );
-    expect(get).toHaveBeenCalledTimes(lightyearInvestments.PENDING_DUPLICATE_DETAIL_LIMIT);
-    expect(pending[0]).toMatchObject({ journal_id: 1, postings: null, postings_unavailable: true });
-    expect(pending[1]!.postings).not.toBeNull();
-    expect(pending[count - 1]).toMatchObject({ journal_id: count, postings: null, postings_unavailable: true });
+    expect(get).toHaveBeenCalledTimes(count);
+    expect(payload).toMatchObject({ new_entries: 0, review_required: 1, results: [{ candidate_journal_ids: [1] }] });
+    const pending = payload.pending_duplicate_journals!;
+    expect(pending).toHaveLength(count - 1);
+    expect(pending[0]).toMatchObject({ journal_id: 2, postings: expect.any(Array) });
+    expect(pending.at(-1)).toMatchObject({ journal_id: count, postings: expect.any(Array) });
   });
 });
 
 describe("Lightyear CSV text with planted sandbox delimiters (F-IMPORT-SOURCE-MARKER-CANONICAL)", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
     mockedReadFile.mockReset();
   });
 
@@ -6096,7 +6149,7 @@ describe("Lightyear CSV text with planted sandbox delimiters (F-IMPORT-SOURCE-MA
   it("a marker-free trade keeps its LY:{reference} document number and journal title", async () => {
     const { creates } = await bookOnce(cleanRow);
     expect(creates).toHaveLength(1);
-    expect(creates[0].document_number).toBe("LY:OR-VUAA-BUY");
+    expect(creates[0].document_number).toMatch(/^LY:OR-20240621T134119-BUY-EUR-VUAA-4 #[0-9a-f]{12}$/);
     expect(creates[0].title).toBe("Lightyear Buy: 4.000000 VUAA");
   });
 
@@ -6105,6 +6158,7 @@ describe("Lightyear CSV text with planted sandbox delimiters (F-IMPORT-SOURCE-MA
     // The second mock ledger needs its own durable order history, too.
     vi.stubEnv("EARVELDAJA_RULES_DIR", `${process.env.EARVELDAJA_CONFIG_DIR}/clean-ledger`);
     try {
+      accountFacts.upsert([poolOpening(0, 0, "1", "2000-01-01")]);
       const clean = await bookOnce(cleanRow);
       expect(planted.creates).toHaveLength(1);
       expect(JSON.stringify(planted.creates)).not.toContain("UNTRUSTED_OCR");
@@ -6116,7 +6170,7 @@ describe("Lightyear CSV text with planted sandbox delimiters (F-IMPORT-SOURCE-MA
 
   it("a re-import of the planted file dedups against the journal the new code stored", async () => {
     const { creates } = await bookOnce(plantedRow);
-    const stored = { id: 77, is_deleted: false, document_number: creates[0].document_number, effective_date: creates[0].effective_date };
+    const stored = { ...creates[0], id: 77, is_deleted: false };
     const rerun = await bookOnce(plantedRow, [stored]);
     expect(rerun.creates).toEqual([]);
     expect(rerun.payload.duplicates_skipped).toBe(1);
@@ -6137,10 +6191,10 @@ describe("Lightyear execute after the inbox file_ref expired (#13)", () => {
   type ExecutePayload = { mode?: string; new_entries?: number; created?: number; category?: string; reason?: string; error?: string };
   const MINUTE = 60_000;
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
   });
   const issueRef = (context: ReturnType<typeof createTestRuntimeSafetyContext>) => context.fileReferenceStore.issue({
-    canonicalPath: "/tmp/lightyear.csv", kind: "file", operation: "lightyear_statement_input",
+    canonicalPath: STATEMENT_PATH, kind: "file", operation: "lightyear_statement_input",
   });
   const distArgs = { broker_account: 1120, income_account: 8320 };
 
@@ -6205,7 +6259,7 @@ describe("Lightyear execute after the inbox file_ref expired (#13)", () => {
     const context = createTestRuntimeSafetyContext();
     const api = planApi();
     const { handler, plan_handle } = await dryRunDistributions(context, api);
-    const otherRef = context.fileReferenceStore.issue({ canonicalPath: "/tmp/lightyear.csv", kind: "file", operation: "camt_input" });
+    const otherRef = context.fileReferenceStore.issue({ canonicalPath: STATEMENT_PATH, kind: "file", operation: "camt_input" });
     const result = await handler({ file_ref: otherRef, ...distArgs, dry_run: false, plan_handle });
     expect(parseToolPayload<ExecutePayload>(result.content[0]!.text)).toMatchObject({ category: "plan_drift", reason: "file_ref_mismatch" });
   });
@@ -6229,7 +6283,7 @@ describe("Lightyear execute after the inbox file_ref expired (#13)", () => {
 
 describe("Lightyear trade warnings for rows that still matter (#7)", () => {
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
   });
 
   it("drops FX warnings for already-booked references and skipped tickers and counts them", async () => {
@@ -6243,8 +6297,8 @@ describe("Lightyear trade warnings for rows that still matter (#7)", () => {
     ]));
     const { handler } = setupLightyearTool("book_lightyear_trades", {
       journals: [
-        { id: 1, is_deleted: false, document_number: "LY:OR-FX-BOOKED-1", effective_date: "2026-09-10" },
-        { id: 2, is_deleted: false, document_number: "LY:OR-FX-BOOKED-2", effective_date: "2026-09-10" },
+        recorded(1, "OR-20260910T140000-SELL-GBP-AAPL-1", "2026-09-10", 90, 1550),
+        recorded(2, "OR-20260910T140000-SELL-GBP-MSFT-1", "2026-09-10", 90, 1550),
       ],
     });
     const payload = parseToolPayload<lightyearInvestments.LightyearTradesPayload>((await handler({
@@ -6252,7 +6306,7 @@ describe("Lightyear trade warnings for rows that still matter (#7)", () => {
     })).content[0]!.text);
     const fxWarnings = (payload.warnings ?? []).filter(warning => warning.includes("FX review ["));
     expect(fxWarnings).toHaveLength(1);
-    expect(fxWarnings[0]).toContain("OR-FX-NEW");
+    expect(fxWarnings[0]).toContain("OR-20260910T140000-SELL-GBP-NVDA-1");
     expect(payload.suppressed_warnings).toEqual({ already_booked: 2, skipped_ticker: 1 });
   });
 
@@ -6278,7 +6332,7 @@ describe("Lightyear trade warnings for rows that still matter (#7)", () => {
 describe("Lightyear account overrides never book into equity (A6)", () => {
   const equityAccounts = [...PLAN_ACCOUNTS, { id: 2960, is_deleted: false, is_valid: true, code: "2960", title_est: "Jaotamata kasum", name_est: "Eelmiste perioodide jaotamata kasum (kahjum)", account_type_est: "Omakapital" }];
   beforeEach(() => {
-    mockedResolveFileInput.mockImplementation(async (path: string) => ({ path }));
+    mockedResolveFileInput.mockImplementation(fixturePath);
   });
 
   it("refuses a trades dry run with loss_account on retained earnings", async () => {

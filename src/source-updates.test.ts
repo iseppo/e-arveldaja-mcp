@@ -6,8 +6,8 @@ import type { AccountDimension, BankAccount } from "./types/api.js";
 import { buildSourceUpdates } from "./source-updates.js";
 import { appendStatementBalance } from "./statement-balance-store.js";
 import { saveLightyearBookingFrequency } from "./accounting-rules.js";
-import { tradeHistory } from "./lightyear/trade-history.js";
-import { defaultUsdPoolStore } from "./lightyear/usd-pool.js";
+import { accountFacts } from "./lightyear/account-facts.js";
+import { earlierTradeStore } from "./lightyear/earlier-records.js";
 import { POOL_KEY, poolOpening } from "./__fixtures__/lightyear-pool-harness.js";
 import { registerAccountingInboxTools } from "./tools/accounting-inbox.js";
 import { createTestRuntimeSafetyContext } from "./__fixtures__/runtime-safety.js";
@@ -46,6 +46,11 @@ const buyRow = (date: string, kind: "Buy" | "Mixed" = "Buy") => ({
     { accounts_id: 1020, accounts_dimensions_id: null, type: "C" as const, amount_cents: 1000 },
   ],
 });
+
+function readThrough(covered_through: string) {
+  const scope = { lightyear_account: "EXAMPLE", broker_account: 1120, broker_dimension_id: null };
+  accountFacts.upsert([poolOpening(0, 0, "1", "2025-12-31", scope), { ...scope, kind: "reading", covered_through }]);
+}
 
 describe("buildSourceUpdates", () => {
   it("returns nothing for a company without LHV, Wise or Lightyear", async () => {
@@ -95,7 +100,7 @@ describe("buildSourceUpdates", () => {
   });
 
   it("leaves out the broker dimension the Lightyear USD pool is keyed to", async () => {
-    defaultUsdPoolStore.upsert([poolOpening(0, 0, "1.1", "2025-12-31", { ...POOL_KEY, broker_dimension_id: 106 })]);
+    accountFacts.upsert([poolOpening(0, 0, "1.1", "2025-12-31", { ...POOL_KEY, broker_dimension_id: 106 })]);
     const updates = await buildSourceUpdates(api([fixtureBankAccount(), fixtureBankAccount({
       accounts_dimensions_id: 106, account_name_est: "Konto", account_no: "EE887700771003265540", iban_code: "EE887700771003265540" })]), null, NOW);
     expect(updates![0]!.accounts).toEqual([{ accounts_dimensions_id: 101, iban: LHV_IBAN }]);
@@ -129,51 +134,44 @@ describe("buildSourceUpdates", () => {
       provider: "lightyear", mcp_tools: ["listAccounts", "listActivity"], workflow: "lightyear-booking", workflow_source: "lightyear_mcp",
       accounts: [{ lightyear_account: "ABC123" }],
     })]);
-    // The next window starts on the last booked day, because more can have been filled on it.
-    tradeHistory.upsert([buyRow("2026-09-10"), buyRow("2026-10-20")]);
+    earlierTradeStore.upsert([buyRow("2026-09-10"), buyRow("2026-10-20")]);
+    const [legacy] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
+    expect(legacy!.accounts).toEqual([{ lightyear_account: "EXAMPLE" }]);
+    readThrough("2026-10-20");
     const [csv] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
-    expect(csv!.accounts).toEqual([{
-      lightyear_account: "EXAMPLE", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-20",
-    }]);
-    // Monthly style: the next closed month, never a per-trade start day.
-    const read = vi.spyOn(tradeHistory, "read").mockReturnValue([buyRow("2026-10-20"), buyRow("2026-10-31", "Mixed")] as never);
+    expect(csv!.accounts).toEqual([{ lightyear_account: "EXAMPLE", read_through: "2026-10-20", read_from: "2026-10-07" }]);
+    readThrough("2026-10-31");
+    saveLightyearBookingFrequency({ lightyear_account: "EXAMPLE", frequency: "monthly", effective_from: "2026-10-01" });
     const [monthly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
-    read.mockRestore();
-    expect(monthly!.accounts).toEqual([{
-      lightyear_account: "EXAMPLE", booked_through: "2026-10-31", last_booking_style: "monthly", next_closed_month: "2026-11",
-    }]);
+    expect(monthly!.accounts).toEqual([{ lightyear_account: "EXAMPLE", read_through: "2026-10-31", read_from: "2026-10-18", next_closed_month: "2026-11" }]);
   });
 
   it("uses UTC dates for Lightyear: no closed month or window that the booking tools would still refuse", async () => {
-    // 00:30 on 8 April in Tallinn is still 7 April UTC: not all of March can be booked yet.
-    const midnight = new Date("2026-04-07T21:30:00Z");
-    const read = vi.spyOn(tradeHistory, "read").mockReturnValue([buyRow("2026-02-28", "Mixed")] as never);
-    const [monthly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, midnight))!;
-    const [next] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, new Date("2026-04-08T00:30:00Z")))!;
-    expect(next!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-02-28", last_booking_style: "monthly", next_closed_month: "2026-03" }]);
-    // Nothing after 6 December can be booked on 14 December, so no next_from.
-    read.mockReturnValue([buyRow("2026-12-07")] as never);
+    readThrough("2026-02-28");
+    saveLightyearBookingFrequency({ lightyear_account: "EXAMPLE", frequency: "monthly", effective_from: "2026-03-01" });
+    const [monthly] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, new Date("2026-04-06T21:30:00Z")))!;
+    const [next] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, new Date("2026-04-07T00:30:00Z")))!;
+    expect(next!.accounts).toEqual([{ lightyear_account: "EXAMPLE", read_through: "2026-02-28", read_from: "2026-02-15", next_closed_month: "2026-03" }]);
+    readThrough("2026-12-07");
     const [upToDate] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
-    read.mockRestore();
-    expect(monthly!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-02-28", last_booking_style: "monthly" }]);
-    expect(upToDate!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-12-07", last_booking_style: "per_trade" }]);
+    expect(monthly!.accounts).toEqual([{ lightyear_account: "EXAMPLE", read_through: "2026-02-28", read_from: "2026-02-15" }]);
+    expect(upToDate!.accounts).toEqual([{ lightyear_account: "EXAMPLE", read_through: "2026-12-07" }]);
   });
 
-  it("starts on the last booked day, skips unresolved attempts and follows a recorded frequency change", async () => {
-    const read = vi.spyOn(tradeHistory, "read").mockReturnValue([buyRow("2026-10-20"), { ...buyRow("2026-10-25"), journal_id: null }] as never);
+  it("uses the last complete reading, ignores attempts and follows a recorded frequency change", async () => {
+    readThrough("2026-10-20");
+    earlierTradeStore.upsert([{ ...buyRow("2026-10-25"), journal_id: null }]);
     const [tie] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
-    // Monthly through October, per trade recorded from November: the next period is per trade.
     saveLightyearBookingFrequency({ lightyear_account: "EXAMPLE", frequency: "monthly", effective_from: "2026-10-01" });
     saveLightyearBookingFrequency({ lightyear_account: "EXAMPLE", frequency: "per_trade", effective_from: "2026-11-01" });
-    read.mockReturnValue([buyRow("2026-10-31", "Mixed")] as never);
+    readThrough("2026-10-31");
     const [switched] = (await buildSourceUpdates(api([]), { fileAccounts: [] }, NOW))!;
-    read.mockRestore();
-    expect(tie!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-10-20", last_booking_style: "per_trade", next_from: "2026-10-20" }]);
-    expect(switched!.accounts).toEqual([{ lightyear_account: "EXAMPLE", booked_through: "2026-10-31", last_booking_style: "monthly", next_from: "2026-11-01" }]);
+    expect(tie!.accounts).toEqual([{ lightyear_account: "EXAMPLE", read_through: "2026-10-20", read_from: "2026-10-07" }]);
+    expect(switched!.accounts).toEqual([{ lightyear_account: "EXAMPLE", read_through: "2026-10-31", read_from: "2026-10-18" }]);
   });
 
   it("omits Lightyear when its tools are not on this surface", async () => {
-    tradeHistory.upsert([buyRow("2026-10-20")]);
+    earlierTradeStore.upsert([buyRow("2026-10-20")]);
     await expect(buildSourceUpdates(api([]), null, NOW)).resolves.toBeUndefined();
   });
 
@@ -184,11 +182,11 @@ describe("buildSourceUpdates", () => {
   });
 
   it("an unreadable Lightyear history omits only its dates", async () => {
-    tradeHistory.upsert([buyRow("2026-10-20")]);
+    earlierTradeStore.upsert([buyRow("2026-10-20")]);
     // Corrupt the stored history: reading it now throws.
     const { resolveBundleStorePath } = await import("./accounting-rules.js");
     await writeFile(resolveBundleStorePath("lightyear-trade-history.json")!, "{not json");
-    tradeHistory.reset();
+    earlierTradeStore.reset();
     const updates = await buildSourceUpdates(api([]), { fileAccounts: ["ABC123"] }, NOW);
     expect(updates).toEqual([expect.objectContaining({ provider: "lightyear", accounts: [{ lightyear_account: "ABC123" }] })]);
   });

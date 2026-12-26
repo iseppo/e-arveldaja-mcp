@@ -20,6 +20,14 @@ const run = (orders: ReturnType<typeof order>[], { groups = [] as BookedGroup[],
 } as Parameters<typeof replayPositions>[0]);
 
 describe("positions", () => {
+  it.each([true, false])("holds a later sale when a purchase after the start is unresolved, calculated lots %s", calculated => {
+    const orders = [order("EARLY", "Buy", "2026-02-24", 1, 20000), order("SALE", "Sell", "2026-03-06", 1)];
+    const result = replayPositions({
+      ...(calculated ? { opening } : {}), since: "2026-01-31", orders, coverage: { groups: [], of: () => ({ state: "open" }) },
+      debitOf: () => 20000, planned: new Set(["OR-SALE"]), held: new Map(), investment_account: 1550, through: "2026-03-31",
+    });
+    expect(result.of("OR-SALE")).toMatchObject({ ok: false, message: expect.stringContaining("OR-EARLY") });
+  });
   it("FIFO takes the oldest lot first, weighted average one price for all", () => {
     const orders = [order("S1", "Sell", "2026-03-01", 15)];
     expect(run(orders).of("OR-S1")).toMatchObject({ ok: true, basis: { carrying_cents: 160000, allocations: [{ reference: "L1", carrying_cents: 100000 }, { reference: "L2", quantity: "5", carrying_cents: 60000 }] } });

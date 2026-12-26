@@ -73,7 +73,7 @@ describe("entries made by hand", () => {
     const books = world({ rows, journals: [booked, own()] });
     expect(books.of(KEY)).toMatchObject({ state: "booked", ids: [150] });
     expect(books.of(OTHER)).toEqual({ state: "open" });
-    expect(books.questions).toEqual([]);
+    expect(books.questions).toMatchObject([{ journal_id: 201, rows: [{ entries: [150] }] }]);
     const later = world({ rows, journals: [booked, own(201, 151, "2026-03-25")] });
     expect(later.of(OTHER)).toMatchObject({ state: "disputed", ids: [201], asked: true });
     expect(later.questions[0]!.rows).toMatchObject([{ entries: [150] }, {}]);
@@ -83,7 +83,8 @@ describe("entries made by hand", () => {
     expect(books.of(KEY)).toEqual({ state: "booked", by: "owner", ids: [201] });
     const saved = books.answers;
     expect(world({ ...setup, saved }).questions).toEqual([]);
-    expect(world({ ...setup, journals: [{ ...own(), registered: false, title: "Other", document_number: "KD-2" } as Journal], saved }).of(KEY)).toMatchObject({ state: "booked" });
+    expect(world({ ...setup, journals: [{ ...own(), registered: false, title: "Other", document_number: "KD-2" } as Journal], saved }).of(KEY)).toMatchObject({ state: "disputed", asked: true });
+    expect(world({ ...setup, journals: [{ ...own(), title: "Other" }], saved }).of(KEY)).toMatchObject({ state: "booked" });
     expect(world({ ...setup, journals: [own(201, 150)], saved }).of(KEY)).toMatchObject({ state: "disputed", asked: true });
     expect(world({ ...setup, journals: [], saved }).of(KEY)).toEqual({ state: "open" });
   });
@@ -127,10 +128,10 @@ describe("entries made by hand", () => {
 
 describe("what the readings contradict", () => {
   const change = (more: object) => ({ list: (list: MovementList) => new Map([...list].map(([key, entry]) => [key, key === KEY ? { ...entry, ...more } : entry])) });
-  it("holds an open movement that is gone or was changed, and names a booked one", () => {
+  it("holds a movement that is gone or was changed, and names an existing journal", () => {
     expect(world({ rows, ...change({ changed: "gone" }) }).of(KEY)).toMatchObject({ state: "disputed" });
     const books = world({ rows, journals: [booked], ...change({ changed: "gone" }) });
-    expect(books.of(KEY)).toMatchObject({ state: "booked" });
+    expect(books.of(KEY)).toMatchObject({ state: "disputed", ids: [150] });
     expect(books.notes.join()).toContain(KEY);
   });
   it("holds two movements that share a key, also when one is booked, until the owner names an entry", () => {

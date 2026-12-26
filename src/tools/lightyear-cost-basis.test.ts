@@ -4,7 +4,7 @@ import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import type { CostBasisInput } from "../lightyear/cost-basis.js";
-import { tradeHistory } from "../lightyear/trade-history.js";
+import { movementStore } from "../lightyear/movement-list.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
@@ -23,7 +23,7 @@ const cost: CostBasisInput = {
 function tool() {
   return setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", {
     investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330,
-    loss_account: 8335, fx_account: 8500, reporting_method: micro, cost_basis: cost,
+    loss_account: 8335, fx_account: 8500, statement_exported_on: "2026-12-01", reporting_method: micro, cost_basis: cost,
   }, { pool: [poolOpening(12000, 10800, "1.1111")], fetch: rateFetch("1.2500") });
 }
 function trade(day: string, type: "Buy" | "Sell", currency = "EUR", qty = "1", price = "100") {
@@ -49,7 +49,7 @@ describe("Lightyear reconciled security cost", () => {
     expect(exec.payload.created).toBe(2);
     expect(env.created[1]!.postings).toContainEqual({ accounts_id: 1550, type: "C", amount: sold / 100 });
     expect(exec.payload.cost_basis).toEqual(dry.payload.cost_basis);
-    expect((await env.run({ reporting_method, cost_basis: { ...cost, method } })).result.isError).toBe(true);
+    expect((await env.run({ reporting_method, cost_basis: { ...cost, method } })).payload).toMatchObject({ created: 0, duplicates_skipped: 2, cost_basis: dry.payload.cost_basis });
     expect(env.create).toHaveBeenCalledTimes(2);
   });
 
@@ -90,12 +90,12 @@ describe("Lightyear reconciled security cost", () => {
     load(trade("10", "Sell"));
     const env = tool();
     const lots = [{ ...opening, quantity: "1.000000001" }];
-    const first = await env.book({ file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-01-01_2026-03-10_en.csv", cost_basis: { ...cost, lots, method } });
+    const first = await env.book({ file_path: "/tmp/AccountStatement-LY-TESTACCT1-2025-12-18_2026-03-10_en.csv", cost_basis: { ...cost, lots, method } });
     expect(first.exec.payload.cost_basis?.closing_lots).toMatchObject([{ quantity: "0.000000001", carrying_cents: 0 }]);
     env.ledger.get(9001)!.registered = true;
-    load(trade("12", "Buy"), trade("13", "Sell"));
+    load(trade("10", "Sell"), trade("12", "Buy"), trade("13", "Sell"));
     const carry = { ...cost, as_of: "2026-03-10", lots: first.exec.payload.cost_basis!.closing_lots };
-    const file_path = "/tmp/AccountStatement-LY-TESTACCT1-2026-03-11_2026-03-31_en.csv";
+    const file_path = "/tmp/AccountStatement-LY-TESTACCT1-2026-02-25_2026-03-31_en.csv";
     const switched = await env.run({ file_path, cost_basis: { ...carry, method: method === "fifo" ? "weighted_average" : "fifo" } });
     expect(switched.result.isError).toBe(true);
     const second = await env.book({ file_path, cost_basis: { ...carry, method } });
@@ -120,8 +120,15 @@ describe("Lightyear reconciled security cost", () => {
       load(...rows);
       const env = tool();
       const dry = await env.run({ cost_basis: issue === "filtered" ? { ...input, complete_statement_confirmed: false } : input });
-      expect(dry.result.isError).toBe(true);
-      expect(dry.payload.plan_handle).toBeUndefined();
+      if (["historical", "filtered", "unknown"].includes(issue)) {
+        expect(dry.result.isError).toBe(true);
+        expect(dry.payload.plan_handle).toBeUndefined();
+      } else {
+        expect(dry.payload, JSON.stringify(dry.payload)).toMatchObject({ created: 0, skipped: rows.length });
+        expect(dry.payload.results.every(row => !!row.skip_reason)).toBe(true);
+        const exec = await env.run({ cost_basis: input, dry_run: false, plan_handle: dry.payload.plan_handle });
+        expect(exec.payload).toMatchObject({ created: 0, skipped: rows.length });
+      }
       expect(env.create).not.toHaveBeenCalled();
     });
 
@@ -141,10 +148,10 @@ describe("Lightyear reconciled security cost", () => {
     const { exec } = await env.book();
     expect(exec.payload.created).toBe(1);
     env.ledger.get(9001)!.registered = true;
-    tradeHistory.remove(["OR-10"]);
+    movementStore.replace([]);
     load(trade("12", "Buy"));
     const retry = await env.run({
-      file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-03-11_2026-03-31_en.csv",
+      file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-02-25_2026-03-31_en.csv",
       cost_basis: { ...cost, as_of: "2026-03-10", lots: [] },
     });
     expect(retry.result.isError).toBe(true);

@@ -1,9 +1,11 @@
+import { refOf, poolEnd } from "../__fixtures__/lightyear-pool-view.js";
+import { factsOf } from "../lightyear/account-facts.js";
+import { baseNumber } from "../lightyear/numbers.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool, type CreatedJournal } from "../__fixtures__/lightyear-pool-harness.js";
-import type { UsdPoolEvent } from "../lightyear/usd-pool.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -18,7 +20,7 @@ const mockedReadFileCapped = vi.mocked(readFileCapped);
 const mockedResolveFileInput = vi.mocked(resolveFileInput);
 
 /** Synthetic accounts: 1120 broker (plan 1020), 1550 investment (plan 1100). */
-const ACCOUNTS = { investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
+const ACCOUNTS = { statement_exported_on: "2026-11-10", investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
 
 let statementRows: string[][] = [];
 let gainsRows: string[][] = [];
@@ -47,19 +49,15 @@ const convOut = (ts: string, ref: string, usdGross: string, usdFee: string, eur:
 
 type Line = { accounts_id: number; type: string; amount: number };
 function journal(env: { created: CreatedJournal[] }, ref: string): Line[] | undefined {
-  return env.created.find(entry => entry.document_number === `LY:${ref}`)?.postings?.map(({ accounts_id, type, amount }) => ({ accounts_id, type, amount }));
+  return env.created.find(entry => baseNumber(entry.document_number!) === `LY:${refOf(statementRows, ref)}`)?.postings?.map(({ accounts_id, type, amount }) => ({ accounts_id, type, amount }));
 }
 function resultFor(payload: LightyearTradesPayload, reference: string) {
-  return payload.results.find(row => String(row.reference).includes(reference));
+  return payload.results.find(row => String(row.reference).includes(refOf(statementRows, reference)));
 }
 function reviewCode(payload: LightyearTradesPayload, reference: string): string | undefined {
-  const text = (payload.warnings ?? []).find(warning => warning.includes(reference));
+  const text = (payload.warnings ?? []).find(warning => warning.includes(refOf(statementRows, reference)));
   return text ? /FX review \[([a-z_]+)\]/.exec(text)?.[1] : undefined;
 }
-function poolEvents(env: { store: { records: unknown[] } }): UsdPoolEvent[] {
-  return env.store.records.filter((record): record is UsdPoolEvent => (record as { record: string }).record === "event");
-}
-
 describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () => {
   beforeEach(() => {
     mockedResolveFileInput.mockReset();
@@ -86,7 +84,8 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       expect(resultFor(dry.payload, "OR-TESTORPH1")!.pool).toBeUndefined();
       expect(exec.payload.created ?? 0).toBe(0);
       expect(env.create).not.toHaveBeenCalled();
-      expect(poolEvents(env)).toEqual([]);
+      expect(env.created).toEqual([]);
+      expect(factsOf("unfinished")).toEqual([]);
     });
 
     it("a USD-only leg hours earlier the same day also holds the buy ", async () => {
@@ -103,7 +102,7 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       const env = tradesTool({ pool: [poolOpening(20000, 18000, "1.1111111111")], fetch: rateFetch("1.25") });
       await env.book();
       expect(journal(env, "OR-TESTORPH1")).toEqual([{ accounts_id: 1550, type: "D", amount: 80 }, { accounts_id: 8500, type: "D", amount: 10 }, { accounts_id: 1120, type: "C", amount: 90 }]);
-      expect(poolEvents(env)).toMatchObject([{ kind: "conversion_in", usd_cents: 10000, eur_cents: 9000 }, { kind: "buy_relief", usd_cents: -10000, eur_cents: -9000 }]);
+      expect(await poolEnd(env)).toEqual({ usd: 20000, eur: 18000 });
     });
   });
 
@@ -120,7 +119,8 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       expect(resultFor(dry.payload, "OR-TESTNERR2")).toMatchObject({ status: "skipped" });
       expect(exec.payload.created ?? 0).toBe(0);
       expect(env.create).not.toHaveBeenCalled();
-      expect(poolEvents(env)).toEqual([]);
+      expect(env.created).toEqual([]);
+      expect(factsOf("unfinished")).toEqual([]);
     });
 
     it("same numbers with both legs but fees on both (a conversion that cannot be valued): held, the later pool buy stops", async () => {
@@ -135,7 +135,8 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       expect(reviewCode(dry.payload, "OR-TESTNERR1")).toBe("usd_pool_prerequisite_failed");
       expect(reviewCode(dry.payload, "OR-TESTNERR2")).toBe("usd_pool_prerequisite_failed");
       expect(exec.payload.created ?? 0).toBe(0);
-      expect(poolEvents(env)).toEqual([]);
+      expect(env.created).toEqual([]);
+      expect(factsOf("unfinished")).toEqual([]);
     });
   });
 
@@ -151,7 +152,8 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       expect(journal(env, "CN-TESTZERO1")).toBeUndefined();
       expect(env.created.flatMap(entry => entry.postings ?? []).filter(posting => posting.accounts_id === 8500)).toEqual([]);
       expect(exec.payload.created ?? 0).toBe(0);
-      expect(poolEvents(env)).toEqual([]);
+      expect(env.created).toEqual([]);
+      expect(factsOf("unfinished")).toEqual([]);
     });
 
     it("a sell kept in USD whose gains cost basis has no exact cent value is held before the projection; the later pool buy stops", async () => {
@@ -166,16 +168,17 @@ describe("book_lightyear_trades — Codex review of Q1–Q5 (2026-11-01)", () =>
       expect(reviewCode(dry.payload, "OR-TESTCOST1")).toBe("trade_amount_conflict");
       expect(reviewCode(dry.payload, "OR-TESTCOST2")).toBe("usd_pool_prerequisite_failed");
       expect(exec.payload.created ?? 0).toBe(0);
-      expect(poolEvents(env)).toEqual([]);
+      expect(env.created).toEqual([]);
+      expect(factsOf("unfinished")).toEqual([]);
     });
 
     it("control: without the zero buy the same conversion relieves €0.33 of the 3 USD / €1 pool with no FX and books no journal", async () => {
       statementRows = convOut("14/04/2026 11:00:00", "CN-TESTZERO1", "1.00", "0", "0.33");
       const env = tradesTool({ pool: [poolOpening(300, 100, "3")], fetch: rateFetch("3") });
       const { dry } = await env.book();
-      expect(resultFor(dry.payload, "CN-TESTZERO1")).toMatchObject({ status: "would_record", pool: { kind: "conversion_out", relief_eur: 0.33 } });
+      expect(resultFor(dry.payload, "CN-TESTZERO1")).toMatchObject({ status: "no_entry_needed", pool: { kind: "conversion_out", relief_eur: 0.33 } });
       expect(env.create).not.toHaveBeenCalled();
-      expect(poolEvents(env)).toMatchObject([{ ref: "CN-TESTZERO1", usd_cents: -100, eur_cents: -33 }]);
+      expect(await poolEnd(env)).toEqual({ usd: 200, eur: 67 });
     });
   });
 });

@@ -1,3 +1,4 @@
+import { LIGHTYEAR_ENTRY_AFTER_DAYS, LIGHTYEAR_ENTRY_BEFORE_DAYS } from "../ledger-evidence/windows.js";
 import { createHash } from "node:crypto";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal } from "../types/api.js";
@@ -6,10 +7,15 @@ import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { AccountScope, AnswerFact, StartFact, ValuationFact } from "./account-facts.js";
 import { canonicalPoolPostings, journalBrokerNetCents } from "./journal-evidence.js";
-import { dayOf, type MovementList } from "./movement-list.js";
-import { keyDay, memberHash } from "./movement-key.js";
+import { factsShown, withReading, type MovementList } from "./movement-list.js";
+import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
 import { claimOf, isUnchanged, type IsCovered } from "./numbers.js";
-import type { Movement } from "./movements.js";
+import { earlierPool, earlierTrades } from "./earlier-records.js";
+import { matchJournalsByRef } from "./journal-matching.js";
+import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { factsOf } from "./account-facts.js";
+import { coveredAccounts, numberDigest } from "./numbers.js";
+import { movements, type Movement } from "./movements.js";
 
 /**
  * Whether a movement is booked. This is the only place that decides it, for every tool, warning and refusal, from the movements
@@ -55,7 +61,7 @@ export interface BookedGroup { ids: number[]; keys: string[]; by: "tool" | "owne
 export interface Coverage {
   of(key: string): State;
   groups: BookedGroup[];
-  /** Movements after the start, without the parts of others. */
+  /** Movements after the start and late arrivals that the opening did not include. */
   movements: ReadonlyMap<string, Movement>;
   questions: EntryQuestion[];
   /** The answers of this call that are in force, as they are saved, and saved ones that they replace. */
@@ -68,32 +74,40 @@ export interface Coverage {
 }
 
 const wrap = (text: string) => wrapUntrustedOcr(text) ?? "", numberOf = (journal: Journal) => String(journal.document_number ?? "").trim(), sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-/** What the owner looked at. Another title or number, and the confirmation of a draft, do not change it. */
-export const entryDigest = (journal: Journal): string => sha([journal.id, journal.effective_date.slice(0, 10), journal.cl_currencies_id ?? "EUR", (journal.postings ?? []).filter(posting => posting.is_deleted !== true)
+/** What the owner looked at. A change of title alone does not reopen the question. */
+export const entryDigest = (journal: Journal): string => sha([journal.id, journal.registered === true, journal.effective_date.slice(0, 10), journal.cl_currencies_id ?? "EUR", (journal.postings ?? []).filter(posting => posting.is_deleted !== true)
   .map(({ accounts_id, accounts_dimensions_id, type, amount, base_amount, cl_currencies_id }) => [accounts_id, accounts_dimensions_id ?? null, type, amount, base_amount ?? null, cl_currencies_id ?? null].join("|")).sort()]);
+
+/** The exact evidence on which a plan was built, including the numbers that claim movements. */
+export const brokerDigest = (journal: Journal | undefined) => journal ? `${journal.document_number ?? ""}|${entryDigest(journal)}` : "";
+export const brokerSnapshot = ({ journals, unread }: { journals: readonly Journal[]; unread: readonly Journal[] }) =>
+  new Map([...journals.map(journal => [journal.id!, brokerDigest(journal)] as const), ...unread.map(journal => [journal.id!, ""] as const)]);
 
 /** The journals on the broker account. `unread`: their postings could not be read. The list of e-arveldaja carries the postings, so a journal is seldom read alone. */
 export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: Pick<StartFact, "as_of" | "last_journal_id">): Promise<{ journals: Journal[]; unread: Journal[] }> {
   const journals: Journal[] = [], unread: Journal[] = [];
   const isOn = (journal: Journal) => journal.postings!.some(posting => posting.is_deleted !== true && posting.accounts_id === scope.broker_account && (scope.broker_dimension_id === null || posting.accounts_dimensions_id === scope.broker_dimension_id));
-  const rows = listed.filter(journal => !journal.is_deleted && typeof journal.id === "number" && journal.effective_date && (journal.id > start.last_journal_id || journal.effective_date.slice(0, 10) > addUtcDays(start.as_of, -7)));
+  const rows = listed.filter(journal => !journal.is_deleted && typeof journal.id === "number" && journal.effective_date && (journal.id > start.last_journal_id || journal.effective_date.slice(0, 10) > addUtcDays(start.as_of, -LIGHTYEAR_ENTRY_AFTER_DAYS)));
   for (let index = 0; index < rows.length; index += 5) await Promise.all(rows.slice(index, index + 5).map(async row => {
     let journal: Journal | undefined = row;
-    if (!row.postings?.length) {
+    if (!row.postings?.length || row.registered === undefined) {
       try { journal = await api.journals.get(row.id!); }
       catch (error) { if (!(error instanceof HttpError)) throw error; journal = undefined; }
     }
-    if (!journal?.postings) unread.push(row); else if (!journal.is_deleted && isOn(journal)) journals.push(journal);
+    if (!journal?.postings?.length || journal.id !== row.id) { unread.push(row); return; }
+    // A conversion with zero broker net can consist of a fee and exchange result alone.
+    const number = numberOf(journal), claim = claimOf(number);
+    const noBroker = claim?.kind === "movement" && claim.key.startsWith("CN-") && numberDigest(number) && !journal.postings.some(p => !p.is_deleted && p.accounts_id === scope.broker_account);
+    if (!journal.is_deleted && (isOn(journal) || noBroker)) journals.push(journal);
   }));
   const byId = (a: Journal, b: Journal) => a.id! - b.id!;
   return { journals: journals.sort(byId), unread: unread.sort(byId) };
 }
 
 /** An entry can book a movement dated up to two months before it (a monthly entry) or a week after it. */
-const OWN_ENTRY_DAYS = { before: 62, after: 7 };
-const isNear = (row: { date: string }, entry: { date: string }) => {
+export const isNear = (row: { date: string }, entry: { date: string }) => {
   const days = (Date.parse(row.date) - Date.parse(entry.date)) / 86_400_000;
-  return days >= -OWN_ENTRY_DAYS.before && days <= OWN_ENTRY_DAYS.after;
+  return days >= -LIGHTYEAR_ENTRY_BEFORE_DAYS && days <= LIGHTYEAR_ENTRY_AFTER_DAYS;
 };
 /** A confirmed bank row between the broker account and bank accounts: the bank shows that it is a deposit or a withdrawal. */
 const isBankTransfer = (journal: Journal, broker_account: number | undefined, banks: ReadonlySet<number>) => journal.operation_type === "TRANSACTION" &&
@@ -134,9 +148,21 @@ export function coverageOf(input: {
   valuations: readonly ValuationFact[];
   saved: readonly AnswerFact[];
   given?: readonly GivenAnswer[];
+  /** Only the first opening preview can use references from before movement keys. */
+  earlier?: readonly AccountStatementRow[];
 }): Coverage {
   const { scope, start, covered, list } = input, since = start.as_of, broker = { broker_account: scope.broker_account, broker_dimension_id: scope.broker_dimension_id };
   const all = new Map(input.known.filter(row => row.date > since && row.part_of === undefined).map(row => [row.reference, row]));
+  // A repeated key is one question. Show every amount before the owner assigns the whole group.
+  for (const [key, entry] of list) {
+    const movement = all.get(key);
+    if (!movement || (entry.count === 1 && !entry.changed)) continue;
+    const amounts = (rows: typeof entry.rows) => rows.map(row => `${row.type} ${row.ccy} gross ${row.gross_amount}, fee ${row.fee}, tax ${row.tax_amount}, net ${row.net_amount}`).join(" / ");
+    const title = [movement.title, entry.count > 1 ? `${entry.count} movements` : undefined, amounts(entry.rows), entry.changed === "gone" ? "no longer shown" : entry.changed ? `now ${amounts(entry.changed)}` : undefined].filter(Boolean).join(" · ");
+    const copies = input.known.filter(row => row.reference === key);
+    const total = (field: "eur" | "usd") => copies.every(row => row[field] !== undefined) ? copies.reduce((sum, row) => sum + row[field]!, 0) : undefined;
+    all.set(key, { ...movement, title, usd: total("usd"), eur: total("eur") });
+  }
   const moves = new Map([...all].filter(([, row]) => row.kind !== "none")), hashes = new Map([...moves.keys()].map(key => [memberHash(key), key]));
   const hasUsd = start.usd_cents > 0 || [...moves.values()].some(row => row.usd !== undefined && row.usd !== 0);
   const notes: string[] = [], issues: string[] = [];
@@ -144,16 +170,31 @@ export function coverageOf(input: {
   // 1. What an unchanged journal of these tools says itself.
   const claims = new Map<string, number[]>(), entries = new Map<number, Entry>(), byId = new Map(input.journals.map(journal => [journal.id!, journal])), ourKeys = new Map<number, string[]>();
   const push = <K, V>(map: Map<K, V[]>, key: K, value: V) => { map.set(key, [...map.get(key) ?? [], value]); };
+  const earlier = new Map<string, number[]>();
+  if (input.earlier) {
+    const keys = new Map(input.earlier.map(row => [row.broker_reference ?? row.reference, row.reference]));
+    const targets = input.earlier.map(row => ({ reference: row.broker_reference ?? row.reference, date: parseLightyearDate(row.date) }));
+    for (const { reference, journal } of matchJournalsByRef(input.journals.filter(journal => !numberDigest(numberOf(journal))), targets)) push(earlier, keys.get(reference)!, journal.id!);
+    for (const trade of earlierTrades()) {
+      if (!trade.journal_id || !byId.has(trade.journal_id) || (trade.lightyear_account && trade.lightyear_account !== scope.lightyear_account)) continue;
+      for (const { reference } of [trade, ...trade.mixed_summary?.rows ?? []]) push(earlier, keys.get(reference) ?? reference, trade.journal_id);
+    }
+    for (const row of earlierPool(scope)) if (row.state === "committed" && row.ref && (row.journal_id == null || byId.has(row.journal_id))) {
+      earlier.set(keys.get(row.ref) ?? row.ref, row.journal_id == null ? [] : [row.journal_id]);
+    }
+  }
+  const brokerKeys = new Map<string, string[]>();
+  for (const [key, entry] of list) for (const row of entry.rows) if (row.broker_reference) push(brokerKeys, row.broker_reference, key);
   for (const journal of input.journals) {
     const id = journal.id!, date = journal.effective_date.slice(0, 10), claim = claimOf(numberOf(journal));
     if (claim && claim.kind !== "movement" && claim.account.toUpperCase() !== scope.lightyear_account) continue;
-    const names = claim === undefined ? [] : claim.kind === "movement" ? [claim.key] : claim.kind === "valuation" ? [VALUATION + claim.day] : claim.members.map(member => hashes.get(member));
+    const names = claim === undefined ? brokerKeys.get(numberOf(journal).replace(/^LY:/, "")) ?? [] : claim.kind === "movement" ? [claim.key] : claim.kind === "valuation" ? [VALUATION + claim.day] : claim.members.map(member => hashes.get(member));
     const last = claim === undefined ? date : claim.kind === "movement" ? keyDay(claim.key) : claim.kind === "valuation" ? claim.day : addUtcDays(addUtcDays(`${claim.month}-01`, 32).slice(0, 8) + "01", -1);
     if (claim && isUnchanged(journal, input.isCovered)) {
-      if (last <= since) continue;
+      if (last <= since && id <= start.last_journal_id) continue;
       // Lightyear does not show the movement, although all of that day has been read.
       const isStray = last <= covered && claim.kind !== "valuation" && names.some(key => key === undefined || !moves.has(key));
-      if (!isStray) { for (const key of names) if (key !== undefined) { push(claims, key, id); push(ourKeys, id, key); } continue; }
+      if (last > since && !isStray && !names.some(key => key && claims.has(key))) { for (const key of names) if (key !== undefined) { push(claims, key, id); push(ourKeys, id, key); } continue; }
     }
     // An entry of an earlier version up to the start line books nothing after it. One made by hand can.
     if (date <= since && id <= start.last_journal_id && (/^LY[:-]/.test(numberOf(journal)) || !isNear({ date: addUtcDays(since, 1) }, { date }))) continue;
@@ -174,7 +215,11 @@ export function coverageOf(input: {
   const candidates = (entry: Entry) => [...moves.values()].filter(row => entry.named.includes(row.reference) || (row.kind === "valuation" ? row.date === entry.date && isResult(entry) : isNear(row, entry))).sort((a, b) => a.date.localeCompare(b.date) || a.reference.localeCompare(b.reference));
   const savedOf = new Map(input.saved.map(answer => [answer.journal_id, answer])), given = new Map((input.given ?? []).map(answer => [answer.journal_id, answer]));
   const inForce = new Map<number, AnswerFact>(), answers: AnswerFact[] = [], asked = new Map<number, { entry: Entry; rows: Movement[] }>();
-  const questionId = (entry: Entry, rows: readonly Movement[]) => sha([entry.digest, rows.map(row => row.reference)]).slice(0, 16);
+  const version = ({ reference }: Movement) => {
+    const entry = list.get(reference);
+    return entry ? sha([entry.count, factsShown(entry.rows), Array.isArray(entry.changed) ? factsShown(entry.changed) : entry.changed]) : "";
+  };
+  const questionId = (entry: Entry, rows: readonly Movement[]) => sha([entry.digest, rows.map(row => [row.reference, row.date, row.usd, row.eur, version(row)])]).slice(0, 16);
   if (given.size !== (input.given ?? []).length) issues.push("own_entries: an entry is there more than once.");
   for (const id of given.keys()) if (!entries.has(id)) issues.push(`own_entries: entry ${id} is not an entry made by hand on this account, so it needs no answer.`);
   for (const entry of entries.values()) {
@@ -182,14 +227,14 @@ export function coverageOf(input: {
     if (saved) entry.named.push(...saved.books.filter(key => moves.has(key) && !entry.named.includes(key)));
     const rows = candidates(entry);
     if (answer && answer.question_id === questionId(entry, rows)) {
-      const unknown = answer.books.find(key => !moves.has(key)), taken = answer.books.find(key => claims.has(key) && (list.get(key)?.count ?? 1) === 1);
+      const unknown = answer.books.find(key => !rows.some(row => row.reference === key)), taken = answer.books.find(key => claims.has(key) && (list.get(key)?.count ?? 1) === 1);
       if (unknown !== undefined) issues.push(`own_entries: entry ${entry.id} names a reference that Lightyear does not show as a trade, a conversion or income.`);
       else if (taken !== undefined) issues.push(`own_entries: entry ${entry.id} cannot book ${wrap(taken)}, because entry ${claims.get(taken)!.join(" and ")} already does. If both are there, delete one of them.`);
-      const fact: AnswerFact = { ...scope, kind: "answer", journal_id: entry.id, date: entry.date, digest: entry.digest, books: [...new Set(answer.books)], shown: rows.map(row => row.reference) };
+      const fact: AnswerFact = { ...scope, kind: "answer", journal_id: entry.id, date: entry.date, digest: entry.digest, books: [...new Set(answer.books)], shown: rows.map(row => row.reference), versions: rows.map(version) };
       inForce.set(entry.id, fact); answers.push(fact);
     } else {
       if (answer) notes.push(`The answer about entry ${entry.id} was not taken, because the entry or the rows are not the ones of its question any more. See needs_decision.`);
-      if (!answer && saved?.digest === entry.digest && rows.every(row => saved.shown.includes(row.reference) || saved.books.includes(row.reference))) inForce.set(entry.id, saved);
+      if (!answer && saved?.digest === entry.digest && rows.every(row => { const index = saved.shown.indexOf(row.reference); return index >= 0 && (saved.versions ? saved.versions[index] === version(row) : !list.get(row.reference)?.changed && (list.get(row.reference)?.count ?? 1) === 1); })) inForce.set(entry.id, saved);
       else asked.set(entry.id, { entry, rows });
     }
   }
@@ -209,19 +254,23 @@ export function coverageOf(input: {
     const tool = claims.get(key) ?? [], own = owners.get(key) ?? [], listed = list.get(key), naming_ = naming.get(key) ?? [], near_ = near.get(key) ?? [], gone = own.length ? lost.get(key) ?? [] : [];
     const disputed = (ids: readonly number[], message: string, isAsked = naming_.length + near_.length > 0): State => ({ state: "disputed", ids: [...new Set([...ids, ...naming_, ...near_])], message: isAsked && !message ? askText([...naming_, ...near_]) : message, ...(isAsked ? { asked: true as const } : {}) });
     const open = (): State => {
-      if (listed?.changed) return disputed([], `Lightyear showed this movement earlier ${listed.changed === "gone" ? "and does not show it any more" : "with other amounts"}. Compare it with Lightyear: book it by hand and answer the question about that entry, or confirm a later start.`);
+      if (listed?.changed) return disputed(tool, `${wrap(row.title ?? key)}. Lightyear showed this movement earlier ${listed.changed === "gone" ? "and does not show it any more" : "with other amounts"}. Compare it with Lightyear: book it by hand and answer the question about that entry, or confirm a later start.`);
       const valuation = approved.get(key);
       if (valuation && !valuation.has_journal) return near_.length ? disputed([], "") : { state: "booked", by: "tool", ids: [] };
       const unread = input.unread.filter(journal => isNear(row, { date: journal.effective_date.slice(0, 10) }));
       return near_.length ? disputed([], "") : unread.length ? disputed(unread.map(journal => journal.id!), `Entry ${names(unread.map(journal => journal.id!))} may already book this row, but it could not be read. Repeat later.`) : { state: "open" };
     };
-    const state: State = (listed?.count ?? 1) > 1 && !own.length ? disputed(tool, "Lightyear shows two movements that cannot be told apart. Book them by hand and answer the question about that entry.")
+    const state: State = earlier.has(key) ? { state: "booked", by: "tool", ids: [...new Set(earlier.get(key))] }
+      : (listed?.count ?? 1) > 1 && !own.length ? disputed(tool, "Lightyear shows two movements that cannot be told apart. Book them by hand and answer the question about that entry with own_entries.")
+      : listed && !isMovementKey(key) && !own.length ? disputed(tool, "The statement does not give a unique movement key. Check its time, ticker, currency and broker reference, or book it by hand and answer own_entries.")
+      : listed?.changed && !own.length ? open()
       : naming_.length ? disputed([...tool, ...own], "", true)
       : tool.length > 1 || (tool.length && own.length && (listed?.count ?? 1) === 1) ? disputed([...tool, ...own], `Entries ${names([...tool, ...own])} both book this movement. Show the owner both, and delete the one that is there twice.`)
       : gone.length ? disputed([...own, ...gone], `Entry ${names(own)} booked this movement together with entry ${names(gone)}, which is gone or was changed. Restore it, or answer again what entry ${names(own)} books.`)
       : tool.length + own.length ? { state: "booked", by: own.length ? "owner" : "tool", ids: [...own, ...tool] } : open();
     states.set(key, state);
-    if (state.state === "booked" && listed?.changed) notes.push(`${wrap(key)} is booked by entry ${names(state.ids)}, but Lightyear ${listed.changed === "gone" ? "does not show it any more" : "now shows it with other amounts"}. Show the owner.`);
+    if (listed?.changed) notes.push(`${wrap(key)}: ${wrap(row.title ?? key)}`);
+    if (listed?.changed && tool.length + own.length) notes.push(`${wrap(key)} has entry ${names([...tool, ...own])}, but Lightyear ${listed.changed === "gone" ? "does not show it any more" : "now shows it with other amounts"}. Show the owner.`);
   }
   // What is left of a broken group is asked about again.
   for (const [key, ids] of owners) if (lost.has(key)) for (const id of ids) { const entry = entries.get(id)!; asked.set(id, { entry, rows: candidates(entry) }); }
@@ -229,18 +278,22 @@ export function coverageOf(input: {
   // A conversion that a trade or income takes with it shares its state.
   for (const { reference, part_of } of input.known) if (part_of !== undefined && states.has(part_of)) states.set(reference, states.get(part_of)!);
   // Dated up to the start, but not among what the owner confirmed.
-  for (const [key, entry] of list) {
-    const day = dayOf(entry);
-    if (day <= since && day >= start.seen_from && !start.before.includes(key) && input.known.some(row => row.reference === key && row.kind !== "none")) states.set(key, { state: "disputed", ids: [], message: `It is dated ${day}, up to the start line (${since}), but appeared only after the owner confirmed the start. Confirm the start of ${since} again with what Lightyear held then, or a later one.` });
+  for (const row of input.known) {
+    const { reference: key, date: day } = row;
+    if (day > since || day < start.seen_from || start.before.includes(key) || row.kind === "none" || row.part_of) continue;
+    const message = `It is dated ${day}, up to the start line (${since}), but appeared only after the owner confirmed the start. Confirm the start of ${since} again with what Lightyear held then, or a later one.`;
+    moves.set(key, row);
+    states.set(key, { state: "disputed", ids: [], message });
+    notes.push(`${wrap(key)}: ${message}`);
   }
 
-  // 5. Questions: an entry that could book something open, that names a movement, or that came after the start was confirmed.
-  const questions = [...asked.values()].filter(({ entry, rows }) => entry.named.length > 0 || entry.ours || entry.date <= since || rows.some(row => !["booked", "none"].includes(states.get(row.reference)!.state))).map(({ entry, rows }): EntryQuestion => {
+  // 5. Questions: an entry near a movement (including one already booked), that names a movement, or that came after the start was confirmed.
+  const questions = [...asked.values()].filter(({ entry, rows }) => entry.named.length > 0 || entry.ours || entry.date <= since || rows.length > 0).map(({ entry, rows }): EntryQuestion => {
     const number = numberOf(entry.journal), hint = addsUp(entry.eur, rows.filter(row => states.get(row.reference)!.state !== "booked"));
     return {
       code: "lightyear_own_entry", journal_id: entry.id, question_id: questionId(entry, rows), date: entry.date,
       ...(number ? { document_number: wrap(number) } : {}), ...(entry.journal.title ? { title: wrap(entry.journal.title) } : {}), ...(entry.eur === undefined ? {} : { broker_eur: entry.eur / 100 }),
-      rows: rows.map(({ reference, date, kind, title, usd, eur }) => { const state = states.get(reference)!, ids = state.state === "booked" ? state.ids : []; return { reference: wrap(reference), date, kind, ...(title ? { title: wrap(title.replaceAll("|", " ")) } : {}), ...(usd === undefined ? {} : { usd: usd / 100 }), ...(eur === undefined ? {} : { eur: eur / 100 }), ...(ids.length ? { entries: ids } : {}) }; }),
+      rows: rows.map(({ reference, date, kind, title, usd, eur }) => { const state = states.get(reference)!, ids = state.state === "booked" ? state.ids : [...claims.get(reference) ?? [], ...owners.get(reference) ?? []]; return { reference: wrap(reference), date, kind, ...(title ? { title: wrap(title.replaceAll("|", " ")) } : {}), ...(usd === undefined ? {} : { usd: usd / 100 }), ...(eur === undefined ? {} : { eur: eur / 100 }), ...(ids.length ? { entries: ids } : {}) }; }),
       ...(hint ? { adds_up: hint.map(wrap) } : {}),
       ask: `Entry ${entry.id} on the Lightyear account ${entry.ours ? "has a number of these tools, but it was changed or copied, or Lightyear does not show its movement" : "was made by hand"}. Show the owner the entry (get_journal) and these rows, and ask which of them it books. ` +
         `Then repeat this preview with own_entries: [{ journal_id: ${entry.id}, question_id, books: [references] }], or books: [] when it books none of them. The answer is saved when the plan is executed. It is asked again only when the entry changes or more movements could belong to it.`,
@@ -264,9 +317,23 @@ export function coverageOf(input: {
     try { for (const journal of journals) broker_cents += journalBrokerNetCents(journal, broker); } catch { continue; }
     groups.push({ ids: [...ids], keys: [...keys], by: state.by, broker_cents, journals });
   }
+  for (const { ids, journals } of groups) if (journals.some(journal => !journal.registered)) notes.push(`Entry ${ids.join(" and ")} includes an unconfirmed draft. Check and register it in e-arveldaja.`);
   return { of: key => states.get(key) ?? { state: "open" }, groups, movements: moves, answers, replaced, notes, ...(issues.length ? { issue: issues.join(" ") } : {}),
     questions: first === undefined ? [] : [left > 0 ? { ...first, ask: `${first.ask} After these ${QUESTIONS_SHOWN} entries ${left} more wait for an answer. Give all answers so far each time.` } : first, ...rest] };
 }
 
 /** Signed EUR cents that a journal moves on an account. */
 export const accountCents = (journal: Journal, account: number) => canonicalPoolPostings(journal.postings ?? [], journal).reduce((sum, posting) => posting.accounts_id === account ? sum + (posting.type === "D" ? posting.amount_cents : -posting.amount_cents) : sum, 0);
+
+/** The opening preview uses the same evidence, including the owner's answers. */
+export async function openingCoverage(api: ApiContext, scope: AccountScope, rows: readonly AccountStatementRow[], journals: readonly Journal[], previous?: StartFact): Promise<Coverage> {
+  const beginning = "1970-01-01";
+  const start = previous ?? { ...scope, kind: "start", as_of: beginning, usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: beginning, last_journal_id: 0, seen_from: beginning, before: [] };
+  const covered = rows.map(row => parseLightyearDate(row.date)).sort().at(-1) ?? start.as_of;
+  const { list } = withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of);
+  return coverageOf({
+    scope, start, covered, list, known: movements(rows), saved: factsOf("answer", scope), valuations: factsOf("valuation", scope),
+    ...await brokerJournals(api, journals, scope, start), isCovered: coveredAccounts(await api.readonly.getAccounts()), banks: new Set(),
+    ...(!previous ? { earlier: rows } : {}),
+  });
+}

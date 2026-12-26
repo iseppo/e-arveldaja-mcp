@@ -9,10 +9,10 @@ import { classifyMutationFailure } from "../mutation-outcome.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { PlanExecutionReport } from "../plan-execution.js";
 import type { PlanData } from "../plan-store.js";
-import { beginWrite, endWrite, type AccountFact } from "../lightyear/account-facts.js";
+import { beginWrite, endWrite, factsOf, type AccountFact } from "../lightyear/account-facts.js";
 import { methodEvidence, planCostMethod, type CostMethodPlan, type MethodDecision, type MethodTrade } from "../lightyear/cost-method.js";
 import { savePeriods } from "../lightyear/cost-method-periods.js";
-import { brokerJournals, entryDigest } from "../lightyear/coverage.js";
+import { brokerJournals, brokerDigest } from "../lightyear/coverage.js";
 import { canonicalPoolPostings, checkJournalDetail } from "../lightyear/journal-evidence.js";
 import { baseNumber, claimOf, isUnchanged, withDigest } from "../lightyear/numbers.js";
 import type { LyPosting } from "../lightyear/projection-types.js";
@@ -21,8 +21,8 @@ import { executeLightyearCommands, type LightyearExecutionCommand } from "./ligh
 
 export interface JournalCommand { reference: string; date: string; title: string; postings: LyPosting[]; auditSummary: string }
 export type CreatedByIndex = Map<number, { journal_id?: number; status: string; upstream_detail?: string; confirmation_blocked?: true }>;
-/** The approved cost method no longer fits the books. Nothing was saved or booked. */
-export class CostMethodDrift extends Error {}
+/** The approved plan no longer fits the books. Nothing was saved or booked. */
+export class LightyearPlanDrift extends Error {}
 
 /**
  * A 4xx client rejection of the journal create, or the company-switch stop refusing it before sending, means nothing was written:
@@ -61,8 +61,7 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
   const { api, run, commands, costMethod } = params, { scope, isCovered } = run;
   const guard = await BookingGuard.load(api), createdByIndex: CreatedByIndex = new Map();
   const onBroker = async (journals: readonly Journal[]) => { const { journals: read, unread } = await brokerJournals(api, journals, scope, run.start); return new Map([...read.map(journal => [journal.id!, journal] as const), ...unread.map(journal => [journal.id!, undefined] as const)]); };
-  const digestOf = (journal: Journal | undefined) => journal ? entryDigest(journal) : "";
-  const known = new Map([...await onBroker(run.journals)].map(([id, journal]) => [id, digestOf(journal)]));
+  const known = new Map(run.snapshot);
   const numbers = commands.map(command => withDigest(params.numberOf?.(command) ?? `LY:${command.reference}`, command.date, command.postings, isCovered));
   let isSaved = false;
   /** Throws when it cannot be saved. */
@@ -74,28 +73,26 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
   };
   /** Why this journal must not be created on the books as they are now. */
   const changed = async (journals: readonly Journal[], index: number): Promise<string | undefined> => {
-    const now = await onBroker(journals), base = baseNumber(numbers[index]!), claim = claimOf(base);
-    for (const journal of journals) if (!journal.is_deleted && !known.has(journal.id!) && baseNumber(String(journal.document_number ?? "")) === base) return "duplicate_appeared";
-    if (now.size !== known.size || [...now].some(([id, journal]) => known.get(id) !== digestOf(journal))) {
+    const now = await onBroker(journals), base = baseNumber(numbers[index] ?? ""), claim = claimOf(base);
+    if (factsOf("unfinished").some(write => isSaved || !run.resolvedWrites.has(write.number))) return "lightyear_books_changed";
+    if (base) for (const journal of journals) if (!journal.is_deleted && !known.has(journal.id!) && baseNumber(String(journal.document_number ?? "")) === base) return "duplicate_appeared";
+    if (now.size !== known.size || [...now].some(([id, journal]) => known.get(id) !== brokerDigest(journal))) {
       const others = [...now.values()].flatMap(journal => journal && known.get(journal.id!) === undefined ? [claimOf(String(journal.document_number ?? ""))] : []);
       return claim?.kind === "month" && others.some(other => other?.kind === "month" && other.month === claim.month) ? "duplicate_appeared" : "lightyear_books_changed";
     }
     if (params.stillAllowed && !await params.stillAllowed().catch(() => false)) return "lightyear_books_changed";
-    if (costMethod && !isSaved) {
+    if (costMethod) {
       const again = planCostMethod(costMethod.trades, methodEvidence(journals), costMethod.decision);
-      if (canonicalPlanJson(again as unknown as PlanData) !== canonicalPlanJson(costMethod.plan as unknown as PlanData)) return "lightyear_books_changed";
+      if ("hold" in again || canonicalPlanJson((isSaved ? again.periods : again) as unknown as PlanData) !==
+          canonicalPlanJson((isSaved ? costMethod.plan.periods : costMethod.plan) as unknown as PlanData)) return "lightyear_books_changed";
     }
     return undefined;
   };
   const fresh = () => { api.journals.invalidateListCache(); return api.journals.listAll(); };
 
   if (!commands.length) {
-    if (costMethod && await changedMethod()) throw new CostMethodDrift();
+    if (await changed(await fresh(), 0)) throw new LightyearPlanDrift();
     save();
-  }
-  async function changedMethod() {
-    const again = planCostMethod(costMethod!.trades, methodEvidence(await fresh()), costMethod!.decision);
-    return (params.stillAllowed && !await params.stillAllowed().catch(() => false)) || canonicalPlanJson(again as unknown as PlanData) !== canonicalPlanJson(costMethod!.plan as unknown as PlanData);
   }
 
   const executionReport = await executeLightyearCommands(commands.map((command, index): LightyearExecutionCommand => ({
@@ -137,7 +134,7 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
         const journal = await api.journals.get(journal_id);
         const expected = { journal_id, document_number: formatDocNumber(key), title: command.title, effective_date: command.date, postings: canonicalPoolPostings(command.postings), broker: null, registration: "either" as const };
         if (!isUnchanged(journal, isCovered) || checkJournalDetail(journal, expected) !== "ok") throw new Error("The entry differs from the approved one.");
-        known.set(journal_id, entryDigest(journal));
+        known.set(journal_id, brokerDigest(journal));
         endWrite(scope, number);
       } catch {
         // The journal is there, but nobody has seen that it is right. The note stays until a later run finds it as approved.

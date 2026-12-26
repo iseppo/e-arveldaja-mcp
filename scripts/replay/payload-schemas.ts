@@ -1166,12 +1166,7 @@ const LightyearPendingDuplicateJournalSchema = z.strictObject({
   amount: z.number(),
   base_amount: z.number().nullable(),
   cl_currencies_id: z.string().nullable(),
-})).nullable(),
-  postings_unavailable: z.literal(true).optional(),
-  snapshot_mismatch: z.enum(["registered_since_listing", "deleted_since_listing", "reference_changed", "journal_id_changed"]).optional(),
-  confirmation_blocked: z.literal(true).optional(),
-  recorded_journal_id: z.number().optional(),
-  history_guidance: z.string().optional(),
+})),
 });
 
 const TradeResultPoolSchema = z.strictObject({
@@ -1189,23 +1184,6 @@ const TradeResultPoolSchema = z.strictObject({
   fx_rate_text: z.string().optional(),
 });
 
-const AccountTotalSchema = z.strictObject({
-  accounts_id: z.number(),
-  accounts_dimensions_id: z.number().optional(),
-  debit: z.number(),
-  credit: z.number(),
-});
-
-const PartialFlowTotalsSchema = z.strictObject({
-  deposits: z.array(z.number()).optional(),
-  withdrawals: z.array(z.number()).optional(),
-  distributions: z.array(z.number()).optional(),
-  conversion_legs: z.array(z.number()).optional(),
-  cash_sweeps: z.array(z.number()).optional(),
-  excluded_trades: z.array(z.number()).optional(),
-  manual_review: z.array(z.number()).optional(),
-});
-
 const AllocationSchema = z.strictObject({
   reference: z.string(),
   quantity: z.string(),
@@ -1219,31 +1197,6 @@ const OrderCostBasisSchema = z.strictObject({
   quantity: z.string(),
   carrying_cents: z.number(),
   allocations: z.array(AllocationSchema),
-});
-
-const MemberSchema = z.strictObject({
-  reference: z.string(),
-  date: z.string(),
-  time: z.string(),
-  tradeType: z.enum(["Buy", "Sell", "Conversion"]),
-  ticker: z.string(),
-  isin: z.string(),
-  quantity: z.number(),
-  ccy: z.string(),
-  fee: z.number(),
-  conversion_reference: z.string().optional(),
-  postings: z.array(z.tuple([z.number(), z.number().nullable(), z.enum(["D", "C"]), z.number()])),
-  cost_basis: OrderCostBasisSchema.optional(),
-  pool: z.strictObject({
-  usd_cents: z.number(),
-  eur_cents: z.number(),
-  source_digest: z.string(),
-  valuation_sha256: z.string(),
-  ecb: z.strictObject({
-  rate: z.string(),
-  date: z.string(),
-}).optional(),
-}).optional(),
 });
 
 const LyPostingSchema = z.strictObject({
@@ -1265,23 +1218,7 @@ const CostBasisSummarySchema = z.strictObject({
   quantity: z.string(),
   carrying_cents: z.number(),
 })),
-  opening_sha256: z.string(),
   closing_sha256: z.string(),
-  adjustment_id: z.string().optional(),
-});
-
-const MonthlyBuySchema = z.strictObject({
-  date: z.string(),
-  datetime: z.string(),
-  reference: z.string(),
-  ticker: z.string(),
-  isin: z.string(),
-  quantity: z.number(),
-  price_per_share: z.number(),
-  consideration_eur: z.number(),
-  fee_eur: z.number(),
-  cash_eur: z.number(),
-  cost_basis_eur: z.number(),
 });
 
 const LightyearSuppressedWarningsSchema = z.strictObject({
@@ -1290,14 +1227,14 @@ const LightyearSuppressedWarningsSchema = z.strictObject({
 });
 
 const LightyearOwnEntryQuestionSchema = z.strictObject({
-  code: z.literal("lightyear_own_entry"),
+  code: z.literal("lightyear_own_entry"), question_id: z.string(),
   journal_id: z.number(),
   date: z.string(),
   document_number: z.string().optional(),
   title: z.string().optional(),
   broker_eur: z.number().optional(),
   rows: z.array(z.strictObject({
-    reference: z.string(), date: z.string(), kind: z.string(), title: z.string().optional(), usd: z.number().optional(), eur: z.number().optional(),
+    reference: z.string(), date: z.string(), kind: z.string(), title: z.string().optional(), usd: z.number().optional(), eur: z.number().optional(), entries: z.array(z.number()).optional(),
   })),
   adds_up: z.array(z.string()).optional(),
   ask: z.string(),
@@ -1305,27 +1242,7 @@ const LightyearOwnEntryQuestionSchema = z.strictObject({
 
 const LightyearTradesPayloadSchema = z.strictObject({
   blocked_journal_ids: z.array(z.number()).optional(),
-  blocked_journals: z.array(z.strictObject({
-  journal_id: z.number(),
-  recorded_journal_id: z.number().optional(),
-  confirmation_blocked: z.literal(true),
-  reference: z.string().optional(),
-  document_number: z.string().nullable().optional(),
-  effective_date: z.string().optional(),
-  approved_effective_date: z.string().optional(),
-  postings: z.array(z.strictObject({
-  accounts_id: z.number(),
-  accounts_dimensions_id: z.number().nullable(),
-  type: z.enum(["D", "C"]).nullable(),
-  amount: z.number(),
-  base_amount: z.number().nullable(),
-  cl_currencies_id: z.string().nullable(),
-})).nullable().optional(),
-  title: z.string().nullable().optional(),
-  postings_unavailable: z.literal(true).optional(),
-  snapshot_mismatch: z.enum(["registered_since_listing", "deleted_since_listing", "reference_changed", "journal_id_changed"]).optional(),
-  history_guidance: z.string().optional(),
-})).optional(),
+  blocked_journals: z.array(z.strictObject({ journal_id: z.number(), confirmation_blocked: z.literal(true), reference: z.string().optional(), approved_effective_date: z.string().optional() })).optional(),
   unconfirmed_journal_ids: z.array(z.number()).optional(),
   pending_duplicate_journal_ids: z.array(z.number()).optional(),
   pending_duplicate_journals: z.array(LightyearPendingDuplicateJournalSchema).optional(),
@@ -1364,41 +1281,9 @@ const LightyearTradesPayloadSchema = z.strictObject({
   loss: z.number(),
   fee: z.number(),
 }),
-  usd_pool_notes: z.array(z.string()).optional(),
-  monthly_register: z.strictObject({
-  note: z.string(),
-  months: z.array(z.strictObject({
-  events: z.array(z.strictObject({
-  confirmation_blocked: z.literal(true).optional(),
-  journal_id: z.number().optional(),
-  result_index: z.number(),
-  status: z.string(),
-})),
-  month: z.string(),
-  planned_postings_eur: z.array(AccountTotalSchema),
-  duplicate_indexes: z.array(z.number()),
-  other_flows: PartialFlowTotalsSchema,
-})),
-  statement_sha256: z.string(),
-  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]),
-}).optional(),
-  mixed_summary: z.strictObject({
-  month: z.string(),
-  complete_statement_confirmed: z.literal(true),
-  balances_and_fees_reconciled: z.literal(true),
-  reconciliation_id: z.string(),
-  source: z.literal("lightyear_mcp").optional(),
-  account_digest: z.string().optional(),
-  lightyear_account: z.string(),
-  statement_sha256: z.string(),
-  document_number: z.string(),
-  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]),
-  rows: z.array(MemberSchema),
-  separate_csv_records: z.array(z.number()),
-  posting_columns: z.string(),
-  postings: z.array(LyPostingSchema),
-  journal_id: z.number().optional(),
-}).optional(),
+  month: z.object({
+    month: z.string(), details_sha256: z.string(), pages: z.number(), page: z.number(), rows: z.array(JsonRecordSchema), postings: z.array(LyPostingSchema),
+  }).catchall(z.unknown()).optional(),
   cost_basis: CostBasisSummarySchema.optional(),
   method_change: z.strictObject({
     from: z.enum(["fifo", "weighted_average"]),
@@ -1412,28 +1297,6 @@ const LightyearTradesPayloadSchema = z.strictObject({
     status: z.enum(["recorded", "not_recorded"]).optional(),
   }).optional(),
   reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional(),
-  monthly_summary: z.strictObject({
-  month: z.string(),
-  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]),
-  complete_statement_confirmed: z.literal(true),
-  listed_equities_confirmed: z.literal(true),
-  transition: z.strictObject({
-  through: z.string(),
-  reconciliation_id: z.string(),
-  balances_and_fees_reconciled: z.literal(true),
-}).optional(),
-  prior_orders_sha256: z.string().optional(),
-  lightyear_account: z.string(),
-  statement_sha256: z.string(),
-  document_number: z.string(),
-  rows: z.array(MonthlyBuySchema),
-  consideration_eur: z.number(),
-  fee_eur: z.number(),
-  cash_eur: z.number(),
-  cost_basis_eur: z.number(),
-  postings: z.array(LyPostingSchema),
-  journal_id: z.number().optional(),
-}).optional(),
   fee_policy: z.union([z.strictObject({
   trade_fee: z.literal("expensed"),
   fx_conversion_fee: z.literal("expensed"),
@@ -1441,8 +1304,8 @@ const LightyearTradesPayloadSchema = z.strictObject({
   cost_basis: z.literal("fee_exclusive"),
 }), z.strictObject({
   trade_fee: z.literal("capitalized"),
-  fx_conversion_fee: z.enum(["expensed", "not_applicable"]),
-  fx_fee_account: z.number().optional(),
+  fx_conversion_fee: z.literal("expensed"),
+  fx_fee_account: z.number(),
   account: z.number(),
   cost_basis: z.literal("fee_inclusive"),
 })]),
@@ -1456,29 +1319,8 @@ const LightyearTradesPayloadSchema = z.strictObject({
 });
 
 const LightyearDistributionsPayloadSchema = z.strictObject({
-  needs_decision: z.array(LightyearOwnEntryQuestionSchema).optional(),
   blocked_journal_ids: z.array(z.number()).optional(),
-  blocked_journals: z.array(z.strictObject({
-  journal_id: z.number(),
-  recorded_journal_id: z.number().optional(),
-  confirmation_blocked: z.literal(true),
-  reference: z.string().optional(),
-  document_number: z.string().nullable().optional(),
-  effective_date: z.string().optional(),
-  approved_effective_date: z.string().optional(),
-  postings: z.array(z.strictObject({
-  accounts_id: z.number(),
-  accounts_dimensions_id: z.number().nullable(),
-  type: z.enum(["D", "C"]).nullable(),
-  amount: z.number(),
-  base_amount: z.number().nullable(),
-  cl_currencies_id: z.string().nullable(),
-})).nullable().optional(),
-  title: z.string().nullable().optional(),
-  postings_unavailable: z.literal(true).optional(),
-  snapshot_mismatch: z.enum(["registered_since_listing", "deleted_since_listing", "reference_changed", "journal_id_changed"]).optional(),
-  history_guidance: z.string().optional(),
-})).optional(),
+  blocked_journals: z.array(z.strictObject({ journal_id: z.number(), confirmation_blocked: z.literal(true), reference: z.string().optional(), approved_effective_date: z.string().optional() })).optional(),
   unconfirmed_journal_ids: z.array(z.number()).optional(),
   pending_duplicate_journal_ids: z.array(z.number()).optional(),
   pending_duplicate_journals: z.array(LightyearPendingDuplicateJournalSchema).optional(),
@@ -1499,7 +1341,7 @@ const LightyearDistributionsPayloadSchema = z.strictObject({
   duplicates_skipped: z.number(),
   results: z.array(JsonRecordSchema),
   warnings: z.array(z.string()).optional(),
-  usd_pool_notes: z.array(z.string()).optional(),
+  needs_decision: z.array(LightyearOwnEntryQuestionSchema).optional(),
   plan_handle: z.string().optional(),
   execution_report: PlanExecutionReportSchema.optional(),
 });

@@ -19,7 +19,7 @@ const conversion = {
   amount:amount(101,"USD"),details:{ fromAmount:amount(81),toAmount:amount(101,"USD"),rate:1.25,fee:amount(.20) },
 };
 function activity(items: unknown[] = [fill()], currency = "EUR") {
-  return { account_id:"acct-example", month:"2026-02", booked_through:new Date().toISOString().slice(0, 10), reconciled:true,
+  return { account_id:"acct-example", month:"2026-02", read_from:"2026-01-18", booked_through:new Date().toISOString().slice(0, 10), reconciled:true,
     pages:[{ page:0, response:{ hasMore:false, items, instruments:{ asset:{ type:"COMMON_STOCK", currency, symbol:"AMD", isin:"US0079031078" } } } }] };
 }
 const sign = { complete_statement_confirmed:true, balances_and_fees_reconciled:true, reconciliation_id:"FEB-OPEN" };
@@ -109,9 +109,11 @@ describe("host supplied Lightyear activity", () => {
     const mcp_activity = activity(ccy === "EUR" ? [fill()] : [fill("USD"),conversion],ccy);
     const {dry, exec} = await tool.book({mcp_activity});
     expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
-    expect(exec.payload.mixed_summary,JSON.stringify(exec.payload)).toMatchObject({source:"lightyear_mcp",journal_id:9001});
+    expect(exec.payload.month,JSON.stringify(exec.payload)).toMatchObject({month:"2026-02",journal_id:9001});
     expect(exec.payload.cost_basis?.closing_lots[0]?.carrying_cents).toBe(ccy === "EUR" ? 10100 : 8998);
-    expect((await tool.run({mcp_activity})).payload.plan_handle).toBeUndefined();
+    const again = await tool.book({mcp_activity});
+    expect(again.dry.payload.new_entries).toBe(0);
+    expect(again.exec.payload.created).toBe(0);
     expect(tool.created).toHaveLength(1);
   });
 
@@ -131,17 +133,17 @@ describe("host supplied Lightyear activity", () => {
     expect(String(result.payload.error)).toContain(`booked_through ${tomorrow} is after today's UTC date ${today}`);
   });
 
-  it("names a booked_through before the month end as month_not_closed, readable from the month end and bookable the day after (F1, F5)", async () => {
+  it("names a booked_through before the month end as month_not_closed, readable from month end and bookable after settlement (F1, F5)", async () => {
     const open = { ...activity(), booked_through: "2026-02-27" };
     expect(parseActivity(open)).toBeUndefined();
     expect(activityFailure(open)).toEqual({
       code: "month_not_closed",
-      reason: "booked_through 2026-02-27 is before the month end 2026-02-28. A month can be read only once it has ended: readable from 2026-02-28, bookable from 2026-03-01 UTC (booking needs the month end before today). For a part of a month use from/through instead of month.",
+      reason: "booked_through 2026-02-27 is before the month end 2026-02-28. A month can be read only once it has ended: readable from 2026-02-28, bookable from 2026-03-07 UTC (allow for late settlements). For a part of a month use from/through instead of month.",
     });
     const parser = setupPoolTool<Record<string, unknown>>("parse_lightyear_statement", { file_path: undefined });
     const result = await parser.run({ mcp_activity: open });
     expect(result.payload).toMatchObject({ code: "month_not_closed" });
-    expect(String(result.payload.error)).toContain("readable from 2026-02-28, bookable from 2026-03-01");
+    expect(String(result.payload.error)).toContain("readable from 2026-02-28, bookable from 2026-03-07");
   });
 
   it("rejects missing pages, inconsistent money, unsupported movements, repeats and file mixing", async () => {

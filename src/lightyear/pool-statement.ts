@@ -104,7 +104,7 @@ function cents(value: number): number | null {
 
 /**
  * Every sweep row in the interval is an exact intra-pool no-op: price exactly
- * 1.00, no fee, gross equal to quantity (plan §2(d)).
+ * 1.00, no fee, gross equal to quantity.
  */
 export function checkSweeps(
   events: readonly StatementPoolEvent[],

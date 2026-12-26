@@ -16,7 +16,7 @@ export interface Move {
   fee: number;
   /** Cents, in the currency of the row: the fee of a trade, or the tax withheld from an income. */
   cost?: number;
-  /** EUR cents at which an income was in the books before. */
+  /** Signed EUR cents carried by an earlier booking. */
   entered?: number;
 }
 export interface Held { usd: number; eur: number }
@@ -35,7 +35,7 @@ export function valued(moves: readonly Move[], before: Held, rate: (day: string)
   const steps = new Map<number, { broker: number; fx: number }>();
   for (const move of inOrder(moves)) {
     const inEur = (cents: number) => share(cents, 100, Math.round(100 * rate(move.at.slice(0, 10)))), ecb = inEur(Math.abs(move.usd));
-    const change = move.usd === 0 ? 0 : move.usd < 0 ? -share(eur, -move.usd, usd) : move.kind === "in" ? -move.eur - move.fee : move.entered ?? ecb;
+    const change = move.usd === 0 ? 0 : move.usd < 0 ? move.entered ?? -share(eur, -move.usd, usd) : move.kind === "in" ? -move.eur - move.fee : move.entered ?? ecb;
     const result = move.kind === "buy" ? -change - ecb : move.kind === "out" ? -change - move.eur - move.fee : 0;
     steps.set(move.id, { broker: move.eur + change, fx: result });
     const cost = move.usd === 0 ? move.cost ?? 0 : inEur(move.cost ?? 0);

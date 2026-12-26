@@ -6,7 +6,6 @@ import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.j
 import { twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { BANK_JOURNAL, POOL_KEY } from "../__fixtures__/lightyear-pool-harness.js";
 import { earlierTradeStore, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
-import { factsOf } from "../lightyear/account-facts.js";
 import { movementStore } from "../lightyear/movement-list.js";
 import type { Journal } from "../types/api.js";
 
@@ -144,7 +143,7 @@ describe("round 10: entries of these tools", () => {
     const many = (count: number) => Array.from({ length: count }, (_, index): EarlierTrade => ({ ...row, journal_id: 100_000 + index, reference: row.reference.replace("T100000", `T${String(100000 + index).slice(-6)}`) }));
     const size = JSON.stringify([row], null, 2).length + 60;
     earlierTradeStore.upsert(many(Math.floor((1_048_576 - 1000) / size)));
-    const full = (() => { try { earlierTradeStore.upsert(many(3000)); return false; } catch { return true; } })();
+    const full = (() => { try { earlierTradeStore.upsert(many(10_000)); return false; } catch { return true; } })();
     expect(full).toBe(true);
     let count = earlierTradeStore.read()!.length;
     for (let step = 256; step >= 1; step = step === 1 ? 0 : Math.floor(step / 2)) for (;;) { try { earlierTradeStore.upsert(many(count + step)); count += step; } catch { break; } }
@@ -180,7 +179,6 @@ describe("round 10: what a reading shows", () => {
     expect(started.unopened, started.text).toBeUndefined();
     now("2026-05-20");
     const after = await book(rows, { ...APRIL, source, ...(source === "csv" ? { from: "2026-03-18" } : {}) }, ["trades"], started, { first });
-    if (process.env.DBG) console.log(JSON.stringify(factsOf("start")), started.text.slice(0,3000), JSON.stringify(movementStore.read()));
     expect(named(after, rows[0]!), after.text).toBe(true);
   });
   it("a purchase of the day before the reading that settles inside it is not booked over the owner's entry", async () => {
@@ -252,6 +250,16 @@ describe("round 10: the checks of the property tests see", () => {
     expect(content(other)).toEqual(content(books));
     [one!.postings, two!.postings] = [two!.postings, one!.postings];
     expect(content(other)).not.toEqual(content(books));
+  });
+  it("a matching error on both the investment account and a closing lot", async () => {
+    const rows = rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "sell", usd: 10000 }]);
+    const books = await book(rows, { ...MARCH, withoutLots: false }, ["trades"], start("fifo", 0));
+    expect(conserved(books, rows)).toEqual([]);
+    const postings = made(books)[0]!.postings!;
+    postings.find(row => row.accounts_id === 1550)!.amount += 1;
+    postings.find(row => row.accounts_id === 8330)!.amount -= 1;
+    (books.lots[0] as { carrying_cents: number }).carrying_cents -= 100;
+    expect(conserved(books, rows)).toEqual(expect.arrayContaining(["2 investment by security", "2 lot detail", "2 fees or realised gains"]));
   });
   it("a fee on the account for gains, also in a history with a sale", async () => {
     const rows = rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "in", usd: 10000, fee: 28 }, { at: "2026-03-12T09:00:00Z", kind: "sell", usd: 10000 }]), books = await book(rows, { ...MARCH, withoutLots: false }, ["trades"], start("fifo", 10000));

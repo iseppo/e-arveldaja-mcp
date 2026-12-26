@@ -150,7 +150,10 @@ function lightyearAccounts(fileAccounts: readonly string[], todayUtc: string): L
   return [...new Set(found.filter(account => LIGHTYEAR_ACCOUNT.test(account)))].sort().map(lightyear_account => {
     const start = starts.find(row => row.lightyear_account === lightyear_account);
     if (!start) return { lightyear_account };
-    const read_through = coveredThrough(start, start.as_of), next = addDays(read_through, 1).slice(0, 7);
+    let read_through;
+    try { read_through = coveredThrough(start, start.as_of); }
+    catch { return { lightyear_account }; }
+    const next = addDays(read_through, 1).slice(0, 7);
     return {
       lightyear_account, read_through,
       ...(read_through < complete ? { read_from: neededFrom(read_through) } : {}),

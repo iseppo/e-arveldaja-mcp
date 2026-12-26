@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { movementRegister, type MovementMonth } from "../lightyear/movement-register.js";
-import { ownEntryAnswers, type OwnEntryAnswer } from "../lightyear/own-entries.js";
+import { movementStore, saveMovements } from "../lightyear/movement-list.js";
+import { accountFacts, beginWrite, factsOf, type StartFact } from "../lightyear/account-facts.js";
+import { costMethodPeriods, storedPeriods } from "../lightyear/cost-method-periods.js";
+import { earlierPoolStore, earlierTradeStore, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
@@ -31,16 +33,13 @@ import {
   withBundleLock,
 } from "../accounting-rules.js";
 import { limitedVatStore, readLimitedVatRecords, type LimitedVatStoreRecord } from "../company-vat-status.js";
-import { checkpointOrder, endOfDaySeconds } from "../lightyear/pool-order.js";
-import { withUsdPoolLock } from "../lightyear/usd-pool.js";
-import * as usdPool from "../lightyear/usd-pool.js";
+import { endOfDaySeconds } from "../lightyear/pool-order.js";
+import * as history from "../lightyear/history-lock.js";
 import { LockBusyError } from "../file-lock.js";
 import * as rules from "../accounting-rules.js";
-import { defaultUsdPoolStore, poolConnectionIdentity, poolRecordsFor, validateUsdPool, type UsdPoolCheckpoint, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
 import { recordCompanyIdentity, resetCompanyIdentityState } from "../company-identity.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Client } from "../types/api.js";
-import { tradeHistory, type TradeHistoryRow } from "../lightyear/trade-history.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -89,24 +88,29 @@ function useMachine(name: string, identity: string, connectionCount = 1): string
   initAccountingRulesConnection(() => ({ name: "acme", stableIdentity: identity, connectionCount }));
   resetAccountingRulesCache();
   limitedVatStore.reset();
-  defaultUsdPoolStore.reset();
+  for (const store of [accountFacts, movementStore, earlierPoolStore, earlierTradeStore, costMethodPeriods]) store.reset();
   return dir;
 }
 
-function usdOpening(): UsdPoolCheckpoint {
-  return {
-    record: "checkpoint", kind: "opening", as_of: "2026-01-01", ts: endOfDaySeconds("2026-01-01"),
-    pool_key: { connection_fingerprint: getBundleRecordIdentity().stableIdentity, lightyear_account: "ABC", broker_account: 1020, broker_dimension_id: 5, currency: "USD" },
-    usd_cents: 10000, eur_cents: 9600, fx_cents: 0, rate: "1.04167", rate_date: "2025-12-31",
-    journal_id: null, document_number: null, approved: true, start_line: true, postings: [], recorded_at: "2026-01-02T00:00:00Z",
-  };
+const scope = { lightyear_account: "ABC", broker_account: 1020, broker_dimension_id: 5 };
+function usdOpening(): StartFact {
+  return { ...scope, kind: "start", as_of: "2026-01-01", last_journal_id: 5, seen_from: "2025-12-19", before: [],
+    usd_cents: 10000, eur_cents: 9600, basis: "ecb", rate: "1.04167", rate_date: "2025-12-31" };
+}
+const key = "IN-20260105T090000-INTEREST-USD";
+function saveReading() {
+  const interest = { date: "05/01/2026 09:00:00", reference: key, type: "Interest" as const, ccy: "USD", ticker: "", isin: "",
+    quantity: 0, price_per_share: 0, gross_amount: 1, fx_rate: 0, net_amount: 1, tax_amount: 0, fee: 0 };
+  const buy = { ...interest, reference: "OR-20260106T090000-BUY-EUR-SAP-1", date: "06/01/2026 09:00:00", ccy: "EUR", type: "Buy" as const,
+    ticker: "SAP", quantity: 1, price_per_share: 100, gross_amount: 100, net_amount: 100 };
+  saveMovements(scope, new Map([interest, buy].map(row => [row.reference, { rows: [row], count: 1 }])), "2026-01-01", "2026-01-20");
 }
 const limitedStatus = { kind: "status", key: "company_vat_status", status: "limited", effective_from: "2026-01-01", set_at: "2026-01-02T00:00:00.000Z", vat_number: "EE100000001" } as unknown as LimitedVatStoreRecord;
 
 function seedSource(): void {
   saveAutoBookingRule({ match: "Zone Media", purchase_account_id: 5230, reason: "hosting" });
   saveAnnualReportAccountRule({ rule_type: "cash_flow_category", account_id: 2410, value: "financing" });
-  defaultUsdPoolStore.upsert([usdOpening()]);
+  accountFacts.upsert([usdOpening()]);
   limitedVatStore.upsert([limitedStatus]);
 }
 
@@ -134,7 +138,7 @@ afterEach(() => {
   initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" }));
   resetAccountingRulesCache();
   limitedVatStore.reset();
-  defaultUsdPoolStore.reset();
+  for (const store of [accountFacts, movementStore, earlierPoolStore, earlierTradeStore, costMethodPeriods]) store.reset();
   resetCompanyIdentityState();
 });
 
@@ -223,87 +227,71 @@ describe("accounting_data_transfer export → import", () => {
     const executed = await tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
     expect(executed.text).toContain("plan_drift");
     expect(getCashFlowCategoryRule(2410)).toBe("investing");
-    expect(defaultUsdPoolStore.read()).toEqual([]);
+    expect(accountFacts.read()).toEqual([]);
   });
 
   it("uses the same USD history after verified company migration and key rotation", () => {
     useMachine("a", "fp-old");
-    defaultUsdPoolStore.upsert([usdOpening()]);
+    accountFacts.upsert([usdOpening()]);
     const company = { key: "a".repeat(64), fingerprints: ["fp-old", "fp-new"] };
     initAccountingRulesConnection(() => ({ name: "acme", stableIdentity: "fp-new", company }));
     resetAccountingRulesCache();
-    defaultUsdPoolStore.reset();
-    expect(poolConnectionIdentity("fp-new")).toBe(`company:${company.key}`);
-    expect(poolRecordsFor(defaultUsdPoolStore.read()!, usdOpening().pool_key).opening).toEqual(usdOpening());
+    for (const store of [accountFacts, movementStore, earlierPoolStore, earlierTradeStore, costMethodPeriods]) store.reset();
+    expect(getBundleRecordIdentity().stableIdentity).toBe(`company:${company.key}`);
+    expect(factsOf("start", scope)[0]).toEqual(usdOpening());
     const updated = { ...usdOpening(), eur_cents: 9000 };
-    defaultUsdPoolStore.upsert([updated]);
-    expect(defaultUsdPoolStore.read()).toEqual([updated]);
+    accountFacts.upsert([updated]);
+    expect(accountFacts.read()).toEqual([updated]);
   });
 
-  it("refuses monthly USD deltas imported without the corresponding verified trade history", async () => {
+  it("takes a version 0.64 monthly USD movement without trade history as opening evidence only", async () => {
     useMachine("a", "fp-old");
-    const opening = usdOpening();
-    const orphan: UsdPoolEvent = {
-      record: "event", kind: "buy_relief", pool_key: opening.pool_key, ts: endOfDaySeconds("2026-01-03"), ref: "OR-BUY",
-      usd_cents: -5000, eur_cents: -4800, journal_broker_net_cents: -4800, journal_id: 100, document_number: "LY:MONTH:ABC:2026-01",
-      state: "committed", recorded_at: "2026-02-01T00:00:00Z", effective_date: "2026-01-31", mixed_title: "Lightyear 2026-01 trades",
-      source_digest: "0".repeat(64), postings: [{ accounts_id: 1020, accounts_dimensions_id: 5, type: "C", amount_cents: 4800 }],
-    };
-    defaultUsdPoolStore.upsert([opening, orphan]);
+    const row: EarlierPoolRecord = { record: "event", kind: "buy_relief", pool_key: scope, ts: endOfDaySeconds("2026-01-03"), ref: "OR-BUY",
+      usd_cents: -5000, eur_cents: -4800, journal_id: 100, state: "committed", effective_date: "2026-01-31" };
+    earlierPoolStore.upsert([row]);
     const file_path = await exportFrom(ACME);
     useMachine("b", "fp-new");
-    expect((await dryRun(ACME, { file_path })).text).toContain("trade_history_conflict");
-    expect(defaultUsdPoolStore.read()).toEqual([]);
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect(plan.held).toEqual([]);
+    expect((await tool.call({ mode: "import", file_path, execute: true, plan_handle: plan.plan_handle })).result.isError).toBeFalsy();
+    expect(earlierPoolStore.read()).toEqual([row]);
+    expect(accountFacts.read()).toEqual([]);
   });
 
   it("moves the open Lightyear movements and the owner's answers, and refuses damaged ones", async () => {
     useMachine("a", "fp-a");
-    const opening = usdOpening(), key = "IN-20260105T090000-INTEREST-USD";
-    const month: MovementMonth = { lightyear_account: "ABC", broker_account: 1020, broker_dimension_id: 5, month: "2026-01", through: "2026-01-20", rows: { [key]: "2026-01-05", "OR-20260106T090000-BUY-EUR-SAP-1": "2026-01-06" } };
-    const answer: OwnEntryAnswer = { journal_id: 700, date: "2026-01-05", digest: "a".repeat(64), books: [{ key, date: "2026-01-05" }], shown: [key] };
-    const covered: UsdPoolEvent = { record: "event", kind: "distribution_in", pool_key: opening.pool_key, ts: Date.parse("2026-01-05T09:00:00Z") / 1000, ref: key, usd_cents: 100, eur_cents: 90, journal_broker_net_cents: 90,
-      journal_id: null, document_number: `LY:${key}`, covered_by: [700], state: "committed", recorded_at: "2026-01-30T00:00:00Z", source_digest: "0".repeat(64), postings: [] };
-    defaultUsdPoolStore.upsert([opening, covered]);
-    movementRegister.upsert([month]);
-    ownEntryAnswers.upsert([answer]);
+    const answer = { ...scope, kind: "answer" as const, journal_id: 700, date: "2026-01-05", digest: "a".repeat(64), books: [key], shown: [key] };
+    accountFacts.upsert([usdOpening(), answer]);
+    saveReading();
+    const [month] = movementStore.read()!;
     const file_path = await exportFrom(ACME);
     useMachine("b", "fp-b");
     const { tool, text } = await dryRun(ACME, { file_path });
     const { plan_handle } = parseToolPayload<AccountingDataImportPreviewPayload>(text);
     expect((await tool.call({ mode: "import", file_path, execute: true, plan_handle })).result.isError).toBeFalsy();
-    expect([movementRegister.read(), ownEntryAnswers.read()]).toEqual([[month], [answer]]);
-    expect(defaultUsdPoolStore.read()).toContainEqual(expect.objectContaining({ ref: key, covered_by: [700] }));
+    expect([movementStore.read(), factsOf("answer")]).toEqual([[month], [answer]]);
+    expect(factsOf("reading", scope)[0]?.covered_through).toEqual("2026-01-20");
     const doc = JSON.parse(readFileSync(file_path, "utf8")) as CompanyDataExportFile;
-    for (const [name, damaged] of [["lightyear-movements.json", { ...month, rows: { [key]: "soon" } }], ["lightyear-own-entries.json", { ...answer, digest: "" }]] as const) {
+    for (const [name, damaged] of [["lightyear-movement-list.json", { ...month, movements: { [key]: { count: 1, rows: ["soon"] } } }], ["lightyear-account.json", { ...answer, digest: "" }]] as const) {
       writeFileSync(file_path, JSON.stringify({ ...doc, files: doc.files.map(file => file.path === name ? { ...file, content: JSON.stringify([damaged]) } : file) }));
-      expect((await dryRun(ACME, { file_path })).text, name).not.toContain("plan_handle:");
+      expect((await dryRun(ACME, { file_path })).text, name).toContain("import_file_invalid");
     }
   });
 
-  it("retains unresolved USD intents and their nested checkpoint after rotation", async () => {
+  it("retains unresolved journal attempts and valuation dates after rotation", async () => {
     useMachine("a", "fp-old");
-    const opening = usdOpening();
-    const checkpoint: UsdPoolCheckpoint = { ...opening, kind: "revaluation", as_of: "2026-01-02", ts: endOfDaySeconds("2026-01-02") };
-    const intent: UsdPoolEvent = {
-      record: "event", kind: "revaluation", pool_key: opening.pool_key, checkpoint, ts: checkpoint.ts, ref: "REF",
-      usd_cents: 0, eur_cents: 45, journal_broker_net_cents: 45, journal_id: null, document_number: "LY:REF",
-      state: "intent", recorded_at: "2026-01-03T00:00:00Z",
-    };
-    defaultUsdPoolStore.upsert([opening, intent]);
+    accountFacts.upsert([usdOpening(), { ...scope, kind: "valuation", day: "2026-01-02", has_journal: true }]);
+    beginWrite(scope, "LY-FX:ABC:USD:2026-01-02 #123456789abc", "2026-01-02");
+    const before = accountFacts.read();
     const file_path = await exportFrom(ACME);
     useMachine("b", "fp-new");
     const { tool, text } = await dryRun(ACME, { file_path });
     const preview = parseToolPayload<AccountingDataImportPreviewPayload>(text);
     const result = await tool.call({ mode: "import", file_path, execute: true, plan_handle: preview.plan_handle });
     expect(result.result.isError).toBeFalsy();
-    const key = usdOpening().pool_key;
-    const view = poolRecordsFor(defaultUsdPoolStore.read()!, key);
-    expect(view.opening).toEqual(usdOpening());
-    expect(view.intents[0]?.checkpoint?.pool_key).toEqual(key);
-    expect(await validateUsdPool({
-      api: fakeApi(ACME), store: defaultUsdPoolStore, key, newRecords: [], until: checkpointOrder("revaluation", "2026-02-01"),
-      statement: { rows: [], events: [] }, requireRegistered: true,
-    })).toMatchObject({ ok: false, code: "usd_pool_uncertain_outcome" });
+    expect(accountFacts.read()).toEqual(before);
+    expect(factsOf("unfinished", scope)).toHaveLength(1);
   });
 
   it.each(["bundle", "child"])("refuses a linked %s before issuing a legacy migration plan", async link => {
@@ -355,19 +343,19 @@ describe("accounting_data_transfer export → import", () => {
 
   it("keeps the approved import available when a booking holds the lock", async () => {
     useMachine("a", "fp-a");
-    defaultUsdPoolStore.upsert([usdOpening()]);
+    accountFacts.upsert([usdOpening()]);
     const file_path = await exportFrom(ACME);
     useMachine("b", "fp-b");
     const { tool, text } = await dryRun(ACME, { file_path });
     const { plan_handle } = parseToolPayload<AccountingDataImportPreviewPayload>(text);
     const execute = () => tool.call({ mode: "import", file_path, execute: true, plan_handle });
-    const lock = vi.spyOn(usdPool, "withUsdHistoryLock").mockRejectedValueOnce(new LockBusyError("/private/history", 30000));
+    const lock = vi.spyOn(history, "withLightyearLock").mockRejectedValueOnce(new LockBusyError("/private/history", 30000));
     try {
       const busy = await execute();
       expect(busy.text).toContain("lock_busy");
       expect(busy.text).toContain("same plan_handle");
       expect(busy.text).not.toContain("/private/history");
-      expect(defaultUsdPoolStore.read()).toEqual([]);
+      expect(accountFacts.read()).toEqual([]);
     } finally {
       lock.mockRestore();
     }
@@ -376,7 +364,7 @@ describe("accounting_data_transfer export → import", () => {
 
   it("waits for a booking and rechecks the approved history before importing", async () => {
     useMachine("a", "fp-a");
-    defaultUsdPoolStore.upsert([usdOpening()]);
+    accountFacts.upsert([usdOpening()]);
     const file_path = await exportFrom(ACME);
     useMachine("b", "fp-b");
     const local = { ...usdOpening(), eur_cents: 7812 };
@@ -386,165 +374,103 @@ describe("accounting_data_transfer export → import", () => {
     // Another call, so it does not hold the lock of the booking.
     const elsewhere = AsyncLocalStorage.snapshot();
     let result!: ReturnType<typeof execute>;
-    await withUsdPoolLock(local.pool_key, defaultUsdPoolStore, async () => {
+    await history.withLightyearLock(getBundleRecordIdentity().stableIdentity, async () => {
       result = elsewhere(execute);
       await new Promise(resolve => setTimeout(resolve, 100));
-      defaultUsdPoolStore.upsert([local]);
+      accountFacts.upsert([local]);
     });
     expect((await result).text).toContain("plan_drift");
-    expect(defaultUsdPoolStore.read()).toEqual([local]);
+    expect(accountFacts.read()).toEqual([local]);
   });
 
-  it("holds only the conflicting USD pool even with explicit replacement", async () => {
-    useMachine("a", "fp-a");
-    seedSource();
-    const file_path = await exportFrom(ACME);
-    const doc = JSON.parse(readFileSync(file_path, "utf8")) as CompanyDataExportFile;
-    const opening = usdOpening();
-    doc.files.find(f => f.path === "lightyear-usd-pool.json")!.content = JSON.stringify([
-      opening, { ...opening, pool_key: { ...opening.pool_key, connection_fingerprint: "another" } },
-    ]);
-    writeFileSync(file_path, JSON.stringify(doc));
-    useMachine("b", "fp-b");
-    const args = { file_path, replace_state_stores: ["lightyear-usd-pool.json"] };
-    const dry = await dryRun(ACME, args);
-    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
-    expect(plan.held).toContainEqual({ path: "lightyear-usd-pool.json", code: "usd_pool_identity_conflict" });
-    expect(plan.state_stores.find(row => row.name === "lightyear-usd-pool.json"))
-      .toMatchObject({ conflict: { reason: "multiple_histories", source: "export", record_number: 2 } });
-    expect(plan.next_step_summary).toContain("cannot override");
-    const executed = await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
-    expect(executed.result.isError).toBeFalsy();
-    expect(defaultUsdPoolStore.read()).toEqual([]);
-    expect(getCashFlowCategoryRule(2410)).toBe("financing");
-    expect(readLimitedVatRecords()).toEqual([limitedStatus]);
-  });
-
-  it("recovers conflicting local histories only by reviewed replacement, archiving both and retaining pending intents", async () => {
-    useMachine("a", "fp-a");
-    seedSource();
-    const file_path = await exportFrom(ACME);
-    const bundle = join(useMachine("b", "fp-b"), "bundle");
-    process.env.EARVELDAJA_RULES_DIR = bundle;
-    mkdirSync(bundle, { recursive: true });
-    const company = { key: "a".repeat(64), fingerprints: ["fp-old", "fp-b"] };
-    initAccountingRulesConnection(() => ({ name: "acme", stableIdentity: "fp-b", company }));
-    const name = "lightyear-usd-pool.json";
-    const path = join(bundle, name);
-    const opening = usdOpening();
-    const old = { ...opening.pool_key, connection_fingerprint: "fp-old" };
-    const intent: UsdPoolEvent = {
-      record: "event", kind: "revaluation", pool_key: old, checkpoint: { ...opening, kind: "revaluation", pool_key: old },
-      ts: opening.ts, ref: "REF", usd_cents: 0, eur_cents: 45, journal_broker_net_cents: 45, journal_id: null,
-      document_number: "LY:REF", state: "intent", recorded_at: "2026-01-03T00:00:00Z",
-    };
-    const records = [{ ...opening, pool_key: old }, { ...opening, pool_key: { ...old, connection_fingerprint: "fp-b" }, eur_cents: 7800 }, intent];
-    const other = { ...opening, connectionIdentity: "other-company" };
-    const local = [...records.map(row => ({ ...row, connectionIdentity: opening.pool_key.connection_fingerprint })), other];
-    writeFileSync(path, JSON.stringify(local));
-    const held = await dryRun(ACME, { file_path });
-    expect(parseToolPayload<AccountingDataImportPreviewPayload>(held.text).held).toContainEqual({ path: name, code: "usd_pool_identity_conflict" });
-    const guidance = parseToolPayload<AccountingDataImportPreviewPayload>(held.text);
-    expect(guidance.notes.join(" ")).toContain("non-empty");
-    expect(guidance.next_step_summary).not.toContain("an unresolved USD pool conflict");
-    const args = { file_path, replace_state_stores: [name] };
-    const dry = await dryRun(ACME, args);
-    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
-    expect(plan.state_stores).toContainEqual(expect.objectContaining({ name, action: "replace", retained_intents: 1 }));
-    expect(plan.notes.join(" ")).toContain("archive");
-    expect(readdirSync(bundle)).toEqual([name]);
-    const result = await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
-    expect(result.result.isError).toBeFalsy();
-    const view = poolRecordsFor(defaultUsdPoolStore.read()!, opening.pool_key);
-    expect(view.opening).toEqual(opening);
-    expect(view.intents[0]?.checkpoint?.pool_key).toEqual(opening.pool_key);
-    expect(JSON.parse(readFileSync(path, "utf8"))).toContainEqual(other);
-    const archive = join(bundle, readdirSync(bundle).find(f => f.startsWith("lightyear-usd-pool.archive-"))!);
-    expect(JSON.parse(readFileSync(archive, "utf8"))).toEqual(records);
-    if (process.platform !== "win32") expect(statSync(archive).mode & 0o777).toBe(0o600);
-    const retried = await dryRun(ACME, args);
-    const retryPlan = parseToolPayload<AccountingDataImportPreviewPayload>(retried.text);
-    expect(retryPlan.will_write.state_stores).not.toContain(name);
-  });
-
-  it.each(["local intent", "incoming intent", "two intents", "source only", "crash retry"])(
-    "checks the checkpoint a revaluation intent would write (%s)", async scenario => {
+  it.each(["lightyear-account.json", "lightyear-movement-list.json", "lightyear-cost-method-periods.json"])(
+    "holds all three Lightyear files together and replaces them together when the owner names %s", async name => {
       useMachine("a", "fp-a");
-      const name = "lightyear-usd-pool.json";
-      const checkpoint: UsdPoolCheckpoint = {
-        ...usdOpening(), kind: "revaluation", journal_id: null, document_number: "LY:FX", fx_cents: 45,
-        effective_date: "2026-01-01",
-      };
-      const intent: UsdPoolEvent = {
-        record: "event", kind: "revaluation", pool_key: checkpoint.pool_key, ts: checkpoint.ts, ref: "FX",
-        usd_cents: 0, eur_cents: 45, journal_broker_net_cents: 45, journal_id: null, document_number: "LY:FX",
-        state: "intent", recorded_at: "2026-01-03T00:00:00Z", checkpoint, effective_date: checkpoint.effective_date,
-      };
-      const committed = { ...checkpoint, journal_id: 777, recorded_at: "2026-01-04T00:00:00Z",
-        eur_cents: scenario === "crash retry" ? checkpoint.eur_cents : 8100 };
-      if (scenario === "source only" || scenario === "crash retry") defaultUsdPoolStore.upsert([intent, committed]);
-      else defaultUsdPoolStore.upsert([scenario === "local intent" ? committed : intent]);
-      const args = { file_path: await exportFrom(ACME), replace_state_stores: [name] };
-      useMachine("b", "fp-b");
-      const pool_key = usdOpening().pool_key;
-      if (scenario === "incoming intent") defaultUsdPoolStore.upsert([{ ...committed, pool_key }]);
-      if (scenario === "local intent" || scenario === "two intents") defaultUsdPoolStore.upsert([{
-        ...intent, ref: "another", pool_key, checkpoint: { ...checkpoint, pool_key },
-      }]);
-      const before = defaultUsdPoolStore.read();
-      const dry = await dryRun(ACME, args);
+      seedSource();
+      saveReading();
+      costMethodPeriods.upsert([{ method: "fifo", from: null }]);
+      const file_path = await exportFrom(ACME);
+      const bundle = join(useMachine("b", "fp-b"), "bundle");
+      process.env.EARVELDAJA_RULES_DIR = bundle;
+      const local = { ...usdOpening(), eur_cents: 7800 };
+      accountFacts.upsert([local]);
+      const path = join(bundle, "lightyear-account.json");
+      const other = { ...usdOpening(), connectionIdentity: "other-company" };
+      writeFileSync(path, JSON.stringify([...JSON.parse(readFileSync(path, "utf8")), other]));
+      const dry = await dryRun(ACME, { file_path });
       const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
-      if (scenario === "crash retry") expect(plan.will_write.state_stores).toContain(name);
-      else expect(plan.held).toContainEqual({ path: name, code: "usd_pool_identity_conflict" });
-      const executed = await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
-      expect(executed.result.isError).toBeFalsy();
-      if (scenario === "crash retry") expect(defaultUsdPoolStore.read()).toHaveLength(2);
-      else expect(defaultUsdPoolStore.read()).toEqual(before);
+      for (const path of ["lightyear-account.json", "lightyear-movement-list.json", "lightyear-cost-method-periods.json"]) {
+        expect(plan.held).toContainEqual({ path, code: "state_store_exists" });
+      }
+      expect(plan.notes.join(" ")).toContain("belong together");
+      expect((await dry.tool.call({ mode: "import", file_path, execute: true, plan_handle: plan.plan_handle })).result.isError).toBeFalsy();
+      expect(accountFacts.read()).toEqual([local]);
+      expect(getCashFlowCategoryRule(2410)).toBe("financing");
+      expect(readLimitedVatRecords()).toEqual([limitedStatus]);
+      const args = { file_path, replace_state_stores: [name] };
+      const approved = await dryRun(ACME, args);
+      const next = parseToolPayload<AccountingDataImportPreviewPayload>(approved.text);
+      expect(next.held).toEqual([]);
+      expect((await approved.tool.call({ mode: "import", ...args, execute: true, plan_handle: next.plan_handle })).result.isError).toBeFalsy();
+      expect(factsOf("start")).toEqual([usdOpening()]);
+      expect(movementStore.read()).toHaveLength(1);
+      expect(storedPeriods()).toEqual([{ method: "fifo", from: null }]);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toContainEqual(other);
+      const retryPlan = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, args)).text);
+      expect(retryPlan.will_write.state_stores).toEqual([]);
     },
   );
 
-  it.each(["export", "local"] as const)("holds conflicting broker targets from the %s history", async source => {
+  it("a missing movement list in an export replaces the local one with an empty list", async () => {
     useMachine("a", "fp-a");
-    const opening = usdOpening();
-    const pending: UsdPoolEvent = {
-      record: "event", kind: "distribution_in", pool_key: { ...opening.pool_key, broker_dimension_id: 6 },
-      ts: opening.ts + 1, ref: "REF", usd_cents: 50, eur_cents: 45, journal_broker_net_cents: 45,
-      journal_id: null, document_number: "LY:REF", state: "intent", recorded_at: "2026-01-03T00:00:00Z",
-    };
-    defaultUsdPoolStore.upsert(source === "export" ? [opening, pending] : [opening]);
-    const name = "lightyear-usd-pool.json";
-    const args = { file_path: await exportFrom(ACME), replace_state_stores: [name] };
+    accountFacts.upsert([usdOpening()]);
+    const args = { file_path: await exportFrom(ACME), replace_state_stores: ["lightyear-account.json"] };
     useMachine("b", "fp-b");
-    if (source === "local") defaultUsdPoolStore.upsert([{ ...pending, pool_key: { ...usdOpening().pool_key, broker_dimension_id: 6 } }]);
-    const before = defaultUsdPoolStore.read();
-    const dry = await dryRun(ACME, args);
-    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
-    expect(plan.held).toContainEqual({ path: name, code: "usd_pool_identity_conflict" });
-    expect(plan.notes.join(" ")).toContain("broker targets");
-    await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
-    expect(defaultUsdPoolStore.read()).toEqual(before);
+    saveReading();
+    const { tool, text } = await dryRun(ACME, args);
+    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect(plan.will_write.state_stores).toContain("lightyear-movement-list.json");
+    await tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+    expect(movementStore.read()).toEqual([]);
+    expect(accountFacts.read()).toEqual([usdOpening()]);
   });
 
-  it("holds replacement if imported events would overwrite unresolved local intents", async () => {
-    useMachine("a", "fp-a");
-    const opening = usdOpening();
-    const intent: UsdPoolEvent = {
-      record: "event", kind: "revaluation", pool_key: opening.pool_key, ts: opening.ts, ref: "REF",
-      usd_cents: 0, eur_cents: 45, journal_broker_net_cents: 45, journal_id: null, document_number: "LY:REF",
-      state: "intent", recorded_at: "2026-01-03T00:00:00Z",
-    };
-    defaultUsdPoolStore.upsert([opening, { ...intent, state: "committed", journal_id: 917 }]);
-    const args = { file_path: await exportFrom(ACME), replace_state_stores: ["lightyear-usd-pool.json"] };
-    useMachine("b", "fp-b");
-    const pending = { ...intent, pool_key: usdOpening().pool_key };
-    defaultUsdPoolStore.upsert([pending]);
-    const dry = await dryRun(ACME, args);
-    const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
-    expect(plan.notes.join(" ")).toMatch(/pending journal attempt.*record 1/i);
-    expect(plan.held).toContainEqual({ path: "lightyear-usd-pool.json", code: "usd_pool_identity_conflict" });
-    await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
-    expect(defaultUsdPoolStore.read()).toEqual([pending]);
-  });
+  it.each(["local intent", "incoming intent", "two intents", "source only", "crash retry", "different broker", "different account"])(
+    "keeps unfinished valuation writes intact during replacement (%s)", async scenario => {
+      useMachine("a", "fp-a");
+      const number = "LY-FX:ABC:USD:2026-01-02 #abcdef123456";
+      accountFacts.upsert([usdOpening(), { ...scope, kind: "valuation", day: "2026-01-02", has_journal: true }]);
+      costMethodPeriods.upsert([{ method: "fifo", from: null }]);
+      saveReading();
+      if (scenario !== "local intent") beginWrite(scope, number, "2026-01-02");
+      const incoming = accountFacts.read();
+      const args = { file_path: await exportFrom(ACME), replace_state_stores: ["lightyear-account.json"] };
+      useMachine("b", "fp-b");
+      if (scenario !== "source only" && scenario !== "crash retry") {
+        accountFacts.upsert([{ ...usdOpening(), eur_cents: 7800 }]);
+        if (scenario !== "incoming intent") beginWrite({ ...scope, broker_dimension_id: scenario === "different broker" ? 6 : 5,
+          lightyear_account: scenario === "different account" ? "XYZ" : "ABC" }, number, "2026-01-02");
+      }
+      const before = accountFacts.read();
+      const dry = await dryRun(ACME, args);
+      const plan = parseToolPayload<AccountingDataImportPreviewPayload>(dry.text);
+      const held = before?.some(row => row.kind === "unfinished");
+      if (held) {
+        expect(plan.notes.join(" ")).toContain("no clear answer");
+        expect(plan.next_step_summary).toContain("cannot override");
+        for (const path of ["lightyear-account.json", "lightyear-cost-method-periods.json", "lightyear-movement-list.json"]) {
+          expect(plan.held).toContainEqual({ path, code: "lightyear_write_unfinished" });
+        }
+      } else expect(plan.will_write.state_stores).toContain("lightyear-account.json");
+      const executed = await dry.tool.call({ mode: "import", ...args, execute: true, plan_handle: plan.plan_handle });
+      expect(executed.result.isError).toBeFalsy();
+      expect(accountFacts.read()).toEqual(held ? before : incoming);
+      if (scenario === "crash retry") {
+        const retry = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, args)).text);
+        expect(retry.will_write.state_stores).toEqual([]);
+      }
+    },
+  );
 
   it("never clears a local VAT record from another server's empty shared export", async () => {
     const dir = useMachine("a", "fp-a");
@@ -594,25 +520,34 @@ describe("accounting_data_transfer export → import", () => {
     const kept = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, { file_path })).text);
     expect(kept.will_write.state_stores).toEqual([name]);
     seed("fp-new", "OR-LOCAL");
-    // The method belongs to the exported trades, not to other ones already here.
+    // Legacy trades can only suggest a start and never govern the saved method.
     rmSync(saved);
     const other = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, { file_path })).text);
-    expect(other.state_stores).toContainEqual(expect.objectContaining({ name: methods, action: "held" }));
-    expect(other.will_write.state_stores).not.toContain(methods);
+    expect(other.state_stores).toContainEqual(expect.objectContaining({ name: methods, action: "write" }));
+    expect(other.will_write.state_stores).toContain(methods);
     expect(readFileSync(path, "utf8")).toContain("OR-LOCAL");
   });
 
   it("takes the Lightyear records of version 0.64 with a later start line (review round 10)", async () => {
     useMachine("a", "fp-a");
-    const old = (JSON.parse(readFileSync(new URL("../__fixtures__/lightyear-books-0-64.json", import.meta.url), "utf8")) as Record<string, { pool: UsdPoolRecord[]; history: TradeHistoryRow[] }>).monthly!;
-    const pool_key = { ...old.pool[0]!.pool_key, connection_fingerprint: getBundleRecordIdentity().stableIdentity }, opening = old.pool.find(record => record.record === "checkpoint") as UsdPoolCheckpoint;
-    tradeHistory.upsert(old.history);
-    defaultUsdPoolStore.upsert([...old.pool.map(record => ({ ...record, pool_key })), { ...opening, pool_key, start_line: true, as_of: "2026-03-31", ts: endOfDaySeconds("2026-03-31"), usd_cents: 80000, eur_cents: 72000 }]);
+    const old = (JSON.parse(readFileSync(new URL("../__fixtures__/lightyear-books-0-64.json", import.meta.url), "utf8")) as Record<string, { pool: EarlierPoolRecord[]; history: EarlierTrade[] }>).monthly!;
+    const pool_key = { ...old.pool[0]!.pool_key, connection_fingerprint: getBundleRecordIdentity().stableIdentity }, opening = old.pool.find(record => record.record === "checkpoint")!;
+    earlierTradeStore.upsert(old.history);
+    const later = { ...opening, pool_key, start_line: true, as_of: "2026-03-31", ts: endOfDaySeconds("2026-03-31"), usd_cents: 80000, eur_cents: 72000 };
+    earlierPoolStore.upsert([...old.pool.map(record => ({ ...record, pool_key })), later]);
+    const { lightyear_account, broker_account, broker_dimension_id } = pool_key;
+    const confirmed = { ...usdOpening(), lightyear_account, broker_account, broker_dimension_id, as_of: later.as_of, usd_cents: 80000, eur_cents: 72000 };
+    accountFacts.upsert([confirmed]);
     const file_path = await exportFrom(ACME);
     useMachine("b", "fp-b");
-    tradeHistory.reset();
-    const { result, text } = await dryRun(ACME, { file_path });
+    const { tool, result, text } = await dryRun(ACME, { file_path });
     expect(result.isError, text).toBeFalsy();
+    const { plan_handle, held } = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect(held).toEqual([]);
+    expect((await tool.call({ mode: "import", file_path, execute: true, plan_handle })).result.isError).toBeFalsy();
+    expect(earlierTradeStore.read()).toEqual(old.history);
+    expect(earlierPoolStore.read()).toContainEqual(later);
+    expect(factsOf("start")).toEqual([confirmed]);
   });
 
   it("round-trips rules, the USD pool and limited-VAT settings into a fresh config dir under a new API key", async () => {
@@ -622,7 +557,7 @@ describe("accounting_data_transfer export → import", () => {
     expect(statSync(out).mode & 0o777).toBe(0o600);
     const doc = JSON.parse(readFileSync(out, "utf8")) as CompanyDataExportFile;
     expect(doc).toMatchObject({ format: "e-arveldaja-mcp-company-data", version: 1, rule_scope: "this_company", source_identity: "fp-old", company: { name: "Acme OÜ", registry_code: "14000001", tax_refnumber: "12345678" } });
-    expect(doc.files.map(f => f.path)).toEqual(expect.arrayContaining(["annual-report/cash-flow-category.md", "lightyear-usd-pool.json", "limited-vat.json"]));
+    expect(doc.files.map(f => f.path)).toEqual(expect.arrayContaining(["annual-report/cash-flow-category.md", "lightyear-account.json", "limited-vat.json"]));
     expect(doc.files.some(f => f.path.startsWith("auto-booking/"))).toBe(true);
     expect(doc.files.find(f => f.path === "limited-vat.json")!.content).not.toContain("connectionIdentity");
     expect(resolveActiveRulesBundle()!.dir.startsWith(machineA)).toBe(true);
@@ -635,7 +570,7 @@ describe("accounting_data_transfer export → import", () => {
     expect(preview.source.identity_basis).toBe("registry_code");
     expect(preview.held).toEqual([]);
     expect(preview.state_stores).toEqual(expect.arrayContaining([
-      expect.objectContaining({ name: "lightyear-usd-pool.json", status: "new", action: "write", imported_records: 1 }),
+      expect.objectContaining({ name: "lightyear-account.json", status: "new", action: "write", imported_records: 1 }),
       expect.objectContaining({ name: "limited-vat.json", status: "new", action: "write", imported_records: 1 }),
     ]));
     expect(preview.rule_files.find(f => f.path === "index.md")).toMatchObject({ status: "skipped" });
@@ -647,7 +582,7 @@ describe("accounting_data_transfer export → import", () => {
 
     expect(getCashFlowCategoryRule(2410)).toBe("financing");
     expect(findAutoBookingRule(normalizeAutoBookingRuleMatch("Zone Media AS"))?.purchase_account_id).toBe(5230);
-    expect(defaultUsdPoolStore.read()).toEqual([usdOpening()]);
+    expect(accountFacts.read()).toEqual([usdOpening()]);
     expect(readLimitedVatRecords()).toEqual([limitedStatus]);
     const dir = resolveActiveRulesBundle()!.dir;
     const raw = JSON.parse(readFileSync(resolve(dir, "limited-vat.json"), "utf8")) as Array<{ connectionIdentity: string }>;
@@ -741,7 +676,7 @@ describe("accounting_data_transfer export → import", () => {
     await held.tool.call({ mode: "import", file_path: out, execute: true, plan_handle: preview.plan_handle });
     expect(readLimitedVatRecords()).toEqual([localStatus]);
     expect(getCashFlowCategoryRule(2410)).toBe("operating");
-    expect(defaultUsdPoolStore.read()).toEqual([usdOpening()]);
+    expect(accountFacts.read()).toEqual([usdOpening()]);
 
     const approvedArgs = { file_path: out, apply_rule_files: ["annual-report/cash-flow-category.md"], replace_state_stores: ["limited-vat.json"] };
     const approved = await dryRun(ACME, approvedArgs);
@@ -820,7 +755,7 @@ describe("accounting_data_transfer export → import", () => {
     limitedVatStore.upsert([{ ...limitedStatus, status: "full" } as LimitedVatStoreRecord]);
     const drift = await first.tool.call({ mode: "import", file_path: out, execute: true, plan_handle: plan1.plan_handle });
     expect(drift.text).toContain("plan_drift");
-    expect(defaultUsdPoolStore.read()).toEqual([]);
+    expect(accountFacts.read()).toEqual([]);
 
     const second = await dryRun(ACME, { file_path: out });
     const plan2 = parseToolPayload<AccountingDataImportPreviewPayload>(second.text);
@@ -832,7 +767,7 @@ describe("accounting_data_transfer export → import", () => {
     const plan3 = parseToolPayload<AccountingDataImportPreviewPayload>(third.text);
     const changedLists = await third.tool.call({ mode: "import", file_path: out, replace_state_stores: ["limited-vat.json"], execute: true, plan_handle: plan3.plan_handle });
     expect(changedLists.text).toContain("plan_drift");
-    expect(defaultUsdPoolStore.read()).toEqual([]);
+    expect(accountFacts.read()).toEqual([]);
   });
 
   it("never overwrites an existing export file", async () => {
@@ -856,7 +791,7 @@ describe("accounting_data_transfer export → import", () => {
     const preview = parseToolPayload<AccountingDataImportPreviewPayload>(text);
     expect(preview.held).toEqual(expect.arrayContaining([
       { path: "limited-vat.json", code: "state_store_server_mismatch" },
-      { path: "lightyear-usd-pool.json", code: "state_store_server_mismatch" },
+      { path: "lightyear-account.json", code: "state_store_server_mismatch" },
     ]));
     expect(preview.will_write.state_stores).toEqual([]);
     expect(preview.will_write.rule_files.length).toBeGreaterThan(0);

@@ -117,7 +117,7 @@ export default defineConfig({
     // Per-file temp root (os.tmpdir() points into it, removed after the file),
     // then a per-test global config dir: tests never touch the real ~/.config
     // store and never leave directories in /tmp.
-    setupFiles: ["src/__fixtures__/vitest-temp-root.ts", "src/__fixtures__/vitest-isolated-storage.ts", "src/__fixtures__/vitest-lightyear-names.ts"],
+    setupFiles: ["src/__fixtures__/vitest-temp-root.ts", "src/__fixtures__/vitest-isolated-storage.ts"],
     maxWorkers: Number(budget),
     testTimeout: 30_000,
     hookTimeout: 60_000,

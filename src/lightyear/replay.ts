@@ -17,6 +17,8 @@ export interface UsdStep {
   usd: number;
   /** Signed EUR cents that the same movement moves as cash on the broker account. Undefined when they are not known. */
   cash?: number;
+  /** A fee needs its own posting even when the exchange result cancels it out. */
+  fee?: number;
   /**
    * What the USD is worth: an amount of its own (what comes in), the average of what is held (what leaves), or the rate of a day
    * for all of it (a valuation). Undefined when these tools cannot tell.
@@ -50,9 +52,17 @@ export function replayUsd(input: {
 }): Replay {
   const { coverage, planned } = input, from: HeldUsd = { usd_cents: input.start.usd_cents, eur_cents: input.start.eur_cents }, steps = [...input.steps].sort((a, b) => compareOrder(a.order, b.order)), byKey = new Map(steps.map(step => [step.key, step]));
   const groupOf = new Map(coverage.groups.flatMap(group => group.keys.map(key => [key, group] as const)));
-  const usdOf = (group: BookedGroup) => steps.filter(step => groupOf.get(step.key) === group);
+  const membersByGroup = new Map<BookedGroup, UsdStep[]>();
+  for (const step of steps) {
+    const group = groupOf.get(step.key);
+    if (group) membersByGroup.set(group, [...membersByGroup.get(group) ?? [], step]);
+  }
+  const usdOf = (group: BookedGroup) => membersByGroup.get(group) ?? [];
   /** The EUR cash of its members that are no USD, or undefined. */
-  const cashOf = (group: BookedGroup) => group.keys.reduce<number | undefined>((sum, key) => { const cash = byKey.has(key) ? byKey.get(key)!.cash : coverage.movements.get(key)?.eur; return sum === undefined || cash === undefined ? undefined : sum + cash; }, 0);
+  const cashOf = (group: BookedGroup) => {
+    const amounts = [...usdOf(group).map(step => step.cash), ...group.keys.filter(key => !byKey.has(key)).map(key => coverage.movements.get(key)?.eur)];
+    return amounts.reduce<number | undefined>((sum, cash) => sum === undefined || cash === undefined ? undefined : sum + cash, 0);
+  };
   const notes = coverage.groups.flatMap(group => {
     const cash = group.by === "owner" && !usdOf(group).length ? cashOf(group) : undefined;
     return cash === undefined || cash === group.broker_cents ? [] : [`Entry ${group.ids.join(" and ")} moves ${euros(group.broker_cents)} EUR on the Lightyear account, but its movements come to ${euros(cash)} EUR. Show the owner the difference.`];
@@ -77,21 +87,22 @@ export function replayUsd(input: {
         if (group && wrong.has(group)) hold(wrong.get(group)!);
         else if (group && cash !== undefined && (members.length === 1 && (group.by === "tool" || group.keys.length === 1))) {
           eur = group.broker_cents - cash;
-          if (group.by === "tool" && typeof own === "number" && step.value !== undefined && open === undefined && own !== eur) others.push({ id: group.ids[0]!, ledger: eur, now: own });
         } else if (group && cash !== undefined && group.by === "tool") eur = isLast ? group.broker_cents - cash - (taken.get(group) ?? 0) : typeof own === "number" ? own : 0;
         else if (group) { eur = typeof own === "number" ? own : undefined; if (eur === undefined || cash === undefined) incomplete.add(group); }
-        // An approved valuation that needed no journal.
-        else eur = 0;
+        // Only a valuation approved without a journal can have no EUR evidence.
+        else if (!booked.ids.length && step.usd === 0) eur = 0;
+        else hold({ ...fxReason("usd_pool_validation_unavailable"), message: `Entry ${booked.ids.join(" and ")} has no verifiable EUR amount. ${WAY_OUT}` });
+        if (group?.by === "tool" && typeof own === "number" && open === undefined && eur !== undefined && own !== eur) others.push({ id: group.ids[0]!, ledger: eur, now: own });
         if (group) taken.set(group, (taken.get(group) ?? 0) + (eur ?? 0));
         state.usd_cents += step.usd; state.eur_cents += eur ?? 0;
       } else {
         // An exchange without a fee or a difference needs no journal, whoever asks.
-        const needsNone = booked.state === "open" && step.held === undefined && step.cash !== undefined && typeof own === "number" && step.usd !== 0 && step.cash !== 0 && own + step.cash === 0;
+        const needsNone = booked.state === "open" && step.held === undefined && step.cash !== undefined && typeof own === "number" && step.usd !== 0 && step.cash !== 0 && !step.fee && own + step.cash === 0;
         const isNew = needsNone || planned.has(step.key), ownReason = booked.state === "disputed" ? { ...fxReason("usd_pool_prerequisite_unbooked"), message: booked.message }
           : step.held ?? (step.value === undefined ? fxReason("usd_pool_unsupported_event") : isNew ? undefined : fxReason("usd_pool_prerequisite_unbooked"));
         // What comes in has a value of its own, whatever is missing before it.
         if (ownReason === undefined && open !== undefined && (step.value === "average" || step.usd === 0)) results.set(step.key, { ok: false, first: open.key,
-          reason: fxReason("usd_pool_prerequisite_failed", `The first held row is ${wrap("LY:" + open.key)} of ${byKey.get(open.key)!.date}: ${open.reason.message}`) });
+          reason: fxReason("usd_pool_prerequisite_failed", `The first held row is ${wrap("LY:" + open.key)} of ${byKey.get(open.key)!.date || "unknown time"}: ${open.reason.message}`) });
         else if (ownReason !== undefined || typeof own !== "number") { const reason = ownReason ?? fxReason(own as FxReviewCode); hold(reason); results.set(step.key, { ok: false, reason }); }
         else {
           results.set(step.key, { ok: true, eur: own, before: { ...state } });
@@ -107,7 +118,7 @@ export function replayUsd(input: {
   const wrong = new Map<BookedGroup, FxReviewReason>();
   let result = walk(wrong);
   for (const group of coverage.groups) {
-    if (group.by !== "owner" || group.keys.length === 1 || !usdOf(group).length) continue;
+    if (group.by !== "owner" || (group.keys.length === 1 && usdOf(group).length === 1) || !usdOf(group).length) continue;
     // Something before it is not settled, so its value is not known yet either.
     if (result.days.find(({ step }) => step === usdOf(group).at(-1))?.open) continue;
     const names = `entry ${group.ids.join(" and ")}`, unknown = usdOf(group).find(step => step.value === undefined || step.cash === undefined) ?? group.keys.find(key => !byKey.has(key) && coverage.movements.get(key)?.eur === undefined);

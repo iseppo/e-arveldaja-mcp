@@ -133,18 +133,8 @@ export function computeDistributionsProjection(params: DistributionsProjectionPa
   const bookable = distributions.filter(isBookableDistribution);
   const reviewed = distributions.filter(distribution => !isBookableDistribution(distribution) && !alreadyBooked(distribution));
 
-  const seenRefs = new Set<string>();
-  const newDist: LightyearDistribution[] = [];
-  const duplicates: LightyearDistribution[] = [];
-  for (const d of distributions) {
-    if (!isBookableDistribution(d)) {
-      if (alreadyBooked(d)) duplicates.push(d);
-      continue;
-    }
-    if (booked.has(d.reference) || seenRefs.has(d.reference)) duplicates.push(d);
-    else { seenRefs.add(d.reference); newDist.push(d); }
-  }
-  const newSet = new Set(newDist.map(distribution => distribution.row_index));
+  const duplicates = distributions.filter(alreadyBooked);
+  const newSet = new Set(bookable.filter(row => !alreadyBooked(row)).map(row => row.row_index));
 
   const commands: DistributionCommand[] = [];
   const manualResults: Array<Record<string, unknown>> = [];

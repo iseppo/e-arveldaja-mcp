@@ -1,3 +1,4 @@
+import { baseNumber, withDigest } from "../lightyear/numbers.js";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +12,6 @@ import {
   saveLightyearBookingFrequency,
 } from "../accounting-rules.js";
 import { activityFailure, parseActivity } from "../lightyear/mcp-activity.js";
-import { useMovementKeys } from "../__fixtures__/lightyear-names.js";
 import type { Journal } from "../types/api.js";
 import type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-investments.js";
 
@@ -23,8 +23,7 @@ vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
-useMovementKeys();
-// Lightyear dates are UTC. A reading of 27 March is complete through 19 March.
+// Lightyear dates are UTC. A reading of 27 March is complete through 20 March.
 const TODAY = "2026-03-27";
 const ACCOUNT = "TESTACCT1";
 const amount = (value: number, currency = "EUR") => ({ amount: value, currency });
@@ -52,7 +51,7 @@ function dividend(time: string, gross: number, tax: number, currency = "EUR") {
 /** Items newest first by bookedTime, as listActivity returns them. */
 function activity(items: Array<{ bookedTime: string }>, window: Record<string, string> = { from: "2026-03-01", through: "2026-03-19" }) {
   const sorted = [...items].sort((a, b) => b.bookedTime.localeCompare(a.bookedTime));
-  return { account_id: "acct-example", booked_through: TODAY, reconciled: true, ...window,
+  return { account_id: "acct-example", booked_through: TODAY, reconciled: true, read_from: "2025-12-18", ...window,
     pages: [{ page: 0, response: { hasMore: false, items: sorted, instruments: { eur: EUR_ASSET, usd: USD_ASSET } } }] };
 }
 
@@ -116,7 +115,7 @@ describe("Lightyear booking-frequency setting", () => {
   });
 
   it("saves through the tool and refuses a month that already has the other frequency", async () => {
-    const perTrade = brokerJournal(50, "LY:OR-ABC", "2026-03-05", "Lightyear Buy: 1.000000 SAP", -1000);
+    const perTrade = brokerJournal(50, "LY:OR-ABC", "2026-03-05", "Lightyear Buy: 1.000000 SAP [efs_micro_abridged_cost]", -1000);
     const tool = setupPoolTool<Payload>("save_lightyear_booking_frequency", { broker_account: 1120, lightyear_account: ACCOUNT }, { journals: [perTrade] });
     const refused = await tool.run({ frequency: "monthly", effective_from: "2026-03-01" });
     expect(refused.result.isError).toBe(true);
@@ -152,7 +151,7 @@ describe("per-trade booking from Lightyear MCP activity", () => {
     const { dry, exec } = await tool.book({ mcp_activity });
     expect(dry.payload.booking_frequency).toMatchObject({ decided: false, months: [{ month: "2026-03", frequency: null }] });
     expect(exec.payload.created).toBe(1);
-    expect(tool.created[0]!.document_number).toBe("LY:OR-20260310T100000-BUY-EUR-SAP-1");
+    expect(baseNumber(tool.created[0]!.document_number!)).toBe("LY:OR-20260310T100000-BUY-EUR-SAP-1");
     const again = await tool.run({ mcp_activity });
     expect(again.payload.duplicates_skipped).toBe(1);
     expect(again.payload.new_entries).toBe(0);
@@ -193,8 +192,9 @@ describe("per-trade booking from Lightyear MCP activity", () => {
 
     const cost_basis = { method: "fifo", as_of: "2026-02-28", reconciliation_id: "LY-2026-02", balances_and_fees_reconciled: true,
       complete_statement_confirmed: true, lots: [] };
-    const refused = await trades().run({ mcp_activity: activity([eurBuy, recentBuy], { from: "2026-03-01", through: "2026-03-26" }), cost_basis, reporting_method: "efs_fair_value" });
-    expect((refused.payload as Payload).category).toBe("lightyear_cost_basis_review");
+    const withLots = await trades().run({ mcp_activity: activity([eurBuy, recentBuy], { from: "2026-03-01", through: "2026-03-26" }), cost_basis, reporting_method: "efs_fair_value" });
+    expect(withLots.payload.created).toBe(1);
+    expect(withLots.payload.mcp_held).toMatchObject([{ type: "Buy", ccy: "USD" }]);
   });
 
   it("enforces the recorded frequency in both directions", async () => {
@@ -209,7 +209,7 @@ describe("per-trade booking from Lightyear MCP activity", () => {
 
     saveLightyearBookingFrequency({ lightyear_account: "OTHERACCT", frequency: "per_trade", effective_from: "2026-02-01" });
     const sign = { complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: "FEB-OPEN" };
-    const monthly = await setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", { ...tradeArgs, lightyear_account: "OTHERACCT" }, { pool: [{ ...poolOpening(0, 0, "1", "2026-01-31"), pool_key: { ...poolOpening(0, 0, "1").pool_key, lightyear_account: "OTHERACCT" } }] }).run({
+    const monthly = await setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", { ...tradeArgs, lightyear_account: "OTHERACCT" }, { pool: [{ ...poolOpening(0, 0, "1", "2026-01-31"), lightyear_account: "OTHERACCT" }] }).run({
       mcp_activity: { ...activity([order("2026-02-10T10:00:00Z", "BUY", 100, 1)], { month: "2026-02" }) },
       reporting_method: "efs_micro_abridged_cost", monthly_mixed: { ...sign, month: "2026-02" },
       cost_basis: { ...sign, method: "fifo", as_of: "2026-01-31", lots: [] },
@@ -220,24 +220,28 @@ describe("per-trade booking from Lightyear MCP activity", () => {
 
   it("finishes a partly booked month with its old frequency", async () => {
     const sign = { complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: "FEB-OPEN" };
-    const earlier = brokerJournal(70, "LY:OR-20260203T100000-BUY-EUR-SAP-1", "2026-02-03", "Lightyear Buy: 1.000000 SAP", -1000);
+    const earlier = brokerJournal(70, "LY:OR-20260203T100000-BUY-EUR-SAP-1", "2026-02-03", "Lightyear Buy: 1.000000 SAP [efs_micro_abridged_cost]", -1000);
+    earlier.document_number = withDigest(earlier.document_number!, earlier.effective_date, earlier.postings!, () => true);
     const monthly = await trades([earlier], "2026-01-31").run({
       mcp_activity: activity([order("2026-02-03T10:00:00Z", "BUY", 9, 1), order("2026-02-10T10:00:00Z", "BUY", 100, 1)], { month: "2026-02" }),
       reporting_method: "efs_micro_abridged_cost", monthly_mixed: { ...sign, month: "2026-02" },
       cost_basis: { ...sign, method: "fifo", as_of: "2026-01-31", lots: [] },
     });
-    expect((monthly.payload as Payload).category).toBe("lightyear_cost_basis_review");
-    expect(String((monthly.payload as Payload).error)).toMatch(/Entry 70 already books it.*one journal per trade/s);
+    expect((monthly.payload as Payload).category, JSON.stringify(monthly.payload)).toBe("lightyear_monthly_review");
+    expect(String((monthly.payload as Payload).error)).toMatch(/70.*partly booked.*OR-20260210/s);
 
-    // A month booked as one monthly journal: a later per-trade run of that
-    // month is never booked on top of it.
+    // A per-trade run skips the order in the monthly journal and offers the late one.
     const tool = trades([], "2026-01-31");
     const member = order("2026-02-10T10:00:00Z", "BUY", 100, 1);
     const booked = await tool.book({ mcp_activity: activity([member], { month: "2026-02" }), reporting_method: "efs_micro_abridged_cost",
       monthly_mixed: { ...sign, month: "2026-02" }, cost_basis: { ...sign, method: "fifo", as_of: "2026-01-31", lots: [] } });
-    expect(booked.exec.payload.mixed_summary?.journal_id, JSON.stringify(booked.dry.payload)).toBe(9001);
-    const perTrade = await tool.run({ mcp_activity: activity([member, order("2026-02-12T10:00:00Z", "BUY", 50, 0)], { from: "2026-02-01", through: "2026-02-28" }) });
-    expect(perTrade.payload.plan_handle).toBeUndefined();
+    expect(booked.exec.payload.month?.journal_id, JSON.stringify(booked.dry.payload)).toBe(9001);
+    const perTrade = await tool.run({ reporting_method: "efs_micro_abridged_cost", mcp_activity: activity([member, order("2026-02-12T10:00:00Z", "BUY", 50, 0)], { from: "2026-02-01", through: "2026-02-28" }) });
+    expect(perTrade.payload).toMatchObject({
+      duplicates_skipped: 1, created: 1,
+      results: [{ status: "duplicate", journal_id: 9001 }, { status: "would_create", date: "2026-02-12", eur_amount: 50 }],
+    });
+    expect(perTrade.payload.plan_handle).toBeDefined();
     expect(tool.created).toHaveLength(1);
   });
 });
@@ -248,7 +252,7 @@ describe("CSV and MCP booking the same trade", () => {
     await tool.book({ mcp_activity: activity([order("2026-03-10T10:00:00Z", "BUY", 100, 1)]) });
     expect(tool.created).toHaveLength(1);
     statementRows = [["10/03/2026 10:00:00", "OR-CSVSAME", "SAP", EUR_ASSET.isin, "Buy", "1", "EUR", "100", "101", "0", "1", "100", "0"]];
-    const csv = await tool.run({ file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-03-01_2026-03-19_en.csv" });
+    const csv = await tool.run({ statement_exported_on: TODAY, file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-02-15_2026-03-19_en.csv" });
     expect(csv.payload.duplicates_skipped, JSON.stringify(csv.payload)).toBe(1);
     expect(csv.payload.created).toBe(0);
   });
@@ -261,7 +265,7 @@ describe("income from Lightyear MCP activity", () => {
     const { dry, exec } = await tool.book({ mcp_activity });
     expect(dry.payload.plan_handle).toBeDefined();
     expect(exec.payload.new_entries).toBe(1);
-    expect(tool.created[0]!.document_number).toBe("LY:IN-20260309T080000-DIVIDEND-EUR-SAP");
+    expect(baseNumber(tool.created[0]!.document_number!)).toBe("LY:IN-20260309T080000-DIVIDEND-EUR-SAP");
     expect(tool.created[0]!.postings).toEqual(expect.arrayContaining([
       expect.objectContaining({ accounts_id: 1120, type: "D", amount: 8.5 }),
       expect.objectContaining({ accounts_id: 8610, type: "D", amount: 1.5 }),
@@ -307,7 +311,7 @@ describe("review fixes: windows, month edges and identities", () => {
 
   it("M3: books a fill dated before the window that settled after the previous read, once", async () => {
     const tool = trades([], "2026-03-09");
-    const mcp_activity = activity([late("2026-03-10T10:00:00Z", "2026-03-12T09:00:00Z")], { from: "2026-03-11", read_from: "2026-03-10", through: "2026-03-19" });
+    const mcp_activity = activity([late("2026-03-10T10:00:00Z", "2026-03-12T09:00:00Z")], { from: "2026-03-11", read_from: "2026-02-24", through: "2026-03-19" });
     const { dry, exec } = await tool.book({ mcp_activity });
     expect(parseActivity(mcp_activity)?.evidence).toMatchObject({ before_window: 1, outside_window: 0 });
     expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
@@ -338,7 +342,7 @@ describe("review fixes: windows, month edges and identities", () => {
     const tool = trades([], "2026-02-27");
     const { dry, exec } = await tool.book({ mcp_activity: activity([
       late("2026-02-28T10:00:00Z", "2026-03-02T09:00:00Z", 50), order("2026-03-10T10:00:00Z", "BUY", 100, 1),
-    ], { from: "2026-03-01", read_from: "2026-02-28", through: "2026-03-19" }) });
+    ], { from: "2026-03-01", read_from: "2026-02-14", through: "2026-03-19" }) });
     expect(dry.payload.results.find(row => row.date === "2026-02-28"), JSON.stringify(dry.payload)).toMatchObject({ status: "skipped" });
     expect(dry.payload.new_entries).toBe(1);
     expect(exec.payload.created).toBe(1);
@@ -349,10 +353,10 @@ describe("review fixes: windows, month edges and identities", () => {
     const tool = trades([], "2026-01-31");
     const booked = await tool.book({ mcp_activity: activity([order("2026-02-10T10:00:00Z", "BUY", 100, 1)], { month: "2026-02" }),
       reporting_method: "efs_micro_abridged_cost", monthly_mixed: { ...sign, month: "2026-02" }, cost_basis: { ...sign, method: "fifo", as_of: "2026-01-31", lots: [] } });
-    const monthlyId = booked.exec.payload.mixed_summary?.journal_id;
+    const monthlyId = booked.exec.payload.month?.journal_id;
     expect(monthlyId, JSON.stringify(booked.dry.payload)).toBe(9001);
     // Positions continue from February's closing lots, which cannot cover a fill dated before the window: refused, never booked.
-    const result = await tool.run({ mcp_activity: activity([late("2026-02-28T22:30:00Z", "2026-03-01T08:00:00Z")], { from: "2026-03-01", read_from: "2026-02-28", through: "2026-03-19" }), reporting_method: "efs_micro_abridged_cost",
+    const result = await tool.run({ mcp_activity: activity([late("2026-02-28T22:30:00Z", "2026-03-01T08:00:00Z")], { from: "2026-03-01", read_from: "2026-02-14", through: "2026-03-19" }), reporting_method: "efs_micro_abridged_cost",
       cost_basis: { ...sign, reconciliation_id: "MAR-OPEN", method: "fifo", as_of: "2026-02-28", lots: booked.exec.payload.cost_basis!.closing_lots } });
     expect((result.payload as Payload).category, JSON.stringify(result.payload)).toBe("lightyear_cost_basis_review");
     expect(String((result.payload as Payload).error)).toContain("2026-02-28 Buy SAP");
@@ -361,7 +365,7 @@ describe("review fixes: windows, month edges and identities", () => {
 
   it("M2: a monthly MCP draft refuses an order filled the month before and settled in it that nothing books", async () => {
     const items = [order("2026-02-10T10:00:00Z", "BUY", 100, 1), late("2026-01-31T22:30:00Z", "2026-02-01T08:00:00Z", 50)];
-    const february = { mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-31" }), reporting_method: "efs_micro_abridged_cost",
+    const february = { mcp_activity: activity(items, { month: "2026-02", read_from: "2026-01-17" }), reporting_method: "efs_micro_abridged_cost",
       monthly_mixed: { ...sign, month: "2026-02" }, cost_basis: { ...sign, method: "fifo", as_of: "2026-01-31", lots: [] } };
     const refused = await trades([], "2026-01-30").run(february);
     expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_cost_basis_review");
@@ -371,7 +375,7 @@ describe("review fixes: windows, month edges and identities", () => {
     const sign1 = { ...sign, reconciliation_id: "JAN-OPEN" };
     const january = await tool.book({ mcp_activity: activity(items, { month: "2026-01" }), reporting_method: "efs_micro_abridged_cost",
       monthly_mixed: { ...sign1, month: "2026-01" }, cost_basis: { ...sign1, method: "fifo", as_of: "2025-12-31", lots: [] } });
-    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    expect(january.exec.payload.month?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
     const ok = await tool.run(february);
     expect((ok.payload as Payload).category, JSON.stringify(ok.payload)).not.toBe("lightyear_booking_frequency_mismatch");
   });
@@ -401,51 +405,51 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
   const late = (fill: string, booked: string, value = 100) => ({ ...order(fill, "BUY", value, 1), bookedTime: booked });
   const csvRow = (date: string, reference: string, value = 100) =>
     [date, reference, "SAP", EUR_ASSET.isin, "Buy", "1", "EUR", String(value), String(value + 1), "0", "1", String(value), "0"];
-  const csvFile = (month: string) => `/tmp/AccountStatement-LY-${ACCOUNT}-${month}-01_${month === "2026-01" ? "2026-01-31" : "2026-02-28"}_en.csv`;
+  const csvFile = (month: string) => `/tmp/AccountStatement-LY-${ACCOUNT}-2025-12-18_${month === "2026-01" ? "2026-01-31" : "2026-02-28"}_en.csv`;
   const monthArgs = (month: string, as_of: string, lots: unknown[] = []) => ({ reporting_method: "efs_micro_abridged_cost",
     monthly_mixed: { ...sign(`${month}-OPEN`), month }, cost_basis: { ...sign(`${month}-OPEN`), method: "fifo", as_of, lots } });
-  const mcpMonth = (items: Array<{ bookedTime: string }>, month: string, as_of: string, lots: unknown[] = [], read_from = month + "-01") =>
+  const mcpMonth = (items: Array<{ bookedTime: string }>, month: string, as_of: string, lots: unknown[] = [], read_from = "2025-12-18") =>
     ({ mcp_activity: activity(items, { month, read_from }), ...monthArgs(month, as_of, lots) });
-  const csvMonth = (month: string, as_of: string, lots: unknown[] = []) => ({ file_path: csvFile(month), ...monthArgs(month, as_of, lots) });
+  const csvMonth = (month: string, as_of: string, lots: unknown[] = []) => ({ statement_exported_on: TODAY, file_path: csvFile(month), ...monthArgs(month, as_of, lots) });
 
   it("MAJOR-1: after an MCP-monthly January the CSV books February", async () => {
     const tool = trades([], "2025-12-31");
     const january = await tool.book(mcpMonth([order("2026-01-31T22:30:00Z", "BUY", 100, 1)], "2026-01", "2025-12-31"));
-    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
-    statementRows = [csvRow("01/02/2026 00:30:00", "OR-CSVBAND"), csvRow("10/02/2026 10:00:00", "OR-CSVMID", 50)];
+    expect(january.exec.payload.month?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    statementRows = [csvRow("31/01/2026 22:30:00", "OR-CSVJAN"), csvRow("01/02/2026 00:30:00", "OR-CSVBAND"), csvRow("10/02/2026 10:00:00", "OR-CSVMID", 50)];
     tool.ledger.get(9001)!.registered = true;
     const month = csvMonth("2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots);
     const february = await tool.book(month);
-    expect(february.exec.payload.mixed_summary?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
+    expect(february.exec.payload.month?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
   });
 
   it("single source: pure CSV monthly books a 1 Feb 00:30 row after a CSV January", async () => {
     const tool = trades([], "2025-12-31");
     statementRows = [csvRow("31/01/2026 10:00:00", "OR-CSVJAN")];
     const january = await tool.book(csvMonth("2026-01", "2025-12-31"));
-    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    expect(january.exec.payload.month?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
     tool.ledger.get(9001)!.registered = true;
-    statementRows = [csvRow("01/02/2026 00:30:00", "OR-CSVBAND")];
+    statementRows = [...statementRows, csvRow("01/02/2026 00:30:00", "OR-CSVBAND")];
     const february = await tool.book(csvMonth("2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots));
-    expect(february.exec.payload.mixed_summary?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
+    expect(february.exec.payload.month?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
   });
 
   it("single source: pure MCP monthly books a month with a late-settled band fill from the month before and a last-day band fill", async () => {
     const tool = trades([], "2025-12-31");
     const lateJan = late("2026-01-31T23:00:00Z", "2026-02-01T08:00:00Z", 50);
     const january = await tool.book(mcpMonth([order("2026-01-10T10:00:00Z", "BUY", 100, 1), lateJan], "2026-01", "2025-12-31"));
-    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    expect(january.exec.payload.month?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
     tool.ledger.get(9001)!.registered = true;
-    const february = await tool.book(mcpMonth([lateJan, order("2026-02-28T22:30:00Z", "BUY", 100, 1)], "2026-02", "2026-01-31",
+    const february = await tool.book(mcpMonth([order("2026-01-10T10:00:00Z", "BUY", 100, 1), lateJan, order("2026-02-28T22:30:00Z", "BUY", 100, 1)], "2026-02", "2026-01-31",
       january.exec.payload.cost_basis!.closing_lots));
-    expect(february.exec.payload.mixed_summary?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
+    expect(february.exec.payload.month?.journal_id, JSON.stringify(february.dry.payload)).toBe(9002);
   });
 
   it("single source: pure MCP per trade books across a month boundary without a hold or a confirmation", async () => {
     const tool = trades([], "2025-12-31");
-    const january = await tool.book({ mcp_activity: activity([order("2026-01-31T22:30:00Z", "BUY", 100, 1)], { from: "2026-01-20", read_from: "2026-01-01", through: "2026-01-31" }) });
+    const january = await tool.book({ mcp_activity: activity([order("2026-01-31T22:30:00Z", "BUY", 100, 1)], { from: "2026-01-20", read_from: "2025-12-18", through: "2026-01-31" }) });
     expect(january.exec.payload.created, JSON.stringify(january.dry.payload)).toBe(1);
-    const february = await tool.book({ mcp_activity: activity([order("2026-02-01T00:30:00Z", "BUY", 100, 1)], { from: "2026-02-01", through: "2026-03-19" }) });
+    const february = await tool.book({ mcp_activity: activity([order("2026-01-31T22:30:00Z", "BUY", 100, 1), order("2026-02-01T00:30:00Z", "BUY", 100, 1)], { from: "2026-02-01", through: "2026-03-19" }) });
     expect(february.exec.payload.created, JSON.stringify(february.dry.payload)).toBe(1);
     expect(february.dry.payload.results.every(row => row.status !== "skipped")).toBe(true);
   });
@@ -454,10 +458,10 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     const tool = trades([], "2025-12-31");
     statementRows = [csvRow("30/01/2026 10:00:00", "OR-CSVJAN")];
     const january = await tool.book(csvMonth("2026-01", "2025-12-31"));
-    expect(january.exec.payload.mixed_summary?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
+    expect(january.exec.payload.month?.journal_id, JSON.stringify(january.dry.payload)).toBe(9001);
     tool.ledger.get(9001)!.registered = true;
     const items = [order("2026-02-10T10:00:00Z", "BUY", 100, 1), late("2026-01-31T22:30:00Z", "2026-02-01T08:00:00Z", 50)];
-    const february = { ...mcpMonth(items, "2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots, "2026-01-31") };
+    const february = { ...mcpMonth(items, "2026-02", "2026-01-31", january.exec.payload.cost_basis!.closing_lots, "2026-01-18") };
     const refused = await tool.run(february);
     expect((refused.payload as Payload).category, JSON.stringify(refused.payload)).toBe("lightyear_cost_basis_review");
     expect(String((refused.payload as Payload).error)).toContain("2026-01-31 Buy SAP 50.00 EUR");
@@ -469,7 +473,7 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
     const feb = mcpMonth([order("2026-02-10T10:00:00Z", "BUY", 100, 1), sweep], "2026-02", "2026-01-31");
     const pages = feb.mcp_activity.pages.map(page => ({ ...page, response: { ...page.response,
       instruments: { ...page.response.instruments, fund: { type: "ETF", currency: "EUR", symbol: "BRICEKSP", isin: "IE00BK5BCD43" } } } }));
-    const mcp_activity = { ...feb.mcp_activity, read_from: "2026-01-01", pages };
+    const mcp_activity = { ...feb.mcp_activity, read_from: "2025-12-18", pages };
     const dry = await trades([], "2025-12-31").run({ ...feb, mcp_activity });
     expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
   });
@@ -477,12 +481,12 @@ describe("round 2: CSV and MCP switches at a month boundary", () => {
   it("MINOR-3: an early fill booked from the CSV (LY:OR-…) counts as booked in a cost_basis window", async () => {
     const tool = trades();
     statementRows = [csvRow("10/03/2026 10:00:00", "OR-CSVX")];
-    const csv = await tool.book({ file_path: `/tmp/AccountStatement-LY-${ACCOUNT}-2026-03-01_2026-03-10_en.csv`, reporting_method: "efs_fair_value",
+    const csv = await tool.book({ statement_exported_on: TODAY, file_path: `/tmp/AccountStatement-LY-${ACCOUNT}-2026-02-15_2026-03-10_en.csv`, reporting_method: "efs_fair_value",
       cost_basis: { ...sign("MAR-OPEN"), method: "fifo", as_of: "2026-02-28", lots: [] } });
     expect(csv.exec.payload.created, JSON.stringify(csv.dry.payload)).toBe(1);
     tool.ledger.get(9001)!.registered = true;
     const second = await tool.book({ mcp_activity: activity([late("2026-03-10T10:00:00Z", "2026-03-12T09:00:00Z"), order("2026-03-15T10:00:00Z", "BUY", 50, 0)],
-      { from: "2026-03-11", read_from: "2026-03-10", through: "2026-03-19" }), reporting_method: "efs_fair_value",
+      { from: "2026-03-11", read_from: "2026-02-25", through: "2026-03-19" }), reporting_method: "efs_fair_value",
     cost_basis: { ...sign("MAR-11"), method: "fifo", as_of: "2026-03-10", lots: csv.exec.payload.cost_basis!.closing_lots } });
     expect(second.exec.payload.created, JSON.stringify(second.dry.payload)).toBe(1);
     expect((tool.created[1] as { effective_date?: string }).effective_date).toBe("2026-03-15");

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, content, events, files, forgetBooks, held, input, journals, keyOf, start, times, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
+import { book, content, files, forgetBooks, held, input, journals, keyOf, start, times, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
 import { twinConversion } from "../__fixtures__/lightyear-twin.js";
+import { withDigest } from "../lightyear/numbers.js";
 import type { Journal } from "../types/api.js";
 
 /** Entries that the owner made by hand, late settlements at a change of source or account id, and drafts that were deleted. */
@@ -65,7 +66,7 @@ describe("findings of round 8", () => {
     const rows = [...rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "eurbuy", usd: 15100, days: 2 }]), ...rowsOf([{ at: "2026-03-12T10:00:00Z", kind: "eurbuy", usd: 17100 }], 3)];
     const first = await book(rows, { source: "mcp", from: "2026-03-01", through: "2026-03-10", withoutLots: true }, BOTH, start("fifo", 0));
     expect(journals(first)).toHaveLength(1);
-    const after = await book(rows, { source: "mcp", from: "2026-03-10", through: "2026-03-31", withoutLots: true, account: "acct-other", more: { rebind_mcp_account_id: true } }, ["trades"], first);
+    const after = await book(rows, { source: "mcp", from: "2026-03-10", through: "2026-03-31", withoutLots: true, account: "acct-other" }, ["trades"], first);
     expect(journals(after), after.log).toHaveLength(2);
   });
   it.each([["deleted", 1], ["still there", 0]] as const)("8: a monthly draft that is %s", async (_, count) => {
@@ -89,7 +90,8 @@ describe("findings of round 8", () => {
       if (valuations === 3 && index === 2) expect(new Set(env.api.journals.get.mock.calls.map(([id]) => id)).size).toBeLessThanOrEqual(500);
       books = { ...books, env };
     }
-    expect(events(books)).toHaveLength(720);
+    expect(journals(books).filter(journal => journal.document_number?.startsWith("LY:IN-"))).toHaveLength(720);
+    expect(held(books).usd).toBe(72000);
   }, 120_000);
 });
 
@@ -107,22 +109,38 @@ describe("what the owner says about an entry made by hand", () => {
     const more = [...rows, ...rowsOf([{ at: "2026-03-13T09:00:00Z", kind: "eurincome", usd: 900 }], 9)];
     expect(asks(await book(more, MARCH, BOTH, again))).toBe(true);
   });
+  it("asks about an entry near a purchase even when that purchase is booked", async () => {
+    const purchase = rows.slice(0, 1);
+    const first = await book(purchase, MARCH, ["trades"], start("fifo", 0));
+    const draft = made(first)[0]!;
+    first.env!.ledger.set(8960, hand("2026-03-11", { 1120: -151, 1550: 151 }));
+    const again = await book(purchase, MARCH, ["trades"], first);
+    expect(asks(again), again.text).toBe(true);
+    expect(again.text).toContain(`"entries":[${draft.id}]`);
+    expect(made(again)).toHaveLength(1);
+    const done = await book(purchase, { ...MARCH, own: new Map([[8960, []]]) }, ["trades"], again);
+    expect(asks(done)).toBe(false);
+    expect(made(done)).toHaveLength(1);
+  });
   it("is saved also when nothing is left to book", async () => {
     const all = await book(rows, { ...MARCH, own: new Map([[8960, rows]]) }, BOTH, start("fifo", 0, [entry])), again = await book(rows, MARCH, BOTH, all);
     expect([made(again), asks(again)]).toEqual([[], false]);
   });
   it.each([
-    ["a reference that is not in the reading", [{ journal_id: 8960, books: ["OR-NONE"] }], /entry 8960 names a reference that this reading does not show/],
+    ["a reference that is not in the reading", [{ journal_id: 8960, books: ["OR-NONE"] }], /entry 8960 names a reference that Lightyear does not show/],
     ["an entry of the tools", [{ journal_id: 9001, books: [] }], /entry 9001 is not an entry made by hand/],
   ])("is refused for %s", async (_, own_entries, message) => {
-    const books = start("fifo", 0, [entry, hand("2026-03-10", { 1550: 151, 1120: -151 }, { id: 9001, document_number: `LY:${keyOf(rows[0]!)}`, title: "Lightyear Buy: 1.000000 SAP" })]);
+    const books = start("fifo", 0, [entry, hand("2026-03-10", { 1550: 151, 1120: -151 }, { id: 9001, document_number: withDigest(`LY:${keyOf(rows[0]!)}`, "2026-03-10", hand("2026-03-10", { 1550: 151, 1120: -151 }).postings!, () => true), title: "Lightyear Buy: 1.000000 SAP" })]);
     for (const [name, more] of [["trades", { reporting_method: "efs_fair_value" }], ["distributions", {}]] as const) {
-      const { payload } = await tool(name, books).run({ ...input(MARCH, rows), ...more, own_entries, dry_run: true });
+      const env = tool(name, books), args = { ...input({ ...MARCH, from: "2026-02-15" }, rows), ...more, dry_run: true };
+      const question_id = (await env.run(args)).payload.needs_decision?.find(question => question.journal_id === 8960)?.question_id;
+      expect(question_id).toBeDefined();
+      const { payload } = await env.run({ ...args, own_entries: own_entries.map(answer => ({ ...answer, question_id })) });
       expect([payload.category, payload.error], name).toEqual(["lightyear_own_entries", expect.stringMatching(message)]);
     }
   });
   it("is not needed for deposits, withdrawals, exchange valuations and entries outside the days", async () => {
-    const other = [hand("2026-03-10", { 1120: 151, 1020: -151 }, { operation_type: "TRANSACTION" }), hand("2026-03-10", { 1120: -151, 1020: 151 }, { id: 8961, document_number: null, operation_type: "TRANSACTION" }), hand("2026-03-31", { 1120: -3, 8500: 3 }, { id: 8962, document_number: "LY-FX:TESTACCT1:USD:2026-03-31" }),
+    const other = [hand("2026-03-10", { 1120: 151, 1020: -151 }, { operation_type: "TRANSACTION" }), hand("2026-03-10", { 1120: -151, 1020: 151 }, { id: 8961, document_number: null, operation_type: "TRANSACTION" }), hand("2026-03-31", { 1120: -3, 8500: 3 }, { id: 8962, document_number: withDigest("LY-FX:TESTACCT1:USD:2026-03-31", "2026-03-31", hand("2026-03-31", { 1120: -3, 8500: 3 }).postings!, () => true) }),
       hand("2026-03-02", { 1550: 151, 1120: -151 }, { id: 8963 }), hand("2026-05-20", { 1550: 151, 1120: -151 }, { id: 8964 }), hand("2026-03-10", { 1550: 151, 1020: -151 }, { id: 8965 }), hand("2026-03-10", { 1550: 151, 1120: -151 }, { id: 8966, is_deleted: true })];
     const books = await book(rows, MARCH, BOTH, start("fifo", 0, other));
     expect([asks(books), made(books).length], books.text).toEqual([false, 3]);
@@ -149,12 +167,13 @@ describe("a deleted monthly draft", () => {
     const again = await book(rows, march, ["trades"], { ...next, lots: lots[0]! }), after = await book(rows, april, ["trades"], again);
     expect(live(after), after.text).toHaveLength(2);
   });
-  it("stays while a later month that was calculated from it stands, and both can be made again", async () => {
+  it("is open while the next month stands, and both can be made again", async () => {
     const { books, lots } = await booked(march, april), [first, second] = live(books).map(journal => journal.id!);
     remove(books, first!);
     const held = await book(rows, march, ["trades"], { ...books, lots: lots[0]! });
-    expect(live(held)).toHaveLength(1);
-    expect(held.text).toContain(`later entries were calculated from it: journal ${second}`);
+    expect(live(held)).toHaveLength(2);
+    expect(live(held).map(journal => journal.id)).toContain(second);
+    expect(live(held).filter(journal => journal.effective_date === "2026-03-31")).toHaveLength(1);
     remove(held, second!);
     const one = await book(rows, march, ["trades"], { ...held, lots: lots[0]! }), two = await book(rows, april, ["trades"], one), three = await book(rows, may, ["trades"], two);
     expect(live(three), three.text).toHaveLength(3);
@@ -165,18 +184,36 @@ describe("a deleted monthly draft", () => {
     books.env!.ledger.set(9500, { ...draft, id: 9500, is_deleted: false, postings: draft.postings!.map(posting => ({ ...posting, amount: posting.amount! + more })) });
     const next = await book(rows, april, ["trades"], { ...books, lots: lots[1]! });
     expect(live(next), next.text).toHaveLength(1 + count);
-    if (more) expect(next.text).toContain("journal 9500 carries its number but is not the same entry");
+    if (more) expect(next.text).toMatch(/"journal_id":9500.*changed or copied/);
   });
 });
 
 describe("USD income in an entry made by hand", () => {
+  it.each(["csv", "mcp"] as const)("reopens an answer when another identical income appears and uses both after the answer (%s)", async source => {
+    const income = { at: "2026-03-12T10:00:00Z", kind: "income", interest: true, usd: 10000 } as const;
+    const rows = rowsOf([income, income, { at: "2026-03-20T11:00:00Z", kind: "buy", usd: 5000 }]);
+    const part = { ...MARCH, source }, own = new Map([[8960, rows.slice(0, 1)]]);
+    const first = await book(rows.slice(0, 1), { ...part, own }, BOTH, start("fifo", 0, [hand("2026-03-12", { 1120: 160, 8400: -160 })]));
+    expect(held(first)).toEqual({ usd: 10000, eur: 16000 });
+    const again = await book(rows, part, BOTH, first);
+    expect(again.text).toContain("lightyear_own_entry");
+    expect(again.text).toContain("2 movements");
+    expect(made(again)).toHaveLength(0);
+    const answered = await book(rows, { ...part, own }, BOTH, again);
+    expect(made(answered), answered.text).toHaveLength(1);
+    expect(made(answered)[0]!.postings).toContainEqual(expect.objectContaining({ accounts_id: 1120, type: "C", amount: 40 }));
+    expect(held(answered)).toEqual({ usd: 15000, eur: 12000 });
+  });
+
   const rows = rowsOf([{ at: "2026-03-12T10:00:00Z", kind: "income", usd: 3000 }, { at: "2026-03-12T11:00:00Z", kind: "eurincome", usd: 2400 }, { at: "2026-03-20T11:00:00Z", kind: "buy", usd: 2000 }]);
   const entry = (amount: number): Journal => ({ id: 8960, document_number: `LY:${rows[0]!.ref}`, title: "Tulud", effective_date: "2026-03-12", registered: true, is_deleted: false,
     postings: [{ accounts_id: 1120, type: "D", amount }, { accounts_id: 8400, type: "C", amount }] });
   it("enters the USD pool at the value of the tools, also when the entry books EUR income beside it", async () => {
     for (const [amount, booked] of [[48, rows.slice(0, 2)], [24, rows.slice(0, 1)]] as const) {
       const books = await book(rows, { ...MARCH, own: new Map([[8960, booked]]) }, BOTH, start("fifo", 100000, [entry(amount)]));
-      expect(events(books), books.log).toMatchObject([{ ref: keyOf(rows[0]!), usd_cents: 3000, eur_cents: 2400, journal_id: null, covered_by: [8960] }, { kind: "buy_relief" }]);
+      expect(times(books, rows[0]!), books.log).toBe(1);
+      expect(times(books, rows[2]!)).toBe(1);
+      expect(held(books)).toEqual({ usd: 101000, eur: 92400 - Math.round(92400 * 2000 / 103000) });
     }
   });
 });
@@ -186,7 +223,7 @@ describe("smaller findings of round 8", () => {
     const days = Array.from({ length: 25 }, (_, index) => `2026-03-${String(index + 1).padStart(2, "0")}`), rows = rowsOf(days.map(day => ({ at: `${day}T09:00:00Z`, kind: "eurbuy" as const, usd: 10000 })));
     const journals = days.map((day, index): Journal => ({ id: 700 + index, title: "Ost", effective_date: day, registered: true, is_deleted: false, cl_currencies_id: "EUR",
       postings: [{ accounts_id: 1550, type: "D", amount: 1 }, { accounts_id: 1120, type: "C", amount: 1 }] })).reverse();
-    const { payload } = await tool("trades", { ...start("fifo", 0), journals }).run({ ...input(MARCH, rows), reporting_method: "efs_fair_value", dry_run: true });
+    const { payload } = await tool("trades", { ...start("fifo", 0), journals }).run({ ...input({ ...MARCH, from: "2026-02-15" }, rows), reporting_method: "efs_fair_value", dry_run: true });
     const asked = payload.needs_decision as unknown as Array<{ journal_id: number; ask: string }>;
     expect(asked.map(question => question.journal_id)).toEqual(Array.from({ length: 20 }, (_, index) => 700 + index));
     expect(asked[0]!.ask).toContain("5 more wait for an answer");
@@ -196,7 +233,7 @@ describe("smaller findings of round 8", () => {
     const at = "2026-03-10T09:00:00Z", plain = movement({ id: 1, at, kind: "in", usd: 572675 }), twin = twinConversion(at, "EUR", 5000, 5726.75, 0, at, 1.14535);
     const row: Row = { ...plain, eur: -500000, twin: { ...twin, rows: twin.rows.map(cells => cells.map((cell, index) => index === 1 ? plain.ref : cell)) } };
     const books = await book([row], MARCH, BOTH, start("fifo", 0));
-    expect(events(books)).toMatchObject([{ kind: "conversion_in", usd_cents: 572675, eur_cents: 500000 }]);
+    expect(held(books)).toEqual({ usd: 572675, eur: 500000 });
     for (const source of ["csv", "mcp"] as const) {
       const { payload } = await tool("revaluation", books).run({ ...input({ ...MARCH, source }, [row]), mode: "revalue", as_of: "2026-03-31", expected_usd_holding: 5726.75, dry_run: true });
       expect(payload.plan_handle, JSON.stringify(payload)).toBeDefined();
@@ -210,7 +247,7 @@ describe("smaller findings of round 8", () => {
   });
   it("a trade that skip_tickers leaves out is named", async () => {
     const [row] = rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "eurbuy", usd: 10000 }]);
-    const { payload } = await tool("trades", start("fifo", 0)).run({ ...input(MARCH, [row!]), reporting_method: "efs_fair_value", skip_tickers: "SAP", dry_run: true });
+    const { payload } = await tool("trades", start("fifo", 0)).run({ ...input({ ...MARCH, from: "2026-02-15" }, [row!]), reporting_method: "efs_fair_value", skip_tickers: "SAP", dry_run: true });
     expect(JSON.stringify(payload)).toContain(keyOf(row!));
   });
   it("a late cash fund movement needs no entry, so it is not named", async () => {

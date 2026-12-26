@@ -8,8 +8,9 @@ describe("Lightyear CSV row identity and dates", () => {
   it("preserves duplicate rows, quoted newlines and grouped amounts", () => {
     const row = '01/02/2026 10:11:12,"OR-1\ncont",TEST,,Sell,1,EUR,1234,"1,234.00",1,0,1234,0';
     const parsed = parseAccountStatement([statement, row, row].join("\r\n"));
-    expect(parsed.map(({ row_index, reference, gross_amount }) => [row_index, reference, gross_amount]))
+    expect(parsed.map(({ row_index, broker_reference, gross_amount }) => [row_index, broker_reference, gross_amount]))
       .toEqual([[0, "OR-1\ncont", 1234], [1, "OR-1\ncont", 1234]]);
+    expect(parsed.map(row => row.reference)).toEqual(Array(2).fill("OR-20260201T101112-SELL-EUR-TEST-1"));
     expect(() => parseAccountStatement(statement + "\n" + row.replace("1,234.00", "12,34"))).toThrow(/numeric/);
   });
 

@@ -1,3 +1,4 @@
+import { resolveFrozenFxOutcomes } from "../fx/ecb-rates.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { ApiContext } from "./crud-tools.js";
@@ -31,7 +32,7 @@ import { resolveFinancialYearContaining } from "./annual-report.js";
 import { registerLightyearDistributions } from "./lightyear-distributions.js";
 import { registerLightyearFxRevaluation } from "./lightyear-fx-revaluation.js";
 import { renderPortfolioTicker, sandboxResultRow } from "./lightyear-payloads.js";
-import { fileInputSource, LIGHTYEAR_ACCOUNT_RE, onceByName, planErrorResult, readActivity, readCsvSnapshot, readSource, runOf, type LightyearToolDeps } from "./lightyear-support.js";
+import { fileInputSource, LIGHTYEAR_ACCOUNT_RE, onceByName, outstanding, planErrorResult, readActivity, readCsvSnapshot, readSource, runOf, type LightyearToolDeps } from "./lightyear-support.js";
 import { bookingFrequencyView, registerLightyearTrades } from "./lightyear-trades.js";
 
 export type { LightyearToolDeps } from "./lightyear-support.js";
@@ -190,7 +191,9 @@ export function registerLightyearTools(
       if (mcp_activity !== undefined && (!activity || [file_path,file_ref,date_from,date_to].some(x => x !== undefined))) {
         return toolError({ error: failure ? `${failure.reason} ${activityHelp}` : activityHelp, ...(failure ? { code: failure.code } : {}), hint: "Omit all files and date filters with mcp_activity." });
       }
-      let rows = activity?.rows ?? parseAccountStatement((await readCsvSnapshot(fileInputSource(file_path, file_ref), FILE_REFERENCE_OPERATIONS.lightyearStatement, runtimeSafetyContext)).text());
+      const source = await readSource({ runtimeSafetyContext, file: fileInputSource(file_path, file_ref), file_path, activity, input: activityInput, lightyear_account });
+      if ("error" in source) return source.error;
+      let rows = activity?.rows ?? source.rows;
 
       // Apply date filters
       if (date_from || date_to) {
@@ -201,11 +204,18 @@ export function registerLightyearTools(
           return true;
         });
       }
-      const fxOutcomes = await usdRates(rows, deps.ecb);
+      const starts = source.account ? factsOf("start").filter(fact => fact.lightyear_account === source.account) : [];
+      const target = starts.length === 1 ? starts[0] : undefined;
+      const comparison = target && await runOf({ api, source, scope: target, answers: {}, ecb: deps.ecb }).catch(() => undefined);
+      const run = comparison && !("error" in comparison) ? comparison : undefined;
+      const fxOutcomes = { ...await usdRates(rows, deps.ecb), ...run?.rates };
       const extractedTrades = withEcbValues(extractTrades(rows), fxOutcomes);
       const trades = extractedTrades.trades;
       const fxWarnings = extractedTrades.warnings.map(warning => warning.text);
-      const distributionExtraction = extractDistributions(rows, tradeReservedConversionRefs(rows, extractedTrades), { fxOutcomes });
+      const reserved = tradeReservedConversionRefs(rows, extractedTrades);
+      const { ecbKeys } = extractDistributions(rows, reserved);
+      const missing = [...ecbKeys].filter(key => !(key in fxOutcomes));
+      const distributionExtraction = extractDistributions(rows, reserved, { fxOutcomes: { ...fxOutcomes, ...await resolveFrozenFxOutcomes(missing, deps.ecb) } });
       const distributions = distributionExtraction.distributions;
       const bookableTrades = trades.filter(t => !t.cash_equivalent);
       const cashEquivalentTrades = trades.filter(t => t.cash_equivalent);
@@ -358,16 +368,15 @@ export function registerLightyearTools(
 
       let bookable: Record<string, unknown> | undefined;
       // Movements before the period are not among its rows, so they are easy to miss.
-      const target = activity && lightyear_account ? factsOf("start").find(fact => fact.lightyear_account === lightyear_account.toUpperCase()) : undefined;
-      if (activity && activityInput && target) {
-        const { from } = activity.period;
-        const missing = await (async () => {
-          const source = await readSource({ runtimeSafetyContext, activity, input: activityInput, file: {}, lightyear_account: target.lightyear_account });
-          const run = "error" in source ? source : await runOf({ api, source, scope: target, answers: {}, ...(deps.ecb ? { ecb: deps.ecb } : {}) });
-          return "error" in run ? undefined : onceByName(run.rows).filter(row => { const movement = run.coverage.movements.get(row.reference); return movement !== undefined && movement.date < from && ["open", "disputed"].includes(run.coverage.of(row.reference).state); });
-        })().catch(() => undefined);
-        if (missing === undefined) warnings.push(`The books could not be compared with what is dated before ${from}. The booking tools do it again.`);
-        else if (missing.length) warnings.push(`${missing.length} movement(s) dated before ${from} are not booked: ${missing.slice(0, 20).map(rowName).join("; ")}. Book them with a period that includes them.`);
+      if (target) {
+        const from = date_from ?? activity?.period.from ?? source.period.from;
+        if (!run) warnings.push(`The books could not be compared with what is dated before ${from}. The booking tools do it again.`);
+        else {
+          const earlier = new Set(outstanding(run).filter(row => row.date < from).map(row => row.reference));
+          const missing = onceByName(run.rows).filter(row => earlier.has(row.reference));
+          if (missing.length) warnings.push(`${missing.length} movement(s) dated before ${from} are not booked: ${missing.slice(0, 20).map(rowName).join("; ")}. Book them with a period that includes them.`);
+          warnings.push(...run.coverage.notes);
+        }
       }
       if (activity) {
         let history: LightyearBookingFrequencyEntry[] = [];

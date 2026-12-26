@@ -152,6 +152,9 @@ export const EVIDENCE_POLICIES = {
   },
 
   // --- Lightyear ---
+  lightyear_overlap: { value: 14, unit: "calendar_days", question: "How many days must the next reading include again to catch late settlement?" },
+  lightyear_entry_before: { value: 62, unit: "calendar_days", question: "How many days before a hand journal can a candidate movement fall?" },
+  lightyear_entry_after: { value: 7, unit: "calendar_days", question: "How many days after a hand journal can a candidate movement fall?" },
   lightyear_settlement: {
     value: 7, unit: "calendar_days",
     question: "How many days after a Lightyear movement can it still settle, so that a reading may not show it yet?",
@@ -189,3 +192,6 @@ export const READING_MARKER_GROSS_TOLERANCE = EVIDENCE_POLICIES.reading_indeterm
 export const RECEIPT_SAME_GROSS_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_same_gross.value;
 export const RECEIPT_ATTACHMENT_PRIORITY_WINDOW_DAYS = EVIDENCE_POLICIES.receipt_attachment_priority.value;
 export const LIGHTYEAR_SETTLEMENT_WINDOW_DAYS = EVIDENCE_POLICIES.lightyear_settlement.value;
+export const LIGHTYEAR_OVERLAP_DAYS = EVIDENCE_POLICIES.lightyear_overlap.value;
+export const LIGHTYEAR_ENTRY_BEFORE_DAYS = EVIDENCE_POLICIES.lightyear_entry_before.value;
+export const LIGHTYEAR_ENTRY_AFTER_DAYS = EVIDENCE_POLICIES.lightyear_entry_after.value;

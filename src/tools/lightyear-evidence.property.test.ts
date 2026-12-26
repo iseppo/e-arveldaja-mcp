@@ -1,8 +1,9 @@
+import { baseNumber } from "../lightyear/numbers.js";
 import { afterEach, beforeEach, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import {
-  book, conserved, dayAfter, dayBefore, deposit, events, files, forgetBooks, held, input, journals, MARCH_FIRST, MARCH_LAST, keyOf, named, open, openings, OTHER_ID, rateOf, records, revalue, same, start, times, TODAY, tool, usdOn,
+  book, conserved, dayAfter, dayBefore, deposit, files, forgetBooks, held, input, journals, MARCH_FIRST, MARCH_LAST, keyOf, named, open, openings, OTHER_ID, rateOf, valuations, revalue, same, start, times, TODAY, tool, usdOn,
   type Books, type Method, type Part, type Source,
   sharedKeys,
 } from "../__fixtures__/lightyear-books.js";
@@ -53,12 +54,11 @@ it(`an entry made by hand holds its rows until the owner has answered, over ${se
   const result = covered.every(row => row.kind === "income" || row.kind === "eurincome") ? 8400 : 1550;
   const hand = { id: 8960, document_number: [null, "KD-7", covered[0]!.ref, `LY:${keyOf(covered[0]!)}`][kind], title: "Käsitsi", operation_type: "ENTRY", effective_date: date, registered: true, is_deleted: false,
     postings: [{ accounts_id: 1120, type: broker < 0 ? "C" : "D", amount: Math.abs(broker) / 100 }, { accounts_id: result, type: broker < 0 ? "D" : "C", amount: Math.abs(broker) / 100 }] } as unknown as Journal;
-  const isAgain = (books: Books, row: Row) => journals(books).some(journal => journal.document_number === `LY:${keyOf(row)}`) || events(books).some(event => event.ref === keyOf(row) && !event.covered_by);
-  const after = await book(rows, part, BOTH, begin([hand])), others = rows.filter(row => !covered.includes(row)), found = lost(after, isKeyed ? others : rows);
-  found.push(...conserved(after, isKeyed ? others : rows, before, undefined, { lots: false }));
+  const isAgain = (books: Books, row: Row) => journals(books).some(journal => baseNumber(journal.document_number!) === `LY:${keyOf(row)}`) || books.settled!.free.has(keyOf(row));
+  const after = await book(rows, part, BOTH, begin([hand])), others = rows.filter(row => !covered.includes(row)), found = lost(after, rows);
+  found.push(...conserved(after, rows, before, undefined, { lots: false }));
   for (const row of covered) if (isAgain(after, row)) found.push(`${source}: ${row.kind} booked again beside an entry for ${covered.length} row(s)`);
-  // The key names the one movement, so there is nothing to ask.
-  if (isKeyed) return { rows, found };
+  // A key without the posting digest still needs the owner’s answer.
   if (!after.text.includes("8960")) found.push("the entry is not named");
   // The answer: these rows, or none of them. It is not asked again.
   const yes = await book(rows, { ...part, own: new Map([[8960, covered]]) }, BOTH, after), again = await book(rows, part, BOTH, yes);
@@ -125,7 +125,11 @@ it(`a change of source names what the file could not show, over ${seeds.length} 
   const missingIn = (books: Books) => rows.filter(row => times(control, row) > 0 && times(books, row) === 0), late = missingIn(done).filter(row => day(row) <= eve);
   if (!missingIn(done).length) {
     // The file could not show a held row, so more is booked than with it in sight. `conserved` has checked that.
-    if (rows.every(row => times(control, row) === times(done, row)) && JSON.stringify(held(done)) !== JSON.stringify(held(control))) found.push("another USD value than without the change");
+    // E3 keeps approved EUR on earlier outflows. Recalculate both the old relief and the new balance independently.
+    if (rows.every(row => times(control, row) === times(done, row))) {
+      found.push(...conserved(done, rows, before, undefined, { lots: false, seen: row => times(one, row) > 0 }));
+      if (held(done).usd !== held(control).usd) found.push("another USD quantity than without the change");
+    }
     return { rows, found };
   }
   // What left the pool since then has its average cost already. The answer says to book the earlier movements by hand, and then all goes on.
@@ -155,7 +159,7 @@ it(`a deleted draft is booked again or named, over ${seeds.length} random histor
     if (!gone) return undefined;
     base.env!.ledger.set(gone.id!, { ...gone, is_deleted: true });
     const after = await book(rows, { source, from: MARCH_FIRST, through: MARCH_LAST, withoutLots: true }, BOTH, { ...base, text: "" });
-    const row = rows.find(candidate => gone.document_number === `LY:${keyOf(candidate)}`)!;
+    const row = rows.find(candidate => baseNumber(gone.document_number!) === `LY:${keyOf(candidate)}`)!;
     const live = journals(after).some(journal => !journal.is_deleted && journal.document_number === gone.document_number);
     if (!live && !named(after, row) && !after.text.includes(String(gone.id))) found.push(`${source}: the deleted ${row.kind} is neither booked nor named`);
   }
@@ -223,7 +227,7 @@ it("a long history can still be valued and goes on", () => over(async seed => {
     if (index < 2 && seed % 120 === 1) continue;
     const { usd } = usdAfter(rows.filter(row => day(row) <= part.through), OPENING);
     books = await revalue(rows, part, books, usd);
-    if (!records(books).some(record => record.record === "checkpoint" && record.kind === "revaluation" && record.as_of === part.through)) found.push(`no valuation of ${month}`);
+    if (!valuations(books).some(record => record.day === part.through)) found.push(`no valuation of ${month}`);
   }
   if (journals(books).length < 700) found.push(`only ${journals(books).length} entries`);
   if (rows.some(row => times(books, row) !== 1)) found.push("not everything is booked once");

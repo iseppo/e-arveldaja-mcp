@@ -17,7 +17,7 @@ import { registerLightyearTools } from "../tools/lightyear-investments.js";
  * readFileCapped.
  */
 export const POOL_CONNECTION = "lightyear-pool-harness-connection";
-export const POOL_STATEMENT_PATH = "/tmp/AccountStatement-LY-TESTACCT1-2026-01-01_2026-10-30_en.csv";
+export const POOL_STATEMENT_PATH = "/tmp/AccountStatement-LY-TESTACCT1-2025-12-18_2026-10-30_en.csv";
 export const POOL_KEY = { connection_fingerprint: POOL_CONNECTION, lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null as number | null, currency: "USD" };
 const ECB_HEADER = "KEY,FREQ,CURRENCY,CURRENCY_DENOM,EXR_TYPE,EXR_SUFFIX,TIME_PERIOD,OBS_VALUE,OBS_STATUS";
 
@@ -122,7 +122,7 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
   };
   const fetch = options.fetch ?? rateFetch();
   const ecbCache: NonNullable<EcbRateDeps["cache"]> = new Map();
-  if (!options.store) {
+  if (!options.store && toolName !== "lightyear_portfolio_summary") {
     for (const saved of [accountFacts, movementStore]) { saved.reset(); if (saved.read()?.length) saved.replace([]); }
     // The owner saw the entries up to the start that were there.
     const seen = (start: StartFact) => Math.max(0, ...(options.journals ?? []).filter(journal => journal.effective_date <= start.as_of).map(journal => journal.id!));

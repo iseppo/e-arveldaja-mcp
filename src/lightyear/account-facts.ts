@@ -25,7 +25,7 @@ export interface StartFact extends AccountScope {
 /** The owner's confirmed positions at the end of a day, from the start on. */
 export interface LotsFact extends AccountScope { kind: "lots"; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[] }
 /** Up to this day everything has been read, and nothing can appear any more. */
-export interface ReadingFact extends AccountScope { kind: "reading"; covered_through: string }
+export interface ReadingFact extends AccountScope { kind: "reading"; covered_through: string; movement_count?: number }
 /** A valuation of the USD that the owner approved, with a journal or without. */
 export interface ValuationFact extends AccountScope { kind: "valuation"; day: string; has_journal: boolean }
 /** The ECB rate (USD for 1 EUR) that these tools used for a day. */
@@ -35,35 +35,38 @@ export interface SaleCostFact extends AccountScope { kind: "sale_cost"; key: str
 /** A journal that was sent and of which nobody knows yet whether e-arveldaja has it. */
 export interface UnfinishedFact extends AccountScope { kind: "unfinished"; number: string; date: string; at: string }
 /** What the owner said that an entry made by hand books. `digest`: the entry as the owner saw it. `shown`: the movements shown with it. */
-export interface AnswerFact extends AccountScope { kind: "answer"; journal_id: number; date: string; digest: string; books: string[]; shown: string[] }
+export interface AnswerFact extends AccountScope { kind: "answer"; journal_id: number; date: string; digest: string; books: string[]; shown: string[]; versions?: string[] }
 export type AccountFact = StartFact | LotsFact | ReadingFact | ValuationFact | RateFact | SaleCostFact | UnfinishedFact | AnswerFact;
 
 const cents = (value: unknown) => Number.isSafeInteger(value), keys = (value: unknown) => Array.isArray(value) && value.every(key => typeof key === "string"), method = (value: unknown) => value === "fifo" || value === "weighted_average";
-const rate = (row: { rate: unknown; rate_date: unknown }) => typeof row.rate === "string" && /^\d+(\.\d+)?$/.test(row.rate) && isStrictDate(row.rate_date as string);
+const rate = (row: { rate: unknown; rate_date: unknown }) => typeof row.rate === "string" && /^\d+(\.\d+)?$/.test(row.rate) && Number(row.rate) > 0 && Number.isFinite(Number(row.rate)) && isStrictDate(row.rate_date as string);
 export function isAccountFact(row: AccountFact): boolean {
-  if (typeof row.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(row.lightyear_account) || !cents(row.broker_account) || (row.broker_dimension_id !== null && !cents(row.broker_dimension_id))) return false;
+  if (!row || typeof row.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(row.lightyear_account) || !cents(row.broker_account) || (row.broker_dimension_id !== null && !cents(row.broker_dimension_id))) return false;
   switch (row.kind) {
-    case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) && ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before);
-    case "lots": return isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) && row.lots.every(lot => typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && /^\d+(\.\d+)?$/.test(lot.quantity) && cents(lot.carrying_cents));
-    case "reading": return isStrictDate(row.covered_through);
+    case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) && row.eur_cents >= 0 && (row.usd_cents !== 0 || !row.eur_cents) && ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before);
+    case "lots": return isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) &&
+      row.lots.every(lot => lot && typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && lot.acquired_on <= row.as_of &&
+        typeof lot.quantity === "string" && /^\d{1,15}(\.\d{1,9})?$/.test(lot.quantity) && Number(lot.quantity) > 0 && cents(lot.carrying_cents) && lot.carrying_cents >= 0);
+    case "reading": return isStrictDate(row.covered_through) && (row.movement_count === undefined || (cents(row.movement_count) && row.movement_count >= 0));
     case "valuation": return isStrictDate(row.day) && typeof row.has_journal === "boolean";
     case "rate": return isStrictDate(row.day) && rate(row);
-    case "sale_cost": return typeof row.key === "string" && isStrictDate(row.day) && method(row.method) && cents(row.cost_cents);
+    case "sale_cost": return typeof row.key === "string" && isStrictDate(row.day) && method(row.method) && cents(row.cost_cents) && row.cost_cents >= 0;
     case "unfinished": return typeof row.number === "string" && isStrictDate(row.date) && typeof row.at === "string";
-    case "answer": return cents(row.journal_id) && isStrictDate(row.date) && /^[a-f0-9]{64}$/.test(row.digest) && keys(row.books) && keys(row.shown);
+    case "answer": return cents(row.journal_id) && isStrictDate(row.date) && /^[a-f0-9]{64}$/.test(row.digest) && keys(row.books) && keys(row.shown) && (row.versions === undefined || keys(row.versions));
     default: return false;
   }
 }
 const nameOf = (row: AccountFact) => row.kind === "valuation" || row.kind === "rate" ? row.day : row.kind === "sale_cost" ? row.key : row.kind === "unfinished" ? row.number : row.kind === "answer" ? String(row.journal_id) : "";
 export const factKey = (row: AccountFact) => [row.lightyear_account, row.broker_account, row.broker_dimension_id, row.kind, nameOf(row)].join("|");
+export function validateAccountFacts(rows: readonly AccountFact[]): AccountFact[] {
+  if (!rows.every(isAccountFact) || new Set(rows.map(factKey)).size !== rows.length) throw new Error("Invalid Lightyear account facts.");
+  return [...rows];
+}
 export const accountFacts = createConnectionScopedBundleStore<AccountFact>({
   besideRulesFile: true,
   fileName: "lightyear-account.json", label: "Lightyear start, answers and valuations",
   keyOf: factKey, maxEntries: Number.MAX_SAFE_INTEGER,
-  normalizeOwn: rows => {
-    if (!rows.every(isAccountFact) || new Set(rows.map(factKey)).size !== rows.length) throw new Error("Invalid Lightyear account facts.");
-    return [...rows];
-  },
+  normalizeOwn: validateAccountFacts,
 });
 
 export const isOfAccount = (row: AccountScope, scope: AccountScope) => row.lightyear_account === scope.lightyear_account && row.broker_account === scope.broker_account && row.broker_dimension_id === scope.broker_dimension_id;
@@ -90,5 +93,5 @@ export function openWrites(journals: readonly Journal[], isCovered: IsCovered, g
 }
 export const removeFacts = (facts: readonly AccountFact[]) => { if (facts.length) accountFacts.remove(facts.map(factKey)); };
 export const openWritesText = (open: readonly UnfinishedFact[]) => `Nothing is booked, because e-arveldaja gave no clear answer to ${open.length} earlier entr${open.length === 1 ? "y" : "ies"} of these tools: ` +
-  `${open.map(write => `${wrapUntrustedOcr(write.number)} dated ${write.date}, sent ${write.at.slice(0, 16).replace("T", " ")} UTC`).join("; ")}. ` +
+  `${open.map(write => `${write.lightyear_account} ${wrapUntrustedOcr(write.number)} dated ${write.date}, sent ${write.at.slice(0, 16).replace("T", " ")} UTC`).join("; ")}. ` +
   "Repeat this preview in a few minutes: when e-arveldaja shows the entry, the bookings go on by themselves. If the owner has looked and the entry is not there, pass its number in not_booked.";

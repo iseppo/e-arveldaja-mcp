@@ -3,7 +3,7 @@ import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
-import { tradeHistory } from "../lightyear/trade-history.js";
+import { movementStore } from "../lightyear/movement-list.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
@@ -36,7 +36,7 @@ describe("Lightyear explicit purchase fee policy", () => {
     load(trade("10", "OR-EUR", "EUR"), ...conversion("11", 100), trade("11", "OR-PAIR", "USD"),
       trade("12", "OR-HELD", "USD"), ...conversion("13", 80), trade("13", "OR-PART", "USD"));
     const env = tool();
-    const args = { monthly_register: true, reporting_method };
+    const args = { reporting_method };
     const { dry, exec } = await env.book(args);
     expect(dry.payload.created).toBe(6);
     expect(exec.payload.created).toBe(6);
@@ -55,11 +55,10 @@ describe("Lightyear explicit purchase fee policy", () => {
       conversionFee,
       [...usd, posting(8500, 1.09), posting(1120, 81.09, "C")],
     ].map(sorted));
-    expect(tradeHistory.read()?.map(r => [r.reporting_method, r.journal_id])).toEqual([9001, 9003, 9004, 9006].map(id => [reporting_method, id]));
-    expect(env.store.records.flatMap(r => r.record === "event" ? [[r.usd_cents, r.eur_cents, r.kind === "buy_relief" ? r.reporting_method : null]] : [])).toEqual([
-      [10000, 8000, null], [-10000, -8545, reporting_method], [-10000, -8546, reporting_method], [8000, 6400, null], [-10000, -8109, reporting_method],
-    ]);
-    expect((await env.run(args)).payload.duplicates_skipped).toBe(4);
+    for (const id of [9001, 9003, 9004, 9006]) expect(env.ledger.get(id)?.title).toContain(`[${reporting_method}]`);
+    expect(env.ledger.get(9002)?.title).not.toContain(reporting_method);
+    expect(env.ledger.get(9005)?.title).not.toContain(reporting_method);
+    expect((await env.run(args)).payload.duplicates_skipped).toBe(6);
     expect(env.create).toHaveBeenCalledTimes(6);
   });
 
@@ -69,20 +68,21 @@ describe("Lightyear explicit purchase fee policy", () => {
     await env.book({ reporting_method: micro });
     for (const args of [{}, { reporting_method: fair }]) {
       const wrongMethod = await env.run(args);
-      expect(wrongMethod.result.isError).toBe(true);
-      expect(wrongMethod.payload.pending_duplicate_journal_ids).toBeUndefined();
+      expect(wrongMethod.payload).toMatchObject({ created: 0, duplicates_skipped: 1, pending_duplicate_journal_ids: [9001] });
     }
     env.ledger.get(9001)!.document_number = "renamed";
     const retry = await env.run({ reporting_method: micro });
     expect(retry.result.isError || retry.payload.created === 0).toBe(true);
-    load(trade("14", "OR-NEXT", "EUR"));
+    expect(retry.payload).toMatchObject({ created: 0, needs_decision: [{ journal_id: 9001 }] });
+    env.ledger.get(9001)!.document_number = env.created[0]!.document_number!;
+    load(trade("12", "OR-BUY", currency), trade("14", "OR-NEXT", "EUR"));
     for (const args of [{}, { reporting_method: fair }]) expect((await env.run(args)).result.isError).toBe(true);
     expect((await env.run({ reporting_method: micro })).payload.created).toBe(1);
-    load(trade("20", "OR-SALE", "EUR", "Sell"));
+    load(trade("12", "OR-BUY", currency), trade("20", "OR-SALE", "EUR", "Sell"));
     const gains = { capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" };
     expect((await env.run(gains)).result.content[0]!.text).toContain("carrying value");
     const held = await env.run({ ...gains, reporting_method: micro });
-    expect(held.payload.results[0]).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/carrying value/) });
+    expect(held.payload.results.find(row => row.type === "Sell")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/carrying value/) });
     expect(env.create).toHaveBeenCalledOnce();
   });
 
@@ -90,17 +90,17 @@ describe("Lightyear explicit purchase fee policy", () => {
     const env = tool();
     load(trade("12", "OR-MICRO", "EUR"));
     await env.book({ reporting_method: micro });
-    tradeHistory.remove(["OR-MICRO"]);
+    movementStore.replace([]);
     load(trade("14", "OR-NEW", "EUR"));
     // Its entry is not one of this reading, so the owner is asked about it first.
     expect((await env.run()).payload).toMatchObject({ created: 0, needs_decision: [{ journal_id: 9001 }] });
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it("does not silently switch a prior expense to the micro basis", async () => {
+  it.each([fair, undefined])("does not silently switch a prior expense to the micro basis (%s)", async reporting_method => {
     const env = tool();
     load(trade("12", "OR-FAIR", "EUR"));
-    await env.book({ reporting_method: fair });
+    await env.book({ reporting_method });
     load(trade("12", "OR-FAIR", "EUR"), trade("14", "OR-NEW", "USD"));
     expect((await env.run({ reporting_method: micro })).result.isError).toBe(true);
     expect((await env.run()).payload.created).toBe(1);

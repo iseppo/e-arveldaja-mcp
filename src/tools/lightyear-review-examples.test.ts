@@ -104,7 +104,7 @@ it.each(["buy", "conversion"])("another run that books the same movements in bet
     let reads = 0, late = false;
     const list = env.api.journals.listAll;
     env.api.journals.listAll = vi.fn(async (...given: Parameters<typeof list>) => {
-      if (reads++ === moment && !(late = env.created.length > 0)) { for (const [id, journal] of other.ledger) env.ledger.set(id, journal); env.store.upsert(other.store.read()!); }
+      if (reads++ === moment && !(late = env.created.length > 0)) { for (const [id, journal] of other.ledger) env.ledger.set(id, journal); }
       return list(...given);
     }) as typeof list;
     const exec = await env.run({ ...args, dry_run: false, plan_handle: payload.plan_handle });

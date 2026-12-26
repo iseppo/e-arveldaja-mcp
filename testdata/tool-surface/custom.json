@@ -2,8 +2,8 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 86,
-    "toolsListBytes": 118192,
-    "descriptionsBytes": 17132,
+    "toolsListBytes": 118216,
+    "descriptionsBytes": 17156,
     "inputSchemasBytes": 80412,
     "largestTool": {
       "name": "import_wise_transactions",
@@ -4310,7 +4310,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Move this company's local MCP data (saved booking and annual-report rules, plus local state: statement balances, receipt digests, CAMT acknowledgements, limited-VAT settings, Lightyear USD pool) to another machine or a new API key. export = write one .json file (new file only, 0600; no credentials). import = dry run (per file new / identical / differs, row-level rule diffs, state record counts) → owner approval → execute:true + plan_handle. Refused for another company (company_mismatch). Existing state is never overwritten unless named in replace_state_stores; a differing rule file is written only when named in apply_rule_files. Nothing is changed in e-arveldaja.",
+      "description": "Move this company's local MCP data (saved booking and annual-report rules, plus local state: statement balances, receipt digests, CAMT acknowledgements, limited-VAT settings, Lightyear start, movements and cost method) to another machine or a new API key. export = write one .json file (new file only, 0600; no credentials). import = dry run (per file new / identical / differs, row-level rule diffs, state record counts) → owner approval → execute:true + plan_handle. Refused for another company (company_mismatch). Existing state is never overwritten unless named in replace_state_stores; a differing rule file is written only when named in apply_rule_files. Nothing is changed in e-arveldaja.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4359,9 +4359,9 @@
                 "limited-vat.json",
                 "lightyear-usd-pool.json",
                 "lightyear-trade-history.json",
+                "lightyear-movement-list.json",
                 "lightyear-cost-method-periods.json",
-                "lightyear-movements.json",
-                "lightyear-own-entries.json"
+                "lightyear-account.json"
               ],
               "type": "string"
             },

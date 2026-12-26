@@ -5,7 +5,7 @@ import { isStrictDate } from "../strict-date.js";
 import { resolveFrozenFxRange, type EcbRateDeps } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, lotsDigest, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
+import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, lotsDigest, requireKnownMovements, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
 import { withDealtRates } from "./dealt-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
@@ -135,6 +135,7 @@ function compared(cents: Record<CostMethod, number>, to: CostMethod) {
 
 /** The booking engine over a whole history from an empty account. Undefined without securities trades. */
 async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: Options["reporting_method"], ecb: EcbRateDeps | undefined) {
+  requireKnownMovements(rows);
   const trades = extractTrades(rows).trades.filter(t => !skip.has(t.ticker));
   if (!trades.length) return undefined;
   const first = [...trades].sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime))[0]!;

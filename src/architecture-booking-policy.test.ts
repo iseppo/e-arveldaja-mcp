@@ -72,13 +72,14 @@ it.each(["api/purchase-invoices.api.ts", "documents/operations.ts", "documents/r
     expect(calls(file, source(file), "purchase-invoice-policy.ts", "purchaseRegistrationRefusal")).toBe(true);
   },
 );
-it.each(["lightyear/journal-reservations.ts", "lightyear/usd-pool.ts", "lightyear/monthly-inspection.ts", "tools/lightyear-investments.ts"])(
-  "%s checks both Lightyear evidence sources", file => {
-    for (const name of ["listedJournalConflicts", "checkJournalDetail"]) {
-      expect(calls(file, source(file), "lightyear/journal-evidence.ts", name), name).toBe(true);
-    }
-  },
-);
+it.each([
+  ["lightyear/run.ts", "lightyear/coverage.ts", "coverageOf"],
+  ["lightyear/coverage.ts", "lightyear/numbers.ts", "isUnchanged"],
+  ["tools/lightyear-executor.ts", "lightyear/journal-evidence.ts", "checkJournalDetail"],
+  ["tools/lightyear-executor.ts", "lightyear/numbers.ts", "isUnchanged"],
+] as const)("%s checks Lightyear journal evidence through %s", (file, policy, name) => {
+  expect(calls(file, source(file), policy, name)).toBe(true);
+});
 it("detects unreviewed re-exports, dynamic reads, ambient time and missing calls", () => {
   expect(unexpected("policy.ts", 'export * from "./barrel.js"; import("node:fs"); Date.now(); process.env;'))
     .toEqual(["barrel.ts", "dynamic import", "Date", "process"]);

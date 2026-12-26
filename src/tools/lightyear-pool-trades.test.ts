@@ -1,37 +1,30 @@
-import { needEarlyReading } from "../__fixtures__/lightyear-names.js";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { refOf, savedRun, bookedIncome, poolEnd } from "../__fixtures__/lightyear-pool-view.js";
+import { accountFacts, beginWrite, factsOf } from "../lightyear/account-facts.js";
+import { movementStore } from "../lightyear/movement-list.js";
+import { baseNumber } from "../lightyear/numbers.js";
 import { resolveFileInput } from "../file-validation.js";
 import { LockBusyError } from "../file-lock.js";
 import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import {
-  poolDistribution,
   poolJournal,
   poolOpening,
   rateFetch,
   setupPoolTool,
-  sourceDigestOf,
   type CreatedJournal,
 } from "../__fixtures__/lightyear-pool-harness.js";
-import { memoryUsdPoolStore } from "../__fixtures__/usd-pool-store.js";
-import { initAccountingRulesConnection } from "../accounting-rules.js";
 import type { PlanData } from "../plan-store.js";
 import type { Journal } from "../types/api.js";
 import type { EcbFetch } from "../fx/ecb-rates.js";
 import { ecbResponse } from "../__fixtures__/lightyear-pool-harness.js";
-import { createUsdPoolStore, insertPoolEvent, type UsdPoolEvent, type UsdPoolRecord } from "../lightyear/usd-pool.js";
-import { loadPendingDuplicateJournals, type LightyearDistributionsPayload, type LightyearTradesPayload } from "./lightyear-investments.js";
+import { type LightyearDistributionsPayload, type LightyearTradesPayload } from "./lightyear-investments.js";
 import { parseCapitalGains } from "../lightyear/csv.js";
 import { BookingGuard } from "../booking-guard.js";
-import { pendingJournals, journalReservations } from "../lightyear/journal-reservations.js";
 import { HttpError } from "../http-client.js";
 import { CompanySwitchConfirmationRequiredError } from "../connection-safety.js";
 import { assertConstantBoundary, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
-import { tradeHistory } from "../lightyear/trade-history.js";
-import * as poolLocks from "../lightyear/usd-pool.js";
+import * as poolLocks from "../lightyear/history-lock.js";
 
 vi.mock("../bounded-read.js", async () => {
   const actual = await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js");
@@ -57,7 +50,7 @@ const mockedResolveFileInput = vi.mocked(resolveFileInput);
 const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026,FIFO.csv";
 const GAINS_HEADER = "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)";
 /** Synthetic accounts: 1120 broker (plan 1020), 1550 investment (plan 1100). */
-const ACCOUNTS = { investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
+const ACCOUNTS = { statement_exported_on: "2026-11-10", investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
 
 let statementRows: string[][] = [];
 let gainsRows: string[][] = [];
@@ -68,20 +61,10 @@ function load(rows: string[][], gains: string[][] = []): void {
 }
 
 function tradesTool(options: Parameters<typeof setupPoolTool>[2] = {}) {
-  return setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", ACCOUNTS, options);
+  return setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", ACCOUNTS, { pool: [poolOpening(0, 0, "1")], ...options });
 }
 
-function storeView(store: ReturnType<typeof createUsdPoolStore>) {
-  return {
-    ...memoryUsdPoolStore(),
-    get records(): UsdPoolRecord[] { return store.read() ?? []; },
-    read: () => store.read(),
-    upsert: (records: UsdPoolRecord[]) => store.upsert(records),
-    remove: (keys: string[]) => store.remove(keys),
-    reset: () => store.reset(),
-  };
-}
-
+const ref = (broker: string) => refOf(statementRows, broker);
 const withGains = { capital_gains_file: GAINS_PATH };
 
 const buy = (ts: string, ref: string, gross: string, fee = "0"): string[] =>
@@ -101,24 +84,16 @@ const convIn = (ts: string, ref: string, usd: string, eurGross: string, eurFee =
 };
 
 function journal(env: { created: CreatedJournal[] }, ref: string): Array<{ accounts_id: number; type: string; amount: number }> | undefined {
-  return env.created.find(entry => entry.document_number === `LY:${ref}`)?.postings?.map(({ accounts_id, type, amount }) => ({ accounts_id, type, amount }));
+  return env.created.find(entry => baseNumber(entry.document_number!) === `LY:${refOf(statementRows, ref)}`)?.postings?.map(({ accounts_id, type, amount }) => ({ accounts_id, type, amount }));
 }
 
 function resultFor(payload: LightyearTradesPayload, reference: string) {
-  return payload.results.find(row => String(row.reference).includes(reference));
+  return payload.results.find(row => String(row.reference).includes(ref(reference)));
 }
 
 function reviewCode(payload: LightyearTradesPayload, reference: string): string | undefined {
-  const text = (payload.warnings ?? []).find(warning => warning.includes(reference));
+  const text = (payload.warnings ?? []).find(warning => warning.includes(ref(reference)) && warning.includes("FX review"));
   return text ? /FX review \[([a-z_]+)\]/.exec(text)?.[1] : undefined;
-}
-
-function poolEvents(env: { store: { records: unknown[] } }): UsdPoolEvent[] {
-  return env.store.records.filter((record): record is UsdPoolEvent => (record as { record: string }).record === "event");
-}
-
-function poolTotals(env: { store: { records: unknown[] } }, openingUsd = 0, openingEur = 0): { usd: number; eur: number } {
-  return poolEvents(env).reduce((sum, event) => ({ usd: sum.usd + event.usd_cents, eur: sum.eur + event.eur_cents }), { usd: openingUsd, eur: openingEur });
 }
 
 describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", () => {
@@ -128,165 +103,117 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     return tradesTool({ pool: [poolOpening(12000, 10000, "1.2")] });
   }
 
-  it("releases the USD method buy intent for a duplicate found before POST", async () => {
+  it.each(["duplicate", "lookup fails"])("releases the USD method buy before POST when %s", async mode => {
     const env = methodBuy();
+    const dry = await env.run(method);
+    let reads = 0;
     env.api.journals.listAll.mockImplementation(async () => {
-      if (poolEvents(env).length) env.ledger.set(777, { id: 777, document_number: "OR-TESTLATE", effective_date: "2026-03-16", registered: true, postings: [] });
+      if (++reads === 4) {
+        if (mode === "lookup fails") throw new Error("offline");
+        env.ledger.set(777, { ...poolJournal(777, "OR-TESTLATE", 5000), document_number: "LY:" + ref("OR-TESTLATE"), effective_date: "2026-03-16" });
+      }
       return [...env.ledger.values()];
     });
-    const { exec } = await env.book(method);
-    expect(exec.payload.execution_report?.stop_reason?.code).toBe("duplicate_appeared");
+    const exec = await env.run({ ...method, dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(exec.payload.execution_report?.stop_reason?.code).toBe(mode === "duplicate" ? "duplicate_appeared" : "lightyear_journal_lookup_failed");
     expect(env.create).not.toHaveBeenCalled();
-    expect(poolEvents(env)).toEqual([]);
-    expect(tradeHistory.read()).toEqual([]);
-    const retry = await env.run({ ...method, dry_run: true });
-    expect(JSON.stringify(retry.payload)).not.toContain("usd_pool_uncertain_outcome");
+    expect(factsOf("unfinished")).toEqual([]);
+    env.ledger.delete(777);
+    expect((await env.run(method)).payload.created).toBe(1);
   });
 
-  it("releases the USD method buy intent when the locked duplicate lookup fails before POST", async () => {
+  async function interruptedBuy() {
     const env = methodBuy();
-    env.api.journals.listAll.mockImplementation(async () => {
-      if (poolEvents(env).length) throw new Error("offline");
-      return [];
-    });
+    env.api.journals.get.mockRejectedValueOnce(new Error("offline"));
     const { exec } = await env.book(method);
-    expect(env.create).not.toHaveBeenCalled();
-    expect(poolEvents(env)).toEqual([]);
-    expect(exec.payload.execution_report?.mutation_may_have_occurred).toBe(false);
-  });
+    expect(exec.payload.blocked_journal_ids).toEqual([9001]);
+    expect(factsOf("unfinished")).toMatchObject([{ number: env.created[0]!.document_number }]);
+    return env;
+  }
 
-  it.each(["verified", "pool already committed", "commit interrupted", "wrong method", "wrong date", "changed postings", "other ID", "missing"])(
-    "recovers a USD method buy after an ambiguous POST only with matching evidence (%s)", async mode => {
-      const env = methodBuy();
-      env.create.mockImplementationOnce(async payload => {
-        if (mode !== "missing") env.ledger.set(9001, structuredClone({ ...payload, id: 9001, registered: false, is_deleted: false }) as Journal);
-        env.api.journals.listAll.mockRejectedValueOnce(new Error("offline"));
-        throw new Error("ambiguous create");
-      });
-      await env.book(method);
-      expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: null }]);
-      expect(tradeHistory.read()).toMatchObject([{ journal_id: null }]);
-      if (mode === "wrong method") env.ledger.get(9001)!.title = "Lightyear Buy: 1 NVDA [efs_micro_abridged_cost]";
-      if (mode === "wrong date") env.ledger.get(9001)!.effective_date = "2026-03-17";
-      if (mode === "changed postings") env.ledger.get(9001)!.postings![0]!.amount = 999;
-      if (mode === "other ID") env.store.upsert([{ ...poolEvents(env)[0]!, journal_id: 777 }]);
-      if (mode === "pool already committed") {
-        const { trade_title: _legacy, ...event } = poolEvents(env)[0]!;
-        env.store.upsert([{ ...event, state: "committed", journal_id: 9001 }]);
-      }
+  it.each(["verified", "already booked", "commit interrupted", "wrong method", "wrong date", "changed postings", "other ID", "missing"])(
+    "the saved number and the postings decide an unfinished USD purchase (%s)", async mode => {
+      const env = await interruptedBuy();
+      const original = env.ledger.get(9001)!;
+      if (mode === "already booked") await env.book(method);
+      if (mode === "wrong method") original.title = "Lightyear Buy [efs_micro_abridged_cost]";
+      if (mode === "wrong date") original.effective_date = "2026-03-17";
+      if (mode === "changed postings") original.postings![0]!.amount++;
+      if (mode === "missing" || mode === "other ID") env.ledger.delete(9001);
+      if (mode === "other ID") env.ledger.set(9002, { ...original, id: 9002 });
       if (mode === "commit interrupted") {
-        const save = env.store.upsert;
-        env.store.upsert = rows => {
-          if (rows.some(row => row.record === "event" && row.state === "committed")) throw new Error("disk full");
-          save(rows);
-        };
-        const interrupted = await env.book(method);
-        expect((interrupted.exec.payload as { error?: string }).error).toBeDefined();
-        expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
-        expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
-        env.store.upsert = save;
+        const failed = vi.spyOn(accountFacts, "remove").mockImplementationOnce(() => { throw new Error("disk full"); });
+        try { await env.book(method); } catch (error) { expect(String(error)).toContain("disk full"); } finally { failed.mockRestore(); }
+        expect(factsOf("unfinished")).toHaveLength(1);
       }
-      for (let attempt = 0; attempt < 2; attempt++) {
-        // Only an executed run saves what it recovers.
-        const { dry: retry } = await env.book(method);
-        if (mode === "verified" || mode === "pool already committed" || mode === "commit interrupted") {
-          expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
-          expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
-          expect(retry.payload.duplicates_skipped).toBe(1);
-        } else {
-          expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
-          if (mode === "other ID") expect(poolEvents(env)[0]!.journal_id).toBe(777);
-          expect(tradeHistory.read()).toMatchObject([{ journal_id: null }]);
-          expect(retry.payload.next_actions).toBeUndefined();
-        }
+      const { dry, exec } = await env.book(method);
+      if (["missing", "wrong date", "changed postings"].includes(mode)) {
+        expect(dry.payload).toMatchObject({ category: "lightyear_write_unfinished" });
+        expect(dry.payload.plan_handle).toBeUndefined();
+        expect(factsOf("unfinished")).toHaveLength(1);
+      } else {
+        expect(exec.payload.pending_duplicate_journal_ids).toEqual([mode === "other ID" ? 9002 : 9001]);
+        expect(factsOf("unfinished")).toEqual([]);
       }
       expect(env.create).toHaveBeenCalledOnce();
     });
 
-  async function interruptedBuy() {
-    const env = methodBuy();
-    env.create.mockImplementationOnce(async payload => {
-      env.ledger.set(9001, structuredClone({ ...payload, id: 9001, registered: false, is_deleted: false }) as Journal);
-      env.api.journals.listAll.mockRejectedValueOnce(new Error("offline"));
-      throw new Error("ambiguous create");
-    });
-    await env.book(method);
-    return env;
-  }
-
   it.each(["initial", "locked"])("holds a same-day raw and canonical duplicate in the %s snapshot", async snapshot => {
     const env = await interruptedBuy();
     const raw = { ...env.ledger.get(9001)!, id: 9002, document_number: "OR-TESTLATE", title: "untrusted-title" };
-    const canonical = [...env.ledger.values()];
-    env.api.journals.listAll.mockResolvedValueOnce(snapshot === "initial" ? [...canonical, raw] : canonical)
-      .mockResolvedValue(snapshot === "locked" ? [...canonical, raw] : canonical);
-    const retry = await env.run({ ...method, dry_run: true });
-    expect(JSON.stringify(retry.payload)).toMatch(/9001.*9002/);
-    expect(JSON.stringify(retry.payload)).not.toContain("untrusted-title");
-    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
-    expect(tradeHistory.read()).toMatchObject([{ journal_id: null }]);
+    if (snapshot === "initial") env.ledger.set(9002, raw);
+    const dry = await env.run(method);
+    env.ledger.set(9002, raw);
+    if (snapshot === "locked") {
+      const exec = await env.run({ ...method, dry_run: false, plan_handle: dry.payload.plan_handle });
+      expect(exec.result.isError).toBe(true);
+    }
+    const retry = await env.run(method);
+    expect(retry.payload.pending_duplicate_journal_ids).toBeUndefined();
+    expect(retry.payload.needs_decision).toContainEqual(expect.objectContaining({ journal_id: 9002 }));
+    expect(retry.payload.created).toBe(0);
+    expect(env.create).toHaveBeenCalledOnce();
   });
 
   it.each(["valid", "wrong title", "changed statement", "duplicate statement row", "bound valid", "bound wrong title"])(
-    "verifies legacy quantity without cost basis against the original statement (%s)", async mode => {
+    "checks a recovered purchase against the original statement (%s)", async mode => {
       const env = await interruptedBuy();
-      const { trade_title: _title, ...legacy } = poolEvents(env)[0]!;
-      env.store.upsert([legacy]);
-      expect(tradeHistory.read()![0]!.cost_basis).toBeUndefined();
-      const bound = mode.startsWith("bound ");
-      const valid = mode === "valid" || mode === "bound valid";
-      if (bound) tradeHistory.upsert([{ ...tradeHistory.read()![0]!, journal_id: 9001 }]);
-      if (mode.endsWith("wrong title") || mode === "changed statement") {
-        const journal = env.ledger.get(9001)!;
-        journal.title = journal.title!.replace("1.000000 NVDA", "2.000000 NVDA");
-      }
-      if (mode === "changed statement") statementRows[0]![5] = "2";
-      if (mode === "duplicate statement row") statementRows.push([...statementRows[0]!]);
-      const before = structuredClone(env.store.records);
-      const { payload } = await env.run({ ...method, dry_run: true });
-      expect(env.store.records).toEqual(before);
-      await env.run({ ...method, dry_run: false, plan_handle: payload.plan_handle });
-      expect(tradeHistory.read()).toMatchObject([{ journal_id: valid || bound ? 9001 : null }]);
-      expect(poolEvents(env)).toMatchObject([{ state: valid ? "committed" : "intent" }]);
+      if (mode.startsWith("bound")) await env.book(method);
+      if (mode.endsWith("wrong title")) env.ledger.get(9001)!.title = "An edited title";
+      if (mode === "changed statement") load([buy("16/03/2026 14:16:27", "OR-TESTLATE", "65")]);
+      if (mode === "duplicate statement row") load([...statementRows, [statementRows[0]![0]!, "OR-SECOND", ...statementRows[0]!.slice(2)]]);
+      const { dry } = await env.book(method);
+      expect(dry.payload.created).toBe(0);
+      if (mode.includes("statement")) expect(dry.payload.skipped).toBeGreaterThan(0);
+      else expect(dry.payload.pending_duplicate_journal_ids).toEqual([9001]);
+      expect(env.create).toHaveBeenCalledOnce();
     });
 
-  it.each(["ticker", "quantity"])("checks legacy trade %s in its actual title field", async field => {
-    const env = await interruptedBuy();
-    const { trade_title: _title, ...legacy } = poolEvents(env)[0]!;
-    env.store.upsert([legacy]);
-    const row = tradeHistory.read()![0]!;
-    tradeHistory.upsert([field === "ticker" ? { ...row, ticker: "USD" } : { ...row, cost_basis: {
-      quantity: "2", method: "fifo", as_of: "2026-03-15", reconciliation_id: "TEST", carrying_cents: 5000, allocations: [],
-    } }]);
-    await env.run({ ...method, dry_run: true });
-    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
-    expect(tradeHistory.read()).toMatchObject([{ journal_id: null }]);
+  it.each(["ticker", "quantity"])("an altered legacy trade %s in its title proves no coverage", async field => {
+    const env = methodBuy();
+    env.ledger.set(777, { ...poolJournal(777, "OR-TESTLATE", 5000), effective_date: "2026-03-16",
+      title: field === "ticker" ? "Lightyear Buy: 1.000000 AMD NVDA" : "Lightyear Buy: 2.000000 NVDA 1.000000" });
+    const { dry } = await env.book(method);
+    expect(dry.payload).toMatchObject({ created: 0, skipped: 1, needs_decision: [{ journal_id: 777 }] });
+    expect(env.create).not.toHaveBeenCalled();
   });
 
-  it("preserves the original trade ID when a replacement claims its number before pool recovery", async () => {
-    const env = methodBuy();
-    env.api.journals.get.mockRejectedValueOnce(new Error("offline"));
-    await env.book(method);
-    expect(tradeHistory.read()).toMatchObject([{ journal_id: 9001 }]);
+  it("holds the original purchase when a replacement claims its number with different postings", async () => {
+    const env = await interruptedBuy();
     const original = env.ledger.get(9001)!;
-    env.ledger.clear();
-    env.ledger.set(9002, { ...original, id: 9002, title: undefined });
-    const retry = await env.run({ ...method, dry_run: true });
-    expect(JSON.stringify(retry.payload)).toMatch(/9001.*9002/);
-    expect(poolEvents(env)[0]!.journal_id).not.toBe(9002);
-    env.ledger.clear();
-    env.ledger.set(9001, original);
-    await env.book(method);
-    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
+    env.ledger.delete(9001);
+    env.ledger.set(9002, { ...original, id: 9002, postings: poolJournal(9002, "wrong", 4500).postings! });
+    const retry = await env.run(method);
+    expect(retry.payload).toMatchObject({ category: "lightyear_write_unfinished" });
+    expect(env.create).toHaveBeenCalledOnce();
   });
 
   it("checks the approved trade title on final pool readback", async () => {
     const env = methodBuy();
-    let reads = 0;
-    env.api.journals.get.mockImplementation(async id => ++reads === 1 ? env.ledger.get(id)! : { ...env.ledger.get(id)!, title: "changed" });
-    await env.book(method);
-    expect(reads).toBeGreaterThanOrEqual(2);
-    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
+    env.api.journals.get.mockImplementation(async id => ({ ...env.ledger.get(id)!, title: "changed" }));
+    const { exec } = await env.book(method);
+    expect(exec.payload.blocked_journal_ids).toEqual([9001]);
+    expect(factsOf("unfinished")).toHaveLength(1);
   });
 
   const usdSale = (options: Parameters<typeof tradesTool>[0] = {}) => {
@@ -303,31 +230,30 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     let reads = 0;
     env.api.journals.listAll.mockImplementation(async () => {
       // Reprojection, command preparation, then BookingGuard under the key lock.
-      if (++reads === 3) {
-        if (mode === "changed") env.store.upsert([poolDistribution("OR-TESTLATE", "2026-03-16T14:16:27Z", 5100, 4800, 777)]);
-        else env.store.read = () => { throw new Error("corrupt history"); };
+      if (++reads === 4) {
+        if (mode === "changed") beginWrite(OPENING, "LY:" + ref("OR-TESTLATE"), "2026-03-16");
+        else throw new Error("failed journal read");
       }
       return [];
     });
     const { payload } = await env.run({ dry_run: false, plan_handle: dry.payload.plan_handle });
-    expect(reads).toBeGreaterThanOrEqual(3);
+    expect(reads).toBeGreaterThanOrEqual(4);
     expect(env.create).not.toHaveBeenCalled();
     expect(payload.execution_report).toMatchObject({
       mutation_may_have_occurred: false,
-      stop_reason: { code: mode === "changed" ? "usd_pool_history_changed" : "usd_pool_unavailable" },
+      stop_reason: { code: mode === "changed" ? "lightyear_books_changed" : "lightyear_journal_lookup_failed" },
     });
     expect(resultFor(payload, "OR-TESTLATE")).toMatchObject({ status: "failed" });
-    expect(payload.usd_pool_notes?.join(" ")).toMatch(/preview/i);
   });
 
   it("rechecks an ordinary booking after a concurrent import replaces the history", async () => {
     load([["16/03/2026 14:16:27","OR-TESTLATE","AMD","US0079031078","Buy","1","EUR","51","51.00","1","0","51.00","0"]]);
     const env = tradesTool();
     const dry = await env.run({ dry_run: true });
-    const acquire = poolLocks.withUsdHistoryLock;
+    const acquire = poolLocks.withLightyearLock;
     let queued!: () => void;
     const waiting = new Promise<void>(resolve => { queued = resolve; });
-    const spy = vi.spyOn(poolLocks, "withUsdHistoryLock").mockImplementation((identity, run) => {
+    const spy = vi.spyOn(poolLocks, "withLightyearLock").mockImplementation((identity, run) => {
       queued();
       return acquire(identity, run);
     });
@@ -335,10 +261,10 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       const importing = acquire(env.api.journals.connectionFingerprint, async () => {
         await waiting;
         expect(env.create).not.toHaveBeenCalled();
-        env.store.upsert([poolDistribution("OR-TESTLATE", "2026-03-16T14:16:27Z", 5100, 4800, 777)]);
+        accountFacts.upsert([poolOpening(5100, 4800, "1.0625")]);
       });
       const [{ payload }] = await Promise.all([env.run({ dry_run: false, plan_handle: dry.payload.plan_handle }), importing]);
-      expect(payload.execution_report?.stop_reason?.code).toBe("usd_pool_history_changed");
+      expect(payload).toMatchObject({ category: "plan_drift" });
       expect(env.create).not.toHaveBeenCalled();
     } finally { spy.mockRestore(); }
   });
@@ -347,7 +273,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     load([["16/03/2026 14:16:27","OR-TESTLATE","AMD","US0079031078","Buy","1","EUR","51","51.00","1","0","51.00","0"]]);
     const env = tradesTool();
     const dry = await env.run({ dry_run: true });
-    const lock = vi.spyOn(poolLocks, "withUsdHistoryLock").mockRejectedValueOnce(new LockBusyError("test", 0));
+    const lock = vi.spyOn(poolLocks, "withLightyearLock").mockRejectedValueOnce(new LockBusyError("test", 0));
     try {
       const { payload } = await env.run({ dry_run: false, plan_handle: dry.payload.plan_handle });
       expect(payload).toMatchObject({ category: "lock_busy", retry: "never", mutation_occurred: false, error: expect.stringMatching(/fresh preview/) });
@@ -356,124 +282,107 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     } finally { lock.mockRestore(); }
   });
 
-  it("names the account that owns an unresolved reference", async () => {
+  it("names the unresolved entry even when it belongs to another account", async () => {
     const env = usdSale();
-    const other = poolDistribution("OR-TESTQ3S1", "2026-03-16T14:16:27Z", 5100, 4800, 777);
-    env.store.upsert([{ ...other, state: "intent", pool_key: { ...other.pool_key, lightyear_account: "OTHER123" } }]);
-    const { payload } = await env.run({ ...withGains, dry_run: true });
-    expect(reviewCode(payload, other.ref)).toBe("usd_pool_uncertain_outcome");
-    expect(payload.warnings?.join(" ")).toContain("OTHER123");
+    beginWrite({ ...OPENING, lightyear_account: "OTHER123" }, "LY:" + ref("OR-TESTQ3S1"), "2026-03-16");
+    const { payload } = await env.run(withGains);
+    expect(payload).toMatchObject({ category: "lightyear_write_unfinished" });
+    expect(JSON.stringify(payload)).toContain(ref("OR-TESTQ3S1"));
+    expect(JSON.stringify(payload)).toContain("OTHER123");
   });
 
   it.each(["other account", "unavailable history"])("does not offer an earlier draft for confirmation under %s", async mode => {
     const env = usdSale();
     await env.book(withGains);
-    if (mode === "unavailable history") env.store.read = () => null;
-    const { dry, exec } = await env.book(mode === "other account"
-      ? { capital_gains_file: GAINS_PATH.replace("TESTACCT1", "TESTACCT2"), file_path: "/tmp/AccountStatement-LY-TESTACCT2-2026-01-01_2026-10-30_en.csv" } : withGains);
-    for (const { payload } of [dry, exec]) {
-      expect(payload.blocked_journal_ids).toEqual([9001]);
-      expect(payload.next_actions).toBeUndefined();
-    }
+    const spy = vi.spyOn(accountFacts, "read");
+    if (mode === "unavailable history") spy.mockReturnValue(null);
+    const args = mode === "other account" ? { ...withGains, lightyear_account: "OTHER123" } : withGains;
+    try {
+      const { dry } = await env.book(args);
+      expect(dry.payload.pending_duplicate_journal_ids).toBeUndefined();
+      expect(dry.payload.plan_handle).toBeUndefined();
+      expect(env.create).toHaveBeenCalledOnce();
+    } finally { spy.mockRestore(); }
   });
 
   it.each(["other account", "unavailable history"])("holds a renamed sale across routing changes (%s)", async mode => {
     const env = usdSale();
     await env.book(withGains);
-    const original = env.ledger.get(9001)!;
-    original.registered = true;
-    original.document_number = "renamed";
-    let args: Record<string, unknown> = {};
-    if (mode === "other account") {
-      const opening = poolOpening(0, 0, "1.1478", "2026-02-28");
-      opening.pool_key = { ...opening.pool_key, lightyear_account: "TESTACCT2" };
-      env.store.upsert([opening]);
-      args = { capital_gains_file: GAINS_PATH.replace("TESTACCT1", "TESTACCT2"), file_path: "/tmp/AccountStatement-LY-TESTACCT2-2026-01-01_2026-10-30_en.csv" };
-    } else {
-      env.store.read = () => null;
-      load([["16/03/2026 14:16:27","OR-TESTQ3S1","AMD","US0079031078","Buy","1","EUR","51","51.00","1","0","51.00","0"]]);
-    }
-    const { exec } = await env.book(args);
-    expect(env.create).toHaveBeenCalledOnce();
-    expect(exec.payload.next_actions).toBeUndefined();
+    env.ledger.get(9001)!.document_number = "changed";
+    const spy = vi.spyOn(movementStore, "read");
+    if (mode === "unavailable history") spy.mockReturnValue(null);
+    try {
+      const args = mode === "other account" ? { ...withGains, lightyear_account: "OTHER123" } : withGains;
+      const { dry } = await env.book(args);
+      if (mode === "unavailable history") expect(dry.payload.needs_decision).toMatchObject([{ journal_id: 9001 }]);
+      else expect(dry.payload.plan_handle).toBeUndefined();
+      expect(env.create).toHaveBeenCalledOnce();
+    } finally { spy.mockRestore(); }
   });
 
-  it.each(["renamed", "unlisted"])("retains a logged USD sale even when the journal is %s", async mode => {
+  it.each(["renamed", "unlisted"])("rechecks a USD sale when the journal is %s", async mode => {
     const env = usdSale();
     await env.book(withGains);
-    const original = env.ledger.get(9001)!;
-    original.registered = true;
-    if (mode === "renamed") original.document_number = "other";
-    if (mode === "unlisted") env.api.journals.listAll.mockResolvedValue([]);
-    const { dry, exec } = await env.book(withGains);
-    expect(env.create).toHaveBeenCalledOnce();
-    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
-    expect(dry.payload.warnings?.join(" ")).toContain("Journal 9001");
-    expect(exec.payload.next_actions).toBeUndefined();
+    if (mode === "renamed") env.ledger.get(9001)!.document_number = "renamed";
+    else env.ledger.delete(9001);
+    const { dry } = await env.book(withGains);
+    if (mode === "renamed") expect(dry.payload.needs_decision).toMatchObject([{ journal_id: 9001 }]);
+    expect(env.create).toHaveBeenCalledTimes(mode === "renamed" ? 1 : 2);
+    expect((await savedRun(env)).coverage.of(ref("OR-TESTQ3S1")).state).toBe(mode === "renamed" ? "disputed" : "booked");
   });
 
-  it("uses an insert-only precondition under the bundle lock before journal creation", async () => {
-    const store = memoryUsdPoolStore([poolOpening(0, 0, "1.1478", "2026-02-28")]);
-    const upsertIf = vi.fn((_records: UsdPoolRecord[], check: (own: readonly UsdPoolRecord[]) => boolean) => {
-      // Another writer's committed row is visible only to the locked bundle read.
-      const event = _records[0] as UsdPoolEvent;
-      const previous: UsdPoolEvent = { ...event, state: "committed", journal_id: 7001 };
-      store.upsert([previous]);
-      return check(store.records);
-    });
-    const env = usdSale({ store: Object.assign(store, { upsertIf }) });
-    const { exec } = await env.book(withGains);
-    expect(upsertIf).toHaveBeenCalledOnce();
+  it("checks an unfinished write before journal creation under the company lock", async () => {
+    const env = usdSale();
+    const dry = await env.run(withGains);
+    beginWrite(OPENING, "LY:" + ref("OR-TESTQ3S1"), "2026-03-16");
+    const exec = await env.run({ ...withGains, dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(exec.payload).toMatchObject({ category: "lightyear_write_unfinished" });
     expect(env.create).not.toHaveBeenCalled();
-    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 7001 }]);
-    expect(exec.payload.next_actions).toBeUndefined();
   });
 
-  it("a corrected statement cannot bypass pool history by changing a USD sale into a EUR trade", async () => {
+  it("a corrected statement cannot silently replace a USD sale with a EUR trade", async () => {
     const env = usdSale();
     await env.book(withGains);
-    env.ledger.get(9001)!.document_number = "other";
-    load([["16/03/2026 14:16:27", "OR-TESTQ3S1", "AMD", "US0079031078", "Buy", "1", "EUR", "51", "51.00", "1", "0", "51.00", "0"]]);
-    const { dry } = await env.book();
+    load([eurSale("OR-TESTQ3S1", "16/03/2026 14:16:27")], [gain("16/03/2026 14:16:27", "950", "1000")]);
+    const { dry } = await env.book(withGains);
+    expect(dry.payload.created).toBe(0);
     expect(env.create).toHaveBeenCalledOnce();
-    expect(dry.payload.warnings?.join(" ")).toContain("Journal 9001");
   });
 
-  it.each(["USD", "EUR"])("does not replace a logged USD dividend when its journal was renamed (retry in %s)", async ccy => {
-    load([["02/10/2026 10:00:00", "DD-TESTNVDA01", "NVDA", "US67066G1040", "Dividend", "0", "USD", "0", "1.53", "0", "0", "1.30", "0.23"]]);
+  it.each(["USD", "EUR"])("does not replace a USD dividend when its journal was renamed (retry in %s)", async ccy => {
+    const row = ["01/04/2026 10:00:00", "DD-TESTDATE1", "AMD", "US0079031078", "Dividend", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"];
+    load([row]);
     const env = setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions",
-      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610, fx_source: "ecb" });
+      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610 }, { pool: [OPENING], fetch: rateFetch("1.25") });
     await env.book();
-    Object.assign(env.ledger.get(9001)!, { registered: true, document_number: "other", effective_date: "2026-10-12" });
-    statementRows[0]![6] = ccy;
-    const { exec } = await env.book();
+    env.ledger.get(9001)!.document_number = "renamed";
+    row[6] = ccy;
+    load([row]);
+    const { dry } = await env.book();
+    expect(dry.payload.needs_decision).toMatchObject([{ journal_id: 9001 }]);
     expect(env.create).toHaveBeenCalledOnce();
-    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
-    expect(exec.payload.next_actions).toBeUndefined();
-    expect(JSON.stringify(exec.payload)).toContain("Journal 9001");
   });
 
-  it.each(["date", "postings", "unavailable", "replacement", "stale", "conflict"])("blocks an unverifiable logged draft (%s)", async mode => {
+  it.each(["date", "postings", "unavailable", "replacement", "stale", "conflict"])("rechecks a logged draft (%s)", async mode => {
     const env = usdSale();
     await env.book(withGains);
     const original = env.ledger.get(9001)!;
-    if (mode === "date") original.effective_date = "2026-03-19";
-    if (mode === "stale") env.api.journals.listAll.mockResolvedValue([structuredClone(original)]);
-    if (mode === "postings") env.api.journals.listAll.mockResolvedValue([{ ...original, postings: [] }]);
-    if (mode === "conflict") env.api.journals.listAll.mockResolvedValue([{ ...original, effective_date: "2026-03-19" }]);
-    if (mode === "postings" || mode === "stale") original.postings![0]!.amount = 456;
-    if (mode === "unavailable") env.api.journals.get.mockRejectedValue(new Error("unavailable"));
-    if (mode === "replacement") {
-      env.ledger.delete(9001);
-      env.ledger.set(9002, { ...original, id: 9002 });
+    if (mode === "date") original.effective_date = "2026-03-17";
+    if (mode === "postings") original.postings![0]!.amount++;
+    if (mode === "replacement") { env.ledger.delete(9001); env.ledger.set(9002, { ...original, id: 9002 }); }
+    if (mode === "conflict") env.ledger.set(9002, { ...original, id: 9002 });
+    if (mode === "stale" || mode === "unavailable") {
+      env.api.journals.listAll.mockResolvedValue([{ ...original, postings: [] }]);
+      if (mode === "unavailable") env.api.journals.get.mockRejectedValue(new HttpError("offline", "network", "GET", "/journals/9001"));
+      else env.api.journals.get.mockResolvedValue({ ...original, effective_date: "2026-03-18" });
     }
-    const { dry, exec } = await env.book(withGains);
-    for (const payload of [dry.payload, exec.payload]) {
-      expect(payload.pending_duplicate_journal_ids).toBeUndefined();
-      expect(payload.blocked_journal_ids).toEqual([mode === "replacement" ? 9002 : 9001]);
-      expect(payload.note).toContain("9001");
-      expect(payload.next_actions).toBeUndefined();
+    const dry = await env.run(withGains);
+    if (mode === "replacement") expect(dry.payload.pending_duplicate_journal_ids).toEqual([9002]);
+    else {
+      expect(dry.payload.pending_duplicate_journal_ids).toBeUndefined();
+      expect(dry.payload.skipped).toBe(1);
     }
+    expect(dry.payload.next_actions).toBeUndefined();
     expect(env.create).toHaveBeenCalledOnce();
   });
 
@@ -521,14 +430,16 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       { accounts_id: 1120, type: "C", amount: 1720.4 },
     ]);
     expect(journal(env, "CN-TESTQ3C3")).toEqual([{ accounts_id: 8335, type: "D", amount: 1.22 }, { accounts_id: 1120, type: "C", amount: 1.22 }]);
-    expect(poolEvents(env).map(event => [event.ref, event.kind, event.usd_cents, event.eur_cents, event.state])).toEqual([
-      ["OR-TESTQ3S1", "sell_in", 63606, 55416, "committed"],
-      ["CN-TESTQ3C2", "conversion_in", 143890, 125313, "committed"],
-      ["OR-TESTQ3B2", "buy_relief", -197520, -172040, "committed"],
-      ["CN-TESTQ3C3", "conversion_in", 40024, 34862, "committed"],
-      ["OR-TESTQ3B3", "buy_relief", -50000, -43551, "committed"],
+    const run = await savedRun(env);
+    expect(dry.payload.results.flatMap(({ pool }) => pool ? [[pool.kind, Math.round(pool.pool_usd * 100), Math.round(pool.pool_eur * 100)]] : [])).toEqual([
+      ["sell_in", 63606, 55416],
+      ["conversion_in", 143890, 125313],
+      ["buy_relief", -197520, -172040],
+      ["conversion_in", 40024, 34862],
+      ["buy_relief", -50000, -43551],
     ]);
-    expect(poolTotals(env)).toEqual({ usd: 0, eur: 0 });
+    expect(run.coverage.groups).toHaveLength(5);
+    expect(await poolEnd(env)).toEqual({ usd: 0, eur: 0 });
   });
 
   it("example 4: a sell at a gain and a 100 % pool buy nine seconds later", async () => {
@@ -551,7 +462,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       { accounts_id: 8335, type: "D", amount: 0.08 },
       { accounts_id: 1120, type: "C", amount: 84.68 },
     ]);
-    expect(poolTotals(env)).toEqual({ usd: 0, eur: 0 });
+    expect(await poolEnd(env)).toEqual({ usd: 0, eur: 0 });
   });
 
   it("example 5: a 100 % buy relieved at average carrying value books the realised FX gain on 8500", async () => {
@@ -578,7 +489,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       { accounts_id: 8500, type: "C", amount: 0.19 },
       { accounts_id: 1120, type: "C", amount: 85.11 },
     ]);
-    expect(poolTotals(env)).toEqual({ usd: 19980, eur: 17023 });
+    expect(await poolEnd(env)).toEqual({ usd: 19980, eur: 17023 });
   });
 
   it("example 6: a buy paid from a conversion and retained dividend cash", async () => {
@@ -588,8 +499,8 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       buy("12/06/2026 13:49:05", "OR-TESTQ3B6", "99.44", "0.10"),
     ]);
     const env = tradesTool({
-      pool: [poolOpening(0, 0, "1.1567", "2026-05-31"), poolDistribution("DD-TESTQ3D6", "2026-06-12T10:00:00Z", 60, 52, 601, 8330, sourceDigestOf(statementRows, "DD-TESTQ3D6"))],
-      journals: [poolJournal(601, "DD-TESTQ3D6", 52, 8330)],
+      pool: [poolOpening(0, 0, "1.1567", "2026-05-31")],
+      journals: [bookedIncome(statementRows, 601, "DD-TESTQ3D6", 52, 8330)],
       fetch: rateFetch("1.1567"),
     });
     await env.book();
@@ -599,7 +510,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       { accounts_id: 8500, type: "C", amount: 0.01 },
       { accounts_id: 1120, type: "C", amount: 85.96 },
     ]);
-    expect(poolTotals(env)).toEqual({ usd: 0, eur: 0 });
+    expect(await poolEnd(env)).toEqual({ usd: 0, eur: 0 });
   });
 
   // ---- refusals and failure classes (plan Q3; T-FC1–T-FC8) -------------------------------------------
@@ -666,7 +577,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     const dry = await tool.run();
     expect(dry.payload.created).toBe(0);
     expect(reviewCode(dry.payload, "OR-REVERSE")).toBe("usd_pool_prerequisite_failed");
-    expect(resultFor(dry.payload, "OR-REVERSE")!.skip_reason).toMatch(/first held row is[^]*LY:CN-REVERSE/);
+    expect(resultFor(dry.payload, "OR-REVERSE")!.skip_reason).toMatch(new RegExp(`first held row is[^]*LY:${ref("CN-REVERSE")}`));
   });
 
   it.each(["valid", "nonreciprocal", "missing", "different_day", "contradiction", "fee", "fractional", "tax", "different_time"])(
@@ -689,7 +600,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
         expect(dry.payload.created).toBe(0);
         expect(env.create).not.toHaveBeenCalled();
       } else {
-        expect(poolTotals(env, 10000, 9000)).toEqual({ usd: 0, eur: 0 });
+        expect(await poolEnd(env)).toEqual({ usd: 0, eur: 0 });
         expect(journal(env, "OR-TINY")).toContainEqual({ accounts_id: 1120, type: "C", amount: 90.01 });
         expect(journal(env, "CN-TINY")).toEqual(mode === "fee" ? [{ accounts_id: 8335, type: "D", amount: 0.01 }, { accounts_id: 1120, type: "C", amount: 0.01 }] : undefined);
       }
@@ -701,7 +612,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     const { exec } = await env.book(withGains);
     expect(exec.result.isError).toBeFalsy();
     expect(resultFor(exec.payload, "OR-TESTFCB")).toMatchObject({ pool: { relief_eur: 127.5 } });
-    expect(poolTotals(env, 10000, 9000)).toEqual({ usd: 5000, eur: 4250 });
+    expect(await poolEnd(env)).toEqual({ usd: 5000, eur: 4250 });
   });
 
   it("a pool sell without a timestamp-matched gains row is skipped and every later pool command is usd_pool_prerequisite_failed", async () => {
@@ -719,7 +630,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     load([S, B], [S_GAIN, gain("10/04/2026 10:00:00", "60.00", "80.08")]);
     const env = fcTool();
     const dry = await env.run({ ...withGains, dry_run: true });
-    expect((dry.payload.warnings ?? []).some(warning => warning.includes("Ambiguous gains report match") && warning.includes("OR-TESTFCS"))).toBe(true);
+    expect((dry.payload.warnings ?? []).some(warning => warning.includes("Ambiguous gains report match") && warning.includes(ref("OR-TESTFCS")))).toBe(true);
     expect(resultFor(dry.payload, "OR-TESTFCS")).toMatchObject({ status: "skipped" });
     expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_failed");
   });
@@ -741,71 +652,71 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       load(rows, [S_GAIN]);
       const env = fcTool();
       const dry = await env.run({ ...withGains, dry_run: true });
-      expect(reviewCode(dry.payload, "OR-TESTFCS")).toBe("pool_sell_gains_unmatched");
-      expect(reviewCode(dry.payload, "OR-TESTFCS2")).toBe("pool_sell_gains_unmatched");
+      for (const id of ["OR-TESTFCS", "OR-TESTFCS2"]) expect(resultFor(dry.payload, id)).toMatchObject({ status: "skipped", skip_reason: expect.stringContaining("cannot be told apart") });
       expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_failed");
     }
   });
 
-  it("a logged pool event whose USD amount a later statement changes stops later pool commands (usd_pool_source_changed)", async () => {
+  it("a booked movement whose USD amount a later statement changes stops later pool commands", async () => {
     // Opening 100 USD / €90; DIV logged as +100 USD / €80 (ECB 1.25). A later export shows DIV as 200 USD:
     // the 150 USD buy must not relieve €127.50 from the logged state as if nothing changed.
     const div = (net: string): string[] => ["01/04/2026 10:00:00", "DD-TESTSRC1", "AMD", "US0079031078", "Dividend", "0", "USD", "0", net, "0", "0", net, "0"];
     load([div("100.00"), B]);
     const dist = setupPoolTool<{ created?: number }>("book_lightyear_distributions",
-      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610, fx_source: "ecb" },
+      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610 },
       { pool: [OPENING], fetch: rateFetch("1.25") });
     await dist.book();
-    expect(poolTotals(dist, 10000, 9000)).toEqual({ usd: 20000, eur: 17000 });
+    expect((await savedRun(dist)).replay(new Set()).at("2026-04-01")).toEqual({ usd_cents: 20000, eur_cents: 17000 });
     const journals = [...dist.ledger.values()].map(j => ({ ...j, registered: true }));
 
-    const same = fcTool({ store: memoryUsdPoolStore(structuredClone(dist.store.records) as UsdPoolRecord[]), journals });
+    const same = fcTool({ store: dist.store, journals });
     const unchanged = await same.run({ dry_run: true });
     expect(resultFor(unchanged.payload, "OR-TESTFCB")).toMatchObject({ status: "would_create", pool: { relief_eur: 127.5 } });
 
     load([div("200.00"), B]);
-    const changed = fcTool({ store: memoryUsdPoolStore(structuredClone(dist.store.records) as UsdPoolRecord[]), journals });
+    const changed = fcTool({ store: dist.store, journals });
     const dry = await changed.run({ dry_run: true });
     expect(resultFor(dry.payload, "OR-TESTFCB")).toMatchObject({ status: "skipped" });
-    expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_source_changed");
+    expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_failed");
+    expect(resultFor(dry.payload, "OR-TESTFCB")!.skip_reason).toContain(ref("DD-TESTSRC1"));
   });
 
-  it("a pool row whose statement amounts cannot be fingerprinted is a review, never logged without its source (review r2 #1)", async () => {
+  it("a fractional-cent pool row needs review and cannot be booked (review r2 #1)", async () => {
     // Gross USD 100.001, net 100, tax 0.001 at ECB 1.25 would log +100 USD / €80 with no source digest; a later
     // export showing USD 200 / €160 would then pass, and the 150 USD buy would relieve €127.50 instead of €125.
     const div = ["01/04/2026 10:00:00", "DD-TESTSRCU", "AMD", "US0079031078", "Dividend", "0", "USD", "0", "100.001", "0", "0", "100.00", "0.001"];
     load([div, B]);
     const dist = setupPoolTool<{ created?: number; results: Array<{ status?: string; review_reason?: { code: string } }> }>("book_lightyear_distributions",
-      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610, fx_source: "ecb" },
+      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610 },
       { pool: [OPENING], fetch: rateFetch("1.25") });
     const { dry } = await dist.book();
     expect(dry.payload.results[0]).toMatchObject({ review_reason: { code: "usd_pool_source_unbound" } });
     expect(dist.create).not.toHaveBeenCalled();
-    expect(dist.store.records).toEqual([OPENING]);
-    const trades = await fcTool({ store: memoryUsdPoolStore(structuredClone(dist.store.records) as UsdPoolRecord[]) }).run({ dry_run: true });
+    expect(factsOf("unfinished")).toEqual([]);
+    const trades = await fcTool({ store: dist.store }).run({ dry_run: true });
     expect(resultFor(trades.payload, "OR-TESTFCB")).toMatchObject({ status: "skipped" });
-    expect(resultFor(trades.payload, "OR-TESTFCB")!.skip_reason).toMatch(/first held row is[^]*LY:DD-TESTSRCU/);
+    expect(resultFor(trades.payload, "OR-TESTFCB")!.skip_reason).toMatch(new RegExp(`first held row is[^]*LY:${ref("DD-TESTSRCU")}`));
   });
 
   it("a pool buy whose statement amounts cannot be fingerprinted is a review and stops later pool commands (review r2 #1)", async () => {
     load([buy("15/04/2026 10:00:00", "OR-TESTSRCB", "10.001"), B]);
     const dry = await fcTool().run({ dry_run: true });
-    expect(reviewCode(dry.payload, "OR-TESTSRCB")).toBe("usd_pool_source_unbound");
+    expect(reviewCode(dry.payload, "OR-TESTSRCB")).toBe("trade_amount_conflict");
     expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_failed");
   });
 
   it("holds a distribution read back under a different id on execution and retry", async () => {
     load([["01/04/2026 10:00:00", "DD-TESTDATE1", "AMD", "US0079031078", "Dividend", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"]]);
     const dist = setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions",
-      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610, fx_source: "ecb" },
+      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610 },
       { pool: [OPENING], fetch: rateFetch("1.25") });
     const get = dist.api.journals.get.getMockImplementation()!;
     dist.api.journals.get.mockImplementation(async id => ({ ...await get(id), id: 9999 }));
     const { exec } = await dist.book();
+    expect(exec.payload.blocked_journal_ids).toEqual([9001]);
     const retry = await dist.book();
-    for (const { payload } of [exec, retry.dry, retry.exec]) {
-      expect(payload.blocked_journal_ids).toEqual([9001]);
-      expect(payload.pending_duplicate_journal_ids).toBeUndefined();
+    for (const { payload } of [retry.dry, retry.exec]) {
+      expect(payload.pending_duplicate_journal_ids).toEqual([9001]);
       expect(payload.next_actions).toBeUndefined();
     }
     expect(dist.create).toHaveBeenCalledOnce();
@@ -813,28 +724,28 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     const recovered = await dist.run({ dry_run: true });
     expect(recovered.payload.pending_duplicate_journal_ids).toEqual([9001]);
     await dist.run({ dry_run: false, plan_handle: recovered.payload.plan_handle });
-    expect(dist.store.records.find(row => row.record === "event")).toMatchObject({ state: "committed", journal_id: 9001 });
+    expect((await savedRun(dist)).coverage.groups).toMatchObject([{ ids: [9001] }]);
     expect(dist.create).toHaveBeenCalledOnce();
   });
 
-  it("a logged pool journal moved to another effective date breaks the pool for later commands", async () => {
+  it("a booked pool journal moved to another effective date breaks the pool for later commands", async () => {
     // Opening 100 USD / €90 (Mar 31); the Apr 1 distribution logs +100 USD / €80. Its journal moved to Jun 1
     // must not still fund an Apr 20 purchase as if it were dated Apr 1.
     const div = ["01/04/2026 10:00:00", "DD-TESTDATE1", "AMD", "US0079031078", "Dividend", "0", "USD", "0", "100.00", "0", "0", "100.00", "0"];
     load([div, B]);
     const dist = setupPoolTool<{ created?: number }>("book_lightyear_distributions",
-      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610, fx_source: "ecb" },
+      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610 },
       { pool: [OPENING], fetch: rateFetch("1.25") });
     await dist.book();
     expect(dist.created[0]).toMatchObject({ effective_date: "2026-04-01" });
-    const records = () => memoryUsdPoolStore(structuredClone(dist.store.records) as UsdPoolRecord[]);
+    const records = () => dist.store;
     const journals = (date: string) => [...dist.ledger.values()].map(j => ({ ...j, registered: true, effective_date: date }));
 
     const kept = await fcTool({ store: records(), journals: journals("2026-04-01") }).run({ dry_run: true });
     expect(resultFor(kept.payload, "OR-TESTFCB")).toMatchObject({ status: "would_create", pool: { relief_eur: 127.5 } });
     const moved = await fcTool({ store: records(), journals: journals("2026-06-01") }).run({ dry_run: true });
     expect(resultFor(moved.payload, "OR-TESTFCB")).toMatchObject({ status: "skipped" });
-    expect(reviewCode(moved.payload, "OR-TESTFCB")).toBe("usd_pool_event_mismatch");
+    expect(moved.payload.needs_decision).toMatchObject([{ journal_id: 9001 }]);
   });
 
   it("a pool journal that appears between prepare and create counts only when it is the approved one", async () => {
@@ -852,7 +763,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       const dry = await env.run({ ...withGains, dry_run: true });
       let injected = false;
       env.api.journals.listAll.mockImplementation(async () => {
-        if (!injected && env.store.records.some(r => r.record === "event" && r.ref === "OR-TESTFCS" && r.state === "intent")) {
+        if (!injected && factsOf("sale_cost").length) {
           env.ledger.set(777, intervening as Journal);
           injected = true;
         }
@@ -860,12 +771,14 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       });
       await env.run({ ...withGains, dry_run: false, plan_handle: dry.payload.plan_handle });
       expect(injected).toBe(true);
-      const sEvent = poolEvents(env).find(event => event.ref === "OR-TESTFCS");
+      expect(env.create).not.toHaveBeenCalled();
+      expect(factsOf("unfinished")).toEqual([]);
+      const retry = await env.book(withGains);
       if (variant === "other") {
-        expect(sEvent).toMatchObject({ state: "intent" });
+        expect(retry.dry.payload.needs_decision).toMatchObject([{ journal_id: 777 }]);
         expect(env.create).not.toHaveBeenCalled();
       } else {
-        expect(sEvent).toMatchObject({ state: "committed", journal_id: 777 });
+        expect(retry.dry.payload.duplicates_skipped).toBe(1);
         expect(journal(env, "OR-TESTFCB")).toBeDefined();
       }
     }
@@ -874,17 +787,18 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
   it("same-second pool buys execute in the order they are valued (timestamp, then reference), not CSV order", async () => {
     // Opening 3 USD / €1: valued A then B, A relieves €0.33 and B €0.34 — so A must also be created first,
     // or a stop after B would leave B's relief computed on a state that never existed.
-    load([buy("15/04/2026 10:00:00", "OR-TESTORDB", "1.00"), buy("15/04/2026 10:00:00", "OR-TESTORDA", "1.00")]);
+    const a = buy("15/04/2026 10:00:00", "OR-TESTORDA", "1.00");
+    a[2] = "AMD"; a[3] = "US0079031078";
+    load([buy("15/04/2026 10:00:00", "OR-TESTORDB", "1.00"), a]);
     const env = tradesTool({ pool: [poolOpening(300, 100, "3", "2026-03-31")], fetch: rateFetch("1.25") });
     const { dry, exec } = await env.book();
     expect(exec.result.isError).toBeFalsy();
     expect(resultFor(dry.payload, "OR-TESTORDA")).toMatchObject({ pool: { relief_eur: 0.33 } });
     expect(resultFor(dry.payload, "OR-TESTORDB")).toMatchObject({ pool: { relief_eur: 0.34 } });
-    expect(env.created.map(entry => entry.document_number)).toEqual(["LY:OR-TESTORDA", "LY:OR-TESTORDB"]);
+    expect(env.created.map(entry => baseNumber(entry.document_number!))).toEqual(["OR-TESTORDA", "OR-TESTORDB"].map(key => "LY:" + ref(key)));
   });
 
   it("T-FC3: a file name without account and period belongs to the only start line, but proves no period, so its first row is its start", async () => {
-    needEarlyReading();
     load([S, B], [S_GAIN]);
     const env = fcTool();
     const { dry, exec } = await env.book({ ...withGains, file_path: "/tmp/statement.csv" });
@@ -903,25 +817,17 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_insufficient");
   });
 
-  const committedRelief = (ref: string, iso: string, usd: number, eur: number, journalId: number): { event: UsdPoolEvent; journal: Journal } => ({
-    event: {
-      record: "event", pool_key: OPENING.pool_key, ref, ts: Date.parse(iso) / 1000, kind: "buy_relief", usd_cents: -usd, eur_cents: -eur,
-      document_number: `LY:${ref}`, journal_id: journalId, journal_broker_net_cents: -eur, state: "committed", source_digest: "fixture-source-digest", effective_date: iso.slice(0, 10), recorded_at: "t",
-      postings: [{ accounts_id: 1120, accounts_dimensions_id: null, type: "C", amount_cents: eur }, { accounts_id: 1550, accounts_dimensions_id: null, type: "D", amount_cents: eur }],
-    },
-    journal: {
-      id: journalId, title: "Lightyear Buy: 1.000000 AMD", document_number: `LY:${ref}`, effective_date: iso.slice(0, 10), registered: true, is_deleted: false,
-      postings: [{ accounts_id: 1550, type: "D", amount: eur / 100 }, { accounts_id: 1120, type: "C", amount: eur / 100 }],
-    },
-  });
-
-  it("T-FC4: a sell dated before a committed relief is usd_pool_backdated_event", async () => {
-    const relief = committedRelief("OR-TESTFCR", "2026-04-15T10:00:00Z", 5000, 4500, 701);
-    load([S], [S_GAIN]);
-    const env = fcTool({ pool: [OPENING, relief.event], journals: [relief.journal] });
-    const { dry } = await env.book(withGains);
-    expect(reviewCode(dry.payload, "OR-TESTFCS")).toBe("usd_pool_backdated_event");
-    expect(env.create).not.toHaveBeenCalled();
+  it("T-FC4: a late sell before a committed relief keeps the ledger value of that relief", async () => {
+    const relief = buy("15/04/2026 10:00:00", "OR-TESTFCR", "50");
+    load([relief]);
+    const env = fcTool();
+    await env.book();
+    load([S, relief], [S_GAIN]);
+    const { exec } = await env.book(withGains);
+    expect(exec.payload.created).toBe(1);
+    expect(exec.payload.duplicates_skipped).toBe(1);
+    expect(await poolEnd(env)).toEqual({ usd: 15000, eur: 12500 });
+    expect((await savedRun(env)).replay(new Set()).notes.join(" ")).toContain("9001");
   });
 
   it("T-FC5: a sell held by a reference conflict stops the later 100 % buy (not usd_pool_insufficient)", async () => {
@@ -940,7 +846,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       return params.get("startPeriod")! <= "2026-04-10" && params.get("endPeriod")! >= "2026-04-10" ? ecbResponse("", 503) : good(url, init);
     }) as ReturnType<typeof vi.fn> & EcbFetch;
     load([S, buy("20/05/2026 10:00:00", "OR-TESTFCB", "150.00")], [S_GAIN]);
-    const dry = await fcTool({ fetch }).run({ ...withGains, dry_run: true });
+    const dry = await fcTool({ fetch, pool: [OPENING, { ...OPENING, kind: "rate", day: "2026-05-20", rate_date: "2026-05-20", rate: "1.25" }] }).run({ ...withGains, dry_run: true });
     expect(reviewCode(dry.payload, "OR-TESTFCS")).toBe("ecb_rate_unavailable");
     expect(reviewCode(dry.payload, "OR-TESTFCB")).toBe("usd_pool_prerequisite_failed");
   });
@@ -971,11 +877,12 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(() => parseCapitalGains([GAINS_HEADER, gain(date, "950", "1000").join(",")].join("\n"))).toThrow(/date/i);
   });
 
-  it("counts two identical sale copies as a single owner of the FIFO row", async () => {
+  it("holds two identical sale copies instead of claiming the FIFO row", async () => {
     load([eurSale("OR-COPY"), eurSale("OR-COPY")], [gain("10/07/2026 10:00:00", "950", "1000")]);
     const env = tradesTool();
     const { dry } = await env.book(withGains);
-    expect(env.create).toHaveBeenCalledOnce();
+    expect(env.create).not.toHaveBeenCalled();
+    expect(resultFor(dry.payload, "OR-COPY")).toMatchObject({ status: "skipped", skip_reason: expect.stringContaining("cannot be told apart") });
     expect(dry.payload.warnings?.join(" ") ?? "").not.toMatch(/Ambiguous gains report/);
   });
 
@@ -1097,20 +1004,20 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
         const retry = await env.run({ ...withGains, dry_run: true });
         expect(retry.payload.next_actions).toBeUndefined();
         expect(retry.payload.unconfirmed_journal_ids).toBeUndefined();
-        expect(retry.payload.blocked_journal_ids).toEqual([700]);
-        expect(retry.payload.plan_handle).toBeUndefined();
+        expect(retry.payload.needs_decision).toContainEqual(expect.objectContaining({ journal_id: 700 }));
+        expect(retry.payload.created).toBe(0);
         expect(env.create).toHaveBeenCalledOnce();
       }
     }
   });
 
-  it.each(["renamed", "no ID", "unchanged"])("reserves ordinary EUR before create and checks the same ID across restarts (%s)", async mode => {
+  it.each(["renamed", "no ID", "unchanged"])("reserves ordinary EUR before create and checks the number and postings across restarts (%s)", async mode => {
     load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
     const env = tradesTool();
     const stale = await env.run({ ...withGains, dry_run: true });
-    const readReservation = () => pendingJournals(new Set(["OR-LAST"])).map(row => row.journal_id);
-    let beforePost: Array<number | null> = [];
-    let beforeGet: Array<number | null> = [];
+    const readReservation = () => factsOf("unfinished").map(row => row.number);
+    let beforePost: string[] = [];
+    let beforeGet: string[] = [];
     env.create.mockImplementationOnce(async payload => {
       beforePost = readReservation();
       if (mode !== "no ID") {
@@ -1123,20 +1030,20 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       throw new Error("ambiguous create");
     });
     const { exec } = await env.book(withGains);
-    expect(beforePost).toEqual([null]);
-    if (mode !== "no ID") expect(beforeGet).toEqual([700]);
+    expect(beforePost).toEqual([expect.stringContaining("LY:" + ref("OR-LAST") + " #")]);
+    if (mode !== "no ID") expect(beforeGet).toEqual(beforePost);
     if (mode === "renamed") env.ledger.get(700)!.document_number = "renamed";
-    const restarted = tradesTool({ journals: [...env.ledger.values()] });
+    accountFacts.reset(); movementStore.reset();
+    const restarted = tradesTool({ store: env.store, journals: [...env.ledger.values()] });
     const preview = await restarted.run({ ...withGains, dry_run: true });
     if (mode === "unchanged") {
       expect(preview.payload.plan_handle).toBeDefined();
       expect(preview.payload.duplicates_skipped).toBe(1);
-      expect(readReservation()).toEqual([700]);
+      expect(readReservation()).toEqual(beforePost);
       await restarted.run({ ...withGains, dry_run: false, plan_handle: preview.payload.plan_handle });
       expect(readReservation()).toEqual([]);
     } else {
-      if (mode === "renamed") expect(preview.payload).toMatchObject({ new_entries: 0, results: [{ status: "duplicate", journal_id: 700 }] });
-      else expect(preview.payload).toMatchObject({ category: "lightyear_journal_unresolved" });
+      expect(preview.payload).toMatchObject({ category: "lightyear_write_unfinished" });
       await env.run({ ...withGains, dry_run: false, plan_handle: stale.payload.plan_handle });
       expect(env.create).toHaveBeenCalledOnce();
     }
@@ -1146,7 +1053,11 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
   it("fails closed when pending EUR journals cannot be reserved and frees only a definitive rejection", async () => {
     load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
     const env = tradesTool();
-    const broken = vi.spyOn(journalReservations, "upsertIf").mockImplementationOnce(() => { throw new Error("disk full"); });
+    const save = accountFacts.upsert.bind(accountFacts);
+    const broken = vi.spyOn(accountFacts, "upsert").mockImplementation(rows => {
+      if (rows.some(row => row.kind === "unfinished")) throw new Error("disk full");
+      save(rows);
+    });
     try {
       const { exec } = await env.book(withGains);
       expect(exec.payload.execution_report?.stop_reason?.code).toBe("lightyear_reservation_failed");
@@ -1154,10 +1065,10 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     } finally { broken.mockRestore(); }
     env.create.mockRejectedValueOnce(new HttpError("invalid", 400, "POST", "/journals"));
     await env.book(withGains);
-    expect(pendingJournals(new Set(["OR-LAST"]))).toEqual([]);
+    expect(factsOf("unfinished")).toEqual([]);
     await env.book(withGains);
     expect(env.create).toHaveBeenCalledTimes(2);
-    expect(pendingJournals(new Set(["OR-LAST"]))).toEqual([]);
+    expect(factsOf("unfinished")).toEqual([]);
   });
 
   // Astra switch review #2: the company-switch stop refuses the journal POST before sending
@@ -1165,15 +1076,10 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
   it.each(["EUR distribution", "USD trade"] as const)("a company-switch stop at the POST leaves no claim, and an approved retry books (%s)", async kind => {
     const env = kind === "EUR distribution"
       ? (load([["01/04/2026 10:00:00", "DD-TESTEURSW", "AMD", "US0079031078", "Dividend", "0", "EUR", "0", "10.00", "0", "0", "10.00", "0"]]),
-        setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions", { broker_account: 1120, income_account: 8330, tax_account: 8610 }))
+        setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions", { broker_account: 1120, income_account: 8330, tax_account: 8610 }, { pool: [OPENING] }))
       : methodBuy();
     const args = kind === "USD trade" ? method : {};
-    const reference = kind === "USD trade" ? "OR-TESTLATE" : "DD-TESTEURSW";
-    const stores = () => ({
-      reservations: pendingJournals(new Set([reference])),
-      trades: tradeHistory.read(),
-      pool: poolEvents(env),
-    });
+    const stores = () => factsOf("unfinished");
     const before = stores();
 
     env.create.mockRejectedValueOnce(new CompanySwitchConfirmationRequiredError());
@@ -1189,7 +1095,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(retry.dry.payload.plan_handle).toBeDefined();
     expect(retry.exec.result.isError).toBeFalsy();
     expect(env.create).toHaveBeenCalledTimes(2);
-    expect(pendingJournals(new Set([reference]))).toEqual([]);
+    expect(factsOf("unfinished")).toEqual([]);
   });
 
   it("keeps the reservation when the journal POST times out (outcome unknown)", async () => {
@@ -1198,21 +1104,18 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     env.create.mockRejectedValueOnce(new HttpError("timeout", "network", "POST", "/journals"));
     const { exec } = await env.book(withGains);
     expect(exec.payload.execution_report?.mutation_may_have_occurred).toBe(true);
-    expect(pendingJournals(new Set(["OR-LAST"])).map(row => row.journal_id)).toEqual([null]);
+    expect(factsOf("unfinished")).toMatchObject([{ number: expect.stringContaining(ref("OR-LAST")) }]);
   });
 
   it("explains ordinary booking recovery when the kept records cannot be read", async () => {
     load([eurSale("OR-LAST")], [gain("10/07/2026 10:00:00", "950", "1000")]);
-    const rules = join(mkdtempSync(join(tmpdir(), "ly-damaged-")), "rules.md");
-    mkdirSync(`${rules}.data`);
-    writeFileSync(join(`${rules}.data`, "lightyear-pending-journals.json"), "{not json");
-    vi.stubEnv("EARVELDAJA_RULES_FILE", rules);
+    const env = tradesTool();
+    const damaged = vi.spyOn(accountFacts, "read").mockImplementation(() => { throw new Error("corrupt"); });
     try {
-      const env = tradesTool();
-      const dry = await env.run({ ...withGains, dry_run: true });
+      const dry = await env.run(withGains);
       expect(dry.payload).toMatchObject({ category: "lightyear_history_unavailable", error: expect.stringMatching(/EARVELDAJA_RULES_FILE/) });
       expect(dry.payload.plan_handle).toBeUndefined();
-    } finally { vi.unstubAllEnvs(); }
+    } finally { damaged.mockRestore(); }
   });
 
   it("checks legacy references again inside the final locked journal creation", async () => {
@@ -1245,11 +1148,11 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     });
     const { exec } = await env.book(withGains);
     expect(env.create).toHaveBeenCalledOnce();
-    expect(exec.payload.execution_report).toMatchObject({ stop_reason: { code: "usd_pool_commit_deferred" } });
-    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
+    expect(exec.payload.execution_report).toMatchObject({ stop_reason: { code: "lightyear_entry_unverified" } });
+    expect(factsOf("unfinished")).toMatchObject([{ number: env.created[0]!.document_number }]);
     const retry = await env.run({ ...withGains, dry_run: true });
-    expect(retry.payload.pending_duplicate_journal_ids ?? []).not.toContain(9001);
-    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
+    expect(retry.payload.pending_duplicate_journal_ids).toEqual([9001]);
+    expect(factsOf("unfinished")).toMatchObject([{ number: env.created[0]!.document_number }]);
   });
 
   it("T-FC6: a sell read back with a different broker amount is partial_execution and the buy is not created", async () => {
@@ -1263,107 +1166,91 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     });
     const exec = await env.run({ ...withGains, dry_run: false, plan_handle: dry.payload.plan_handle });
     expect(env.create).toHaveBeenCalledTimes(1);
-    expect(exec.payload.execution_report).toMatchObject({ status: "partial_execution", stop_reason: { code: "usd_pool_commit_deferred" } });
+    expect(exec.payload.execution_report).toMatchObject({ status: "partial_execution", stop_reason: { code: "lightyear_entry_unverified" } });
     expect(exec.payload.next_actions).toBeUndefined();
     expect(exec.payload.unconfirmed_journal_ids).toBeUndefined();
     expect(exec.payload.note).toMatch(/9001.*review/i);
-    const retry = await env.book(withGains);
-    expect(retry.exec.payload.pending_duplicate_journal_ids ?? []).not.toContain(9001);
-    expect(retry.exec.payload.blocked_journals).toMatchObject([{ journal_id: 9001, confirmation_blocked: true }]);
-    expect(retry.dry.payload.blocked_journal_ids).toEqual([9001]);
-    expect(retry.exec.payload.note).toMatch(/9001.*review/i);
-    expect(poolEvents(env)).toMatchObject([{ ref: "OR-TESTFCS", state: "intent" }]);
+    env.ledger.get(9001)!.postings!.find(p => p.accounts_id === 1120)!.amount = 79;
+    const retry = await env.run(withGains);
+    expect(retry.payload).toMatchObject({ category: "lightyear_write_unfinished" });
+    expect(retry.payload.plan_handle).toBeUndefined();
+    expect(factsOf("unfinished")).toMatchObject([{ number: env.created[0]!.document_number }]);
   });
 
-  it.each(["read error", "wrong posting"])("pins an ambiguous sell candidate before its first detail read (%s)", async mode => {
-    load([S], [S_GAIN]);
-    const dir = mkdtempSync(join(tmpdir(), "usd-pool-candidate-"));
-    vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
-    vi.stubEnv("EARVELDAJA_LOCK_DIR", join(dir, "locks"));
-    onTestFinished(() => {
-      vi.unstubAllEnvs();
-      rmSync(dir, { recursive: true, force: true });
-    });
-    initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" }));
-    const store = createUsdPoolStore();
-    store.upsert([OPENING]);
-    const env = fcTool({ store: storeView(store) });
-    let seenAtRead: number | null | undefined;
+  it.each(["read error", "wrong posting"])("keeps the approved number during an ambiguous sale readback (%s)", async mode => {
+    load([S, B], [S_GAIN]);
+    const env = fcTool();
+    let seenAtRead: string | undefined;
     env.create.mockImplementationOnce(async payload => {
       const row = structuredClone({ ...payload, id: 9001, registered: false, is_deleted: false }) as Journal;
       env.ledger.set(9001, row);
       env.api.journals.get.mockImplementationOnce(async () => {
-        seenAtRead = poolEvents({ store: storeView(createUsdPoolStore()) })[0]?.journal_id;
+        accountFacts.reset();
+        seenAtRead = factsOf("unfinished")[0]?.number;
         if (mode === "read error") throw new Error("offline");
         return { ...row, postings: [] };
       });
       throw new Error("lost response");
     });
     const { exec } = await env.book(withGains);
-    expect(seenAtRead).toBe(9001);
+    const original = env.ledger.get(9001)!;
+    expect(seenAtRead).toBe(original.document_number);
     expect(exec.payload.blocked_journal_ids).toEqual([9001]);
     expect(exec.payload.next_actions).toBeUndefined();
-    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
-    const original = env.ledger.get(9001)!;
+    expect(factsOf("unfinished")).toMatchObject([{ number: original.document_number }]);
     env.ledger.set(9002, { ...original, id: 9002 });
     original.document_number = "renamed";
-    const retry = await env.run({ ...withGains, dry_run: true });
-    expect(retry.payload.blocked_journal_ids).toEqual([9002]);
-    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
+    const retry = await env.run(withGains);
+    expect(retry.payload.pending_duplicate_journal_ids).toBeUndefined();
+    expect(retry.payload.needs_decision).toContainEqual(expect.objectContaining({ journal_id: 9001 }));
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it("retains the created ID if readback fails and a renamed journal no longer matches the reference", async () => {
-    load([S], [S_GAIN]);
-    const env = fcTool();
-    env.api.journals.get.mockRejectedValueOnce(new Error("momentary read failure"));
-    await env.book(withGains);
-    env.ledger.get(9001)!.document_number = "renamed";
-    const retry = await env.book(withGains);
-    expect(env.create).toHaveBeenCalledOnce();
-    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
-    expect(retry.dry.payload.needs_decision).toMatchObject([{ journal_id: 9001 }]);
-  });
-
-  it.each(["empty", "currency conflict", "read error"])("pins the first listed candidate when recovery lists disagree (%s)", async mode => {
-    load([S], [S_GAIN]);
-    const env = fcTool();
-    env.api.journals.get.mockRejectedValueOnce(new Error("momentary read failure"));
-    await env.book(withGains);
-    poolEvents(env)[0]!.journal_id = null;
-    const original = env.ledger.get(9001)!;
-    let listed = original;
-    if (mode === "currency conflict") {
-      delete original.cl_currencies_id;
-      listed = { ...original, cl_currencies_id: "USD" } as Journal;
-      env.api.journals.listAll.mockResolvedValueOnce([original]);
-    } else if (mode === "read error") env.api.journals.listAll.mockRejectedValueOnce(new Error("list failed"));
-    else env.api.journals.listAll.mockResolvedValueOnce([]);
-    // What an execution does before it books anything.
-    await loadPendingDuplicateJournals(env.api as never, [listed], [{ reference: "OR-TESTFCS", date: "2026-04-10" }], env.store, { key: OPENING.pool_key });
-    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
-    env.ledger.set(9002, { ...original, id: 9002 });
-    original.document_number = "renamed";
-    const retry = await env.run({ ...withGains, dry_run: true });
-    expect(retry.payload.blocked_journal_ids).toContain(9002);
-    expect(poolEvents(env)).toMatchObject([{ state: "intent", journal_id: 9001 }]);
-  });
-
-  it("recovers a last trade's deferred booking even with no new pool commands", async () => {
+  it("reports the created ID and holds a renamed journal after readback fails", async () => {
     load([S], [S_GAIN]);
     const env = fcTool();
     env.api.journals.get.mockRejectedValueOnce(new Error("momentary read failure"));
     const { exec } = await env.book(withGains);
     expect(exec.payload.blocked_journal_ids).toEqual([9001]);
-    vi.spyOn(env.store, "reset").mockImplementationOnce(() => { throw new LockBusyError("test", 0); });
-    const busy = await env.run({ ...withGains, dry_run: true });
-    expect(busy.payload).toMatchObject({ category: "lock_busy", retry: "safe", mutation_occurred: false });
-    expect(poolEvents(env)).toMatchObject([{ state: "intent" }]);
-    const retry = await env.run({ ...withGains, dry_run: true });
-    expect(retry.payload.pending_duplicate_journal_ids).toEqual([9001]);
-    expect(retry.payload.next_actions).toBeUndefined();
-    await env.run({ ...withGains, dry_run: false, plan_handle: retry.payload.plan_handle });
-    expect(poolEvents(env)).toMatchObject([{ state: "committed", journal_id: 9001 }]);
+    env.ledger.get(9001)!.document_number = "renamed";
+    const retry = await env.book(withGains);
+    expect(env.create).toHaveBeenCalledOnce();
+    expect(factsOf("unfinished")).toMatchObject([{ number: env.created[0]!.document_number }]);
+    expect(retry.dry.payload).toMatchObject({ category: "lightyear_write_unfinished" });
+  });
+
+  it.each(["empty", "currency conflict", "read error"])("keeps the write when recovery lists disagree (%s)", async mode => {
+    load([S], [S_GAIN]);
+    const env = fcTool();
+    env.api.journals.get.mockRejectedValueOnce(new Error("momentary read failure"));
+    await env.book(withGains);
+    const original = env.ledger.get(9001)!;
+    if (mode === "currency conflict") env.api.journals.listAll.mockResolvedValueOnce([{ ...original, cl_currencies_id: "USD" }]);
+    else if (mode === "read error") env.api.journals.listAll.mockRejectedValueOnce(new Error("list failed"));
+    else env.api.journals.listAll.mockResolvedValueOnce([]);
+    if (mode === "read error") await expect(env.run(withGains)).rejects.toThrow("list failed");
+    else expect((await env.run(withGains)).payload).toMatchObject({ category: "lightyear_write_unfinished" });
+    expect(factsOf("unfinished")).toMatchObject([{ number: original.document_number }]);
+    env.ledger.set(9002, { ...original, id: 9002 });
+    original.document_number = "renamed";
+    const retry = await env.run(withGains);
+    expect(retry.payload.needs_decision).toContainEqual(expect.objectContaining({ journal_id: 9001 }));
+    expect(retry.payload.pending_duplicate_journal_ids).toBeUndefined();
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
+  it("recovers a last trade's deferred booking even with no new pool commands", async () => {
+    load([S], [S_GAIN]);
+    const env = fcTool();
+    env.api.journals.get.mockRejectedValueOnce(new Error("read error"));
+    const { exec } = await env.book(withGains);
+    expect(exec.payload.blocked_journal_ids).toEqual([9001]);
+    env.api.journals.listAll.mockResolvedValueOnce([]);
+    expect((await env.run(withGains)).payload).toMatchObject({ category: "lightyear_write_unfinished" });
+    const retry = await env.book(withGains);
+    expect(retry.dry.payload.pending_duplicate_journal_ids).toEqual([9001]);
+    expect(retry.exec.payload.created).toBe(0);
+    expect(factsOf("unfinished")).toEqual([]);
     expect(env.create).toHaveBeenCalledOnce();
   });
 
@@ -1372,68 +1259,44 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     load([S, B], [S_GAIN]);
     const env = fcTool();
     const dry = await env.run({ ...withGains, dry_run: true });
-    const upsert = env.store.upsert.bind(env.store);
-    let calls = 0;
-    env.store.upsert = records => { calls += 1; if (calls === 2) throw new Error("disk full"); upsert(records); };
+    const removal = vi.spyOn(accountFacts, "remove").mockImplementationOnce(() => { throw new Error("disk full"); });
     const exec = await env.run({ ...withGains, dry_run: false, plan_handle: dry.payload.plan_handle });
-    expect(exec.payload.usd_pool_notes?.join(" ")).toContain("usd_pool_commit_deferred");
+    removal.mockRestore();
+    expect(exec.payload.execution_report?.stop_reason?.code).toBe("lightyear_entry_unverified");
     expect(env.create).toHaveBeenCalledTimes(1);
-    expect(poolEvents(env)).toMatchObject([{ ref: "OR-TESTFCS", state: "intent" }]);
-    // The next run (S is now booked) recovers S's intent before valuing B from the committed state.
+    expect(factsOf("unfinished")).toMatchObject([{ number: env.created[0]!.document_number }]);
+    // The next run recovers S before valuing B.
     const { dry: retry, exec: retryExec } = await env.book(withGains);
     expect(resultFor(retry.payload, "OR-TESTFCB")).toMatchObject({ status: "would_create", pool: { relief_eur: 127.5 } });
     expect(retryExec.result.isError).toBeFalsy();
-    expect(poolEvents(env)).toMatchObject([
-      { ref: "OR-TESTFCS", state: "committed", journal_id: 9001 },
-      { ref: "OR-TESTFCB", state: "committed", journal_id: 9002 },
-    ]);
-    expect(env.created.map(journal => journal.document_number)).toEqual(["LY:OR-TESTFCS", "LY:OR-TESTFCB"]);
-    expect(env.ledger.get(9001)!.title!.endsWith(" (kaalutud keskmine)")).toBe(report === "AVERAGE_COST");
+    expect(factsOf("unfinished")).toEqual([]);
+    expect((await savedRun(env)).coverage.groups).toMatchObject([{ ids: [9001] }, { ids: [9002] }]);
+    expect(env.created.map(journal => baseNumber(journal.document_number!))).toEqual(["OR-TESTFCS", "OR-TESTFCB"].map(key => "LY:" + ref(key)));
   });
 
-  it("persists the returned ID on the unresolved intent across bundle reads", () => {
-    const dir = mkdtempSync(join(tmpdir(), "usd-pool-known-id-"));
-    vi.stubEnv("EARVELDAJA_RULES_DIR", dir);
-    try {
-      const event = poolDistribution("DD-TEST001", "2026-03-16T14:16:27Z", 5100, 4800, 9001);
-      createUsdPoolStore().upsert([{ ...event, state: "intent" }]);
-      expect(createUsdPoolStore().read()).toMatchObject([{ state: "intent", journal_id: 9001 }]);
-    } finally {
-      vi.unstubAllEnvs();
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it("persists the approved number on the unresolved write across bundle reads", async () => {
+    const env = await interruptedBuy();
+    accountFacts.reset();
+    expect(factsOf("unfinished")).toMatchObject([{ number: env.created[0]!.document_number, date: "2026-03-16" }]);
+    expect(baseNumber(factsOf("unfinished")[0]!.number)).toBe("LY:" + ref("OR-TESTLATE"));
   });
 
-  it("T-FC1: a stale-cache process cannot book a sell before another process's committed relief", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "usd-pool-q3-two-process-"));
-    process.env.EARVELDAJA_RULES_DIR = dir;
-    process.env.EARVELDAJA_LOCK_DIR = join(dir, "locks");
-    try {
-      initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" }));
-      const processA = createUsdPoolStore();
-      const processB = createUsdPoolStore();
-      processA.upsert([OPENING]);
-      expect(processB.read()).toHaveLength(1);
-      const relief = committedRelief("OR-TESTFCA", "2026-04-15T10:00:00Z", 5000, 4500, 701);
-      const viewB = storeView(processB);
-      load([S], [S_GAIN]);
-      const env = fcTool({ store: viewB, journals: [relief.journal] });
-      const dry = await env.run({ ...withGains, dry_run: true });
-      expect(resultFor(dry.payload, "OR-TESTFCS")).toMatchObject({ status: "would_create" });
-      processA.upsert([relief.event]);
-      expect(processB.read()).toHaveLength(1); // still stale outside the lock
-      expect(insertPoolEvent(processB, { ...relief.event, pool_key: { ...relief.event.pool_key, lightyear_account: "OTHER" } })).toBe(false);
-      const exec = await env.run({ ...withGains, dry_run: false, plan_handle: dry.payload.plan_handle });
-      expect(exec.result.content[0]!.text).toContain("plan_drift");
-      expect(env.create).not.toHaveBeenCalled();
-      const again = await env.run({ ...withGains, dry_run: true });
-      expect(reviewCode(again.payload, "OR-TESTFCS")).toBe("usd_pool_backdated_event");
-      expect(processA.read()!.filter(record => record.record === "event").map(record => (record as UsdPoolEvent).ref)).toEqual(["OR-TESTFCA"]);
-    } finally {
-      delete process.env.EARVELDAJA_RULES_DIR;
-      delete process.env.EARVELDAJA_LOCK_DIR;
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it("T-FC1: a stale plan cannot ignore another process's committed relief", async () => {
+    const relief = buy("15/04/2026 10:00:00", "OR-TESTFCR", "50");
+    load([S, B], [S_GAIN]);
+    const env = fcTool(), dry = await env.run(withGains);
+    load([relief]);
+    const other = fcTool({ store: env.store });
+    await other.book();
+    env.ledger.set(9001, other.ledger.get(9001)!);
+    load([S, B], [S_GAIN]);
+    const exec = await env.run({ ...withGains, dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(exec.result.isError).toBe(true);
+    expect(env.create).not.toHaveBeenCalled();
+    load([S, relief, B], [S_GAIN]);
+    const fresh = await env.book(withGains);
+    expect(resultFor(fresh.dry.payload, "OR-TESTFCB")).toMatchObject({ pool: { relief_eur: 125 } });
+    expect(await poolEnd(env)).toEqual({ usd: 0, eur: 0 });
   });
 
   it.each([
@@ -1471,7 +1334,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
     expect(exec.result.isError).toBe(true);
     expect(exec.result.content[0]!.text).toContain("plan_drift");
     expect(env.create).not.toHaveBeenCalled();
-    expect(poolEvents(env)).toEqual([]);
+    expect(factsOf("unfinished")).toEqual([]);
   });
 
   it("a sale and a purchase of the same second: the sale comes first", async () => {
@@ -1482,7 +1345,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       load([buy(`10/04/2026 ${time}`, "OR-TESTMXB1", "50.00"), mixedSell], [mixedGain]);
       const env = fcTool(), { dry } = await env.book(withGains);
       expect(resultFor(dry.payload, "OR-TESTMXB1")).toMatchObject({ pool: { relief_eur: 42.5 } });
-      expect(poolTotals(env, 10000, 9000)).toEqual({ usd: 15000, eur: 12750 });
+      expect(await poolEnd(env)).toEqual({ usd: 15000, eur: 12750 });
     }
   });
 
@@ -1526,9 +1389,12 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
         expect(signed, `sequence ${sequence} ${created.document_number}`).toBe(0);
         expect(created.postings!.every(p => p.amount > 0 && Math.abs(p.amount * 100 - Math.round(p.amount * 100)) < 1e-6)).toBe(true);
       }
+      const replay = (await savedRun(env)).replay(new Set());
       let running = { usd: 0, eur: 0 };
-      for (const event of poolEvents(env)) {
-        running = { usd: running.usd + event.usd_cents, eur: running.eur + event.eur_cents };
+      for (const row of exec.payload.results) {
+        const { usd_cents: usd, eur_cents: eur, open } = replay.at(String(row.date));
+        expect(open).toBeUndefined();
+        running = { usd, eur };
         expect(running.usd).toBeGreaterThanOrEqual(0);
         expect(running.eur).toBeGreaterThanOrEqual(0);
         if (running.usd === 0) expect(running.eur, `sequence ${sequence}`).toBe(0);

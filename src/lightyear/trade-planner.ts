@@ -1,8 +1,8 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { AccountFact, SaleCostFact } from "./account-facts.js";
-import { CostBasisError, lotsDigest, MAX_LOTS, type CostBasisSummary, type CostMethod, type OrderCostBasis, type ReportingMethod } from "./cost-basis.js";
+import { CostBasisError, lotsDigest, MAX_LOTS, requireKnownMovements, type CostBasisSummary, type CostMethod, type OrderCostBasis, type ReportingMethod } from "./cost-basis.js";
 import type { State } from "./coverage.js";
-import type { AccountStatementRow, CapitalGainsRow } from "./csv.js";
+import { parseLightyearDate, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
 import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "./fx.js";
 import { replayPositions, type Opening, type Positions } from "./positions.js";
 import type { Run } from "./run.js";
@@ -50,12 +50,11 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const inPeriod = ({ date }: { date: string }) => date > run.since && date >= period.from && date <= period.to;
   // A row without a name or a day is shown each time, whatever its period.
   const rows = [...run.rows, ...run.odd.map((row, index) => ({ ...row, row_index: run.rows.length + index }))], odd = new Set(run.odd.map(row => row.reference));
+  if (opening) requireKnownMovements(rows.filter(row => parseLightyearDate(row.date) > run.since));
   const extraction = extractTrades(rows), isOdd = (row: Row) => row.reference.trim() === "" || odd.has(row.reference);
   // A USD cash fund is part of the kept USD, whatever skip_tickers says.
   const isFund = (trade: InvestmentTrade) => trade.cash_equivalent && normalizedCurrency(trade.ccy) === "USD", isLeftOut = (trade: InvestmentTrade) => skipSet.has(trade.ticker) && !isFund(trade);
-  const unique = new Map<string, InvestmentTrade>();
-  for (const trade of extraction.trades) if (!isFund(trade)) unique.set(trade.reference.trim() === "" ? `${trade.row_index}` : trade.reference, unique.get(trade.reference) ?? trade);
-  const all = [...unique.values()], trades = all.filter(trade => !isLeftOut(trade) && (isOdd(trade) || inPeriod(trade))), allConversions = extractPoolConversions(run.rows), conversions = allConversions.filter(inPeriod);
+  const all = extraction.trades.filter(trade => !isFund(trade)), trades = all.filter(trade => !isLeftOut(trade) && (isOdd(trade) || inPeriod(trade))), allConversions = extractPoolConversions(run.rows), conversions = allConversions.filter(inPeriod);
   const funds = all.filter(trade => isLeftOut(trade) && inPeriod(trade) && of(trade.reference).state === "open" && !KNOWN_CASH_EQUIVALENT_TICKERS.has(trade.ticker));
   if (funds.length) warnings.push(`${funds.length} trade(s) are left out because of skip_tickers and are not booked: ${funds.slice(0, 10).map(trade => `${wrap(trade.reference)} (${trade.date} ${trade.type} ${wrap(trade.ticker)})`).join(", ")}${funds.length > 10 ? `, and ${funds.length - 10} more` : ""}.`);
   if (isMicro && run.journals.some(journal => !journal.is_deleted && /^(?:LY:)?OR-/i.test(journal.document_number?.trim() ?? "") && !journal.title?.endsWith("[efs_micro_abridged_cost]"))) {
@@ -75,13 +74,17 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     if (stop) return { ...fxReason("reference_journal_conflict"), message: stop.message };
     if (isLeftOut(trade)) return trade.pool ? { ...fxReason("usd_pool_prerequisite_unbooked"), message: `skip_tickers leaves out ${wrap(trade.ticker)}, which was traded for USD. Book it as well: take it out of skip_tickers.` } : undefined;
     if (opening && !trade.cash_equivalent && trade.date <= opening.as_of) return { ...fxReason("cost_basis_unresolved"), message: `The confirmed positions are those of ${opening.as_of}, so an order up to that day changes nothing any more. Confirm a new start (book_lightyear_fx_revaluation, mode "opening") with positions that fit the books.` };
-    if (!trade.pool) return trade.fx_review_reason ?? undefined;
+    if (!trade.pool) {
+      const ready = classifyTradeIntrinsicReadiness(trade);
+      return ready.kind === "ready" ? undefined : ready.reason;
+    }
     const value = ecbValue(trade, run.rates);
     if ("code" in value) return value;
     values.set(trade.reference, value);
     if (trade.pool.kind === "buy_relief" || opening) return undefined;
     const gain = gains.get(trade.reference);
-    if (!gain || moneyToSafeCents(gain.cost_basis_eur) === null) return fxReason(isMicro ? "micro_sale_carrying_value" : "pool_sell_gains_unmatched");
+    if (gain && moneyToSafeCents(gain.cost_basis_eur) === null) return fxReason("trade_amount_conflict");
+    if (!gain) return fxReason(isMicro ? "micro_sale_carrying_value" : "pool_sell_gains_unmatched");
     const gross = usdCentsToEurCents(trade.pool.gross_usd_cents, value.ecb.rate);
     return gross === null || gain.proceeds_eur <= 0 || !withinProceedsTolerance(gross / 100, gain.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND) ? fxReason("pool_sell_proceeds_conflict") : undefined;
   };
@@ -102,11 +105,16 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const orders = all.filter(trade => !trade.cash_equivalent && !isOdd(trade)).map(trade => ({ trade, row: rowOf.get(trade.reference)! as AccountStatementRow }));
   let replay = run.replay(new Set()), positions: Positions | undefined;
   for (;;) {
-    const planned = new Set([...open, ...openConversions].filter(row => !held.has(row.reference)).map(row => row.reference)), before = held.size;
+    const planned = new Set([...open, ...openConversions].filter(row => {
+      if (held.has(row.reference)) return false;
+      if (opening || !isTrade(row) || row.type !== "Sell" || row.cash_equivalent) return true;
+      const gain = gains.get(row.reference);
+      return gain && moneyToSafeCents(gain.cost_basis_eur) !== null;
+    }).map(row => row.reference)), before = held.size;
     replay = run.replay(planned, held);
     for (const reference of planned) { const valued = replay.of(reference); if (valued?.ok === false) held.set(reference, valued.reason); }
-    if (opening) {
-      positions = replayPositions({ opening, orders, debitOf, coverage: run.coverage, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])), investment_account: accounts.investment_account, through: period.to });
+    {
+      positions = replayPositions({ opening, since: run.since, orders, debitOf, coverage: run.coverage, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])), investment_account: accounts.investment_account, through: period.to });
       for (const reference of planned) { const cost = positions.of(reference); if (cost?.ok === false && !held.has(reference)) held.set(reference, { ...fxReason("cost_basis_unresolved"), message: cost.message }); }
     }
     if (held.size === before) break;
@@ -126,11 +134,11 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   if (unbookable.length) warnings.push(`${unbookable.length} movement(s) that these tools cannot book: ${unbookable.slice(0, 10).map(row => `${wrap(row.reference)} (${rowOf.get(row.reference)?.type ?? ""}, ${row.date})`).join(", ")}. Check them with the owner and book them by hand (create_journal), then answer own_entries.`);
 
   const projection = computeTradesProjection({
-    trades: open, gainsMap: gains, existingRefs: new Set(), reporting_method, gains_method: input.gains_method, ...(opening ? { costs } : {}),
+    trades: open, gainsMap: gains, reporting_method, gains_method: input.gains_method, ...(opening ? { costs } : {}),
     seedWarnings: warnings, gainsRows, ...accounts, conversions: openConversions,
   });
   for (const entry of projection.planned) if (entry.kind === "result") { const ids = stopped.get(entry.row.reference)?.ids; if (ids?.length) entry.row.candidate_journal_ids = ids; }
-  projection.suppressedWarnings = { already_booked: extraction.trades.filter(trade => booked.has(trade.reference) && inPeriod(trade)).length, skipped_ticker: funds.length };
+  projection.suppressedWarnings = { already_booked: extraction.trades.filter(trade => booked.has(trade.reference) && inPeriod(trade)).length, skipped_ticker: extraction.trades.filter(trade => skipSet.has(trade.ticker) && inPeriod(trade) && !booked.has(trade.reference)).length };
   projection.duplicates = listed.filter(row => row.status === "duplicate").map(({ reference, ticker, date }) => ({ reference, ticker, date }));
   if (listed.length) {
     const dateOf = (entry: TradesProjection["planned"][number]) => entry.kind === "command" ? entry.command.date : entry.row.date;

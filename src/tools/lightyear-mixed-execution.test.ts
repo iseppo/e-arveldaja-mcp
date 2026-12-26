@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileCapped } from "../bounded-read.js";
 import { HttpError } from "../http-client.js";
-import { tradeHistory, validateTradeHistory } from "../lightyear/trade-history.js";
-import { mixedEventsMatch } from "../lightyear/mixed-event-integrity.js";
+import { accountFacts, factsOf } from "../lightyear/account-facts.js";
+import { savedRun } from "../__fixtures__/lightyear-pool-view.js";
+import { isUnchanged } from "../lightyear/numbers.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
@@ -15,9 +16,9 @@ vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 const signoff = { reconciliation_id: "LY-202601", complete_statement_confirmed: true, balances_and_fees_reconciled: true };
 const monthly_mixed = { month: "2026-02", ...signoff };
 const basis = (method: string) => ({ method, ...signoff, as_of: "2026-01-31", lots: [] });
-const defaults = { investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330,
+const defaults = { statement_exported_on: "2026-05-10", investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330,
   loss_account: 8335, fx_account: 8500, lightyear_account: "TESTACCT1", reporting_method: "efs_micro_abridged_cost",
-  file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-02-01_2026-02-28_en.csv" };
+  file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-01-18_2026-02-28_en.csv" };
 const env = () => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", defaults,
   { pool: [poolOpening(12000, 10000, "1.2", "2026-01-31")], fetch: rateFetch("1.2") });
 const first = ["10/02/2026 11:15:16", "OR-FIRST", "AMD", "US0079031078", "Buy", "1", "EUR", "10", "10.50", "", "0.50", "10", "0"];
@@ -58,7 +59,7 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
       await tool.book({ monthly_mixed });
       const journal = { ...tool.ledger.get(9001)!, registered: true };
       const fx = setupPoolTool<LightyearFxRevaluationPayload>("book_lightyear_fx_revaluation", {
-        file_path: defaults.file_path, broker_account: 1120, fx_account: mode === "same-account" ? 1120 : 8500,
+        statement_exported_on: defaults.statement_exported_on, file_path: defaults.file_path, broker_account: 1120, fx_account: mode === "same-account" ? 1120 : 8500,
         expected_usd_holding: 60, as_of: "2026-02-28",
       }, { journals: [journal], store: tool.store, fetch: rateFetch("1.0") });
       const duplicate = { ...journal, id: 9010 };
@@ -84,23 +85,18 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
     const tool = env();
     await tool.book({ monthly_mixed });
     tool.ledger.get(9001)!.registered = true;
-    const event = tool.store.records.find(r => r.record === "event")!;
-    const history = tradeHistory.read()!;
-    expect(mixedEventsMatch([event], history)).toBe(true);
-    expect(mixedEventsMatch([], history)).toBe(false);
-    expect(mixedEventsMatch([event], [])).toBe(false);
-    expect(mixedEventsMatch([{ ...event, ts: event.ts + 1 }], history)).toBe(false);
-    expect(mixedEventsMatch([{ ...event, eur_cents: -1000 }], history)).toBe(false);
-    if (mode === "corrupt") tool.store.upsert([{ ...event, eur_cents: -1000 }]);
+    const monthly = tool.ledger.get(9001)!;
+    expect(isUnchanged(monthly, () => true)).toBe(true);
+    if (mode === "corrupt") monthly.postings![0]!.amount += 1;
     const fx = setupPoolTool<LightyearFxRevaluationPayload>("book_lightyear_fx_revaluation", {
-      file_path: defaults.file_path, broker_account: 1120, fx_account: 8500, expected_usd_holding: 60,
+      statement_exported_on: defaults.statement_exported_on, file_path: defaults.file_path, broker_account: 1120, fx_account: 8500, expected_usd_holding: 60,
       as_of: mode === "earlier" ? "2026-02-19" : "2026-02-28",
     }, { journals: [...tool.ledger.values()], store: tool.store, fetch: rateFetch("1.0") });
     const dry = await fx.run({ dry_run: true });
     if (mode === "control") expect(dry.payload.plan_handle).toBeDefined();
     else {
       expect(dry.payload.plan_handle).toBeUndefined();
-      expect(JSON.stringify(dry.payload)).toContain(mode === "earlier" ? "usd_pool_month_not_effective" : "usd_pool_chain_broken");
+      expect(JSON.stringify(dry.payload)).toContain(mode === "earlier" ? "9001" : "needs_decision");
     }
   });
   it.each([["fifo", 10.50, 3050], ["weighted_average", 20.50, 2050]] as const)(
@@ -108,14 +104,14 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
       const tool = env();
       const args = { monthly_mixed, cost_basis: basis(method) };
       const { dry, exec } = await tool.book(args);
-      expect(dry.payload.mixed_summary?.rows, JSON.stringify(dry.payload)).toHaveLength(3);
+      expect(dry.payload.month?.rows, JSON.stringify(dry.payload)).toHaveLength(3);
       expect(dry.payload.cost_basis?.closing_lots).toEqual([expect.objectContaining({ carrying_cents: remaining })]);
-      expect(exec.payload.mixed_summary?.journal_id, JSON.stringify(exec.payload)).toBe(9001);
+      expect(exec.payload.month?.journal_id, JSON.stringify(exec.payload)).toBe(9001);
       expect(tool.created).toHaveLength(1);
       expect(tool.created[0]?.postings).toContainEqual({ accounts_id: 1550, type: "C", amount: cost });
       expect(tool.created[0]?.postings).toContainEqual({ accounts_id: 8330, type: "C", amount: 40 - cost });
-      expect((await tool.run(args)).payload.plan_handle).toBeUndefined();
-      expect((await tool.run({ cost_basis: basis(method) })).payload.plan_handle).toBeUndefined();
+      expect((await tool.book(args)).exec.payload).toMatchObject({ duplicates_skipped: 3, created: 0 });
+      expect((await tool.book({ cost_basis: basis(method) })).exec.payload).toMatchObject({ duplicates_skipped: 3, created: 0 });
       expect(tool.created).toHaveLength(1);
     });
 
@@ -123,9 +119,11 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
     load(sale, [ "19/02/2026 12:00:00", "OR-USD2", ...dollar.slice(2) ], dollar, next, first);
     const tool = env();
     const { exec } = await tool.book({ monthly_mixed, cost_basis: basis("weighted_average") });
-    expect(exec.payload.mixed_summary?.journal_id, JSON.stringify(exec.payload)).toBe(9001);
+    expect(exec.payload.month?.journal_id, JSON.stringify(exec.payload)).toBe(9001);
     expect(tool.created).toHaveLength(1);
-    expect(tool.store.records.filter(r => r.record === "event")).toMatchObject([{ journal_id: 9001 }, { journal_id: 9001 }]);
+    const run = await savedRun(tool);
+    expect(run.coverage.groups).toMatchObject([{ ids: [9001], keys: expect.any(Array) }]);
+    expect(run.coverage.groups[0]!.keys).toHaveLength(5);
   });
 
   it.each(["fifo", "weighted_average"])("carries a registered month forward with %s and detects later backdating", async method => {
@@ -133,9 +131,9 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
     const { exec } = await tool.book({ monthly_mixed, cost_basis: basis(method) });
     const prior = tool.ledger.get(9001)!;
     prior.registered = true;
-    load(["01/03/2026 10:00:00", "OR-MARCH", ...sale.slice(2)]);
+    load(sale, ["01/03/2026 10:00:00", "OR-MARCH", ...sale.slice(2)]);
     const args = {
-      file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-03-01_2026-03-31_en.csv",
+      file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-02-15_2026-03-31_en.csv",
       monthly_mixed: { ...monthly_mixed, month: "2026-03", reconciliation_id: "LY-202602" },
       cost_basis: { ...basis(method), lots: exec.payload.cost_basis!.closing_lots,
         as_of: "2026-02-28", reconciliation_id: "LY-202602" },
@@ -149,7 +147,7 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
     expect(tool.created).toHaveLength(1);
     tool.ledger.delete(9010);
     const final = await tool.book(args);
-    expect(final.exec.payload.mixed_summary?.journal_id).toBe(9002);
+    expect(final.exec.payload.month?.journal_id).toBe(9002);
     expect(tool.created).toHaveLength(2);
   });
 
@@ -159,7 +157,7 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
     const args = { monthly_mixed, cost_basis: basis("fifo") };
     const dry = await tool.run(args);
     expect(dry.payload.plan_handle).toBeDefined();
-    tool.store.upsert([poolOpening(24000, 20000, "1.2", "2026-01-31")]);
+    accountFacts.upsert([poolOpening(24000, 20000, "1.2", "2026-01-31")]);
     const exec = await tool.run({ ...args, plan_handle: dry.payload.plan_handle, dry_run: false });
     expect(exec.result.isError).toBe(true);
     expect(tool.create).not.toHaveBeenCalled();
@@ -171,26 +169,27 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
     const args = { monthly_mixed, cost_basis: basis("fifo") };
     tool.create.mockRejectedValueOnce(new HttpError("invalid", 400, "POST", "/journals"));
     await tool.book(args);
-    expect(tool.store.records).toHaveLength(1);
-    expect(tradeHistory.read()).toHaveLength(0);
-    expect((await tool.book(args)).exec.payload.mixed_summary?.journal_id).toBe(9001);
-    const saved = structuredClone(tradeHistory.read()!);
-    expect(validateTradeHistory(saved)).toHaveLength(1);
-    saved[0]!.mixed_summary!.rows[0]!.postings[0]![3]++;
-    expect(() => validateTradeHistory(saved)).toThrow();
+    expect(factsOf("unfinished")).toHaveLength(0);
+    expect((await tool.book(args)).exec.payload.month?.journal_id).toBe(9001);
+    const journal = tool.ledger.get(9001)!;
+    expect(isUnchanged(journal, () => true)).toBe(true);
+    journal.postings![0]!.amount++;
+    expect(isUnchanged(journal, () => true)).toBe(false);
   });
 
-  it("keeps all intents on failed month readback and does not offer a confirmation", async () => {
+  it("keeps the unfinished write on failed month readback and does not offer a confirmation", async () => {
     load(first, dollar, ["20/02/2026 10:00:00", "OR-USD3", ...dollar.slice(2)]);
     const tool = env();
     const args = { monthly_mixed, cost_basis: basis("fifo") };
-    tool.api.journals.get.mockImplementation(async id => ({ ...tool.ledger.get(id)!, title: "different" }));
+    tool.api.journals.get.mockImplementation(async id => {
+      const journal = tool.ledger.get(id)!;
+      journal.postings![0]!.amount++;
+      return journal;
+    });
     const { exec } = await tool.book(args);
-    expect(exec.payload.mixed_summary?.journal_id).toBeUndefined();
+    expect(exec.payload.month?.journal_id).toBeUndefined();
     expect(exec.payload.cost_basis).toBeUndefined();
-    expect(tool.store.records.filter(r => r.record === "event")).toMatchObject([
-      { journal_id: 9001, state: "intent" }, { journal_id: 9001, state: "intent" },
-    ]);
+    expect(factsOf("unfinished")).toMatchObject([{ number: tool.ledger.get(9001)!.document_number }]);
     expect((await tool.run(args)).payload.plan_handle).toBeUndefined();
     expect(tool.created).toHaveLength(1);
   });
@@ -208,7 +207,7 @@ describe("reconciled Lightyear sale methods and mixed month execution", () => {
   it("refuses an unproven sale, incomplete months, conflicting files and policy switches", async () => {
     const tool = env();
     const args = { cost_basis: basis("fifo"), monthly_mixed };
-    for (const extra of [{ capital_gains_file: "/tmp/fifo.csv" }, { monthly_register: true }, { skip_tickers: "AMD" },
+    for (const extra of [{ capital_gains_file: "/tmp/fifo.csv" }, { skip_tickers: "AMD" },
       { monthly_mixed: { ...monthly_mixed, reconciliation_id: "OTHER" } },
       { file_path: defaults.file_path.replace("02-28", "02-23") }]) {
       expect((await tool.run({ ...args, ...extra })).payload.plan_handle).toBeUndefined();

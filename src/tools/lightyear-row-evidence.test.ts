@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, conserved, deposit, events, files, forgetBooks, held, input, journals, keyOf, OLD_BOOKS, oldBooks, onAccount, open, openings, start, tool, TODAY, withLaterSale, type Part } from "../__fixtures__/lightyear-books.js";
+import { book, conserved, deposit, times, files, forgetBooks, held, input, journals, keyOf, OLD_BOOKS, oldBooks, onAccount, open, openings, start, tool, TODAY, withLaterSale, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
 import type { Journal } from "../types/api.js";
 
@@ -59,7 +59,7 @@ describe("a journal made by hand holds the row of a CSV that it may book", () =>
   ])("%s", async (_, rows, journal) => {
     const after = await book(rows, part, BOTH, start("fifo", 100000, [journal]));
     expect(journals(after), after.text).toHaveLength(0);
-    expect(events(after)).toEqual([]);
+    expect(rows.map(row => times(after, row))).toEqual(rows.map(() => 0));
     expect(after.text).toMatch(/own_entries: \[\{ journal_id: 8960/);
   });
   it.each([["an entry of more than two months later", entry(8960, "2026-05-12", -151)],
@@ -77,13 +77,13 @@ describe("a journal made by hand holds the row of a CSV that it may book", () =>
     const rows = [...conversion, ...rowsOf([{ at: "2026-03-12T10:00:00Z", kind: "buy", usd: 5000 }], 2)];
     const after = await book(rows, part, BOTH, start("fifo", 100000, [entry(8960, "2026-03-10", -0.28)]));
     expect(journals(after), after.text).toHaveLength(0);
-    expect(events(after)).toEqual([]);
+    expect(rows.map(row => times(after, row))).toEqual(rows.map(() => 0));
   });
 });
 
 it("a USD interest entry does not stand for a EUR payment of the same value", async () => {
   const rows = rowsOf([{ at: "2026-03-31T10:00:00Z", kind: "income", usd: 1000, interest: true }, { at: "2026-03-31T11:00:00Z", kind: "eurincome", usd: 800 }]);
-  const first = await book(rows, MARCH, ["distributions"], start("fifo", 100000)), euro = journals(first).find(journal => journal.document_number === `LY:${keyOf(rows[1]!)}`)!;
+  const first = await book(rows, MARCH, ["distributions"], start("fifo", 100000)), euro = journals(first).find(journal => journal.document_number?.startsWith(`LY:${keyOf(rows[1]!)} #`))!;
   expect(journals(first)).toHaveLength(2);
   first.env!.ledger.set(euro.id!, { ...euro, is_deleted: true });
   const { dry } = await tool("distributions", first).book(input({ ...MARCH, source: "mcp", readFrom: "2026-02-15" }, rows));
@@ -113,7 +113,7 @@ describe("books made by 0.64.0", () => {
 
 it("a conversion on its own is one new entry", async () => {
   const rows = rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "in", usd: 10000, fee: 28 }]);
-  const { dry } = await tool("trades", start("fifo", 100000)).book({ ...input(MARCH, rows), reporting_method: "efs_fair_value" });
+  const { dry } = await tool("trades", start("fifo", 100000)).book({ ...input({ ...MARCH, from: "2026-02-15" }, rows), reporting_method: "efs_fair_value" });
   expect(dry.payload, text(dry.payload)).toMatchObject({ new_entries: 1, created: 1 });
 });
 
@@ -128,7 +128,7 @@ it("the report splits a USD purchase and its fee as the journal does", async () 
 it("an income behind a held sale changes nothing in the books, whichever is booked first", async () => {
   const rows = rowsOf([{ at: "2026-03-10T09:00:00Z", kind: "sell", usd: 10100 }, { at: "2026-03-11T09:00:00Z", kind: "income", usd: 1000 }, { at: "2026-03-12T09:00:00Z", kind: "buy", usd: 5000 }]);
   const wait = await book(rows, { ...MARCH, withoutLots: true }, BOTH, start("fifo", 100000));
-  expect(events(wait).map(event => event.kind)).toEqual(["distribution_in"]);
+  expect(rows.map(row => times(wait, row))).toEqual([0, 1, 0]);
   const later = await book(rows, MARCH, BOTH, wait), direct = await book(rows, MARCH, BOTH, start("fifo", 100000));
   expect(held(later)).toEqual(held(direct));
   for (const id of [1120, 8320, 8500]) expect(onAccount(later, id)).toBe(onAccount(direct, id));

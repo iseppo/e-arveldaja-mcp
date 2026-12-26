@@ -6,10 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
-import { poolDistribution, poolJournal, sourceDigestOf, poolOpening, rateFetch, setupPoolTool, type FetchMock } from "../__fixtures__/lightyear-pool-harness.js";
+import { poolJournal, poolOpening, rateFetch, setupPoolTool, type FetchMock } from "../__fixtures__/lightyear-pool-harness.js";
 import type { Account, AccountDimension, Journal } from "../types/api.js";
 import type { LightyearTradesPayload } from "../tools/lightyear-investments.js";
-import { canonicalPoolPostings, defaultUsdPoolStore } from "./usd-pool.js";
+import { canonicalPoolPostings } from "./journal-evidence.js";
+import { accountFacts } from "./account-facts.js";
+import { bookedIncome, refOf } from "../__fixtures__/lightyear-pool-view.js";
+import { baseNumber } from "./numbers.js";
 import { GetOnlyHttpClient, compareWithBooks, parseRebuildArgs, renderRebuildReport, safeDocumentNumber, simulateLightyearYear, type ProposedJournal, type RebuildAccounts, type RebuildOpening } from "./rebuild.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -30,7 +33,7 @@ const ACCOUNTS: RebuildAccounts = {
   broker_account: 1120, investment_account: 1550, income_account: 8320, interest_account: 8400, fund_distribution_account: 8320,
   reward_account: 8600, tax_account: 8610, trade_fee_account: 8335, distribution_fee_account: 8610, gain_account: 8330, loss_account: 8335, fx_account: 8500,
 };
-const TOOL_ACCOUNTS = { investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
+const TOOL_ACCOUNTS = { statement_exported_on: "2026-11-10", investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
 
 const buy = (ts: string, ref: string, gross: string, fee = "0", ccy = "USD"): string[] =>
   [ts, ref, "NVDA", "US67066G1040", "Buy", "1", ccy, (Number(gross) - Number(fee)).toFixed(2), gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
@@ -92,7 +95,7 @@ describe("simulateLightyearYear accounts as the booking tools", () => {
     ...(chart ? { chart } : {}),
   });
   const postingsOf = (journals: readonly ProposedJournal[], ref: string) =>
-    journals.find(journal => journal.document_number === `LY:${ref}`)?.postings.map(p => [p.type, p.accounts_id, p.accounts_dimensions_id, p.amount_cents]);
+    journals.find(journal => journal.document_number === `LY:${refOf(ROWS, ref)}`)?.postings.map(p => [p.type, p.accounts_id, p.accounts_dimensions_id, p.amount_cents]);
 
   it("books a distribution fee on the distribution fee account (8610), not the trade fee account", async () => {
     const sim = await run();
@@ -115,7 +118,7 @@ describe("simulateLightyearYear accounts as the booking tools", () => {
     };
     const sim = await run(ambiguous);
     expect(sim.journals.filter(journal => journal.source === "distribution")).toEqual([]);
-    expect(sim.reviews).toEqual([expect.objectContaining({ reference: "RW-TESTRWD001", source: "distribution", status: "account_validation_failed" })]);
+    expect(sim.reviews).toEqual([expect.objectContaining({ reference: refOf(ROWS, "RW-TESTRWD001"), source: "distribution", status: "account_validation_failed" })]);
   });
 });
 
@@ -166,13 +169,13 @@ describe("simulateLightyearYear (plan Q5)", () => {
     // Production run: the same statement, the dividends booked first (0.60 / 0.21 USD at 1.1500 → €0.52 / €0.18).
     mockedReadFileCapped.mockImplementation(async (path: string) => Buffer.from(path === GAINS_PATH ? gainsCsv(APRIL_GAINS) : lightyearStatementCsv(APRIL), "utf8"));
     const env = setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", TOOL_ACCOUNTS, {
-      pool: [poolOpening(37, 31, "1.1935", "2026-03-31"), poolDistribution("DD-TESTQ4G1", "2026-04-02T10:00:00Z", 60, 52, 601, undefined, sourceDigestOf(APRIL, "DD-TESTQ4G1")), poolDistribution("DD-TESTQ4G2", "2026-04-06T10:00:00Z", 21, 18, 602, undefined, sourceDigestOf(APRIL, "DD-TESTQ4G2"))],
-      journals: [poolJournal(601, "DD-TESTQ4G1", 52), poolJournal(602, "DD-TESTQ4G2", 18)],
+      pool: [poolOpening(37, 31, "1.1935", "2026-03-31")],
+      journals: [bookedIncome(APRIL, 601, "DD-TESTQ4G1", 52), bookedIncome(APRIL, 602, "DD-TESTQ4G2", 18)],
       fetch: rateFetch("1.1500", APRIL_RATES),
     });
-    await env.book({ capital_gains_file: GAINS_PATH });
-    expect(env.created).toHaveLength(10);
-    const produced = env.created.map(entry => ({ document_number: entry.document_number, postings: canonicalPoolPostings(entry.postings ?? []) }));
+    const attempt = await env.book({ capital_gains_file: GAINS_PATH });
+    expect(env.created, JSON.stringify(attempt.dry.payload)).toHaveLength(10);
+    const produced = env.created.map(entry => ({ document_number: baseNumber(entry.document_number!), postings: canonicalPoolPostings(entry.postings ?? []) }));
     const simulated = sim.journals.filter(journal => journal.source === "trade").map(journal => ({ document_number: journal.document_number, postings: journal.postings }));
     expect(simulated).toEqual(produced);
     expect(sim.journals.filter(journal => journal.source === "distribution").map(journal => journal.postings)).toEqual([
@@ -198,7 +201,7 @@ describe("simulateLightyearYear (plan Q5)", () => {
       ecb: { fetch: rateFetch("1"), today: () => "2026-10-31", now: () => new Date("2026-10-31T08:00:00Z"), cache: new Map() },
     });
     expect(sim.monthEnds).toEqual([expect.objectContaining({ month: "2026-02", usd_cents: 11000, eur_cents: 11000 })]);
-    expect(sim.journals.map(journal => journal.document_number)).toEqual(["LY:RW-TESTGAP02"]);
+    expect(sim.journals.map(journal => journal.document_number)).toEqual(["LY:" + refOf(rows, "RW-TESTGAP02")]);
     expect(sim.reviews).toEqual([]);
   });
 
@@ -220,8 +223,8 @@ describe("simulateLightyearYear (plan Q5)", () => {
     ])("%s: the pool purchase is a gap review and no month-end holding is reported", async (_label, statementPeriod) => {
       const sim = await run(statementPeriod);
       if (statementPeriod === null || statementPeriod.from !== "2026-01-01") {
-        expect(reviewCode(sim.warnings, "OR-TESTCOV1")).toBe("usd_pool_statement_gap");
-        expect(sim.journals.some(journal => journal.document_number === "LY:OR-TESTCOV1")).toBe(false);
+        expect(reviewCode(sim.warnings, refOf(rows, "OR-TESTCOV1"))).toBe("usd_pool_statement_gap");
+        expect(sim.journals.some(journal => journal.document_number === "LY:" + refOf(rows, "OR-TESTCOV1"))).toBe(false);
       }
       expect(sim.monthEnds).toEqual([]);
       expect(sim.warnings.some(warning => warning.includes("[usd_pool_statement_gap]") && warning.includes("month-end"))).toBe(true);
@@ -244,7 +247,7 @@ describe("simulateLightyearYear (plan Q5)", () => {
 
     it("an export covering the opening through the report end books the purchase and reports USD 50 / €50", async () => {
       const sim = await run({ from: "2026-01-01", to: "2026-02-28" });
-      expect(sim.journals.map(journal => journal.document_number)).toEqual(["LY:OR-TESTCOV1"]);
+      expect(sim.journals.map(journal => journal.document_number)).toEqual(["LY:" + refOf(rows, "OR-TESTCOV1")]);
       expect(sim.monthEnds).toEqual([expect.objectContaining({ month: "2026-02", usd_cents: 5000, eur_cents: 5000 })]);
       expect(sim.reviews).toEqual([]);
     });
@@ -253,7 +256,7 @@ describe("simulateLightyearYear (plan Q5)", () => {
   it("statement days set the month: 31/03 23:59:59 is March, 01/04 00:00:00 is April", async () => {
     const rows = [buy("31/03/2026 23:59:59", "OR-TESTMB1", "10.00", "0", "EUR"), buy("01/04/2026 00:00:00", "OR-TESTMB2", "11.00", "0", "EUR")];
     const sim = await simulate(rows, { as_of: "2025-12-31", usd_cents: 0, eur_cents: 0, rate: "1" });
-    expect(sim.journals.map(journal => [journal.document_number, journal.date.slice(0, 7)])).toEqual([["LY:OR-TESTMB1", "2026-03"], ["LY:OR-TESTMB2", "2026-04"]]);
+    expect(sim.journals.map(journal => [journal.document_number, journal.date.slice(0, 7)])).toEqual([["LY:" + refOf(rows, "OR-TESTMB1"), "2026-03"], ["LY:" + refOf(rows, "OR-TESTMB2"), "2026-04"]]);
   });
 
   describe("refusal parity: the rebuild stops where the trades dry run reviews", () => {
@@ -281,9 +284,10 @@ describe("simulateLightyearYear (plan Q5)", () => {
         pool: [poolOpening(10000, 9000, "1.1111111111")],
       }).run({ dry_run: true });
       const sim = await simulate(rows, opening);
-      for (const ref of refs) {
+      for (const id of refs) {
+        const ref = refOf(rows, id);
         const code = reviewCode(dry.payload.warnings, ref);
-        expect(code, ref).toBeDefined();
+        expect(code, JSON.stringify(dry.payload)).toBeDefined();
         expect(reviewCode(sim.warnings, ref), ref).toBe(code);
         expect(sim.journals.some(journal => journal.document_number === `LY:${ref}`)).toBe(false);
       }
@@ -296,11 +300,11 @@ describe("simulateLightyearYear (plan Q5)", () => {
     try {
       const bundle = join(dir, "accounting-rules");
       process.env.EARVELDAJA_RULES_DIR = bundle;
-      const file = join(dir, "lightyear-usd-pool.json");
-      writeFileSync(file, JSON.stringify({ records: [{ record: "checkpoint" }, { record: "event", state: "intent" }] }));
+      const file = join(dir, "lightyear-account.json");
+      writeFileSync(file, JSON.stringify({ records: [{ kind: "start" }, { kind: "unfinished" }] }));
       const before = createHash("sha256").update(readFileSync(file)).digest("hex");
       const listing = readdirSync(dir).sort();
-      const spies = (["read", "upsert", "remove", "reset"] as const).map(method => vi.spyOn(defaultUsdPoolStore, method));
+      const spies = (["read", "upsert", "remove", "reset"] as const).map(method => vi.spyOn(accountFacts, method));
       const sim = await simulate(APRIL, APRIL_OPENING, { gains: APRIL_GAINS, fetch: rateFetch("1.1500", APRIL_RATES) });
       expect(sim.journals.length).toBeGreaterThan(0);
       for (const spy of spies) expect(spy).not.toHaveBeenCalled();

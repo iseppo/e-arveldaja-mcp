@@ -1328,7 +1328,8 @@ describe("registerPrompts", () => {
     // Earlier duplicate drafts are reviewed separately, never folded into the confirm call.
     expect(text).toContain("pending_duplicate_journals");
     expect(text).toContain("never add them to the confirm call on your own");
-    expect(text).toContain("For an entry with `snapshot_mismatch`");
+    expect(text).toContain("For a changed or disputed entry,");
+    expect(text).toContain("own_entries: [{ journal_id, question_id, books: [references] }]");
     expect(text).toContain("never ask approval for it as a matching draft");
     // Confirmation runs the server's <=500-id batches and inspects each result.
     expect(text).toContain("run every approved `next_actions` batch as given");

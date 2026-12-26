@@ -31,7 +31,8 @@ export const samePositions = (a: readonly Lot[], b: readonly Lot[], method: Open
 const quantityOf = (row: AccountStatementRow) => row.quantity_text ?? String(row.quantity), name = (reference: string) => wrapUntrustedOcr("LY:" + reference) ?? "", euros = (cents: number) => (cents / 100).toFixed(2);
 
 export function replayPositions(input: {
-  opening: Opening;
+  opening?: Opening;
+  since?: string;
   /** Every order of the list, with the row it comes from. Cash funds have no positions. */
   orders: ReadonlyArray<{ trade: InvestmentTrade; row: AccountStatementRow }>;
   /** EUR cents that a purchase adds to the investment account. Undefined when they are not known. */
@@ -44,12 +45,14 @@ export function replayPositions(input: {
   /** The last day to look at. */
   through: string;
 }): Positions {
-  const { opening, coverage } = input, { method, as_of, reconciliation_id } = opening, source = { method, as_of, reconciliation_id };
+  const { opening, coverage } = input, as_of = opening?.as_of ?? input.since!, method = opening?.method;
+  // A broker report supplies the cost, but an unresolved earlier order still holds a sale.
+  const source = opening && { method: opening.method, as_of, reconciliation_id: opening.reconciliation_id };
   const positions = new Map<string, Lot[]>(), blocked = new Map<string, string>(), costs = new Map<string, Cost>(), notes: string[] = [];
   const add = (lot: Lot) => {
     const held = positions.get(lot.isin) ?? [], [current] = held;
-    if (method === "weighted_average") held.splice(0, held.length, { ...lot, reference: `AVG-${lot.isin}`, ...(current ? { acquired_on: current.acquired_on < lot.acquired_on ? current.acquired_on : lot.acquired_on, quantity: decimal(units(current.quantity) + units(lot.quantity)), carrying_cents: current.carrying_cents + lot.carrying_cents } : {}) });
-    else held.push({ ...lot });
+    if (method === "weighted_average") held.splice(0, held.length, { ...lot, quantity: decimal(units(lot.quantity)), reference: `AVG-${lot.isin}`, ...(current ? { acquired_on: current.acquired_on < lot.acquired_on ? current.acquired_on : lot.acquired_on, quantity: decimal(units(current.quantity) + units(lot.quantity)), carrying_cents: current.carrying_cents + lot.carrying_cents } : {}) });
+    else held.push({ ...lot, quantity: decimal(units(lot.quantity)) });
     positions.set(lot.isin, held);
   };
   const relieve = (isin: string, quantity: string): OrderCostBasis | string => {
@@ -65,11 +68,15 @@ export function replayPositions(input: {
       if (has === sold) held.shift(); else { first.quantity = decimal(has - sold); first.carrying_cents -= cost; }
       remaining -= sold;
     }
-    return { ...source, quantity: decimal(units(quantity)), carrying_cents, allocations };
+    return { ...source!, quantity: decimal(units(quantity)), carrying_cents, allocations };
   };
-  for (const lot of opening.lots) add({ ...lot, quantity: decimal(units(lot.quantity)) });
+  for (const lot of opening?.lots ?? []) add({ ...lot, quantity: decimal(units(lot.quantity)) });
 
-  const orders = input.orders.filter(({ trade }) => trade.date > as_of && trade.date <= input.through).sort((a, b) => a.trade.date.localeCompare(b.trade.date) || a.trade.datetime.localeCompare(b.trade.datetime) || (a.trade.reference < b.trade.reference ? -1 : 1));
+  const orders = input.orders.filter(({ trade }) => {
+    if (trade.date > input.through) return false;
+    const state = coverage.of(trade.reference);
+    return trade.date > as_of || state.state === "disputed" || (state.state === "open" && trade.date > (input.since ?? as_of));
+  }).sort((a, b) => a.trade.date.localeCompare(b.trade.date) || a.trade.datetime.localeCompare(b.trade.datetime) || (a.trade.reference < b.trade.reference ? -1 : 1));
   const seconds = new Map<string, number>();
   for (const { trade } of orders) { const key = trade.isin + trade.datetime; seconds.set(key, (seconds.get(key) ?? 0) + 1); }
   const groupOf = new Map(coverage.groups.flatMap(group => group.keys.map(key => [key, group] as const)));
@@ -90,6 +97,7 @@ export function replayPositions(input: {
     const stop = (message: string) => { costs.set(reference, { ok: false, message }); block(message); };
     const before = blocked.get(isin), isOdd = !validStatementOrder(row) || Number(quantityOf(row)) !== row.quantity;
     if (state.state === "booked") {
+      if (!source) continue;
       if (isOdd) { block("Check its quantity, price and fee against the original statement."); continue; }
       const own = isBuy ? input.debitOf(trade) : undefined;
       if (isBuy) {
@@ -110,9 +118,14 @@ export function replayPositions(input: {
       continue;
     }
     if (state.state === "none") continue;
+    if (trade.date <= as_of && state.state === "open") { stop(`The order predates the confirmed positions of ${as_of}. Confirm the opening again with reconciled lots.`); continue; }
     const held = input.held.get(reference) ?? (state.state === "disputed" ? state.message : undefined);
     if (held !== undefined) { stop(held); continue; }
     if (!input.planned.has(reference)) { block("It is not booked."); continue; }
+    if (!source) {
+      if (!isBuy && before) stop(before);
+      continue;
+    }
     if (isOdd) { stop(`Check order identity, price, quantity and fees on statement row ${(row.file_row ?? row.row_index) + 2}.`); continue; }
     if (seconds.get(isin + trade.datetime)! > 1) { stop("Two orders in one security have the same second, so Lightyear does not show which came first. The owner books them by hand in their order and names them in own_entries."); continue; }
     if (isBuy) {

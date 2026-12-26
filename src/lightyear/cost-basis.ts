@@ -2,7 +2,7 @@ import { ORDER_REFERENCE } from "./movement-key.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { isStrictDate } from "../strict-date.js";
-import type { AccountStatementRow } from "./csv.js";
+import { unknownLightyearTypes, type AccountStatementRow } from "./csv.js";
 import { matchesOrderPrice, moneyToSafeCents } from "./fx.js";
 
 const isinPattern = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/;
@@ -62,6 +62,7 @@ export type ReportingMethod = "efs_micro_abridged_cost" | "efs_fair_value";
 export type MethodChange = z.infer<typeof methodChangeSchema>;
 /** Marks sales booked from Lightyear's average cost report. Sales without it, from before or from the FIFO report, keep their title. */
 export const AVERAGE_COST_TITLE = " (kaalutud keskmine)";
+export const methodTitle = (method: CostMethod) => method === "fifo" ? " (FIFO)" : AVERAGE_COST_TITLE;
 export const COST_METHOD_NAMES: Record<CostMethod, string> = { fifo: "FIFO", weighted_average: "weighted average" };
 type Lot = CostBasisInput["lots"][number];
 type Source = Pick<CostBasisInput, "method" | "as_of" | "reconciliation_id">;
@@ -88,6 +89,11 @@ export function lotsDigest(lots: readonly Lot[]): string {
   return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
 }
 export class CostBasisError extends Error {}
+
+/** An unrecognised event may change the quantity or carrying value of securities. */
+export function requireKnownMovements(rows: readonly AccountStatementRow[]): void {
+  if (unknownLightyearTypes(rows).count) throw new CostBasisError("The statement contains an unrecognised movement. Check for splits or other changes in holdings. Confirm a new start with reconciled lots after such a change.");
+}
 
 const scale = 1_000_000_000n;
 export function units(text: string): bigint {

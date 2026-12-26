@@ -20,7 +20,7 @@ describe("the list of movements", () => {
   });
   it("takes a file as complete a week before its last day, or by the day on which the owner exported it", () => {
     expect(fileThrough("2026-03-31")).toBe("2026-03-24");
-    expect(fileThrough("2026-03-31", "2026-04-02")).toBe("2026-03-25");
+    expect(fileThrough("2026-03-31", "2026-04-02")).toBe("2026-03-26");
     expect(fileThrough("2026-03-31", "2026-05-02")).toBe("2026-03-31");
   });
   it("leaves out what is not complete yet, and what lies long before the start", () => {

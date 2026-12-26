@@ -5,11 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { initAccountingRulesConnection, resetAccountingRulesCache } from "../accounting-rules.js";
 import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
-import { book, deposit, events, files, forgetBooks, start, tool, TODAY, type Books } from "../__fixtures__/lightyear-books.js";
+import { book, deposit, journals, files, forgetBooks, start, TODAY, type Books } from "../__fixtures__/lightyear-books.js";
 import { movement } from "../__fixtures__/lightyear-moves.js";
-import { movementRegister } from "../lightyear/movement-register.js";
-import { tradeHistory } from "../lightyear/trade-history.js";
-import { createUsdPoolStore } from "../lightyear/usd-pool.js";
+import { movementStore, savedMovements } from "../lightyear/movement-list.js";
+import { accountFacts, factsOf } from "../lightyear/account-facts.js";
 
 /** EARVELDAJA_RULES_FILE: Lightyear keeps its records in a folder beside the rules file. */
 vi.mock("../bounded-read.js", async () => ({ ...(await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js")), readFileCapped: vi.fn() }));
@@ -37,14 +36,17 @@ const ROWS = [["10T09:00:00", "in", 20000], ["10T09:00:01", "buy", 20000], ["11T
   .map(([at, kind, usd], index) => movement({ id: index + 1, at: `2026-04-${at}Z`, kind: kind as "in", usd: Number(usd) }));
 
 it.each(["csv", "mcp"] as const)("books and remembers beside the rules file, for one company only (%s)", async source => {
-  const store = createUsdPoolStore(), own = () => { store.reset(); tradeHistory.reset(); movementRegister.reset(); return [store.read()!.length, tradeHistory.read()!.length, movementRegister.read()!.length]; };
-  const env = tool("trades", books);
-  const after = await book(ROWS, { source, from: "2026-04-02", through: "2026-04-30", readFrom: "2020-01-01" }, ["distributions", "trades"], { ...books, lots: [], env: { ...env, store: store as unknown as typeof env.store } }, { first: [deposit("2026-04-02T08:00:00Z")] });
-  expect(events(after), after.text).toHaveLength(4);
-  expect(existsSync(join(`${file}.data`, "lightyear-usd-pool.json"))).toBe(true);
+  const own = () => {
+    accountFacts.reset(); movementStore.reset();
+    const scope = factsOf("start")[0];
+    return [factsOf("start").length, factsOf("lots").length, scope ? savedMovements(scope).size : 0];
+  };
+  const after = await book(ROWS, { source, from: "2026-04-02", through: "2026-04-30", readFrom: "2020-01-01" }, ["distributions", "trades"], { ...books, lots: [] }, { first: [deposit("2026-04-02T08:00:00Z")] });
+  expect(journals(after).length + after.settled!.free.size, after.text).toBe(4);
+  expect(existsSync(join(`${file}.data`, "lightyear-account.json"))).toBe(true);
   expect(readFileSync(file, "utf8")).toBe(RULES);
   const kept = own();
-  expect(kept).toEqual([5, 1, source === "mcp" ? 7 : 1]);
+  expect(kept).toEqual([1, 1, 5]);
   company("two");
   expect(own()).toEqual([0, 0, 0]);
   company("one");

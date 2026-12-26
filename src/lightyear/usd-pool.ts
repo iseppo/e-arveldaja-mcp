@@ -3,6 +3,7 @@ import type { PoolStatementRow } from "./pool-statement.js";
 /** The arithmetic of the USD at Lightyear: cash and the USD cash fund at 1.00 together, at their average EUR cost. All amounts are cents. */
 
 export type UsdPoolReviewCode =
+  | "usd_pool_source_unbound"
   | "usd_pool_unavailable"
   | "usd_pool_account_unknown"
   | "usd_pool_event_unregistered"
@@ -21,6 +22,7 @@ export type UsdPoolReviewCode =
   | "usd_pool_row_unplaceable";
 
 export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
+  usd_pool_source_unbound: "The USD amounts must be in whole cents. Check the original statement before booking.",
   usd_pool_unavailable: "Cannot check prior Lightyear bookings. Restore the company's rules folder (EARVELDAJA_RULES_DIR, or the .data folder beside EARVELDAJA_RULES_FILE) including its USD history, then preview again. Reconcile existing bookings before proceeding. Never reset history to clear a hold.",
   usd_pool_account_unknown: "The Lightyear account could not be read from the statement file name (AccountStatement-LY-<ACCOUNT>-…); pass lightyear_account.",
   usd_pool_event_unregistered: "A Lightyear journal up to this day is still a draft. Confirm it before valuing the USD.",

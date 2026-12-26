@@ -1,6 +1,7 @@
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { isStrictDate } from "../strict-date.js";
 import type { AccountScope } from "./account-facts.js";
+import { methodChangeSchema } from "./cost-basis.js";
 import { statementDayOf } from "./pool-order.js";
 
 /**
@@ -17,13 +18,22 @@ export interface EarlierTrade {
   reference: string; date: string; journal_id: number | null; kind: string; lightyear_account?: string;
   gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string };
   method_change?: { from: Method; reason: string; comparatives_considered: true };
-  mixed_summary?: { document_number?: string; rows: Array<{ reference: string; gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string } }> };
+  mixed_summary?: { document_number?: string; rows: Array<{ reference: string; date: string; tradeType: string; gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string } }> };
 }
 export const EARLIER_POOL_FILE = "lightyear-usd-pool.json", EARLIER_TRADES_FILE = "lightyear-trade-history.json";
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 export const isEarlierPoolRecord = (row: EarlierPoolRecord) => isObject(row) && (row.record === "event" || row.record === "checkpoint") && [row.ts, row.usd_cents, row.eur_cents].every(Number.isFinite) &&
   isObject(row.pool_key) && typeof row.pool_key.lightyear_account === "string" && Number.isSafeInteger(row.pool_key.broker_account);
-export const isEarlierTrade = (row: EarlierTrade) => isObject(row) && typeof row.reference === "string" && isStrictDate(row.date) && typeof row.kind === "string";
+const validBasis = (basis: EarlierTrade["cost_basis"]) => basis === undefined ||
+  (isObject(basis) && ["fifo", "weighted_average"].includes(basis.method) && isStrictDate(basis.as_of));
+export function isEarlierTrade(row: EarlierTrade): boolean {
+  if (!isObject(row) || typeof row.reference !== "string" || !isStrictDate(row.date) || typeof row.kind !== "string" || !validBasis(row.cost_basis)) return false;
+  if (row.mixed_summary !== undefined && (!Array.isArray(row.mixed_summary?.rows) || !row.mixed_summary.rows.every(member =>
+    isObject(member) && typeof member.reference === "string" && isStrictDate(member.date) && validBasis(member.cost_basis)))) return false;
+  if (row.gains_method !== undefined && (!["fifo", "weighted_average"].includes(row.gains_method) || !["Sell", "Mixed"].includes(row.kind))) return false;
+  const basis = row.cost_basis ?? row.mixed_summary?.rows.find(member => member.cost_basis)?.cost_basis;
+  return row.method_change === undefined || (!!basis && basis.method !== row.method_change?.from && methodChangeSchema.safeParse(row.method_change).success);
+}
 const checked = <T>(isRow: (row: T) => boolean) => (rows: readonly T[]) => { if (!rows.every(isRow)) throw new Error("Invalid Lightyear records of an earlier version."); return [...rows]; };
 export const earlierPoolStore = createConnectionScopedBundleStore<EarlierPoolRecord>({
   fileName: EARLIER_POOL_FILE, label: "Lightyear USD records of earlier versions", maxEntries: Number.MAX_SAFE_INTEGER, besideRulesFile: true,

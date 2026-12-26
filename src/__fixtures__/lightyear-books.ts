@@ -5,9 +5,12 @@ import { vi } from "vitest";
 import { resetAccountingRulesCache } from "../accounting-rules.js";
 import { parseAccountStatement } from "../lightyear/csv.js";
 import { factsOf } from "../lightyear/account-facts.js";
-import { earlierPoolStore, earlierTradeStore, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
+import { earlierTradeStore, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
+import type { StartFact, SavedLot } from "../lightyear/account-facts.js";
 import { baseNumber, claimOf } from "../lightyear/numbers.js";
 import { memberHash } from "../lightyear/movement-key.js";
+import { replayPositions } from "../lightyear/positions.js";
+import { extractTrades } from "../lightyear/trade-extraction.js";
 import { openRun } from "../lightyear/run.js";
 import { STATE_STORE_FILES } from "../tools/accounting-data-transfer.js";
 import type { Journal } from "../types/api.js";
@@ -56,6 +59,7 @@ export type Source = "csv" | "mcp";
 export type Order = readonly Exclude<Name, "revaluation" | "parse">[];
 export type Method = "fifo" | "weighted_average";
 export interface Books {
+  opening?: StartFact;
   method: Method; env?: Env; lots: unknown[]; text: string;
   /** The answers of every round; `text` holds the last one. */
   log?: string; refused?: boolean;
@@ -92,7 +96,7 @@ export function tool(name: Name, { env, ...books }: Books): Env {
   return setupPoolTool<Payload>(DEFAULTS[name][0], { ...account, ...DEFAULTS[name][1] }, {
     fetch: rateFetch("1.25", RATES), ...(books.bareList ? { bareList: true } : {}),
     ...(env ? { store: env.store, journals: [...env.ledger.values()].filter(journal => journal.id !== BANK_JOURNAL.id).map(journal => ({ ...journal, registered: true })) }
-      : { journals: [...books.journals ?? []], ...(books.earlier ? { earlier: books.earlier } : {}), pool: books.usd === null || books.earlier ? [] : [poolOpening(books.usd, books.usd * 0.9, "1.111111", "2026-02-28")] }) });
+      : { journals: [...books.journals ?? []], ...(books.earlier ? { earlier: books.earlier } : {}), pool: books.opening ? [books.opening] : books.usd === null || books.earlier ? [] : [poolOpening(books.usd, books.usd * 0.9, "1.111111", "2026-02-28")] }) });
 }
 export const dayBefore = (day: string) => new Date(Date.parse(day) - 86400000).toISOString().slice(0, 10);
 export const dayAfter = (day: string) => new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
@@ -188,6 +192,8 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
     if (round > 0 && saved() === before[0] && now.env!.ledger.size === before[1] && (now.confirmed ?? 0) === confirmed && !answers.size && !isAgain) break;
   }
   now.settled = await settled(now.env!, rows);
+  // A held order prevents a closing certificate. Check the actual booked lots even then.
+  if (!part.withoutLots && now.settled.positions && !now.text.includes('"closing_lots"')) now.lots = now.settled.positions;
   if (process.env.LY_SEED) console.log(JSON.stringify(part), order.join(), content(now), [...now.text.matchAll(/"(?:error|skip_reason)":"[^"]{0,420}|FX review.{0,200}/g)].map(match => match[0]));
   return now;
 }
@@ -219,21 +225,27 @@ export const sums = (books: Books) => JSON.stringify([1120, 1550, 8320, 8330, 83
 /** The confirmed start, when there is one. */
 export const openings = (_: Books) => factsOf("start");
 /** The USD and its EUR value as the tools work them out, and the conversions that need no entry. */
-export interface Settled { held: Held; free: ReadonlySet<string> }
+export interface Settled { positions?: SavedLot[]; held: Held; free: ReadonlySet<string>; answers: ReturnType<typeof factsOf<"answer">> }
 export async function settled(env: Env, rows: readonly Row[]): Promise<Settled> {
   const { lightyear_account, broker_account } = account, scope = { lightyear_account, broker_account, broker_dimension_id: null };
   const run = await openRun({ api: env.api as unknown as Parameters<typeof openRun>[0]["api"], scope, ecb: { fetch: env.fetch, today: () => TODAY, now: () => new Date(`${TODAY}T08:00:00Z`), cache: new Map() } });
-  if ("code" in run) return { held: EMPTY, free: new Set() };
+  if ("code" in run) return { held: EMPTY, free: new Set(), answers: [] };
   const replay = run.replay(new Set()), { usd_cents: usd, eur_cents: eur } = replay.at("9999-12-31");
   const isFree = (row: Row) => { if (row.kind !== "in" && row.kind !== "out") return false; const key = keyOf(row), value = run.coverage.of(key).state === "open" ? replay.of(key) : undefined; return value?.ok === true && value.eur === -row.eur && row.fee === 0; };
-  return { held: { usd, eur }, free: new Set(rows.filter(isFree).map(keyOf)) };
+  const opening = factsOf("lots", scope)[0];
+  const positions = opening && replayPositions({
+    opening, coverage: run.coverage, investment_account: 1550, through: run.covered, planned: new Set(), held: new Map(),
+    orders: extractTrades(run.rows).trades.filter(trade => !trade.cash_equivalent).map(trade => ({ trade, row: run.rows[trade.row_index]! })),
+    debitOf: () => undefined,
+  }).lots;
+  return { ...(positions ? { positions } : {}), held: { usd, eur }, answers: factsOf("answer"), free: new Set(rows.filter(isFree).map(keyOf)) };
 }
 export const held = (books: Books): Held => books.settled!.held;
 /** Everything the books hold, without references: the two sources have their own. */
 export const content = (books: Books) => [
-  ...journals(books).map(journal => JSON.stringify([journal.effective_date, journal.title, (journal.postings ?? []).map(({ accounts_id, type, amount }) => [accounts_id, type, amount]).sort()])),
+  ...journals(books).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title, (journal.postings ?? []).map(({ accounts_id, type, amount }) => [accounts_id, type, amount]).sort()])),
   JSON.stringify(held(books)),
-  ...(books.lots as Array<{ isin: string; acquired_on: string; quantity: string; carrying_cents: number }>).map(({ isin, acquired_on, quantity, carrying_cents }) => JSON.stringify([isin, acquired_on, Number(quantity), carrying_cents])),
+  ...(books.lots as SavedLot[]).map(({ isin, reference, acquired_on, quantity, carrying_cents }) => JSON.stringify([isin, reference, acquired_on, Number(quantity), carrying_cents])),
 ].sort();
 export const same = (one: Books, other: Books) => JSON.stringify(content(one)) === JSON.stringify(content(other));
 /** Another id of the same Lightyear account. */
@@ -248,7 +260,7 @@ export const refsOf = (row: Row) => [keyOf(row), row.ref];
 export const times = (books: Books, row: Row) => {
   const refs = refsOf(row), hashes = refs.map(memberHash), live = new Set([...books.env!.ledger.values()].filter(journal => !journal.is_deleted).map(journal => journal.id));
   const isIn = (journal: Journal) => { const number = baseNumber(String(journal.document_number ?? "")), claim = claimOf(number); return !journal.is_deleted && (claim?.kind === "month" ? hashes.some(hash => claim.members.includes(hash)) : refs.some(ref => number === `LY:${ref}`)); };
-  const answers = factsOf("answer").filter(answer => live.has(answer.journal_id) && answer.books.some(key => refs.includes(key)));
+  const answers = (books.settled?.answers ?? factsOf("answer")).filter(answer => live.has(answer.journal_id) && answer.books.some(key => refs.includes(key)));
   return new Set([...journals(books).filter(isIn).map(journal => journal.id), ...answers.map(answer => answer.journal_id)]).size + (books.settled?.free.has(keyOf(row)) ? 1 : 0);
 };
 /** Whether the last answers of the tools name the row. */
@@ -269,8 +281,13 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (!books.refused && rows.some(row => row.kind !== "fund" && !(skip && isSkipped(row)) && !booked.includes(row) && !named(books, row))) found.push("1 missing");
   // The average cost of what leaves depends on every earlier movement. Income and a purchase of USD have a value of their own.
   const place = (row: Row) => row.at + (row.usd < 0 ? 1 : 0), first = rows.filter(row => row.kind !== "fund" && row.usd !== 0 && !booked.includes(row)).map(place).sort()[0];
-  if (first !== undefined && booked.some(row => !seen(row) && !["fund", "income", "in"].includes(row.kind) && row.usd !== 0 && place(row) > first)) found.push("2 booked behind a held row");
-  const model = valued(booked, before, rateOf), moved = (id: number) => onAccount(books, id) - already(id);
+  if (first !== undefined && booked.some(row => !seen(row) && row.usd < 0 && place(row) > first)) found.push("2 booked behind a held row");
+  const prior = valued(booked.filter(seen), before, rateOf);
+  const model = valued(booked.map(row => {
+    // A settled outflow keeps the EUR it took before a late inflow appeared.
+    const step = prior.steps.get(row.id);
+    return step && row.usd < 0 ? { ...row, entered: step.broker - row.eur } : row;
+  }), before, rateOf), moved = (id: number) => onAccount(books, id) - already(id);
   if (after.usd !== model.usd) found.push("2 pool USD is not the USD of the booked rows");
   if (after.eur !== model.eur) found.push("2 EUR value of the USD");
   if (moved(8500) !== model.fx) found.push("2 exchange result");
@@ -279,8 +296,40 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (moved(1120) !== model.broker) found.push("2 broker account");
   if (moved(8320) + moved(8400) !== -model.income) found.push("2 income");
   if (moved(8610) !== model.tax) found.push("2 withheld tax");
-  // Only a sale has a result. What is not a fee on these accounts then belongs to it, and the lots show whether it is right.
-  if (!booked.some(row => row.kind === "sell") && (moved(8335) !== model.fees || moved(8330) !== 0)) found.push("2 fees");
+  // Each synthetic order is for one share. Work out its cost independently, including each residual cent.
+  const positions = LOTS.map(row => ({ ...row })), amounts = new Map<string, number>();
+  let gains = 0, losses = 0;
+  for (const row of booked.slice().sort((a, b) => a.at.localeCompare(b.at))) {
+    if (!["sell", "buy", "eurbuy"].includes(row.kind)) continue;
+    const isin = String(row.twin.rows[0]![3]), first = positions.find(lot => lot.isin === isin);
+    const convert = (cents: number) => Math.round(cents * 100 / Math.round(rateOf(row.at.slice(0, 10)) * 100));
+    const amount = row.usd ? convert(Math.abs(row.usd)) : -row.eur, fee = convert(row.cost ?? 0);
+    if (row.kind === "sell") {
+      if (!first) { found.push("2 sale without holdings"); continue; }
+      const cost = Math.round(first.carrying_cents / Number(first.quantity)), gain = amount + fee - cost;
+      first.carrying_cents -= cost;
+      first.quantity = String(Number(first.quantity) - 1);
+      if (first.quantity === "0") positions.splice(positions.indexOf(first), 1);
+      gains += Math.max(0, gain);
+      losses += Math.max(0, -gain);
+      amounts.set(keyOf(row), -cost);
+    } else {
+      amounts.set(keyOf(row), amount - fee);
+      if (books.method === "weighted_average" && first) {
+        first.quantity = String(Number(first.quantity) + 1);
+        first.carrying_cents += amount - fee;
+      } else positions.push({ isin, reference: keyOf(row), acquired_on: row.at.slice(0, 10), quantity: "1", carrying_cents: amount - fee });
+    }
+  }
+  if (lots) {
+    for (const journal of journals(books)) {
+      const expected = amounts.get(baseNumber(String(journal.document_number)).slice(3));
+      if (expected !== undefined && signed(journal.postings?.filter(posting => posting.accounts_id === 1550)) !== expected) found.push("2 investment by security");
+    }
+    const detail = (items: SavedLot[]) => JSON.stringify(items.map(({ isin, acquired_on, quantity, carrying_cents }) => [isin, acquired_on, Number(quantity), carrying_cents]).sort());
+    if (!books.refused && detail(positions) !== detail(books.lots as SavedLot[])) found.push("2 lot detail");
+  }
+  if (moved(8335) !== model.fees + losses || moved(8330) !== -gains) found.push("2 fees or realised gains");
   if (journals(books).some(journal => signed(journal.postings) !== 0)) found.push("2 unbalanced journal");
   if (lots && !books.refused && onAccount(books, 1550) !== books.lots.reduce<number>((sum, lot) => sum + (lot as { carrying_cents: number }).carrying_cents, 0) - LOT_CENTS) found.push("2 lots");
   if (books.unopened) found.push("6 an opening that is asked for is refused");

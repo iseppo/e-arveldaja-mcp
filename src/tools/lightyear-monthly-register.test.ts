@@ -4,17 +4,19 @@ import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { HttpError } from "../http-client.js";
-import { tradeHistory } from "../lightyear/trade-history.js";
+import { factsOf } from "../lightyear/account-facts.js";
+import { savedRun } from "../__fixtures__/lightyear-pool-view.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
 vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
-const options = { monthly_register: true, reporting_method: "efs_fair_value" };
+const feb = { month: "2026-02", complete_statement_confirmed: true, balances_and_fees_reconciled: true, reconciliation_id: "FEB" };
+const options = { monthly_mixed: feb, reporting_method: "efs_fair_value" };
 const defaults = { investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335, fx_account: 8500 };
 const env = (opening = false) => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", defaults,
-  { pool: opening ? [poolOpening(12000, 10000, "1.2")] : [], fetch: rateFetch("1.2") });
+  { pool: [opening ? poolOpening(12000, 10000, "1.2") : poolOpening(0, 0, "1.2")], fetch: rateFetch("1.2") });
 const first = ["10/02/2026 11:15:16", "OR-ETF", "VWCE", "IE00BK5BQT80", "Buy", "1", "EUR", "25", "25.50", "", "0.50", "25", "0"];
 const second = ["18/03/2026 12:15:16", "OR-USD", "AMD", "US0079031078", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"];
 const sale = ["20/02/2026 12:00:00", "OR-SALE", "AMD", "US0079031078", "Sell", "1", "EUR", "40", "40", "", "0", "40", "0"];
@@ -36,40 +38,67 @@ describe("Lightyear mixed monthly register", () => {
       ["11/02/2026 10:00:00", "OR-CASH", "BRICEKSP", "", "Buy", "1", "EUR", "1", "1", "", "", "1", ""]);
     const tool = env(true);
     const args = { ...options, capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" };
-    const dry = (await tool.run(args)).payload;
-    const months = dry.monthly_register!.months;
-    expect(months).toHaveLength(2);
-    expect(months[0]).toMatchObject({ month: "2026-02", other_flows: { deposits: [5], distributions: [6], cash_sweeps: [7] },
-      events: [{ result_index: 0, status: "would_create" }, { result_index: 1, status: "would_create" }] });
-    expect(months[0]!.planned_postings_eur).toContainEqual({ accounts_id: 1550, debit: 25, credit: 30 });
-    expect(months[0]!.planned_postings_eur).toContainEqual({ accounts_id: 1120, debit: 40, credit: 25.5 });
-    expect(months[1]!.planned_postings_eur).toContainEqual({ accounts_id: 1550, debit: 49.5, credit: 0 });
-    expect(tool.context.planStore.inspect(dry.plan_handle!).totals.monthly_register).toMatchObject({ months });
-    const executed = (await tool.run({ ...args, dry_run: false, plan_handle: dry.plan_handle })).payload;
-    expect(tool.created).toHaveLength(3);
-    expect(executed.monthly_register!.months[1]!.events).toEqual([{ result_index: 2, status: "created", journal_id: 9003 }]);
-    expect(tradeHistory.read()).toContainEqual(expect.objectContaining({ reference: "OR-USD", reporting_method: "efs_fair_value", journal_id: 9003 }));
+    const { dry, exec } = await tool.book(args);
+    const month = dry.payload.month!;
+    expect(month, JSON.stringify(dry.payload)).toMatchObject({ month: "2026-02", rows: [{ type: "Buy" }, { type: "Sell" }] });
+    expect(month.postings).toEqual(expect.arrayContaining([
+      { accounts_id: 1550, type: "D", amount: 25 }, { accounts_id: 1550, type: "C", amount: 30 },
+      { accounts_id: 1120, type: "D", amount: 40 }, { accounts_id: 1120, type: "C", amount: 25.5 },
+    ]));
+    expect(exec.payload.month).toEqual({ ...month, rows: expect.any(Array), journal_id: 9001 });
+    const march = await tool.book({ ...args, monthly_mixed: { ...feb, month: "2026-03" } });
+    expect(march.dry.payload.month?.postings).toContainEqual({ accounts_id: 1550, type: "D", amount: 49.5 });
+    expect(march.exec.payload.month).toMatchObject({ rows: [{ usd: -60 }], journal_id: 9002 });
+    expect(tool.created).toHaveLength(2);
+    expect((await savedRun(tool)).coverage.groups).toMatchObject([{ ids: [9001] }, { ids: [9002] }]);
+  });
+
+  it("approves all 63 purchases, shows pages of 40, and refuses a change off the first page", async () => {
+    const orders = Array.from({ length: 63 }, (_, i) => [
+      `10/02/2026 11:${15 + Math.floor(i / 60)}:${String(i % 60).padStart(2, "0")}`, "OR-ETF" + i, ...first.slice(2),
+    ]);
+    const tool = env();
+    load(...orders);
+    const one = (await tool.run(options)).payload;
+    const two = (await tool.run({ ...options, monthly_page: 2 })).payload;
+    expect(one.month).toMatchObject({ buys: 63, pages: 2, page: 1 });
+    expect(one.month!.rows).toHaveLength(40);
+    expect(two.month!.rows).toHaveLength(23);
+    expect(new Set([...one.month!.rows, ...two.month!.rows].map(row => String(row.reference).split("\n")[1])).size).toBe(63);
+    expect(two.month!.details_sha256).toBe(one.month!.details_sha256);
+    expect(two.month!.postings).toContainEqual({ accounts_id: 1120, type: "C", amount: 1606.5 });
+    orders[62]![0] = "10/02/2026 12:00:00";
+    load(...orders);
+    const changed = (await tool.run(options)).payload;
+    expect(changed.month!.postings).toEqual(one.month!.postings);
+    expect(changed.month!.details_sha256).not.toBe(one.month!.details_sha256);
+    const refused = await tool.run({ ...options, dry_run: false, plan_handle: one.plan_handle });
+    expect(refused.result.isError).toBe(true);
+    expect(tool.create).not.toHaveBeenCalled();
   });
 
   it("shows duplicates and unresolved events without counting them in totals", async () => {
     load(first, first, sale, second);
-    const dry = (await env().run(options)).payload;
-    expect(dry.monthly_register!.months[0]).toMatchObject({ duplicate_indexes: [0], events: [{ status: "would_create" }, { status: "skipped" }] });
-    expect(dry.monthly_register!.months[1]).toMatchObject({ planned_postings_eur: [], events: [{ status: "skipped" }] });
+    const tool = env();
+    const dry = await tool.run({ reporting_method: options.reporting_method });
+    expect(dry.payload).toMatchObject({ created: 0, skipped: 4 });
+    expect((await tool.run(options)).result.isError).toBe(true);
+    expect((await tool.run({ ...options, monthly_mixed: { ...feb, month: "2026-03" } })).result.isError).toBe(true);
+    expect(tool.create).not.toHaveBeenCalled();
   });
 
   it("includes the automatically selected dimension and keeps planned totals after a stopped execution", async () => {
-    load(first, [first[0]!, "OR-TWO", ...first.slice(2)]);
+    load(first, ["10/02/2026 11:15:17", "OR-TWO", ...first.slice(2)]);
     const tool = env();
     const accounts = await tool.api.readonly.getAccounts();
     accounts.find((account: { id: number }) => account.id === 1550).allows_dimensions = true;
     tool.api.readonly.getAccountDimensions.mockResolvedValue([{ accounts_id: 1550, id: 33 }]);
     tool.create.mockRejectedValueOnce(new HttpError("invalid", 400, "POST", "/journals"));
     const { dry, exec } = await tool.book(options);
-    const month = exec.payload.monthly_register!.months[0]!;
-    expect(month.planned_postings_eur).toContainEqual({ accounts_id: 1550, accounts_dimensions_id: 33, debit: 50, credit: 0 });
-    expect(month.planned_postings_eur).toEqual(dry.payload.monthly_register!.months[0]!.planned_postings_eur);
-    expect(month.events.map(row => row.status)).toEqual(["failed", "not_created"]);
+    const month = exec.payload.month!;
+    expect(month.postings).toContainEqual({ accounts_id: 1550, accounts_dimensions_id: 33, type: "D", amount: 50 });
+    expect(month.postings).toEqual(dry.payload.month!.postings);
+    expect(exec.payload.results.map(row => row.status)).toEqual(["failed"]);
     expect(tool.create).toHaveBeenCalledOnce();
   });
 
@@ -77,16 +106,16 @@ describe("Lightyear mixed monthly register", () => {
     load(second);
     const tool = env(true);
     tool.create.mockRejectedValueOnce(new HttpError("invalid", 400, "POST", "/journals"));
-    const { exec } = await tool.book(options);
-    expect(exec.payload.monthly_register!.months[0]!.events[0]!.status).toBe("failed");
-    expect(tradeHistory.read()).toEqual([]);
-    expect(tool.store.records).toHaveLength(1);
-    expect((await tool.book(options)).exec.payload.created).toBe(1);
+    const args = { ...options, monthly_mixed: { ...feb, month: "2026-03" } };
+    const { exec } = await tool.book(args);
+    expect(exec.payload.results[0]!.status).toBe("failed");
+    expect(factsOf("unfinished")).toEqual([]);
+    expect((await tool.book(args)).exec.payload.created).toBe(1);
   });
 
   it("binds the mode, method and statement to execution", async () => {
     const tool = env();
-    for (const change of [{ monthly_register: undefined }, { reporting_method: "efs_micro_abridged_cost" }, {}]) {
+    for (const change of [{ monthly_mixed: undefined }, { reporting_method: "efs_micro_abridged_cost" }, {}]) {
       const dry = (await tool.run(options)).payload;
       if (!Object.keys(change).length) load(first, sale);
       const result = await tool.run({ ...options, ...change, dry_run: false, plan_handle: dry.plan_handle });
@@ -95,14 +124,15 @@ describe("Lightyear mixed monthly register", () => {
     expect(tool.create).not.toHaveBeenCalled();
   });
 
-  it("rejects implicit methods, incompatible modes, malformed dates and oversized reviews", async () => {
+  it("rejects implicit methods, incompatible modes, malformed dates and oversized reviews of incomplete data", async () => {
     const tool = env();
-    for (const args of [{ monthly_register: true }, { ...options, monthly_eur_buys: {} }]) {
+    for (const args of [{ monthly_mixed: feb }, { ...options, skip_tickers: "AMD" }]) {
       expect((await tool.run(args)).result.isError).toBe(true);
     }
     load(["31/02/2026", ...first.slice(1)]);
     expect((await tool.run(options)).result.isError).toBe(true);
     load(...Array.from({ length: 5000 }, (_, i) => [first[0]!, "DT-" + i, "", "", "Deposit", "", "EUR", "", "1", "", "", "1", ""]));
-    expect((await tool.run(options)).payload.plan_handle).toBeUndefined();
+    expect((await tool.run(options)).payload.created).toBe(0);
+    expect(tool.create).not.toHaveBeenCalled();
   });
 });

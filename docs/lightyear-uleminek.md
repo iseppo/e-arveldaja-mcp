@@ -8,25 +8,25 @@
 |---|---|
 | Saldo või tehingute vaatamine ühendatud kontol | Pole vaja |
 | Lõppenud kuu ostude ja müükide koondkanne kontrollitud algseisuga (FIFO või kaalutud keskmine) | Pole vaja, kui Lightyear on ühendatud ja MCP andmed on täielikud |
-| Ost varasema USD jäägi eest, müügist dollarite kontole jätmine või eraldi valuutavahetus | Pole vaja, kui Lightyear on ühendatud. Muidu kuu konto väljavõte. |
-| Dividendid, intressid, fondide väljamaksed või üksikkanded | Konto väljavõte |
+| Ost varasema USD jäägi eest, müügist dollarite kontole jätmine või eraldi valuutavahetus | Pole vaja, kui Lightyear on ühendatud. Muidu konto väljavõte tänase päevani. |
+| Dividendid, intressid, fondide väljamaksed või üksikkanded | Ühendatud kontol pole vaja, muidu konto väljavõte |
 | Ühendus või osa andmeid puudub, tehinguliiki ei saa automaatselt töödelda | Konto väljavõte. Kui ka see tehingut ei selgita, jääb kanne kontrolli. |
 | Müügid, mille soetusmaksumus võetakse otse Lightyeari aruandest | Konto väljavõte ja sama konto ning perioodi kapitalitulu aruanne ettevõtte meetodiga (FIFO või kaalutud keskmine) |
 
-**Esimesel korral** kontrolli ettevõtte arvestusmeetodit ja perioodile eelneva päeva positsioone. Programmis arvutamiseks on vaja allesjäänud koguseid ja bilansilisi väärtusi eurodes. FIFO puhul on tarvis eraldi ostupartiisid, kaalutud keskmise puhul piisab koondseisust ISIN-i kohta. Puuduvad algandmed taasta varasematest väljavõtetest ja raamatupidamisest. Maakleri aruandest üksi ei piisa, kui ostutasud on soetusmaksumuses või väärtus on hiljem muutunud.
+**Esimesel korral** kontrolli ettevõtte arvestusmeetodit ja perioodile eelneva päeva positsioone. Programmis arvutamiseks on vaja allesjäänud koguseid ja bilansilisi väärtusi eurodes. FIFO puhul on tarvis eraldi ostupartiisid, kaalutud keskmise puhul piisab koondseisust ISIN-i kohta. Ühendatud konto korral arvutab assistent algseisu kogu tehinguajaloo põhjal. Võrdle koguseid Lightyeariga ja bilansilisi väärtusi pearaamatuga. Maakleri aruandest üksi ei piisa, kui ostutasud on soetusmaksumuses või väärtus on hiljem muutunud.
 
-**Kui kontol on dollareid**, peab programm nende kohta üht jääki keskmise soetushinnaga. Kui andmed algavad konto esimesest sissemaksest ja dollareid alguses ei olnud, seab programm algseisu ise. Muul juhul näitab ta väljavõtte jääki ja küsib sinult üks kord kinnitust. Kui kasutasid programmi juba varem, jäävad senised kanded samaks ja uus arvestus algab viimasest kirjendatud päevast. Kui annad iga kuu eraldi faili, hinda enne järgmist kuud eelmise kuu lõpu dollarid ümber.
+**Kinnita igal kontol arvestuse alguskuupäev**, ka siis, kui dollareid pole. Võrdle selle päeva lõpu dollarijääki ja selle väärtust eurodes oma raamatupidamisega. Vaata üle ka tehingud, millele assistent ei leidnud kannet. Algseisu kinnitamine ei tekita kannet. Programm kirjendab edaspidi ainult hilisemad tehingud. Kui kasutasid versiooni 0.64 või varasemat, vali vähemalt selle versiooni viimase kande kuupäev.
 
-Kui oled alustanud FIFO või kaalutud keskmisega partiiarvestust, jätka seda ka kuudel, kus ainult ostad. Vahepealsete kannete puudumisel või investeeringu konto või dimensiooni muutmisel kontrolli algseis uuesti ning säilita paranduse ja uue võrdluse eraldi viited.
+Dollari sularahajääk ja dollarites rahaturufondi jääk moodustavad ühe summa, mille keskmist soetushinda arvestatakse eurodes. Müügist laekunud dollarid lähevad samasse jääki. Järgmise ostu eel pole vaja dollareid uuesti vahetada.
 
-**Iga järgmise kuu järel** vali sama ettevõtte õige konto ja kogu lõppenud kalendrikuu, näiteks 1.–30. november. Kui kasutad koondkandeks CSV-d, on vaja täpselt selle kuu algset faili. Ära lõika aasta väljavõttest ridu välja. Üksikkannete puhul võib kasutada pikemat perioodi, kui algseis ja varasemad kanded sellega sobivad. Võrdle eelmise perioodi lõppseisu pearaamatuga ja arvesta vahepealseid muutusi.
+**Järgmise kuu kirjendamisel** arvesta, et tehing võib nähtavale ilmuda kuni seitse päeva hiljem. Näiteks märtsi koondkande saab koostada 7. aprillil. Ühendatud kontolt loeb assistent uuesti ka eelmise perioodi kaks viimast nädalat. Kui kasutad CSV-d, võta väljavõte assistendi nimetatud päevast tänaseni. Ära lõika koondkande jaoks pikemast failist ridu välja. Kui fail lõpeb varem, saab assistent küsida väljavõtte koostamise kuupäeva (`statement_exported_on`).
 
 [Lightyeari aruannete juhend](https://lightyear.com/et-ee/help/trading-and-investments/tax-and-statement) aitab leida õige konto aruanded. Veebis vali profiiliikoon → Seaded → Konto, mobiilis Tehingud → Aruanded. Kirjendamiseks vali CSV-vorming. Jäta alles algne failinimi.
 
 - **Konto väljavõte** algab nimega `AccountStatement-LY-`.
 - **Kapitalitulu aruanne** algab nimega `LightyearCapitalGainsStatement-`. Aruannet alla laadides saad valida FIFO või kaalutud keskmise. Vali ettevõtte meetod ja ära muuda faili nime: selle lõpus on `FIFO` või `AVERAGE_COST` ja ainult sealt on meetod näha. Kasumiaruanne ja kulude aruanne on teised dokumendid.
 
-**Enne kinnitamist** kontrolli ettevõtet, kontot, tehinguid, valuutavahetusi ja saldosid. MCP konto pikk tunnus erineb väljavõtte lühikoodist. Esimesel korral kinnita nende vastavus. Säilita koos kandega tehingute loend, koondkande arvutus ja algseisu kontroll. MCP põhjal loodud viited on kohalikud. Assistent küsib andmed enne salvestamist uuesti. Muudatuse korral vaata uus eelvaade üle. Kui eelmise kuu lõppseis muutus näiteks aktsiate jagunemise tõttu, lisa paranduse alusdokumendi viide (`adjustment_id`) ja uue võrdluse viide (`reconciliation_id`).
+**Enne kinnitamist** kontrolli ettevõtet, kontot, tehinguid, valuutavahetusi ja saldosid. MCP konto pikk tunnus erineb väljavõtte lühikoodist. Esimesel korral kinnita nende vastavus. Säilita koos kandega tehingute loend, koondkande arvutus ja algseisu kontroll. CSV-s ja ühendatud kontol saab sama tehing sama viite. Kui andmed muutuvad, vaata uus eelvaade üle.
 
 MCP ei edasta aruandefaile. Kui näed ainult PDF-valikut, kontrolli CSV võimalust teises rakenduses või küsi Lightyeari toest. Faililaiendi muutmine ei teisenda PDF-i CSV-ks.
 
@@ -34,7 +34,7 @@ MCP ei edasta aruandefaile. Kui näed ainult PDF-valikut, kontrolli CSV võimalu
 
 **Alusta järgmise täiskuu esimesest päevast**, kui muutub ainult kannete sagedus. Kui juulikuu esimesed ostud on juba eraldi kirjendatud, lõpeta juuli samal viisil ja alusta augustist. Jäta varasemad õiged kanded alles. Majandusaasta algus on mugav üleminekukoht, kui samal ajal tuleb niikuinii kontrollida aastaaruande saldosid.
 
-[Raamatupidamise seaduse §-d 4, 6, 7 ja 11](https://www.riigiteataja.ee/akt/110072025003.pdf) lubavad koonddokumente ja nõuavad tehingute õigeaegset, jälgitavat kirjendamist. Sellest tuleneb võimalus muuta kirjendamise korraldust ka aasta sees. Seadus ei määra siin Lightyearile ühte kindlat intervalli. Kui aruande või deklaratsiooni tähtaeg eeldab varasemat kirjendamist, tee see varem. Programm ei koonda kogu aastat ühte kandesse.
+[Raamatupidamise seaduse nõuded](https://www.riigiteataja.ee/akt/110072025003.pdf) lubavad koonddokumente ja nõuavad tehingute õigeaegset, jälgitavat kirjendamist. Sellest tuleneb võimalus muuta kirjendamise korraldust ka aasta sees. Seadus ei määra siin Lightyearile ühte kindlat intervalli. Kui aruande või deklaratsiooni tähtaeg eeldab varasemat kirjendamist, tee see varem. Programm ei koonda kogu aastat ühte kandesse.
 
 ## Enne üleminekut
 
@@ -67,7 +67,7 @@ Programm ei vähenda dividendimakse maksusummat automaatselt. Enne oma väljamak
 
 > Kontrolli Lightyeari väljavõtet. Kui võtame soetusmaksumuse maakleri aruandest, võrdle ka kapitalitulu aruannet. Näita kuude kaupa ostud, müügid, tasud, dollarisaldo kasutus ja kontrollimist vajavad read. Ära veel midagi kirjenda.
 
-Anna kaasa algne väljavõte. Vali tööriistas `book_lightyear_trades` kinnitatud `reporting_method` ja `monthly_register: true`. Jäta `monthly_eur_buys` välja. Register näitab plaanitud üksikkannete deebetit ja kreeditit kontode ning dimensioonide kaupa. Kui osa toiminguid ebaõnnestub, vaata iga rea tulemust. Registri summasid uuesti ei kirjendata.
+Kasuta ühendatud kontot või algset väljavõtet. Vali tööriistas `book_lightyear_trades` ettevõtte arvestuspõhimõttele vastav `reporting_method`. Üksikkannete puhul vaata üle iga kande summa ja kontod. Koondkande jaoks lisa `monthly_mixed` ning võrdle iga tehingut ja kuu kogusummasid alusandmetega.
 
 Ostuks võib kasutada varem kontol olnud dollareid kas täielikult või koos juurde vahetatud summaga. Kontrolli algsaldot dollarites, selle väärtust eurodes ja varasemaid liikumisi. Soetusmaksumuse meetodil on müükide jaoks vaja kontrollitud algpartiisid ja ostutasusid.
 
@@ -75,15 +75,15 @@ Võrdle võimaluse korral ordereid ja tasusid ka Lightyeari MCP kaudu. Kontrolli
 
 ## FIFO või liikuv kaalutud keskmine
 
-Kui kasutad varem kontol olnud dollareid ja annad iga kuu eraldi faili, kontrolli enne järgmist kuud USD jääki. Esimesel korral on vaja kinnitatud algseisu. Pärast kuu kannete kinnitamist tee kuu lõpu USD ümberhindlus tööriistaga `book_lightyear_fx_revaluation`. Nii algab järgmine väljavõte täpselt pärast viimast kontrollitud seisu. Puuduva perioodi korral taasta ajalugu algdokumentidest.
+Aruandekuupäeval võrdle dollarisaldo väärtust eurodes pearaamatuga. Pärast tehingute ja tulukannete kinnitamist saad teha USD ümberhindluse tööriistaga `book_lightyear_fx_revaluation`. Kui kursivahet ei teki, salvestatakse ainult hindamiskuupäev.
 
-Arvestusmeetodi valik jääb ajalukku. Kui samal ettevõttel on mitu Lightyeari kontot, võib sama kuu teine koondkanne jääda kattuvuse kontrolli taha. Kontrolli varem kirjendatud tehinguid ja nende seost kontodega. Ära kustuta ajalugu ega muuda viiteid kontrolli vältimiseks.
+Kõigil sama ettevõtte Lightyeari kontodel kasutatakse üht väärtpaberite soetusmaksumuse arvestusmeetodit. Põhjendatud muudatust saab teha majandusaasta esimesest päevast. Kui partiid on teada, pole ainult meetodi muutmise tõttu uut algseisu vaja. Kui seni võeti müüdud väärtpaberite maksumus maakleri aruandest ja soovid edaspidi kasutada arvutatud maksumust, kinnita uus algseis koos partiidega.
 
 > Koosta veebruari ostudest, müükidest ja seotud valuutavahetustest üks koondkande eelvaade. Kasuta meie arvestuspõhimõtete kohast liikuvat kaalutud keskmist. Näita iga müügi arvestust ja kuu lõpu positsioone. Ära veel midagi kirjenda.
 
 Kui ostsid ühe aktsia 10 ja teise 30 euro eest ning müüd ühe, läheb FIFO korral maha 10 eurot ja kaalutud keskmise korral 20 eurot. Näites on ostutasud juba arvesse võetud. Meetod valitakse ettevõtte arvestuspõhimõtete järgi. USD raha keskmine kurss arvutatakse väärtpaberitest eraldi.
 
-Kasuta tervet ühe kuu originaalfaili ja märgi Lightyeari konto. Allolev näide sobib ainult siis, kui ettevõte on kogused, tasud, väärtuse muutused ja väljavõtte täielikkuse üle kontrollinud. `carrying_cents` on allesjäänud koguse bilansiline väärtus eurosentides. FIFO puhul sisesta iga ISIN-i partiid vanimast alates, ka ühe päeva piires. Kaalutud keskmise puhul võib anda ühe koondrea iga ISIN-i kohta.
+Vali õige Lightyeari konto ja lõppenud kuu. Allolev näide sobib ainult siis, kui ettevõte on kogused, tasud, väärtuse muutused ja väljavõtte täielikkuse üle kontrollinud. `carrying_cents` on allesjäänud koguse bilansiline väärtus eurosentides. FIFO puhul sisesta iga ISIN-i partiid vanimast alates, ka ühe päeva piires. Kaalutud keskmise puhul võib anda ühe koondrea iga ISIN-i kohta.
 
 ```json
 {
@@ -109,13 +109,13 @@ Kasuta tervet ühe kuu originaalfaili ja märgi Lightyeari konto. Allolev näide
 
 FIFO jaoks kasuta `"method": "fifo"` ja tegelikke ostupartiisid. Ära anna `cost_basis` kõrval maakleri FIFO-faili ega jäta tehinguid filtriga välja. Kui soovid üksikkandeid, jäta `monthly_mixed` ära. Kahe meetodi vahetamiseks tuleb eraldi hinnata varasemate kannete mõju.
 
-Kontrolli `mixed_summary` ridu ning säilita need koos väljavõtte ja kande tunnusega. Pärast kirjendamist ja saldode kontrolli kasuta `cost_basis.closing_lots` järgmise kuu algseisuna. Aktsiate jagunemine, ülekanne, allahindlus või ümberhindlus tuleb enne jätkamist eraldi arvesse võtta. Tühja algseisu tohib kasutada ainult siis, kui positsioone tõesti polnud.
+Vaata üle kõik `month.rows` read. Kui nimekirjal on mitu lehekülge, küsi neid järjest valikuga `monthly_page`. Kontrolli, et igal lehel oleks sama `details_sha256` ja samad koondsummad. Säilita nimekiri koos kande tunnusega. Programm kasutab salvestatud algseisu ja hilisemaid tehinguid järgmisel korral uuesti. Pärast aktsiate jagunemist, ülekannet, allahindlust või muud väljavõttest puuduvat muutust kinnita uus algseis. Tühja algseisu tohib kasutada ainult siis, kui positsioone tõesti polnud.
 
 ## Näide üleminekust 1. juulil
 
 **30. juuni seisuga** võrdle Lightyeari väljavõtet, väärtpaberite detailarvestust ja pearaamatut. Kontrolli iga valuuta raha jääki, iga ISIN-i kogust ja bilansilist väärtust, ostu- ja müügitasusid, pooleliolevaid arveldusi ning väärtuse muutusi. Lahenda erinevused, topeltkirjed ja lõpetamata mustandid. Säilita võrdlus koos tõendite ja kinnitaja nimega. Näites on võrdluse tunnus `LY-202606`.
 
-**Pärast 31. juulit** kasuta ühendatud kontot või anna assistendile originaalne täiskuu CSV. Näidispäring sobib pärast saldode tegelikku kontrollimist.
+**Alates 7. augustist** kasuta ühendatud kontot või anna assistendile tänaseni ulatuv algne CSV-fail. Näidispäring sobib pärast saldode tegelikku kontrollimist.
 
 > Koosta juuli Lightyeari ostude koondkande eelvaade. Kasutame mikroettevõtja lühendatud aastaaruannet. Juuni lõpp on kontrollitud, võrdluse tunnus on LY-202606. Väljavõte on täielik ja kõik tehingud on eurodes tehtud börsiaktsiate ostud. Näita iga ostu, tasu ja koondkannet. Ära veel midagi kirjenda.
 
@@ -124,27 +124,23 @@ Esimesel üleminekul lisa tööriista `book_lightyear_trades` tavapärastele kon
 ```json
 {
   "dry_run": true,
-  "monthly_eur_buys": {
+  "reporting_method": "efs_micro_abridged_cost",
+  "monthly_mixed": {
     "month": "2026-07",
-    "reporting_method": "efs_micro_abridged_cost",
     "complete_statement_confirmed": true,
-    "listed_equities_confirmed": true,
-    "transition": {
-      "through": "2026-06-30",
-      "reconciliation_id": "LY-202606",
-      "balances_and_fees_reconciled": true
-    }
+    "reconciliation_id": "LY-202606",
+    "balances_and_fees_reconciled": true
   }
 }
 ```
 
-Õiglase väärtuse meetodi korral kasuta `efs_fair_value`. Lisa ka `lightyear_account`, sama konto algne väljavõte ning investeeringu- ja maaklerikonto. Programm kontrollib varasemaid kandeid ja salvestab võrdluse tunnuse. Saldode sisulise võrdluse teeb kasutaja või raamatupidaja.
+Õiglase väärtuse meetodi korral kasuta `efs_fair_value`. Lisa ka `lightyear_account`, konto andmed (`mcp_activity` või algne väljavõte) ning investeeringu- ja maaklerikonto. Programm kontrollib varasemaid kandeid. Saldode sisulise võrdluse teeb kasutaja või raamatupidaja.
 
-**Enne kinnitamist** võrdle iga orderi kuupäeva, viidet, ISIN-i, kogust ja summasid algfailiga. Kontrolli, et maaklerikonto vähenemine vastaks ostude ja tasude kogusummale. Anna eraldi luba mustandi loomiseks ja seejärel kinnitamiseks. Hoia originaalväljavõte, `monthly_summary` ja kande tunnus omavahel seotuna. Augustis kasuta sama arvestusmeetodit ja jäta `transition` ära.
+**Enne kinnitamist** võrdle iga orderi kuupäeva, viidet, ISIN-i, kogust ja summasid Lightyeari andmetega. Kontrolli, et maaklerikonto vähenemine vastaks ostude ja tasude kogusummale. Anna eraldi luba mustandi loomiseks ja seejärel kinnitamiseks. Hoia tehingute nimekiri ja kande tunnus koos.
 
 ## Kui programm peatub
 
-- Valik `monthly_eur_buys` sobib kuule, mille kogu väljavõte sisaldab ainult otse eurodes tehtud börsiaktsiate oste. Segakuu korral kasuta `monthly_mixed`. Ära lõika neid ridu algfailist välja.
-- Kui kogu ostunimekiri ei mahu eelvaatesse, ära kinnita valimit. Varasem USD positsioon, lõpetamata kanne, muudetud väljavõte või vastuoluline arvestusmeetod võib samuti vajada käsitsi kontrolli.
+- Kui mõni kanne on tehtud käsitsi või seda on hiljem muudetud, küsib assistent, milliseid tehinguid see sisaldab. Kontrolli kuupäeva, kontosid, summasid ja võimalikke teisi kandeid. Summa kokkulangemine üksi ei tõenda, et tehing on kirjendatud.
+- Kui mõni dollarites tehing vajab kontrolli, ootavad sellest sõltuvad hilisemad ostud ja valuutavahetused. Väärtpaberite puhul ootavad ka sama väärtpaberi hilisemad müügid. Lahenda esmalt varaseim erinevus.
 - Müügi eel kontrolli tegelikku bilansilist väärtust koos võimalike ostutasude ja ümberhindlustega. Maakleri aruanne üksi ei pruugi seda näidata.
-- Teise arvutisse kolimisel lõpeta pooleliolevad toimingud. Ettevõtte andmeeksport sisaldab tehinguajalugu. Impordi see tühja ajalukku ja säilita ka algdokumendid. Ära kustuta varasemat ajalugu blokeeringu eemaldamiseks.
+- Teise arvutisse kolimisel lõpeta pooleliolevad toimingud. Kui kande loomine jäi vastuseta, kontrolli e-arveldajast, kas kanne tekkis. Kinnita selle puudumist alles pärast kontrolli. Andmete ülekandmisel asendatakse konto algseis ja vastused, tehingute loend ning ettevõtte arvestusmeetodi perioodid koos. Säilita ka algdokumendid.
