@@ -88,10 +88,11 @@ describe("entries made by hand", () => {
     expect(world({ ...setup, journals: [own(201, 150)], saved }).of(KEY)).toMatchObject({ state: "disputed", asked: true });
     expect(world({ ...setup, journals: [], saved }).of(KEY)).toEqual({ state: "open" });
   });
-  it("are asked about again when another movement could belong to them", () => {
+  it("stay excluded after an empty answer until the journal changes", () => {
     const setup = { rows, journals: [own(201, 151, "2026-03-14")] }, { answers: saved } = answered({ ...setup, rows: [buy], through: "2026-03-15" }, { 201: [] });
     expect(world({ ...setup, rows: [buy], saved }).of(KEY)).toEqual({ state: "open" });
-    expect(world({ ...setup, saved }).of(OTHER)).toMatchObject({ state: "disputed", asked: true });
+    expect(world({ ...setup, saved }).of(OTHER)).toEqual({ state: "open" });
+    expect(world({ ...setup, journals: [own(201, 171, "2026-03-14")], saved }).of(OTHER)).toMatchObject({ state: "disputed", asked: true });
   });
   it("need the answer to the question that was shown", () => {
     const books = world({ rows, journals: [own()], given: [{ journal_id: 201, question_id: "0", books: [KEY] }] });

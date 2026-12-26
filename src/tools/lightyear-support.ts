@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { accountFacts, evidenceDigest, isOfAccount, type AccountFact } from "../lightyear/account-facts.js";
 import { LightyearPlanDrift } from "./lightyear-executor.js";
 import { z } from "zod";
 import type { ApiContext } from "./crud-tools.js";
@@ -28,7 +28,7 @@ import { withLightyearLock } from "../lightyear/history-lock.js";
 import { openActivity, wholeReading, type ActivityInput, type LightyearActivity } from "../lightyear/mcp-activity.js";
 import { fileThrough, neededFrom, type Reading } from "../lightyear/movement-list.js";
 import type { LyPosting } from "../lightyear/projection-types.js";
-import { openRun, type Run, type Targets } from "../lightyear/run.js";
+import { openRun, type Run } from "../lightyear/run.js";
 import { completeThroughOf } from "../lightyear/settlement.js";
 import { outsideNotes, rowName, startOf, type AnyScope } from "../lightyear/start.js";
 import { lightyearAccountFromFileName, statementPeriodFromFileName } from "../lightyear/file-names.js";
@@ -47,7 +47,7 @@ export const LIGHTYEAR_ACCOUNT_RE = /^[A-Z0-9]{3,32}$/;
 // ---- Arguments of the booking tools ------------------------------------------
 export const answerShape = {
   own_entries: z.array(z.object({ journal_id: z.number().int().positive(), question_id: z.string().min(1), books: z.array(z.string().min(1)) }).strict()).min(1).optional()
-    .describe("For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check entries without a broker line too. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount."),
+    .describe("For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For income paid straight to the bank name both income and withdrawal. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount."),
   not_booked: z.array(z.string().min(1)).min(1).optional()
     .describe("Only after lightyear_write_unfinished: the document numbers that the owner has looked for in e-arveldaja and not found."),
   statement_exported_on: z.string().optional()
@@ -142,19 +142,19 @@ export async function scopeOf(api: ApiContext, account: string | undefined, brok
 }
 
 /** The run of a booking tool, or why nothing can be booked. */
-export async function runOf(params: { api: ApiContext; source: Source | undefined; scope: AnyScope; answers: AnswerArguments; targets?: Targets; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps; valuation?: string }): Promise<Run | { error: ToolError }> {
+export async function runOf(params: { api: ApiContext; source: Source | undefined; scope: AnyScope; answers: AnswerArguments; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps; valuation?: string }): Promise<Run | { error: ToolError }> {
   const { api, source, scope, answers } = params;
   let start;
   try { start = startOf(scope); }
   catch { return { error: planErrorResult("lightyear_history_unavailable", "The saved Lightyear account facts cannot be read. Restore the company’s rules folder (EARVELDAJA_RULES_DIR or the .data folder beside EARVELDAJA_RULES_FILE) before booking.") }; }
   const reading = source?.reading(start?.as_of);
   const run = await openRun({
-    api, scope, targets: params.targets, ...(reading ? { reading } : {}), isFile: source?.snapshot !== undefined,
+    api, scope, ...(reading ? { reading } : {}), isFile: source?.snapshot !== undefined,
     ...(answers.own_entries ? { given: answers.own_entries } : {}), ...(answers.not_booked ? { not_booked: answers.not_booked } : {}),
     ...(params.frozen ? { frozen: params.frozen } : {}), ...(params.ecb ? { ecb: params.ecb } : {}), ...(params.valuation ? { valuation: params.valuation } : {}),
   });
   if ("code" in run) return { error: planErrorResult(run.code, run.message) };
-  if (run.coverage.issue) return { error: planErrorResult("lightyear_own_entries", run.coverage.issue) };
+  if (run.coverage.issue) return { error: planErrorResult("lightyear_own_entries", run.coverage.issue + " Remove the invalid answer and make a new preview.") };
   return run;
 }
 
@@ -163,20 +163,11 @@ export function readingNotes(run: Run, source: Source, shown: readonly AccountSt
   const names = new Map(run.rows.map(row => [row.reference, row])), added = run.added.flatMap(key => { const row = names.get(key); return row && parseLightyearDate(row.date) > run.since ? [row] : []; });
   return [...source.notes, ...outsideNotes(shown, run.since, through), ...(added.length ? [`${added.length} movement(s) appeared on days that were read before: ${added.slice(0, 20).map(rowName).join("; ")}${added.length > 20 ? ` and ${added.length - 20} more` : ""}.`] : [])];
 }
-/** The owner's answers as part of what is approved, with the entries as they were shown. */
-export const approvedAnswers = ({ start, snapshot, coverage }: Run, duplicates: readonly { reference: string }[] = []): PlanRecord => {
-  const { answers, questions } = coverage;
-  const entries = duplicates.flatMap(({ reference }) => {
-    const state = coverage.of(reference);
-    return state.state === "booked" ? state.ids.map(id => [id, snapshot.get(id)]) : [];
-  });
+/** A correction can change the evidence behind confirmed lots without changing the proposed sale. */
+export const approvedEvidence = ({ scope, snapshot, coverage }: Pick<Run, "scope" | "snapshot" | "coverage">, proposed?: readonly AccountFact[]): PlanRecord => {
+  const saved = accountFacts.read()?.filter(row => isOfAccount(row, scope) && row.kind !== "rate" && row.kind !== "reading");
   const disputes = [...coverage.movements.keys()].filter(key => coverage.of(key).state === "disputed").sort();
-  return {
-    start: stripUndefinedDeep(start) as PlanData,
-    broker_journals_sha256: createHash("sha256").update(JSON.stringify([entries, disputes])).digest("hex"),
-    ...(questions.length ? { questions: questions.map(question => question.question_id) } : {}),
-    ...(answers.length ? { own_answers: answers.map(({ journal_id, digest, books }) => ({ journal_id, digest, books })) } : {}),
-  };
+  return { evidence_sha256: evidenceDigest([[...snapshot], saved, proposed, coverage.answers, coverage.questions.map(q => q.question_id), disputes]) };
 };
 
 /** With no new bookings replay can still settle an exchange with no fee or exchange result. */
@@ -277,7 +268,7 @@ export async function executeLocked(api: ApiContext, run: () => Promise<ToolErro
     if (error instanceof LightyearPlanDrift) return planErrorResult("plan_drift", "The books or financial year changed since the plan was reviewed. Nothing was saved or booked. Run a fresh preview.");
     if (!started && error instanceof LockBusyError) return planErrorResult("lock_busy", "Another Lightyear booking is running. The plan was consumed. Wait for the other one to finish, then obtain a fresh preview and approval.");
     if (error instanceof FileInputSnapshotError) return sourceReReadDrift(error);
-    if (error instanceof CostBasisError) return planErrorResult("plan_drift", error.message);
+    if (error instanceof CostBasisError) return planErrorResult("plan_drift", error.message + " Make a new preview.");
     throw error;
   }
 }

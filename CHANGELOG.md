@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**Lightyear checks the same journals for income, trades and currency valuation.** If the bank received a dividend or interest directly, identify both the income and the withdrawal on the existing journal. Mark an entry unrelated only if it covers no Lightyear movement, including payments still settling. That answer lasts until the entry changes.
+
+A separate correction to an earlier investment can require fresh confirmation of the opening lots. If the books change after approval, preview again. FIFO keeps separate purchase costs from hand entries when they can be matched and asks for reconciled lots when they cannot. Currency valuation now uses the account’s automatic dimension.
+
 **Lightyear recognises entries with no broker line.** A dividend or sale can pay directly for a purchase. Tax can use up a dividend, and an exchange gain can cover the fee. The tools show possible matches for you to identify before booking. If Lightyear corrects a time, compare the two movements and identify which one the entry covers.
 
 The tools now check the investment entries behind opening lots, including earlier purchases. They keep each purchase at its own cost and split a shared fee only when it agrees with the statement. A missing part of an entry needs reconciliation. Different broker dimensions stay separate, and a withdrawal that spends the last dollar ends that dollar balance even between two monthly purchases.

@@ -49,7 +49,7 @@ const itemSchema = z.object({
   amount: money.optional(), instrumentId: z.string().optional(), details: z.unknown(),
 });
 const instrument = z.object({ symbol: z.string().regex(/^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/),
-  isin: z.string().regex(/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/), currency: z.string(), type: z.string() });
+  name: z.string().nullish(), isin: z.string().regex(/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/), currency: z.string(), type: z.string() });
 const pageSchema = z.object({ items: z.array(itemSchema).max(PAGE_SIZE), hasMore: z.boolean(),
   instruments: z.record(z.string(), z.unknown()) });
 const order = z.object({
@@ -217,13 +217,13 @@ function readActivity(input: unknown, whole = false) {
         instruments.set(i.instrumentId,signature);
       }
       // Lightyear MCP shows no reference. The number of its likes in the reading keeps two equal movements apart, and both are then held.
-      const id = JSON.stringify([i.type, new Date(filled).toISOString(), i.instrumentId, ccy, amount]), alike = seen.get(id) ?? 0;
+      const id = JSON.stringify([i.type, new Date(filled).toISOString(), i.instrumentId, ccy, amount, ...execution ? [execution.filledQuantity] : []]), alike = seen.get(id) ?? 0;
       seen.set(id, alike + 1);
       const add = (prefix: string, type: AccountStatementRow["type"], gross: number, net: number, fee: number,
         fields: Partial<AccountStatementRow> = {}) => {
         // One name per item, until its key replaces it below.
         const reference = `${prefix}-${digest(id).slice(0, 32)}-${alike}`;
-        rows.push({ row_index: rows.length, date, type, reference, ...(whole && booked > effective ? { booked_on: booked } : {}), ticker: security?.symbol ?? "", isin: security?.isin ?? "",
+        rows.push({ row_index: rows.length, date, type, reference, ...(whole && booked > effective ? { booked_on: booked } : {}), ...(security?.name ? { security_name: security.name } : {}), ticker: security?.symbol ?? "", isin: security?.isin ?? "",
         quantity: 0, price_per_share: 0, gross_amount: gross/100, net_amount: net/100, ccy,
         fee: fee/100, tax_amount: 0, fx_rate: 0, ...fields });
       };

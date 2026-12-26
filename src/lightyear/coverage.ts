@@ -8,13 +8,13 @@ import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type StartFact, type ValuationFact } from "./account-facts.js";
 import { canonicalPoolPostings, isPosting, journalBrokerNetCents } from "./journal-evidence.js";
-import { brokerReferences, factsShown, inOverlap, latestRows, neededFrom, withReading, type ListedMovement, type MovementList } from "./movement-list.js";
+import { brokerReferences, factsShown, inOverlap, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
-import { claimOf, coveredAccounts, isUnchanged, numberDigest, type IsCovered } from "./numbers.js";
+import { claimOf, isUnchanged, numberDigest, type IsCovered } from "./numbers.js";
 import { earlierPool, earlierTrades } from "./earlier-records.js";
 import { matchJournalsByRef } from "./journal-matching.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { movements, type Movement } from "./movements.js";
+import type { Movement } from "./movements.js";
 
 /**
  * Whether a movement is booked. This is the only place that decides it, for every tool, warning and refusal, from the movements
@@ -97,21 +97,23 @@ export const entryDigest = (journal: Journal): string => sha([journal.id, journa
   .map(({ accounts_id, accounts_dimensions_id, type, amount, base_amount, cl_currencies_id }) => [accounts_id, accounts_dimensions_id ?? null, type, amount, base_amount ?? null, cl_currencies_id ?? null].join("|")).sort()]);
 
 /** The exact evidence on which a plan was built, including the numbers that claim movements. */
-export const brokerDigest = (journal: Journal | undefined) => journal ? `${journal.document_number ?? ""}|${entryDigest(journal)}` : "";
+export const brokerDigest = (journal: Journal | undefined) => journal ? JSON.stringify([journal.document_number, journal.title, journal.operation_type, entryDigest(journal)]) : "";
 export const brokerSnapshot = ({ journals, unread }: { journals: readonly Journal[]; unread: readonly Journal[] }) =>
   new Map([...journals.map(journal => [journal.id!, brokerDigest(journal)] as const), ...unread.map(journal => [journal.id!, ""] as const)]);
 
 export const possibleAmount = (posted: number, expected: number) => Math.abs(posted - expected) <= LIGHTYEAR_HAND_AMOUNT * 100;
 type Direct = Pick<Parameters<typeof coverageOf>[0], "journals" | "unread" | "saved" | "brokerless">;
-export type Hints = (journal: Journal, direct: Direct) => string[] | Promise<string[]>;
+// A broker reference can be printed next to punctuation in either field.
+export const journalWords = (journal: Journal) => ((journal.document_number ?? "") + " " + (journal.title ?? "")).toUpperCase().split(/[^A-Z0-9-]+/);
+export type Hints = (journal: Journal, direct: Direct) => boolean | Promise<boolean>;
 
 /** Select evidence once. A possible match can raise a question but is never a claim. `unread`: their postings could not be read. The list of e-arveldaja carries the postings, so a journal is seldom read alone. */
-export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: Pick<StartFact, "as_of" | "last_journal_id" | "ledger_sha256">, hints?: Hints) {
-  const possible = new Map<number, string[]>(), other: Journal[] = [];
+export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: Pick<StartFact, "as_of" | "supporting">, hints: Hints) {
+  const prior = new Set(start.supporting), possible = new Set<number>(), other: Journal[] = [];
   const journals: Journal[] = [], unread: Journal[] = [], drafts: Journal[] = [];
   const answers = factsOf("answer", scope), named = new Set(answers.map(f => f.journal_id));
   // Older assignments still identify the entries behind the opening lots.
-  const first = neededFrom(start.as_of), saved = answers.filter(f => f.date >= first || f.books.some(key => (key.startsWith(VALUATION) ? key.slice(3) : keyDay(key)) > start.as_of));
+  const first = neededFrom(start.as_of), saved = answers.filter(f => !f.books.length || f.date >= first || f.books.some(key => (key.startsWith(VALUATION) ? key.slice(3) : keyDay(key)) > start.as_of));
   const brokerless = new Map((accountFacts.read() ?? []).flatMap(f => f.kind === "brokerless" && isOfAccount(f, scope) ? [[f.id, f.number] as const] : []));
   const rows = listed.filter(journal => !journal.is_deleted && typeof journal.id === "number" && journal.effective_date);
   for (let index = 0; index < rows.length; index += 5) await Promise.all(rows.slice(index, index + 5).map(async row => {
@@ -129,14 +131,13 @@ export async function brokerJournals(api: ApiContext, listed: readonly Journal[]
     if (!ours && !claim) { other.push(journal); return; }
     if (!ours && claim?.kind !== "movement") return;
     journals.push(journal);
-    if (ours && !journal.registered) drafts.push(journal);
+    if (ours && !journal.registered && !saved.some(f => f.journal_id === row.id && !f.books.length && f.digest === sha(brokerDigest(journal)))) drafts.push(journal);
   }));
-  if (hints && other.length) {
+  if (other.length) {
     const direct = { journals: [...journals], unread, saved, brokerless };
     for (const journal of other) {
-      const keys = await hints(journal, direct);
-      if (!keys.length) continue;
-      possible.set(journal.id!, keys);
+      if (!prior.has(journal.id!) && !await hints(journal, direct)) continue;
+      possible.add(journal.id!);
       journals.push(journal);
       if (!journal.registered) drafts.push(journal);
     }
@@ -200,7 +201,7 @@ export function coverageOf(input: {
   valuations: readonly ValuationFact[];
   saved: readonly AnswerFact[];
   brokerless?: ReadonlyMap<number, string>;
-  possible?: ReadonlyMap<number, string[]>;
+  possible?: ReadonlySet<number>;
   rates?: FrozenFxOutcomes;
   given?: readonly GivenAnswer[];
   /** Only the first opening preview can use references from before movement keys. */
@@ -249,7 +250,7 @@ export function coverageOf(input: {
     }
   }
   const brokerKeys = new Map<string, string[]>();
-  for (const [key, entry] of input.list) for (const ref of new Set(brokerReferences(entry))) push(brokerKeys, ref, key);
+  for (const [key, entry] of input.list) if (!entry.pending) for (const ref of new Set(brokerReferences(entry))) push(brokerKeys, ref, key);
   const conflicting = new Set([...brokerKeys.values()].filter(keys => keys.length > 1).flat());
   const savedOf = new Map(input.saved.map(answer => [answer.journal_id, answer])), given = new Map((input.given ?? []).map(answer => [answer.journal_id, answer]));
   const displaced = new Set<string>(), replacements = new Map<string, string[]>();
@@ -259,8 +260,11 @@ export function coverageOf(input: {
   for (const journal of input.journals) {
     const id = journal.id!, date = journal.effective_date.slice(0, 10), original = input.brokerless?.get(id), claim = claimOf(original ?? numberOf(journal));
     const foreign = claim && claim.kind !== "movement" && claim.account.toUpperCase() !== scope.lightyear_account;
-    const names = foreign ? [] : claim === undefined ? brokerKeys.get(numberOf(journal).replace(/^LY:/, "")) ?? [] : claim.kind === "movement" ? [claim.key] : claim.kind === "valuation" ? [VALUATION + claim.day] : claim.members.map(member => hashes.get(member));
+    const names = foreign ? [] : claim === undefined ? [...(brokerKeys.get(numberOf(journal).replace(/^LY:/, "")) ?? [])] : claim.kind === "movement" ? [claim.key] : claim.kind === "valuation" ? [VALUATION + claim.day] : claim.members.map(member => hashes.get(member));
     const last = claim === undefined ? date : claim.kind === "movement" ? keyDay(claim.key) : claim.kind === "valuation" ? claim.day : addUtcDays(addUtcDays(`${claim.month}-01`, 32).slice(0, 8) + "01", -1);
+    if (!claim && date <= since) for (const word of journalWords(journal)) {
+      for (const key of brokerKeys.get(word) ?? []) if (moves.has(key) && !names.includes(key)) names.push(key);
+    }
     const namesLater = names.some(key => key && (moves.has(key) || (key.startsWith(VALUATION) && key.slice(3) > since)));
     const saved = savedOf.get(id);
     if (!saved && !original && claim?.kind === "movement" && !onBroker(journal, scope) &&
@@ -268,6 +272,7 @@ export function coverageOf(input: {
       elsewhere.add(id);
       continue;
     }
+    if (date <= since && !namesLater && !saved && input.possible?.has(id)) continue;
     if (date <= since && id <= start.last_journal_id && !namesLater && !saved) {
       if (!isNear({ date: addUtcDays(since, 1) }, { date })) continue;
       if (/^LY[:-]/.test(numberOf(journal))) {
@@ -276,7 +281,7 @@ export function coverageOf(input: {
         try { eur = journalBrokerNetCents(journal, broker); } catch { continue; }
         const next = addUtcDays(since, 1), fx = replayFrozenFx(input.rates ?? {}, "USD", next);
         if (![...moves.values()].some(row => row.date === next && (row.eur ?? (fx.ok && row.usd && usdCentsToEurCents(row.usd, fx.rate.rate))) === eur &&
-          input.list.get(row.reference)?.rows.some(r => /-[a-f0-9]{32}-\d+$/.test(r.broker_reference ?? "")))) continue;
+          brokerReferences(input.list.get(row.reference)!).some(ref => /-[a-f0-9]{32}-\d+$/.test(ref)))) continue;
       }
     }
     const unchanged = claim && (original ? original === numberOf(journal) : !originalNumbers.has(numberOf(journal))) && isUnchanged(journal, input.isCovered);
@@ -303,13 +308,13 @@ export function coverageOf(input: {
     if (!claim && !namesLater && !saved && isBankTransfer(journal, scope, input.banks) && !usdTransfers.some(row => isNear(row, { date }))) continue;
     let eur: number | undefined;
     try { eur = journalBrokerNetCents(journal, broker); } catch { /* An amount without a EUR value. */ }
-    entries.set(id, { journal, id, date, digest: entryDigest(journal), ...(eur === undefined ? {} : { eur }), named: [...named], ours: claim !== undefined, correction });
+    entries.set(id, { journal, id, date, digest: saved?.books.length === 0 ? sha(brokerDigest(journal)) : entryDigest(journal), ...(eur === undefined ? {} : { eur }), named: [...named], ours: claim !== undefined, correction });
   }
 
   // 2. Valuations: days on which the USD was valued.
   for (const { day } of input.valuations) if (day > since) moves.set(VALUATION + day, { reference: VALUATION + day, date: day, kind: "valuation" });
   for (const key of [...claims.keys(), ...[...entries.values()].flatMap(entry => entry.named)]) if (key.startsWith(VALUATION) && key.slice(3) > since) moves.set(key, { reference: key, date: key.slice(3), kind: "valuation" });
-  const isResult = (entry: Entry) => entry.date >= firstUsd && entry.date > since && entry.journal.postings?.some(posting => !posting.is_deleted && !input.isCovered(posting.accounts_id));
+  const isResult = (entry: Entry) => onBroker(entry.journal, scope) && entry.date >= firstUsd && entry.date > since && entry.journal.postings?.some(posting => !posting.is_deleted && !input.isCovered(posting.accounts_id));
   for (const entry of entries.values()) if (isResult(entry) && !moves.has(VALUATION + entry.date)) moves.set(VALUATION + entry.date, { reference: VALUATION + entry.date, date: entry.date, kind: "valuation" });
   const approved = new Map(input.valuations.map(row => [VALUATION + row.day, row]));
   // An owner can include plain cash in a combined entry. Bank transfers themselves never need booking here.
@@ -317,7 +322,9 @@ export function coverageOf(input: {
 
   // 3. What the owner has said about the other entries.
   const candidates = (entry: Entry) => {
-    const rows = [...moves.values()].filter(row => entry.named.includes(row.reference) || (!entry.correction && (row.kind === "valuation" ? row.date === entry.date && isResult(entry) : isNear(row, entry))));
+    const hand = !entry.ours && !onBroker(entry.journal, scope);
+    const rows = [...moves.values()].filter(row => entry.named.includes(row.reference) || (!entry.correction &&
+      (!hand || !claims.has(row.reference)) && (row.kind === "valuation" ? row.date === entry.date && isResult(entry) : isNear(row, entry))));
     if (!entry.named.length && rows.every(row => row.kind === "none")) return [];
     return rows.sort((a, b) => a.date.localeCompare(b.date) || a.reference.localeCompare(b.reference));
   };
@@ -339,26 +346,24 @@ export function coverageOf(input: {
       const unknown = answer.books.find(key => !rows.some(row => row.reference === key)), taken = answer.books.find(key => claims.has(key) && (list.get(key)?.count ?? 1) === 1);
       if (unknown !== undefined) issues.push(`own_entries: entry ${entry.id} names a reference that Lightyear does not show as a trade, a conversion or income.`);
       else if (taken !== undefined) issues.push(`own_entries: entry ${entry.id} cannot book ${wrap(taken)}, because entry ${claims.get(taken)!.join(" and ")} already does. If both are there, delete one of them.`);
-      const fact: AnswerFact = { ...scope, kind: "answer", journal_id: entry.id, date: entry.date, digest: entry.digest, books: [...new Set(answer.books)], shown: rows.map(row => row.reference), versions: rows.map(version) };
+      const fact: AnswerFact = { ...scope, kind: "answer", journal_id: entry.id, date: entry.date, digest: answer.books.length ? entryDigest(entry.journal) : sha(brokerDigest(entry.journal)), books: [...new Set(answer.books)], shown: rows.map(row => row.reference), versions: rows.map(version) };
       const former = [...new Set([...saved?.former ?? [], ...saved?.books.filter(key => saved.digest !== entry.digest || !fact.books.includes(key)) ?? []])];
       if (former.length) fact.former = former;
       inForce.set(entry.id, fact); answers.push(fact);
     } else {
       if (answer) notes.push(`The answer about entry ${entry.id} was not taken, because the entry or the rows are not the ones of its question any more. See needs_decision.`);
-      if (!answer && saved && !changed(saved, entry.digest) && rows.every(row => { const index = saved.shown.indexOf(row.reference); return index >= 0 && (saved.versions ? saved.versions[index] === version(row) : !list.get(row.reference)?.changed && (list.get(row.reference)?.count ?? 1) === 1); })) inForce.set(entry.id, saved);
+      if (!answer && saved && !changed(saved, entry.digest) && (!saved.books.length || rows.every(row => { const index = saved.shown.indexOf(row.reference); return index >= 0 && (saved.versions ? saved.versions[index] === version(row) : !list.get(row.reference)?.changed && (list.get(row.reference)?.count ?? 1) === 1); }))) inForce.set(entry.id, saved);
       else asked.set(entry.id, { entry, rows });
     }
   }
   const owners = new Map<string, number[]>(), lost = new Map<string, number[]>();
   for (const [id, { books }] of inForce) for (const key of books) push(owners, key, id);
-  // A resemblance alone cannot reopen a movement already assigned to an entry.
-  const journals = input.possible?.size || elsewhere.size ? input.journals.filter(journal => {
-    if (elsewhere.has(journal.id!)) return false;
-    const keys = input.possible?.get(journal.id!);
-    if (!keys || inForce.has(journal.id!) || keys.some(key => !claims.has(key) && !owners.has(key))) return true;
-    asked.delete(journal.id!);
-    return false;
-  }) : input.journals;
+  // A correction to an already booked order still supports its lots. Only the question falls away.
+  for (const id of input.possible ?? []) {
+    const question = asked.get(id);
+    if (!question?.rows.some(row => row.kind !== "none" && !claims.has(row.reference) && !owners.has(row.reference))) asked.delete(id);
+  }
+  const journals = input.journals.filter(j => !elsewhere.has(j.id!) && (j.registered || inForce.get(j.id!)?.books.length !== 0));
   // Keep the former links even after an answer. The remaining postings still have to add up.
   for (const [id, saved] of savedOf) {
     const answer = inForce.get(id);
@@ -482,19 +487,5 @@ export function coverageOf(input: {
 }
 
 /** Signed EUR cents that a journal moves on an account. */
-export const accountCents = (journal: Journal, account: number, dimension: number | null = null) => canonicalPoolPostings(journal.postings ?? [], journal).reduce((sum, posting) => isPosting(posting, account, dimension) ? sum + (posting.type === "D" ? posting.amount_cents : -posting.amount_cents) : sum, 0);
-
-/** The opening preview uses the same evidence, including the owner's answers. */
-export async function openingCoverage(api: ApiContext, scope: AccountScope, rows: readonly AccountStatementRow[], journals: readonly Journal[], read: MovementList, previous?: StartFact) {
-  const beginning = "1970-01-01";
-  const start: StartFact = previous ?? { ...scope, kind: "start", as_of: beginning, usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: beginning, last_journal_id: 0, seen_from: beginning, before: [] };
-  const covered = rows.map(row => parseLightyearDate(row.date)).sort().at(-1) ?? start.as_of;
-  // Rebuilding from the latest rows would lose the versions that the owner answered about.
-  const list = previous ? read : withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
-  const coverage = coverageOf({
-    scope, start, covered, list, known: movements(rows), valuations: factsOf("valuation", scope),
-    ...await brokerJournals(api, journals, scope, start), isCovered: coveredAccounts(await api.readonly.getAccounts()), banks: new Set(),
-    ...(!previous ? { earlier: rows } : {}),
-  });
-  return { start, coverage };
-}
+export const accountCents = (journal: Journal, account: number, dimension: number | null = null) => canonicalPoolPostings(journal.postings ?? [], journal)
+  .filter(posting => isPosting(posting, account, dimension)).map(posting => posting.type === "D" ? posting.amount_cents : -posting.amount_cents);

@@ -720,13 +720,16 @@ describe("cost method per sale day, over all evidence", () => {
     }
   });
 
-  it("approves a method, not a list of sales that can grow after the preview", async () => {
+  it("requires another preview when the list of sales grows, even if the method still fits", async () => {
     const tool = env([saleJournal("2026-03-10")]);
     const args = run("2026-04-10", AVERAGE, stated());
     const { plan_handle } = (await tool.run(args)).payload;
     tool.ledger.set(6, saleJournal("2026-02-01", { id: 6, document_number: "LY:OR-OTHER" }));
     const exec = await tool.run({ ...args, dry_run: false, plan_handle });
-    expect(exec.payload.created, text(exec)).toBe(1);
+    expect(exec.payload).toMatchObject({ category: "plan_drift", mutation_occurred: false });
+    expect(tool.create).not.toHaveBeenCalled();
+    expect(storedPeriods()).toEqual([]);
+    await ok(tool.book(args));
     expect(storedPeriods()).toEqual([{ method: "weighted_average", from: null }]);
     expect(JSON.stringify(factsOf("sale_cost"))).not.toContain("OR-OTHER");
     // A sale that names another method stops the approved plan.
@@ -1022,12 +1025,16 @@ describe("the saved method against the books, checked again before every write",
     expect(storedPeriods()).toEqual([{ method: "weighted_average", from: null }]);
   });
 
-  it("lets a FIFO company approve two previews one after the other", async () => {
+  it("refreshes the second FIFO preview after posting the first sale", async () => {
     const tool = env();
-    const days = ["2026-01-12", "2026-02-10"];
-    const handles: Array<string | undefined> = [];
-    for (const day of days) handles.push((await tool.run(sale(day))).payload.plan_handle);
-    for (const [i, day] of days.entries()) expect((await tool.run({ ...sale(day), dry_run: false, plan_handle: handles[i] })).payload.created).toBe(1);
+    const first = "2026-01-12", second = "2026-02-10";
+    const a = (await tool.run(sale(first))).payload.plan_handle;
+    const b = (await tool.run(sale(second))).payload.plan_handle;
+    expect((await tool.run({ ...sale(first), dry_run: false, plan_handle: a })).payload.created).toBe(1);
+    expect((await tool.run({ ...sale(second), dry_run: false, plan_handle: b })).payload).toMatchObject({ category: "plan_drift", mutation_occurred: false });
+    expect(tool.create).toHaveBeenCalledOnce();
+    await ok(tool.book(sale(second)));
+    expect(tool.create).toHaveBeenCalledTimes(2);
   });
 
   it.each(["marked", "not found", "unreadable"])("does not count a sale whose journal is proven deleted (%s)", async how => {

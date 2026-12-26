@@ -1,10 +1,12 @@
 import { accountCents, type BookedGroup, type Coverage } from "./coverage.js";
+import type { CostMethod } from "./cost-basis.js";
 import { isPosting } from "./journal-evidence.js";
 
 type Member<T> = { row: T; key: string; cash?: number; security?: string; debit?: number };
 type Books = Pick<Coverage, "groups" | "of"> & Partial<Pick<Coverage, "movements">>;
 export type Investment<T = never> = {
   investment_account: number; investment_dimension_id?: number;
+  opening?: { method: CostMethod };
   counterparts?: [number, (number | null)?][];
   principalOf?(row: T): number | undefined;
 };
@@ -81,9 +83,10 @@ export function allocate<T, R>(coverage: Books, rows: Member<T>[], account: Inve
     } else {
       const pure = group.journals.every(j => j.postings?.every(p => p.is_deleted || isPosting(p, account.investment_account, account.investment_dimension_id) ||
         !account.counterparts || account.counterparts.some(([id, dimension]) => isPosting(p, id, dimension))));
-      let values: number[];
-      try { values = group.journals.map(journal => accountCents(journal, account.investment_account, account.investment_dimension_id)); }
+      let lines: number[][];
+      try { lines = group.journals.map(journal => accountCents(journal, account.investment_account, account.investment_dimension_id)); }
       catch { fail(group, "has no verifiable investment amount."); continue; }
+      const values = lines.map(amounts => amounts.reduce((sum, amount) => sum + amount, 0));
       posted = values.reduce((sum, value) => sum + value, 0);
       const portions = items.length > 1 && values.length > 1 ? group.journals.map((journal, i) => ({ value: values[i]!,
         owners: items.filter(item => { const state = coverage.of(item.key); return state.state === "booked" && state.ids.includes(journal.id!); }) })) : [];
@@ -108,7 +111,21 @@ export function allocate<T, R>(coverage: Books, rows: Member<T>[], account: Inve
           }
           if (sum !== value) fail(group, `adds ${euros(value)} EUR in shared fees, but the statement shows ${euros(sum)} EUR.`);
         }
-      } else proportional = pure && !!first && items.every(item => item.security === first.security);
+      } else if (first && items.every(item => item.security === first.security)) {
+        if (group.by === "owner" && account.opening?.method === "fifo" && items.length > 1 && first.debit !== undefined && lines.some(row => row.length > 1)) {
+          // Remove exact matches. One remaining line is determined only if its order has a unique price.
+          const amounts = lines.flat();
+          const rest = items.filter(({ row, debit }) => {
+            const index = debit === undefined ? -1 : amounts.indexOf(debit);
+            if (index < 0) return true;
+            fixed.set(row, amounts.splice(index, 1)[0]!);
+            return false;
+          });
+          if (pure && rest.length === 1 && amounts.length === 1 && rest[0]!.debit !== undefined && items.filter(item => item.debit === rest[0]!.debit).length === 1)
+            fixed.set(rest[0]!.row, amounts[0]!);
+          else if (rest.length || amounts.length) fail(group, "has separate investment lines that cannot be matched to the individual purchases.");
+        } else proportional = pure;
+      }
     }
     if (first && items.length === 1 && (proportional || (broker && !group.monthly && !group.changed && group.keys.length === 1))) fixed.set(first.row, posted - cash);
     else if (proportional && first?.debit !== undefined) split(group, items, posted, items.map(item => item.debit));

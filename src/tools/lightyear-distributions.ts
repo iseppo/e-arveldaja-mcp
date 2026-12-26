@@ -14,7 +14,6 @@ import { stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { PlanData, PlanRecord } from "../plan-store.js";
 import { toolError } from "../tool-error.js";
 import { extractDistributions, isBookableDistribution, type LightyearDistribution } from "../lightyear/distribution-extraction.js";
-import { incomeAccount } from "../lightyear/distribution-projection.js";
 import { incomeOf, planLightyearDistributions } from "../lightyear/distribution-planner.js";
 import { distributionsFingerprint, distributionsReviewCommands } from "../lightyear/distribution-review.js";
 import { fxReason } from "../lightyear/fx.js";
@@ -23,7 +22,7 @@ import { executeLightyearJournals, executionNotes } from "./lightyear-executor.j
 import { pendingDrafts, renderDistributionsPayload, type LightyearDistributionsPayload } from "./lightyear-payloads.js";
 import { buildLightyearExecutionPlanInput, LIGHTYEAR_DISTRIBUTION_CREATE_CATEGORY, LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN, lightyearDistributionCommandId } from "./lightyear-plan.js";
 import {
-  answerShape, approvedAnswers, consumePlan, executeLocked, fileInputSource, LIGHTYEAR_ACCOUNT_RE, planDrift, planErrorResult, readActivity, readingNotes, readSource,
+  answerShape, approvedEvidence, consumePlan, executeLocked, fileInputSource, LIGHTYEAR_ACCOUNT_RE, planDrift, planErrorResult, readActivity, readingNotes, readSource,
   runOf, scopeOf, sourceIdentityRecord, stillOpen, unknownTypesWarning, validateProjectedPostings, type LightyearToolContext, type StoredPlan,
 } from "./lightyear-support.js";
 
@@ -50,7 +49,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it."),
       ...answerShape,
       dry_run: z.boolean().optional().describe("Preview by default. Execution saves the reading even when no journals are needed. Review and approve the plan first."),
-      plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
+      plan_handle: z.string().optional().describe("Required for dry_run=false. Preview again if supporting journals or confirmed records changed."),
     },
     { ...batch, openWorldHint: true, title: "Book Lightyear Distributions" },
     async ({ file_path, file_ref, mcp_activity, dry_run, plan_handle, ...args }) => {
@@ -96,7 +95,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
           if (!(error instanceof HttpError)) throw error;
           return { error: planErrorResult("lightyear_history_unavailable", "Cannot read the broker account and its dimensions. Retry before booking.") };
         }
-        const run = await runOf({ api, source, scope, answers: args, targets: { tax_account, credit: (type, chart) => incomeAccount(type, { income_account, ...accountsOf(chart, []) }) }, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
+        const run = await runOf({ api, source, scope, answers: args, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
         if ("error" in run) return run;
         const income = await incomeOf(run, { from: source.period.from, to: source.period.to }, deps.ecb, frozen);
         // Income of the last days is shown, never booked.
@@ -117,7 +116,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
         const wrong = await validateProjectedPostings(api, chart, projection.commands);
         if (wrong.length) return { error: toolError({ error: "Account validation failed", details: wrong }) };
         return {
-          source, run, projection, resolved, fxOutcomes: income.fxOutcomes, fingerprint: distributionsFingerprint(projection, { ...normalizedArgs, ...approvedAnswers(run, projection.duplicates) }),
+          source, run, projection, resolved, fxOutcomes: income.fxOutcomes, fingerprint: distributionsFingerprint(projection, { ...normalizedArgs, ...approvedEvidence(run) }),
           pendingDuplicates: pendingDrafts(run.coverage, new Set(projection.duplicates.map(row => row.reference))),
         };
       };

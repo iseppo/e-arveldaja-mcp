@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 219362,
-    "descriptionsBytes": 31164,
-    "inputSchemasBytes": 156132,
+    "toolsListBytes": 219809,
+    "descriptionsBytes": 31212,
+    "inputSchemasBytes": 156531,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 14343
+      "bytes": 14512
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 13107,
@@ -5755,7 +5755,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Record the owner's choice how Lightyear trades of one account are booked: per_trade (one journal per trade) or monthly (one journal per closed month, monthly_mixed). Starts on the first day of a full month (effective_from YYYY-MM-01) and is kept as history; earlier entries stay. Refused when a month from effective_from on already has journals of the other frequency for this broker account (finish that month first). Income stays separate journals either way. Read the current setting from parse_lightyear_statement (bookable.history) or the accounting knowledge resource. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Record the owner's choice how Lightyear trades of one account are booked: per_trade (one journal per trade) or monthly (one journal per closed month, monthly_mixed). Starts on the first day of a full month (effective_from YYYY-MM-01) and is kept as history; earlier entries stay. Refused when a month from effective_from on already has journals of the other frequency for this broker account (finish that month first). Resolve any unfinished Lightyear entries first. Income stays separate journals either way. Read the current setting from parse_lightyear_statement (bookable.history) or the accounting knowledge resource. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -5906,7 +5906,7 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Confirm lots again if orders or their investment postings change. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
+            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Reconfirm lots after investment corrections, including before the start, or when FIFO purchase lines cannot be matched. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
             "properties": {
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -6288,7 +6288,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check entries without a broker line too. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For income paid straight to the bank name both income and withdrawal. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6320,7 +6320,7 @@
             "type": "array"
           },
           "plan_handle": {
-            "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
+            "description": "Required for dry_run=false. Preview again if supporting journals or confirmed records changed.",
             "type": "string"
           },
           "reporting_method": {
@@ -6519,7 +6519,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check entries without a broker line too. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For income paid straight to the bank name both income and withdrawal. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6551,7 +6551,7 @@
             "type": "array"
           },
           "plan_handle": {
-            "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
+            "description": "Required for dry_run=false. Preview again if supporting journals or confirmed records changed.",
             "type": "string"
           },
           "reward_account": {
@@ -6761,7 +6761,7 @@
             "type": "integer"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. Check entries without a broker line too. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For income paid straight to the bank name both income and withdrawal. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6793,7 +6793,7 @@
             "type": "array"
           },
           "plan_handle": {
-            "description": "Execution-plan handle from the reviewed dry run. Required for dry_run=false.",
+            "description": "Required for dry_run=false. Preview again if supporting journals or confirmed records changed.",
             "type": "string"
           },
           "residual_eur": {

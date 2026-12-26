@@ -46,7 +46,7 @@ const euros = (books: Books, account: number) => live(books).flatMap(journal => 
 const whole = (books: Books, account: number) => [...books.env!.ledger.values()].filter(journal => !journal.is_deleted && journal.id !== 9000).reduce((sum, journal) => sum + Math.round((lines(journal)[account] ?? 0) * 100), 0) / 100;
 
 describe("review 9, first part", () => {
-  it.each(SOURCES)("1: an answer about an entry does not hold for movements that came later (%s)", async source => {
+  it.each(SOURCES)("1: an empty answer excludes the journal even when another movement arrives (%s)", async source => {
     const rows = rowsOf([interest("2026-03-31T09:00:00Z", 800), eurbuy("2026-04-01T09:00:00Z", 15100, 8)]);
     // The purchase has not settled yet, so the owner does not see it.
     now("2026-04-08");
@@ -54,8 +54,9 @@ describe("review 9, first part", () => {
     expect(made(march), march.text).toHaveLength(1);
     now(TODAY);
     const april = await book(rows, { ...APRIL, source }, ["trades"], march);
-    expect(made(april), april.text).toHaveLength(1);
-    expect(april.text).toContain("8960");
+    expect(made(april), april.text).toHaveLength(2);
+    expect(lines(made(april)[1])).toEqual({ 1550: 151, 1120: -151 });
+    expect(april.text).not.toContain("8960");
   });
   it.each(SOURCES)("2: an entry for a whole month, made by hand, is asked about (%s)", async source => {
     const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-03-20T09:00:00Z", 17100)]);

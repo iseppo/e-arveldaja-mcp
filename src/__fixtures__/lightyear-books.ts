@@ -179,7 +179,12 @@ export async function book(rows: readonly Row[], part: Part, order: Order, begin
       // A saved answer is not given again. A new one is given at once, before anything else is decided.
       answers.clear();
       const asked = (dry.payload.needs_decision ?? []).filter(entry => entry.code === "lightyear_own_entry"), known = asked.filter(entry => part.own?.has(entry.journal_id!));
-      for (const { journal_id, question_id, rows: shown } of known) answers.set(journal_id!, { question_id: question_id!, books: part.own!.get(journal_id!)!.map(row => refsOf(row).find(ref => shown!.some(entry => entry.reference.includes(ref)))).filter(ref => ref !== undefined) });
+      for (const { journal_id, question_id, rows: shown } of known) {
+        const planned = part.own!.get(journal_id!)!;
+        const books = planned.map(row => refsOf(row).find(ref => shown!.some(entry => entry.reference.includes(ref)))).filter(ref => ref !== undefined);
+        // An empty answer now excludes the entire entry. Wait for every assigned movement to settle.
+        if (books.length === planned.length) answers.set(journal_id!, { question_id: question_id!, books });
+      }
       if (exec.payload.category === "plan_drift") throw new Error(`${name}: a plan is refused right after its own preview`);
       const said = JSON.stringify([dry.payload, exec.payload]);
       now = { ...now, env, text: now.text + said, log: (now.log ?? "") + said };
@@ -245,7 +250,7 @@ export async function settled(env: Env, rows: readonly Row[], brokerDimension?: 
 export const held = (books: Books): Held => books.settled!.held;
 /** Everything the books hold, without references: the two sources have their own. */
 export const content = (books: Books) => [
-  ...journals(books).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title, (journal.postings ?? []).map(({ accounts_id, type, amount }) => [accounts_id, type, amount]).sort()])),
+  ...journals(books).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title, (journal.postings ?? []).map(({ accounts_id, accounts_dimensions_id, type, amount }) => [accounts_id, accounts_dimensions_id ?? null, type, amount]).sort()])),
   JSON.stringify(held(books)),
   ...(books.lots as SavedLot[]).map(({ isin, reference, acquired_on, quantity, carrying_cents }) => JSON.stringify([isin, reference, acquired_on, Number(quantity), carrying_cents])),
 ].sort();
@@ -277,7 +282,7 @@ const isSkipped = (row: Row) => (row.kind === "buy" || row.kind === "sell") && r
  * The EUR value of the USD, the exchange result and the broker account come from the model, row by row. `seen`: booked from an
  * earlier reading, which could not show what settled later.
  */
-export function conserved(books: Books, rows: readonly Row[], before = EMPTY, already = (_: number): number => 0, { lots = true, skip = false, seen = (_: Row): boolean => false } = {}): string[] {
+export function conserved(books: Books, rows: readonly Row[], before = EMPTY, already = (_: number): number => 0, { lots = true, skip = false, seen = (_: Row): boolean => false, investmentDimension = null as number | null } = {}): string[] {
   const found: string[] = [], booked = rows.filter(row => times(books, row) > 0), after = held(books);
   if (rows.some(row => times(books, row) > 1)) found.push("1 booked twice");
   if (!books.refused && rows.some(row => row.kind !== "fund" && !(skip && isSkipped(row)) && !booked.includes(row) && !named(books, row))) found.push("1 missing");
@@ -295,14 +300,17 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (moved(8500) !== model.fx) found.push("2 exchange result");
   if (after.usd < 0) found.push("2 USD below zero");
   if (moved(1120) !== model.broker) found.push("2 broker account");
-  const steps = new Map(booked.map(row => [`LY:${keyOf(row)}`, model.steps.get(row.id)!]));
+  const steps = new Map(booked.map(row => [`LY:${keyOf(row)}`, { step: model.steps.get(row.id)!, income: row.twin.item.type === "INTEREST" ? 8400 : 8320 }]));
   for (const journal of journals(books)) {
-    const step = steps.get(baseNumber(String(journal.document_number)));
-    if (!step || journal.is_deleted) continue;
+    if (journal.is_deleted) continue;
+    if (journal.postings?.some(p => p.accounts_id === 1550 && (p.accounts_dimensions_id ?? null) !== investmentDimension)) found.push("2 investment dimension");
+    const expected = steps.get(baseNumber(String(journal.document_number)));
+    if (!expected) continue;
+    const { step, income } = expected;
     const cents = (account: number) => signed(journal.postings?.filter(posting => posting.accounts_id === account));
     if (cents(1120) !== step.broker) found.push("2 broker by movement");
     if (cents(8500) !== step.fx) found.push("2 exchange result by movement");
-    if (step.tax !== undefined && (cents(8610) !== step.tax || cents(8320) + cents(8400) !== -step.broker - step.tax)) found.push("2 income or tax by movement");
+    if (step.tax !== undefined && (cents(8610) !== step.tax || cents(income) !== -step.broker - step.tax || cents(income === 8400 ? 8320 : 8400))) found.push("2 income or tax by movement");
   }
   if (moved(8320) + moved(8400) !== -model.income) found.push("2 income");
   if (moved(8610) !== model.tax) found.push("2 withheld tax");

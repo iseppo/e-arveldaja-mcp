@@ -86,8 +86,8 @@ export function replayUsd(input: {
         if (state.usd_cents === 0 && state.eur_cents) state.residual_cents = state.eur_cents;
         state.usd_cents += step.usd;
         state.eur_cents += eur;
-        // A valuation approved before the late row may never have cleared the difference.
-        const valued = typeof step.value === "object" && "rate" in step.value && eur === own;
+        // A posted valuation clears the residual even if a later correction changes the target.
+        const valued = typeof step.value === "object" && "rate" in step.value && (eur !== 0 || eur === own);
         if (state.usd_cents === 0 || valued) delete state.residual_cents;
         if (state.usd_cents === 0 && step.usd < 0) { emptyDay = step.date; emptied(); }
       };

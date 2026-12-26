@@ -40,7 +40,7 @@ import { executeLightyearJournals, executionNotes } from "./lightyear-executor.j
 import { pendingDrafts, renderTradesPayload } from "./lightyear-payloads.js";
 import { buildLightyearExecutionPlanInput, LIGHTYEAR_TRADE_CREATE_CATEGORY, LIGHTYEAR_TRADES_PLAN_DOMAIN, lightyearTradeCommandId } from "./lightyear-plan.js";
 import {
-  answerShape, approvedAnswers, consumePlan, executeLocked, fileInputSource, invalidArguments, LIGHTYEAR_ACCOUNT_RE, planDrift, planErrorResult, readActivity, readCsvSnapshot, readingNotes,
+  answerShape, approvedEvidence, consumePlan, executeLocked, fileInputSource, invalidArguments, LIGHTYEAR_ACCOUNT_RE, planDrift, planErrorResult, readActivity, readCsvSnapshot, readingNotes,
   readSource, resolvedDimension, runOf, scopeOf, sourceIdentityRecord, stillOpen, unknownTypesWarning, validateProjectedPostings, type LightyearToolContext,
 } from "./lightyear-support.js";
 
@@ -174,7 +174,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       loss_account: z.number().optional().describe("Realized loss account, debited on a sell loss (default: auto-detect 'Kulu aktsiatelt ja osadelt', standard 8335)"),
       fee_account: z.number().optional().describe("Expensed trade and FX-conversion fees (default 8335). Micro abridged cost includes purchase platform fees in the investment."),
       reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional().describe("Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees."),
-      cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Confirm lots again if orders or their investment postings change. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters."),
+      cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Reconfirm lots after investment corrections, including before the start, or when FIFO purchase lines cannot be matched. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters."),
       monthly_mixed: monthlyMixedSchema.optional().describe("One month-end entry for all trades and conversions of a closed month. Requires reporting_method. Income and transfers remain separate."),
       monthly_page: z.number().int().min(1).optional().describe("With monthly_mixed: the page of the month's list to show."),
       skip_tickers: z.string().optional().describe("Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default."),
@@ -182,7 +182,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it."),
       ...answerShape,
       dry_run: z.boolean().optional().describe("Preview without creating entries (default true)"),
-      plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
+      plan_handle: z.string().optional().describe("Required for dry_run=false. Preview again if supporting journals or confirmed records changed."),
     },
     { ...batch, openWorldHint: true, title: "Book Lightyear Trades" },
     async ({ file_path, file_ref, capital_gains_file, capital_gains_file_ref, mcp_activity, monthly_page, cost_basis: cost_basis_argument, dry_run, plan_handle, ...args }) => {
@@ -285,7 +285,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         }
 
         const run = await runOf({ api, source, scope: await scopeOf(api, source.account, broker_account, broker_dimension_id), answers: args,
-          targets: { ...accounts, opening: cost_basis, gainsRows, micro: reporting_method === "efs_micro_abridged_cost" }, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
+          ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
         if ("error" in run) return run;
         const { lightyear_account: account } = run.scope;
         if (hasGainsFile && gainsAccountConflict(gainsPath, account)) return { error: invalidArguments("The capital gains file names another Lightyear account. Select the matching export.") };
@@ -373,7 +373,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
             projection.warnings.push("Lightyear MCP activity has no capital gains report. To book sales from MCP, reconcile the opening holdings once (cost_basis as of the day before the window) or use the Account Statement CSV route with its capital gains file.");
           }
         }
-        return { run, projection, decision, trades, snapshots, sourcePaths, pendingDuplicates, fxOutcomes: run.rates, fingerprint: tradesFingerprint(projection, { ...normalizedArgs, ...approvedAnswers(run, projection.duplicates) }) };
+        return { run, projection, decision, trades, snapshots, sourcePaths, pendingDuplicates, fxOutcomes: run.rates, fingerprint: tradesFingerprint(projection, { ...normalizedArgs, ...approvedEvidence(run, projection.facts) }) };
       };
       const view = { ...(reporting_method ? { reportingMethod: reporting_method as ReportingMethod } : {}), ...(monthly_page === undefined ? {} : { page: monthly_page }) };
 

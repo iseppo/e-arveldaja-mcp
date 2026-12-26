@@ -22,6 +22,8 @@ export interface StartFact extends AccountScope {
   /** Where the EUR value comes from. */
   basis: "ecb" | "carried" | "owner"; rate: string; rate_date: string;
   /** The highest journal id at that time. A later journal dated up to the start is asked about. */
+  /** Hand entries identified by a reading older than the retained overlap. */
+  supporting?: number[];
   last_journal_id: number;
   /** Movements from `seen_from` up to the start that the owner saw. Another one that appears later is held. */
   seen_from: string; before: string[]; versions?: string[];
@@ -66,6 +68,7 @@ export function isAccountFact(row: AccountFact): boolean {
     case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&
       (row.residual_cents === undefined || (cents(row.residual_cents) && cents(row.eur_cents - row.residual_cents))) &&
       ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before) &&
+      (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(Number.isSafeInteger))) &&
       (row.versions === undefined || (keys(row.versions) && row.versions.length === row.before.length));
     case "lots": return isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) &&
       row.lots.every(lot => lot && typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && lot.acquired_on <= row.as_of &&

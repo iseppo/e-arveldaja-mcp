@@ -5,12 +5,11 @@ import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import { ecbSeries, fxOutcomeKey, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isStrictDate } from "../strict-date.js";
 import { changed, accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
-import { canonicalPoolPostings, isPosting } from "./journal-evidence.js";
-import { replayPositions, type Opening } from "./positions.js";
-import { matchSellsToCapitalGains } from "./trade-projection.js";
+import { canonicalPoolPostings } from "./journal-evidence.js";
+import { replayPositions } from "./positions.js";
 import { investmentDebit } from "./trade-planner.js";
-import { isNear, possibleAmount, type Hints, brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
-import { parseLightyearDate, type CapitalGainsRow, type AccountStatementRow } from "./csv.js";
+import { journalWords, isNear, possibleAmount, type Hints, brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
+import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
 import { brokerReferences, coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, showsTheSame, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
 import { incomeOf } from "./distribution-planner.js";
@@ -47,7 +46,8 @@ export interface Run {
   coverage: Coverage;
   /** Every journal of the company. */
   journals: readonly Journal[];
-  hints?: Hints;
+  hints: Hints;
+  evidence?: Awaited<ReturnType<typeof brokerJournals>>;
   dimensionOf?(account: number): number | undefined;
   snapshot: ReadonlyMap<number, string>;
   resolvedWrites: ReadonlySet<string>;
@@ -60,67 +60,88 @@ export interface Run {
 }
 export interface RunFailure { code: string; message: string }
 
-export interface Targets {
-  investment_account?: number; investment_dimension_id?: number; opening?: Opening; gainsRows?: CapitalGainsRow[] | null; micro?: boolean;
-  feeAccount?: number; fxAccount?: number; tax_account?: number; credit?(type: AccountStatementRow["type"], chart: Account[]): number;
-}
-
-// A purchase and its funding can cancel on the broker account. Only the owner can identify such an entry.
+// A name or an amount can prompt a question. Only coverage can assign the entry.
 type ReadEvidence = Omit<Parameters<typeof coverageOf>[0], keyof Parameters<Hints>[1]> & { rates: FrozenFxOutcomes };
-function handHints(source: ReadEvidence, withheld: ReadonlyMap<string, number>, rows: AccountStatementRow[], target: Targets, chart: Account[], dimension: NonNullable<Run["dimensionOf"]>): Hints {
-  const { known, scope, start, rates } = source, since = start.as_of;
-  const { investment_account = 1550, investment_dimension_id = dimension(investment_account), opening = factsOf("lots", scope)[0] } = target;
-  const fee = target.feeAccount ?? 8335, fx = target.fxAccount ?? 8500;
-  const orders = known.flatMap(({ trade }) => trade && trade.date > since ? [{ trade, row: rows[trade.row_index]! }] : []);
-  const amounts = new Map(orders.map(({ trade }) => [trade.reference, trade.type === "Buy" ? [investmentDebit(trade, rates), investmentDebit(trade, rates, true)] : []]));
-  const sales = new Map(factsOf("sale_cost", scope).map(f => [f.key, f.cost_cents]));
-  const byKey = new Map(rows.map(row => [row.reference, row]));
-  const candidates = known.filter(m => !m.part_of && m.date > since && m.kind !== "none");
-  let costs: ReturnType<typeof replayPositions> | undefined;
-  if (target.gainsRows) for (const [key, gain] of matchSellsToCapitalGains(orders.flatMap(({ trade }) => trade.type === "Sell" ? [trade] : []), target.gainsRows))
-    sales.set(key, Math.round(gain.cost_basis_eur * 100));
+function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Account[], reading?: Reading, frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps): Hints {
+  const { scope, start, rates, list } = source;
+  const investments = new Set([1550, 1551]), results = new Set([8320, 8330, 8335, 8400, 8500, 8600, 8610]);
+  const brokers = new Set(factsOf("start").map(f => f.broker_account));
+  brokers.add(scope.broker_account);
+  for (const a of chart) {
+    if (/broker|maakler/i.test(a.name_est + " " + a.name_eng)) brokers.add(a.id);
+    if (/finantsinvesteering|väärtpaber|financial investment|securities/i.test(a.name_est + " " + a.name_eng)) investments.add(a.id);
+    if (/aktsiatelt|fondiosakute|finantstulud|finantskulud|intressitulu|valuutakursi/i.test(a.name_est)) results.add(a.id);
+  }
+  const normal = (s: string) => " " + s.toUpperCase().replace(/[^\p{L}\d]+/gu, " ").trim() + " ";
+  const securities = new Set<string>(), names = new Set<string>(), references = new Set<string>();
+  const extra = reading?.rows.filter(r => !list.has(r.reference)) ?? [];
+  const all = extra.length || [...list.values()].some(entry => entry.pending || dayOf(entry) > source.covered)
+    ? [...list.values()].flatMap(latestRows).concat(extra).map((row, row_index) => ({ ...row, row_index })) : rows;
+  for (const entry of list.values()) {
+    for (const ref of brokerReferences(entry)) references.add(ref.toUpperCase());
+    for (const row of entry.rows) if (row.security_name) names.add(normal(row.security_name));
+  }
+  for (const row of all) {
+    if (row.broker_reference) references.add(row.broker_reference.toUpperCase());
+    if (row.type === "Conversion") continue;
+    if (row.ticker) securities.add(row.ticker.toUpperCase());
+    if (row.isin) securities.add(row.isin.toUpperCase());
+    if (row.security_name) names.add(normal(row.security_name));
+  }
+  const candidates = (all === rows ? source.known : movements(all)).filter(m => !m.part_of && !m.is_cash_fund && m.kind !== "none");
+  const orders = candidates.flatMap(m => m.trade ? [{ trade: m.trade, row: all[m.trade.row_index]! }] : []);
+  const opening = factsOf("lots", scope)[0], sales = new Map(factsOf("sale_cost", scope).map(f => [f.key, f.cost_cents]));
+  const buys = orders.filter(({ trade }) => trade.type === "Buy");
+  let priced = false;
   let assigned: Coverage | undefined, cash: Replay | undefined;
+  const costs = new Map<string, ReturnType<typeof replayPositions>>();
+  let income: ReturnType<typeof incomeOf> | undefined;
   return async (journal, direct) => {
-    const confirmed = () => assigned ??= coverageOf({ ...source, ...direct });
-    const number = journal.document_number?.trim() ?? "", text = (number + " " + (journal.title ?? "")).toUpperCase();
-    const words = new Set([...text.split(/[^A-Z0-9]+/), ...text.split(/[^A-Z0-9._+:/-]+/)]);
-    const date = journal.effective_date.slice(0, 10), postings = journal.postings ?? [];
-    const investment = postings.some(p => isPosting(p, investment_account, investment_dimension_id));
-    let lines: ReturnType<typeof canonicalPoolPostings>;
-    try { lines = canonicalPoolPostings(postings, journal); } catch { lines = []; }
-    const pair = (debit: number, credit: number, amount: number) => amount > 0 && lines.length === 2 &&
-      lines.every(p => p.amount_cents === amount && (p.type === "D" ? isPosting(p, debit, dimension(debit)) : isPosting(p, credit, dimension(credit))));
-    const matches = candidates.filter(m => {
-      const row = byKey.get(m.reference)!;
-      if (number.startsWith("LY:") && brokerReferences(source.list.get(m.reference)!).includes(number.slice(3))) return true;
-      if (!isNear(m, { date })) return false;
-      if (m.kind === "conversion") return pair(fee, fx, m.fee ?? 0);
-      if (m.kind === "income" && withheld.has(m.reference))
-        return pair(target.tax_account ?? 8610, target.credit?.(row.type, chart) ?? 8320, withheld.get(m.reference)!);
-      if (!m.trade) return false;
-      if (["LY", "LIGHTYEAR", row.ticker, row.isin].some(word => word && words.has(word.toUpperCase()))) return true;
-      if (!investment) return false;
-      const buy = row.type === "Buy";
-      if (!buy && opening && !sales.has(m.reference)) {
-        costs ??= replayPositions({ investment_account, investment_dimension_id, opening, orders, since, through: "9999-12-31",
-          coverage: confirmed(), counterparts: [[scope.broker_account, scope.broker_dimension_id], [fee, dimension(fee)], [fx, dimension(fx)]],
-          principalOf: target.micro ? trade => investmentDebit(trade, rates) : undefined, planned: new Set(amounts.keys()), held: new Map(), debitOf: trade => investmentDebit(trade, rates, target.micro) });
-        const cost = costs.of(m.reference);
-        if (cost?.ok) sales.set(m.reference, cost.basis.carrying_cents);
-      }
-      const expected = buy ? amounts.get(m.reference)! : [sales.get(m.reference)];
-      return lines.some(p => isPosting(p, investment_account, investment_dimension_id) && p.type === (buy ? "D" : "C") &&
-        expected.some(value => value !== undefined && possibleAmount(p.amount_cents, value)));
-    });
-    // The fee may coincide while the exchange result differs. Check it at the actual pool cost.
-    if (!cash && matches.some(m => m.kind === "conversion")) {
-      const preview = await valuedRun({ start, rows, odd: [], coverage: confirmed(), ratesOf: async () => rates });
-      cash = preview.replay(new Set(candidates.map(m => m.reference)));
+    const postings = journal.postings!.filter(p => !p.is_deleted), investment = postings.some(p => investments.has(p.accounts_id));
+    if (!investment && !postings.some(p => results.has(p.accounts_id))) return false;
+    const text = ((journal.document_number ?? "") + " " + (journal.title ?? "")).toUpperCase();
+    const words = [...text.split(/[^A-Z0-9]+/), ...text.split(/[^A-Z0-9._+:/-]+/), ...journalWords(journal)];
+    if (words.includes("LIGHTYEAR") || /\bLY:/.test(text) || words.some(w => references.has(w))) return true;
+    if (postings.some(p => brokers.has(p.accounts_id))) return false;
+    const title = normal(text);
+    if (words.some(w => securities.has(w)) || [...names].some(name => title.includes(name))) return true;
+    if (!priced) {
+      const days = candidates.flatMap(m => m.usd !== undefined && (m.trade || m.kind === "income") && !rates[fxOutcomeKey("USD", m.date)] ? [m.date] : []);
+      if (days.length) Object.assign(rates, await ratesOf(scope, days, frozen, ecb));
+      priced = true;
     }
-    return matches.filter(m => {
-      const value = m.kind === "conversion" && cash?.of(m.reference);
-      return !value || !value.ok || value.eur === -(m.eur ?? 0);
-    }).map(m => m.reference);
+    let lines: ReturnType<typeof canonicalPoolPostings>;
+    try { lines = canonicalPoolPostings(postings, journal); } catch { return false; }
+    const date = journal.effective_date.slice(0, 10), confirmed = () => assigned ??= coverageOf({ ...source, ...direct });
+    for (const line of lines) if (investments.has(line.accounts_id)) {
+      if (line.type === "D" && buys.some(({ trade }) => isNear(trade, { date }) && [investmentDebit(trade, rates), investmentDebit(trade, rates, true)].some(v => v !== undefined && possibleAmount(line.amount_cents, v)))) return true;
+      if (line.type === "C") for (const { trade } of orders) {
+        if (trade.type !== "Sell" || !isNear(trade, { date })) continue;
+        let amount = sales.get(trade.reference);
+        if (opening && amount === undefined) {
+          const key = line.accounts_id + "/" + line.accounts_dimensions_id;
+          if (!costs.has(key)) costs.set(key, replayPositions({ investment_account: line.accounts_id, investment_dimension_id: line.accounts_dimensions_id ?? undefined,
+            opening, orders, since: start.as_of, through: "9999-12-31", coverage: confirmed(), planned: new Set(orders.map(o => o.trade.reference)),
+            held: new Map(), debitOf: trade => investmentDebit(trade, rates) }));
+          const cost = costs.get(key)!.of(trade.reference);
+          if (cost?.ok) amount = cost.basis.carrying_cents;
+        }
+        if (amount !== undefined && possibleAmount(line.amount_cents, amount)) return true;
+      }
+    }
+    const debit = lines.find(p => p.type === "D"), credit = lines.find(p => p.type === "C");
+    if (lines.length !== 2 || !debit || !credit || !debit.amount_cents || debit.amount_cents !== credit.amount_cents) return false;
+    if (debit.accounts_id === 8610 && [8320, 8330, 8400, 8600].includes(credit.accounts_id)) {
+      income ??= incomeOf({ rows: all, since: "", odd: [], rates }, { from: "", to: "9999-12-31" }, undefined, rates);
+      return (await income).distributions.some(row => isNear(row, { date }) && row.net_eur === 0 && row.tax_eur && Math.round(row.tax_eur * 100) === debit.amount_cents);
+    }
+    if (debit.accounts_id === 8335 && credit.accounts_id === 8500) for (const m of candidates) {
+      if (m.kind !== "conversion" || m.fee !== debit.amount_cents || !isNear(m, { date })) continue;
+      cash ??= (await valuedRun({ start, rows, odd: [], coverage: confirmed(), ratesOf: async () => rates })).replay(new Set(candidates.map(m => m.reference)));
+      const value = cash.of(m.reference);
+      if (!value?.ok || value.eur === -(m.eur ?? 0)) return true;
+    }
+    return false;
   };
 }
 
@@ -128,7 +149,6 @@ function handHints(source: ReadEvidence, withheld: ReadonlyMap<string, number>, 
 export async function openRun(input: {
   api: ApiContext;
   scope: AnyScope;
-  targets?: Targets;
   /** What was read. Without it the saved movements are used as they are. */
   reading?: Reading;
   isFile?: boolean;
@@ -163,14 +183,7 @@ export async function openRun(input: {
   const odd = (reading?.rows ?? []).filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date)));
   const valuations = factsOf("valuation", scope).filter(fact => fact.day > since);
   const days = knownRows.flatMap(m => m.date > since && m.usd !== undefined && (m.kind === "trade" || m.kind === "income") ? [m.date] : []);
-  let rates = await ratesOf(scope, [...days, ...valuations.map(f => f.day)], input.frozen, input.ecb);
-  const withheld = new Map<string, number>();
-  if (listed.some(row => row.net_amount === 0 && row.tax_amount > 0)) {
-    const income = await incomeOf({ rows: listed, since, odd, rates }, { from: since, to: covered }, input.ecb, input.frozen);
-    rates = income.fxOutcomes;
-    for (const row of income.distributions) if (row.net_eur === 0 && row.tax_eur && row.tax_eur === row.gross_eur)
-      withheld.set(row.reference, Math.round(row.tax_eur * 100));
-  }
+  const rates = await ratesOf(scope, [...days, ...valuations.map(f => f.day)], input.frozen, input.ecb);
   const dimensions = await api.readonly.getAccountDimensions(), cache = new Map<number, number | undefined>();
   const dimensionOf = (account: number) => {
     if (!cache.has(account)) {
@@ -183,7 +196,7 @@ export async function openRun(input: {
   const source = { scope, start, covered, list, known: knownRows, isCovered, valuations, given: input.given, rates,
     banks: new Set((await resolveBankDimensionsSafe({ readonly: { getBankAccounts: () => api.readonly.getBankAccounts(), getAccountDimensions: async () => dimensions } })).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)) };
   let lookup: Hints | undefined;
-  const hints: Hints = (...args) => (lookup ??= handHints(source, withheld, listed, input.targets ?? {}, chart, dimensionOf))(...args);
+  const hints: Hints = (...args) => (lookup ??= handHints(source, listed, chart, reading, input.frozen, input.ecb))(...args);
   const evidence = await brokerJournals(api, journals, scope, start, hints);
   const coverage = coverageOf({ ...source, ...evidence });
 
@@ -197,7 +210,7 @@ export async function openRun(input: {
     return missing.length ? { ...rates, ...await ratesOf(scope, missing, input.frozen, input.ecb) } : rates;
   } });
   return {
-    ...parts, hints, dimensionOf, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
+    ...parts, hints, evidence, dimensionOf, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     save: (facts = []) => {
       saveMovements(scope, list, since, covered);
       const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
@@ -222,7 +235,7 @@ export async function runOver(input: { start: StartFact; rows: readonly AccountS
   const rows = rowsOfList(list, reading, input.through), odd = input.rows.filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date))), isCovered = () => true;
   const coverage = coverageOf({ scope, start, covered: input.through, list, known: movements(rows), isCovered, valuations: [], saved: [], journals: [...journals], unread: [], banks: new Set() });
   const parts = await valuedRun({ start, rows, odd, coverage, ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
-  return { ...parts, scope, chart: [], start, since, covered: input.through, rows, odd, later: [], added: [], coverage, journals, snapshot: brokerSnapshot({ journals, unread: [] }), resolvedWrites: new Set(), isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
+  return { ...parts, hints: () => false, scope, chart: [], start, since, covered: input.through, rows, odd, later: [], added: [], coverage, journals, snapshot: brokerSnapshot({ journals, unread: [] }), resolvedWrites: new Set(), isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
 }
 
 /** What the USD is worth in EUR at every step after the start. */
@@ -273,6 +286,21 @@ export async function valuedRun({ start, rows, odd, coverage, startIssue, valuat
   };
 }
 
+/** The opening preview uses the same evidence, including the owner's answers. */
+export async function openingCoverage(api: ApiContext, scope: AccountScope, rows: AccountStatementRow[], journals: readonly Journal[], read: MovementList, reading: Reading, previous?: StartFact, frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps) {
+  const beginning = "1970-01-01";
+  const start: StartFact = previous ?? { ...scope, kind: "start", as_of: beginning, usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: beginning, last_journal_id: 0, seen_from: beginning, before: [] };
+  const covered = rows.map(row => parseLightyearDate(row.date)).sort().at(-1) ?? start.as_of;
+  // Rebuilding from the latest rows would lose the versions that the owner answered about.
+  const list = previous ? read : withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
+  const chart = await api.readonly.getAccounts();
+  const source = { scope, start, covered, list, known: movements(rows), valuations: factsOf("valuation", scope),
+    isCovered: coveredAccounts(chart), banks: new Set<string>(), rates: {}, ...(!previous ? { earlier: rows } : {}) };
+  const hints = handHints(source, rows, chart, reading, frozen, ecb);
+  const evidence = await brokerJournals(api, journals, scope, start, hints);
+  return { start, evidence, rates: source.rates, coverage: coverageOf({ ...source, ...evidence }) };
+}
+
 /** Opening also needs the history before the saved list begins. */
 export function rowsForOpening(list: MovementList, reading: Reading, through: string): AccountStatementRow[] {
   const earlier = reading.rows.filter(row => !list.has(row.reference) && parseLightyearDate(row.date) <= through);
@@ -290,15 +318,15 @@ function rowsOfList(list: MovementList, reading: Reading | undefined, covered: s
   for (const key of list.keys()) if (!taken.has(key)) order.push(key);
   return order.flatMap((key): Array<Omit<AccountStatementRow, "row_index">> => {
     const entry = list.get(key)!, own = taken.get(key), rows = latestRows(entry);
-    return dayOf(entry) > covered ? [] : own && showsTheSame(rows, own) ? own : rows;
+    return entry.pending || dayOf(entry) > covered ? [] : own && showsTheSame(rows, own) ? own : rows;
   }).map((row, row_index) => ({ ...row, row_index, ...("row_index" in row ? { file_row: row.file_row ?? (row as AccountStatementRow).row_index } : {}) }));
 }
 
 /** The rate of each day, once: a saved one stays, whatever the ECB corrects later. */
 async function ratesOf(scope: AccountScope, days: readonly string[], frozen: FrozenFxOutcomes | undefined, ecb: EcbRateDeps | undefined): Promise<FrozenFxOutcomes> {
-  if (frozen) return frozen;
+  if (frozen && Object.keys(frozen).length) return { ...frozen };
   const saved = new Map(factsOf("rate", scope).map(fact => [fact.day, fact])), needed = new Set(days);
   const known: FrozenFxOutcomes = Object.fromEntries([...saved.values()].filter(fact => needed.has(fact.day)).map(({ day, rate, rate_date }) => [fxOutcomeKey("USD", day),
     { ok: true, rate: { source: "ecb", series: ecbSeries("USD"), currency: "USD", rate, orientation: "foreign_per_eur", rate_date, requested_date: day, fetched_at: "", url: "" } }]));
-  return { ...known, ...await resolveFrozenFxRange("USD", [...needed].filter(day => !saved.has(day)), ecb) };
+  return frozen ? known : { ...known, ...await resolveFrozenFxRange("USD", [...needed].filter(day => !saved.has(day)), ecb) };
 }

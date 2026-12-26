@@ -14,7 +14,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { roundMoney } from "../money.js";
 import { assertRuntimeSafetyContext, type RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { toolError } from "../tool-error.js";
-import { factsOf } from "../lightyear/account-facts.js";
+import { factsOf, openWritesText } from "../lightyear/account-facts.js";
 import { CostBasisError, COST_METHOD_NAMES } from "../lightyear/cost-basis.js";
 import { compareCostMethods, costComparisonSchema } from "../lightyear/cost-comparison.js";
 import { parseAccountStatement, parseCapitalGains, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
@@ -514,7 +514,7 @@ export function registerLightyearTools(
   registerTool(server, "save_lightyear_booking_frequency",
     "Record the owner's choice how Lightyear trades of one account are booked: per_trade (one journal per trade) or monthly (one journal per closed month, monthly_mixed). " +
     "Starts on the first day of a full month (effective_from YYYY-MM-01) and is kept as history; earlier entries stay. Refused when a month from effective_from on already has journals of the other frequency for this broker account (finish that month first). " +
-    "Income stays separate journals either way. Read the current setting from parse_lightyear_statement (bookable.history) or the accounting knowledge resource." + bundleRequirement,
+    "Resolve any unfinished Lightyear entries first. Income stays separate journals either way. Read the current setting from parse_lightyear_statement (bookable.history) or the accounting knowledge resource." + bundleRequirement,
     {
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).describe("Short Lightyear account code (e.g. EXAMPLE), the same as lightyear_account in the booking tools."),
       frequency: z.enum(["per_trade", "monthly"]).describe("per_trade = one journal per trade; monthly = one journal per closed calendar month."),
@@ -526,6 +526,8 @@ export function registerLightyearTools(
     async ({ lightyear_account, frequency, effective_from, broker_account, broker_dimension_id }) => {
       const account = lightyear_account.toUpperCase();
       const refuse = (code: string, message: string) => toolError({ error: message, error_code: code, note: "Nothing was written." });
+      const pending = factsOf("unfinished");
+      if (pending.length) return refuse("lightyear_write_unfinished", "Repeat the original booking preview and execute its reviewed plan first. " + openWritesText(pending));
       let history: LightyearBookingFrequencyEntry[];
       try { history = frequencyStore.history(account); }
       catch (error) { return refuse("lightyear_booking_frequency_unreadable", error instanceof Error ? error.message : String(error)); }

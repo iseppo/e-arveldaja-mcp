@@ -426,7 +426,11 @@ describe("book_lightyear_distributions with ECB rates", () => {
     expect(dry.payload.results[0]).toMatchObject({ net_eur: 80 });
     const postings = [{ accounts_id: 1550, type: "D" as const, amount: 45 }, { accounts_id: 1120, type: "C" as const, amount: 45 }];
     env.journals.push({ id: 7001, effective_date: "2026-10-20", registered: true, is_deleted: false, postings, document_number: withDigest("LY:OR-20261020T120000-BUY-USD-AMD-1", "2026-10-20", postings, () => true) });
-    const exec = await env.run({ dry_run: false, plan_handle: dry.payload.plan_handle });
+    const stale = await env.run({ dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(stale.payload).toMatchObject({ category: "plan_drift", mutation_occurred: false });
+    expect(env.create).not.toHaveBeenCalled();
+    const fresh = await env.run({ dry_run: true });
+    const exec = await env.run({ dry_run: false, plan_handle: fresh.payload.plan_handle });
     expect(exec.payload.results[0]).toMatchObject({ status: "created", net_eur: 80 });
     expect(exec.payload.warnings?.join(" ")).toMatch(/7001.*45\.00.*42\.50/);
     expect(env.create).toHaveBeenCalledOnce();

@@ -9,18 +9,18 @@ import { completeThroughOf, SETTLES_WITHIN } from "./settlement.js";
 
 /**
  * Every movement that a reading has shown from two weeks before the start on, whether it came from a file or from Lightyear MCP.
- * A reading only adds to it. So every run works with all movements since the start, whatever part of them it was given.
+ * Unsettled rows can identify hand journals but cannot yet move cash or securities. So every run works with all movements since the start, whatever part of them it was given.
  */
 type StatementRow = Omit<AccountStatementRow, "row_index" | "file_row">;
 /** `count`: how many movements have this key; two cannot be told apart. `changed`: what a later reading showed instead. */
-export interface ListedMovement { rows: StatementRow[]; count: number; changed?: StatementRow[] | "gone"; references?: string[]; last?: StatementRow[]; sinceReading?: number }
+export interface ListedMovement { rows: StatementRow[]; count: number; changed?: StatementRow[] | "gone"; references?: string[]; last?: StatementRow[]; sinceReading?: number; pending?: true }
 export type MovementList = Map<string, ListedMovement>;
 
 // A row takes one line in the file, so that years of movements fit.
-const FIELDS = ["date", "reference", "broker_reference", "ticker", "isin", "type", "quantity", "quantity_text", "ccy", "price_per_share", "gross_amount", "fx_rate", "fee", "net_amount", "tax_amount", "rate_from_amounts", "booked_on"] as const satisfies ReadonlyArray<keyof StatementRow>;
+const FIELDS = ["date", "reference", "broker_reference", "ticker", "isin", "type", "quantity", "quantity_text", "ccy", "price_per_share", "gross_amount", "fx_rate", "fee", "net_amount", "tax_amount", "rate_from_amounts", "booked_on", "security_name"] as const satisfies ReadonlyArray<keyof StatementRow>;
 const pack = (row: StatementRow) => JSON.stringify(FIELDS.map(field => row[field] ?? null));
 const unpack = (line: string) => Object.fromEntries((JSON.parse(line) as unknown[]).flatMap((value, index) => value === null ? [] : [[FIELDS[index]!, value]])) as unknown as StatementRow;
-export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone"; references?: string[]; last?: string[]; sinceReading?: number }> }
+export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone"; references?: string[]; last?: string[]; sinceReading?: number; pending?: true }> }
 function isPacked(lines: unknown, key: string, month: string): lines is string[] {
   return Array.isArray(lines) && lines.length > 0 && lines.every(line => {
     try {
@@ -28,7 +28,7 @@ function isPacked(lines: unknown, key: string, month: string): lines is string[]
       const row = unpack(line), day = parseLightyearDate(row.date);
       return isStrictDate(day) && day.slice(0, 7) === month && row.reference === key && key.trim() !== "" &&
         [row.type, row.ccy, row.ticker, row.isin].every(text => typeof text === "string") &&
-        [row.broker_reference, row.quantity_text].every(text => text === undefined || typeof text === "string") &&
+        [row.broker_reference, row.quantity_text, row.security_name].every(text => text === undefined || typeof text === "string") &&
         [row.quantity, row.price_per_share, row.gross_amount, row.fee, row.fx_rate, row.net_amount, row.tax_amount].every(Number.isFinite) &&
         (row.rate_from_amounts === undefined || row.rate_from_amounts === true) && (row.booked_on === undefined || isStrictDate(row.booked_on));
     } catch { return false; }
@@ -36,7 +36,7 @@ function isPacked(lines: unknown, key: string, month: string): lines is string[]
 }
 export const isMovementMonth = (row: MovementMonth) => !!row && typeof row.lightyear_account === "string" && Number.isSafeInteger(row.broker_account) && (row.broker_dimension_id === null || Number.isSafeInteger(row.broker_dimension_id)) && /^\d{4}-\d{2}$/.test(row.month) &&
   typeof row.movements === "object" && row.movements !== null && !Array.isArray(row.movements) && Object.entries(row.movements).every(([key, entry]) => entry &&
-    (entry.sinceReading === undefined || Number.isSafeInteger(entry.sinceReading)) &&
+    (entry.pending === undefined || entry.pending === true) && (entry.sinceReading === undefined || Number.isSafeInteger(entry.sinceReading)) &&
     (entry.references === undefined || (Array.isArray(entry.references) && entry.references.every(ref => typeof ref === "string"))) &&
     (entry.last === undefined || (entry.changed === "gone" && isPacked(entry.last, key, row.month))) &&
     isPacked(entry.rows, key, row.month) && Number.isSafeInteger(entry.count) && entry.count > 0 && (entry.changed === undefined || entry.changed === "gone" || isPacked(entry.changed, key, row.month)));
@@ -60,7 +60,7 @@ export const brokerReferences = (entry: ListedMovement) => entry.references ?? r
 export function savedMovements(scope: AccountScope): MovementList {
   movementStore.reset();
   return new Map((movementStore.read() ?? []).filter(row => isOfAccount(row, scope)).flatMap(({ movements }) => Object.entries(movements).map(([key, entry]) =>
-    [key, { rows: entry.rows.map(unpack), count: entry.count, sinceReading: entry.sinceReading, references: entry.references, last: entry.last?.map(unpack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
+    [key, { rows: entry.rows.map(unpack), count: entry.count, sinceReading: entry.sinceReading, pending: entry.pending, references: entry.references, last: entry.last?.map(unpack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
 }
 
 // Keep existing answers for valid quantities, but notice a correction within the same nine-place key.
@@ -96,22 +96,32 @@ export function withReading(list: MovementList, reading: Reading, since: string,
   for (const row of reading.rows) groups.set(row.reference, [...groups.get(row.reference) ?? [], row]);
   for (const [key, group] of groups) {
     const day = parseLightyearDate(group[0]!.date);
-    if (key.trim() === "" || !isStrictDate(day) || day > reading.through || !group.some(row => inOverlap(row, first, since))) continue;
+    if (key.trim() === "" || !isStrictDate(day) || !group.some(row => inOverlap(row, first, since))) continue;
     const rows = group.map(({ row_index: _, file_row: __, ...row }): StatementRow => row), count = rows.every(row => row.type === "Conversion")
       ? Math.max(Math.ceil(rows.length / 2), new Set(rows.flatMap(row => row.broker_reference ?? [])).size) : rows.length, known = next.get(key);
-    if (!known) { next.set(key, { rows, count, sinceReading: sequence }); if (day <= covered) added.push(key); continue; }
+    if (day > reading.through) {
+      if (!known || known.pending) next.set(key, { rows, count, pending: true });
+      continue;
+    }
+    if (!known || known.pending) { next.set(key, { rows, count, sinceReading: sequence }); if (day <= covered) added.push(key); continue; }
     // A later settlement can repeat just part of an earlier day. It cannot remove the other payments.
     if (day < reading.from && count < known.count) {
       const earlier = latestRows(known).map(row => factsShown([row]));
       if (rows.every(row => { const i = earlier.indexOf(factsShown([row])); return i >= 0 && earlier.splice(i, 1).length; })) continue;
     }
     // A complete day with fewer copies is a correction too. Show both versions until the owner answers.
-    const before = count < known.count ? latestRows(known) : known.rows;
+    const before = [...(count < known.count ? latestRows(known) : known.rows)];
+    // CSV omits the instrument name. Keep the name learnt from activity even when the amounts agree.
+    if (rows[0]?.security_name && !before[0]?.security_name) before[0] = { ...before[0]!, security_name: rows[0].security_name };
     const references = [...new Set([...brokerReferences(known), ...referencesOf(rows)])];
     next.set(key, { rows: before, count, references, sinceReading: known.changed === "gone" ? sequence : known.sinceReading, ...(showsTheSame(before, rows) ? {} : { changed: rows }) });
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);
+    if (entry.pending) {
+      if (day >= reading.from && day <= reading.through && !groups.has(key)) next.delete(key);
+      continue;
+    }
     if (entry.changed !== "gone" && day >= reading.from && day <= reading.through && !groups.has(key) && isMovementKey(key)) next.set(key, { ...entry, ...(entry.changed ? { last: entry.changed } : {}), sinceReading: sequence, changed: "gone" });
   }
   return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added };
@@ -131,7 +141,7 @@ export function saveMovements(scope: AccountScope, list: MovementList, since: st
     const day = dayOf(entry);
     if (!entry.rows.some(row => inOverlap(row, first, since))) continue;
     const month = months.get(day.slice(0, 7)) ?? {};
-    month[key] = { rows: entry.rows.map(pack), count: entry.count, sinceReading: entry.sinceReading, references: entry.references, last: entry.last?.map(pack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
+    month[key] = { rows: entry.rows.map(pack), count: entry.count, sinceReading: entry.sinceReading, pending: entry.pending, references: entry.references, last: entry.last?.map(pack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
     months.set(day.slice(0, 7), month);
   }
   const others = (movementStore.read() ?? []).filter(row => !isOfAccount(row, scope));

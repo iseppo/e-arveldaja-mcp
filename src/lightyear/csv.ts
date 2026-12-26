@@ -30,6 +30,7 @@ export interface AccountStatementRow {
   /** MCP selects by settlement day, which can be later than the movement. */
   booked_on?: string;
   ticker: string;
+  security_name?: string;
   isin: string;
   type: "Buy" | "Sell" | "Conversion" | "Deposit" | "Withdrawal" | "Distribution" | "Dividend" | "Interest" | "Reward";
   quantity: number;

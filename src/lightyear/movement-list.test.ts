@@ -23,9 +23,12 @@ describe("the list of movements", () => {
     expect(fileThrough("2026-03-31", "2026-04-02")).toBe("2026-03-26");
     expect(fileThrough("2026-03-31", "2026-05-02")).toBe("2026-03-31");
   });
-  it("leaves out what is not complete yet, and what lies long before the start", () => {
+  it("retains unsettled clues outside replay and leaves out what lies long before the start", () => {
     const { list } = read(new Map(), [row("2026-02-14", 1), row("2026-02-20", 2), MARCH, row("2026-03-21", 3)], "2026-01-01", "2026-03-20");
-    expect([...list.values()].map(entry => entry.rows[0]!.net_amount)).toEqual([2, 8]);
+    expect([...list.values()].filter(entry => !entry.pending).map(entry => entry.rows[0]!.net_amount)).toEqual([2, 8]);
+    expect([...list.values()].filter(entry => entry.pending).map(entry => entry.rows[0]!.net_amount)).toEqual([3]);
+    const settled = read(list, [MARCH], "2026-03-01", "2026-03-31");
+    expect([...settled.list.values()].map(entry => entry.rows[0]!.net_amount)).toEqual([2, 8]);
   });
   it("only grows, and names what appears late, is gone or has changed", () => {
     const first = read(new Map(), [MARCH], "2026-02-15", "2026-03-20"), late = row("2026-03-12", 5);
