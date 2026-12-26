@@ -80,6 +80,11 @@ it(`T1: brokerless entries are identified before booking in ${trials} histories`
     const saved = await h.call(args, tool, owners);
     expect(saved.created, saved.text).toHaveLength(0);
     expect(saved.result.duplicates_skipped, saved.text).toBe(sale ? 3 : 1);
+    if (sale) {
+      expect(saved.text).toMatch(/confirm.*lots/i);
+      const lots = [{ isin: "US5949181045", acquired_on: "2026-04-15", reference: "MSFT", quantity: "1", carrying_cents: cost * 80 + 800 }];
+      await h.call({ ...args, cost_basis: { ...basis, as_of: apr, lots } });
+    }
     if (dividend) {
       expect(h.live()).toMatchObject([{ postings: [posting(1550, cost), posting(8320, -cost)] }]);
       const trades = await h.call({ ...args, cost_basis: basis });
@@ -142,8 +147,10 @@ it(`T4: changing the shared fee cannot silently remove one purchase's expense in
       [hand(8960, d1, posting(1550, cost * .8), posting(1120, -cost * .8)),
         hand(8961, d2, posting(1550, cost * .8), posting(1120, -cost * .8)), shared]);
     const one = purchaseKey(d1), two = purchaseKey(d2).replace("AMD", "MSFT");
-    await h.call({ ...reading(rows, mar, source), cost_basis: basis }, "trades", { 8960: [one], 8961: [two], 8962: [one, two] });
-    await h.check(3, 0, cost * 100, cost * 80, [cost * 80, cost * 80]);
+    const initial = await h.call({ ...reading(rows, mar, source), cost_basis: basis }, "trades", { 8960: [one], 8961: [two], 8962: [one, two] });
+    const lots = ["US0079031078", "US5949181045"].map((isin, i) => ({ isin, acquired_on: i ? d2 : d1, reference: isin, quantity: "1", carrying_cents: cost * 80 }));
+    expect(initial.text).toMatch(/confirm.*lots/i);
+    expect(h.live().flatMap(j => j.postings!).filter(p => p.accounts_id === 1550).map(p => Math.round(p.amount! * 100))).toEqual([cost * 80, cost * 80]);
     h.ledger().set(8962, hand(8962, mar, posting(8335, .8), posting(1120, -.8)));
     const full = reading([...rows, buy(day(5), cost)], jun, source);
     const held = await h.call(full, "trades", { 8962: [one] });
@@ -156,6 +163,7 @@ it(`T4: changing the shared fee cannot silently remove one purchase's expense in
     const restored = await h.call(full, "trades", { 8961: [two], 8962: [one, two] });
     expect(restored.created, restored.text).toHaveLength(1);
     expect(restored.created[0]!.postings).toEqual(expect.arrayContaining([posting(1120, -cost * .8), posting(1550, cost * .8)]));
+    await h.call({ ...full, cost_basis: { ...basis, as_of: mar, lots } });
     await h.check(4, 0, 0, 0, [cost * 80, cost * 80, cost * 80]);
   }
 }, 600_000);
@@ -173,8 +181,16 @@ it(`T5: a shared capitalised fee preserves individual principals over short and 
       const args = { ...reading([...rows, sale], jun, source), reporting_method: "efs_micro_abridged_cost" };
       const first = await h.call({ ...args, ...(short ? reading(rows, mar, source) : {}), cost_basis: basis },
         "trades", { 8960: [one], 8961: [two], 8962: [one, two] });
-      if (short) await h.check(3, 0, 0, 0, [cost * 90 + 80, cost * 70 + 80]);
-      const sold = short ? await h.call(args) : first;
+      const held = short ? await h.call(args) : first;
+      expect(held.created, held.text).toEqual([]);
+      expect(held.text).toMatch(/confirm.*lots/i);
+      const lots = [d1, d2].map((date, i) => ({ acquired_on: date, quantity: "1", reference: date, isin: "US0079031078", carrying_cents: cost * (i ? 70 : 90) + 80 }));
+      const confirmed = { ...basis, as_of: mar, lots };
+      if (short) {
+        await h.call({ ...args, ...reading(rows, mar, source), cost_basis: confirmed });
+        await h.check(3, 0, 0, 0, [cost * 90 + 80, cost * 70 + 80]);
+      }
+      const sold = await h.call(short ? args : { ...args, cost_basis: confirmed });
       expect(sold.created, sold.text).toHaveLength(1);
       expect(sold.created[0]!.postings).toContainEqual(posting(1550, -(cost * 90 + 80) / 100));
       await h.check(4, 0, (cost + 10) * 100, (cost + 10) * 80, [cost * 70 + 80]);

@@ -72,8 +72,12 @@ it("c3: a shared fee journal leaves the separate principal amounts intact", asyn
     hand({ 8335: 1.7, 1120: -1.7 }, march, 8903)];
   const first = { ...start("fifo", 20200, entries), opening: poolOpening(20200, 17170, "1.25", "2026-02-28") };
   const saved = await call(first, rows, march, basis(), "trades", (key, id) => buys(key) && (id === 8903 || key.includes(id === 8901 ? "20260303" : "20260309")));
-  expect(saved.payload.cost_basis?.closing_lots, saved.text).toMatchObject([{ carrying_cents: 9000 }, { carrying_cents: 8000 }]);
-  const sold = await call(saved, rows, april);
+  const held = await call(saved, rows, april);
+  waits(held, /confirm.*lots/i);
+  const lots = [9000, 8000].map((carrying_cents, i) => ({ carrying_cents, acquired_on: i ? "2026-03-09" : "2026-03-03", isin: "US0079031078", quantity: "1", reference: String(i) }));
+  const confirmed = await call(held, rows, march, basis(lots, march));
+  expect(confirmed.payload.cost_basis?.closing_lots, confirmed.text).toMatchObject([{ carrying_cents: 9000 }, { carrying_cents: 8000 }]);
+  const sold = await call(confirmed, rows, april);
   postings(sold, { 1120: 88, 1550: -90, 8335: 2 });
   expect(sold.payload.cost_basis?.closing_lots).toMatchObject([{ carrying_cents: 8000 }]);
 });
@@ -100,7 +104,10 @@ it("b9: FIFO waits for the order of equal-price lots when fractional sales can d
   const entries = [hand({ 1120: -300.82, 1550: 300.02, 8335: .8 }, "2026-03-10"), hand({ 1120: -150.81, 1550: 150.01, 8335: .8 }, "2026-03-10", 8961)];
   const initial = { ...start("fifo", 60000, entries), opening: poolOpening(60000, 48000, "1.25", "2026-02-28") };
   const first = await call(initial, rows, march, basis(), "trades", (key, id) => buys(key) && key.endsWith(id === 8960 ? "-2" : "-1"));
-  const held = await call(first, rows, april);
+  waits(await call(first, rows, april), /difference -0.01 EUR.*payment/i);
+  // The broker relief is 300.81 after rounding the first purchase. Keep the two investment amounts.
+  first.env.ledger.set(8960, hand({ 1120: -300.81, 1550: 300.02, 8335: .79 }, "2026-03-10"));
+  const held = await call(first, rows, april, {}, "trades", key => buys(key) && key.endsWith("-2"));
   waits(held, /same second.*confirm.*lots/i);
   const lots = [2, 1].map(n => ({ isin: "US0079031078", acquired_on: "2026-03-10", reference: "AMD-" + n, quantity: String(n), carrying_cents: 15001 * n }));
   const sold = await call(held, rows, april, basis(lots, march));

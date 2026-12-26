@@ -178,7 +178,12 @@ it.each(["first", "last", "monthly", "later"])("T6: an earlier matching order is
   expect(held.env.created, held.text).toEqual([]);
   expect(held.dry.needs_decision?.map(q => q.journal_id)).toEqual([id]);
   const books = mode === "monthly" ? [key(after), key(other)] : [key(after)];
-  const saved = await call(held, rows, mcp, { own_entries: [answer(held.dry, id, ...books)] });
+  let saved = await call(held, rows, mcp, { own_entries: [answer(held.dry, id, ...books)] });
+  if (mode === "monthly") {
+    expect(saved.text).toMatch(/confirm.*lots/i);
+    const lots = books.map(reference => ({ isin: "DE0007164600", acquired_on: "2026-03-10", reference, quantity: "1", carrying_cents: 10000 }));
+    saved = await call(saved, rows, mcp, { cost_basis: { ...basis.cost_basis, as_of: march, lots } });
+  }
   expect(saved.exec.cost_basis?.closing_lots, saved.text).toMatchObject([{ carrying_cents: 10000 }, { carrying_cents: 10000 }]);
   created(await call(saved, [...rows, twinOrder(at("04-10"), "Sell", "SAP", 2, 110)], next), posting(1120, 220), posting(1550, -200), posting(8330, -20));
 });

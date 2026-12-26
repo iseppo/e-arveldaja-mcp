@@ -48,11 +48,15 @@ function waits(result: Result, why: RegExp) {
   expect(result.text).toMatch(why);
 }
 const buys = (key: string) => key.includes("-BUY-");
+const lot = (date: string, value: number, reference: string, isin = "DE0007164600") =>
+  ({ isin, acquired_on: "2026-" + date, quantity: "1", reference, carrying_cents: value * 100 });
 
 it.each(["2026-03-12", march])("a2: a later purchase shares the same journal even for a run to %s", async through => {
   const rows = [buy("03-10", 151), sale("03-12", 160), buy("03-20", 171)];
   const saved = await call(start("fifo", 0, [hand({ 1550: 322, 1120: -322 })]), rows, march, {}, "distributions", buys);
-  postings(await call(saved, rows, through, basis()), { 1120: 160, 1550: -151, 8330: -9 });
+  const held = await call(saved, rows, through, basis());
+  waits(held, /confirm.*lots.*2026-03-10/i);
+  postings(await call(held, rows, through, basis([lot("03-10", 151, "SAP")], "2026-03-10")), { 1120: 160, 1550: -151, 8330: -9 });
 });
 
 it("a3: the deposit in a dividend journal stays in EUR cash", async () => {
@@ -65,8 +69,11 @@ it("a3: the deposit in a dividend journal stays in EUR cash", async () => {
 it("c1: selling both AMD shares closes the entire hand-booked cost", async () => {
   const rows = [buy("03-02", 100, "AMD"), buy("03-13", 100, "AMD"), sale("04-14", 110, "AMD", 2)];
   const saved = await call(start("fifo", 20000, [hand({ 1550: 180, 1120: -180 })]), rows, march, basis(), "trades", buys);
-  expect(saved.payload.cost_basis?.closing_lots?.map(lot => lot.carrying_cents)).toEqual([9000, 9000]);
-  const sold = await call(saved, rows, april);
+  const held = await call(saved, rows, april);
+  waits(held, /confirm.*lots/i);
+  const confirmed = await call(held, rows, march, basis(["03-02", "03-13"].map(d => lot(d, 90, d, "US0079031078")), march));
+  expect(confirmed.payload.cost_basis?.closing_lots?.map(lot => lot.carrying_cents)).toEqual([9000, 9000]);
+  const sold = await call(confirmed, rows, april);
   postings(sold, { 1120: 176, 1550: -180, 8335: 4 });
   expect(sold.payload.cost_basis?.closing_lots).toEqual([]);
 });
@@ -135,17 +142,20 @@ it.each(["a9", "b3"])("%s: confirm ordered lots before taking only part of tied 
   });
   const saved = await call(start("fifo", 0, entries), rows, march, basis(), "trades", (key, id) => buys(key) && (same || key.endsWith(id === 8960 ? "-2" : "-1")));
   const held = await call(saved, rows, april);
-  waits(held, /same second.*confirm.*lots/i);
+  waits(held, same ? /8960.*8961.*confirm.*lots/i : /same second.*confirm.*lots/i);
   const lots = [150 * quantity, price].map((amount, i) => ({ isin: "DE0007164600", acquired_on: "2026-03-10", quantity: i ? "1" : String(quantity), reference: "SAP-" + i, carrying_cents: amount * 100 }));
   const sold = await call(held, rows, april, basis(lots, march));
   postings(sold, same ? { 1120: 160, 1550: -150, 8330: -10 } : { 1120: 169, 1550: -150, 8335: 1, 8330: -20 });
 });
 
-it.each(["weighted_average", "fifo"] as const)("a tie allows a weighted average sale or disposal of all tied purchases (%s)", async method => {
+it.each(["weighted_average", "fifo"] as const)("one hand journal for tied purchases requires lots before a sale (%s)", async method => {
   const all = method === "fifo";
   const rows = [buy("03-10", 150), buy("03-10", 152), sale("04-15", 160, "SAP", all ? 2 : 1)];
   const saved = await call(start(method, 0, [hand({ 1120: -302, 1550: 302 })]), rows, march, basis([], "2026-02-28", method), "trades", buys);
-  postings(await call(saved, rows, april), all ? { 1120: 320, 1550: -302, 8330: -18 } : { 1120: 160, 1550: -151, 8330: -9 });
+  const held = await call(saved, rows, april);
+  waits(held, /8960.*confirm.*lots/i);
+  const confirmation = basis([lot("03-10", 150, "SAP-1"), lot("03-10", 152, "SAP-2")], march, method);
+  postings(await call(held, rows, april, confirmation), all ? { 1120: 320, 1550: -302, 8330: -18 } : { 1120: 160, 1550: -151, 8330: -9 });
 });
 
 it("c1: a difference across securities holds both sales until reconciliation", async () => {
@@ -153,7 +163,7 @@ it("c1: a difference across securities holds both sales until reconciliation", a
   const initial = start("fifo", 10000, [hand({ 1120: -240, 1550: 240 })]);
   const saved = await call(initial, rows, march, basis(), "trades", buys);
   const held = await call(saved, rows, april);
-  waits(held, /investment account.*confirm.*lots/i);
+  waits(held, /8960.*confirm.*lots.*1550.*240\.00/i);
   const confirmed = await call(held, rows, april, basis([
     { isin: "US0079031078", acquired_on: "2026-03-02", quantity: "1", reference: "AMD", carrying_cents: 9000 },
     { isin: "DE0007164600", acquired_on: "2026-03-13", quantity: "1", reference: "SAP", carrying_cents: 15000 },

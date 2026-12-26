@@ -18,7 +18,7 @@ export interface SavedLot { isin: string; reference: string; acquired_on: string
 export interface StartFact extends AccountScope {
   kind: "start"; as_of: string; usd_cents: number; eur_cents: number;
   /** Part of the total EUR left from a prior zero USD balance, pending valuation. */
-  residual_cents?: number; ledger_sha256?: string;
+  residual_cents?: number; ledger_sha256?: string; balanced?: true;
   /** Where the EUR value comes from. */
   basis: "ecb" | "carried" | "owner"; rate: string; rate_date: string;
   /** The highest journal id at that time. A later journal dated up to the start is asked about. */
@@ -45,6 +45,8 @@ export interface AnswerFact extends AccountScope {
   kind: "answer"; journal_id: number; date: string; digest: string; books: string[]; shown: string[]; versions?: string[];
   /** Movements assigned before an edit or reassignment, and other journals missing when the owner answered. */
   former?: string[]; missing?: string[];
+  /** Tool journals already booking the movement when the owner identified a correction. */
+  claims?: [string, number][];
 }
 interface BrokerlessFact extends AccountScope { kind: "brokerless"; id: number; number: string; day: string }
 export type AccountFact = BrokerlessFact | StartFact | LotsFact | ReadingFact | ValuationFact | RateFact | SaleCostFact | UnfinishedFact | AnswerFact;
@@ -65,7 +67,7 @@ export function isAccountFact(row: AccountFact): boolean {
   if ("ledger_sha256" in row && row.ledger_sha256 !== undefined && !/^[a-f0-9]{64}$/.test(row.ledger_sha256)) return false;
   switch (row.kind) {
     case "brokerless": return cents(row.id) && typeof row.number === "string" && isStrictDate(row.day);
-    case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&
+    case "start": return (row.balanced === undefined || row.balanced === true) && isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&
       (row.residual_cents === undefined || (cents(row.residual_cents) && cents(row.eur_cents - row.residual_cents))) &&
       ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before) &&
       (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(Number.isSafeInteger))) &&
@@ -80,7 +82,8 @@ export function isAccountFact(row: AccountFact): boolean {
     case "sale_cost": return typeof row.key === "string" && isStrictDate(row.day) && method(row.method) && cents(row.cost_cents) && row.cost_cents >= 0;
     case "unfinished": return typeof row.number === "string" && isStrictDate(row.date) && typeof row.at === "string";
     case "answer": return cents(row.journal_id) && isStrictDate(row.date) && /^[a-f0-9]{64}$/.test(row.digest) && keys(row.books) && keys(row.shown) && (row.versions === undefined || keys(row.versions)) &&
-      (row.former === undefined || keys(row.former)) && (row.missing === undefined || keys(row.missing));
+      (row.former === undefined || keys(row.former)) && (row.missing === undefined || keys(row.missing)) &&
+      (row.claims === undefined || Array.isArray(row.claims) && row.claims.every(a => Array.isArray(a) && typeof a[0] === "string" && cents(a[1])));
     default: return false;
   }
 }

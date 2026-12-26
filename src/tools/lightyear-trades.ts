@@ -148,7 +148,7 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
   if (as_of > saved.as_of) {
     // A new reconciliation replaces individual costs, but the investment balance must still agree.
     const total = (rows: typeof lots) => rows.reduce((sum, lot) => sum + lot.carrying_cents, 0);
-    const change = changeFrom(old!.journals);
+    const change = changeFrom(old!);
     if (change !== undefined && total(lots) - total(saved.lots) !== change)
       throw new CostBasisError(`The change in holdings through ${as_of} differs from the investment postings. Check all corrections and confirm reconciled lots, or confirm a new start after the corrections.`);
     return opening;
@@ -181,7 +181,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       loss_account: z.number().optional().describe("Realized loss account, debited on a sell loss (default: auto-detect 'Kulu aktsiatelt ja osadelt', standard 8335)"),
       fee_account: z.number().optional().describe("Expensed trade and FX-conversion fees (default 8335). Micro abridged cost includes purchase platform fees in the investment."),
       reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional().describe("Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees."),
-      cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Name corrections against the purchase or confirm later lots after reconciling the investment balance. Confirm lots for ambiguous FIFO or mixed-security purchase lines. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters."),
+      cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters."),
       monthly_mixed: monthlyMixedSchema.optional().describe("One month-end entry for all trades and conversions of a closed month. Requires reporting_method. Income and transfers remain separate."),
       monthly_page: z.number().int().min(1).optional().describe("With monthly_mixed: the page of the month's list to show."),
       skip_tickers: z.string().optional().describe("Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default."),
@@ -296,6 +296,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         }
 
         const run = await runOf({ api, source, scope: await scopeOf(api, source.account, broker_account, broker_dimension_id), answers: args,
+          reconciliation: calculate && cost_basis ? { as_of: cost_basis.as_of, account: investment_account, dimension } : undefined,
           ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
         const question = checkOpening?.(run);
         if (question) return { error: question };

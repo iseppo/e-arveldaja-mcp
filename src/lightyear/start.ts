@@ -6,7 +6,7 @@ import { factsOf, type AccountScope, type StartFact } from "./account-facts.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { earlierDays } from "./earlier-records.js";
 import { historyGap } from "./mcp-activity.js";
-import { numberDigest } from "./numbers.js";
+import { claimOf, legacyNumber, numberDigest } from "./numbers.js";
 import { completeFrom, SETTLES_WITHIN } from "./settlement.js";
 
 /**
@@ -30,7 +30,7 @@ export function lastEntryDay(journals: readonly Journal[], scope: AnyScope, only
   const isOn = (journal: Journal) => !journal.postings?.length || journal.postings.some(posting => isPosting(posting, scope.broker_account, scope.broker_dimension_id));
   return [...earlierDays(scope), ...journals.flatMap(journal => {
     const number = String(journal.document_number ?? "").trim();
-    return !journal.is_deleted && journal.effective_date && /^(?:LY:|LY-FX:|(?:OR|CN|IN|RW|DD)-)/.test(number) && !(only && numberDigest(number)) && isOn(journal) ? [journal.effective_date.slice(0, 10)] : [];
+    return !journal.is_deleted && journal.effective_date && (claimOf(number) || legacyNumber(number)) && !(only && numberDigest(number)) && isOn(journal) ? [journal.effective_date.slice(0, 10)] : [];
   })].sort().at(-1);
 }
 

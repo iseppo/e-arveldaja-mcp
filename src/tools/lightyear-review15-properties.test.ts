@@ -97,8 +97,13 @@ it(`V2: corrected purchases clear the investment balance after sale in short and
       const held = await h.call(next);
       expect(held.created, held.text).toEqual([]);
       expect((await states()).get(8961)).toBe("unresolved");
-      const fixed = await h.call(next, "trades", { 8961: [purchaseKey(date)] });
+      const assigned = await h.call(next, "trades", { 8961: [purchaseKey(date)] });
       expect((await states()).get(8961)).toBe("assigned");
+      expect(assigned.created, assigned.text).toEqual([]);
+      if (!short) expect(assigned.text).toMatch(/confirm.*lots/i);
+      const lot = { acquired_on: date, isin: "US0079031078", carrying_cents: (amount + adjustment) * 100, quantity: "1", reference: "AMD" };
+      const fixed = await h.call({ ...next, cost_basis: { ...basis, method, as_of: mar, lots: [lot] } });
+      await states();
       if (short) {
         expect(fixed.result.cost_basis?.closing_lots, fixed.text).toMatchObject([{ carrying_cents: (amount + adjustment) * 100 }]);
         expect(balance(h, 1550)).toBe((amount + adjustment) * 100);
@@ -168,4 +173,17 @@ it("b minor 6: moving the broker posting to another dimension fails conservation
   expect(conserved(b, rows)).toEqual([]);
   journals(b)[0]!.postings!.find(p => p.accounts_id === 1120)!.accounts_dimensions_id = 34;
   expect(conserved(b, rows)).toContain("2 broker dimension");
+});
+
+it.each([1120, 8610])("b16: conservation catches a deleted payment or a tax dimension change on %i", async id => {
+  const rows = [movement({ id: 1, kind: "income", at: at("2026-03-10"), usd: 5000, tax: 500 })];
+  const load = () => book(rows, part, ["distributions"], start("fifo", 0));
+  const a = await load(), b = await load();
+  expect(conserved(b, rows)).toEqual([]);
+  expect(same(a, b)).toBe(true);
+  const line = journals(b)[0]!.postings!.find(p => p.accounts_id === id)!;
+  if (id === 1120) line.is_deleted = true;
+  else line.accounts_dimensions_id = 34;
+  expect(conserved(b, rows)).toContain(id === 1120 ? "2 broker account" : "2 tax dimension");
+  expect(same(a, b)).toBe(false);
 });

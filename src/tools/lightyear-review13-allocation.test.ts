@@ -65,12 +65,12 @@ it.each([1.7, 1.6])("a3 b5 shared capitalized EUR %s fees cannot redistribute se
   const first = { ...start("fifo", 20200, entries), opening: poolOpening(20200, 17000 + fee * 100, "1.25", "2026-02-28") };
   const policy = { reporting_method: "efs_micro_abridged_cost" };
   const saved = await call(first, rows, march, { ...basis(), ...policy }, "trades", (key, id) => buys(key) && (id === 8903 || key.includes(id === 8901 ? "20260303" : "20260309")));
-  let sold = await call(saved, rows, april, policy);
-  if (fee === 1.7) {
-    waits(sold, /confirm.*lots/i);
-    const lots = [lot("03-03", 9085, "US0079031078"), lot("03-09", 8085, "US0079031078")];
-    sold = await call(sold, rows, april, { ...policy, ...basis(lots, march) });
-  } else expect(saved.payload.cost_basis?.closing_lots, saved.text).toMatchObject([{ carrying_cents: 9080 }, { carrying_cents: 8080 }]);
+  const held = await call(saved, rows, april, policy);
+  waits(held, /confirm.*lots/i);
+  const lots = [lot("03-03", 9000 + fee * 50, "US0079031078"), lot("03-09", 8000 + fee * 50, "US0079031078")];
+  const confirmed = await call(held, rows, march, { ...policy, ...basis(lots, march) });
+  expect(confirmed.payload.cost_basis?.closing_lots, confirmed.text).toMatchObject(lots.map(({ carrying_cents }) => ({ carrying_cents })));
+  const sold = await call(confirmed, rows, april, policy);
   postings(sold, { 1120: 88, 1550: -(90 + fee / 2), 8335: 2 + fee / 2 });
   expect(sold.payload.cost_basis?.closing_lots).toMatchObject([{ carrying_cents: 8000 + fee * 50 }]);
 });

@@ -47,7 +47,7 @@ export const LIGHTYEAR_ACCOUNT_RE = /^[A-Z0-9]{3,32}$/;
 // ---- Arguments of the booking tools ------------------------------------------
 export const answerShape = {
   own_entries: z.array(z.object({ journal_id: z.number().int().positive(), question_id: z.string().min(1), books: z.array(z.string().min(1)) }).strict()).min(1).optional()
-    .describe("For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For a separate correction name the original purchase even if booked. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount."),
+    .describe("For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount."),
   not_booked: z.array(z.string().min(1)).min(1).optional()
     .describe("Only after lightyear_write_unfinished: the document numbers that the owner has looked for in e-arveldaja and not found."),
   statement_exported_on: z.string().optional()
@@ -142,14 +142,14 @@ export async function scopeOf(api: ApiContext, account: string | undefined, brok
 }
 
 /** The run of a booking tool, or why nothing can be booked. */
-export async function runOf(params: { api: ApiContext; source: Source | undefined; scope: AnyScope; answers: AnswerArguments; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps; valuation?: string }): Promise<Run | { error: ToolError; code?: string }> {
+export async function runOf(params: { api: ApiContext; source: Source | undefined; scope: AnyScope; answers: AnswerArguments; reconciliation?: Parameters<typeof openRun>[0]["reconciliation"]; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps; valuation?: string }): Promise<Run | { error: ToolError; code?: string }> {
   const { api, source, scope, answers } = params;
   let start;
   try { start = startOf(scope); }
   catch { return { error: planErrorResult("lightyear_history_unavailable", "The saved Lightyear account facts cannot be read. Restore the company’s rules folder (EARVELDAJA_RULES_DIR or the .data folder beside EARVELDAJA_RULES_FILE) before booking.") }; }
   const reading = source?.reading(start?.as_of);
   const run = await openRun({
-    api, scope, ...(reading ? { reading } : {}), isFile: source?.snapshot !== undefined,
+    api, scope, reconciliation: params.reconciliation, ...(reading ? { reading } : {}), isFile: source?.snapshot !== undefined,
     ...(answers.own_entries ? { given: answers.own_entries } : {}), ...(answers.not_booked ? { not_booked: answers.not_booked } : {}),
     ...(params.frozen ? { frozen: params.frozen } : {}), ...(params.ecb ? { ecb: params.ecb } : {}), ...(params.valuation ? { valuation: params.valuation } : {}),
   });

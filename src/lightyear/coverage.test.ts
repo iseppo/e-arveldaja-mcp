@@ -105,14 +105,17 @@ describe("entries made by hand", () => {
     expect(answered(setup, { 201: ["OR-X"] }).issue).toContain("does not show");
     expect(world({ rows, given: [{ journal_id: 9, question_id: "0", books: [] }] }).issue).toContain("needs no answer");
   });
-  it("that book one movement together are disputed when one of them is gone, until the owner answers again", () => {
+  it("that book one movement together stay disputed until the missing member is restored", () => {
     const pair = [own(201, 150), journal(202, "2026-03-11", null, { 8335: 1, 1120: -1 })], { answers: saved, groups } = answered({ rows: [buy], journals: pair }, { 201: [KEY], 202: [KEY] });
     expect(groups).toMatchObject([{ ids: [201, 202], broker_cents: -15100 }]);
     const left = { rows: [buy], journals: pair.slice(0, 1), saved }, broken = world(left);
     expect(broken.of(KEY)).toMatchObject({ state: "disputed", ids: [201, 202] });
     const again = answered(left, { 201: [KEY] });
-    expect(again.of(KEY)).toMatchObject({ state: "booked", ids: [201] });
-    expect(again.groups).toMatchObject([{ ids: [201], changed: [202], broker_cents: -15000 }]);
+    expect(again.of(KEY)).toMatchObject({ state: "disputed", ids: [201, 202] });
+    expect(again.groups).toEqual([]);
+    const restored = answered({ ...left, journals: [pair[0]!, { ...pair[1]!, id: 203 }] }, { 201: [KEY], 203: [KEY] });
+    expect(restored.of(KEY)).toMatchObject({ state: "booked", ids: [201, 203] });
+    expect(restored.groups).toMatchObject([{ ids: [201, 203], changed: [202], broker_cents: -15100 }]);
     expect(answered(left, { 201: [] }).of(KEY)).toEqual({ state: "open" });
   });
   it("up to the start are asked about when they came after it was confirmed", () => {

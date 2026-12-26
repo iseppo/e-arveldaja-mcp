@@ -22,7 +22,7 @@ const day = "2026-03-10", key = purchaseKey(day);
 const lots = (method: string, cost: number) => ({ ...basis, method, as_of: mar, reconciliation_id: "MARCH",
   lots: [{ isin: "US0079031078", acquired_on: day, quantity: "1", carrying_cents: cost * 100, reference: "P" }] });
 
-it.each(["fifo", "weighted_average", "monthly", "reconcile"])("a2: a later adjustment joins the hand purchase (%s)", async mode => {
+it.each(["fifo", "weighted_average", "monthly", "reconcile"])("a2: a later adjustment requires reconciled purchase costs (%s)", async mode => {
   const h = history(1, 10000, 9000, [{ ...hand(8960, day, posting(1550, 90), posting(1120, -90)), title: "Lightyear AMD 10.03" }]);
   const method = mode === "weighted_average" ? mode : "fifo";
   const rows = [order(day, "AMD", 100)];
@@ -35,7 +35,12 @@ it.each(["fifo", "weighted_average", "monthly", "reconcile"])("a2: a later adjus
   const held = await h.call(args);
   expect(held.created, held.text).toEqual([]);
   expect(held.dry.needs_decision?.find(q => q.journal_id === 8961)?.rows, held.text).toContainEqual(expect.objectContaining({ reference: expect.stringContaining(key) }));
-  const sold = mode === "reconcile" ? await h.call({ ...args, cost_basis: lots(method, 80) }) : await h.call(args, "trades", { 8961: [key] });
+  if (mode !== "reconcile") {
+    const assigned = await h.call(args, "trades", { 8961: [key] });
+    expect(assigned.created, assigned.text).toEqual([]);
+    expect(assigned.text).toMatch(/confirm.*lots/i);
+  }
+  const sold = await h.call({ ...args, cost_basis: { ...lots(method, 80), reconciliation_id: mode === "monthly" ? "APR" : "MARCH" } });
   expect(sold.created, sold.text).toHaveLength(1);
   expect(sold.created[0]!.postings).toEqual(expect.arrayContaining([posting(1120, 96), posting(1550, -80), posting(8330, -16)]));
   await h.check(3, 0, 12000, 9600, []);
@@ -51,7 +56,10 @@ it("V2: a separate adjustment can name a purchase claimed by a tool journal", as
   const held = await h.call(reading(rows));
   expect(held.created, held.text).toEqual([]);
   expect(held.dry.needs_decision?.find(q => q.journal_id === 8961)?.rows, held.text).toContainEqual(expect.objectContaining({ reference: expect.stringContaining(key) }));
-  const sold = await h.call(reading(rows), "trades", { 8961: [key] });
+  const assigned = await h.call(reading(rows), "trades", { 8961: [key] });
+  expect(assigned.created, assigned.text).toEqual([]);
+  expect(assigned.text).toMatch(/confirm.*lots/i);
+  const sold = await h.call({ ...reading(rows), cost_basis: lots("fifo", 90) });
   expect(sold.created, sold.text).toHaveLength(1);
   expect(sold.created[0]!.postings).toEqual(expect.arrayContaining([posting(1120, 96), posting(1550, -90), posting(8330, -6)]));
   const replay = await h.call(reading(rows));
@@ -68,7 +76,12 @@ it("V2: a correction to one purchase in a tool-made monthly entry stays on that 
   rows.push(order("2026-04-15", "AMD", 120, "Sell"));
   const args = monthly("2026-04", rows);
   expect((await h.call(args)).created).toHaveLength(0);
-  const sold = await h.call(args, "trades", { 8961: [key] });
+  const assigned = await h.call(args, "trades", { 8961: [key] });
+  expect(assigned.created, assigned.text).toEqual([]);
+  expect(assigned.text).toMatch(/confirm.*lots/i);
+  const cost_basis = { ...lots("fifo", 90), reconciliation_id: args.monthly_mixed.reconciliation_id };
+  cost_basis.lots.push({ ...cost_basis.lots[0]!, acquired_on: "2026-03-19", reference: "Q", carrying_cents: 8000 });
+  const sold = await h.call({ ...args, cost_basis });
   expect(sold.created, sold.text).toHaveLength(1);
   expect(sold.created[0]!.postings).toEqual(expect.arrayContaining([posting(1120, 96), posting(1550, -90), posting(8330, -6)]));
   await h.check(3, 0, 12000, 9600, [8000]);
@@ -117,7 +130,11 @@ it("c1: a hand purchase identified through distributions includes a separately c
   const args = { ...source("2026-02-28"), cost_basis: { ...basis, as_of }, reporting_method: "efs_micro_abridged_cost" };
   const held = await trades.book(args);
   expect(trades.created, JSON.stringify(held.dry.payload)).toEqual([]);
-  const sold = await own(trades, args, 8961);
+  const assigned = await own(trades, args, 8961);
+  expect(trades.created).toEqual([]);
+  expect(JSON.stringify(assigned.dry.payload)).toMatch(/confirm.*lots/i);
+  const lot = { isin: "DE0007164600", acquired_on: "2026-01-05", quantity: "1", carrying_cents: 10100, reference: "SAP" };
+  const sold = await trades.book({ ...args, cost_basis: { ...basis, as_of: "2026-01-31", lots: [lot] } });
   expect(trades.created, JSON.stringify(sold.exec.payload)).toHaveLength(1);
   expect(trades.created[0]!.postings).toEqual(expect.arrayContaining([posting(1120, 120), posting(1550, -101), posting(8330, -19)]));
   expect(sold.exec.payload.cost_basis?.closing_lots).toEqual([]);

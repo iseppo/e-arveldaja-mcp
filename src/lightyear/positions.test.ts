@@ -39,9 +39,12 @@ describe("positions", () => {
     expect(after.lots.map(lot => lot.carrying_cents)).toEqual([119999, 9999]);
     expect(after.notes.join()).toContain("entry 1");
   });
-  it("a monthly journal gives its remainder to its last order", () => {
+  it("a monthly journal must agree with the calculated orders to the cent", () => {
     const orders = [order("B1", "Buy", "2026-03-01", 1, 10000), order("B2", "Buy", "2026-03-02", 1, 20000)];
-    expect(run(orders, { groups: [entry(1, ["OR-B1", "OR-B2"], 30001)] }).lots.slice(2).map(lot => lot.carrying_cents)).toEqual([10000, 20001]);
+    const monthly = { ...entry(1, ["OR-B1", "OR-B2"], 30001), monthly: true as const };
+    expect(run(orders, { groups: [monthly] }).open).toMatch(/confirm.*lots/i);
+    orders[1]!.cents = 20001;
+    expect(run(orders, { groups: [monthly] }).lots.slice(2).map(lot => lot.carrying_cents)).toEqual([10000, 20001]);
   });
   it.each([["held", { held: { "OR-B1": "why" } }], ["not booked", { planned: ["OR-S1", "OR-S2"] }]])("an order that is %s holds later sales of its security only", (_, more) => {
     const after = run([order("B1", "Buy", "2026-03-01", 1, 10000), order("S1", "Sell", "2026-03-02", 1), order("S2", "Sell", "2026-03-02", 1, 0, OTHER)], more);

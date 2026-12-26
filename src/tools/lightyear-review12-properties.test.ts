@@ -81,16 +81,24 @@ it(`S3: a deletion followed by short and long windows gives identical books acro
   for (const seed of seeds) {
     const { cost, day, source } = generate(seed), date = day(3), first = buy(date, cost), rows = [first, buy(day(5), cost)];
     const run = async (split: boolean) => {
-      const h = history(seed, cost * 200, cost * 180, [hand(8960, date, posting(1550, cost), posting(1120, -cost))]);
-      await h.call({ ...reading([first], mar, source), cost_basis: basis }, "trades", { 8960: [purchaseKey(date)] });
+      const h = history(seed, cost * 200, cost * 180, [hand(8960, date, posting(1550, cost), posting(1120, -cost),
+        posting(8500, -cost / 10), posting(8500, cost / 10))]);
+      // The hand journal includes both the purchase and the day's USD revaluation.
+      await h.call({ ...reading([first], mar, source), cost_basis: basis }, "trades", { 8960: [purchaseKey(date), "FX:" + date] });
       await h.check(1, 0, cost * 100, cost * 80, [cost * 100]);
       const checkpoint = { ...reading([first], mar, source), ...value(mar, cost) };
       expect((await h.call(checkpoint, "revaluation")).result.status).toBe("checkpoint_recorded");
       await h.check(1, 0, cost * 100, cost * 80, [cost * 100]);
       h.ledger().get(8960)!.is_deleted = true;
+      expect((await h.call({ mode: "drop", as_of: date }, "revaluation")).result.status).toBe("dropped");
       const all = reading(rows, may, source);
       const replaced = await h.call(split ? reading([first], mar, source) : all);
       expect(replaced.created, replaced.text).toHaveLength(1);
+      const again = await h.call(reading([first], mar, source));
+      expect(again.text).toMatch(/confirm.*lots/i);
+      const confirmed = await h.call({ ...reading([first], mar, source), cost_basis: { ...basis, as_of: date, lots: [
+        { isin: "US0079031078", acquired_on: date, quantity: "1", reference: "AMD", carrying_cents: cost * 80 }] } });
+      expect(confirmed.result.cost_basis?.closing_lots, confirmed.text).toMatchObject([{ carrying_cents: cost * 80 }]);
       await h.check(1, 0, cost * 100, cost * 90, [cost * 80]);
       const held = split ? await h.call(all) : replaced;
       expect(held.created, held.text).toHaveLength(split ? 0 : 1);

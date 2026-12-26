@@ -162,7 +162,9 @@ it("b3 reinvested sale in one hand journal", async () => {
   const own = answer(held.dry, 8901, "OR-20260310T090000-SELL-EUR-SAP-1", "OR-20260311T090000-BUY-EUR-VWCE-1");
   const done = await call(held, rows, csv, { ...args, own_entries: [own] });
   expect(done.env.created).toEqual([]);
-  expect(done.exec.cost_basis?.closing_lots, done.text).toMatchObject([{ carrying_cents: 17000 }]);
+  expect(done.text).toMatch(/confirm.*lots/i);
+  const confirmed = await call(done, rows, csv, cost(170, "fifo", "IE00BK5BQT80", "2026-03-11"));
+  expect(confirmed.exec.cost_basis?.closing_lots, confirmed.text).toMatchObject([{ carrying_cents: 17000 }]);
 });
 
 it("T1 a brokerless sale matches the actual hand purchase cost, including a departure from ECB", async () => {
@@ -201,7 +203,13 @@ it("a rare 5 renumbering and moving to another account still asks about the inve
   j.postings!.find(p => p.accounts_id === 1120)!.accounts_id = 1020;
   const held = await call(first, rows);
   expect(held.env.created).toEqual([]);
-  const fixed = await call(held, rows, mcp, { own_entries: [answer(held.dry, 9001, "OR-20260316T090000-BUY-EUR-SAP-1")] });
+  const key = "OR-20260316T090000-BUY-EUR-SAP-1";
+  const unpaid = await call(held, rows, mcp, { own_entries: [answer(held.dry, 9001, key)] });
+  expect(unpaid.env.created).toEqual([]);
+  expect(unpaid.text).toMatch(/payment/i);
+  rows.push(twinDeposit(at("03-16"), 150));
+  const funded = await call(unpaid, rows, mcp);
+  const fixed = await call(funded, rows, mcp, { own_entries: [answer(funded.dry, 9001, key, "DT-20260316T090000-DEPOSIT-EUR")] });
   expect(fixed.dry.duplicates_skipped).toBe(1);
 });
 

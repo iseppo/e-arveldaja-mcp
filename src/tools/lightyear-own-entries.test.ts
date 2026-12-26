@@ -260,7 +260,7 @@ describe("corrections to a row in an entry made by hand", () => {
     expect(opening.payload).toMatchObject({ status: "would_store_opening", not_booked_count: 0, usd_amount: 70, target_eur: 56 });
   });
 
-  it("uses the corrected EUR prices for the individual lots of two purchases in one entry", async () => {
+  it("requires confirmed lots after a price correction in an entry for two purchases", async () => {
     const purchases = (usd: number) => rowsOf([{ at: "2026-03-12T09:00:00Z", kind: "eurbuy", usd }, { at: "2026-03-12T10:00:00Z", kind: "eurbuy", usd: 4000 }]);
     const original = purchases(10000), current = purchases(12000), own = new Map([[8960, current]]);
     // The correction removes excess precision without changing the nine-place movement key.
@@ -271,7 +271,11 @@ describe("corrections to a row in an entry made by hand", () => {
     expect(waiting.text).toContain("lightyear_own_entry");
     expect(waiting.text).toContain('"eur":-120');
     expect(waiting.text).toMatch(/Buy 1\.0000000001 SAP EUR gross 100.*now Buy 1 SAP EUR gross 120/);
-    const confirmed = await book(current, { ...MARCH, withoutLots: false, own }, BOTH, { ...waiting, lots: [] });
+    const assigned = await book(current, { ...MARCH, withoutLots: false, own }, BOTH, { ...waiting, lots: [] });
+    expect(assigned.text).toMatch(/confirm.*lots/i);
+    const lots = [12000, 4000].map((carrying_cents, i) => ({ carrying_cents, reference: "ORDER" + i, acquired_on: "2026-03-12", quantity: "1", isin: "DE0007164600" }));
+    const confirmed = await book(current, { ...MARCH, from: "2026-03-13", withoutLots: false }, BOTH, { ...assigned, lots });
+    expect(confirmed.text, confirmed.text).toContain('"closing_lots"');
     expect(made(confirmed)).toEqual([]);
     expect(confirmed.lots, confirmed.text).toMatchObject([
       { quantity: "1", carrying_cents: 12000 }, { quantity: "1", carrying_cents: 4000 },

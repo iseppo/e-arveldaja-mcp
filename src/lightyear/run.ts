@@ -1,12 +1,12 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import { validatePostingDimensions } from "../account-validation.js";
-import type { Account, Journal, Posting } from "../types/api.js";
+import type { Account, Journal } from "../types/api.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import { ecbSeries, fxOutcomeKey, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isStrictDate } from "../strict-date.js";
 import { changed, accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
 import { canonicalPoolPostings } from "./journal-evidence.js";
 import { replayPositions } from "./positions.js";
+import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
 import { investmentDebit } from "./trade-planner.js";
 import { journalWords, isNear, possibleAmount, type Hints, brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
@@ -48,7 +48,6 @@ export interface Run {
   journals: readonly Journal[];
   hints: Hints;
   evidence?: Awaited<ReturnType<typeof brokerJournals>>;
-  dimensionOf?(account: number): number | undefined;
   snapshot: ReadonlyMap<number, string>;
   resolvedWrites: ReadonlySet<string>;
   isCovered: IsCovered;
@@ -104,11 +103,12 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
     const words = [...text.split(/[^A-Z0-9]+/), ...text.split(/[^A-Z0-9._+:/-]+/), ...journalWords(journal)];
     const relevant = investment || postings.some(p => results.has(p.accounts_id));
     if (words.includes("LIGHTYEAR") || /\bLY:/.test(text) || words.some(w => references.has(w)))
-      return relevant || postings.some(({ accounts_id: id }) => !banks.has(id) && ["Varad", "Tulud"].includes(types.get(id) ?? ""));
+      return relevant || postings.some(({ accounts_id: id }) => id !== DEFAULT_VAT_ACCOUNT && !banks.has(id) && ["Varad", "Tulud"].includes(types.get(id) ?? ""));
     if (!relevant) return false;
     if (postings.some(p => brokers.has(p.accounts_id))) return false;
     const title = normal(text);
-    if (words.some(w => securities.has(w)) || [...names].some(name => title.includes(name))) return true;
+    // A ticker first seen today cannot make old unrelated journals part of the confirmed opening.
+    if (journal.effective_date >= start.seen_from && (words.some(w => securities.has(w)) || [...names].some(name => title.includes(name)))) return true;
     if (!priced) {
       const days = candidates.flatMap(m => m.usd !== undefined && (m.trade || m.kind === "income") && !rates[fxOutcomeKey("USD", m.date)] ? [m.date] : []);
       if (days.length) Object.assign(rates, await ratesOf(scope, days, frozen, ecb));
@@ -151,6 +151,7 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
 
 /** `scope.lightyear_account` is undefined when the file does not name it: then the broker account has to have one start only. */
 export async function openRun(input: {
+  reconciliation?: Parameters<typeof coverageOf>[0]["reconciliation"];
   api: ApiContext;
   scope: AnyScope;
   /** What was read. Without it the saved movements are used as they are. */
@@ -188,21 +189,13 @@ export async function openRun(input: {
   const valuations = factsOf("valuation", scope).filter(fact => fact.day > since);
   const days = knownRows.flatMap(m => m.date > since && m.usd !== undefined && (m.kind === "trade" || m.kind === "income") ? [m.date] : []);
   const rates = await ratesOf(scope, [...days, ...valuations.map(f => f.day)], input.frozen, input.ecb);
-  const dimensions = await api.readonly.getAccountDimensions(), cache = new Map<number, number | undefined>();
-  const dimensionOf = (account: number) => {
-    if (!cache.has(account)) {
-      const posting: Posting = { accounts_id: account, type: "D", amount: 0 };
-      validatePostingDimensions([posting], chart, dimensions);
-      cache.set(account, posting.accounts_dimensions_id ?? undefined);
-    }
-    return cache.get(account);
-  };
+  const dimensions = await api.readonly.getAccountDimensions();
   const source = { scope, start, covered, list, lots: factsOf("lots", scope)[0], known: knownRows, isCovered, valuations, given: input.given, rates,
     banks: new Set((await resolveBankDimensionsSafe({ readonly: { getBankAccounts: () => api.readonly.getBankAccounts(), getAccountDimensions: async () => dimensions } })).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)) };
   let lookup: Hints | undefined;
   const hints: Hints = (...args) => (lookup ??= handHints(source, listed, chart, reading, input.frozen, input.ecb))(...args);
   const evidence = await brokerJournals(api, journals, scope, start, hints);
-  const coverage = coverageOf({ ...source, ...evidence });
+  const coverage = coverageOf({ ...source, ...evidence, ledger: journals, reconciliation: input.reconciliation });
 
   const rows = coverage.superseded.size ? listed.filter(row => !coverage.superseded.has(row.reference)).map((row, row_index) => ({ ...row, row_index })) : listed;
   const startIssue = start.versions && start.before.some(key => !list.has(key))
@@ -214,7 +207,7 @@ export async function openRun(input: {
     return missing.length ? { ...rates, ...await ratesOf(scope, missing, input.frozen, input.ecb) } : rates;
   } });
   return {
-    ...parts, hints, evidence, dimensionOf, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
+    ...parts, hints, evidence, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     save: (facts = []) => {
       saveMovements(scope, list, since, covered);
       const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
@@ -291,14 +284,14 @@ export async function valuedRun({ start, rows, odd, coverage, startIssue, valuat
 }
 
 /** The opening preview uses the same evidence, including the owner's answers. */
-export async function openingCoverage(api: ApiContext, scope: AccountScope, rows: AccountStatementRow[], journals: readonly Journal[], read: MovementList, reading: Reading, previous?: StartFact, frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps) {
+export async function openingCoverage(api: ApiContext, scope: AccountScope, rows: AccountStatementRow[], journals: readonly Journal[], read: MovementList, reading: Reading, previous?: StartFact, frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps, given?: readonly GivenAnswer[]) {
   const beginning = "1970-01-01";
   const start: StartFact = previous ?? { ...scope, kind: "start", as_of: beginning, usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: beginning, last_journal_id: 0, seen_from: beginning, before: [] };
   const covered = rows.map(row => parseLightyearDate(row.date)).sort().at(-1) ?? start.as_of;
   // Rebuilding from the latest rows would lose the versions that the owner answered about.
   const list = previous ? read : withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
   const chart = await api.readonly.getAccounts();
-  const source = { scope, start, covered, list, known: movements(rows), valuations: factsOf("valuation", scope),
+  const source = { scope, start, covered, list, given, known: movements(rows), valuations: factsOf("valuation", scope),
     isCovered: coveredAccounts(chart), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)), rates: {}, ...(!previous ? { earlier: rows } : {}) };
   const hints = handHints(source, rows, chart, reading, frozen, ecb);
   const evidence = await brokerJournals(api, journals, scope, start, hints);

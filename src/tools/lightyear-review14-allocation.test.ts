@@ -46,10 +46,15 @@ it.each([90, 91])("c2: FIFO respects individual debits, first cost €%i", async
   await h.check(2, 0, 12500, 10000, [second * 100]);
 });
 
-it.each(["fifo", "weighted_average"])("c2: %s keeps the calculated split for a total line or a pooled holding", async method => {
+it.each(["fifo", "weighted_average"])("c2: %s needs confirmed costs for a total line or a pooled holding", async method => {
   const h = history(1, 30000, 25000, [method === "fifo" ? journal(250) : journal(91, 159)]);
   const args = { ...reading([...purchases(100), sale(125)]), cost_basis: { ...basis, method } };
-  const result = await h.call(args, "trades", assignment);
+  const held = await h.call(args, "trades", assignment);
+  expect(held.created, held.text).toEqual([]);
+  expect(held.text).toMatch(/confirm.*lots/i);
+  const lots = (method === "fifo" ? [8333, 16667] : [9100, 15900]).map((carrying_cents, i) =>
+    ({ reference: "K-" + i, isin: "US0079031078", acquired_on: i ? d2 : d1, quantity: String(i + 1), carrying_cents }));
+  const result = await h.call({ ...args, cost_basis: { ...basis, method, as_of: mar, lots } });
   expect(result.created, result.text).toHaveLength(1);
   expect(result.created[0]!.postings).toContainEqual(posting(1550, -83.33));
   await h.check(2, 0, 12500, 10000, [16667]);
@@ -64,16 +69,14 @@ it.each([true, false])(`U4: separate debits survive short and long windows in ${
       const h = history(seed, cost * 300, first + second, [journal(...(seed % 3 ? amounts.reverse() : amounts))]);
       const rows = purchases(cost), all = reading([...rows, sale(cost * 1.25)], apr, source);
       const saved = await h.call({ ...(short ? reading(rows, mar, source) : all), cost_basis: basis }, "trades", assignment);
-      if (!matches) {
-        expect(saved.created, saved.text).toEqual([]);
-        const held = short ? await h.call(all) : saved;
-        expect(held.created, held.text).toEqual([]);
-        expect(held.text).toMatch(/confirm.*lots/i);
-        const lots = [first, second].map((carrying_cents, i) => ({ reference: "K-" + i, isin: "US0079031078", acquired_on: i ? d2 : d1, quantity: String(i + 1), carrying_cents }));
-        await h.call({ ...reading(rows, mar, source), cost_basis: { ...basis, as_of: mar, lots } });
-      }
-      if (short || !matches) await h.check(1, 0, 0, 0, [first, second]);
-      const result = short || !matches ? await h.call(all) : saved;
+      expect(saved.created, saved.text).toEqual([]);
+      const held = short ? await h.call(all) : saved;
+      expect(held.created, held.text).toEqual([]);
+      expect(held.text).toMatch(/confirm.*lots/i);
+      const lots = [first, second].map((carrying_cents, i) => ({ reference: "K-" + i, isin: "US0079031078", acquired_on: i ? d2 : d1, quantity: String(i + 1), carrying_cents }));
+      await h.call({ ...reading(rows, mar, source), cost_basis: { ...basis, as_of: mar, lots } });
+      await h.check(1, 0, 0, 0, [first, second]);
+      const result = await h.call(all);
       expect(result.created, result.text).toHaveLength(1);
       expect(result.created[0]!.postings).toContainEqual(posting(1550, -first / 100));
       await h.check(2, 0, cost * 125, cost * 100, [second]);

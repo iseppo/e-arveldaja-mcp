@@ -1,8 +1,8 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { LotsFact } from "./account-facts.js";
 import { decimal, units, validStatementOrder, type OrderCostBasis } from "./cost-basis.js";
-import type { Coverage } from "./coverage.js";
-import { allocate, reconcile, type Failed, type Investment } from "./allocation.js";
+import { investmentAmounts, type Coverage } from "./coverage.js";
+import { reconcile, type Failed } from "./allocation.js";
 import type { AccountStatementRow } from "./csv.js";
 import type { InvestmentTrade } from "./trade-extraction.js";
 
@@ -31,7 +31,8 @@ export const samePositions = (a: readonly Lot[], b: readonly Lot[], method: Open
 
 const quantityOf = (row: AccountStatementRow) => row.quantity_text ?? String(row.quantity), name = (reference: string) => wrapUntrustedOcr("LY:" + reference) ?? "", euros = (cents: number) => (cents / 100).toFixed(2);
 
-interface PositionInput extends Investment<InvestmentTrade> {
+interface PositionInput {
+  investment_account: number; investment_dimension_id?: number;
   failed?: Failed;
   opening?: Opening;
   since?: string;
@@ -39,7 +40,7 @@ interface PositionInput extends Investment<InvestmentTrade> {
   orders: ReadonlyArray<{ trade: InvestmentTrade; row: AccountStatementRow }>;
   /** EUR cents that a purchase adds to the investment account. Undefined when they are not known. */
   debitOf(trade: InvestmentTrade): number | undefined;
-  coverage: Pick<Coverage, "of" | "groups">;
+  coverage: Pick<Coverage, "of" | "groups"> & Partial<Pick<Coverage, "ledger" | "unsettled">>;
   planned: ReadonlySet<string>;
   /** Why an order cannot be booked, whatever is before it. */
   held: ReadonlyMap<string, string>;
@@ -49,14 +50,8 @@ interface PositionInput extends Investment<InvestmentTrade> {
 
 export function replayPositions(input: PositionInput): Positions {
   const orders = [...input.orders].sort((a, b) => a.trade.date.localeCompare(b.trade.date) || a.trade.datetime.localeCompare(b.trade.datetime) || a.trade.reference.localeCompare(b.trade.reference));
-  const members = orders.map(({ trade }) => ({ row: trade, key: trade.reference, security: trade.isin + trade.type, debit: trade.type === "Buy" ? input.debitOf(trade) : undefined }));
-  const { result } = allocate(input.coverage, members, input, input.failed,
-    amount => walk({ ...input, orders }, amount));
-  return result;
-}
-
-function walk(input: PositionInput, amount: (row: InvestmentTrade, calculated?: number) => number | string): Positions {
-  const { opening, coverage, orders } = input, as_of = opening?.as_of ?? input.since!, method = opening?.method;
+  const { opening, coverage } = input, as_of = opening?.as_of ?? input.since!, method = opening?.method;
+  const { amount, hold, verify } = investmentAmounts(input.coverage, orders, input.investment_account, input.investment_dimension_id, as_of, input.failed);
   // A broker report supplies the cost, but an unresolved earlier order still holds a sale.
   const source = opening && { method: opening.method, as_of, reconciliation_id: opening.reconciliation_id };
   const positions = new Map<string, Lot[]>(), blocked = new Map<string, string>(), costs = new Map<string, Cost>(), notes: string[] = [];
@@ -114,33 +109,24 @@ function walk(input: PositionInput, amount: (row: InvestmentTrade, calculated?: 
   for (const { trade, row } of orders) {
     if (!closing && trade.date > input.through) closing = snapshot();
     const { isin, reference } = trade, state = coverage.of(reference), isBuy = trade.type === "Buy";
-    if (trade.cash_equivalent) {
-      if (state.state === "booked") amount(trade, isBuy ? input.debitOf(trade) : -Math.round(trade.eur_amount * 100));
-      continue;
-    }
-    if (trade.date <= as_of && state.state !== "disputed" && !(state.state === "open" && trade.date > (input.since ?? as_of))) {
-      if (state.state === "booked" && isBuy) amount(trade, input.debitOf(trade));
-      continue;
-    }
+    if (trade.cash_equivalent || trade.date <= (input.since ?? as_of) && state.state !== "disputed") continue;
     const block = (message: string) => { if (!blocked.has(isin)) blocked.set(isin, `${name(reference)} (${trade.type}, ${trade.date}) is not settled, so the cost of later sales of this security is not known: ${message}`); };
     const stop = (message: string) => { costs.set(reference, { ok: false, message }); block(message); };
     const before = blocked.get(isin), isOdd = !validStatementOrder(row) || Number(quantityOf(row)) !== row.quantity;
     if (state.state === "booked") {
-      if (!source) {
-        if (isBuy) { const cents = amount(trade, input.debitOf(trade)); if (typeof cents === "string") block(cents); }
-        continue;
-      }
+      const cents = amount(trade, isBuy ? input.debitOf(trade) : undefined);
+      if (typeof cents === "string") { block(cents); continue; }
+      if (!source || trade.date <= as_of) continue;
       if (isOdd) { block("Check its quantity, price and fee against the original statement."); continue; }
       if (isBuy) {
-        const cents = amount(trade, input.debitOf(trade));
-        if (typeof cents === "string" || cents <= 0) { block(typeof cents === "string" ? cents : reconcile); continue; }
+        if (!cents || cents <= 0) { block(reconcile); continue; }
         acquired.set(reference, trade.datetime);
         add({ isin, reference, acquired_on: trade.date, quantity: quantityOf(row), carrying_cents: cents });
       } else if (before === undefined) {
         const relief = relieve(isin, quantityOf(row));
         if (typeof relief === "string") { block(relief); continue; }
-        const ledger = amount(trade, -relief.carrying_cents);
-        if (typeof ledger === "string") { block(ledger); continue; }
+        if (cents === undefined) amount(trade, -relief.carrying_cents);
+        const ledger = cents ?? -relief.carrying_cents;
         const difference = -ledger - relief.carrying_cents, next = positions.get(isin)?.[0];
         if (difference === 0) continue;
         changed.push(...state.ids);
@@ -150,6 +136,12 @@ function walk(input: PositionInput, amount: (row: InvestmentTrade, calculated?: 
       continue;
     }
     if (state.state === "none") continue;
+    const unknown = !isBuy && hold(isin);
+    if (unknown) {
+      if (state.state === "disputed") notes.push(unknown);
+      stop(unknown);
+      continue;
+    }
     if (trade.date <= as_of && state.state === "open") { stop(`The order predates the confirmed positions of ${as_of}. Confirm the opening again with reconciled lots.`); continue; }
     const held = input.held.get(reference) ?? (state.state === "disputed" ? state.message : undefined);
     if (held !== undefined) { stop(held); continue; }
@@ -170,6 +162,9 @@ function walk(input: PositionInput, amount: (row: InvestmentTrade, calculated?: 
       if (typeof relief === "string") stop(relief); else costs.set(reference, { ok: true, basis: relief });
     }
   }
+  // Without opening lots, sale costs come from the gains report and cannot be replayed.
+  const failed = source && verify();
+  if (failed) return replayPositions({ ...input, failed });
   if (changed.length) notes.push(`Sales in ${changed.length > 5 ? `${changed.length} entries` : `entry ${changed.join(", ")}`} were booked at another cost than all orders give now. They stay as they are, and the difference stays in the remaining positions of the security.`);
   return { of: reference => costs.get(reference), ...closing ?? snapshot(), notes };
 }

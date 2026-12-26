@@ -66,7 +66,7 @@ it.each([
 function ledger(usd: number, eur: number, existing: Journal[] = []) {
   let books: Books = { ...start("fifo", usd, existing), opening: poolOpening(usd, eur, "1.25", basis.as_of) };
   const live = () => [...books.env!.ledger.values()].filter(row => row.id !== 8999 && !row.is_deleted);
-  const check = async (names: string[], cash: number, dollars: number, carrying: number, lots: number[]) => {
+  const check = async (names: string[], cash: number, dollars: number, carrying: number, lots: number[], reported = lots) => {
     const posted = live().flatMap(row => row.postings!);
     const cents = (account: number) => posted.reduce((sum, line) => line.accounts_id === account ? sum + (line.type === "D" ? 1 : -1) * Math.round(line.amount * 100) : sum, 0);
     const actual = await settled(books.env!, []);
@@ -74,10 +74,10 @@ function ledger(usd: number, eur: number, existing: Journal[] = []) {
     expect(cents(1120) + eur).toBe(cash + carrying);
     expect(actual.held).toEqual({ usd: dollars, eur: carrying });
     expect(cents(1550)).toBe(lots.reduce((a, b) => a + b, 0));
-    expect((actual.positions ?? []).map(lot => lot.carrying_cents).sort()).toEqual([...lots].sort());
+    expect((actual.positions ?? []).map(lot => lot.carrying_cents).sort()).toEqual([...reported].sort());
   };
   return {
-    live, check,
+    live, check, add: (journal: Journal) => books.env!.ledger.set(journal.id!, journal),
     async call(name: "distributions" | "trades" | "revaluation", args: Record<string, unknown>, preview = false) {
       const env = tool(name, books);
       const dry = (await env.run({ ...args, dry_run: true })).payload;
@@ -100,18 +100,19 @@ const generate = (seed: number) => {
 
 // When both shares are SAP the owner capitalized the fees. Otherwise the same entry covers
 // two securities, both currencies and a EUR deposit. A sale falls between the buys.
-it(`R1: hand entries are whole in short and long windows over ${seeds.length} histories`, async () => {
+it.each([true, false])(`R1: hand entries are whole in short and long windows over ${seeds.length} histories (sale before month end %s)`, async manual => {
   for (const seed of seeds) {
     const pick = generate(seed), mixed = seed % 2 === 0;
     const a = pick(20, 50), b = pick(70, 50), deposit = mixed ? pick(21000, 5000) : 0;
     const ticker = mixed ? "AMD" : "SAP";
     const x = pick(8000, 1000), y = pick(12000, 2000);
+    const end = manual ? march.through : "2026-04-30", date = manual ? "2026-03-25" : "2026-04-25";
     const read = (from: string, through: string, correction = 0) => input({ ...march, from, through }, [], [
       twinOrder(time(10), "Buy", "SAP", 1, a, mixed ? 0 : a / 10),
       ...mixed ? [twinDeposit(time(12), deposit / 100)] : [],
       twinOrder(time(15), "Sell", "SAP", 1, x / 100),
       twinOrder(time(20), "Buy", ticker, 1, b + correction, mixed ? 0 : b / 10),
-      twinOrder(time(25), "Sell", ticker, 1, y / 100),
+      twinOrder(date + "T09:00:00Z", "Sell", ticker, 1, y / 100),
     ]);
     const costA = a * (mixed ? 100 : 110), costB = b * (mixed ? 80 : 110), total = costA + costB;
     const cash = deposit - costA - (mixed ? 0 : costB);
@@ -121,24 +122,46 @@ it(`R1: hand entries are whole in short and long windows over ${seeds.length} hi
         ...mixed ? [{ accounts_id: 1020, type: "C" as const, amount: deposit / 100 }] : []],
     };
     const run = async (split: boolean) => {
-      const company = ledger(mixed ? b * 100 : 0, mixed ? costB : 0, [hand]), whole = read(march.from, march.through);
+      const company = ledger(mixed ? b * 100 : 0, mixed ? costB : 0, [hand]), whole = read(march.from, end);
       const ask = await company.call("trades", { ...whole, ...trade }, true);
       const books = ["OR-20260310T090000-BUY-EUR-SAP-1", `OR-20260320T090000-BUY-${mixed ? "USD-AMD" : "EUR-SAP"}-1`];
       if (mixed) books.push("DT-20260312T090000-DEPOSIT-EUR");
       const own_entries = [{ journal_id: 8950, question_id: ask.needs_decision![0]!.question_id, books }];
       const save = await company.call("trades", { ...trade, ...read(march.from, "2026-03-10"), own_entries });
       expect(save.created, JSON.stringify(save)).toBe(0);
-      await company.check(["HAND"], cash, 0, 0, [costA, costB]);
-      const held = await company.call("trades", { ...trade, ...read(march.from, march.through, 1) }, true);
+      await company.check(["HAND"], cash, 0, 0, [costA, costB], []);
+      const held = await company.call("trades", { ...trade, ...read(march.from, end, 1) }, true);
       expect(held.needs_decision).toContainEqual(expect.objectContaining({ journal_id: 8950 }));
       expect(held.new_entries).toBe(0);
-      await company.check(["HAND"], cash, 0, 0, [costA, costB]);
-      if (split) {
-        await company.call("trades", { ...trade, ...read(march.from, "2026-03-15") });
-        await company.check(["HAND", sell(15, "SAP")], cash + x, 0, 0, [costB]);
+      await company.check(["HAND"], cash, 0, 0, [costA, costB], []);
+      const initial = split ? read(march.from, "2026-03-15") : whole;
+      const waiting = await company.call("trades", { ...trade, ...initial }, true);
+      expect(waiting.new_entries, JSON.stringify(waiting)).toBe(0);
+      expect(JSON.stringify(waiting)).toMatch(/8950.*confirm.*lots.*2026-03-10/i);
+      const first = { isin: "DE0007164600", acquired_on: "2026-03-10", quantity: "1", reference: "A", carrying_cents: costA };
+      await company.call("trades", { ...trade, ...initial, cost_basis: { ...basis, as_of: first.acquired_on, lots: [first] } });
+      await company.check(["HAND", sell(15, "SAP")], cash + x, 0, 0, [costB], []);
+      const args = { reporting_method: trade.reporting_method, ...read(split ? "2026-03-16" : march.from, end) };
+      const second = await company.call("trades", args, true);
+      expect(second.new_entries, JSON.stringify(second)).toBe(0);
+      expect(JSON.stringify(second)).toMatch(/8950.*confirm.*lots/i);
+      const name = sell(25, ticker).replace("20260325", date.replaceAll("-", ""));
+      if (manual) {
+        // The second sale precedes the journal. No reconciliation day exists before the sale.
+        const proceeds = mixed ? eur(y) : y;
+        company.add({ ...hand, id: 8951, effective_date: date, document_number: "MANUAL", postings: [
+          { accounts_id: 1120, type: "D", amount: proceeds / 100 }, { accounts_id: 1550, type: "C", amount: costB / 100 },
+          ...proceeds > costB ? [{ accounts_id: 8330, type: "C" as const, amount: (proceeds - costB) / 100 }] :
+            proceeds < costB ? [{ accounts_id: 8335, type: "D" as const, amount: (costB - proceeds) / 100 }] : [],
+        ] });
+        const question = (await company.call("trades", args, true)).needs_decision!.find(q => q.journal_id === 8951)!;
+        const answer = { journal_id: 8951, question_id: question.question_id, books: [name.slice(3)] };
+        await company.call("trades", { ...args, own_entries: [answer], cost_basis: { ...basis, as_of: march.through } });
+      } else {
+        const remaining = { ...first, reference: "B", acquired_on: "2026-03-20", isin: mixed ? "US0079031078" : first.isin, carrying_cents: costB };
+        await company.call("trades", { ...args, cost_basis: { ...basis, as_of: march.through, lots: [remaining] } });
       }
-      const args = { ...trade, ...read(split ? "2026-03-16" : march.from, march.through) };
-      const names = ["HAND", sell(15, "SAP"), sell(25, ticker)];
+      const names = ["HAND", sell(15, "SAP"), manual ? "MANUAL" : name];
       for (let pass = 0; pass < 2; pass++) {
         await company.call("trades", args);
         await company.check(names, cash + x + (mixed ? 0 : y), mixed ? y : 0, mixed ? eur(y) : 0, []);

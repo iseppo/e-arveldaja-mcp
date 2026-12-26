@@ -225,8 +225,8 @@ export const records = (books: Books) => books.env!.store.read();
 /** The valuations of the USD that the owner approved. */
 export const valuations = (_: Books) => factsOf("valuation");
 export const journals = (books: Books) => [...books.env!.ledger.values()].filter(journal => !foreign(journal.id));
-export const signed = (postings: ReadonlyArray<{ type?: string; amount?: number }> | undefined) => (postings ?? []).reduce((sum, { type, amount }) => sum + (type === "D" ? 1 : -1) * Math.round(amount! * 100), 0);
-export const onAccount = (books: Books, id: number) => signed(journals(books).flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === id)));
+export const signed = (postings: ReadonlyArray<{ type?: string; amount?: number; is_deleted?: boolean }> | undefined) => (postings ?? []).filter(p => !p.is_deleted).reduce((sum, { type, amount }) => sum + (type === "D" ? 1 : -1) * Math.round(amount! * 100), 0);
+export const onAccount = (books: Books, id: number) => signed(journals(books).filter(j => !j.is_deleted).flatMap(journal => (journal.postings ?? []).filter(posting => posting.accounts_id === id)));
 export const sums = (books: Books) => JSON.stringify([1120, 1550, 8320, 8330, 8335, 8400, 8500, 8610].map(id => onAccount(books, id)));
 /** The confirmed start, when there is one. */
 export const openings = (_: Books) => factsOf("start");
@@ -243,7 +243,6 @@ export async function settled(env: Env, rows: readonly Row[], brokerDimension?: 
     opening, coverage: run.coverage, investment_account: 1550, through: run.covered, planned: new Set(), held: new Map(),
     orders: extractTrades(run.rows).trades.filter(trade => !trade.cash_equivalent).map(trade => ({ trade, row: run.rows[trade.row_index]! })),
     debitOf: trade => investmentDebit(trade, run.rates, micro), failed: replay.failed,
-    principalOf: micro ? trade => investmentDebit(trade, run.rates) : undefined,
   }).lots;
   return { ...(positions ? { positions } : {}), held: { usd, eur }, answers: factsOf("answer"), free: new Set(rows.filter(isFree).map(keyOf)) };
 }
@@ -252,7 +251,7 @@ export const held = (books: Books): Held => books.settled!.held;
 const perSecurity = (lots: SavedLot[]) => [...lots].sort((a, b) => a.isin.localeCompare(b.isin));
 /** Everything the books hold, without references: the two sources have their own. */
 export const content = (books: Books) => [
-  ...journals(books).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title, (journal.postings ?? []).map(({ accounts_id, accounts_dimensions_id, type, amount }) => [accounts_id, accounts_dimensions_id ?? null, type, amount]).sort()])),
+  ...journals(books).filter(j => !j.is_deleted).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title, (journal.postings ?? []).filter(p => !p.is_deleted).map(({ accounts_id, accounts_dimensions_id, type, amount }) => [accounts_id, accounts_dimensions_id ?? null, type, amount]).sort()])),
   JSON.stringify(held(books)),
   JSON.stringify(perSecurity(books.lots as SavedLot[]).map(({ isin, reference, acquired_on, quantity, carrying_cents }) => [isin, reference, acquired_on, Number(quantity), carrying_cents])),
 ].sort();
@@ -306,8 +305,9 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   const steps = new Map(booked.map(row => [`LY:${keyOf(row)}`, { step: model.steps.get(row.id)!, income: row.twin.item.type === "INTEREST" ? 8400 : 8320 }]));
   for (const journal of journals(books)) {
     if (journal.is_deleted) continue;
-    if (journal.postings?.some(p => p.accounts_id === 1120 && (p.accounts_dimensions_id ?? null) !== brokerDimension)) found.push("2 broker dimension");
-    if (journal.postings?.some(p => p.accounts_id === 1550 && (p.accounts_dimensions_id ?? null) !== investmentDimension)) found.push("2 investment dimension");
+    if (journal.postings?.some(p => !p.is_deleted && p.accounts_id === 8610 && p.accounts_dimensions_id != null)) found.push("2 tax dimension");
+    if (journal.postings?.some(p => !p.is_deleted && p.accounts_id === 1120 && (p.accounts_dimensions_id ?? null) !== brokerDimension)) found.push("2 broker dimension");
+    if (journal.postings?.some(p => !p.is_deleted && p.accounts_id === 1550 && (p.accounts_dimensions_id ?? null) !== investmentDimension)) found.push("2 investment dimension");
     const expected = steps.get(baseNumber(String(journal.document_number)));
     if (!expected) continue;
     const { step, income } = expected;

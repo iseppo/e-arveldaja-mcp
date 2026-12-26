@@ -22,7 +22,7 @@ import { extractDistributions, isBookableDistribution, sumBookableDistributionGr
 import { fxReason, MAX_UNAMBIGUOUS_MONEY_CENTS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "../lightyear/fx.js";
 import { isPosting } from "../lightyear/journal-evidence.js";
 import { activityHelp, activitySchema, wholeHistory } from "../lightyear/mcp-activity.js";
-import { coveredAccounts, isUnchanged } from "../lightyear/numbers.js";
+import { claimOf, coveredAccounts, isUnchanged, legacyNumber } from "../lightyear/numbers.js";
 import { rowName } from "../lightyear/start.js";
 import { reconcileHandledStatementCash } from "../lightyear/statement-cash.js";
 import { statementPool } from "../lightyear/statement-events.js";
@@ -151,7 +151,7 @@ async function frequencyJournals(api: ApiContext, account: string, broker: numbe
   for (const row of await api.journals.listAll()) {
     if (row.is_deleted || typeof row.id !== "number") continue;
     const number = String(row.document_number ?? "").trim();
-    if (monthly ? !/^(?:LY:)?(?:OR|CN)-/.test(number) : !number.startsWith(prefix)) continue;
+    if (monthly ? !/^(?:LY:)?(?:OR|CN)-/.test(number) || !(claimOf(number) || legacyNumber(number)) : !number.startsWith(prefix)) continue;
     const month = monthly ? row.effective_date?.slice(0, 7) ?? "" : number.slice(prefix.length, prefix.length + 7);
     if (month < fromMonth) continue;
     // A legacy or edited number alone cannot prove that the posting was always on another account.
@@ -528,7 +528,7 @@ export function registerLightyearTools(
       const account = lightyear_account.toUpperCase();
       const refuse = (code: string, message: string) => toolError({ error: message, error_code: code, note: "Nothing was written." });
       const pending = factsOf("unfinished");
-      if (pending.length) return refuse("lightyear_write_unfinished", "Repeat the original booking preview and execute its reviewed plan first. " + openWritesText(pending));
+      if (pending.length) return refuse("lightyear_write_unfinished", "Repeat the original booking preview and execute its reviewed plan first. If valuation says already_booked, preview book_lightyear_distributions for the same account and period and execute the reviewed plan even if empty. " + openWritesText(pending));
       let history: LightyearBookingFrequencyEntry[];
       try { history = frequencyStore.history(account); }
       catch (error) { return refuse("lightyear_booking_frequency_unreadable", error instanceof Error ? error.message : String(error)); }

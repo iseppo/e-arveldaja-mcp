@@ -776,7 +776,8 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   }
   const unknownRule = applyRuleFiles.find(rel => !ruleNames.has(rel));
   if (unknownRule) return refuse("unknown_file", `apply_rule_files names ${JSON.stringify(unknownRule)}, which is not a rule file in this export.`);
-  const unknownState = replaceStateStores.find(name => !stateNames.has(name));
+  const touchesLightyear = [...stateNames].some(name => isLightyearFile(name) || EARLIER_FILES.includes(name));
+  const unknownState = replaceStateStores.find(name => !stateNames.has(name) && !(touchesLightyear && isLightyearFile(name)));
   if (unknownState) return refuse("unknown_file", `replace_state_stores names ${JSON.stringify(unknownState)}, which is not a state store in this export.`);
 
   let active: CompanyDataIdentity;
@@ -801,7 +802,6 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
   };
   const touchedRules = [...ruleNames].filter(rel => rel !== "index.md" && rel !== "log.md");
   const touchedState = [...stateNames] as StateStoreFile[];
-  const touchesLightyear = touchedState.some(name => isLightyearFile(name) || EARLIER_FILES.includes(name));
   if (touchesLightyear) touchedState.push(...LIGHTYEAR_FILES.filter(name => !stateNames.has(name)));
   // Read once per locked pass. A first rule write migrates all legacy
   // concepts, so even an edit to a different legacy rule needs a new review.

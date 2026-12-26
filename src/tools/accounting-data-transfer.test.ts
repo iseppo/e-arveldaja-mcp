@@ -438,10 +438,10 @@ describe("accounting_data_transfer export → import", () => {
     },
   );
 
-  it("a missing movement list in an export replaces the local one with an empty list", async () => {
+  it.each(["lightyear-account.json", "lightyear-movement-list.json"])("a missing movement list in an export replaces the local one with an empty list via %s", async name => {
     useMachine("a", "fp-a");
     accountFacts.upsert([usdOpening()]);
-    const args = { file_path: await exportFrom(ACME), replace_state_stores: ["lightyear-account.json"] };
+    const args = { file_path: await exportFrom(ACME), replace_state_stores: [name] };
     useMachine("b", "fp-b");
     saveReading();
     const { tool, text } = await dryRun(ACME, args);

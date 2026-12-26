@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 220249,
+    "toolsListBytes": 220385,
     "descriptionsBytes": 31212,
-    "inputSchemasBytes": 156971,
+    "inputSchemasBytes": 157107,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 14710
+      "bytes": 14742
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 13107,
@@ -5906,7 +5906,7 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Name corrections against the purchase or confirm later lots after reconciling the investment balance. Confirm lots for ambiguous FIFO or mixed-security purchase lines. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
+            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
             "properties": {
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -6288,7 +6288,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For a separate correction name the original purchase even if booked. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6519,7 +6519,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For a separate correction name the original purchase even if booked. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6761,7 +6761,7 @@
             "type": "integer"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For a separate correction name the original purchase even if booked. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {

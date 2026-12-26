@@ -95,10 +95,14 @@ it.each(["03-02", "03-10"])("a3 b5 c4 replacement on %s invalidates the checkpoi
   const call = books(20000, [hand("2026-" + day, { 1550: 80, 8500: 20, 1120: -100 })]), rows = [amd(day)];
   const ask = await call("trades", rows, {}, mar);
   const owner = answer(ask.dry, "OR-2026" + day.replace("-", "") + "T100000-BUY-USD-AMD-1");
+  expect(JSON.stringify((await call("trades", rows, owner, mar)).dry)).toMatch(/payment/i);
+  // The EUR 20 loss includes a EUR 10 revaluation of the USD left that day.
+  owner.own_entries[0]!.books.push("FX:2026-" + day);
   await call("trades", rows, owner, mar);
   const saved = await call("fx_revaluation", rows, fx(mar, 100), mar);
   expect(saved.result.status).toBe("checkpoint_recorded");
   saved.journals.find(j => j.id === 8960)!.is_deleted = true;
+  expect((await call("fx_revaluation", rows, drop("2026-" + day))).result.status).toBe("dropped");
   rows.push(amd(day === "03-02" ? "04-14" : "04-15"));
   const held = await call("trades", rows, {});
   postings(held.created, { 1550: 80, 8500: 10, 1120: -90 });

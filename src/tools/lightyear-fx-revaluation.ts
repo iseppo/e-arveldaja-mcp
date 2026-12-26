@@ -242,12 +242,15 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         const sinceDay = previous?.as_of ?? as_of, through = coveredThrough(scope, sinceDay);
         const known = withReading(savedMovements(scope), reading, sinceDay, through);
         const all = rowsForOpening(known.list, reading, as_of);
-        const opened = previous && !unread ? await openRun({ api, scope, reading, valuation: as_of, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) }) : undefined;
+        const given = args.own_entries;
+        const opened = previous && !unread ? await openRun({ api, scope, reading, given, valuation: as_of, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) }) : undefined;
         const run = opened && !("code" in opened) ? opened : undefined;
-        const { coverage, start: from, evidence, rates } = run?.evidence ? { ...run, evidence: run.evidence } : await openingCoverage(api, scope, all, journals, known.list, reading, previous, frozen, deps.ecb);
+        const { coverage, start: from, evidence, rates } = run?.evidence ? { ...run, evidence: run.evidence } : await openingCoverage(api, scope, all, journals, known.list, reading, previous, frozen, deps.ecb, given);
+        if (coverage.issue) return { error: planErrorResult("lightyear_own_entries", coverage.issue + " Remove the invalid answer and preview again.") };
         const beforeStart = (j: Journal) => j.effective_date.slice(0, 10) <= as_of;
-        const throughDay = evidence.journals.filter(beforeStart), drafts = evidence.drafts.filter(beforeStart);
+        const throughDay = evidence.journals.filter(beforeStart), drafts = evidence.drafts.filter(j => beforeStart(j) && coverage.journalStates.get(j.id!) !== "excluded");
         if (drafts.length) return review(scope, "usd_pool_event_unregistered", `Journal(s) ${drafts.map(row => row.id).slice(0, 20).join(", ")}`, {
+          needs_decision: coverage.questions.filter(q => drafts.some(j => j.id === q.journal_id)),
           carrying_value_unavailable: { reason: "unregistered_drafts", message: USD_POOL_REVIEW_MESSAGES.usd_pool_event_unregistered },
         });
         // A vanished movement only survives if the owner says an entry books it.
@@ -255,7 +258,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           const state = coverage.of(reference);
           return known.list.get(reference)?.changed !== "gone" || (state.state === "booked" && state.by === "owner");
         });
-        const whole = isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
+        const whole = (!previous || upTo.some(row => parseLightyearDate(row.date) <= sinceDay)) && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
         const later = previous && known.covered >= as_of && ![...coverage.movements.values()].some(row => row.date <= sinceDay)
           ? upTo.filter(row => coverage.movements.has(row.reference)) : undefined;
         // A disputed amount might already be in the opening. Only the owner can settle the new quantity.
@@ -303,6 +306,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         };
         const first = reading.rows.map(row => parseLightyearDate(row.date)).sort()[0], page = not_booked_page ?? (list.length <= 20 ? 1 : undefined);
         const carrying = openingCarryingValue(!!evidence.unread.length, upTo, as_of, scope, journals, eur), warnings = residualNotes(start);
+        if ("carrying_value_difference" in carrying && carrying.carrying_value_difference === 0) start.balanced = true;
         const shown: Shown = {
           status: "would_store_opening", usd_amount: held / 100, target_eur: eur / 100, ...(whole?.ok ? { replay: whole.value } : {}), ...ecbOf(fxOutcomes),
           ...(warnings.length ? { warnings } : {}),
@@ -329,10 +333,10 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
               if (!isOfAccount(row, scope)) return true;
               if (row.kind === "start" || row.kind === "lots") return false;
               if (row.kind === "rate" || row.kind === "valuation" || row.kind === "sale_cost" || row.kind === "brokerless") return row.day > as_of;
-              if (row.kind === "answer") return !row.books.length || row.date >= neededFrom(as_of) || row.books.some(key => key.startsWith("OR-"));
+              if (row.kind === "answer") return !coverage.answers.some(a => a.journal_id === row.journal_id) && (!row.books.length || row.date >= neededFrom(as_of) || row.books.some(key => key.startsWith("OR-")));
               return true;
             });
-            accountFacts.replace([...keep, start]);
+            accountFacts.replace([...keep, start, ...coverage.answers]);
             saveMovements(scope, known.list, as_of, known.covered);
             removeFacts(done, journals);
             const { note: _, not_booked: __, not_booked_by_year: ___, ...stored } = shown;
