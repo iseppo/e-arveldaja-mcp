@@ -1,5 +1,6 @@
 import type { ApiContext } from "./crud-tools.js";
 import type { Journal } from "../types/api.js";
+import { JOURNAL_TITLE_MAX_LENGTH } from "../api/journals.api.js";
 import { logAudit } from "../audit-log.js";
 import { BookingGuard, formatDocNumber, parseDocNumber, RecoveredJournalRejectedError } from "../booking-guard.js";
 import { CompanySwitchConfirmationRequiredError } from "../connection-safety.js";
@@ -23,6 +24,14 @@ export interface JournalCommand { reference: string; date: string; title: string
 export type CreatedByIndex = Map<number, { journal_id?: number; status: string; upstream_detail?: string; confirmation_blocked?: true }>;
 /** The approved plan no longer fits the books. Nothing was saved or booked. */
 export class LightyearPlanDrift extends Error {}
+
+// Keep the method and reporting policy used to reconstruct earlier trades.
+function journalTitle(title: string): string {
+  if (title.length <= JOURNAL_TITLE_MAX_LENGTH) return title;
+  const suffix = /(?: \((?:FIFO|kaalutud keskmine)\))?(?: \[efs_\w+\])?$/.exec(title)![0];
+  const short = title.slice(0, JOURNAL_TITLE_MAX_LENGTH - suffix.length - 1);
+  return short.slice(0, short.lastIndexOf(" ")).trimEnd() + "…" + suffix;
+}
 
 /**
  * A 4xx client rejection of the journal create, or the company-switch stop refusing it before sending, means nothing was written:
@@ -58,7 +67,8 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
   /** A last check on the books, before anything is saved and before each journal. */
   stillAllowed?: () => Promise<boolean>;
 }): Promise<{ executionReport: PlanExecutionReport; createdByIndex: CreatedByIndex }> {
-  const { api, run, commands, costMethod } = params, { scope, isCovered } = run;
+  const { api, run, costMethod } = params, { scope, isCovered } = run;
+  const commands = params.commands.map(command => ({ ...command, title: journalTitle(command.title) }));
   const guard = await BookingGuard.load(api), createdByIndex: CreatedByIndex = new Map();
   const onBroker = async (journals: readonly Journal[]) => { const { journals: read, unread } = await brokerJournals(api, journals, scope, run.start); return new Map([...read.map(journal => [journal.id!, journal] as const), ...unread.map(journal => [journal.id!, undefined] as const)]); };
   const known = new Map(run.snapshot);

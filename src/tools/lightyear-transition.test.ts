@@ -105,6 +105,10 @@ describe("mid-year switch from individual trades to a monthly register", () => {
     env.ledger.set(8, { ...earlier, document_number: "LY:OR-JULY" });
     expect((await env.run({ ...opening, as_of: "2024-06-04" })).payload.plan_handle).toBeUndefined();
     expect((await env.book(opening)).exec.payload.status).toBe("opening_stored");
-    expect((await trades(env).run(args)).payload.created).toBe(1);
+    const july = trades(env), held = (await july.run(args)).payload;
+    expect(held.needs_decision).toMatchObject([{ journal_id: 8 }]);
+    expect(july.create).not.toHaveBeenCalled();
+    const answer = { journal_id: 8, question_id: held.needs_decision![0]!.question_id, books: [] };
+    expect((await july.book({ ...args, own_entries: [answer] })).exec.payload.created).toBe(1);
   });
 });

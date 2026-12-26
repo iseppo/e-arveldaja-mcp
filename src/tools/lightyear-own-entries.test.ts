@@ -205,13 +205,18 @@ describe("corrections to a row in an entry made by hand", () => {
     waiting.env!.ledger.set(8960, hand("2026-03-12", { 1120: 176, 8400: -176 }));
     const corrected = await book(pair(12000), { ...MARCH, own }, BOTH, waiting);
     expect(held(corrected)).toEqual({ usd: 22000, eur: 17600 });
-    // One row cannot tell which of the pair it replaces.
-    const partial = await book([income(10000)], MARCH, BOTH, corrected);
+    // An older export cannot replace the pair. A complete day showing one copy needs a new answer.
+    const partial = await book([income(10000)], { ...MARCH, through: "2026-03-16", readTo: "2026-03-16" }, BOTH, corrected);
     expect(held(partial)).toEqual(held(corrected));
-    const opening = await tool("revaluation", partial).run({ ...input({ ...MARCH, from: "2026-02-15" }, [income(10000)]), mode: "opening", as_of: MARCH.through, expected_usd_holding: 220 });
+    const reduced = await book([income(10000)], MARCH, BOTH, partial);
+    expect(reduced.text).toContain("lightyear_own_entry");
+    expect(reduced.text).toContain('"usd":100');
+    const restored = await book(pair(12000), { ...MARCH, own }, BOTH, reduced);
+    expect(held(restored)).toEqual(held(corrected));
+    const opening = await tool("revaluation", restored).run({ ...input({ ...MARCH, from: "2026-02-15" }, pair(12000)), mode: "opening", as_of: MARCH.through, expected_usd_holding: 220 });
     expect(opening.payload).toMatchObject({ status: "would_store_opening", not_booked_count: 0, usd_amount: 220, target_eur: 176 });
     const later = movement({ id: 3, at: "2026-04-04T11:00:00Z", kind: "buy", usd: 5000 });
-    const next = await book([later], { ...MARCH, from: "2026-03-18", through: "2026-04-30" }, BOTH, partial);
+    const next = await book([later], { ...MARCH, from: "2026-03-18", through: "2026-04-30" }, BOTH, restored);
     expect(made(next)).toHaveLength(1);
     expect(held(next)).toEqual({ usd: 17000, eur: 13600 });
   });

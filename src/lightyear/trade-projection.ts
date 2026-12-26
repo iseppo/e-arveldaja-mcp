@@ -493,7 +493,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   const investmentDim = investment_dimension_id ? { accounts_dimensions_id: investment_dimension_id } : {};
 
   for (const trade of newTrades) {
-    if (capitalize && trade.type === "Sell" && !params.costs) {
+    if (capitalize && trade.type === "Sell" && !params.costs && !(trade.cash_equivalent && trade.ccy === "EUR")) {
       const reason = fxReason("micro_sale_carrying_value");
       if (trade.fx_review_reason?.code !== reason.code) warnings.push(fxReviewWarning(trade.reference, reason));
       planned.push({ kind: "result", row: {

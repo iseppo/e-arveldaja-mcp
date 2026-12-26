@@ -111,7 +111,13 @@ function bookingFrequencyMismatch(history: readonly LightyearBookingFrequencyEnt
 
 /** The confirmed positions that a plan is calculated from: the saved ones, unless the owner gives the first ones or changes the method. */
 function openingOf(run: Run, given: CostBasisInput | undefined, target: { account: number; dimension: number | null }, planned: (opening: Opening, to: string) => TradesProjection): Opening | undefined {
-  const fact = factsOf("lots", run.scope).find(row => row.as_of >= run.since), saved = fact && { as_of: fact.as_of, method: fact.method, reconciliation_id: fact.reconciliation_id, lots: fact.lots };
+  const fact = factsOf("lots", run.scope).find(row => row.as_of >= run.since);
+  const orders = [...run.coverage.movements.values()].filter(row => row.kind === "trade" && !row.is_cash_fund && row.date > run.since);
+  const versions = (day: string) => createHash("sha256").update(JSON.stringify(orders.filter(row => row.date <= day)
+    .map(({ reference }) => [reference, run.coverage.version(reference)]).sort())).digest("hex");
+  const stale = fact && fact.orders_sha256 !== versions(fact.as_of);
+  if (stale && !given) throw new CostBasisError(`The orders up to ${fact.as_of} changed. Confirm the reconciled lots again with cost_basis, after checking the corrected entries, or give lots from before the affected orders.`);
+  const saved = fact && !stale ? { as_of: fact.as_of, method: fact.method, reconciliation_id: fact.reconciliation_id, lots: fact.lots, orders_sha256: fact.orders_sha256 } : undefined;
   if (!given && !saved) return undefined;
   const report = new Set(factsOf("sale_cost", run.scope).filter(row => row.day > run.since).map(row => row.key));
   const purchases = new Set(run.rows.filter(row => row.type === "Buy").map(row => row.reference));
@@ -128,11 +134,11 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
     }
   }
   if (!given) return saved;
-  const { as_of, method, reconciliation_id, lots } = openingLots(given), opening: Opening = { as_of, method, reconciliation_id, lots };
+  const { as_of, method, reconciliation_id, lots } = openingLots(given), opening = { as_of, method, reconciliation_id, lots, orders_sha256: versions(as_of) };
   if (as_of < run.since) throw new CostBasisError(`The opening lots must be those of the start line (${run.since}) or of a later day.`);
   if (as_of > run.covered) throw new CostBasisError(`The opening lots cannot be later than ${run.covered}, the last complete day of the reading.`);
   if (!saved || as_of > saved.as_of || given.method_change || method !== saved.method) {
-    const early = [...run.coverage.movements.values()].filter(row => row.kind === "trade" && !row.is_cash_fund && row.date > run.since && row.date <= as_of && !["booked", "none"].includes(run.coverage.of(row.reference).state)), rows = new Map(run.rows.map(row => [row.reference, row]));
+    const early = orders.filter(row => row.date <= as_of && !["booked", "none"].includes(run.coverage.of(row.reference).state)), rows = new Map(run.rows.map(row => [row.reference, row]));
     if (early.length) throw new CostBasisError(`${early.length} trade(s) dated up to ${as_of}, the day of the opening lots, are not booked: ${early.slice(0, 10).map(row => rowName(rows.get(row.reference)!)).join("; ")}. The lots do not cover them, so nothing is booked. ` +
       "Book them first, with opening lots from before them. Once they are in the books, the opening lots must include them.");
   }
@@ -141,7 +147,8 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
   const wayOut = `The positions of ${saved.as_of} are saved and carried on from there, so cost_basis can be left out. If the saved ones are wrong, confirm a new start (book_lightyear_fx_revaluation, mode "opening") and give the positions of that day.`;
   if (as_of < saved.as_of) throw new CostBasisError(`These opening lots are from ${as_of}. ${wayOut}`);
   const known = as_of === saved.as_of ? saved.lots : planned(saved, as_of), at = Array.isArray(known) ? known : known.commands.length ? undefined : known.cost_basis?.closing_lots;
-  if (!at) throw new CostBasisError(`Not every trade up to ${as_of} is booked, so the opening lots of that day cannot be compared with the books. ${wayOut}`);
+  // All earlier orders are booked, but their journal or order in time may not establish individual costs.
+  if (!at) return opening;
   if (!samePositions(at, lots, method)) throw new CostBasisError(`These opening lots of ${as_of} are not what the books give for that day. ${wayOut}`);
   return saved;
 }
@@ -167,7 +174,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       loss_account: z.number().optional().describe("Realized loss account, debited on a sell loss (default: auto-detect 'Kulu aktsiatelt ja osadelt', standard 8335)"),
       fee_account: z.number().optional().describe("Expensed trade and FX-conversion fees (default 8335). Micro abridged cost includes purchase platform fees in the investment."),
       reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional().describe("Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees."),
-      cost_basis: costBasisArgument.optional().describe("Once: the reconciled opening holdings (lots, or opening_from_history with MCP) and FIFO or weighted average. They are saved and carried on. Requires explicit reporting_method. No gains file or custom filters."),
+      cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Confirm again after a correction. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters."),
       monthly_mixed: monthlyMixedSchema.optional().describe("One month-end entry for all trades and conversions of a closed month. Requires reporting_method. Income and transfers remain separate."),
       monthly_page: z.number().int().min(1).optional().describe("With monthly_mixed: the page of the month's list to show."),
       skip_tickers: z.string().optional().describe("Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default."),
@@ -309,7 +316,8 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
             (title.startsWith("Lightyear Buy: ") ? "efs_fair_value" : undefined);
           return prior && prior !== policy;
         });
-        if (conflict && projection.commands.some(command => command.tradeType === "Buy" || command.tradeType === "Sell")) {
+        if (conflict && projection.planned.some(entry => entry.kind === "command" ? entry.command.tradeType === "Buy" || entry.command.tradeType === "Sell"
+          : hasGainsFile && entry.row.type === "Sell" && run.coverage.of(entry.row.reference).state === "open")) {
           return { error: planErrorResult("lightyear_cost_basis_review", `The proposed fee treatment conflicts with earlier trades (entry ${conflict.id}). Reconcile the company's reporting method and prior carrying values before continuing. A gains file alone does not establish their carrying value.`) };
         }
         const shown = new Set(projection.planned.flatMap(entry => entry.kind === "command" ? [entry.command.reference, entry.command.conversion_reference ?? ""] : [entry.row.reference]));

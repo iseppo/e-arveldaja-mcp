@@ -7,7 +7,7 @@ import { accountFacts, factsOf, openWrites, openWritesText, removeFacts, type Ac
 import { brokerSnapshot, brokerJournals, coverageOf, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
-import { coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
+import { coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, showsTheSame, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
 import { movements } from "./movements.js";
 import { coveredAccounts, type IsCovered } from "./numbers.js";
 import { endOfDaySeconds, statementDayOf } from "./pool-order.js";
@@ -101,7 +101,10 @@ export async function openRun(input: {
     save: (facts = []) => {
       saveMovements(scope, list, since, covered);
       const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
-      accountFacts.upsert([...used, ...coverage.answers, ...facts]);
+      // Replacing an answer about one member must not erase a valuation in the same journal.
+      const manual = coverage.answers.flatMap(answer => answer.books.filter(key => key.startsWith(VALUATION))
+        .map(key => ({ ...scope, kind: "valuation" as const, day: key.slice(3), has_journal: true })));
+      accountFacts.upsert([...used, ...manual, ...coverage.answers, ...facts]);
       // Rejected or deleted report sales can be booked again at a calculated cost.
       const stale = facts.some(row => row.kind === "lots") ? factsOf("sale_cost", scope).filter(row => coverage.of(row.key).state === "open") : [];
       removeFacts([...coverage.replaced, ...done, ...stale]);
@@ -123,13 +126,13 @@ export async function runOver(input: { start: StartFact; rows: readonly AccountS
 }
 
 /** What the USD is worth in EUR at every step after the start. */
-async function valuedRun({ start, rows, odd, coverage, valuations, valuation: newDay, ratesOf: load }: {
-  start: StartFact; rows: AccountStatementRow[]; odd: AccountStatementRow[]; coverage: Coverage; valuations: ReadonlyArray<{ day: string }>; valuation?: string;
+export async function valuedRun({ start, rows, odd, coverage, valuations, valuation: newDay, ratesOf: load }: {
+  start: StartFact; rows: AccountStatementRow[]; odd: AccountStatementRow[]; coverage: Coverage; valuations: ReadonlyArray<{ has_journal: boolean }>; valuation?: string;
   ratesOf(days: string[]): Promise<FrozenFxOutcomes>;
 }): Promise<Pick<Run, "rates" | "replay">> {
   const since = start.as_of, pool = statementPool([...rows, ...odd.map((row, index) => ({ ...row, row_index: rows.length + index }))]), after = pool.events.filter(event => event.ts === null || statementDayOf(event.ts) > since || coverage.movements.has(event.ref));
   const days = after.flatMap(event => event.ts !== null && ["distribution_in", "sell_in", "buy_relief"].includes(event.role) ? [statementDayOf(event.ts)] : []);
-  const valued = [...coverage.movements.values()].filter(row => row.kind === "valuation" && (coverage.of(row.reference).state !== "open" || valuations.some(fact => fact.day === row.date)));
+  const valued = [...coverage.movements.values()].filter(row => row.kind === "valuation");
   const rates = await load([...days, ...valued.map(row => row.date), ...(newDay === undefined ? [] : [newDay])]);
   const conversions = new Map(extractPoolConversions(rows).map(conversion => [conversion.reference, conversion]));
   const rateOn = (day: string) => { const outcome = replayFrozenFx(rates, "USD", day); return outcome.ok ? outcome.rate.rate : undefined; };
@@ -160,6 +163,7 @@ async function valuedRun({ start, rows, odd, coverage, valuations, valuation: ne
     steps.push({ ...base, cash: 0, ...(cents === null ? {} : { value: { cents } }) });
   }
   for (const row of valued) steps.push(valuationStep(row.date));
+  if (valuations.some(fact => !fact.has_journal)) coverage.checkBalances(replayUsd({ start, coverage, steps, planned: new Set() }).at);
 
   return {
     rates,
@@ -186,8 +190,8 @@ function rowsOfList(list: MovementList, reading: Reading | undefined, covered: s
   }
   for (const key of list.keys()) if (!taken.has(key)) order.push(key);
   return order.flatMap((key): Array<Omit<AccountStatementRow, "row_index">> => {
-    const entry = list.get(key)!, own = taken.get(key);
-    return dayOf(entry) > covered ? [] : own && entry.changed === undefined && own.length >= entry.rows.length ? own : latestRows(entry);
+    const entry = list.get(key)!, own = taken.get(key), rows = latestRows(entry);
+    return dayOf(entry) > covered ? [] : own && showsTheSame(rows, own) ? own : rows;
   }).map((row, row_index) => ({ ...row, row_index, ...("row_index" in row ? { file_row: row.file_row ?? (row as AccountStatementRow).row_index } : {}) }));
 }
 

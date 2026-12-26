@@ -510,9 +510,9 @@ const planNote = (issued: boolean) => (payload: { note?: string }): Issue[] =>
 /** Variant `distribution_run` (renderDistributionsPayload after planStore.issue): always a plan handle. */
 const distributionRun = refined(omitPaths(lightyearDistributionsConcrete.extend({ plan_handle: PLAN_HANDLE }), LIGHTYEAR_EXECUTE_ONLY),
   payload => [...reviewCount(payload), ...planNote(true)(payload)]);
-/** No new entries or answers to approve. Existing bookings can still be listed. */
+/** Review only. Questions about hand entries now come with a plan to save the reading. */
 const zeroBookable = refined(omitPaths(lightyearDistributionsConcrete.extend({ new_entries: z.literal(0),
-  results: z.array(lightyearDistributionRowSchema.options[1]) }), [...LIGHTYEAR_EXECUTE_ONLY, "plan_handle"]),
+  results: z.array(lightyearDistributionRowSchema.options[1]) }), [...LIGHTYEAR_EXECUTE_ONLY, "plan_handle", "needs_decision"]),
 (payload: DistributionsFull) => [
   ...reviewCount(payload),
   ...payload.results.every(row => row.status === "manual_review") ? [] : [{ message: "a zero-bookable answer lists a bookable row", path: ["results"] }],

@@ -54,7 +54,7 @@ export function groupMonth(projection: TradesProjection, options: unknown, run: 
   if (booked?.kind === "result") {
     const remaining = projection.planned.flatMap(entry => entry.kind === "command" ? [entry.command.reference] : entry.row.status === "skipped" ? [entry.row.reference] : []);
     const names = remaining.slice(0, 20).map(key => wrapUntrustedOcr(key)).join(", ");
-    return `${wrapUntrustedOcr(booked.row.reference)}: ${booked.row.skip_reason} One entry cannot be made of a month that is partly booked. Still unbooked: ${names}${remaining.length > 20 ? ` and ${remaining.length - 20} more` : ""}.`;
+    return `${wrapUntrustedOcr(booked.row.reference)}: ${booked.row.skip_reason} One entry cannot be made of a month that is partly booked. Still unbooked: ${names}${remaining.length > 20 ? ` and ${remaining.length - 20} more` : ""}. Check the books first. Book missing entries by hand and identify them with own_entries in book_lightyear_distributions.`;
   }
   if (held?.kind === "result") return `${wrapUntrustedOcr(held.row.reference)} (${held.row.type}, ${held.row.date}) cannot be booked yet: ${held.row.skip_reason} One entry has to hold the whole month.`;
   const { commands } = projection;

@@ -441,6 +441,8 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     const lateDetail = late.api.journals.get.getMockImplementation()!;
     late.api.journals.get.mockImplementation(async (id: number) => ({ ...await lateDetail(id), ...id === 712 ? { registered: true } : {} }));
     distributions("review rows of both valuations, late drafts blocked", decodeAnswer((await late.run({ dry_run: true })).result));
+    distributions("both valuations held by an unreadable draft", await dryRun("book_lightyear_distributions",
+      { ...DISTRIBUTION_ACCOUNTS, file_path: reviewFile }, { journals: [lateDrafts[1]!] }));
     // The same review rows beside a bookable EUR dividend: the plan-issuing answer with a statement-converted review row.
     const reviewWithBookable = statementFile(folder, "2026-10-01_2026-10-31", [
       row("02/10/2026 12:00:00", "CN-TESTCONV01", "", "", "Conversion", "0", "GBP", "0", "-85.00", "0.9", "0", "-85.00", "0"),

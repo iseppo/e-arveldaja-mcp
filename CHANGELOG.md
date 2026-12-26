@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**Lightyear checks a whole journal before using its amounts.** A shorter booking period no longer shifts costs between purchases. A missing or disputed movement can hold a later sale or USD payment. Check the named entries and reconcile the holdings before continuing. If FIFO purchases in the same second have different costs and the order matters, confirm the lots in acquisition order.
+
+An older export cannot replace amounts from days it does not prove. Corrections can require a fresh confirmation of the starting balance, lots or a valuation that needed no journal. A valuation without a live journal can be withdrawn after approval. The tools also recognise monthly entries with no broker line and keep journal titles within the 100-character limit.
+
 **Lightyear MCP now covers the full booking process.** The assistant can read purchases, sales, exchanges and income, calculate opening holdings, compare FIFO with weighted average and value the dollars you keep at Lightyear. You can also use CSV and switch sources between readings.
 
 Use `mcp_activity` in the statement parser, trade and income tools, USD valuation and portfolio summary. A reading covers movements through seven days before the UTC reading date. Each update overlaps the last by 14 days. For CSV, first export through today. When the file ends earlier, the owner can confirm `statement_exported_on`. The tools accept original pages or `page_files` and can reuse an `activity_ref` during the day.

@@ -34,5 +34,9 @@ export function movements(reading: readonly AccountStatementRow[]): Movement[] {
   ];
   const seen = new Set(known.map(row => row.reference));
   const parts = new Map([...extraction.trades.map(trade => [trade.conversion_ref, trade.reference] as const), ...income.map(row => [row.fx_provenance?.source === "statement_conversion" ? row.fx_provenance.conversion_reference : undefined, row.reference] as const)]);
-  return [...known, ...rows.filter(row => !seen.has(row.reference)).map((row): Movement => ({ ...(parts.has(row.reference) ? { part_of: parts.get(row.reference)! } : {}), reference: row.reference, date: parseLightyearDate(row.date), kind: (row.type === "Deposit" || row.type === "Withdrawal") && !isUsd(row.ccy) ? "none" : "other" }))];
+  return [...known, ...rows.filter(row => !seen.has(row.reference)).map((row): Movement => {
+    const transfer = row.type === "Deposit" || row.type === "Withdrawal";
+    return { ...(parts.has(row.reference) ? { part_of: parts.get(row.reference)! } : {}), reference: row.reference, date: parseLightyearDate(row.date),
+      kind: transfer && !isUsd(row.ccy) ? "none" : "other", ...(transfer && row.ccy === "EUR" ? { eur: cents(row.net_amount), title: row.type } : {}) };
+  })];
 }

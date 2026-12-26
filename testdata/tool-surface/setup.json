@@ -2,12 +2,12 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 136,
-    "toolsListBytes": 221249,
-    "descriptionsBytes": 32003,
-    "inputSchemasBytes": 156431,
+    "toolsListBytes": 221081,
+    "descriptionsBytes": 31716,
+    "inputSchemasBytes": 156556,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 13426
+      "bytes": 13487
     },
     "serverInstructionsBytes": 762,
     "promptMetadataBytes": 13107,
@@ -6031,7 +6031,7 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Once: the reconciled opening holdings (lots, or opening_from_history with MCP) and FIFO or weighted average. They are saved and carried on. Requires explicit reporting_method. No gains file or custom filters.",
+            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Confirm again after a correction. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
             "properties": {
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -6408,7 +6408,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "Only when needs_decision asks about entries on the Lightyear account: for each one its journal_id, its question_id as given there, and the references that the owner says it books (empty when none). Saved with the plan and not asked again.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. A change to the entry or movements can require a new answer.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6493,7 +6493,7 @@
             "type": "number"
           },
           "dry_run": {
-            "description": "Preview without creating entries (default true)",
+            "description": "Preview by default. Execution saves the reading even when no journals are needed. Review and approve the plan first.",
             "type": "boolean"
           },
           "fee_account": {
@@ -6639,7 +6639,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "Only when needs_decision asks about entries on the Lightyear account: for each one its journal_id, its question_id as given there, and the references that the owner says it books (empty when none). Saved with the plan and not asked again.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. A change to the entry or movements can require a new answer.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6703,7 +6703,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Start and USD valuation of a Lightyear account. mode \"opening\" stores the start, once per account and again whenever a later start is needed: the end of a day (as_of) with the USD held then (cash + ICSUSSDP) and its EUR value. The booking tools never book a movement up to it. The dry run counts the movements up to that day that no known entry books (not_booked_by_year) and compares the books (books_carrying_value, carrying_value_difference); show both to the owner, who confirms. It books no journal. mode \"revalue\" (default) values the USD at the ECB rate of as_of: the USD worked out must equal expected_usd_holding, and the difference to the carrying value is booked on fx_account (default 8500) as journal LY-FX:<account>:USD:<as_of>; without a difference only the valuation is recorded. mode \"drop\" takes back a valuation whose journal was deleted. DRY RUN by default; anything unproven is a review, never a plug. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Preview by default. Opening records the owner's confirmed end-of-day USD balance (cash plus ICSUSSDP) and its EUR value. No journal is created. Show not_booked_by_year, books_carrying_value and carrying_value_difference before approval. Only movements after the start can be booked. Revalue checks expected_usd_holding against the replay and posts the difference from the ECB value on fx_account (default 8500) under LY-FX:<account>:USD:<as_of>. At zero USD the target is zero EUR. With no difference the approval is saved without a journal. A changed balance requires a fresh review. Drop withdraws a valuation without a live journal. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6857,7 +6857,7 @@
             "type": "object"
           },
           "mode": {
-            "description": "\"opening\" stores the start; \"revalue\" (default) values the USD at the reporting date; \"drop\" takes back a valuation of as_of whose journal was deleted (no file).",
+            "description": "opening confirms the start. revalue (default) values the USD, including a zero balance with EUR left. drop withdraws a valuation without a live journal. Use no file for drop.",
             "enum": [
               "opening",
               "revalue",
@@ -6881,7 +6881,7 @@
             "type": "integer"
           },
           "own_entries": {
-            "description": "Only when needs_decision asks about entries on the Lightyear account: for each one its journal_id, its question_id as given there, and the references that the owner says it books (empty when none). Saved with the plan and not asked again.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. A change to the entry or movements can require a new answer.",
             "items": {
               "additionalProperties": false,
               "properties": {

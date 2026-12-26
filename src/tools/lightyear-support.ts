@@ -21,7 +21,8 @@ import { isStrictDate } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
 import { addUtcDays } from "../date-utils.js";
 import { CostBasisError } from "../lightyear/cost-basis.js";
-import type { GivenAnswer } from "../lightyear/coverage.js";
+import type { Coverage, GivenAnswer } from "../lightyear/coverage.js";
+import type { Replay } from "../lightyear/replay.js";
 import { LIGHTYEAR_MAX_CSV_SIZE, parseAccountStatement, parseLightyearDate, unknownLightyearTypes, type AccountStatementRow } from "../lightyear/csv.js";
 import { withLightyearLock } from "../lightyear/history-lock.js";
 import { openActivity, wholeReading, type ActivityInput, type LightyearActivity } from "../lightyear/mcp-activity.js";
@@ -46,7 +47,7 @@ export const LIGHTYEAR_ACCOUNT_RE = /^[A-Z0-9]{3,32}$/;
 // ---- Arguments of the booking tools ------------------------------------------
 export const answerShape = {
   own_entries: z.array(z.object({ journal_id: z.number().int().positive(), question_id: z.string().min(1), books: z.array(z.string().min(1)) }).strict()).min(1).optional()
-    .describe("Only when needs_decision asks about entries on the Lightyear account: for each one its journal_id, its question_id as given there, and the references that the owner says it books (empty when none). Saved with the plan and not asked again."),
+    .describe("For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for none. A change to the entry or movements can require a new answer."),
   not_booked: z.array(z.string().min(1)).min(1).optional()
     .describe("Only after lightyear_write_unfinished: the document numbers that the owner has looked for in e-arveldaja and not found."),
   statement_exported_on: z.string().optional()
@@ -179,13 +180,16 @@ export const approvedAnswers = ({ start, snapshot, coverage }: Run, duplicates: 
 };
 
 /** With no new bookings replay can still settle an exchange with no fee or exchange result. */
+export function needsBooking(coverage: Coverage, replay: Replay, key: string) {
+  const row = coverage.movements.get(key);
+  if (!row || row.is_cash_fund) return false;
+  const { state } = coverage.of(key);
+  return state === "disputed" || (state === "open" && !replay.of(key)?.ok);
+}
+
 export function outstanding(run: Run) {
   const replay = run.replay(new Set());
-  return [...run.coverage.movements.values()].filter(row => {
-    if (row.is_cash_fund || row.date > run.covered) return false;
-    const state = run.coverage.of(row.reference);
-    return state.state === "disputed" || (state.state === "open" && replay.of(row.reference)?.ok !== true);
-  });
+  return [...run.coverage.movements.values()].filter(row => row.date <= run.covered && needsBooking(run.coverage, replay, row.reference));
 }
 
 /** Movements after the start that are not booked, and that this run neither books nor lists. */

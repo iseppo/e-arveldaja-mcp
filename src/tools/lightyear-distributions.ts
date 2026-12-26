@@ -48,7 +48,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
       fee_account: z.number().optional().describe(`Platform fee expense account (default ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT} Muud finantskulud)`),
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it."),
       ...answerShape,
-      dry_run: z.boolean().optional().describe("Preview without creating entries (default true)"),
+      dry_run: z.boolean().optional().describe("Preview by default. Execution saves the reading even when no journals are needed. Review and approve the plan first."),
       plan_handle: z.string().optional().describe("Execution-plan handle from the reviewed dry run. Required for dry_run=false."),
     },
     { ...batch, openWorldHint: true, title: "Book Lightyear Distributions" },
@@ -130,7 +130,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
         }
         const drift = plan ? planDrift(plan, source.snapshot ? [source.snapshot] : [], fingerprint) : undefined;
         if (drift) return drift;
-        if (!plan && (projection.commands.length || run.coverage.answers.length)) return planErrorResult("plan_handle_required", "A reviewed execution-plan handle from the Lightyear distributions dry run is required to create journal entries.");
+        if (!plan) return planErrorResult("plan_handle_required", "Preview again and use its plan_handle to save the reading, even when there are no new journals.");
         const execution = await executeLightyearJournals({
           api, run, commands: projection.commands, commandId: lightyearDistributionCommandId, category: LIGHTYEAR_DISTRIBUTION_CREATE_CATEGORY, tool: "book_lightyear_distributions",
           auditDetails: command => ({ effective_date: command.date, ...command.sourceFields, postings: command.postings.map(posting => ({ ...posting })) }),
@@ -145,10 +145,12 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
       if (dry_run === false) return execute();
       const built = await build();
       if ("error" in built) return built.error;
-      const { source, run, projection } = built;
-      // An answer about an entry made by hand is approved like a booking, with the entry as the owner saw it.
-      const nothing = !projection.commands.length && !run.coverage.answers.length;
-      const planHandle = nothing ? undefined : runtimeSafetyContext.planStore.issue(LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN, buildLightyearExecutionPlanInput({
+      const { source, projection } = built;
+      if (projection.reviewRequired && !projection.commands.length && !projection.ownEntries && !built.run.coverage.answers.length && !built.run.resolvedWrites.size) {
+        return answer(renderDistributionsPayload({ mode: "DRY_RUN", projection, pendingDuplicates: built.pendingDuplicates }));
+      }
+      // Even an empty reading can change which movements are known.
+      const planHandle = runtimeSafetyContext.planStore.issue(LIGHTYEAR_DISTRIBUTIONS_PLAN_DOMAIN, buildLightyearExecutionPlanInput({
         normalizedArgs,
         sourceIdentities: source.snapshot ? [sourceIdentityRecord(source.snapshot)] : [],
         privateExtras: { source_paths: source.bound ? [source.bound] : [], fx_outcomes: built.fxOutcomes as unknown as PlanData },
@@ -163,6 +165,6 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
         exclusions: projection.duplicates.map(row => stripUndefinedDeep({ reference: row.reference, ticker: row.ticker, date: row.date })),
         reviews: projection.manualResults.map(row => stripUndefinedDeep({ reference: row.reference as PlanData, review_reason: ((row.review_reason as { code?: string } | null)?.code ?? null) as PlanData })),
       }));
-      return answer(renderDistributionsPayload({ mode: "DRY_RUN", projection, pendingDuplicates: built.pendingDuplicates, ...(planHandle === undefined ? {} : { planHandle }) }));
+      return answer(renderDistributionsPayload({ mode: "DRY_RUN", projection, pendingDuplicates: built.pendingDuplicates, planHandle }));
     });
 }

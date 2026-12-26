@@ -2,7 +2,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { AccountFact, SaleCostFact } from "./account-facts.js";
 import { CostBasisError, lotsDigest, MAX_LOTS, requireKnownMovements, type CostBasisSummary, type CostMethod, type OrderCostBasis, type ReportingMethod } from "./cost-basis.js";
 import type { State } from "./coverage.js";
-import { parseLightyearDate, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
+import { parseLightyearDate, type CapitalGainsRow } from "./csv.js";
 import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "./fx.js";
 import { replayPositions, type Opening, type Positions } from "./positions.js";
 import type { Run } from "./run.js";
@@ -40,6 +40,12 @@ function listedRow(row: Row, state: State): TradeResultRow {
   if (state.state === "disputed") return { ...base, status: "skipped", skip_reason: state.message, ...(state.ids.length ? { candidate_journal_ids: state.ids } : {}) };
   const ids = state.state === "booked" ? state.ids : [];
   return { ...base, status: "duplicate", ...(ids.length === 1 ? { journal_id: ids[0]! } : {}), skip_reason: `Entry ${ids.join(" and ")}${state.state === "booked" && state.by === "owner" ? ", made by hand, books it (the owner's answer)" : " books it"}.` };
+}
+
+export function investmentDebit(trade: InvestmentTrade, rates: Run["rates"], isMicro = false): number | undefined {
+  if (trade.pool) { const value = ecbValue(trade, rates); return "code" in value ? undefined : isMicro ? value.total : value.total - value.fee; }
+  const ready = classifyTradeIntrinsicReadiness(trade);
+  return ready.kind === "ready" ? Math.round(trade.eur_amount * 100) - (isMicro ? 0 : Math.round(ready.converted_trade_fee_eur * 100)) : undefined;
 }
 
 /** What each open movement is worth, which of them can be booked now, and their journals. */
@@ -97,12 +103,8 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
 
   // 2. What depends on what is before it: the average cost of the USD, and the cost of the sold securities.
   const rowOf = new Map(rows.map(row => [row.reference, row]));
-  const debitOf = (trade: InvestmentTrade): number | undefined => {
-    if (trade.pool) { const value = values.get(trade.reference) ?? ecbValue(trade, run.rates); return "code" in value ? undefined : isMicro ? value.total : value.total - value.fee; }
-    const ready = classifyTradeIntrinsicReadiness(trade);
-    return ready.kind === "ready" ? Math.round(trade.eur_amount * 100) - (isMicro ? 0 : Math.round(ready.converted_trade_fee_eur * 100)) : undefined;
-  };
-  const orders = all.filter(trade => !trade.cash_equivalent && !isOdd(trade)).map(trade => ({ trade, row: rowOf.get(trade.reference)! as AccountStatementRow }));
+  const debitOf = (trade: InvestmentTrade) => investmentDebit(trade, run.rates, isMicro);
+  const orders = all.filter(trade => !isOdd(trade)).map(trade => ({ trade, row: rows[trade.row_index]! }));
   let replay = run.replay(new Set()), positions: Positions | undefined;
   for (;;) {
     const planned = new Set([...open, ...openConversions].filter(row => {
@@ -114,7 +116,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     replay = run.replay(planned, held);
     for (const reference of planned) { const valued = replay.of(reference); if (valued?.ok === false) held.set(reference, valued.reason); }
     {
-      positions = replayPositions({ opening, since: run.since, orders, debitOf, coverage: run.coverage, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])), investment_account: accounts.investment_account, through: period.to });
+      positions = replayPositions({ opening, since: run.since, orders, debitOf, coverage: run.coverage, failed: replay.failed, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])), investment_account: accounts.investment_account, through: period.to });
       for (const reference of planned) { const cost = positions.of(reference); if (cost?.ok === false && !held.has(reference)) held.set(reference, { ...fxReason("cost_basis_unresolved"), message: cost.message }); }
     }
     if (held.size === before) break;

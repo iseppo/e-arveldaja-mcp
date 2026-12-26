@@ -13,14 +13,14 @@ import { completeThroughOf, SETTLES_WITHIN } from "./settlement.js";
  */
 type StatementRow = Omit<AccountStatementRow, "row_index" | "file_row">;
 /** `count`: how many movements have this key; two cannot be told apart. `changed`: what a later reading showed instead. */
-export interface ListedMovement { rows: StatementRow[]; count: number; changed?: StatementRow[] | "gone" }
+export interface ListedMovement { rows: StatementRow[]; count: number; changed?: StatementRow[] | "gone"; references?: string[] }
 export type MovementList = Map<string, ListedMovement>;
 
 // A row takes one line in the file, so that years of movements fit.
 const FIELDS = ["date", "reference", "broker_reference", "ticker", "isin", "type", "quantity", "quantity_text", "ccy", "price_per_share", "gross_amount", "fx_rate", "fee", "net_amount", "tax_amount", "rate_from_amounts"] as const satisfies ReadonlyArray<keyof StatementRow>;
 const pack = (row: StatementRow) => JSON.stringify(FIELDS.map(field => row[field] ?? null));
 const unpack = (line: string) => Object.fromEntries((JSON.parse(line) as unknown[]).flatMap((value, index) => value === null ? [] : [[FIELDS[index]!, value]])) as unknown as StatementRow;
-export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone" }> }
+export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone"; references?: string[] }> }
 function isPacked(lines: unknown, key: string, month: string): lines is string[] {
   return Array.isArray(lines) && lines.length > 0 && lines.every(line => {
     try {
@@ -36,6 +36,7 @@ function isPacked(lines: unknown, key: string, month: string): lines is string[]
 }
 export const isMovementMonth = (row: MovementMonth) => !!row && typeof row.lightyear_account === "string" && Number.isSafeInteger(row.broker_account) && (row.broker_dimension_id === null || Number.isSafeInteger(row.broker_dimension_id)) && /^\d{4}-\d{2}$/.test(row.month) &&
   typeof row.movements === "object" && row.movements !== null && !Array.isArray(row.movements) && Object.entries(row.movements).every(([key, entry]) => entry &&
+    (entry.references === undefined || (Array.isArray(entry.references) && entry.references.every(ref => typeof ref === "string"))) &&
     isPacked(entry.rows, key, row.month) && Number.isSafeInteger(entry.count) && entry.count > 0 && (entry.changed === undefined || entry.changed === "gone" || isPacked(entry.changed, key, row.month)));
 const monthKey = (row: AccountScope & { month: string }) => [row.lightyear_account, row.broker_account, row.broker_dimension_id, row.month].join("|");
 export function validateMovementMonths(rows: readonly MovementMonth[]): MovementMonth[] {
@@ -52,10 +53,12 @@ export const movementStore = createConnectionScopedBundleStore<MovementMonth>({
 export const dayOf = (movement: Pick<ListedMovement, "rows">) => parseLightyearDate(movement.rows[0]!.date);
 /** What the owner is asked to confirm. If the movement vanishes, keep its last known amounts. */
 export const latestRows = (entry: ListedMovement) => Array.isArray(entry.changed) ? entry.changed : entry.rows;
+const referencesOf = (rows: StatementRow[]) => rows.flatMap(row => row.broker_reference || []);
+export const brokerReferences = (entry: ListedMovement) => entry.references ?? referencesOf(entry.rows);
 export function savedMovements(scope: AccountScope): MovementList {
   movementStore.reset();
   return new Map((movementStore.read() ?? []).filter(row => isOfAccount(row, scope)).flatMap(({ movements }) => Object.entries(movements).map(([key, entry]) =>
-    [key, { rows: entry.rows.map(unpack), count: entry.count, ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
+    [key, { rows: entry.rows.map(unpack), count: entry.count, references: entry.references, ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
 }
 
 // Keep existing answers for valid quantities, but notice a correction within the same nine-place key.
@@ -64,7 +67,9 @@ function shownQuantity(quantity: number) {
   return Number(fixed) === quantity ? fixed : String(quantity);
 }
 /** What an entry is made from, and both sources show. The printed rate and price have other decimals in each of them. */
-export const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows.map(row => [row.type, row.ccy, row.ticker, shownQuantity(row.quantity), ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
+export const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows.map(row => [row.type, row.ccy, row.ticker,
+  row.type === "Buy" || row.type === "Sell" ? row.isin.trim().toUpperCase() : "", shownQuantity(row.quantity),
+  ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
 export const showsTheSame = (one: readonly StatementRow[], other: readonly StatementRow[]) => factsShown(one) === factsShown(other);
 
 /** The first day that a reading has to show, when everything up to `covered` is known: movements can appear for two weeks. */
@@ -89,10 +94,10 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     const rows = group.map(({ row_index: _, file_row: __, ...row }): StatementRow => row), count = rows.every(row => row.type === "Conversion")
       ? Math.max(Math.ceil(rows.length / 2), new Set(rows.flatMap(row => row.broker_reference ?? [])).size) : rows.length, known = next.get(key);
     if (!known) { next.set(key, { rows, count }); if (day <= covered) added.push(key); continue; }
-    // A shorter reading cannot identify which members of a shared key it shows.
-    if (count < known.count) continue;
-    if (count > known.count) next.set(key, { rows, count });
-    else next.set(key, { rows: known.rows, count, ...(showsTheSame(known.rows, rows) ? {} : { changed: rows }) });
+    // A complete day with fewer copies is a correction too. Show both versions until the owner answers.
+    const before = count < known.count ? latestRows(known) : known.rows;
+    const references = [...new Set([...brokerReferences(known), ...referencesOf(rows)])];
+    next.set(key, { rows: before, count, references, ...(showsTheSame(before, rows) ? {} : { changed: rows }) });
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);
@@ -115,7 +120,7 @@ export function saveMovements(scope: AccountScope, list: MovementList, since: st
     const day = dayOf(entry);
     if (day < first) continue;
     const month = months.get(day.slice(0, 7)) ?? {};
-    month[key] = { rows: entry.rows.map(pack), count: entry.count, ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
+    month[key] = { rows: entry.rows.map(pack), count: entry.count, references: entry.references, ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
     months.set(day.slice(0, 7), month);
   }
   const others = (movementStore.read() ?? []).filter(row => !isOfAccount(row, scope));

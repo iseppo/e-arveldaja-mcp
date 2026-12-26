@@ -5,6 +5,7 @@
  */
 export interface Move {
   id: number;
+  ticker?: string;
   /** UTC, whole seconds: "2026-03-10T09:00:00Z". */
   at: string;
   kind: "income" | "buy" | "sell" | "in" | "out" | "eurbuy" | "eurincome" | "fund";
@@ -21,7 +22,9 @@ export interface Move {
 }
 export interface Held { usd: number; eur: number }
 
-const inOrder = (moves: readonly Move[]) => [...moves].sort((a, b) => a.at.localeCompare(b.at) || b.usd - a.usd);
+// At one second inflows come first. Conversions precede orders, then ticker breaks the tie.
+const tie = (row: Move) => (row.kind === "in" || row.kind === "out" ? "0" : "1") + (row.ticker ?? "");
+const inOrder = (moves: readonly Move[]) => [...moves].sort((a, b) => a.at.localeCompare(b.at) || Number(a.usd < 0) - Number(b.usd < 0) || tie(a).localeCompare(tie(b)));
 /** Cents divided and rounded half up. */
 const share = (cents: number, numerator: number, denominator: number) => Math.floor((2 * cents * numerator + denominator) / (2 * denominator));
 

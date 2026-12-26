@@ -576,7 +576,7 @@ function holdLightyear(plan: ImportPlan): void {
   if (!stores.some(store => store.action !== "none")) return;
   const open = factsOf("unfinished").length;
   if (open) {
-    plan.lightyearNotes.push("The Lightyear records are held, because e-arveldaja gave no clear answer to an earlier Lightyear entry of this computer. Repeat the preview of book_lightyear_trades until it says that the entry was found or the owner has confirmed that it is missing, then import again.");
+    plan.lightyearNotes.push("The Lightyear records are held because e-arveldaja gave no clear answer to an earlier write. Preview book_lightyear_trades again and check the journal with the owner. If it is missing, follow the not_booked instructions. Review and approve the plan, then execute it to save the result before importing again.");
   } else if (stores.some(store => store.hold === "state_store_exists")) {
     plan.lightyearNotes.push("This computer already has Lightyear records of this company. The movements that were read, the cost method and the confirmed start belong together, so all of them stay as they are. Naming one of them in replace_state_stores replaces all of them with the export's.");
   }

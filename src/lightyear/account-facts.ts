@@ -22,14 +22,14 @@ export interface StartFact extends AccountScope {
   /** The highest journal id at that time. A later journal dated up to the start is asked about. */
   last_journal_id: number;
   /** Movements from `seen_from` up to the start that the owner saw. Another one that appears later is held. */
-  seen_from: string; before: string[];
+  seen_from: string; before: string[]; versions?: string[];
 }
 /** The owner's confirmed positions at the end of a day, from the start on. */
-export interface LotsFact extends AccountScope { kind: "lots"; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[] }
+export interface LotsFact extends AccountScope { kind: "lots"; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[]; orders_sha256?: string }
 /** Up to this day everything has been read, and nothing can appear any more. */
 export interface ReadingFact extends AccountScope { kind: "reading"; covered_through: string; movement_count?: number }
 /** A valuation of the USD that the owner approved, with a journal or without. */
-export interface ValuationFact extends AccountScope { kind: "valuation"; day: string; has_journal: boolean }
+export interface ValuationFact extends AccountScope { kind: "valuation"; day: string; has_journal: boolean; usd_cents?: number; eur_cents?: number }
 /** The ECB rate (USD for 1 EUR) that these tools used for a day. */
 export interface RateFact extends AccountScope { kind: "rate"; day: string; rate: string; rate_date: string }
 /** The cost of a sale from Lightyear's report, which cannot be worked out here. */
@@ -47,12 +47,14 @@ export function isAccountFact(row: AccountFact): boolean {
   switch (row.kind) {
     case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&
       (row.residual_cents === undefined || (cents(row.residual_cents) && cents(row.eur_cents - row.residual_cents))) &&
-      ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before);
+      ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before) &&
+      (row.versions === undefined || (keys(row.versions) && row.versions.length === row.before.length));
     case "lots": return isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) &&
+      (row.orders_sha256 === undefined || /^[a-f0-9]{64}$/.test(row.orders_sha256)) &&
       row.lots.every(lot => lot && typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && lot.acquired_on <= row.as_of &&
         typeof lot.quantity === "string" && /^\d{1,15}(\.\d{1,9})?$/.test(lot.quantity) && Number(lot.quantity) > 0 && cents(lot.carrying_cents) && lot.carrying_cents >= 0);
     case "reading": return isStrictDate(row.covered_through) && (row.movement_count === undefined || (cents(row.movement_count) && row.movement_count >= 0));
-    case "valuation": return isStrictDate(row.day) && typeof row.has_journal === "boolean";
+    case "valuation": return isStrictDate(row.day) && typeof row.has_journal === "boolean" && (row.has_journal || (cents(row.usd_cents) && cents(row.eur_cents)));
     case "rate": return isStrictDate(row.day) && rate(row);
     case "sale_cost": return typeof row.key === "string" && isStrictDate(row.day) && method(row.method) && cents(row.cost_cents) && row.cost_cents >= 0;
     case "unfinished": return typeof row.number === "string" && isStrictDate(row.date) && typeof row.at === "string";

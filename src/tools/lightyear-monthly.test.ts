@@ -33,7 +33,7 @@ beforeEach(() => {
 });
 
 describe("Lightyear monthly EUR buys", () => {
-  it("distinguishes a new dividend from a vanished order that shares the broker reference", async () => {
+  it("holds a new dividend that shares the broker reference of a vanished order", async () => {
     const dist = setupPoolTool<{ plan_handle?: string; category?: string }>("book_lightyear_distributions",
       { file_path: path, broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610, statement_exported_on: "2024-04-30" }, { pool });
     const dividend = ["15/02/2024 10:00:00", "OR-ONE", "AMD", "US0079031078", "Dividend", "0", "EUR", "0", "10", "", "0", "10", "0"];
@@ -47,7 +47,8 @@ describe("Lightyear monthly EUR buys", () => {
     dist.ledger.set(9001, env.ledger.get(9001)!);
     load(dividend);
     const current = (await dist.run({ dry_run: true })).payload;
-    expect(current).toMatchObject({ new_entries: 1 });
+    expect(current).toMatchObject({ new_entries: 0 });
+    expect(JSON.stringify(current)).toContain("same broker reference");
     expect((await dist.run({ dry_run: false, plan_handle: stale.plan_handle })).payload.category).toBe("plan_drift");
     expect(dist.create).not.toHaveBeenCalled();
     dividend[1] = "DD-OTHER";
@@ -56,9 +57,12 @@ describe("Lightyear monthly EUR buys", () => {
     expect(fresh.plan_handle).toBeDefined();
     await dist.run({ dry_run: false, plan_handle: fresh.plan_handle });
     expect(dist.create).toHaveBeenCalledOnce();
+    expect((await dist.run({ dry_run: true })).payload).toMatchObject({ duplicates_skipped: 1, new_entries: 0 });
     dividend[1] = "OR-ONE";
     load(dividend);
-    expect((await dist.run({ dry_run: true })).payload).toMatchObject({ duplicates_skipped: 1, new_entries: 0 });
+    const conflicting = (await dist.run({ dry_run: true })).payload;
+    expect(conflicting).toMatchObject({ new_entries: 0 });
+    expect(JSON.stringify(conflicting)).toContain("same broker reference");
   });
 
   it.each([true, false])("creates one reviewed month-end draft with full evidence (micro %s)", async micro => {

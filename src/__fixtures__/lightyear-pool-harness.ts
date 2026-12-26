@@ -1,4 +1,6 @@
 import { vi, type Mock } from "vitest";
+import { journalTitleLengthMessage } from "../api/journals.api.js";
+import { HttpError } from "../http-client.js";
 import { createTestRuntimeSafetyContext } from "./runtime-safety.js";
 import { parseToolPayload } from "./mcp-response.js";
 import type { ApiContext } from "../tools/crud/shared.js";
@@ -61,7 +63,7 @@ export const BANK_JOURNAL: Journal = {
   postings: [{ accounts_id: 5000, type: "D", amount: 12.5 }, { accounts_id: 1020, type: "C", amount: 12.5 }],
 };
 
-export interface CreatedJournal { document_number?: string; postings?: Array<{ accounts_id: number; type: string; amount: number; accounts_dimensions_id?: number }> }
+export interface CreatedJournal { document_number?: string; title?: string; postings?: Array<{ accounts_id: number; type: string; amount: number; accounts_dimensions_id?: number }> }
 
 type ToolResult = { content: Array<{ text: string }>; isError?: boolean };
 
@@ -99,6 +101,8 @@ export function setupPoolTool<P>(toolName: string, defaults: Record<string, unkn
   const ledger = new Map<number, Journal>([BANK_JOURNAL, ...(options.journals ?? [])].map(j => [j.id!, structuredClone(j)]));
   const created: CreatedJournal[] = [];
   const create: PoolToolEnv<P>["create"] = vi.fn(async (payload: CreatedJournal) => {
+    const message = journalTitleLengthMessage(payload.title);
+    if (message) throw new HttpError(message, 400, "POST", "/journals");
     created.push(payload);
     // Above every id already in the ledger, so that a ledger carried over from another tool keeps its journals. Never reused after a deletion.
     const id = Math.max(9000 + created.length, Math.max(0, ...ledger.keys()) + 1);

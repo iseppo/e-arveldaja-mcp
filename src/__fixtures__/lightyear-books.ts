@@ -10,6 +10,7 @@ import type { StartFact, SavedLot } from "../lightyear/account-facts.js";
 import { baseNumber, claimOf } from "../lightyear/numbers.js";
 import { memberHash } from "../lightyear/movement-key.js";
 import { replayPositions } from "../lightyear/positions.js";
+import { investmentDebit } from "../lightyear/trade-planner.js";
 import { extractTrades } from "../lightyear/trade-extraction.js";
 import { openRun } from "../lightyear/run.js";
 import { STATE_STORE_FILES } from "../tools/accounting-data-transfer.js";
@@ -236,7 +237,7 @@ export async function settled(env: Env, rows: readonly Row[]): Promise<Settled> 
   const positions = opening && replayPositions({
     opening, coverage: run.coverage, investment_account: 1550, through: run.covered, planned: new Set(), held: new Map(),
     orders: extractTrades(run.rows).trades.filter(trade => !trade.cash_equivalent).map(trade => ({ trade, row: run.rows[trade.row_index]! })),
-    debitOf: () => undefined,
+    debitOf: trade => investmentDebit(trade, run.rates), failed: replay.failed,
   }).lots;
   return { ...(positions ? { positions } : {}), held: { usd, eur }, answers: factsOf("answer"), free: new Set(rows.filter(isFree).map(keyOf)) };
 }
@@ -294,6 +295,14 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (after.usd < 0) found.push("2 USD below zero");
   if (after.usd === 0 && after.eur !== 0) found.push("2 EUR left without USD");
   if (moved(1120) !== model.broker) found.push("2 broker account");
+  const steps = new Map(booked.map(row => [`LY:${keyOf(row)}`, model.steps.get(row.id)!]));
+  for (const journal of journals(books)) {
+    const step = steps.get(baseNumber(String(journal.document_number)));
+    if (!step || journal.is_deleted) continue;
+    const cents = (account: number) => signed(journal.postings?.filter(posting => posting.accounts_id === account));
+    if (cents(1120) !== step.broker) found.push("2 broker by movement");
+    if (cents(8500) !== step.fx) found.push("2 exchange result by movement");
+  }
   if (moved(8320) + moved(8400) !== -model.income) found.push("2 income");
   if (moved(8610) !== model.tax) found.push("2 withheld tax");
   // Each synthetic order is for one share. Work out its cost independently, including each residual cent.

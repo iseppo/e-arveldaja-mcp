@@ -115,10 +115,8 @@ export function earlierPeriods(journals: readonly Journal[]): CostMethodPeriod[]
     if (!member.cost_basis && (!sale || row.at_par || atPar.has(row.journal_id!))) continue;
     add(member.reference, (member as { date?: string }).date ?? row.date, sale, member.cost_basis?.method ?? row.gains_method);
   }
-  for (const journal of live) {
-    const number = numberOf(journal), reference = number.replace(/^LY:/i, ""), title = journal.title ?? "";
-    if (!/^(?:LY:\S|OR-)/i.test(number) || booked.has(journal.id ?? null) || known.has(reference) || !showsMethod(title)) continue;
-    add(reference, journal.effective_date?.slice(0, 10) || undated, true, title.includes(AVERAGE_COST_TITLE) ? "weighted_average" : goneFifo.has(reference) ? "fifo" : undefined);
+  for (const { reference, date, sale, method } of methodEvidence(live.filter(journal => !booked.has(journal.id ?? null)))) {
+    if (!known.has(reference)) add(reference, date, sale, method ?? (goneFifo.has(reference) ? "fifo" : undefined));
   }
   for (const row of pool) {
     if (row.record !== "event" || row.kind !== "sell_in" || !row.ref || row.journal_id === null || known.has(row.ref) || goneRefs.has(row.ref) || isGone(row.journal_id) || (found.has(row.ref) && !row.gains_method)) continue;
