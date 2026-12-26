@@ -44,6 +44,6 @@ it("imports shared plan helpers directly without domain re-exports", () => {
   expect(definitions.sort()).toEqual(["plan-canonicalization.ts:canonicalPlanJson", "plan-canonicalization.ts:stripUndefinedDeep"]);
   expect([...consumers]).toEqual(expect.arrayContaining([
     "camt/executor.ts", "wise/executor.ts", "banking/reconciliation/projection.ts",
-    "receipts/batch-operations.ts", "tools/lightyear-investments.ts",
+    "receipts/batch-operations.ts", "tools/lightyear-trades.ts",
   ]));
 });
