@@ -258,8 +258,8 @@ export function coverageOf(input: {
     const details = entry.parts.flatMap(({ rows, changed, last }) => [amounts(rows), last && amounts(last), changed === "gone" ? "no longer shown" : changed ? `now ${amounts(changed)}` : undefined]);
     const title = [movement.title, entry.count > 1 ? `${entry.count} movements` : undefined, ...details].filter(Boolean).join(" · ");
     const copies = input.known.filter(row => row.reference === key);
-    const total = (field: "eur" | "usd") => copies.every(row => row[field] !== undefined) ? copies.reduce((sum, row) => sum + row[field]!, 0) : undefined;
-    all.set(key, { ...movement, title, usd: total("usd"), eur: total("eur") });
+    const sumOf = (field: "eur" | "usd") => copies.every(row => row[field] !== undefined) ? copies.reduce((sum, row) => sum + row[field]!, 0) : undefined;
+    all.set(key, { ...movement, title, usd: sumOf("usd"), eur: sumOf("eur") });
   }
   const moves = new Map([...all].filter(([, row]) => row.kind !== "none")), hashes = new Map([...moves.keys()].map(key => [memberHash(key), key]));
   const firstUsd = start.usd_cents > 0 || start.eur_cents !== 0 ? since : [...moves.values()].reduce((first, row) => row.usd && row.date < first ? row.date : first, "9999-12-31");
