@@ -19,7 +19,7 @@ export function netReceipt(posted: number, net: number, gross?: number) {
  * The walks supply values which depend on prior holdings. A failed check invalidates the entire group,
  * including the members already passed, so repeat the walk with those groups held from the start. */
 export function allocate<T extends UsdStep, R>(coverage: Books, rows: T[],
-  walk: (amount: (row: T, calculated?: number, average?: boolean) => number | string, groupOf: ReadonlyMap<string, BookedGroup>, emptied: () => void) => R) {
+  walk: (amount: (row: T, calculated?: number, average?: boolean, prior?: string) => number | string, groupOf: ReadonlyMap<string, BookedGroup>, emptied: () => void) => R) {
   const failed = new Map<BookedGroup, string>(), groups = coverage.groups;
   const groupOf = new Map(groups.flatMap(group => group.keys.map(key => [key, group] as const)));
   const members = new Map<BookedGroup, T[]>(), fixed = new Map<T, number>();
@@ -33,6 +33,8 @@ export function allocate<T extends UsdStep, R>(coverage: Books, rows: T[],
   const totals = new Map<BookedGroup, { posted: number; cash: number }>();
   const fail = (group: BookedGroup, detail: string) => {
     const remedy = group.changed?.length ? `Lost or changed entries ${group.changed.join(", ")}. Restore the entries, book what is missing and assign it with own_entries, or confirm a new start.`
+      : group.by === "owner" && group.keys.some(key => coverage.movements?.get(key)?.kind === "conversion")
+        ? "Check the conversion fee and exchange result. For USD sold, subtract their carrying value from the EUR received. Book the missing part with Lightyear in the title and name it with own_entries. Or confirm a new start line."
       : group.by === "owner" && group.keys.some(key => coverage.movements?.get(key)?.kind === "trade")
         ? "Check the payment. Book any missing payment with Lightyear in the title and name both entries with own_entries, including any movement that funded the trade. Or confirm a new start line."
       : group.keys.some(key => coverage.movements?.get(key)?.kind === "income")
@@ -58,7 +60,10 @@ export function allocate<T extends UsdStep, R>(coverage: Books, rows: T[],
       }
       if (!first) continue;
     }
-    if (single && first && !group.monthly && !group.changed && (group.by === "tool" || kind !== "trade")) fixed.set(first, posted - cash);
+    // A direct USD deposit takes its EUR cost from the bank. Outflows always need the full relief.
+    const deposit = first && first.usd > 0 && first.value === undefined && posted > 0 && (!kind || kind === "other");
+    const booked = group.by === "owner" && kind === "income" || !group.changed && (group.by === "tool" || kind === "valuation" || deposit);
+    if (single && first && !group.monthly && booked) fixed.set(first, posted - cash);
     totals.set(group, { posted, cash });
   }
   const entries = new Map(rows.map(member => [member, groupOf.get(member.key)]));
@@ -66,7 +71,7 @@ export function allocate<T extends UsdStep, R>(coverage: Books, rows: T[],
     const before = failed.size, known = new Map<T, number>(), sums = new Map<BookedGroup, number>();
     const last = new Map<BookedGroup, T>(), firstPool = new Map<BookedGroup, number>();
     let pool = 0;
-    const result = walk((row, calculated, average) => {
+    const result = walk((row, calculated, average, prior) => {
       const group = entries.get(row);
       if (!group) return "No journal amount could be verified. " + correct;
       if (failed.has(group)) return failed.get(group)!;
@@ -74,7 +79,11 @@ export function allocate<T extends UsdStep, R>(coverage: Books, rows: T[],
       if (!firstPool.has(group)) firstPool.set(group, pool);
       if (average && firstPool.get(group) === pool) last.set(group, row);
       const cents = fixed.get(row) ?? calculated;
-      if (cents === undefined) { fail(group, "has a movement whose EUR value is unknown."); return failed.get(group)!; }
+      if (cents === undefined) {
+        if (prior) failed.set(group, prior);
+        else fail(group, "has a movement whose EUR value is unknown.");
+        return failed.get(group)!;
+      }
       known.set(row, cents);
       sums.set(group, used + cents);
       return cents;

@@ -232,14 +232,21 @@ it(`T7: a separate withdrawal ends the USD balance between monthly purchases in 
     const rows = [buy("2026-04-02", cost), twinDeposit(at("2026-04-10"), -rest, "USD"),
       twinConversion(at("2026-04-20"), "EUR", next * 1.6 + .06, next * 2, .06), buy("2026-04-23", next), buy("2026-05-14", next)];
     await h.call({ ...monthly("2026-04", rows), cost_basis: basis }, "trades", { 8960: ["WL-20260410T090000-WITHDRAWAL-USD"] });
-    const cash = -160 * next - 6, lots = [cost * 80, next * 80], residual = -10 * (cost + rest);
+    const cash = -160 * next - 6, lots = [cost * 80, next * 80];
     await h.check(2, cash, next * 100, next * 80, lots);
     await h.call({ ...reading(rows, mar), ...value(mar, cost + rest) }, "revaluation");
-    await h.check(3, cash, next * 100, next * 80 + residual, lots);
+    const held = await h.call(monthly("2026-05", rows));
+    expect(held.created, held.text).toEqual([]);
+    expect(held.text).toMatch(/8960.*difference/);
+    // The first purchase stays posted. The withdrawal takes the entire revised balance.
+    const relief = (rest * 80 - cost * 10) / 100;
+    h.ledger().set(8960, hand(8960, "2026-04-10", posting(1020, rest * .9, 71), ...(relief ? [posting(1120, -relief)] : []), posting(8500, -(cost + rest) / 10)));
+    await h.call(monthly("2026-04", rows), "trades", { 8960: ["WL-20260410T090000-WITHDRAWAL-USD"] });
+    await h.check(3, cash, next * 100, next * 80, lots);
     const spent = await h.call(monthly("2026-05", rows));
     expect(spent.created, spent.text).toMatchObject([{ postings: expect.arrayContaining([posting(1120, -next * .8)]) }]);
-    await h.check(4, cash, 0, residual, [...lots, next * 80]);
+    await h.check(4, cash, 0, 0, [...lots, next * 80]);
     await h.call({ ...reading(rows, may), ...value(may, 0) }, "revaluation");
-    await h.check(5, cash, 0, 0, [...lots, next * 80]);
+    await h.check(4, cash, 0, 0, [...lots, next * 80]);
   }
 }, 600_000);

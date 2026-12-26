@@ -97,7 +97,7 @@ export function replayUsd(input: {
         // A valuation approved without a journal always contributed zero to the ledger.
         const eur = !booked.ids.length && step.usd === 0 ? 0
           : !group ? `Entry ${booked.ids.join(" and ")} has no verifiable EUR amount. ${correct}`
-          : amount(step, typeof own === "number" && !(open && (step.value === "average" || step.usd === 0)) ? own : undefined, step.value === "average");
+          : amount(step, typeof own === "number" && !(open && (step.value === "average" || step.usd === 0)) ? own : undefined, step.value === "average", open?.reason.message);
         if (typeof eur === "string") hold({ ...fxReason("usd_pool_prerequisite_unbooked"), message: eur });
         else {
           if (group?.by === "tool" && typeof own === "number" && open === undefined && own !== eur) others.push({ id: group.ids[0]!, ledger: eur, now: own });

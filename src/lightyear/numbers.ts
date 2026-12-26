@@ -16,6 +16,8 @@ export const legacyNumber = (number: string) => MONTH_NUMBER.test(number) ||
   /^LY:(?:OR|CN|IN|RW|DD)-[A-Z][A-Z0-9]*$/.test(number) ||
   /^(?:LY:)?(?:OR|CN|IN|RW|DD)-(?:[A-Z0-9]{10}|\d{14,}|MCP-[A-Za-z0-9-]+|[0-9a-f]{32}(?:-\d+)?)$/.test(number);
 
+export const legacyIncome = (number: string) => /^(?:LY:)?(?:IN|DD|RW)-/.test(number) && legacyNumber(number);
+
 type Postings = ReadonlyArray<Omit<Posting, "type"> & { type?: string }>;
 /** Which accounts the digest covers. An account that the chart does not know, or without a type, is covered too. */
 export type IsCovered = (account: number) => boolean;

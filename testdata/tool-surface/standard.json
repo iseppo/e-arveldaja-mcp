@@ -2,12 +2,12 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 220733,
-    "descriptionsBytes": 31316,
-    "inputSchemasBytes": 157351,
+    "toolsListBytes": 221164,
+    "descriptionsBytes": 31513,
+    "inputSchemasBytes": 157585,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 14848
+      "bytes": 14984
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 13107,
@@ -5837,7 +5837,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost: each conversion, purchase and sale moves it on its own, trades at the ECB rate. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost. Check both the fee and exchange result of hand conversions. A combined purchase or sale can require reconciled lots before the next sale. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6288,7 +6288,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for unrelated entries or when everything it books is already in the start. Wait if it may cover unsettled rows. Identify the deposit and purchase together even if the bank payment preceded the start. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6356,7 +6356,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. Income in another currency has the EUR value of its own conversion on the statement, if there is one. Otherwise, and always for USD, it has the ECB reference rate of its day. The rates are part of the reviewed plan. For hand entries check the net after withholding. Missing gross income or tax holds later USD payments. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Create journal entries for Lightyear dividend, interest, and reward distributions, including withheld tax. DRY RUN by default. Income in another currency has the EUR value of its own conversion on the statement, if there is one. Otherwise, and always for USD, it has the ECB reference rate of its day. The rates are part of the reviewed plan. Check for an earlier accrual even when its number matches the receipt. Identify the collection and verify the net after withholding. Missing gross income or tax holds later USD payments. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6519,7 +6519,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for unrelated entries or when everything it books is already in the start. Wait if it may cover unsettled rows. Identify the deposit and purchase together even if the bank payment preceded the start. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6583,7 +6583,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Preview by default. Opening records the owner's confirmed end-of-day USD balance (cash plus ICSUSSDP) and its EUR value. No journal is created. Show not_booked_by_year, books_carrying_value and carrying_value_difference before approval. Only movements after the start can be booked. Revalue checks expected_usd_holding against the replay and posts the difference from the ECB value on fx_account (default 8500) under LY-FX:<account>:USD:<as_of>. At zero USD the target is zero EUR. With no difference the approval is saved without a journal. A changed balance requires a fresh review. Drop withdraws a valuation without a live journal. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Preview by default. Opening records the owner's confirmed end-of-day USD balance (cash plus ICSUSSDP) and its EUR value. No journal is created. Show not_booked_by_year and the carrying value comparison before approval. If unavailable, read from the first deposit or check the balance by hand. Only movements after the start can be booked. Revalue checks expected_usd_holding against the replay and posts the difference from the ECB value on fx_account (default 8500) under LY-FX:<account>:USD:<as_of>. At zero USD the target is zero EUR. With no difference the approval is saved without a journal. A changed balance requires a fresh review. Drop withdraws a valuation without a live journal. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6761,7 +6761,7 @@
             "type": "integer"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. Identify the payment and purchase together. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for unrelated entries or when everything it books is already in the start. Wait if it may cover unsettled rows. Identify the deposit and purchase together even if the bank payment preceded the start. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {

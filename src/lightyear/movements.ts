@@ -1,4 +1,5 @@
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import type { FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { distributionTitle } from "./distribution-projection.js";
 import { normalizedCurrency } from "./fx.js";
@@ -17,16 +18,17 @@ export interface Movement {
   fee?: number;
   gross?: number;
   title?: string;
+  transfer?: "Deposit" | "Withdrawal";
   usd?: number;
   eur?: number;
   /** The trade or income that takes this conversion with it. */
   part_of?: string;
 }
 /** Every movement of a reading, with the cash it moves in signed cents. */
-export function movements(reading: readonly AccountStatementRow[]): Movement[] {
+export function movements(reading: readonly AccountStatementRow[], rates?: FrozenFxOutcomes): Movement[] {
   const rows = reading.map((row, row_index) => ({ ...row, row_index }));
   const extraction = extractTrades(rows);
-  const { distributions: income } = extractDistributions(rows, tradeReservedConversionRefs(rows, extraction));
+  const { distributions: income } = extractDistributions(rows, tradeReservedConversionRefs(rows, extraction), { fxOutcomes: rates });
   const cents = (amount: number | null) => amount === null ? undefined : Math.round(amount * 100);
   const isUsd = (currency: string) => normalizedCurrency(currency) === "USD";
   const known = [
@@ -39,8 +41,8 @@ export function movements(reading: readonly AccountStatementRow[]): Movement[] {
   const seen = new Set(known.map(row => row.reference));
   const parts = new Map([...extraction.trades.map(trade => [trade.conversion_ref, trade.reference] as const), ...income.map(row => [row.fx_provenance?.source === "statement_conversion" ? row.fx_provenance.conversion_reference : undefined, row.reference] as const)]);
   return [...known, ...rows.filter(row => !seen.has(row.reference)).map((row): Movement => {
-    const transfer = row.type === "Deposit" || row.type === "Withdrawal";
+    const transfer = row.type === "Deposit" || row.type === "Withdrawal" ? row.type : undefined;
     return { ...(parts.has(row.reference) ? { part_of: parts.get(row.reference)! } : {}), reference: row.reference, date: parseLightyearDate(row.date),
-      kind: transfer && !isUsd(row.ccy) ? "none" : "other", ...(transfer ? { title: row.type, ...(isUsd(row.ccy) ? { usd: cents(row.net_amount) } : row.ccy === "EUR" ? { eur: cents(row.net_amount) } : {}) } : {}) };
+      kind: transfer && !isUsd(row.ccy) ? "none" : "other", ...(transfer ? { title: transfer, transfer, ...(isUsd(row.ccy) ? { usd: cents(row.net_amount) } : row.ccy === "EUR" ? { eur: cents(row.net_amount) } : {}) } : {}) };
   })];
 }

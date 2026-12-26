@@ -98,9 +98,15 @@ it("a rare 1 a withdrawal outside the monthly journal still ends the old USD bal
   postings(saved, { 1550: 88, 1120: -98.06, 8500: 10, 8335: .06 });
   const valued = await call(saved, rows, march, { mode: "revalue", as_of: march, expected_usd_holding: 200 }, "revaluation");
   postings(valued, { 8500: 20, 1120: -20 });
-  const spent = await call(valued, rows, may, monthly(may));
+  const held = await call(valued, rows, may, monthly(may));
+  expect(held.env.created).toEqual([]);
+  expect(held.text).toMatch(/8960.*difference/);
+  const corrected = hand({ 1120: -70, 1020: 90, 8500: -20 }, "2026-04-10");
+  corrected.postings!.find(p => p.accounts_id === 1020)!.accounts_dimensions_id = 71;
+  held.env.ledger.set(8960, corrected);
+  const spent = await call(held, rows, may, monthly(may), "trades", key => key.startsWith("WL-"));
   postings(spent, { 1550: 8, 1120: -8 });
-  expect(spent.text).toContain("-20.00 EUR");
+  expect(spent.text).not.toContain("-20.00 EUR left");
 });
 
 it.each([true, false])("a minor 5 a trade on another broker account leaves this month's frequency open (bare list %s)", async bareList => {

@@ -44,9 +44,10 @@ export const activitySchema = fullActivitySchema.partial({ account_id: true, boo
 }).strict();
 export type ActivityInput = z.infer<typeof fullActivitySchema>;
 const money = z.object({ amount: z.number().finite(), currency: z.enum(["EUR", "USD"]) });
+const receipt = money.extend({ currency: z.enum(["EUR", "USD", "GBP"]) });
 const itemSchema = z.object({
   type: z.string(), state: z.string(), time: z.string(), bookedTime: z.string(),
-  amount: money.optional(), instrumentId: z.string().optional(), details: z.unknown(),
+  amount: receipt.optional(), instrumentId: z.string().optional(), details: z.unknown(),
 });
 const instrument = z.object({ symbol: z.string().regex(/^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/),
   name: z.string().nullish(), isin: z.string().regex(/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/), currency: z.string(), type: z.string() });
@@ -69,7 +70,7 @@ const unfilledOrder = z.object({
 /** Anything else that was cancelled before it moved cash (e.g. a stock transfer). */
 const cancelledOther = z.object({ fee: zeroMoney.optional(), taxAmount: z.never().optional() });
 const conversion = z.object({ taxAmount: z.never().optional(), fromAmount: money, toAmount: money, rate: z.number().positive(), fee: money, waivedFee: money.optional() });
-const income = z.object({ grossAmount: money, netAmount: money, taxAmount: money.optional(), fee: money.optional(),
+const income = z.object({ grossAmount: receipt, netAmount: receipt, taxAmount: receipt.optional(), fee: receipt.optional(),
   originalCurrency: z.string(), payoutCurrency: z.string(), isSavingsInstrument: z.boolean().optional(), conversion: z.never().optional() });
 /** Orders executed together: the outer amount already covers them, so they are read one by one and must add up to it. */
 const grouped = z.object({ taxAmount: z.never().optional(), orders: z.array(z.object({ instrumentId: z.string(), state: z.string(), details: z.unknown() })).min(1) });
@@ -104,7 +105,7 @@ function utc(s: string) {
     isStrictDate(s.slice(0,10)) && new Date(s).toISOString().slice(0,19) === s.slice(0,19));
   return s.slice(0,10);
 }
-function cents(m: z.infer<typeof money>, currency: string) {
+function cents(m: z.infer<typeof receipt>, currency: string) {
   const c = moneyToSafeCents(m.amount);
   requireEvidence(currency === m.currency && c !== null && c / 100 === m.amount && Math.abs(c) < 1e14);
   return c;
@@ -210,6 +211,7 @@ function readActivity(input: unknown, whole = false) {
       if (effective < from) before++;
       requireEvidence(i.amount);
       const ccy = i.amount.currency, amount = cents(i.amount,ccy);
+      requireEvidence(ccy !== "GBP" || i.type === "INTEREST" || i.type === "DIVIDEND");
       const security = i.instrumentId ? instrument.parse(page.instruments[i.instrumentId]) : undefined;
       if (i.instrumentId && security) {
         const signature = JSON.stringify(security);

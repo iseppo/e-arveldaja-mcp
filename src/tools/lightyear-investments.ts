@@ -158,7 +158,7 @@ async function frequencyJournals(api: ApiContext, account: string, broker: numbe
     if (monthly) {
       const journal = row.postings?.length ? row : await api.journals.get(row.id);
       const assets = (journal.postings ?? []).filter(p => !p.is_deleted && covered(p.accounts_id));
-      if (!assets.length && !number.startsWith("LY:")) continue;
+      if (!number.startsWith("LY:") && (!assets.length || number.startsWith("CN-") && !assets.some(p => p.accounts_id === broker))) continue;
       if (assets.length && !assets.some(p => isPosting(p, broker, target)) &&
         (assets.some(p => p.accounts_id === broker) || isUnchanged(journal, covered))) continue;
     }

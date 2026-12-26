@@ -14,7 +14,7 @@ import { fxReason, type FxReviewReason } from "./fx.js";
 import { brokerReferences, coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, showsTheSame, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
 import { incomeOf } from "./distribution-planner.js";
 import { movements } from "./movements.js";
-import { coveredAccounts, type IsCovered } from "./numbers.js";
+import { coveredAccounts, legacyIncome, type IsCovered } from "./numbers.js";
 import { endOfDaySeconds, statementDayOf } from "./pool-order.js";
 import { checkSweeps, statementOrder } from "./pool-statement.js";
 import { replayUsd, type Replay, type UsdStep } from "./replay.js";
@@ -60,6 +60,26 @@ export interface Run {
 export interface RunFailure { code: string; message: string }
 
 const incomeAccounts = (chart: Account[]) => new Set(chart.filter(a => a.account_type_est === "Tulud" && a.id !== 8500).map(a => a.id));
+
+// USD has its own replay. A first opening needs historical rates only for possible legacy receipts.
+async function incomeRates(rows: AccountStatementRow[], frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps, legacy?: Set<string>) {
+  const days = new Map<string, string[]>(), rates: FrozenFxOutcomes = {};
+  for (const row of rows) {
+    if (row.ccy === "EUR" || !["Dividend", "Distribution", "Reward", "Interest"].includes(row.type)) continue;
+    const date = parseLightyearDate(row.date);
+    if (legacy ? !legacy.has(date) : row.ccy === "USD") continue;
+    if (!days.has(row.ccy)) days.set(row.ccy, []);
+    days.get(row.ccy)!.push(date);
+  }
+  for (const [currency, dates] of days) {
+    if (!frozen) Object.assign(rates, await resolveFrozenFxRange(currency, dates, ecb));
+    else for (const date of dates) {
+      const key = fxOutcomeKey(currency, date);
+      if (frozen[key]) rates[key] = frozen[key];
+    }
+  }
+  return rates;
+}
 
 // A name or an amount can prompt a question. Only coverage can assign the entry.
 type ReadEvidence = Omit<Parameters<typeof coverageOf>[0], keyof Parameters<Hints>[1]> & { rates: FrozenFxOutcomes };
@@ -185,12 +205,14 @@ export async function openRun(input: {
   if (reading && reading.from > neededFrom(before) && reading.through > before) return { code: "lightyear_reading_start", message: startsTooLate(reading.from, before, input.isFile === true) + (before === since ? " If the movements cannot be recovered, confirm a new start." : "") };
 
   const { list, covered, added } = reading ? withReading(saved, reading, since, before) : { list: saved, covered: before, added: [] };
-  const listed = rowsOfList(list, reading, covered), knownRows = movements(listed);
+  const listed = rowsOfList(list, reading, covered);
+  const foreign = await incomeRates(listed, input.frozen, input.ecb);
+  const knownRows = movements(listed, foreign);
   // A row without a day or a name cannot be kept: it is only in this reading.
   const odd = (reading?.rows ?? []).filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date)));
   const valuations = factsOf("valuation", scope).filter(fact => fact.day > since);
   const days = knownRows.flatMap(m => m.date > since && m.usd !== undefined && (m.kind === "trade" || m.kind === "income") ? [m.date] : []);
-  const rates = await ratesOf(scope, [...days, ...valuations.map(f => f.day)], input.frozen, input.ecb);
+  const rates = { ...foreign, ...await ratesOf(scope, [...days, ...valuations.map(f => f.day)], input.frozen, input.ecb) };
   const dimensions = await api.readonly.getAccountDimensions();
   const source = { scope, start, covered, list, income: incomeAccounts(chart), lots: factsOf("lots", scope)[0], known: knownRows, isCovered, valuations, given: input.given, rates,
     banks: new Set((await resolveBankDimensionsSafe({ readonly: { getBankAccounts: () => api.readonly.getBankAccounts(), getAccountDimensions: async () => dimensions } })).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)) };
@@ -298,8 +320,10 @@ export async function openingCoverage(api: ApiContext, scope: AccountScope, rows
   // Rebuilding from the latest rows would lose the versions that the owner answered about.
   const list = previous ? read : withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
   const chart = await api.readonly.getAccounts();
-  const source = { scope, start, covered, list, given, income: incomeAccounts(chart), known: movements(rows), valuations: factsOf("valuation", scope),
-    isCovered: coveredAccounts(chart), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)), rates: {}, ...(!previous ? { earlier: rows } : {}) };
+  const legacy = new Set(journals.filter(j => !j.is_deleted && legacyIncome(String(j.document_number ?? "").trim())).map(j => j.effective_date.slice(0, 10)));
+  const rates = !previous && legacy.size ? await incomeRates(rows, frozen, ecb, legacy) : {};
+  const source = { scope, start, covered, list, given, income: incomeAccounts(chart), known: movements(rows, rates), valuations: factsOf("valuation", scope),
+    isCovered: coveredAccounts(chart), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)), rates, ...(!previous ? { earlier: rows } : {}) };
   const hints = handHints(source, rows, chart, reading, frozen, ecb);
   const evidence = await brokerJournals(api, journals, scope, start, hints);
   return { start, evidence, rates: source.rates, coverage: coverageOf({ ...source, ...evidence }) };

@@ -165,7 +165,7 @@ function groupsOf(rows: readonly AccountStatementRow[]): NotBookedGroup[] {
 
 export function registerLightyearFxRevaluation(server: McpServer, { api, runtimeSafetyContext, deps, bundleRequirement }: LightyearToolContext): void {
   registerTool(server, "book_lightyear_fx_revaluation",
-    "Preview by default. Opening records the owner's confirmed end-of-day USD balance (cash plus ICSUSSDP) and its EUR value. No journal is created. Show not_booked_by_year, books_carrying_value and carrying_value_difference before approval. Only movements after the start can be booked. Revalue checks expected_usd_holding against the replay and posts the difference from the ECB value on fx_account (default 8500) under LY-FX:<account>:USD:<as_of>. At zero USD the target is zero EUR. With no difference the approval is saved without a journal. A changed balance requires a fresh review. Drop withdraws a valuation without a live journal." + bundleRequirement,
+    "Preview by default. Opening records the owner's confirmed end-of-day USD balance (cash plus ICSUSSDP) and its EUR value. No journal is created. Show not_booked_by_year and the carrying value comparison before approval. If unavailable, read from the first deposit or check the balance by hand. Only movements after the start can be booked. Revalue checks expected_usd_holding against the replay and posts the difference from the ECB value on fx_account (default 8500) under LY-FX:<account>:USD:<as_of>. At zero USD the target is zero EUR. With no difference the approval is saved without a journal. A changed balance requires a fresh review. Drop withdraws a valuation without a live journal." + bundleRequirement,
     {
       mode: z.enum(["opening", "revalue", "drop"]).optional().describe("opening confirms the start. Repeat it on the same day if older broker postings changed. revalue (default) values the USD, including a zero balance with EUR left. drop withdraws a valuation without a live journal. Use no file for drop."),
       file_path: z.string().optional().describe("AccountStatement path/base64 input. For opening best from the account's first day. Provide exactly one of file_path, file_ref or mcp_activity."),
@@ -259,7 +259,8 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           return known.list.get(reference)?.changed !== "gone" || (state.state === "booked" && state.by === "owner");
         });
         const first = upTo.map(row => parseLightyearDate(row.date)).sort()[0];
-        const whole = (!previous || first && first <= (previous.first_movement ?? previous.seen_from)) && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
+        const partial = previous && (!first || first > (previous.first_movement ?? previous.seen_from));
+        const whole = !partial && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
         const later = previous && known.covered >= as_of && ![...coverage.movements.values()].some(row => row.date <= sinceDay)
           ? upTo.filter(row => coverage.movements.has(row.reference)) : undefined;
         // A disputed amount might already be in the opening. Only the owner can settle the new quantity.
@@ -308,7 +309,10 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           before, versions: before.map(coverage.version),
         };
         const page = not_booked_page ?? (list.length <= 20 ? 1 : undefined);
-        const carrying = openingCarryingValue(!!evidence.unread.length, upTo, as_of, scope, journals, eur), warnings = residualNotes(start);
+        const carrying: OpeningCarryingValue = partial ? { carrying_value_unavailable: { reason: "eur_replay_unproven",
+          message: "Earlier cash movements are missing. Read from the first deposit to compare the carrying value." } }
+          : openingCarryingValue(!!evidence.unread.length, upTo, as_of, scope, journals, eur);
+        const warnings = residualNotes(start);
         if ("carrying_value_difference" in carrying && carrying.carrying_value_difference === 0) start.balanced = true;
         const shown: Shown = {
           status: "would_store_opening", usd_amount: held / 100, target_eur: eur / 100, ...(whole?.ok ? { replay: whole.value } : {}), ...ecbOf(fxOutcomes),

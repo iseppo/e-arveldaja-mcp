@@ -10,7 +10,7 @@ import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, led
 import { canonicalPoolPostings, isPosting, journalBrokerNetCents } from "./journal-evidence.js";
 import { brokerReferences, factsShown, inOverlap, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
-import { claimOf, isUnchanged, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
+import { claimOf, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
 import { earlierPool, earlierTrades } from "./earlier-records.js";
 import { matchJournalsByRef } from "./journal-matching.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
@@ -59,13 +59,13 @@ export interface EntryQuestion {
 export interface BookedGroup { ids: number[]; keys: string[]; by: "tool" | "owner"; broker_cents: number; journals: Journal[]; monthly?: true; incomplete?: string; changed?: number[] }
 
 type JournalState = "assigned" | "excluded" | "confirmed" | "unresolved";
-interface InvestmentAccounts { investment_account: number; investment_dimension_id?: number; feeAccount?: number; fxAccount?: number }
+interface InvestmentAccounts { investment_account: number; investment_dimension_id?: number; feeAccount?: number; fxAccount?: number; gainAccount?: number; lossAccount?: number }
 export interface Coverage {
   journalStates: ReadonlyMap<number, JournalState>;
   ledger: readonly Journal[];
   settledBy: ReadonlyMap<number, "start" | "lots">;
   sharedBankEntry(journal: Journal): boolean;
-  explainsDebit(group: BookedGroup, trade: InvestmentTrade, debit: number, accounts: InvestmentAccounts): boolean;
+  explainsCost(group: BookedGroup, trade: InvestmentTrade, amount: number, accounts: InvestmentAccounts): boolean;
   monthlyOf(key: string): Journal | undefined;
   unsettled(isin: string, account: number, dimension: number | undefined, asOf: string): Entry[];
   journals: readonly Journal[];
@@ -208,7 +208,7 @@ const QUESTIONS_SHOWN = 20;
 export function isReplacement(before: ListedMovement, after: ListedMovement): boolean {
   if ((after.sinceReading ?? 0) < (before.sinceReading ?? 0)) return false;
   const old = latestRows(before), next = latestRows(after), a = old[0]!, b = next[0]!;
-  if (a.type !== b.type || a.ticker !== b.ticker || a.ccy !== b.ccy) return false;
+  if (a.type !== b.type || a.type !== "Conversion" && (a.ticker !== b.ticker || a.ccy !== b.ccy)) return false;
   const first = lightyearTimestampSeconds(a.date), second = lightyearTimestampSeconds(b.date);
   return first !== null && second !== null && (first === second ||
     (Math.abs(first - second) <= LIGHTYEAR_REPLACEMENT_DAYS * 86_400 && factsShown(old) === factsShown(next)));
@@ -284,21 +284,28 @@ export function coverageOf(input: {
     const used = new Set([...earlier.values()].flat()), byDay = new Map<string, Movement[]>(), matches = new Map<string, number[]>();
     for (const row of input.known) push(byDay, row.date, row);
     for (const j of input.journals) {
-      if (used.has(j.id!) || !legacyNumber(numberOf(j)) || !/^(?:LY:)?OR-/.test(numberOf(j)) || !onBroker(j, scope)) continue;
+      if (used.has(j.id!) || !legacyNumber(numberOf(j)) || !onBroker(j, scope)) continue;
+      const income = legacyIncome(numberOf(j));
       const title = /^Lightyear (Buy|Sell): (\S+) (\S+)/.exec(j.title ?? "");
-      if (!title) continue;
+      if (!income && (!title || !/^(?:LY:)?OR-/.test(numberOf(j)))) continue;
       let paid: number;
       try { paid = journalBrokerNetCents(j, broker); } catch { continue; }
       const day = byDay.get(j.effective_date.slice(0, 10)) ?? [];
-      const orders = day.filter(m => m.trade && m.trade.type === title[1] && m.trade.quantity === Number(title[2]) && m.trade.ticker === title[3] &&
+      const candidates = day.filter(m => income ? m.kind === "income" && paid > 0 && m.eur === paid :
+        title && m.trade && m.trade.type === title[1] && m.trade.quantity === Number(title[2]) && m.trade.ticker === title[3] &&
         (m.eur === paid || m.usd && day.some(c => c.kind === "conversion" && c.usd === -m.usd! && c.eur === paid)));
-      if (orders.length === 1) push(matches, orders[0]!.reference, j.id!);
+      if (candidates.length === 1) push(matches, candidates[0]!.reference, j.id!);
     }
     for (const [key, ids] of matches) if (ids.length === 1 && !earlier.has(key)) earlier.set(key, ids);
   }
   const brokerKeys = new Map<string, string[]>();
   for (const [key, entry] of input.list) if (!entry.pending) for (const ref of new Set(brokerReferences(entry))) push(brokerKeys, ref, key);
-  const conflicting = new Set([...brokerKeys.values()].filter(keys => keys.length > 1).flat());
+  const conflicting = new Set([...brokerKeys.values()].filter(keys => {
+    if (keys.length === 1) return false;
+    const versions = keys.map(key => input.list.get(key)!), current = versions.filter(v => v.changed !== "gone");
+    return current.length !== 1 || versions.some(v => v !== current[0] &&
+      (!isReplacement(v, current[0]!) || factsShown(latestRows(v)) !== factsShown(latestRows(current[0]!))));
+  }).flat());
   const savedOf = new Map(input.saved.map(answer => [answer.journal_id, answer])), given = new Map((input.given ?? []).map(answer => [answer.journal_id, answer]));
   const displaced = new Set<string>(), replacements = new Map<string, string[]>();
   const originalNumbers = new Set(input.brokerless?.values());
@@ -311,14 +318,29 @@ export function coverageOf(input: {
     ? [...input.banks].some(bank => bank.startsWith(p.accounts_id + "/")) : input.banks.has(`${p.accounts_id}/${p.accounts_dimensions_id}`);
   const isIncome = (account: number) => [8320, 8330, 8400, 8600].includes(account) || input.income?.has(account);
   const incomeMatches = (row: Movement, journal: Journal) => row.kind === "income" && accruals.has(journal.id!) && isNear({ date: journal.effective_date.slice(0, 10) }, row);
-  function confirmation(journal: Journal, date: string, saved?: AnswerFact) {
+  const matchesPrice = (trade: InvestmentTrade, debit: number, paid?: number) => {
+    const pool = trade.pool, rate = pool && replayFrozenFx(input.rates ?? {}, "USD", trade.date);
+    const price = pool ? rate && rate.ok && usdCentsToEurCents(pool.pool_usd_cents, rate.rate.rate) : Math.round(trade.eur_amount * 100);
+    return debit > 0 && [price, paid].some(total => !!total && total > 0 && (possibleAmount(debit, total) ||
+      possibleAmount(debit, total - (pool ? buyFeeCents(pool, total) : Math.round((tradeFeeInEur(trade) ?? 0) * 100)))));
+  };
+  const securityNames = new Map<string, string[]>();
+  for (const { trade } of input.known) if (trade) {
+    push(securityNames, trade.ticker.toUpperCase(), trade.isin);
+    securityNames.set(trade.isin.toUpperCase(), [trade.isin]);
+  }
+  const namedSecurities = (journal: Journal) => journalWords(journal).flatMap(word => securityNames.get(word) ?? []);
+  function confirmation(journal: Journal, date: string, oldNumber: boolean, saved?: AnswerFact) {
     const id = journal.id!, postings = journal.postings!.filter(p => !p.is_deleted), cash = onBroker(journal, scope);
     const prior = date <= since && (input.possible?.has(id) || id <= start.last_journal_id);
     const lots = input.reconciliation;
     const holding = date > since && (!cash && lots && date <= lots.as_of && postings.some(p => isPosting(p, lots.account, lots.dimension)) ||
       historical.has(id) && historical.get(id) === entryDigest(journal));
     const income = postings.some(p => p.type === "C" && isIncome(p.accounts_id));
-    const other = postings.some(p => p.type === "D" && !isPosting(p, scope.broker_account, scope.broker_dimension_id) && input.isCovered(p.accounts_id));
+    // Older charts can omit the type of fee, withholding and exchange accounts.
+    const disposal = postings.some(p => p.type === "C" && [1550, 1551].includes(p.accounts_id));
+    const other = postings.some(p => p.type === "D" && !isPosting(p, scope.broker_account, scope.broker_dimension_id) &&
+      input.isCovered(p.accounts_id) && ![8335, 8500, 8610].includes(p.accounts_id) && !(disposal && [1550, 1551].includes(p.accounts_id)));
     if (income && other) accruals.add(id);
     if (!journal.registered) return false;
     if (prior && cash && accruals.has(id)) settledBy.set(id, "start");
@@ -327,14 +349,24 @@ export function coverageOf(input: {
     if (holding) return !cash || ![...moves.values()].some(row => isNear(row, { date }));
     if (!prior) return false;
     if (saved) return saved.books.length > 0 && !changed(saved, entryDigest(journal)) && saved.books.every(key => !moves.has(key));
+    // Bank payment can precede both the deposit and the purchase.
+    if (start.balanced && !cash && !income && postings.some(p => p.type === "C" && isBank(p))) {
+      const debits = postings.filter(p => p.type === "D" && [1550, 1551].includes(p.accounts_id));
+      if (debits.length) try {
+        const named = namedSecurities(journal), amounts = canonicalPoolPostings(debits, journal);
+        const buys = input.known.filter(({ trade }) => trade?.type === "Buy" && isNear(trade, { date }) &&
+          (!named.length || named.includes(trade.isin)) && (named.length && trade.date > since || amounts.some(p => matchesPrice(trade, p.amount_cents))));
+        return !buys.length || buys.some(row => row.date <= since);
+      } catch { return false; }
+    }
+    if (oldNumber) return true;
     if (cash && start.balanced) return true;
     if (![...moves.values()].some(row => isNear(row, { date }))) return true;
     if (cash) try {
       const amount = journalBrokerNetCents(journal, broker);
       return input.known.some(row => row.date <= since && row.eur === amount && isNear(row, { date }));
     } catch { return false; }
-    return !income && start.balanced && postings.some(p => p.type === "D" && [1550, 1551].includes(p.accounts_id)) &&
-      postings.some(p => p.type === "C" && isBank(p));
+    return false;
   }
   // Each selected journal either has a known purpose or goes through the owner decision below.
   const classify = (journal: Journal): JournalState | Entry => {
@@ -347,14 +379,15 @@ export function coverageOf(input: {
     }
     const namesLater = names.some(key => key && (moves.has(key) || (key.startsWith(VALUATION) && key.slice(3) > since)));
     const saved = savedOf.get(id);
-    if (!saved && !original && claim?.kind === "movement" && !onBroker(journal, scope) &&
-      journal.postings?.some(p => !p.is_deleted && input.isCovered(p.accounts_id)) && isUnchanged(journal, input.isCovered)) {
+    const unchanged = claim && (original ? original === numberOf(journal) : !originalNumbers.has(numberOf(journal))) && isUnchanged(journal, input.isCovered);
+    if (unchanged && !saved && !original && claim.kind === "movement" && !onBroker(journal, scope) &&
+      journal.postings?.some(p => !p.is_deleted && input.isCovered(p.accounts_id))) {
       elsewhere.add(id);
       return "assigned";
     }
-    if (!namesLater && date <= since && journal.registered && id <= start.last_journal_id && (claim || legacyNumber(numberOf(journal)))) return "confirmed";
-    if (!claim && confirmation(journal, date, saved) && (!saved || date <= since) && !namesLater && !given.has(id)) return "confirmed";
-    const unchanged = claim && (original ? original === numberOf(journal) : !originalNumbers.has(numberOf(journal))) && isUnchanged(journal, input.isCovered);
+    const oldNumber = date <= since && id <= start.last_journal_id && (!!claim || legacyNumber(numberOf(journal)));
+    if (unchanged && oldNumber && journal.registered && !namesLater) return "confirmed";
+    if (!unchanged && confirmation(journal, date, oldNumber, saved) && (!claim && !saved || date <= since) && !namesLater && !given.has(id)) return "confirmed";
     if (unchanged && !saved && foreign) return "assigned";
     const named = new Set([...names, ...saved?.books ?? [], ...saved?.former ?? []].filter((key): key is string => !!key && (moves.has(key) || key.startsWith(VALUATION))));
     for (const key of named) if (input.list.get(key)?.changed === "gone" && !replacements.has(key)) {
@@ -396,18 +429,13 @@ export function coverageOf(input: {
   for (const [key, row] of all) if (row.kind === "none" && row.eur !== undefined) moves.set(key, row);
 
   // 3. What the owner has said about the other entries.
-  const securityNames = new Map<string, string[]>();
-  for (const { trade } of input.known) if (trade) {
-    push(securityNames, trade.ticker.toUpperCase(), trade.isin);
-    securityNames.set(trade.isin.toUpperCase(), [trade.isin]);
-  }
   const concerns = (journal: Journal, isin: string) => {
-    const named = journalWords(journal).flatMap(word => securityNames.get(word) ?? []);
+    const named = namedSecurities(journal);
     return !named.length || named.includes(isin);
   };
   const candidates = (entry: Entry) => {
-    const rows = [...moves.values()].filter(row => entry.named.includes(row.reference) || (!entry.correction && (!settledBy.has(entry.id) || row.kind === "income" || row.kind === "none") &&
-      (row.kind === "valuation" ? row.date === entry.date && isResult(entry) : isNear(row, entry) || (!entry.ours && incomeMatches(row, entry.journal)))));
+    const rows = [...moves.values()].filter(row => entry.named.includes(row.reference) || (!entry.correction && (!settledBy.has(entry.id) || row.kind === "income" || row.kind === "none" || row.transfer === "Withdrawal") &&
+      (row.kind === "valuation" ? row.date === entry.date && isResult(entry) : isNear(row, entry) || incomeMatches(row, entry.journal))));
     if (!entry.named.length && rows.every(row => row.kind === "none")) return [];
     return rows.sort((a, b) => a.date.localeCompare(b.date) || a.reference.localeCompare(b.reference));
   };
@@ -525,7 +553,7 @@ export function coverageOf(input: {
   // Dated up to the start, but not among what the owner confirmed.
   for (const row of input.known) {
     const { reference: key, date: day } = row;
-    if (day > since || row.kind === "none" || row.part_of) continue;
+    if (day > since || row.kind === "none" && !row.transfer || row.part_of) continue;
     if (day < start.seen_from && !input.list.get(key)?.rows.some(row => inOverlap(row, start.seen_from, since))) continue;
     const index = start.before.indexOf(key);
     if (index >= 0 && (!start.versions || start.versions[index] === version(row))) continue;
@@ -557,8 +585,8 @@ export function coverageOf(input: {
       ask: `Entry ${entry.id} on the Lightyear account ${entry.ours ? "has a number of these tools, but it was changed or copied, or Lightyear does not show its movement" : "was made by hand"}. Show the owner the entry (get_journal) and these rows, and ask which of them it books. ` +
         (missing.size ? `Entry ${names([...missing])} is missing or changed. Restore it or confirm a new start. ` : "") +
         (rows.some(row => list.get(row.reference)?.changed) ? "If the reading was wrong, restore the correct statement and preview again. For a changed row you name, the latest reading supplies the amounts and quantity. Naming a row no longer shown confirms it exists with its last known amounts and quantity. " : "") +
-        (rows.some(row => displaced.has(row.reference)) ? "For one replacement of a vanished movement, correct the original entry and name only the replacement. If unsure, reconcile and confirm a later start. " : "") +
-        `Then repeat this preview with own_entries: [{ journal_id: ${entry.id}, question_id, books: [references] }], or books: [] when it books none of them. The answer is saved when the plan is executed. It is asked again if the entry or the rows change.`,
+        (rows.some(row => displaced.has(row.reference) && !conflicting.has(row.reference)) ? "For one replacement of a vanished movement, correct the original entry and name only the replacement. If unsure, reconcile and confirm a later start. " : "") +
+        `Then repeat this preview with own_entries: [{ journal_id: ${entry.id}, question_id, books: [references] }], or books: [] when it books none of them${entry.date <= since ? " or only movements already in the start" : ""}. The answer is saved when the plan is executed. It is asked again if the entry or the rows change.`,
     };
   }).sort((a, b) => (input.earlier && Number(byId.get(a.journal_id)?.registered) - Number(byId.get(b.journal_id)?.registered)) || a.date.localeCompare(b.date) || a.journal_id - b.journal_id);
   const [first, ...rest] = questions.slice(0, QUESTIONS_SHOWN), left = questions.length - QUESTIONS_SHOWN;
@@ -582,9 +610,11 @@ export function coverageOf(input: {
     const missing = new Set([...keys].flatMap(key => lost.get(key) ?? []));
     if (ids.size > 1) for (const id of ids) if (inForce.get(id)?.former?.some(key => keys.has(key))) missing.add(id);
     const monthly = journals.some(j => ourKeys.has(j.id!) && numberOf(j).startsWith("LY:MONTH:"));
+    const deposit = keys.size === 1 && moves.get(key)?.transfer === "Deposit" && moves.get(key)?.usd;
+    if (deposit && (broker_cents <= 0 || !journals.some(j => j.postings?.some(p => !p.is_deleted && p.type === "C" && isBank(p))))) incomplete = true;
     groups.push({ ids: [...ids], keys: [...keys], by: [...keys].every(k => claims.has(k)) ? "tool" : "owner", broker_cents, journals, ...(missing.size ? { changed: [...missing] } : {}),
       ...(monthly ? { monthly: true as const } : {}),
-      ...(incomplete ? { incomplete: `Entry ${names([...ids])} cannot be allocated in full. Restore or correct the disputed movements and entry, or confirm a new start and lots after them.` } : {}) });
+      ...(incomplete ? { incomplete: `Entry ${names([...ids])} cannot be allocated in full. ${deposit ? "Check the USD deposit debits the broker and credits the bank. " : ""}Restore or correct the disputed movements and entry, or confirm a new start and lots after them.` } : {}) });
   }
   for (const { ids, journals } of groups) if (journals.some(journal => !journal.registered)) notes.push(`Entry ${ids.join(" and ")} includes an unconfirmed draft. Check and register it in e-arveldaja.`);
   for (const [key, row] of moves) if (row.kind === "valuation" && states.get(key)?.state === "open") notes.push(`The valuation for ${row.date} has lost its entry. Restore it, revalue that day or withdraw it with mode "drop".`);
@@ -594,25 +624,25 @@ export function coverageOf(input: {
   const sharedBankEntry = (journal: Journal) => !!onBroker(journal, scope) && !!journal.postings?.some(p =>
     !p.is_deleted && !isPosting(p, scope.broker_account, scope.broker_dimension_id) &&
     (p.accounts_id === scope.broker_account || isBank(p)));
-  const explainsDebit: Coverage["explainsDebit"] = (group, trade, debit, { investment_account: account, investment_dimension_id: dimension, feeAccount = 8335, fxAccount = 8500 }) => {
+  const explainsCost: Coverage["explainsCost"] = (group, trade, debit, { investment_account: account, investment_dimension_id: dimension, feeAccount = 8335, fxAccount = 8500, gainAccount = 8330, lossAccount = 8335 }) => {
     const funding = group.keys.map(k => moves.get(k));
-    const deposit = funding.some(m => m?.title === "Deposit"), income = funding.some(m => m?.kind === "income");
+    const deposit = funding.some(m => m?.transfer === "Deposit"), income = funding.some(m => m?.kind === "income");
     for (const p of group.journals[0]!.postings ?? []) {
       if (p.is_deleted || isPosting(p, account, dimension) || isPosting(p, scope.broker_account, scope.broker_dimension_id)) continue;
       if (p.accounts_id === account || p.accounts_id === scope.broker_account) return false;
-      if (deposit && p.type === "C" && isBank(p)) continue;
-      if (p.accounts_id !== feeAccount && p.accounts_id !== fxAccount && !(income && (isIncome(p.accounts_id) || p.accounts_id === 8610))) return false;
+      if (p.accounts_id === feeAccount || p.accounts_id === fxAccount) continue;
+      if (trade.type === "Sell") {
+        if (p.accounts_id !== (p.type === "C" ? gainAccount : lossAccount)) return false;
+      } else if (!(deposit && p.type === "C" && isBank(p)) && !(income && (isIncome(p.accounts_id) || p.accounts_id === 8610))) return false;
     }
-    const pool = trade.pool, rate = pool && replayFrozenFx(input.rates ?? {}, "USD", trade.date);
-    const price = pool ? rate && rate.ok && usdCentsToEurCents(pool.pool_usd_cents, rate.rate.rate) : Math.round(trade.eur_amount * 100);
-    return debit > 0 && [price, -group.broker_cents].some(total => !!total && total > 0 && (possibleAmount(debit, total) ||
-      possibleAmount(debit, total - (pool ? buyFeeCents(pool, total) : Math.round((tradeFeeInEur(trade) ?? 0) * 100)))));
+    if (trade.type === "Sell") return debit < 0 && group.keys.length === 1;
+    return matchesPrice(trade, debit, -group.broker_cents);
   };
   const monthlyOf = (key: string) => {
     const journal = byId.get(claims.get(key)?.[0]!);
     return journal && numberOf(journal).startsWith("LY:MONTH:") ? journal : undefined;
   };
-  return { journalStates, ledger, settledBy, sharedBankEntry, explainsDebit, monthlyOf, unsettled, of: key => states.get(key) ?? { state: "open" }, version: reference => version({ reference }), checkpoints: approved, superseded, groups, movements: moves, answers, journals, notes, ...(issues.length ? { issue: issues.join(" ") } : {}),
+  return { journalStates, ledger, settledBy, sharedBankEntry, explainsCost, monthlyOf, unsettled, of: key => states.get(key) ?? { state: "open" }, version: reference => version({ reference }), checkpoints: approved, superseded, groups, movements: moves, answers, journals, notes, ...(issues.length ? { issue: issues.join(" ") } : {}),
     questions: first === undefined ? [] : [left > 0 ? { ...first, ask: `${first.ask} After these ${QUESTIONS_SHOWN} entries ${left} more wait for an answer. Give all answers so far each time.` } : first, ...rest] };
 }
 
@@ -632,7 +662,7 @@ export function investmentAmounts(coverage: Pick<Coverage, "of" | "groups"> & Pa
   orders: ReadonlyArray<{ trade: InvestmentTrade }>, accounts: InvestmentAccounts, asOf: string, failed?: ReadonlyMap<BookedGroup, string>) {
   const { investment_account: account, investment_dimension_id: dimension } = accounts;
   const groups = new Map(coverage.groups.flatMap(g => g.keys.map(k => [k, g] as const)));
-  const trades = new Map<string, InvestmentTrade[]>(), monthly = new Map<Journal, { group: BookedGroup; difference: number }>();
+  const trades = new Map<string, InvestmentTrade[]>(), monthly = new Map<Journal, { group: BookedGroup; difference: number; pending: Set<InvestmentTrade> }>();
   for (const { trade } of orders) trades.set(trade.reference, [...trades.get(trade.reference) ?? [], trade]);
   const next = new Map<string, string>(), disposals = new Map<InvestmentTrade, string>();
   for (const { trade } of [...orders].reverse()) {
@@ -656,14 +686,16 @@ export function investmentAmounts(coverage: Pick<Coverage, "of" | "groups"> & Pa
     const summary = group.monthly && (group.journals.length === 1 ? journal : coverage.monthlyOf?.(trade.reference));
     if (summary) {
       if (!monthly.has(summary) && members.every(t => t.date > asOf))
-        monthly.set(summary, { group, difference: accountCents(summary, account, dimension).reduce((a, b) => a + b, 0) });
-      if (calculated !== undefined && monthly.has(summary)) monthly.get(summary)!.difference -= calculated;
+        monthly.set(summary, { group, difference: accountCents(summary, account, dimension).reduce((a, b) => a + b, 0), pending: new Set() });
+      const total = monthly.get(summary);
+      if (total && calculated === undefined) total.pending.add(trade);
+      else if (total) { total.pending.delete(trade); total.difference -= calculated!; }
       const state = coverage.of(trade.reference);
       if (state.state === "booked" && state.by === "tool" && !group.changed) return calculated;
     } else if (journal && group.journals.length === 1 && members.length === 1 && !group.changed) {
       const amounts = accountCents(journal, account, dimension);
       if (trade.type === "Sell" && group.by === "tool" && !amounts.length) return 0;
-      if (amounts.length === 1 && (group.by === "tool" || trade.type === "Sell" || coverage.explainsDebit?.(group, trade, amounts[0]!, accounts))) return amounts[0];
+      if (amounts.length === 1 && (group.by === "tool" || coverage.explainsCost?.(group, trade, amounts[0]!, accounts))) return amounts[0];
     }
     // A summary may cover purchases on both sides of the very sale we need to cost.
     const sale = disposals.get(trade);
@@ -683,7 +715,11 @@ export function investmentAmounts(coverage: Pick<Coverage, "of" | "groups"> & Pa
   };
   return { amount, hold, verify: () => {
     const invalid = new Map(failed);
-    for (const { group, difference } of monthly.values()) if (difference) invalid.set(group, `Restore the orders behind entry ${group.ids.join(", ")} or confirm reconciled lots after it.`);
+    // A known correction can hold one security. A missing order invalidates the monthly total.
+    for (const { group, difference, pending: missing } of monthly.values()) {
+      if (difference && (!missing.size || [...missing].some(t => !pending.has(t.isin))))
+        invalid.set(group, `Restore the orders behind entry ${group.ids.join(", ")} or confirm reconciled lots after it.`);
+    }
     return invalid.size > (failed?.size ?? 0) ? invalid : undefined;
   } };
 }

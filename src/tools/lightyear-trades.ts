@@ -150,7 +150,7 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
     const total = (rows: typeof lots) => rows.reduce((sum, lot) => sum + lot.carrying_cents, 0);
     const change = changeFrom(old!);
     if (change !== undefined && total(lots) - total(saved.lots) !== change)
-      throw new CostBasisError(`The change in holdings through ${as_of} differs from the investment postings. Check all corrections and confirm reconciled lots, or confirm a new start after the corrections.`);
+      throw new CostBasisError(`The change in holdings through ${as_of} differs from the investment postings. Preview without cost_basis to check for other brokers and exclude unrelated entries with own_entries. Then confirm reconciled lots or confirm a new start after the corrections.`);
     return opening;
   }
   // The same positions given again, or those of a later day as an earlier answer returned them.
@@ -163,7 +163,7 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
 export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyContext, deps, bundleRequirement }: LightyearToolContext): void {
   const frequencyHistory = deps.bookingFrequency?.history ?? getLightyearBookingFrequencyHistory;
   registerTool(server, "book_lightyear_trades",
-    "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost: each conversion, purchase and sale moves it on its own, trades at the ECB rate. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait." + bundleRequirement,
+    "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost. Check both the fee and exchange result of hand conversions. A combined purchase or sale can require reconciled lots before the next sale. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait." + bundleRequirement,
     {
       file_path: z.string().optional().describe("CSV only. Provide file_path or file_ref. Omit both with mcp_activity."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),

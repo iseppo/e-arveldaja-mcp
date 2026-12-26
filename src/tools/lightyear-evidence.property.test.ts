@@ -56,7 +56,8 @@ it(`an entry made by hand holds its rows until the owner has answered, over ${se
     postings: [{ accounts_id: 1120, type: broker < 0 ? "C" : "D", amount: Math.abs(broker) / 100 }, { accounts_id: result, type: broker < 0 ? "D" : "C", amount: Math.abs(broker) / 100 }] } as unknown as Journal;
   const isAgain = (books: Books, row: Row) => journals(books).some(journal => baseNumber(journal.document_number!) === `LY:${keyOf(row)}`) || books.settled!.free.has(keyOf(row));
   const after = await book(rows, part, BOTH, begin([hand])), others = rows.filter(row => !covered.includes(row)), found = lost(after, rows);
-  found.push(...conserved(after, rows, before, undefined, { lots: false }));
+  // The unanswered hand entry is already in the ledger, outside the tool's posted movements.
+  found.push(...conserved(after, rows, before, id => id === 1120 ? broker : id === result ? -broker : 0, { lots: false }));
   for (const row of covered) if (isAgain(after, row)) found.push(`${source}: ${row.kind} booked again beside an entry for ${covered.length} row(s)`);
   // A key without the posting digest still needs the owner’s answer.
   if (!after.text.includes("8960")) found.push("the entry is not named");
@@ -70,6 +71,7 @@ it(`an entry made by hand holds its rows until the owner has answered, over ${se
   if (others.some(row => times(yes, row) !== times(base, row))) found.push("the answer holds more than its rows");
   if (JSON.stringify(held(yes)) !== JSON.stringify(held(base))) found.push("another USD value than without the entry");
   const none = await book(rows, { ...part, own: new Map([[8960, []]]) }, BOTH, begin([hand]));
+  base.env!.ledger.set(8960, hand);
   if (!same(none, base)) found.push("not everything is booked beside an entry that books none of it");
   return { rows, found };
 }), 1_800_000);
