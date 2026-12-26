@@ -188,6 +188,103 @@ describe("a deleted monthly draft", () => {
   });
 });
 
+describe("corrections to a row in an entry made by hand", () => {
+  const income = (usd: number) => movement({ id: 1, at: "2026-03-12T10:00:00Z", kind: "income", interest: true, usd });
+  const buy = movement({ id: 2, at: "2026-03-20T11:00:00Z", kind: "buy", usd: 5000 });
+  const own = new Map([[8960, [income(12000)]]]);
+  const seed = () => book([income(10000)], { ...MARCH, own }, BOTH, start("fifo", 0, [hand("2026-03-12", { 1120: 96, 8400: -96 })]));
+
+  it("expires the answer for two incomes with the same key when their total changes and keeps the corrected group", async () => {
+    const pair = (usd: number) => [income(10000), movement({ id: 2, at: "2026-03-12T10:00:00Z", kind: "income", interest: true, usd })];
+    const first = await book(pair(10000), { ...MARCH, own }, BOTH, start("fifo", 0, [hand("2026-03-12", { 1120: 160, 8400: -160 })]));
+    expect(held(first)).toEqual({ usd: 20000, eur: 16000 });
+    const waiting = await book(pair(12000), MARCH, BOTH, first);
+    expect(waiting.text).toContain("lightyear_own_entry");
+    expect(waiting.text).toMatch(/2 movements.*gross 100.*now Interest USD gross 100.*gross 120/);
+    expect(waiting.text).toContain('"usd":220');
+    waiting.env!.ledger.set(8960, hand("2026-03-12", { 1120: 176, 8400: -176 }));
+    const corrected = await book(pair(12000), { ...MARCH, own }, BOTH, waiting);
+    expect(held(corrected)).toEqual({ usd: 22000, eur: 17600 });
+    // One row cannot tell which of the pair it replaces.
+    const partial = await book([income(10000)], MARCH, BOTH, corrected);
+    expect(held(partial)).toEqual(held(corrected));
+    const opening = await tool("revaluation", partial).run({ ...input({ ...MARCH, from: "2026-02-15" }, [income(10000)]), mode: "opening", as_of: MARCH.through, expected_usd_holding: 220 });
+    expect(opening.payload).toMatchObject({ status: "would_store_opening", not_booked_count: 0, usd_amount: 220, target_eur: 176 });
+    const later = movement({ id: 3, at: "2026-04-04T11:00:00Z", kind: "buy", usd: 5000 });
+    const next = await book([later], { ...MARCH, from: "2026-03-18", through: "2026-04-30" }, BOTH, partial);
+    expect(made(next)).toHaveLength(1);
+    expect(held(next)).toEqual({ usd: 17000, eur: 13600 });
+  });
+
+  it.each(["csv", "mcp"] as const)("uses the latest %s amount after confirmation and asks again on another change", async source => {
+    const first = await seed(), rows = [income(12000), buy], part = { ...MARCH, source };
+    expect(held(first)).toEqual({ usd: 10000, eur: 9600 });
+    const waiting = await book(rows, part, BOTH, first);
+    expect(made(waiting)).toEqual([]);
+    expect(waiting.text).toContain("latest reading");
+    expect(waiting.text).toMatch(/gross 100.*now Interest USD gross 120/);
+    const answered = await book(rows, { ...part, own }, BOTH, waiting);
+    expect(made(answered), answered.text).toHaveLength(1);
+    expect(made(answered)[0]!.postings).toContainEqual(expect.objectContaining({ accounts_id: 1120, type: "C", amount: 40 }));
+    expect(held(answered)).toEqual({ usd: 7000, eur: 5600 });
+    const repeated = await book(rows, part, BOTH, answered);
+    expect(repeated.text).not.toContain("lightyear_own_entry");
+    expect(held(repeated)).toEqual(held(answered));
+    const opening = await tool("revaluation", repeated).run({ ...input({ ...part, from: "2026-02-15" }, rows), mode: "opening", as_of: MARCH.through });
+    expect(opening.payload).toMatchObject({ status: "would_store_opening", not_booked_count: 0, usd_amount: 70, target_eur: 56 });
+    const next = await book([income(14000), buy], part, BOTH, repeated);
+    expect(next.text).toContain("lightyear_own_entry");
+    expect(next.text).toContain("now Interest USD gross 140");
+    expect(made(next)).toHaveLength(1);
+  });
+
+  it("uses the last known USD amount when a corrected row disappears and the owner confirms it again", async () => {
+    const first = await seed(), corrected = await book([income(12000)], { ...MARCH, own }, BOTH, first);
+    expect(held(corrected)).toEqual({ usd: 12000, eur: 9600 });
+    const waiting = await book([buy], MARCH, BOTH, corrected);
+    expect(waiting.text).toMatch(/gross 120.*no longer shown/);
+    expect(waiting.text).toContain("last known amounts");
+    expect(made(waiting)).toEqual([]);
+    const answered = await book([buy], { ...MARCH, own }, BOTH, waiting);
+    expect(made(answered)).toHaveLength(1);
+    expect(held(answered)).toEqual({ usd: 7000, eur: 5600 });
+    const opening = await tool("revaluation", answered).run({ ...input({ ...MARCH, from: "2026-02-15" }, [buy]), mode: "opening", as_of: MARCH.through });
+    expect(opening.payload).toMatchObject({ status: "would_store_opening", not_booked_count: 0, usd_amount: 70, target_eur: 56 });
+  });
+
+  it("uses the corrected EUR prices for the individual lots of two purchases in one entry", async () => {
+    const purchases = (usd: number) => rowsOf([{ at: "2026-03-12T09:00:00Z", kind: "eurbuy", usd }, { at: "2026-03-12T10:00:00Z", kind: "eurbuy", usd: 4000 }]);
+    const original = purchases(10000), current = purchases(12000), own = new Map([[8960, current]]);
+    // The correction removes excess precision without changing the nine-place movement key.
+    original[0]!.twin.rows[0]![5] = "1.0000000001";
+    expect(keyOf(original[0]!)).toBe(keyOf(current[0]!));
+    const first = await book(original, { ...MARCH, own }, BOTH, start("fifo", 0, [hand("2026-03-12", { 1120: -160, 1550: 160 })]));
+    const waiting = await book(current, MARCH, BOTH, first);
+    expect(waiting.text).toContain("lightyear_own_entry");
+    expect(waiting.text).toContain('"eur":-120');
+    expect(waiting.text).toMatch(/Buy 1\.0000000001 SAP EUR gross 100.*now Buy 1 SAP EUR gross 120/);
+    const confirmed = await book(current, { ...MARCH, withoutLots: false, own }, BOTH, { ...waiting, lots: [] });
+    expect(made(confirmed)).toEqual([]);
+    expect(confirmed.lots, confirmed.text).toMatchObject([
+      { quantity: "1", carrying_cents: 12000 }, { quantity: "1", carrying_cents: 4000 },
+    ]);
+  });
+
+  it.each([10000, 12000])("uses the corrected sale quantity to relieve a hand-booked lot (original USD cents %i)", async amount => {
+    const sale = (usd: number) => movement({ id: 1, at: "2026-03-12T10:00:00Z", kind: "sell", usd });
+    const original = sale(amount), current = sale(12000), own = new Map([[8960, [current]]]);
+    original.twin.rows[0]![5] = "1.0000000001";
+    expect(keyOf(original)).toBe(keyOf(current));
+    const first = await book([original], { ...MARCH, own }, BOTH, start("fifo", 0, [hand("2026-03-12", { 1120: 96, 1550: -30, 8330: -66 })]));
+    const waiting = await book([current], MARCH, BOTH, first);
+    expect(waiting.text).toMatch(/Sell 1\.0000000001 AMD USD.*now Sell 1 AMD USD/);
+    const confirmed = await book([current], { ...MARCH, withoutLots: false, own }, BOTH, waiting);
+    expect(made(confirmed)).toEqual([]);
+    expect(confirmed.lots, confirmed.text).toContainEqual(expect.objectContaining({ isin: "US0079031078", quantity: "99", carrying_cents: 297000 }));
+    expect(held(confirmed)).toEqual({ usd: 12000, eur: 9600 });
+  });
+});
+
 describe("USD income in an entry made by hand", () => {
   it.each(["csv", "mcp"] as const)("reopens an answer when another identical income appears and uses both after the answer (%s)", async source => {
     const income = { at: "2026-03-12T10:00:00Z", kind: "income", interest: true, usd: 10000 } as const;

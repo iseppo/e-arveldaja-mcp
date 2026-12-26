@@ -7,7 +7,7 @@ import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { AccountScope, AnswerFact, StartFact, ValuationFact } from "./account-facts.js";
 import { canonicalPoolPostings, journalBrokerNetCents } from "./journal-evidence.js";
-import { factsShown, withReading, type MovementList } from "./movement-list.js";
+import { factsShown, withReading, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
 import { claimOf, isUnchanged, type IsCovered } from "./numbers.js";
 import { earlierPool, earlierTrades } from "./earlier-records.js";
@@ -151,20 +151,30 @@ export function coverageOf(input: {
   /** Only the first opening preview can use references from before movement keys. */
   earlier?: readonly AccountStatementRow[];
 }): Coverage {
-  const { scope, start, covered, list } = input, since = start.as_of, broker = { broker_account: scope.broker_account, broker_dimension_id: scope.broker_dimension_id };
+  const { scope, start, covered } = input, since = start.as_of, broker = { broker_account: scope.broker_account, broker_dimension_id: scope.broker_dimension_id };
   const all = new Map(input.known.filter(row => row.date > since && row.part_of === undefined).map(row => [row.reference, row]));
+  // The trade or income and its own conversion share a question. A correction to either changes the evidence.
+  const list = new Map([...input.list].map(([key, entry]) => [key, { count: entry.count, changed: entry.changed, parts: [entry] }]));
+  for (const { reference, part_of } of input.known) {
+    if (part_of === undefined) continue;
+    const parent = list.get(part_of), part = input.list.get(reference);
+    if (!parent || !part || parent.parts.includes(part)) continue;
+    parent.parts.push(part);
+    parent.changed ??= part.changed;
+  }
   // A repeated key is one question. Show every amount before the owner assigns the whole group.
   for (const [key, entry] of list) {
     const movement = all.get(key);
     if (!movement || (entry.count === 1 && !entry.changed)) continue;
-    const amounts = (rows: typeof entry.rows) => rows.map(row => `${row.type} ${row.ccy} gross ${row.gross_amount}, fee ${row.fee}, tax ${row.tax_amount}, net ${row.net_amount}`).join(" / ");
-    const title = [movement.title, entry.count > 1 ? `${entry.count} movements` : undefined, amounts(entry.rows), entry.changed === "gone" ? "no longer shown" : entry.changed ? `now ${amounts(entry.changed)}` : undefined].filter(Boolean).join(" · ");
+    const amounts = (rows: ListedMovement["rows"]) => rows.map(row => `${row.type}${row.quantity ? ` ${row.quantity} ${row.ticker}` : ""} ${row.ccy} gross ${row.gross_amount}, fee ${row.fee}, tax ${row.tax_amount}, net ${row.net_amount}`).join(" / ");
+    const details = entry.parts.flatMap(({ rows, changed }) => [amounts(rows), changed === "gone" ? "no longer shown" : changed ? `now ${amounts(changed)}` : undefined]);
+    const title = [movement.title, entry.count > 1 ? `${entry.count} movements` : undefined, ...details].filter(Boolean).join(" · ");
     const copies = input.known.filter(row => row.reference === key);
     const total = (field: "eur" | "usd") => copies.every(row => row[field] !== undefined) ? copies.reduce((sum, row) => sum + row[field]!, 0) : undefined;
     all.set(key, { ...movement, title, usd: total("usd"), eur: total("eur") });
   }
   const moves = new Map([...all].filter(([, row]) => row.kind !== "none")), hashes = new Map([...moves.keys()].map(key => [memberHash(key), key]));
-  const hasUsd = start.usd_cents > 0 || [...moves.values()].some(row => row.usd !== undefined && row.usd !== 0);
+  const hasUsd = start.usd_cents > 0 || start.eur_cents !== 0 || [...moves.values()].some(row => row.usd !== undefined && row.usd !== 0);
   const notes: string[] = [], issues: string[] = [];
 
   // 1. What an unchanged journal of these tools says itself.
@@ -184,7 +194,7 @@ export function coverageOf(input: {
     }
   }
   const brokerKeys = new Map<string, string[]>();
-  for (const [key, entry] of list) for (const row of entry.rows) if (row.broker_reference) push(brokerKeys, row.broker_reference, key);
+  for (const [key, entry] of input.list) for (const row of entry.rows) if (row.broker_reference) push(brokerKeys, row.broker_reference, key);
   for (const journal of input.journals) {
     const id = journal.id!, date = journal.effective_date.slice(0, 10), claim = claimOf(numberOf(journal));
     if (claim && claim.kind !== "movement" && claim.account.toUpperCase() !== scope.lightyear_account) continue;
@@ -216,8 +226,10 @@ export function coverageOf(input: {
   const savedOf = new Map(input.saved.map(answer => [answer.journal_id, answer])), given = new Map((input.given ?? []).map(answer => [answer.journal_id, answer]));
   const inForce = new Map<number, AnswerFact>(), answers: AnswerFact[] = [], asked = new Map<number, { entry: Entry; rows: Movement[] }>();
   const version = ({ reference }: Movement) => {
-    const entry = list.get(reference);
-    return entry ? sha([entry.count, factsShown(entry.rows), Array.isArray(entry.changed) ? factsShown(entry.changed) : entry.changed]) : "";
+    const parts = list.get(reference)?.parts;
+    if (!parts) return "";
+    const shown = ({ count, rows, changed }: ListedMovement) => [count, factsShown(rows), Array.isArray(changed) ? factsShown(changed) : changed];
+    return sha(parts.length === 1 ? shown(parts[0]!) : parts.map(part => [part.rows[0]!.reference, ...shown(part)]));
   };
   const questionId = (entry: Entry, rows: readonly Movement[]) => sha([entry.digest, rows.map(row => [row.reference, row.date, row.usd, row.eur, version(row)])]).slice(0, 16);
   if (given.size !== (input.given ?? []).length) issues.push("own_entries: an entry is there more than once.");
@@ -296,7 +308,8 @@ export function coverageOf(input: {
       rows: rows.map(({ reference, date, kind, title, usd, eur }) => { const state = states.get(reference)!, ids = state.state === "booked" ? state.ids : [...claims.get(reference) ?? [], ...owners.get(reference) ?? []]; return { reference: wrap(reference), date, kind, ...(title ? { title: wrap(title.replaceAll("|", " ")) } : {}), ...(usd === undefined ? {} : { usd: usd / 100 }), ...(eur === undefined ? {} : { eur: eur / 100 }), ...(ids.length ? { entries: ids } : {}) }; }),
       ...(hint ? { adds_up: hint.map(wrap) } : {}),
       ask: `Entry ${entry.id} on the Lightyear account ${entry.ours ? "has a number of these tools, but it was changed or copied, or Lightyear does not show its movement" : "was made by hand"}. Show the owner the entry (get_journal) and these rows, and ask which of them it books. ` +
-        `Then repeat this preview with own_entries: [{ journal_id: ${entry.id}, question_id, books: [references] }], or books: [] when it books none of them. The answer is saved when the plan is executed. It is asked again only when the entry changes or more movements could belong to it.`,
+        (rows.some(row => list.get(row.reference)?.changed) ? "For a changed row you name, the latest reading supplies the amounts and quantity. Naming a row no longer shown confirms it exists with its last known amounts and quantity. " : "") +
+        `Then repeat this preview with own_entries: [{ journal_id: ${entry.id}, question_id, books: [references] }], or books: [] when it books none of them. The answer is saved when the plan is executed. It is asked again if the entry or the rows change.`,
     };
   }).sort((a, b) => a.date.localeCompare(b.date) || a.journal_id - b.journal_id);
   const [first, ...rest] = questions.slice(0, QUESTIONS_SHOWN), left = questions.length - QUESTIONS_SHOWN;
@@ -326,11 +339,12 @@ export function coverageOf(input: {
 export const accountCents = (journal: Journal, account: number) => canonicalPoolPostings(journal.postings ?? [], journal).reduce((sum, posting) => posting.accounts_id === account ? sum + (posting.type === "D" ? posting.amount_cents : -posting.amount_cents) : sum, 0);
 
 /** The opening preview uses the same evidence, including the owner's answers. */
-export async function openingCoverage(api: ApiContext, scope: AccountScope, rows: readonly AccountStatementRow[], journals: readonly Journal[], previous?: StartFact): Promise<Coverage> {
+export async function openingCoverage(api: ApiContext, scope: AccountScope, rows: readonly AccountStatementRow[], journals: readonly Journal[], read: MovementList, previous?: StartFact): Promise<Coverage> {
   const beginning = "1970-01-01";
   const start = previous ?? { ...scope, kind: "start", as_of: beginning, usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: beginning, last_journal_id: 0, seen_from: beginning, before: [] };
   const covered = rows.map(row => parseLightyearDate(row.date)).sort().at(-1) ?? start.as_of;
-  const { list } = withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of);
+  // Rebuilding from the latest rows would lose the versions that the owner answered about.
+  const list = previous ? read : withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
   return coverageOf({
     scope, start, covered, list, known: movements(rows), saved: factsOf("answer", scope), valuations: factsOf("valuation", scope),
     ...await brokerJournals(api, journals, scope, start), isCovered: coveredAccounts(await api.readonly.getAccounts()), banks: new Set(),

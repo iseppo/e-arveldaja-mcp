@@ -15,6 +15,8 @@ export interface SavedLot { isin: string; reference: string; acquired_on: string
 /** The end of a day at which the owner has confirmed what Lightyear held. These tools never book a movement up to it. */
 export interface StartFact extends AccountScope {
   kind: "start"; as_of: string; usd_cents: number; eur_cents: number;
+  /** Part of the total EUR left from a prior zero USD balance, pending valuation. */
+  residual_cents?: number;
   /** Where the EUR value comes from. */
   basis: "ecb" | "carried" | "owner"; rate: string; rate_date: string;
   /** The highest journal id at that time. A later journal dated up to the start is asked about. */
@@ -43,7 +45,9 @@ const rate = (row: { rate: unknown; rate_date: unknown }) => typeof row.rate ===
 export function isAccountFact(row: AccountFact): boolean {
   if (!row || typeof row.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(row.lightyear_account) || !cents(row.broker_account) || (row.broker_dimension_id !== null && !cents(row.broker_dimension_id))) return false;
   switch (row.kind) {
-    case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) && row.eur_cents >= 0 && (row.usd_cents !== 0 || !row.eur_cents) && ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before);
+    case "start": return isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&
+      (row.residual_cents === undefined || (cents(row.residual_cents) && cents(row.eur_cents - row.residual_cents))) &&
+      ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before);
     case "lots": return isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) &&
       row.lots.every(lot => lot && typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && lot.acquired_on <= row.as_of &&
         typeof lot.quantity === "string" && /^\d{1,15}(\.\d{1,9})?$/.test(lot.quantity) && Number(lot.quantity) > 0 && cents(lot.carrying_cents) && lot.carrying_cents >= 0);

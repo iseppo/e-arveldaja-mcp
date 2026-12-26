@@ -38,6 +38,25 @@ describe("EUR value of the kept USD", () => {
     expect(replay.notes).toEqual([expect.stringContaining("entry 2 -80.00 EUR, now -85.00 EUR")]);
   });
 
+  it("carries the residual through a new opening and clears it only once", () => {
+    const income = step("MORE", 2, 500, { cents: 400 }), buy = step("BUY", 3, -250, "average");
+    const first = run({ start: { usd_cents: 0, eur_cents: -1000 }, steps: [income] });
+    const start = first.at("2026-03-02");
+    expect(start).toMatchObject({ usd_cents: 500, eur_cents: -600, residual_cents: -1000 });
+    const replay = run({ start, steps: [buy, fx(10), step("LAST", 11, -250, "average")] });
+    expect(eur(replay, "BUY", "FX:2026-03-10", "LAST")).toEqual([-200, 1000, -200]);
+    expect(replay.at("2026-03-31")).toEqual({ usd_cents: 0, eur_cents: 0 });
+  });
+
+  it("a previously approved valuation that left the difference in the books cannot release it into a purchase", () => {
+    const start = { usd_cents: 0, eur_cents: -1000 }, income = step("MORE", 2, 500, { cents: 400 });
+    const steps = [income, fx(10), step("BUY", 11, -250, "average"), fx(12)];
+    for (const previous of [{ free: ["FX:2026-03-10"] }, { groups: [tool(1, 0, "FX:2026-03-10")] }]) {
+      const replay = run({ start, steps, ...previous });
+      expect(eur(replay, "BUY", "FX:2026-03-12")).toEqual([-200, 1000]);
+    }
+  });
+
   it("the EUR cash of a booked conversion is not the value of its USD", () => {
     const replay = run({ steps: [IN, OUT], groups: [tool(1, 8000, "IN"), tool(2, 100, "OUT")], planned: [] });
     expect(replay.at("2026-03-31")).toEqual({ usd_cents: 5000, eur_cents: 4000 });

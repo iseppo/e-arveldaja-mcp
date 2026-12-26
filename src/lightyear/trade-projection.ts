@@ -575,12 +575,12 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         planned.push({ kind: "command", command: commands[commands.length - 1]! });
         continue;
       }
-      // Buy: D investment / D trade fee at ECB / ±FX / C broker = pool relief.
+      // The broker leg reverses sign if the confirmed carrying value is negative.
       postings.push({ accounts_id: investment_account, ...investmentDim, type: "D", amount: cents(capitalize ? valuation.total_eur_cents : valuation.investment_eur_cents) });
       if (!capitalize && valuation.fee_eur_cents > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: cents(valuation.fee_eur_cents) });
       if (valuation.fx_eur_cents > 0) postings.push({ accounts_id: params.fxAccount, type: "D", amount: cents(valuation.fx_eur_cents) });
       if (valuation.fx_eur_cents < 0) postings.push({ accounts_id: params.fxAccount, type: "C", amount: cents(-valuation.fx_eur_cents) });
-      postings.push({ accounts_id: broker_account, ...brokerDim, type: "C", amount: cents(valuation.relief_eur_cents) });
+      postings.push({ accounts_id: broker_account, ...brokerDim, type: valuation.relief_eur_cents < 0 ? "D" : "C", amount: cents(Math.abs(valuation.relief_eur_cents)) });
       const title = `Lightyear Buy: ${trade.quantity.toFixed(6)} ${trade.ticker} (${poolUsd.toFixed(2)} ${trade.ccy} USD-st, ECB ${ecb.rate})`;
       const fxResult = valuation.fx_eur_cents === 0
         ? undefined

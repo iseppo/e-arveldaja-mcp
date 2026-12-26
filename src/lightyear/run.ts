@@ -7,7 +7,7 @@ import { accountFacts, factsOf, openWrites, openWritesText, removeFacts, type Ac
 import { brokerSnapshot, brokerJournals, coverageOf, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
-import { coveredThrough, dayOf, neededFrom, saveMovements, savedMovements, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
+import { coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
 import { movements } from "./movements.js";
 import { coveredAccounts, type IsCovered } from "./numbers.js";
 import { endOfDaySeconds, statementDayOf } from "./pool-order.js";
@@ -133,7 +133,7 @@ async function valuedRun({ start, rows, odd, coverage, valuations, valuation: ne
   const rates = await load([...days, ...valued.map(row => row.date), ...(newDay === undefined ? [] : [newDay])]);
   const conversions = new Map(extractPoolConversions(rows).map(conversion => [conversion.reference, conversion]));
   const rateOn = (day: string) => { const outcome = replayFrozenFx(rates, "USD", day); return outcome.ok ? outcome.rate.rate : undefined; };
-  const valuationStep = (day: string): UsdStep => { const rate = rateOn(day); return { key: VALUATION + day, date: day, order: { ts: endOfDaySeconds(day), rank: 2, ref: day }, usd: 0, cash: 0, ...(rate === undefined ? {} : { value: { rate } }) }; };
+  const valuationStep = (day: string): UsdStep => ({ key: VALUATION + day, date: day, order: { ts: endOfDaySeconds(day), rank: 2, ref: day }, usd: 0, cash: 0, value: { rate: rateOn(day) } });
 
   const steps: UsdStep[] = [];
   const imprecise = new Set(rows.filter(row => row.ccy === "USD" && [row.gross_amount, row.net_amount, row.fee, row.tax_amount].some(amount => Math.round(amount * 100) / 100 !== amount)).map(row => row.reference));
@@ -170,6 +170,12 @@ async function valuedRun({ start, rows, odd, coverage, valuations, valuation: ne
   };
 }
 
+/** Opening also needs the history before the saved list begins. */
+export function rowsForOpening(list: MovementList, reading: Reading, through: string): AccountStatementRow[] {
+  const earlier = reading.rows.filter(row => !list.has(row.reference) && parseLightyearDate(row.date) <= through);
+  return [...earlier, ...rowsOfList(list, reading, through)].map((row, row_index) => ({ ...row, row_index }));
+}
+
 /** The listed movements as statement rows. A row of this reading keeps its own text where it shows the same. */
 function rowsOfList(list: MovementList, reading: Reading | undefined, covered: string): AccountStatementRow[] {
   const taken = new Map<string, AccountStatementRow[]>(), order: string[] = [];
@@ -181,7 +187,7 @@ function rowsOfList(list: MovementList, reading: Reading | undefined, covered: s
   for (const key of list.keys()) if (!taken.has(key)) order.push(key);
   return order.flatMap((key): Array<Omit<AccountStatementRow, "row_index">> => {
     const entry = list.get(key)!, own = taken.get(key);
-    return dayOf(entry) > covered ? [] : own && entry.changed === undefined && own.length >= entry.rows.length ? own : entry.rows;
+    return dayOf(entry) > covered ? [] : own && entry.changed === undefined && own.length >= entry.rows.length ? own : latestRows(entry);
   }).map((row, row_index) => ({ ...row, row_index, ...("row_index" in row ? { file_row: row.file_row ?? (row as AccountStatementRow).row_index } : {}) }));
 }
 

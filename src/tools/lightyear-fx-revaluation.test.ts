@@ -70,6 +70,25 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
     mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(ROWS), "utf8"));
   });
 
+  it.each([[0, -10], [0, 10], [5, -6]])("preserves an opening of %i USD carried at %i EUR until valuation", async (usd, eur) => {
+    mockedReadFileCapped.mockResolvedValue(Buffer.from(statement([])));
+    const env = setup({ pool: [], journals: [] });
+    const { exec } = await env.book({ mode: "opening", as_of: "2026-09-30", expected_usd_holding: usd, carrying_eur: eur });
+    expect(exec.payload).toMatchObject({ status: "opening_stored", usd_amount: usd, target_eur: eur });
+    const again = await env.book({ mode: "opening", as_of: "2026-10-10", expected_usd_holding: usd });
+    expect(again.exec.payload).toMatchObject({ status: "opening_stored", target_eur: eur });
+    expect(factsOf("start")).toMatchObject([{ usd_cents: usd * 100, eur_cents: eur * 100, basis: "carried" }]);
+    if (!usd) {
+      expect(JSON.stringify(again.exec.payload.warnings)).toContain(eur.toFixed(2) + " EUR");
+      env.fetch.mockRejectedValue(new Error("ECB unavailable"));
+      env.ecbCache.clear();
+    }
+    const target = usd ? 4.48 : 0;
+    const result = await env.book({ expected_usd_holding: usd });
+    expect(result.exec.payload).toMatchObject({ status: "created", carrying_eur: eur, target_eur: target, fx_amount: target - eur });
+    expect(await poolEnd(env)).toEqual({ usd: usd * 100, eur: Math.round(target * 100) });
+  });
+
   it("revalues 100.00 USD / 88.97 EUR at 1.1172 → D 1120 0.54 / C 8500 0.54 and commits the checkpoint", async () => {
     const env = setup();
     const { dry, exec } = await env.book();

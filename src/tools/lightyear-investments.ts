@@ -375,7 +375,7 @@ export function registerLightyearTools(
           const earlier = new Set(outstanding(run).filter(row => row.date < from).map(row => row.reference));
           const missing = onceByName(run.rows).filter(row => earlier.has(row.reference));
           if (missing.length) warnings.push(`${missing.length} movement(s) dated before ${from} are not booked: ${missing.slice(0, 20).map(rowName).join("; ")}. Book them with a period that includes them.`);
-          warnings.push(...run.coverage.notes);
+          warnings.push(...run.coverage.notes, ...run.replay(new Set()).notes);
         }
       }
       if (activity) {

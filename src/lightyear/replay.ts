@@ -7,7 +7,7 @@ import { relieveCents, usdCentsToEurCents } from "./usd-pool.js";
 /**
  * The EUR value of the USD at Lightyear (cash and the USD cash fund together), worked out from the start line over every movement
  * since then. What the books already hold keeps the EUR of its journal, so a late movement or a corrected rate changes nothing that
- * is booked: the difference is named, and it leaves with the next USD that leaves or at the next valuation.
+ * is booked. EUR left at zero USD waits for valuation, even when new USD arrive.
  */
 export interface UsdStep {
   key: string;
@@ -23,11 +23,11 @@ export interface UsdStep {
    * What the USD is worth: an amount of its own (what comes in), the average of what is held (what leaves), or the rate of a day
    * for all of it (a valuation). Undefined when these tools cannot tell.
    */
-  value?: { cents: number } | "average" | { rate: string };
+  value?: { cents: number } | "average" | { rate: string | undefined };
   /** Why the movement cannot be booked now, whatever is before it. */
   held?: FxReviewReason;
 }
-export interface HeldUsd { usd_cents: number; eur_cents: number }
+export interface HeldUsd { usd_cents: number; eur_cents: number; residual_cents?: number }
 export type Valued =
   /** `eur`: what the movement adds to the EUR value. `before`: what was held before it. */
   | { ok: true; eur: number; before: HeldUsd }
@@ -41,6 +41,10 @@ export interface Replay {
 }
 
 const euros = (cents: number) => (cents / 100).toFixed(2), wrap = (text: string) => wrapUntrustedOcr(text) ?? "";
+export function residualNotes(balance: HeldUsd, day?: string): string[] {
+  const cents = balance.usd_cents === 0 ? balance.eur_cents : balance.residual_cents;
+  return cents ? [`The balance reached 0 USD${day ? ` on ${day}` : ""} with ${euros(cents)} EUR left. The valuation of that day clears this amount (book_lightyear_fx_revaluation, mode "revalue"). If the day is already closed, use the next valuation. Until then this amount stays separate from the cost of new USD.`] : [];
+}
 const WAY_OUT = "Correct the entry with the owner and preview again, or confirm a new start line after these movements (book_lightyear_fx_revaluation, mode \"opening\").";
 
 export function replayUsd(input: {
@@ -50,7 +54,8 @@ export function replayUsd(input: {
   /** Movements that this run books. */
   planned: ReadonlySet<string>;
 }): Replay {
-  const { coverage, planned } = input, from: HeldUsd = { usd_cents: input.start.usd_cents, eur_cents: input.start.eur_cents }, steps = [...input.steps].sort((a, b) => compareOrder(a.order, b.order)), byKey = new Map(steps.map(step => [step.key, step]));
+  const { coverage, planned, start } = input, from: HeldUsd = { usd_cents: start.usd_cents, eur_cents: start.eur_cents, ...(start.residual_cents ? { residual_cents: start.residual_cents } : {}) };
+  const steps = [...input.steps].sort((a, b) => compareOrder(a.order, b.order)), byKey = new Map(steps.map(step => [step.key, step]));
   const groupOf = new Map(coverage.groups.flatMap(group => group.keys.map(key => [key, group] as const)));
   const membersByGroup = new Map<BookedGroup, UsdStep[]>();
   for (const step of steps) {
@@ -71,16 +76,26 @@ export function replayUsd(input: {
   const walk = (wrong: ReadonlyMap<BookedGroup, FxReviewReason>) => {
     const state: HeldUsd = { ...from }, results = new Map<string, Valued>(), days: Array<{ step: UsdStep; after: HeldUsd; open?: { key: string; reason: FxReviewReason } }> = [];
     const taken = new Map<BookedGroup, number>(), incomplete = new Set<BookedGroup>(), others: Array<{ id: number; ledger: number; now: number }> = [];
-    let open: { key: string; reason: FxReviewReason } | undefined;
+    let open: { key: string; reason: FxReviewReason } | undefined, emptyDay: string | undefined;
     const worth = ({ usd, value }: UsdStep): number | FxReviewCode => {
       if (value === undefined) return "usd_pool_unsupported_event";
       if (value === "average") { const relief = relieveCents(state, -usd); return relief.ok ? -relief.value : relief.code; }
       if ("cents" in value) return value.cents;
-      const cents = usdCentsToEurCents(state.usd_cents, value.rate);
+      if (state.usd_cents === 0) return -state.eur_cents;
+      const cents = value.rate === undefined ? null : usdCentsToEurCents(state.usd_cents, value.rate);
       return cents === null ? "usd_pool_validation_unavailable" : cents - state.eur_cents;
     };
     for (const step of steps) {
       const booked = coverage.of(step.key), group = groupOf.get(step.key), own = worth(step), hold = (reason: FxReviewReason) => { open ??= { key: step.key, reason }; };
+      const apply = (eur: number) => {
+        if (state.usd_cents === 0 && state.eur_cents) state.residual_cents = state.eur_cents;
+        state.usd_cents += step.usd;
+        state.eur_cents += eur;
+        // A valuation approved before the late row may never have cleared the difference.
+        const valued = typeof step.value === "object" && "rate" in step.value && eur === own;
+        if (state.usd_cents === 0 || valued) delete state.residual_cents;
+        if (state.usd_cents === 0 && step.usd < 0) emptyDay = step.date;
+      };
       if (booked.state === "booked") {
         const members = group ? usdOf(group) : [step], isLast = members.at(-1) === step, cash = group ? cashOf(group) : 0;
         let eur: number | undefined;
@@ -94,7 +109,7 @@ export function replayUsd(input: {
         else hold({ ...fxReason("usd_pool_validation_unavailable"), message: `Entry ${booked.ids.join(" and ")} has no verifiable EUR amount. ${WAY_OUT}` });
         if (group?.by === "tool" && typeof own === "number" && open === undefined && eur !== undefined && own !== eur) others.push({ id: group.ids[0]!, ledger: eur, now: own });
         if (group) taken.set(group, (taken.get(group) ?? 0) + (eur ?? 0));
-        state.usd_cents += step.usd; state.eur_cents += eur ?? 0;
+        apply(eur ?? 0);
       } else {
         // An exchange without a fee or a difference needs no journal, whoever asks.
         const needsNone = booked.state === "open" && step.held === undefined && step.cash !== undefined && typeof own === "number" && step.usd !== 0 && step.cash !== 0 && !step.fee && own + step.cash === 0;
@@ -106,12 +121,12 @@ export function replayUsd(input: {
         else if (ownReason !== undefined || typeof own !== "number") { const reason = ownReason ?? fxReason(own as FxReviewCode); hold(reason); results.set(step.key, { ok: false, reason }); }
         else {
           results.set(step.key, { ok: true, eur: own, before: { ...state } });
-          state.usd_cents += step.usd; state.eur_cents += own;
+          apply(own);
         }
       }
       days.push({ step, after: { ...state }, ...(open ? { open } : {}) });
     }
-    return { results, days, taken, incomplete, others };
+    return { results, days, taken, incomplete, others, emptyDay };
   };
 
   // Entries made by hand that book several movements: their EUR has to be what the movements come to, else nobody knows what the USD is worth.
@@ -132,7 +147,8 @@ export function replayUsd(input: {
   }
   const { others } = result;
   if (others.length) notes.push(`${others.length} entr${others.length === 1 ? "y" : "ies"} of these tools hold another EUR value for the USD than all movements and rates give now, because something came later: ${others.slice(0, 5).map(({ id, ledger, now }) => `entry ${id} ${euros(ledger)} EUR, now ${euros(now)} EUR`).join("; ")}${others.length > 5 ? `; and ${others.length - 5} more` : ""}. ` +
-    "They stay as they are. The difference goes into the exchange result with the next USD that leaves or at the next valuation.");
+    "Posted amounts stay as they are.");
+  notes.push(...residualNotes(result.days.at(-1)?.after ?? from, result.emptyDay));
   return {
     of: key => result.results.get(key),
     at: day => { const last = result.days.filter(({ step }) => step.date <= day).at(-1); return { ...(last?.after ?? from), ...(last?.open ? { open: last.open } : {}) }; },

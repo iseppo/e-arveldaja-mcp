@@ -68,13 +68,14 @@ export function usdCentsToEurCents(usdCents: number, rate: string): number | nul
 
 /**
  * Relief at average carrying value: carrying × spend / held (half-up cents);
- * spending the whole holding relieves the whole carrying value.
+ * EUR left at zero USD belongs to the next valuation, not to later purchases.
  */
-export function relieveCents(state: { usd_cents: number; eur_cents: number }, spendUsdCents: number): UsdPoolResult<number> {
+export function relieveCents(state: { usd_cents: number; eur_cents: number; residual_cents?: number }, spendUsdCents: number): UsdPoolResult<number> {
   if (!Number.isSafeInteger(spendUsdCents) || spendUsdCents <= 0) return { ok: false, code: "usd_pool_insufficient" };
   if (spendUsdCents > state.usd_cents) return { ok: false, code: "usd_pool_insufficient" };
-  if (spendUsdCents === state.usd_cents) return { ok: true, value: state.eur_cents };
-  const relief = Number(divideRoundHalfUp(BigInt(spendUsdCents) * BigInt(state.eur_cents), BigInt(state.usd_cents)));
+  const carrying = state.eur_cents - (state.residual_cents ?? 0);
+  if (spendUsdCents === state.usd_cents) return { ok: true, value: carrying };
+  const relief = Number(divideRoundHalfUp(BigInt(spendUsdCents) * BigInt(carrying), BigInt(state.usd_cents)));
   return Number.isSafeInteger(relief) ? { ok: true, value: relief } : { ok: false, code: "usd_pool_insufficient" };
 }
 

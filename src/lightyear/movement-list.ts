@@ -50,14 +50,21 @@ export const movementStore = createConnectionScopedBundleStore<MovementMonth>({
 });
 
 export const dayOf = (movement: Pick<ListedMovement, "rows">) => parseLightyearDate(movement.rows[0]!.date);
+/** What the owner is asked to confirm. If the movement vanishes, keep its last known amounts. */
+export const latestRows = (entry: ListedMovement) => Array.isArray(entry.changed) ? entry.changed : entry.rows;
 export function savedMovements(scope: AccountScope): MovementList {
   movementStore.reset();
   return new Map((movementStore.read() ?? []).filter(row => isOfAccount(row, scope)).flatMap(({ movements }) => Object.entries(movements).map(([key, entry]) =>
     [key, { rows: entry.rows.map(unpack), count: entry.count, ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
 }
 
+// Keep existing answers for valid quantities, but notice a correction within the same nine-place key.
+function shownQuantity(quantity: number) {
+  const fixed = quantity.toFixed(9);
+  return Number(fixed) === quantity ? fixed : String(quantity);
+}
 /** What an entry is made from, and both sources show. The printed rate and price have other decimals in each of them. */
-export const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows.map(row => [row.type, row.ccy, row.ticker, row.quantity.toFixed(9), ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
+export const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows.map(row => [row.type, row.ccy, row.ticker, shownQuantity(row.quantity), ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
 export const showsTheSame = (one: readonly StatementRow[], other: readonly StatementRow[]) => factsShown(one) === factsShown(other);
 
 /** The first day that a reading has to show, when everything up to `covered` is known: movements can appear for two weeks. */
@@ -82,13 +89,14 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     const rows = group.map(({ row_index: _, file_row: __, ...row }): StatementRow => row), count = rows.every(row => row.type === "Conversion")
       ? Math.max(Math.ceil(rows.length / 2), new Set(rows.flatMap(row => row.broker_reference ?? [])).size) : rows.length, known = next.get(key);
     if (!known) { next.set(key, { rows, count }); if (day <= covered) added.push(key); continue; }
-    const { changed: _, ...entry } = known;
-    // A key that two movements share says nothing about one of them.
-    next.set(key, { ...entry, rows: count > known.count ? rows : entry.rows, count: Math.max(count, known.count), ...(count > 1 || known.count > 1 || showsTheSame(known.rows, rows) ? {} : { changed: rows }) });
+    // A shorter reading cannot identify which members of a shared key it shows.
+    if (count < known.count) continue;
+    if (count > known.count) next.set(key, { rows, count });
+    else next.set(key, { rows: known.rows, count, ...(showsTheSame(known.rows, rows) ? {} : { changed: rows }) });
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);
-    if (day >= reading.from && day <= reading.through && !groups.has(key) && isMovementKey(key)) next.set(key, { ...entry, changed: "gone" });
+    if (day >= reading.from && day <= reading.through && !groups.has(key) && isMovementKey(key)) next.set(key, { ...entry, rows: latestRows(entry), changed: "gone" });
   }
   return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added };
 }

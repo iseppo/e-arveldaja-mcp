@@ -9,7 +9,7 @@ import { movements } from "./movements.js";
 import { coverageOf, type GivenAnswer } from "./coverage.js";
 import { parseAccountStatement } from "./csv.js";
 import { monthReference } from "./movement-key.js";
-import { withReading, type MovementList } from "./movement-list.js";
+import { latestRows, withReading, type MovementList } from "./movement-list.js";
 import { coveredAccounts, withDigest } from "./numbers.js";
 
 useMovementKeys();
@@ -26,7 +26,7 @@ const ours = (id: number, date: string, base: string, amounts: Record<number, nu
 interface World { rows: readonly Row[]; journals?: Journal[]; unread?: Journal[]; saved?: AnswerFact[]; given?: GivenAnswer[]; valuations?: string[]; start?: Partial<StartFact>; list?: (list: MovementList) => MovementList; through?: string }
 const world = ({ rows, journals = [], unread = [], saved = [], given, valuations = [], start: more = {}, list: change = list => list, through = COVERED }: World) => {
   const { list } = withReading(new Map(), { rows: statement(rows), from: "2026-02-01", through }, S, S), used = change(list);
-  return coverageOf({ scope: SCOPE, start: { ...start, ...more }, covered: through, list: used, known: movements([...used.values()].flatMap(entry => entry.rows).map((row, row_index) => ({ ...row, row_index }))), journals, unread, isCovered: covered, banks: new Set([1020]), saved, ...(given ? { given } : {}),
+  return coverageOf({ scope: SCOPE, start: { ...start, ...more }, covered: through, list: used, known: movements([...used.values()].flatMap(latestRows).map((row, row_index) => ({ ...row, row_index }))), journals, unread, isCovered: covered, banks: new Set([1020]), saved, ...(given ? { given } : {}),
     valuations: valuations.map((day): ValuationFact => ({ ...SCOPE, kind: "valuation", day, has_journal: true })) });
 };
 const [buy, other] = rowsOf({ at: "2026-03-10T09:00:00Z", kind: "eurbuy", usd: 15100 }, { at: "2026-03-20T09:00:00Z", kind: "eurbuy", usd: 17100 }) as [Row, Row], KEY = keyOf(buy), OTHER = keyOf(other), rows = [buy, other];
@@ -127,6 +127,36 @@ describe("entries made by hand", () => {
 });
 
 describe("what the readings contradict", () => {
+  it("asks again about a GBP purchase when only its EUR conversion changes or vanishes", () => {
+    const read = (list: MovementList, paid?: number) => {
+      const rows = parseAccountStatement(lightyearStatementCsv([
+        ["10/03/2026 10:00:00", "OR-1", "ABC", "GB0000000001", "Buy", "1", "GBP", "100", "100", "0", "0", "100", "0"],
+        ...paid ? [
+          ["10/03/2026 09:00:00", "CN-1", "", "", "Conversion", "", "EUR", "", String(-paid), String(100 / paid), "0", String(-paid), "0"],
+          ["10/03/2026 09:00:00", "CN-1", "", "", "Conversion", "", "GBP", "", "100", String(paid / 100), "0", "100", "0"],
+        ] : [],
+      ]));
+      return withReading(list, { rows: [...rows, ...statement([other])], from: S, through: COVERED }, S, COVERED).list;
+    };
+    const key = "OR-20260310T100000-BUY-GBP-ABC-1", conversion = "CN-20260310T090000-CONVERSION-EUR-GBP";
+    const first = read(new Map(), 120), corrected = read(first, 125);
+    const setup = { rows: [], journals: [own(201, 125)], list: () => first };
+    const { answers: saved } = answered(setup, { 201: [key] });
+    const next = { ...setup, saved, list: () => corrected }, held = world(next);
+    expect(world({ rows: [], list: next.list }).of(key)).toMatchObject({ state: "disputed" });
+    expect(held.of(key)).toMatchObject({ state: "disputed", asked: true });
+    expect(held.of(conversion)).toEqual(held.of(key));
+    expect(held.of(OTHER)).toEqual({ state: "open" });
+    expect(held.questions[0]?.rows).toMatchObject([{ eur: -125, title: expect.stringMatching(/EUR gross -120.*now Conversion EUR gross -125/) }]);
+    const confirmed = answered(next, { 201: [key] });
+    expect(confirmed.of(conversion)).toMatchObject({ state: "booked", by: "owner", ids: [201] });
+    expect(confirmed.groups).toMatchObject([{ keys: [key], broker_cents: -12500 }]);
+    const repeat = { ...next, saved: confirmed.answers };
+    expect(world(repeat).questions).toEqual([]);
+    const gone = world({ ...repeat, list: () => read(corrected) });
+    expect(gone.of(key)).toMatchObject({ state: "disputed", asked: true });
+    expect(gone.questions[0]?.rows).toMatchObject([{ eur: -125, title: expect.stringMatching(/EUR gross -125.*no longer shown/) }]);
+  });
   const change = (more: object) => ({ list: (list: MovementList) => new Map([...list].map(([key, entry]) => [key, key === KEY ? { ...entry, ...more } : entry])) });
   it("holds a movement that is gone or was changed, and names an existing journal", () => {
     expect(world({ rows, ...change({ changed: "gone" }) }).of(KEY)).toMatchObject({ state: "disputed" });
@@ -159,6 +189,7 @@ describe("valuations", () => {
   it("can be an entry made by hand, when the account has USD", () => {
     const setup = { rows: [], journals: [hand], start: usd };
     expect(world(setup).questions).toMatchObject([{ journal_id: 201, rows: [{ date: DAY, kind: "valuation" }] }]);
+    expect(world({ ...setup, start: { usd_cents: 0, eur_cents: 1000 } }).questions).toMatchObject([{ journal_id: 201, rows: [{ date: DAY, kind: "valuation" }] }]);
     expect(answered(setup, { 201: [FX] }).of(FX)).toMatchObject({ state: "booked", by: "owner" });
     expect(world({ ...setup, start: {} }).questions).toEqual([]);
   });

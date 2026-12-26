@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 136,
-    "toolsListBytes": 221248,
+    "toolsListBytes": 221249,
     "descriptionsBytes": 32003,
-    "inputSchemasBytes": 156430,
+    "inputSchemasBytes": 156431,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 13426
@@ -6724,8 +6724,7 @@
             "type": "number"
           },
           "carrying_eur": {
-            "description": "opening only: the owner's EUR value of that USD in the books, when the preview suggests another one.",
-            "minimum": 0,
+            "description": "Opening only. The signed EUR carrying value in the books, including any balance left at zero USD until valuation.",
             "type": "number"
           },
           "dry_run": {
