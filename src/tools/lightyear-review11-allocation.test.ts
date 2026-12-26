@@ -122,12 +122,14 @@ it("b1: a disputed ASML purchase holds the SAP sale from the same journal", asyn
     row.rows[0]![3] = "NL0010273215";
     return row;
   };
-  const args = (price: number) => input({ source: "csv", from: "2026-02-15", through: april }, [], [buy("03-10", 150), other(price), sale("04-10", 200)]);
+  const args = (price: number, readTo = "2026-10-30") => input({ source: "csv", from: "2026-02-15", through: april, readTo }, [], [buy("03-10", 150), other(price), sale("04-10", 200)]);
   const first = await call(start("fifo", 0), [], march, { ...basis(), ...monthly(march), mcp_activity: undefined, ...args(170) });
   postings(first, { 1550: 320, 1120: -320 });
   const held = await call(first, [], april, { mcp_activity: undefined, ...args(175) });
   waits(held, /confirm.*lots|restore/i);
-  postings(await call(held, [], april, { mcp_activity: undefined, ...args(170) }), { 1120: 200, 1550: -150, 8330: -50 });
+  const repeated = await call(held, [], april, { mcp_activity: undefined, ...args(170) });
+  waits(repeated, /confirm.*lots|restore/i);
+  postings(await call(repeated, [], april, { mcp_activity: undefined, ...args(170, TODAY) }), { 1120: 200, 1550: -150, 8330: -50 });
 });
 
 it.each(["a9", "b3"])("%s: confirm ordered lots before taking only part of tied FIFO purchases", async scenario => {

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+The Lightyear opening preview flags purchases when older entries are ambiguous or the amounts no longer match. An older or same-day export cannot clear a disputed amount by repeating the original figure. Saved readings now retain cash fund price corrections away from par.
+
 **Lightyear books the movements shown for the requested period.** If a March purchase settles in April, an April window can include that purchase. Other March entries stay open. The preview names movements that still need booking.
 
 Opening balances use continuous history from the first movement or a confirmed start. When a gap prevents comparison, the preview explains what to read. MCP can recognise older CSV bookings, including monthly totals from version 0.64. Two sales of the same quantity on one day can use their distinct times in the gains report.

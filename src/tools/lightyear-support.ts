@@ -119,7 +119,7 @@ export async function readSource(params: {
           rows = read(addUtcDays(since, 1));
           notes.push(`Something up to the start line cannot be read, so movements that appear late before it are not noticed: ${error.message}`);
         }
-        return { rows, from: activity.readFrom, through };
+        return { rows, from: activity.readFrom, through, observedOn: input.booked_through };
       },
     };
   }
@@ -132,7 +132,7 @@ export async function readSource(params: {
   return {
     rows, period: { from, to }, named, account: fromName ?? given, snapshot, ...(path === undefined ? {} : { path }), notes,
     bound: planBoundFileReference(params.file, snapshot, FILE_REFERENCE_OPERATIONS.lightyearStatement) as PlanData,
-    reading: () => ({ rows, from, through: isStrictDate(to) ? fileThrough(to, exported_on) : to }),
+    reading: () => ({ rows, from, through: isStrictDate(to) ? fileThrough(to, exported_on) : to, observedOn: exported_on }),
   };
 }
 

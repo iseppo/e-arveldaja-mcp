@@ -14,8 +14,7 @@ import { claimOf, isUnchanged, legacyIncome, legacyNumber, numberDigest, type Is
 import { earlierPool, earlierTrades } from "./earlier-records.js";
 import { agreesToCent } from "./fx.js";
 import { statementDayOf } from "./pool-order.js";
-import { matchJournalsByRef } from "./journal-matching.js";
-import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
 import type { Movement } from "./movements.js";
 import { buyFeeCents, tradeFeeInEur, type InvestmentTrade } from "./trade-extraction.js";
 
@@ -273,21 +272,28 @@ export function coverageOf(input: {
   const earlier = new Map<string, number[]>();
   if (input.earlier) {
     const keys = new Map(input.earlier.map(row => [row.broker_reference ?? row.reference, row.reference]));
-    const targets = input.earlier.map(row => ({ reference: row.broker_reference ?? row.reference, date: parseLightyearDate(row.date) }));
-    for (const { reference, journal } of matchJournalsByRef(input.journals.filter(journal => !numberDigest(numberOf(journal))), targets)) push(earlier, keys.get(reference)!, journal.id!);
-    // Missing CSV references leave the dated amounts available to MCP, one order per summary row.
+    // MCP generates local names because activity has no broker reference.
+    // Only then may a dated amount bridge two different names.
+    const localName = (ref: string) => /^(?:OR|CN|IN|RW|DD)-(?:MCP-[A-Za-z0-9-]+|[0-9a-f]{32}(?:-\d+)?)$/.test(ref);
+    const localKeys = new Set(input.earlier.filter(row => localName(row.broker_reference ?? row.reference)).map(row => row.reference));
+    const compatible = (ref: string, key: string) => keys.has(ref) ? keys.get(ref) === key : localName(ref) || localKeys.has(key);
+    // A reference narrows the search but cannot prove an amount. Use the same
+    // dated cash checks for CSV and MCP, one order per summary row.
     const byDay = new Map<string, Movement[]>(), matches = new Map<string, number[]>();
     for (const row of input.known) push(byDay, row.date, row);
-    const pool = new Map(earlierPool(scope).filter(row => row.state === "committed" && row.ref && (row.journal_id == null || byId.has(row.journal_id))).map(row => [row.ref!, row]));
+    const pool = new Map(earlierPool(scope).filter(row => row.state === "committed" && row.ref && (row.journal_id == null || byId.get(row.journal_id)?.registered)).map(row => [row.ref!, row]));
     const conversionNet = new Map<string, number>();
-    const converted = new Set<string>();
+    const converted = new Map<string, string>();
     const match = (date: string, paid: number, id: number, ref: string, type: string, quantity?: number, ticker?: string) => {
       const day = byDay.get(date) ?? [];
       // Older versions could fund one order partly from USD and partly from a conversion.
       const held = pool.get(ref), exchanged = paid - (held?.eur_cents ?? 0);
-      const conversions = day.filter(c => c.kind === "conversion" && c.eur === exchanged);
+      if (held?.journal_id != null && held.journal_id !== id) return;
+      const conversion = converted.get(ref);
+      const conversions = day.filter(c => c.kind === "conversion" && c.eur === exchanged && (!conversion || compatible(conversion, c.reference)));
       const exchange = conversions.length === 1 ? conversions[0] : undefined;
       const candidates = day.filter(m => {
+        if (!compatible(ref, m.reference)) return false;
         if (type === "income") {
           if (m.kind !== "income" || paid <= 0) return false;
         } else if (m.trade?.type !== type || m.trade.quantity !== quantity || m.trade.ticker !== ticker) return false;
@@ -301,42 +307,44 @@ export function coverageOf(input: {
       push(matches, candidates[0]!.reference, id);
       if (exchange && converted.has(ref)) push(matches, exchange.reference, id);
     };
+    const summaries = new Set<number>();
     for (const trade of earlierTrades()) {
       const id = trade.journal_id;
-      if (!id || !byId.has(id) || (trade.lightyear_account && trade.lightyear_account !== scope.lightyear_account)) continue;
-      const direct = (row: { reference: string; conversion_reference?: string }) => {
-        if (row.conversion_reference) converted.add(row.reference);
-        const key = keys.get(row.reference);
-        if (!key) return false;
-        push(earlier, key, id);
-        const conversion = row.conversion_reference && keys.get(row.conversion_reference);
-        if (conversion) push(earlier, conversion, id);
-        return true;
-      };
-      direct(trade);
-      for (const row of trade.mixed_summary?.rows ?? trade.monthly_summary?.rows ?? []) {
-        if (direct(row)) continue;
-        if ("cash_eur" in row) match(row.date, -Math.round(row.cash_eur * 100), id, row.reference, "Buy", row.quantity, row.ticker);
-        else if (Array.isArray(row.postings) && row.postings.every(Array.isArray)) {
-          const paid = row.postings.reduce((sum, [account, dimension, side, cents]) => account === scope.broker_account && dimension === scope.broker_dimension_id
-            ? sum + (side === "D" ? cents : -cents) : sum, 0);
+      if (!id || (trade.lightyear_account && trade.lightyear_account !== scope.lightyear_account)) continue;
+      const journal = byId.get(id);
+      if (!journal?.registered || journal.effective_date.slice(0, 10) !== trade.date) continue;
+      if (trade.conversion_reference) converted.set(trade.reference, trade.conversion_reference);
+      const rows = trade.mixed_summary?.rows ?? trade.monthly_summary?.rows;
+      if (!rows) continue;
+      summaries.add(id);
+      const members = rows.map(row => {
+        const paid = "cash_eur" in row ? -Math.round(row.cash_eur * 100)
+          : Array.isArray(row.postings) && row.postings.every(Array.isArray)
+            ? row.postings.reduce((sum, [account, dimension, side, cents]) => account === scope.broker_account && dimension === scope.broker_dimension_id
+              ? sum + (side === "D" ? cents : -cents) : sum, 0) : NaN;
+        return { row, paid };
+      });
+      try {
+        if (members.reduce((sum, member) => sum + member.paid, 0) !== journalBrokerNetCents(journal, broker)) continue;
+      } catch { continue; }
+      for (const { row, paid } of members) {
+        if ("cash_eur" in row) match(row.date, paid, id, row.reference, "Buy", row.quantity, row.ticker);
+        else {
+          if (row.conversion_reference) converted.set(row.reference, row.conversion_reference);
           if (row.tradeType === "Conversion") conversionNet.set(row.reference, paid);
           else match(row.date, paid, id, row.reference, row.tradeType, row.quantity, row.ticker);
         }
       }
     }
     for (const [ref, row] of pool) {
-      let key = keys.get(ref);
-      if (!key && (row.kind === "conversion_out" || row.kind === "conversion_in")) {
+      if (row.kind === "conversion_out" || row.kind === "conversion_in") {
         const net = conversionNet.get(ref) ?? row.journal_broker_net_cents ?? 0;
-        const conversions = byDay.get(statementDayOf(row.ts))?.filter(m => m.kind === "conversion" && m.usd === row.usd_cents && m.eur === net - row.eur_cents);
-        if (conversions?.length === 1) key = conversions[0]!.reference;
+        const conversions = byDay.get(statementDayOf(row.ts))?.filter(m => compatible(ref, m.reference) && m.kind === "conversion" && m.usd === row.usd_cents && m.eur === net - row.eur_cents);
+        if (conversions?.length === 1) earlier.set(conversions[0]!.reference, row.journal_id == null ? [] : [row.journal_id]);
       }
-      if (key) earlier.set(key, row.journal_id == null ? [] : [row.journal_id]);
     }
-    const used = new Set([...earlier.values()].flat());
     for (const j of input.journals) {
-      if (used.has(j.id!) || !legacyNumber(numberOf(j)) || !onBroker(j, scope)) continue;
+      if (!j.registered || summaries.has(j.id!) || !legacyNumber(numberOf(j)) || !onBroker(j, scope)) continue;
       const income = legacyIncome(numberOf(j));
       const title = /^Lightyear (Buy|Sell): (\S+) (\S+)/.exec(j.title ?? "");
       if (!income && (!title || !/^(?:LY:)?OR-/.test(numberOf(j)))) continue;
@@ -563,14 +571,24 @@ export function coverageOf(input: {
       }
     }
   }
+  const amountsOf = (rows: ListedMovement["rows"]) => rows.map(row =>
+    [row.ccy, row.quantity, row.gross_amount, row.fee, row.tax_amount, row.net_amount].join("|")).sort().join("/");
   for (const [key, row] of moves) {
     const tool = claims.get(key) ?? [], own = owners.get(key) ?? [], listed = list.get(key), naming_ = naming.get(key) ?? [], near_ = near.get(key) ?? [];
+    const changedAmounts = listed?.changed && listed.parts.some(part =>
+      Array.isArray(part.changed) && amountsOf(part.rows) !== amountsOf(part.changed));
+    const changeNotice = listed?.changed === "gone" ? "Lightyear does not show it any more"
+      : changedAmounts ? "Lightyear now shows it with other amounts" : "the Lightyear readings disagree about this movement";
     const gone = (lost.get(key) ?? []).filter(id => own.length ? own.some(owner => !inForce.get(owner)?.missing?.includes(`${key}|${id}`))
       : !byId.has(id) && savedOf.get(id)?.claims?.some(([ref, journal]) => ref === key && tool.includes(journal)));
     const disputed = (ids: readonly number[], message: string, isAsked = naming_.length + near_.length > 0): State => ({ state: "disputed", ids: [...new Set([...ids, ...naming_, ...near_])], message: isAsked && !message ? askText([...naming_, ...near_]) : message, ...(isAsked ? { asked: true as const } : {}) });
     const open = (): State => {
       if (occupied.has(key)) return disputed([occupied.get(key)!], `Entry ${occupied.get(key)} still has this movement's number but books something else. Ask the owner to renumber it and preview again.`);
-      if (listed?.changed) return disputed(tool, `${wrap(row.title ?? key)}. Lightyear showed this movement earlier ${listed.changed === "gone" ? "and does not show it any more" : "with other amounts"}. Compare it with Lightyear: book it by hand and answer the question about that entry, or confirm a later start.`);
+      if (listed?.changed) {
+        const reason = listed.changed === "gone" ? "Lightyear showed this movement earlier and does not show it any more"
+          : changedAmounts ? "Lightyear showed this movement earlier with other amounts" : "The Lightyear readings disagree about this movement";
+        return disputed(tool, `${wrap(row.title ?? key)}. ${reason}. Compare it with Lightyear: book it by hand and answer the question about that entry, or confirm a later start.`);
+      }
       const valuation = approved.get(key);
       if (valuation && !valuation.has_journal) return near_.length ? disputed([], "") : { state: "booked", by: "tool", ids: [] };
       const unread = input.unread.filter(journal => isNear(row, { date: journal.effective_date.slice(0, 10) }));
@@ -579,10 +597,11 @@ export function coverageOf(input: {
     const state: State = list.get(key)?.parts.some(part => conflicting.has(part.rows[0]!.reference))
       ? disputed([...tool, ...own], "The same broker reference identifies different movements. Check the original statement, correct the books and confirm a new start after them.")
       : displaced.has(key) && !own.length ? disputed(tool, "A movement disappeared and its time or quantity may have changed. Check both versions, correct the entry and answer own_entries, or confirm a later start.")
-      : earlier.has(key) ? { state: "booked", by: "tool", ids: [...new Set(earlier.get(key))] }
       : (listed?.count ?? 1) > 1 && !own.length ? disputed(tool, "Lightyear shows two movements that cannot be told apart. Book them by hand and answer the question about that entry with own_entries.")
       : listed && !isMovementKey(key) && !own.length ? disputed(tool, "The statement does not give a unique movement key. Check its time, ticker, currency and broker reference, or book it by hand and answer own_entries.")
       : listed?.changed && !own.length ? open()
+      : earlier.has(key) && !tool.length && !own.length && !earlier.get(key)!.some(id => inForce.has(id)) &&
+          naming_.every(id => earlier.get(key)!.includes(id)) ? { state: "booked", by: "tool", ids: earlier.get(key)! }
       : naming_.length ? disputed([...tool, ...own], "", true)
       : tool.length > 1 || (tool.length && own.some(id => !supplement(entries.get(id)!, key)) && (listed?.count ?? 1) === 1) ? disputed([...tool, ...own], `Entries ${names([...tool, ...own])} both book this movement. Show the owner both, and delete the one that is there twice.`)
       : gone.length ? disputed([...tool, ...own, ...gone], `Entry ${names([...tool, ...own])} booked this movement together with entry ${names(gone)}, which is gone or was changed. Restore it or confirm a new start.`)
@@ -594,7 +613,7 @@ export function coverageOf(input: {
       if (row.kind === "none") states.set(key, { state: "none" });
     }
     if (listed?.changed) notes.push(`${wrap(key)}: ${wrap(row.title ?? key)}`);
-    if (listed?.changed && tool.length + own.length) notes.push(`${wrap(key)} has entry ${names([...tool, ...own])}, but Lightyear ${listed.changed === "gone" ? "does not show it any more" : "now shows it with other amounts"}. Show the owner.`);
+    if (listed?.changed && tool.length + own.length) notes.push(`${wrap(key)} has entry ${names([...tool, ...own])}, but ${changeNotice}. Show the owner.`);
   }
   for (const key of all.keys()) if (!states.has(key)) states.set(key, { state: "none" });
   // A conversion that a trade or income takes with it shares its state.

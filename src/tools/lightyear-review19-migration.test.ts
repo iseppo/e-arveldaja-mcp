@@ -82,6 +82,9 @@ for (const source of ["csv", "mcp"] as const) {
     it("b19: 0.64 " + kind + " counts once in " + source, () => purchase(source, kind));
 }
 
+it.each(["Buy", "Monthly", "Mixed"] as const)("a corrected CSV amount reopens a legacy %s purchase", kind =>
+  purchase("csv", kind, 100, 0, undefined, 1));
+
 it("Z3: old references leave the dated amount available to the matching movement", async () => {
   for (const seed of seeds) {
     const { pick } = generate(seed);

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { savedMovements } from "../lightyear/movement-list.js";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { files, forgetBooks, input, start, TODAY, tool, type Payload } from "../__fixtures__/lightyear-books.js";
@@ -39,6 +40,39 @@ const cash = (day: string, value: number) => {
   return row;
 };
 const first = "2026-03-01", data = (rows: ReturnType<typeof order>[], through = mar, from = first) => input({ source: "csv", from, through }, [], rows);
+
+it.each(["excluded draft", "duplicate journal", "wrong amount", "two orders in one second", "different CSV reference"])("does not certify full legacy coverage with %s", async kind => {
+  const date = "2026-03-10", amount = kind === "wrong amount" ? 2 : 100;
+  const entry = { ...hand(8960, date, posting(1550, amount), posting(1120, -amount)), registered: kind !== "excluded draft",
+    title: "Lightyear Buy: 1.000000 SAP [efs_fair_value]", document_number: "LY:OR-9SLK3PQ7RT" };
+  const journals = [entry, deposit(first, 500), ...kind === "duplicate journal" ? [{ ...entry, id: 8961 }] : []];
+  const env = tool("revaluation", start("fifo", null, journals));
+  const rows = [cash(first, 500), order(date, "SAP", 100)];
+  if (kind === "different CSV reference") rows[1]!.rows[0]![1] = "OR-8ZCGK89LYA";
+  if (kind === "two orders in one second") {
+    const second = order(date, "SAP", 101);
+    second.rows[0]![1] = "OR-8ZCGK89LYA";
+    rows.push(second);
+  }
+  const args = { ...data(rows), ...opening, as_of: mar };
+  const initial = await env.book(args);
+  const { dry } = kind === "excluded draft" ? await env.book({ ...args, own_entries: [identify(initial.dry.payload, 8960)] }) : initial;
+  if (dry.payload.status === "review") expect(dry.payload.plan_handle).toBeUndefined();
+  else expect(dry.payload.not_booked_count, JSON.stringify(dry.payload)).toBeGreaterThan(0);
+  expect(env.created).toHaveLength(0);
+});
+
+it.each(["2026-04-10", "2026-04-20"])("a CSV exported on %s cannot undo the April 20 correction", async exported => {
+  const base = start("fifo", 0), env = tool("distributions", base);
+  const statement = (price: number, readTo: string) => input({ source: "csv", from: "2026-02-15", through: mar, readTo }, [], [order("2026-03-10", "SAP", price)]);
+  await env.book(statement(100, "2026-04-10"));
+  await env.book(statement(110, "2026-04-20"));
+  const scope = { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null };
+  expect([...savedMovements(scope).values()][0]?.changed).toBeTruthy();
+  const trades = tool("trades", { ...base, env });
+  await trades.book({ ...statement(100, exported), reporting_method: "efs_fair_value" });
+  expect(trades.created).toHaveLength(0);
+});
 
 it.each(["csv", "mcp"] as const)("X5 a b: the 0.64 purchase is already booked at a funded %s opening", async source => {
   const date = "2026-03-10", day = "2026-03-02";

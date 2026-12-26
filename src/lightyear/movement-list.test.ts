@@ -36,11 +36,50 @@ describe("the list of movements", () => {
     expect(second.added).toEqual([late.reference]);
     const third = read(second.list, [late], "2026-03-01", "2026-03-31", second.covered);
     expect(third.list.get(KEY)).toMatchObject({ rows: [{ net_amount: 8 }], changed: "gone" });
-    const fourth = read(third.list, [{ ...MARCH, net_amount: 9 }], "2026-03-10", "2026-03-10", second.covered);
+    const day = { from: "2026-03-10", through: "2026-03-10" };
+    const fourth = withReading(third.list, { ...day, observedOn: "2026-04-03", rows: [{ ...MARCH, net_amount: 9 }] }, SINCE, second.covered);
     expect(fourth.list.get(KEY)).toMatchObject({ rows: [{ net_amount: 8 }], changed: [{ net_amount: 9 }] });
     expect(fourth.list.get(late.reference)).not.toHaveProperty("changed");
     // Shown again as at first, with another rate and price.
-    expect(read(fourth.list, [{ ...MARCH, fx_rate: 1.2, price_per_share: 3 }], "2026-03-10", "2026-03-10").list.get(KEY)).not.toHaveProperty("changed");
+    const restored = { ...day, rows: [{ ...MARCH, fx_rate: 1.2, price_per_share: 3 }] };
+    expect(withReading(fourth.list, restored, SINCE, fourth.covered).list.get(KEY)?.changed).toBeTruthy();
+    expect(withReading(fourth.list, { ...restored, observedOn: "2026-04-04" }, SINCE, fourth.covered).list.get(KEY)?.changed).toBeUndefined();
+  });
+  it.each([true, false])("retains the observation date after an undated reading (present: %s)", present => {
+    const updated = row("2026-03-10", 11);
+    let list: MovementList = new Map();
+    const observe = (rows: AccountStatementRow[], observedOn?: string) => {
+      list = withReading(list, { from: "2026-02-15", through: "2026-03-31", rows, observedOn }, SINCE, SINCE).list;
+    };
+    observe([MARCH], "2026-04-10");
+    observe([updated], "2026-04-20");
+    observe(present ? [updated] : []);
+    observe([updated], "2026-04-11");
+    observe([MARCH], "2026-04-12");
+    expect(list.get(KEY)).toMatchObject({ observedOn: "2026-04-20", changed: present ? [{ net_amount: 11 }] : "gone" });
+  });
+  it("holds a same-day reappearance for review until a later reading confirms it", () => {
+    const period = { from: "2026-02-15", through: "2026-03-31", observedOn: "2026-04-20" };
+    const original = { ...period, rows: [MARCH] };
+    const first = withReading(new Map(), original, SINCE, SINCE);
+    const missing = withReading(first.list, { ...period, rows: [] }, SINCE, first.covered);
+    saveMovements(SCOPE, missing.list, SINCE, missing.covered);
+    const older = withReading(savedMovements(SCOPE), { ...original, observedOn: "2026-04-19" }, SINCE, missing.covered);
+    expect(older.list.get(KEY)?.changed).toBe("gone");
+    const repeated = withReading(older.list, original, SINCE, missing.covered);
+    expect(repeated.list.get(KEY)?.changed).toMatchObject([{ net_amount: 8 }]);
+    const confirmed = withReading(repeated.list, { ...original, observedOn: "2026-04-21" }, SINCE, missing.covered);
+    expect(confirmed.list.get(KEY)?.changed).toBeUndefined();
+  });
+  it("preserves a corrected USD cash fund price across saves", () => {
+    const sale = row("2026-03-10", 8, { reference: "OR-20260310T090000-SELL-USD-ICSUSSDP-8", broker_reference: "OR-TESTPRSW",
+      isin: "IE00B44QSF52", ticker: "ICSUSSDP", type: "Sell", ccy: "USD", quantity: 8 });
+    for (const price_per_share of [1, 1.0001]) {
+      const { list, covered } = read(savedMovements(SCOPE), [{ ...sale, price_per_share }], "2026-02-15", "2026-03-31");
+      saveMovements(SCOPE, list, SINCE, covered);
+    }
+    const saved = savedMovements(SCOPE).get(sale.reference)!;
+    expect(Array.isArray(saved.changed) ? saved.changed : saved.rows).toMatchObject([{ price_per_share: 1.0001 }]);
   });
   it("keeps both versions when a complete day shows fewer movements sharing a key", () => {
     const twin = { ...MARCH, broker_reference: "IN-other" }, first = read(new Map(), [MARCH], "2026-02-15", "2026-03-20"), second = read(first.list, [MARCH, twin], "2026-02-15", "2026-03-20");

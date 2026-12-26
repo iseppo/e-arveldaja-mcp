@@ -38,7 +38,7 @@ it.each([90, 91])("c2: FIFO respects individual debits, first cost €%i", async
   expect(held.created, held.text).toEqual([]);
   expect(held.text).toMatch(/confirm.*lots/i);
   const lots = [first, second].map((n, i) => ({ reference: "K-" + i, isin: "US0079031078", acquired_on: i ? d2 : d1, quantity: String(i + 1), carrying_cents: n * 100 }));
-  const confirmed = await h.call({ ...reading(rows.slice(0, 2), mar), cost_basis: { ...basis, as_of: mar, lots } });
+  const confirmed = await h.call({ ...reading(rows, mar), cost_basis: { ...basis, as_of: mar, lots } });
   expect(confirmed.result.cost_basis?.closing_lots, confirmed.text).toMatchObject(lots.map(({ carrying_cents }) => ({ carrying_cents })));
   const booked = await h.call(reading(rows));
   expect(booked.created, booked.text).toHaveLength(1);
@@ -67,7 +67,8 @@ it.each([true, false])(`U4: separate debits survive short and long windows in ${
     const run = async (short: boolean) => {
       const amounts = [first / 100, second / 100];
       const h = history(seed, cost * 300, first + second, [journal(...(seed % 3 ? amounts.reverse() : amounts))]);
-      const rows = purchases(cost), all = reading([...rows, sale(cost * 1.25)], apr, source);
+      // Only the requested window changes. MCP still reports the later sale.
+      const rows = [...purchases(cost), sale(cost * 1.25)], all = reading(rows, apr, source);
       const saved = await h.call({ ...(short ? reading(rows, mar, source) : all), cost_basis: basis }, "trades", assignment);
       expect(saved.created, saved.text).toEqual([]);
       const held = short ? await h.call(all) : saved;

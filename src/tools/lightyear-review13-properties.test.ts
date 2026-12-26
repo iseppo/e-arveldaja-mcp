@@ -179,7 +179,9 @@ it(`T5: a shared capitalised fee preserves individual principals over short and 
           hand(8961, d2, posting(1550, cost * .7), posting(1120, -cost * .7)),
           hand(8962, mar, posting(1550, 1.6), posting(1120, -1.6))]);
       const args = { ...reading([...rows, sale], jun, source), reporting_method: "efs_micro_abridged_cost" };
-      const first = await h.call({ ...args, ...(short ? reading(rows, mar, source) : {}), cost_basis: basis },
+      // The MCP reading covers today even when only March is requested for booking.
+      const march = reading([...rows, sale], mar, source);
+      const first = await h.call({ ...args, ...(short ? march : {}), cost_basis: basis },
         "trades", { 8960: [one], 8961: [two], 8962: [one, two] });
       const held = short ? await h.call(args) : first;
       expect(held.created, held.text).toEqual([]);
@@ -187,7 +189,7 @@ it(`T5: a shared capitalised fee preserves individual principals over short and 
       const lots = [d1, d2].map((date, i) => ({ acquired_on: date, quantity: "1", reference: date, isin: "US0079031078", carrying_cents: cost * (i ? 70 : 90) + 80 }));
       const confirmed = { ...basis, as_of: mar, lots };
       if (short) {
-        await h.call({ ...args, ...reading(rows, mar, source), cost_basis: confirmed });
+        await h.call({ ...args, ...march, cost_basis: confirmed });
         await h.check(3, 0, 0, 0, [cost * 90 + 80, cost * 70 + 80]);
       }
       const sold = await h.call(short ? args : { ...args, cost_basis: confirmed });
