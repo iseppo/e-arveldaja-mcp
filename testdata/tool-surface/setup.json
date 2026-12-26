@@ -2,12 +2,12 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 136,
-    "toolsListBytes": 222893,
+    "toolsListBytes": 223333,
     "descriptionsBytes": 31764,
-    "inputSchemasBytes": 158320,
+    "inputSchemasBytes": 158760,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 14512
+      "bytes": 14710
     },
     "serverInstructionsBytes": 762,
     "promptMetadataBytes": 13107,
@@ -6036,7 +6036,7 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Reconfirm lots after investment corrections, including before the start, or when FIFO purchase lines cannot be matched. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
+            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Name corrections against the purchase or confirm later lots after reconciling the investment balance. Confirm lots for ambiguous FIFO or mixed-security purchase lines. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
             "properties": {
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -6139,7 +6139,7 @@
                 "description": "mcp_activity read from 2020-01-01 only: compute the first opening lots instead of typing them. Replaces lots and balances_and_fees_reconciled.",
                 "properties": {
                   "confirmed_opening": {
-                    "description": "opening_confirmation from the answer with the holdings, after the owner confirmed them. Without it only the holdings are returned.",
+                    "description": "opening_confirmation after the owner has checked the holdings against the books. Check again if the journals change. Without it only the holdings are returned.",
                     "pattern": "^[a-f0-9]{64}$",
                     "type": "string"
                   },
@@ -6418,7 +6418,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For income paid straight to the bank name both income and withdrawal. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For a separate correction name the original purchase even if booked. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6649,7 +6649,7 @@
             "type": "array"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For income paid straight to the bank name both income and withdrawal. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For a separate correction name the original purchase even if booked. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {
@@ -6891,7 +6891,7 @@
             "type": "integer"
           },
           "own_entries": {
-            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For income paid straight to the bank name both income and withdrawal. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
+            "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. An empty list excludes the whole journal until it changes. Wait if it may cover unsettled rows. For a separate correction name the original purchase even if booked. For income paid straight to the bank name both income and withdrawal. For accrued income name the accrual and collection. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
             "items": {
               "additionalProperties": false,
               "properties": {

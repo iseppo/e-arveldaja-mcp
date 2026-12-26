@@ -188,7 +188,8 @@ it.each([[100.02, "", true], [100.03, "Other", false], [99, "SAP", true], [99, "
     created(booked, posting(1550, 100), posting(1120, -100));
     booked.env.ledger.set(8902, { ...journal, id: 8902, title: "Lightyear" });
     const repeat = await call(booked, rows);
-    expect(repeat.dry.needs_decision ?? []).toEqual([]);
+    const unrelated = answer(repeat.dry, 8902);
+    expect((await call(repeat, rows, csv, { own_entries: [unrelated] })).dry.needs_decision ?? []).toEqual([]);
     expect(repeat.env.created).toEqual([]);
   });
 

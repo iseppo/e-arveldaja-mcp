@@ -171,13 +171,14 @@ describe("contradicting or incomplete evidence of the method", () => {
     register(tool);
     const [booked] = entries(tool);
     load([trade("2026-04-10", "Sell")]);
-    const april = (method: string, extra: object) => tool.run({ file_path: file("2026-04-01", "2026-04-30"),
-      cost_basis: basis(method, "2026-03-31", method === "fifo" ? [lot("3", 15000)] : january.cost_basis!.closing_lots, extra) });
+    const april = (method: string, extra: object, lots = january.cost_basis!.closing_lots) => tool.run({ file_path: file("2026-04-01", "2026-04-30"),
+      cost_basis: basis(method, "2026-03-31", method === "fifo" ? [lot("3", 15000)] : lots, extra) });
     for (const journals of [[booked!, saleJournal(day)], [saleJournal(day), booked!]]) {
       tool.ledger.clear();
       for (const j of journals) tool.ledger.set(j.id!, j);
       refusedNamingBoth(await april("fifo", reopened));
-      const unexplained = await april("weighted_average", {});
+      expect(text(await april("weighted_average", {}))).toContain("differs from the investment postings");
+      const unexplained = await april("weighted_average", {}, [lot("1", 5000)]);
       expect(unexplained.payload.plan_handle).toBeUndefined();
       expect(text(unexplained)).toMatch(new RegExp(`${day}.*FIFO.*new start`));
     }
@@ -433,6 +434,9 @@ describe("change of cost method at the start of a financial year", () => {
     register(tool);
     load([trade("2026-02-10", "Sell")], gains("2026-02-10"));
     const other = { file_path: file("2026-02-01", "2026-02-28", "OTHERACC") };
+    // These two accounts share a broker account. Reconcile January before testing February's method.
+    expect(text(await tool.run({ ...other, capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" }))).toContain("Check investment entry");
+    newStart(tool, "2026-01-31", "OTHERACC");
     refusedNamingBoth(await tool.run({ ...other, capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" }));
     refusedNamingBoth(await tool.run({ ...other, cost_basis: basis("fifo", "2026-01-31", [lot("2", 10000)]) }));
     const follows = await tool.run({ ...other, cost_basis: basis("weighted_average", "2026-01-31", [lot("2", 10000)]) });
@@ -597,6 +601,8 @@ describe("cost method of Lightyear's gains report", () => {
     register(tool);
     withoutPeriods();
     tool.ledger.set(5, saleJournal("2026-04-05"));
+    expect(text(await tool.run(sell("2026-05-10", AVERAGE)))).toContain("Check investment entry 5");
+    newStart(tool, "2026-04-30");
     const args = sell("2026-05-10", AVERAGE);
     expect(text(await tool.run(args))).toMatch(/contradict themselves.*2026-04-05.*earlier_gains_method/);
     await ok(tool.book({ ...args, ...byAverage }), 1);
@@ -729,6 +735,8 @@ describe("cost method per sale day, over all evidence", () => {
     expect(exec.payload).toMatchObject({ category: "plan_drift", mutation_occurred: false });
     expect(tool.create).not.toHaveBeenCalled();
     expect(storedPeriods()).toEqual([]);
+    expect(text(await tool.run(args))).toContain("Check investment entry 5");
+    newStart(tool, "2026-03-31");
     await ok(tool.book(args));
     expect(storedPeriods()).toEqual([{ method: "weighted_average", from: null }]);
     expect(JSON.stringify(factsOf("sale_cost"))).not.toContain("OR-OTHER");
@@ -746,7 +754,7 @@ describe("cost method per sale day, over all evidence", () => {
   });
 
   it("keeps the owner's statement when the draft booked with it is deleted", async () => {
-    const tool = env([saleJournal("2026-03-10")]);
+    const tool = env([saleJournal("2026-03-10")], "2026-03-31");
     load([trade("2026-04-10", "Buy")]);
     const purchase = { file_path: file("2026-04-01", "2026-04-30") };
     await ok(tool.book({ ...purchase, ...stated() }));
@@ -998,6 +1006,8 @@ describe("the saved method against the books, checked again before every write",
     await bookNovember(tool);
     withoutPeriods();
     tool.ledger.set(50, saleJournal("2026-03-10", { id: 50, title: "Lightyear Sell: AMD (kaalutud keskmine)" }));
+    expect(text(await tool.run(sale("2026-04-10", AVERAGE)))).toContain("Check investment entry 50");
+    newStart(tool, "2026-03-31");
     for (const day of ["2026-04-10", "2026-05-10"]) { await ok(tool.book(sale(day, AVERAGE))); register(tool); }
     expect(storedPeriods()).toEqual([{ method: "weighted_average", from: null, mixed_until: "2025-11-10" }]);
   });
@@ -1349,12 +1359,20 @@ describe("the saved method against the books, checked again before every write",
       await ok(tool.book(sale("2026-04-10", AVERAGE)));
     });
 
+    // This computer has not yet read the orders booked on the other one.
+    const readOtherSales = async (tool: Env) => {
+      load([trade("2025-11-10", "Sell"), trade("2026-03-10", "Sell")]);
+      const run = await ok(tool.book({ file_path: file("2025-11-01", "2026-03-31") }), 0);
+      expect(run.duplicates_skipped).toBe(2);
+    };
+
     it("imports an export without a saved method after the owner saves the same one here", async () => {
       const tool = await twoComputers(false);
       expect((await transfer({ mode: "import" })).notes.join(" ")).toMatch(/belong together.*replace_state_stores/);
       await tool.book(empty("2026-01", { ...stated(), ...january, capital_gains_file: AVERAGE }));
       expect(storedPeriods()).toEqual([fifo, since("2026-01-01")]);
       await importAll();
+      await readOtherSales(tool);
       await ok(tool.book(sale("2026-04-10", AVERAGE)));
     });
 
@@ -1373,12 +1391,15 @@ describe("the saved method against the books, checked again before every write",
 
     it("holds bookings when the imported periods contradict this computer’s booked trades", async () => {
       const tool = await twoComputers();
+      await readOtherSales(tool);
       await ok(tool.book(sale("2025-06-10", AVERAGE)));
       const refused = await transfer({ mode: "import", replace_state_stores: [names[1]] });
       expect(refused.held).toEqual([]);
       expect(refused.will_write.state_stores).toContain(names[1]);
       await importAll({ replace_state_stores: [names[1]] });
-      const stopped = await tool.run(sale("2026-05-10", AVERAGE));
+      const args = sale("2026-05-10", AVERAGE);
+      load(["2025-06-10", "2025-11-10", "2026-03-10", "2026-05-10"].map(day => trade(day, "Sell")), gains("2026-05-10"));
+      const stopped = await tool.run({ ...args, file_path: file("2025-06-01", "2026-05-10") });
       expect(stopped.payload.plan_handle).toBeUndefined();
       expect(text(stopped)).toMatch(/OR-20250610T100000-SELL.*weighted average.*FIFO/s);
     });

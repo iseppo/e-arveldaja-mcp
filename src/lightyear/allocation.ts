@@ -1,4 +1,4 @@
-import { accountCents, type BookedGroup, type Coverage } from "./coverage.js";
+import { accountCents, possibleAmount, type BookedGroup, type Coverage } from "./coverage.js";
 import type { CostMethod } from "./cost-basis.js";
 import { isPosting } from "./journal-evidence.js";
 
@@ -55,7 +55,9 @@ export function allocate<T, R>(coverage: Books, rows: Member<T>[], account: Inve
   }
   const totals = new Map<BookedGroup, { posted: number; cash: number; proportional: boolean }>();
   const fail = (group: BookedGroup, detail: string) => {
-    const remedy = group.changed?.length ? `Lost or changed entries ${group.changed.join(", ")}. Restore the entries, book what is missing and assign it with own_entries, or confirm a new start.` : broker ? correct : reconcile;
+    const remedy = group.changed?.length ? `Lost or changed entries ${group.changed.join(", ")}. Restore the entries, book what is missing and assign it with own_entries, or confirm a new start.`
+      : !broker ? reconcile : !group.broker_cents && group.keys.some(key => coverage.movements?.get(key)?.kind === "income")
+        ? "For accrued income, post the receipt (debit broker, credit receivable) with Lightyear in the title and name both entries with own_entries." : correct;
     if (!failed.has(group)) failed.set(group, `Entry ${group.ids.join(" and ")} ${detail} ${remedy}`);
   };
   const split = (group: BookedGroup, items: Member<T>[], posted: number, weights: (number | undefined)[]) => {
@@ -90,7 +92,14 @@ export function allocate<T, R>(coverage: Books, rows: Member<T>[], account: Inve
       posted = values.reduce((sum, value) => sum + value, 0);
       const portions = items.length > 1 && values.length > 1 ? group.journals.map((journal, i) => ({ value: values[i]!,
         owners: items.filter(item => { const state = coverage.of(item.key); return state.state === "booked" && state.ids.includes(journal.id!); }) })) : [];
-      if (portions.some(part => part.owners.length !== items.length)) {
+      if (group.monthly && portions.length && portions.filter(p => p.owners.length > 1).length === 1) {
+        // The monthly principal already includes each calculated debit. Apply a separate correction to its owner.
+        for (const { owners, value } of portions) if (owners.length === 1) {
+          const { row, debit } = owners[0]!;
+          if (debit === undefined) fail(group, "has no purchase price to correct.");
+          else fixed.set(row, (fixed.get(row) ?? debit) + value);
+        }
+      } else if (portions.some(part => part.owners.length !== items.length)) {
         // Keep each order's own principal. Shared entries can only add the fees they explain.
         const charged = new Set<T>();
         for (const { owners, value } of portions) if (owners.length === 1) {
@@ -111,23 +120,22 @@ export function allocate<T, R>(coverage: Books, rows: Member<T>[], account: Inve
           }
           if (sum !== value) fail(group, `adds ${euros(value)} EUR in shared fees, but the statement shows ${euros(sum)} EUR.`);
         }
-      } else if (first && items.every(item => item.security === first.security)) {
-        if (group.by === "owner" && account.opening?.method === "fifo" && items.length > 1 && first.debit !== undefined && lines.some(row => row.length > 1)) {
-          // Remove exact matches. One remaining line is determined only if its order has a unique price.
-          const amounts = lines.flat();
-          const rest = items.filter(({ row, debit }) => {
-            const index = debit === undefined ? -1 : amounts.indexOf(debit);
-            if (index < 0) return true;
-            fixed.set(row, amounts.splice(index, 1)[0]!);
-            return false;
-          });
-          if (pure && rest.length === 1 && amounts.length === 1 && rest[0]!.debit !== undefined && items.filter(item => item.debit === rest[0]!.debit).length === 1)
-            fixed.set(rest[0]!.row, amounts[0]!);
-          else if (rest.length || amounts.length) fail(group, "has separate investment lines that cannot be matched to the individual purchases.");
-        } else proportional = pure;
+      } else {
+        const same = items.every(item => item.security === first!.security);
+        const buys = items.filter(item => item.debit !== undefined);
+        if (group.by === "owner" && (!same || account.opening?.method === "fifo") && buys.length > 1 && lines.some(row => row.length > 1)) {
+          // With one tolerance a matching exists in sorted order. Any ambiguity permits an adjacent swap.
+          const amounts = lines.flat().filter(c => c > 0).sort((a, b) => a - b);
+          buys.sort((a, b) => a.debit! - b.debit!);
+          const fits = (i: number, j: number) => possibleAmount(amounts[i]!, buys[j]!.debit!);
+          if (amounts.length !== buys.length || buys.some((_, i) => !fits(i, i) || i > 0 && fits(i, i - 1) && fits(i - 1, i)))
+            fail(group, "has separate investment lines that cannot be matched to the individual purchases.");
+          else buys.forEach(({ row }, i) => fixed.set(row, amounts[i]!));
+        } else proportional = same && pure;
       }
     }
-    if (first && items.length === 1 && (proportional || (broker && !group.monthly && !group.changed && group.keys.length === 1))) fixed.set(first.row, posted - cash);
+    if (first && items.length === 1 && (proportional || (broker && !group.monthly && !group.changed && group.keys.length === 1 &&
+      (posted || coverage.movements?.get(first.key)?.kind !== "income")))) fixed.set(first.row, posted - cash);
     else if (proportional && first?.debit !== undefined) split(group, items, posted, items.map(item => item.debit));
     totals.set(group, { posted, cash, proportional });
   }

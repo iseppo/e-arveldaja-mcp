@@ -16,7 +16,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import { toolError } from "../tool-error.js";
-import { ordersDigest } from "../lightyear/coverage.js";
+import { ordersEvidence } from "../lightyear/coverage.js";
 import { changed, factsOf } from "../lightyear/account-facts.js";
 import {
   costBasisArgument, CostBasisError, COST_METHOD_NAMES, earlierGainsMethodSchema, methodChangeSchema, openingLots,
@@ -32,7 +32,7 @@ import { samePositions, type Opening } from "../lightyear/positions.js";
 import type { Run } from "../lightyear/run.js";
 import { rowName } from "../lightyear/start.js";
 import { planLightyearTrades, type LightyearTradesPlanInput } from "../lightyear/trade-planner.js";
-import type { TradeResultRow, TradesProjection } from "../lightyear/trade-projection.js";
+import type { TradeResultRow } from "../lightyear/trade-projection.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { gainsAccountConflict, gainsMethodFromFileName } from "../lightyear/file-names.js";
 import { resolveFinancialYearContaining } from "./annual-report.js";
@@ -112,13 +112,13 @@ function bookingFrequencyMismatch(history: readonly LightyearBookingFrequencyEnt
 }
 
 /** The confirmed positions that a plan is calculated from: the saved ones, unless the owner gives the first ones or changes the method. */
-function openingOf(run: Run, given: CostBasisInput | undefined, target: { account: number; dimension: number | null }, planned: (opening: Opening, to: string) => TradesProjection): Opening | undefined {
+function openingOf(run: Run, given: CostBasisInput | undefined, target: { account: number; dimension: number | null }): Opening | undefined {
   const fact = factsOf("lots", run.scope).find(row => row.as_of >= run.since);
   const orders = [...run.coverage.movements.values()].filter(row => row.kind === "trade" && !row.is_cash_fund && row.date > run.since);
-  const versions = (day: string) => ordersDigest(run.coverage, orders, day, target);
-  const stale = fact && changed(fact, versions(fact.as_of));
+  const evidence = (day: string) => ordersEvidence(run.coverage, orders, run.since, day, target);
+  const old = fact && evidence(fact.as_of), stale = fact && changed(fact, old?.ledger_sha256);
   if (stale && !given) throw new CostBasisError(`The orders or investment entries up to ${fact.as_of} changed. Confirm the reconciled lots again with cost_basis, after checking the corrected entries, or give lots from before the affected orders.`);
-  const saved = fact && !stale ? { as_of: fact.as_of, method: fact.method, reconciliation_id: fact.reconciliation_id, lots: fact.lots, ledger_sha256: fact.ledger_sha256 } : undefined;
+  const saved = fact && !stale ? { as_of: fact.as_of, method: fact.method, reconciliation_id: fact.reconciliation_id, lots: fact.lots, supporting: fact.supporting, ledger_sha256: fact.ledger_sha256 } : undefined;
   if (!given && !saved) return undefined;
   const report = new Set(factsOf("sale_cost", run.scope).filter(row => row.day > run.since).map(row => row.key));
   const purchases = new Set(run.rows.filter(row => row.type === "Buy").map(row => row.reference));
@@ -134,7 +134,9 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
     }
   }
   if (!given) return saved;
-  const { as_of, method, reconciliation_id, lots } = openingLots(given), opening = { as_of, method, reconciliation_id, lots, ledger_sha256: versions(as_of) };
+  const { as_of, method, reconciliation_id, lots } = openingLots(given);
+  const { ledger_sha256, supporting, changeFrom } = evidence(as_of);
+  const opening = { as_of, method, reconciliation_id, lots, ledger_sha256, supporting };
   if (as_of < run.since) throw new CostBasisError(`The opening lots must be those of the start line (${run.since}) or of a later day.`);
   if (as_of > run.covered) throw new CostBasisError(`The opening lots cannot be later than ${run.covered}, the last complete day of the reading.`);
   if (!saved || as_of > saved.as_of || given.method_change || method !== saved.method) {
@@ -143,13 +145,18 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
       "Book them first, with opening lots from before them. Once they are in the books, the opening lots must include them.");
   }
   if (!saved || given.method_change || method !== saved.method) return opening;
+  if (as_of > saved.as_of) {
+    // A new reconciliation replaces individual costs, but the investment balance must still agree.
+    const total = (rows: typeof lots) => rows.reduce((sum, lot) => sum + lot.carrying_cents, 0);
+    const change = changeFrom(old!.journals);
+    if (change !== undefined && total(lots) - total(saved.lots) !== change)
+      throw new CostBasisError(`The change in holdings through ${as_of} differs from the investment postings. Check all corrections and confirm reconciled lots, or confirm a new start after the corrections.`);
+    return opening;
+  }
   // The same positions given again, or those of a later day as an earlier answer returned them.
   const wayOut = `The positions of ${saved.as_of} are saved and carried on from there, so cost_basis can be left out. If the saved ones are wrong, confirm a new start (book_lightyear_fx_revaluation, mode "opening") and give the positions of that day.`;
   if (as_of < saved.as_of) throw new CostBasisError(`These opening lots are from ${as_of}. ${wayOut}`);
-  const known = as_of === saved.as_of ? saved.lots : planned(saved, as_of), at = Array.isArray(known) ? known : known.commands.length ? undefined : known.cost_basis?.closing_lots;
-  // All earlier orders are booked, but their journal or order in time may not establish individual costs.
-  if (!at) return opening;
-  if (!samePositions(at, lots, method)) throw new CostBasisError(`These opening lots of ${as_of} are not what the books give for that day. ${wayOut}`);
+  if (!samePositions(saved.lots, lots, method)) throw new CostBasisError(`These opening lots of ${as_of} are not what the books give for that day. ${wayOut}`);
   return saved;
 }
 
@@ -174,7 +181,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       loss_account: z.number().optional().describe("Realized loss account, debited on a sell loss (default: auto-detect 'Kulu aktsiatelt ja osadelt', standard 8335)"),
       fee_account: z.number().optional().describe("Expensed trade and FX-conversion fees (default 8335). Micro abridged cost includes purchase platform fees in the investment."),
       reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional().describe("Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees."),
-      cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Reconfirm lots after investment corrections, including before the start, or when FIFO purchase lines cannot be matched. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters."),
+      cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. Name corrections against the purchase or confirm later lots after reconciling the investment balance. Confirm lots for ambiguous FIFO or mixed-security purchase lines. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters."),
       monthly_mixed: monthlyMixedSchema.optional().describe("One month-end entry for all trades and conversions of a closed month. Requires reporting_method. Income and transfers remain separate."),
       monthly_page: z.number().int().min(1).optional().describe("With monthly_mixed: the page of the month's list to show."),
       skip_tickers: z.string().optional().describe("Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default."),
@@ -198,6 +205,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           : "For one entry of a month from MCP pass the reconciled pages of that closed month and lightyear_account. Omit files. ") + (activity && monthly_mixed ? activity.evidence.note + " " : "") + activityHelp);
       }
       let cost_basis: CostBasisInput | undefined;
+      let checkOpening: ((run: Awaited<ReturnType<typeof runOf>>) => ReturnType<typeof toolError> | undefined) | undefined;
       const { opening_from_history, ...typedOpening }: Partial<z.infer<typeof costBasisArgument>> = cost_basis_argument ?? {};
       if (opening_from_history) {
         if (!activity || !input || !reporting_method || typedOpening.lots) return planErrorResult("lightyear_cost_basis_review", "opening_from_history needs mcp_activity read from the beginning, an explicit reporting_method and no lots.");
@@ -206,26 +214,29 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           if (as_of !== dayBefore(activity.period.from)) throw new CostBasisError(`as_of must be ${dayBefore(activity.period.from)}, the day before the period.`);
           const { confirmed_opening, ...splits } = opening_from_history;
           const opening = await openingFromHistory(wholeHistory(activity, input, as_of), activity.rows, { ...splits, method, reporting_method }, deps.ecb);
-          // The owner confirmed these holdings for this company, account, day and method, and for these accounts in the books.
           const inBooks = {
             investment_account, investment_dimension_id: await resolvedDimension(api, investment_account, investment_dimension_id),
             broker_account, broker_dimension_id: await resolvedDimension(api, broker_account, broker_dimension_id),
           };
           const named = (account: number, dimension: number | null) => account + (dimension === null ? "" : ` (dimension ${dimension})`);
-          const opening_confirmation = createHash("sha256").update(canonicalPlanJson(stripUndefinedDeep([String(api.journals.connectionFingerprint), lightyear_account!.toUpperCase(), activity.period.account_digest,
-            as_of, method, reporting_method, reconciliation_id, splits, opening.opening_sha256, inBooks]) as PlanData)).digest("hex");
-          if (confirmed_opening !== opening_confirmation) {
+          // Use the journals of the very same run that will cost the sale. Before the start we can only show an estimate.
+          checkOpening = run => {
+            if ("error" in run && run.code !== "lightyear_start_missing") return;
+            const opening_confirmation = "error" in run ? undefined : createHash("sha256").update(canonicalPlanJson(stripUndefinedDeep([String(api.journals.connectionFingerprint), lightyear_account!.toUpperCase(), activity.period.account_digest,
+              as_of, method, reporting_method, reconciliation_id, splits, opening.opening_sha256, inBooks, approvedEvidence(run)]) as PlanData)).digest("hex");
+            if (opening_confirmation && confirmed_opening === opening_confirmation) return;
             return { content: [{ type: "text", text: toMcpJson({
               status: "opening_confirmation_required", mutation_occurred: false, method, as_of, reconciliation_id,
               opening_confirmation, holdings: opening.holdings.map(holding => ({ ...holding, ticker: wrapUntrustedOcr(holding.ticker) ?? "" })), total_carrying_eur: opening.total_carrying_eur, lots: opening.lots,
               ...splits, ...inBooks,
-              ...(confirmed_opening ? { warning: "The holdings, or what they are used for, are not what was confirmed before." } : {}),
-              next_action: `Show the owner these holdings at the end of ${as_of}, with their lots. Compare the quantities with Lightyear and the total with investment account ${named(investment_account, inBooks.investment_dimension_id)} in the books (compute_account_balance, date_to ${as_of}). ` +
+              ...(confirmed_opening ? { warning: "The holdings, their supporting journals or what they are used for changed. Reconcile them again." } : {}),
+              next_action: !opening_confirmation ? 'First confirm the start with book_lightyear_fx_revaluation in mode "opening". Then repeat this preview.' :
+                `Show the owner these holdings at the end of ${as_of}, with their lots. Compare the quantities with Lightyear and the total with investment account ${named(investment_account, inBooks.investment_dimension_id)} in the books (compute_account_balance, date_to ${as_of}). ` +
                 `Purchases and sales will go through broker account ${named(broker_account, inBooks.broker_dimension_id)}. ` +
                 "They can differ if earlier trades were booked in another way (other fee treatment, other exchange rates, a revaluation): then use the books' values as lots. " +
                 "When the owner confirms, repeat this call with opening_from_history.confirmed_opening = opening_confirmation. Nothing is booked yet.",
             }) }] };
-          }
+          };
           cost_basis = { ...typedOpening, lots: opening.lots, balances_and_fees_reconciled: true } as CostBasisInput;
         } catch (error) {
           if (error instanceof CostBasisError) return planErrorResult("lightyear_cost_basis_review", error.message);
@@ -286,6 +297,8 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
 
         const run = await runOf({ api, source, scope: await scopeOf(api, source.account, broker_account, broker_dimension_id), answers: args,
           ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
+        const question = checkOpening?.(run);
+        if (question) return { error: question };
         if ("error" in run) return run;
         const { lightyear_account: account } = run.scope;
         if (hasGainsFile && gainsAccountConflict(gainsPath, account)) return { error: invalidArguments("The capital gains file names another Lightyear account. Select the matching export.") };
@@ -306,7 +319,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         });
         let opening: Opening | undefined;
         try {
-          if (calculate) opening = openingOf(run, cost_basis, { account: investment_account, dimension }, (from, to) => planWith(from, { from: dayAfter(run.since), to }));
+          if (calculate) opening = openingOf(run, cost_basis, { account: investment_account, dimension });
         } catch (error) {
           if (!(error instanceof CostBasisError)) throw error;
           return { error: toolError({ error: error.message, category: "lightyear_cost_basis_review", retry: "never", mutation_occurred: false, needs_decision: run.coverage.questions }) };

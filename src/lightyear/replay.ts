@@ -124,8 +124,12 @@ export function replayUsd(input: {
   if (others.length) notes.push(`${others.length} entr${others.length === 1 ? "y" : "ies"} of these tools hold another EUR value for the USD than all movements and rates give now, because something came later: ${others.slice(0, 5).map(({ id, ledger, now }) => `entry ${id} ${euros(ledger)} EUR, now ${euros(now)} EUR`).join("; ")}${others.length > 5 ? `; and ${others.length - 5} more` : ""}. ` +
     "Posted amounts stay as they are.");
   notes.push(...residualNotes(result.days.at(-1)?.after ?? from, result.emptyDay));
+  // Assignment identifies the journals. A failed allocation still holds the movement for review.
+  const disputed = new Map<string, State>();
+  for (const [group, message] of failed) if (group.by === "owner") for (const key of group.keys) if (coverage.of(key).state === "booked")
+    disputed.set(key, { state: "disputed", ids: group.ids, message });
   return {
-    state: key => result.reopened.has(key) ? { state: "open" } : coverage.of(key),
+    state: key => result.reopened.has(key) ? { state: "open" } : disputed.get(key) ?? coverage.of(key),
     failed, of: key => result.results.get(key),
     at: day => { const last = result.days.filter(({ step }) => step.date <= day).at(-1); return { ...(last?.after ?? from), ...(last?.open || initial ? { open: last?.open ?? initial } : {}) }; },
     notes,

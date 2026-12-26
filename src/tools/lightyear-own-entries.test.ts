@@ -139,12 +139,13 @@ describe("what the owner says about an entry made by hand", () => {
       expect([payload.category, payload.error], name).toEqual(["lightyear_own_entries", expect.stringMatching(message)]);
     }
   });
-  it("asks only about the matching brokerless purchase among transfers, valuations and entries outside the days", async () => {
+  it("offers only the matching purchase and asks about unexplained investment entries outside the days", async () => {
     const other = [hand("2026-03-10", { 1120: 151, 1020: -151 }, { operation_type: "TRANSACTION" }), hand("2026-03-10", { 1120: -151, 1020: 151 }, { id: 8961, document_number: null, operation_type: "TRANSACTION" }), hand("2026-03-31", { 1120: -3, 8500: 3 }, { id: 8962, document_number: withDigest("LY-FX:TESTACCT1:USD:2026-03-31", "2026-03-31", hand("2026-03-31", { 1120: -3, 8500: 3 }).postings!, () => true) }),
       hand("2026-03-02", { 1550: 151, 1120: -151 }, { id: 8963 }), hand("2026-05-20", { 1550: 151, 1120: -151 }, { id: 8964 }), hand("2026-03-10", { 1550: 151, 1020: -151 }, { id: 8965 }), hand("2026-03-10", { 1550: 151, 1120: -151 }, { id: 8966, is_deleted: true })];
     const books = await book(rows, MARCH, BOTH, start("fifo", 0, other));
     expect([asks(books), made(books).length], books.text).toEqual([true, 0]);
-    const answered = await book(rows, { ...MARCH, own: new Map([[8965, []]]) }, BOTH, books);
+    for (const id of [8963, 8964]) expect(books.text).toMatch(new RegExp(`"journal_id":${id},[^}]*"rows":\\[\\]`));
+    const answered = await book(rows, { ...MARCH, own: new Map([[8963, []], [8964, []], [8965, []]]) }, BOTH, books);
     expect([asks(answered), made(answered).length], answered.text).toEqual([false, 3]);
   });
 });

@@ -74,7 +74,9 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
   }
   const normal = (s: string) => " " + s.toUpperCase().replace(/[^\p{L}\d]+/gu, " ").trim() + " ";
   const securities = new Set<string>(), names = new Set<string>(), references = new Set<string>();
-  const extra = reading?.rows.filter(r => !list.has(r.reference)) ?? [];
+  const extra = start.as_of === "1970-01-01" ? reading?.rows.filter(r => !list.has(r.reference)) ?? [] : [];
+  const types = new Map(chart.map(a => [a.id, a.account_type_est]));
+  const banks = new Set([...source.banks].map(key => Number(key.split("/")[0])));
   const all = extra.length || [...list.values()].some(entry => entry.pending || dayOf(entry) > source.covered)
     ? [...list.values()].flatMap(latestRows).concat(extra).map((row, row_index) => ({ ...row, row_index })) : rows;
   for (const entry of list.values()) {
@@ -98,10 +100,12 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
   let income: ReturnType<typeof incomeOf> | undefined;
   return async (journal, direct) => {
     const postings = journal.postings!.filter(p => !p.is_deleted), investment = postings.some(p => investments.has(p.accounts_id));
-    if (!investment && !postings.some(p => results.has(p.accounts_id))) return false;
     const text = ((journal.document_number ?? "") + " " + (journal.title ?? "")).toUpperCase();
     const words = [...text.split(/[^A-Z0-9]+/), ...text.split(/[^A-Z0-9._+:/-]+/), ...journalWords(journal)];
-    if (words.includes("LIGHTYEAR") || /\bLY:/.test(text) || words.some(w => references.has(w))) return true;
+    const relevant = investment || postings.some(p => results.has(p.accounts_id));
+    if (words.includes("LIGHTYEAR") || /\bLY:/.test(text) || words.some(w => references.has(w)))
+      return relevant || postings.some(({ accounts_id: id }) => !banks.has(id) && ["Varad", "Tulud"].includes(types.get(id) ?? ""));
+    if (!relevant) return false;
     if (postings.some(p => brokers.has(p.accounts_id))) return false;
     const title = normal(text);
     if (words.some(w => securities.has(w)) || [...names].some(name => title.includes(name))) return true;
@@ -193,7 +197,7 @@ export async function openRun(input: {
     }
     return cache.get(account);
   };
-  const source = { scope, start, covered, list, known: knownRows, isCovered, valuations, given: input.given, rates,
+  const source = { scope, start, covered, list, lots: factsOf("lots", scope)[0], known: knownRows, isCovered, valuations, given: input.given, rates,
     banks: new Set((await resolveBankDimensionsSafe({ readonly: { getBankAccounts: () => api.readonly.getBankAccounts(), getAccountDimensions: async () => dimensions } })).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)) };
   let lookup: Hints | undefined;
   const hints: Hints = (...args) => (lookup ??= handHints(source, listed, chart, reading, input.frozen, input.ecb))(...args);
@@ -295,7 +299,7 @@ export async function openingCoverage(api: ApiContext, scope: AccountScope, rows
   const list = previous ? read : withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
   const chart = await api.readonly.getAccounts();
   const source = { scope, start, covered, list, known: movements(rows), valuations: factsOf("valuation", scope),
-    isCovered: coveredAccounts(chart), banks: new Set<string>(), rates: {}, ...(!previous ? { earlier: rows } : {}) };
+    isCovered: coveredAccounts(chart), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)), rates: {}, ...(!previous ? { earlier: rows } : {}) };
   const hints = handHints(source, rows, chart, reading, frozen, ecb);
   const evidence = await brokerJournals(api, journals, scope, start, hints);
   return { start, evidence, rates: source.rates, coverage: coverageOf({ ...source, ...evidence }) };

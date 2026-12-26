@@ -29,7 +29,7 @@ export interface StartFact extends AccountScope {
   seen_from: string; before: string[]; versions?: string[];
 }
 /** The owner's confirmed positions at the end of a day, from the start on. */
-export interface LotsFact extends AccountScope { kind: "lots"; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[]; ledger_sha256?: string }
+export interface LotsFact extends AccountScope { kind: "lots"; supporting?: [number, string][]; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[]; ledger_sha256?: string }
 /** Up to this day everything has been read, and nothing can appear any more. */
 export interface ReadingFact extends AccountScope { kind: "reading"; covered_through: string; movement_count?: number }
 /** A valuation of the USD that the owner approved, with a journal or without. */
@@ -70,7 +70,8 @@ export function isAccountFact(row: AccountFact): boolean {
       ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && keys(row.before) &&
       (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(Number.isSafeInteger))) &&
       (row.versions === undefined || (keys(row.versions) && row.versions.length === row.before.length));
-    case "lots": return isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) &&
+    case "lots": return (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(a => Array.isArray(a) && cents(a[0]) && typeof a[1] === "string"))) &&
+      isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) &&
       row.lots.every(lot => lot && typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && lot.acquired_on <= row.as_of &&
         typeof lot.quantity === "string" && /^\d{1,15}(\.\d{1,9})?$/.test(lot.quantity) && Number(lot.quantity) > 0 && cents(lot.carrying_cents) && lot.carrying_cents >= 0);
     case "reading": return isStrictDate(row.covered_through) && (row.movement_count === undefined || (cents(row.movement_count) && row.movement_count >= 0));

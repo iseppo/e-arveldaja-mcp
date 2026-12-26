@@ -114,6 +114,17 @@ describe("Lightyear booking-frequency setting", () => {
     expect(isTransferableRuleFile("lightyear/booking-frequency.md")).toBe(true);
   });
 
+  it("does not mistake a supplier credit note for a conversion", async () => {
+    const journal = brokerJournal(50, "CN-2026-03", "2026-03-16", "Credit note", 5000);
+    journal.postings = [{ accounts_id: 2110, type: "D", amount: 50 }, { accounts_id: 5000, type: "C", amount: 50 }];
+    const tool = setupPoolTool<Payload>("save_lightyear_booking_frequency", { broker_account: 1120, lightyear_account: ACCOUNT }, { journals: [journal] });
+    const accounts = await tool.api.readonly.getAccounts();
+    accounts.push({ id: 2110, account_type_est: "Kohustised" }, { id: 5000, account_type_est: "Kulud" });
+    const saved = await tool.run({ frequency: "monthly", effective_from: "2026-03-01" });
+    expect(saved.result.isError).toBeFalsy();
+    expect(getLightyearBookingFrequencyHistory(ACCOUNT)[0]?.frequency).toBe("monthly");
+  });
+
   it("saves through the tool and refuses a month that already has the other frequency", async () => {
     const perTrade = brokerJournal(50, "LY:OR-ABC", "2026-03-05", "Lightyear Buy: 1.000000 SAP [efs_micro_abridged_cost]", -1000);
     const tool = setupPoolTool<Payload>("save_lightyear_booking_frequency", { broker_account: 1120, lightyear_account: ACCOUNT }, { journals: [perTrade] });

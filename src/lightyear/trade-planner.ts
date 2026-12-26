@@ -79,6 +79,8 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const why = (trade: InvestmentTrade): FxReviewReason | undefined => {
     const stop = stopped.get(trade.reference);
     if (stop) return { ...fxReason("reference_journal_conflict"), message: stop.message };
+    const unresolved = trade.type === "Sell" && run.coverage.saleHold(trade.isin, accounts.investment_account, accounts.investment_dimension_id, opening?.as_of ?? run.since);
+    if (unresolved) return { ...fxReason("cost_basis_unresolved"), message: unresolved };
     if (isLeftOut(trade)) return trade.pool ? { ...fxReason("usd_pool_prerequisite_unbooked"), message: `skip_tickers leaves out ${wrap(trade.ticker)}, which was traded for USD. Book it as well: take it out of skip_tickers.` } : undefined;
     if (opening && !trade.cash_equivalent && trade.date <= opening.as_of) return { ...fxReason("cost_basis_unresolved"), message: `The confirmed positions are those of ${opening.as_of}, so an order up to that day changes nothing any more. Confirm a new start (book_lightyear_fx_revaluation, mode "opening") with positions that fit the books.` };
     if (!trade.pool) {

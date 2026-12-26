@@ -53,7 +53,7 @@ export const splitShape = {
 export const costBasisArgument = costBasisSchema.partial({ lots: true, balances_and_fees_reconciled: true }).extend({
   opening_from_history: z.object({
     ...splitShape,
-    confirmed_opening: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("opening_confirmation from the answer with the holdings, after the owner confirmed them. Without it only the holdings are returned."),
+    confirmed_opening: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("opening_confirmation after the owner has checked the holdings against the books. Check again if the journals change. Without it only the holdings are returned."),
   }).strict().optional().describe("mcp_activity read from 2020-01-01 only: compute the first opening lots instead of typing them. Replaces lots and balances_and_fees_reconciled."),
 }).strict();
 

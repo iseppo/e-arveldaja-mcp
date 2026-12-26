@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**Lightyear checks for income already accrued before the start.** Identify both the accrual and the receipt so income is credited once. Named payments on custom accounts are checked too.
+
+Separate investment corrections now hold affected sales until identified or reconciled. A later holdings confirmation advances the date used for checking the books. Ambiguous purchase costs require reconciled lots before a FIFO sale, and for mixed securities under weighted average too. A change to the supporting journals requires fresh approval of holdings estimated from MCP history.
+
 **Lightyear checks the same journals for income, trades and currency valuation.** If the bank received a dividend or interest directly, identify both the income and the withdrawal on the existing journal. Mark an entry unrelated only if it covers no Lightyear movement, including payments still settling. That answer lasts until the entry changes.
 
 A separate correction to an earlier investment can require fresh confirmation of the opening lots. If the books change after approval, preview again. FIFO keeps separate purchase costs from hand entries when they can be matched and asks for reconciled lots when they cannot. Currency valuation now uses the account’s automatic dimension.

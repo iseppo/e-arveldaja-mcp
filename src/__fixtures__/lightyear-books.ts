@@ -248,11 +248,13 @@ export async function settled(env: Env, rows: readonly Row[], brokerDimension?: 
   return { ...(positions ? { positions } : {}), held: { usd, eur }, answers: factsOf("answer"), free: new Set(rows.filter(isFree).map(keyOf)) };
 }
 export const held = (books: Books): Held => books.settled!.held;
+// Lots for different securities can be interleaved. Within a security their order determines FIFO, even on one day.
+const perSecurity = (lots: SavedLot[]) => [...lots].sort((a, b) => a.isin.localeCompare(b.isin));
 /** Everything the books hold, without references: the two sources have their own. */
 export const content = (books: Books) => [
   ...journals(books).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title, (journal.postings ?? []).map(({ accounts_id, accounts_dimensions_id, type, amount }) => [accounts_id, accounts_dimensions_id ?? null, type, amount]).sort()])),
   JSON.stringify(held(books)),
-  ...(books.lots as SavedLot[]).map(({ isin, reference, acquired_on, quantity, carrying_cents }) => JSON.stringify([isin, reference, acquired_on, Number(quantity), carrying_cents])),
+  JSON.stringify(perSecurity(books.lots as SavedLot[]).map(({ isin, reference, acquired_on, quantity, carrying_cents }) => [isin, reference, acquired_on, Number(quantity), carrying_cents])),
 ].sort();
 export const same = (one: Books, other: Books) => JSON.stringify(content(one)) === JSON.stringify(content(other));
 /** Another id of the same Lightyear account. */
@@ -282,7 +284,7 @@ const isSkipped = (row: Row) => (row.kind === "buy" || row.kind === "sell") && r
  * The EUR value of the USD, the exchange result and the broker account come from the model, row by row. `seen`: booked from an
  * earlier reading, which could not show what settled later.
  */
-export function conserved(books: Books, rows: readonly Row[], before = EMPTY, already = (_: number): number => 0, { lots = true, skip = false, seen = (_: Row): boolean => false, investmentDimension = null as number | null } = {}): string[] {
+export function conserved(books: Books, rows: readonly Row[], before = EMPTY, already = (_: number): number => 0, { lots = true, skip = false, seen = (_: Row): boolean => false, investmentDimension = null as number | null, brokerDimension = null as number | null } = {}): string[] {
   const found: string[] = [], booked = rows.filter(row => times(books, row) > 0), after = held(books);
   if (rows.some(row => times(books, row) > 1)) found.push("1 booked twice");
   if (!books.refused && rows.some(row => row.kind !== "fund" && !(skip && isSkipped(row)) && !booked.includes(row) && !named(books, row))) found.push("1 missing");
@@ -300,9 +302,11 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (moved(8500) !== model.fx) found.push("2 exchange result");
   if (after.usd < 0) found.push("2 USD below zero");
   if (moved(1120) !== model.broker) found.push("2 broker account");
+  if (moved(1120) - booked.reduce((cash, row) => cash + row.eur, 0) !== after.eur - before.eur) found.push("2 carrying value from journal postings");
   const steps = new Map(booked.map(row => [`LY:${keyOf(row)}`, { step: model.steps.get(row.id)!, income: row.twin.item.type === "INTEREST" ? 8400 : 8320 }]));
   for (const journal of journals(books)) {
     if (journal.is_deleted) continue;
+    if (journal.postings?.some(p => p.accounts_id === 1120 && (p.accounts_dimensions_id ?? null) !== brokerDimension)) found.push("2 broker dimension");
     if (journal.postings?.some(p => p.accounts_id === 1550 && (p.accounts_dimensions_id ?? null) !== investmentDimension)) found.push("2 investment dimension");
     const expected = steps.get(baseNumber(String(journal.document_number)));
     if (!expected) continue;
@@ -348,7 +352,7 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
       if (expected !== undefined && amount(1550) !== expected) found.push("2 investment by security");
       if (result && (amount(8335) !== result.expense || amount(8330) !== -result.gain)) found.push("2 fees or realised gains by movement");
     }
-    const detail = (items: SavedLot[]) => JSON.stringify(items.map(({ isin, acquired_on, quantity, carrying_cents }) => [isin, acquired_on, Number(quantity), carrying_cents]).sort());
+    const detail = (items: SavedLot[]) => JSON.stringify(perSecurity(items).map(({ isin, acquired_on, quantity, carrying_cents }) => [isin, acquired_on, Number(quantity), carrying_cents]));
     if (!books.refused && detail(positions) !== detail(books.lots as SavedLot[])) found.push("2 lot detail");
   }
   if (moved(8335) !== model.fees + losses || moved(8330) !== -gains) found.push("2 fees or realised gains");
