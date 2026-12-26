@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+Lightyear now holds USD purchases that depend on a disputed cash fund movement. If a movement is disputed or cash and fund units did not exchange one for one, the opening preview asks you to confirm the USD balance independently. It also checks older currency conversions against the current journal entries before counting them as booked.
+
 The Lightyear opening preview flags purchases when older entries are ambiguous or the amounts no longer match. An older or same-day export cannot clear a disputed amount by repeating the original figure. Saved readings now retain cash fund price corrections away from par.
 
 **Lightyear books the movements shown for the requested period.** If a March purchase settles in April, an April window can include that purchase. Other March entries stay open. The preview names movements that still need booking.

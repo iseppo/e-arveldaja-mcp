@@ -9,7 +9,7 @@ import { replayPositions } from "./positions.js";
 import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
 import { investmentDebit } from "./trade-planner.js";
 import { journalWords, isNear, possibleAmount, type Hints, brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
 import { brokerReferences, coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, showsTheSame, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
 import { incomeOf } from "./distribution-planner.js";
@@ -163,7 +163,7 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
     }
     if (debit.accounts_id === 8335 && credit.accounts_id === 8500) for (const m of candidates) {
       if (m.kind !== "conversion" || m.fee !== debit.amount_cents || !isNear(m, { date })) continue;
-      cash ??= (await valuedRun({ start, rows, odd: [], coverage: confirmed(), ratesOf: async () => rates })).replay(new Set(candidates.map(m => m.reference)));
+      cash ??= (await valuedRun({ start, rows, list, odd: [], coverage: confirmed(), ratesOf: async () => rates })).replay(new Set(candidates.map(m => m.reference)));
       const value = cash.of(m.reference);
       if (!value?.ok || value.eur === -(m.eur ?? 0)) return true;
     }
@@ -227,7 +227,7 @@ export async function openRun(input: {
     ? `The saved movements through ${since} are incomplete. Restore the movement list or confirm the start again with mode "opening" and the reconciled carrying_eur.`
     : start.ledger_sha256 && changed(start, startDigest(evidence.journals, scope, since, coverage))
     ? `Broker postings up to ${since} changed. Check those entries and confirm the start again with mode "opening" and the reconciled carrying_eur, or identify any entry for a later movement with own_entries.` : undefined;
-  const parts = await valuedRun({ start, rows, odd, coverage, startIssue, ...(input.valuation === undefined ? {} : { valuation: input.valuation }), ratesOf: async days => {
+  const parts = await valuedRun({ start, rows, list, odd, coverage, startIssue, ...(input.valuation === undefined ? {} : { valuation: input.valuation }), ratesOf: async days => {
     const missing = days.filter(day => !rates[fxOutcomeKey("USD", day)]);
     return missing.length ? { ...rates, ...await ratesOf(scope, missing, input.frozen, input.ecb) } : rates;
   } });
@@ -256,16 +256,28 @@ export async function runOver(input: { start: StartFact; rows: readonly AccountS
   const reading: Reading = { rows: input.rows, from: neededFrom(since), through: input.through }, { list } = withReading(new Map(), reading, since, since);
   const rows = rowsOfList(list, reading, input.through), odd = input.rows.filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date))), isCovered = () => true;
   const coverage = coverageOf({ scope, start, covered: input.through, list, known: movements(rows), isCovered, valuations: [], saved: [], journals: [...journals], unread: [], banks: new Set() });
-  const parts = await valuedRun({ start, rows, odd, coverage, ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
+  const parts = await valuedRun({ start, rows, list, odd, coverage, ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
   return { ...parts, hints: () => false, scope, chart: [], start, since, covered: input.through, rows, odd, later: [], added: [], coverage, journals, snapshot: brokerSnapshot({ journals, unread: [] }), resolvedWrites: new Set(), isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
 }
 
 /** What the USD is worth in EUR at every step after the start. */
-export async function valuedRun({ start, rows, odd, coverage, startIssue, valuation: newDay, ratesOf: load }: {
+export async function valuedRun({ start, rows, list, odd, coverage, startIssue, valuation: newDay, ratesOf: load }: {
+  list: MovementList;
   start: StartFact; rows: AccountStatementRow[]; odd: AccountStatementRow[]; coverage: Coverage; startIssue?: string; valuation?: string;
   ratesOf(days: string[]): Promise<FrozenFxOutcomes>;
 }): Promise<Pick<Run, "rates" | "replay">> {
-  const since = start.as_of, pool = statementPool([...rows, ...odd.map((row, index) => ({ ...row, row_index: rows.length + index }))]), after = pool.events.filter(event => event.ts === null || statementDayOf(event.ts) > since || coverage.movements.has(event.ref));
+  const since = start.as_of, pool = statementPool([...rows, ...odd.map((row, index) => ({ ...row, row_index: rows.length + index }))]);
+  const after = pool.events.filter(event => {
+    if (event.ts !== null) return statementDayOf(event.ts) > since || coverage.movements.has(event.ref);
+    // A confirmed end-of-day opening includes the reviewed sweep even when
+    // its place within that day is unknown. Every other undated row still waits.
+    const row = rows[event.row_index];
+    if (!row || row.ccy.trim().toUpperCase() !== "USD" || (row.type !== "Buy" && row.type !== "Sell") || !isCashEquivalentTicker(row.ticker)) return true;
+    const day = parseLightyearDate(row.date), entry = list.get(event.ref);
+    if (!isStrictDate(day) || day > since || !entry || dayOf(entry) !== day) return true;
+    const index = start.before.indexOf(event.ref), confirmed = index >= 0 && start.versions?.[index];
+    return !confirmed || confirmed !== coverage.version(event.ref);
+  });
   const days = after.flatMap(event => event.ts !== null && ["distribution_in", "sell_in", "buy_relief"].includes(event.role) ? [statementDayOf(event.ts)] : []);
   const valued = [...coverage.movements.values()].filter(row => row.kind === "valuation");
   const rates = await load([...days, ...valued.map(row => row.date), ...(newDay === undefined ? [] : [newDay])]);
@@ -278,7 +290,11 @@ export async function valuedRun({ start, rows, odd, coverage, startIssue, valuat
   for (const event of after) {
     if (event.role === "sweep") {
       const bad = checkSweeps([event], pool.rows, { after: { ts: -Infinity, rank: 0, ref: "" }, until: { ts: Infinity, rank: 2, ref: "" } });
-      if (!bad.ok) steps.push({ key: event.ref, date: statementDayOf(event.ts!), order: statementOrder(event)!, usd: 0, held: fxReason("usd_pool_fund_price_not_stable") });
+      // Sweeps have no journal state. A price of one cannot settle a dispute by itself.
+      const disputed = list.get(event.ref)?.changed !== undefined || coverage.of(event.ref).state === "disputed";
+      if (disputed || !bad.ok) steps.push({ key: event.ref, date: statementDayOf(event.ts!), order: statementOrder(event)!, usd: 0,
+        held: disputed ? { ...fxReason("usd_pool_fund_price_not_stable"), message: "The USD cash sweep changed or disappeared. Reconcile it and confirm a new opening balance before spending USD." }
+          : fxReason("usd_pool_fund_price_not_stable") });
       continue;
     }
     // Nobody knows where it belongs, so everything after the start waits for it.

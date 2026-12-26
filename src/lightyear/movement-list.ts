@@ -3,7 +3,7 @@ import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-s
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate } from "../strict-date.js";
 import { accountFacts, factsOf, isOfAccount, type AccountScope } from "./account-facts.js";
-import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { isCashEquivalentTicker, lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { isMovementKey } from "./movement-key.js";
 import { completeThroughOf, SETTLES_WITHIN } from "./settlement.js";
 
@@ -56,6 +56,11 @@ export const movementStore = createConnectionScopedBundleStore<MovementMonth>({
 export const dayOf = (movement: Pick<ListedMovement, "rows">) => parseLightyearDate(movement.rows[0]!.date);
 /** What the owner is asked to confirm. If the movement vanishes, keep its last known amounts. */
 export const latestRows = (entry: ListedMovement) => Array.isArray(entry.changed) ? entry.changed : entry.last ?? entry.rows;
+// Without a clock the CSV keeps the broker reference instead of a generated key.
+// The confirmed opening still depends on this sweep being present on that day.
+const dateOnlySweep = (row: StatementRow) => row.ccy.trim().toUpperCase() === "USD" &&
+  (row.type === "Buy" || row.type === "Sell") && isCashEquivalentTicker(row.ticker) &&
+  lightyearTimestampSeconds(row.date) === null && isStrictDate(parseLightyearDate(row.date));
 const referencesOf = (rows: StatementRow[]) => rows.flatMap(row => row.broker_reference || []);
 export const brokerReferences = (entry: ListedMovement) => entry.references ?? referencesOf(entry.rows);
 export function savedMovements(scope: AccountScope): MovementList {
@@ -72,6 +77,8 @@ function shownQuantity(quantity: number) {
 /** What an entry is made from, and both sources show. The printed rate and price have other decimals in each of them. */
 export const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows.map(row => [row.type, row.ccy, row.ticker,
   row.type === "Buy" || row.type === "Sell" ? row.isin.trim().toUpperCase() : "", shownQuantity(row.quantity),
+  // The raw broker reference does not encode the day as a normal movement key does.
+  ...(dateOnlySweep(row) ? [`day=${parseLightyearDate(row.date)}`] : []),
   // A sweep is cash only at par. Preserve existing fingerprints for valid sweeps.
   ...(isCashEquivalentTicker(row.ticker) && (row.type === "Buy" || row.type === "Sell") && row.price_per_share !== 1 ? [`price=${row.price_per_share}`] : []),
   ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
@@ -110,6 +117,12 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     // Coverage is not export chronology. A file can cover the entire day and still
     // predate a correction. Only a strictly newer observation may undo a dispute.
     if (known.observedOn && reading.observedOn && reading.observedOn < known.observedOn) continue;
+    // Keep the entire date-only sweep under its actual month. The changed day
+    // invalidates the opening version even on a later, shorter reading.
+    if (known.rows.length === 1 && rows.length === 1 && dateOnlySweep(known.rows[0]!) && dateOnlySweep(rows[0]!) && dayOf(known) !== day) {
+      next.set(key, { rows, count, sinceReading: sequence, observedOn: reading.observedOn ?? known.observedOn });
+      continue;
+    }
     const unresolved = known.changed !== undefined && count === known.count &&
       !(known.observedOn && reading.observedOn && reading.observedOn > known.observedOn);
     // A reappearance must reopen decisions that relied on absence, even if its
@@ -134,7 +147,14 @@ export function withReading(list: MovementList, reading: Reading, since: string,
       continue;
     }
     if (entry.observedOn && reading.observedOn && reading.observedOn < entry.observedOn) continue;
-    if (day >= reading.from && day <= reading.through && !groups.has(key) && isMovementKey(key)) next.set(key, { ...entry, observedOn: reading.observedOn ?? entry.observedOn, ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), sinceReading: entry.changed === "gone" ? entry.sinceReading : sequence, changed: "gone" });
+    if (day < reading.from || day > reading.through || next.get(key) !== entry) continue;
+    // A row outside the retained overlap can still reuse the raw reference.
+    // Its presence elsewhere does not confirm the original day's sweep.
+    const absentSweep = key.trim() !== "" && entry.rows.every(dateOnlySweep) &&
+      !groups.get(key)?.some(row => parseLightyearDate(row.date) === day);
+    if (absentSweep || (!groups.has(key) && isMovementKey(key))) {
+      next.set(key, { ...entry, observedOn: reading.observedOn ?? entry.observedOn, ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), sinceReading: entry.changed === "gone" ? entry.sinceReading : sequence, changed: "gone" });
+    }
   }
   return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added };
 }

@@ -22,7 +22,7 @@ import { CostBasisError, COST_METHOD_NAMES } from "../lightyear/cost-basis.js";
 import { earlierPeriods } from "../lightyear/cost-method.js";
 import { savePeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
 import { brokerSnapshot, startDigest, VALUATION, type EntryQuestion } from "../lightyear/coverage.js";
-import { parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
+import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
 import { earlierHeld } from "../lightyear/earlier-records.js";
 import { residualNotes } from "../lightyear/replay.js";
 import { FX_REVIEW_MESSAGES, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "../lightyear/fx.js";
@@ -35,6 +35,7 @@ import { openingCoverage, openRun, rowsForOpening, valuedRun, type Run } from ".
 import { completeFrom } from "../lightyear/settlement.js";
 import { isWholeHistory, lastEntryDay, rowName, startOf } from "../lightyear/start.js";
 import { statementPool } from "../lightyear/statement-events.js";
+import { checkSweeps } from "../lightyear/pool-statement.js";
 import { openingReplayRows } from "../lightyear/statement-cash.js";
 import { replayUsdOpening, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type OpeningReplaySummary } from "../lightyear/usd-pool.js";
 import { executeLightyearJournals, executionNotes } from "./lightyear-executor.js";
@@ -273,12 +274,19 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         });
         const first = upTo.map(row => parseLightyearDate(row.date)).sort()[0];
         const history = !unread && openingHistory(reading, through, previous, as_of, scope, journals);
-        const whole = history === "full" && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
+        // Check before filtering vanished rows. A sweep is neutral only at par and without a dispute.
+        const pool = statementPool(all);
+        const unsafeSweep = pool.rows.some(row => normalizedCurrency(row.ccy) === "USD" && (row.type === "Buy" || row.type === "Sell") &&
+          isCashEquivalentTicker(row.ticker) && (row.ts === null || known.list.get(row.reference)?.changed !== undefined)) ||
+          !checkSweeps(pool.events, pool.rows, { after: { ts: -Infinity, rank: 0, ref: "" }, until: { ts: Infinity, rank: 2, ref: "" } }).ok;
+        const sweepNote = "The USD cash fund has a disputed movement, an invalid or missing time, or a trade that does not exchange cash and units one for one. Verify cash plus fund units independently and supply expected_usd_holding.";
+        if (unsafeSweep && expected === null) return review(scope, "usd_pool_opening_day", sweepNote);
+        const whole = !unsafeSweep && history === "full" && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
         const later = previous && history && ![...coverage.movements.values()].some(row => row.date <= sinceDay)
           ? upTo.filter(row => parseLightyearDate(row.date) > sinceDay) : undefined;
         // A disputed amount might already be in the opening. Only the owner can settle the new quantity.
         const events = later && statementPool(later).events;
-        const since = events?.every(event => event.usd !== null && coverage.of(event.ref).state !== "disputed")
+        const since = !unsafeSweep && events?.every(event => event.ts !== null && event.usd !== null && coverage.of(event.ref).state !== "disputed")
           ? events.reduce((sum, event) => sum + event.usd!, previous!.usd_cents) : null;
         const shownUsd = whole?.ok ? whole.value.usd_cents : since;
         if (shownUsd !== null && expected !== null && shownUsd !== expected) return review(scope, "usd_pool_quantity_mismatch", `the reading leads to ${usd(shownUsd)} USD at the end of ${as_of}, not to the ${usd(expected)} USD given. Compare that day with Lightyear again`);
@@ -286,7 +294,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         if (held === null || held < 0) return review(scope, "usd_pool_opening_day", `This reading does not start with the account, so it does not show the USD held. Repeat this with expected_usd_holding: the USD cash and USD savings that Lightyear shows at the end of ${as_of} (0 when there is none).`);
 
         // Even the first opening can identify conversions that need no journal, without historical ECB rates.
-        const replay = (run ?? await valuedRun({ start: from, coverage, rows: upTo, odd: [], ratesOf: async () => ({}) })).replay(new Set());
+        const replay = (run ?? await valuedRun({ start: from, coverage, list: known.list, rows: upTo, odd: [], ratesOf: async () => ({}) })).replay(new Set());
         // Those rates are not known here, so the replay cannot check the payment of an entry that names its movement.
         const unbooked = upTo.filter(row => row.type !== "Deposit" && row.type !== "Withdrawal" &&
           !(!run && coverage.of(row.reference).state === "booked") && needsBooking(coverage, replay, row.reference));
@@ -296,13 +304,13 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         // The books keep the EUR value of USD that nothing unknown has touched: first by these tools, else by the records of an earlier version.
         const fxOutcomes = run?.rates ?? frozen ?? { ...rates, ...await resolveFrozenFxOutcomes([fxOutcomeKey("USD", as_of)], deps.ecb) }, outcome = replayFrozenFx(fxOutcomes, "USD", as_of);
         let kept: number | undefined, residual: number | undefined;
-        if (run && run.covered >= as_of) {
+        if (!unsafeSweep && run && run.covered >= as_of) {
           const at = replay.at(as_of);
           if (!at.open && at.usd_cents === held) {
             kept = at.eur_cents;
             residual = at.residual_cents;
           }
-        } else if (!previous && recorded?.usd_cents === held && !unbooked.some(row => row.type === "Conversion" || normalizedCurrency(row.ccy) === "USD")) kept = recorded.eur_cents;
+        } else if (!unsafeSweep && !previous && recorded?.usd_cents === held && !unbooked.some(row => row.type === "Conversion" || normalizedCurrency(row.ccy) === "USD")) kept = recorded.eur_cents;
         const value = ownValue ?? kept ?? (held === 0 ? 0 : null);
         if (value === null && !outcome.ok) return review(scope, outcome.code);
         const eur = value ?? (outcome.ok ? usdCentsToEurCents(held, outcome.rate.rate) : null);
@@ -324,7 +332,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         const page = not_booked_page ?? (list.length <= 20 ? 1 : undefined);
         const initial = history === "since" ? previous?.eur_position : undefined;
         const carrying = openingCarryingValue(!!evidence.unread.length, history === "full" ? upTo : initial ? later : undefined, as_of, scope, journals, start, initial);
-        const warnings = residualNotes(start);
+        const warnings = [...residualNotes(start), ...unsafeSweep ? [sweepNote] : []];
         if ("carrying_value_difference" in carrying && carrying.carrying_value_difference === 0) start.balanced = true;
         const shown: Shown = {
           status: "would_store_opening", usd_amount: held / 100, target_eur: eur / 100, ...(whole?.ok ? { replay: whole.value } : {}), ...ecbOf(fxOutcomes),

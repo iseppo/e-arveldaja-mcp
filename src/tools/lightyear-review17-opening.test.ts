@@ -41,6 +41,43 @@ const cash = (day: string, value: number) => {
 };
 const first = "2026-03-01", data = (rows: ReturnType<typeof order>[], through = mar, from = first) => input({ source: "csv", from, through }, [], rows);
 
+it.each(["10/03/2026", "10/03/2026 25:00:00"])("does not subtract USD fund units when the time is unusable (%s)", async date => {
+  const sweep = twinOrder(at("2026-03-10"), "Buy", "ICSUSSDP", 100, 1);
+  sweep.rows[0]![0] = date;
+  const env = tool("revaluation", start("fifo", 20000));
+  const args = { ...data([sweep], mar, "2026-02-15"), mode: "opening", as_of: mar };
+  const { dry } = await env.book(args);
+  expect(dry.payload).toMatchObject({ status: "review", review_reason: { detail: expect.stringContaining("expected_usd_holding") } });
+  expect(dry.payload.usd_amount).toBeUndefined();
+  expect(dry.payload.plan_handle).toBeUndefined();
+  const confirmed = await env.book({ ...args, expected_usd_holding: 200, carrying_eur: 180 });
+  expect(confirmed.exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 200 });
+  expect(env.created).toHaveLength(0);
+});
+
+it.each(["full", "incremental", "reversed", "gone"])("requires an independent balance for a questionable USD sweep (%s)", async kind => {
+  const full = kind === "full", base = start("fifo", full ? null : 20000);
+  const statement = (price?: number) => data([
+    ...full ? [twinDeposit(at(first), 200, "USD")] : [],
+    ...price ? [twinOrder(at("2026-03-10"), "Buy", "ICSUSSDP", 100, price)] : [],
+    twinDeposit(at("2026-03-15"), 10),
+  ], mar, full ? first : "2026-02-15");
+  const prior = tool("distributions", base);
+  if (kind === "reversed" || kind === "gone") await prior.book(statement(1.01));
+  const env = tool("revaluation", { ...base, env: prior });
+  const args = { ...statement(kind === "reversed" ? 1 : kind === "gone" ? undefined : 1.01), mode: "opening", as_of: mar };
+  const { dry } = await env.book(args);
+  expect(dry.payload, JSON.stringify(dry.payload)).toMatchObject({ status: "review", review_reason: { detail: expect.stringContaining("expected_usd_holding") } });
+  expect(dry.payload.review_reason).toMatchObject({ detail: expect.stringContaining("USD cash fund") });
+  expect(dry.payload.usd_amount).toBeUndefined();
+  expect(dry.payload.plan_handle).toBeUndefined();
+  const confirmed = await env.book({ ...args, expected_usd_holding: 199, carrying_eur: 175 });
+  expect(confirmed.exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 199 });
+  expect(confirmed.dry.payload.target_eur).toBe(175);
+  expect(confirmed.dry.payload.replay).toBeUndefined();
+  expect(env.created).toHaveLength(0);
+});
+
 it.each(["excluded draft", "duplicate journal", "wrong amount", "two orders in one second", "different CSV reference"])("does not certify full legacy coverage with %s", async kind => {
   const date = "2026-03-10", amount = kind === "wrong amount" ? 2 : 100;
   const entry = { ...hand(8960, date, posting(1550, amount), posting(1120, -amount)), registered: kind !== "excluded draft",

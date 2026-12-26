@@ -282,7 +282,10 @@ export function coverageOf(input: {
     const byDay = new Map<string, Movement[]>(), matches = new Map<string, number[]>();
     for (const row of input.known) push(byDay, row.date, row);
     const pool = new Map(earlierPool(scope).filter(row => row.state === "committed" && row.ref && (row.journal_id == null || byId.get(row.journal_id)?.registered)).map(row => [row.ref!, row]));
-    const conversionNet = new Map<string, number>();
+    const journalRefs = new Map<string, number[]>();
+    for (const journal of [...input.journals, ...input.unread]) push(journalRefs, numberOf(journal).replace(/^LY:/, ""), journal.id!);
+    const uniqueJournal = (ref: string, id: number) => journalRefs.get(ref)?.length === 1 && journalRefs.get(ref)![0] === id;
+    const conversionNet = new Map<string, { id: number; date: string; paid: number }>();
     const converted = new Map<string, string>();
     const match = (date: string, paid: number, id: number, ref: string, type: string, quantity?: number, ticker?: string) => {
       const day = byDay.get(date) ?? [];
@@ -317,6 +320,7 @@ export function coverageOf(input: {
       const rows = trade.mixed_summary?.rows ?? trade.monthly_summary?.rows;
       if (!rows) continue;
       summaries.add(id);
+      if (!uniqueJournal(trade.reference, id) || new Set(rows.map(row => row.reference)).size !== rows.length) continue;
       const members = rows.map(row => {
         const paid = "cash_eur" in row ? -Math.round(row.cash_eur * 100)
           : Array.isArray(row.postings) && row.postings.every(Array.isArray)
@@ -331,16 +335,28 @@ export function coverageOf(input: {
         if ("cash_eur" in row) match(row.date, paid, id, row.reference, "Buy", row.quantity, row.ticker);
         else {
           if (row.conversion_reference) converted.set(row.reference, row.conversion_reference);
-          if (row.tradeType === "Conversion") conversionNet.set(row.reference, paid);
+          if (row.tradeType === "Conversion") conversionNet.set(row.reference, { id, date: row.date, paid });
           else match(row.date, paid, id, row.reference, row.tradeType, row.quantity, row.ticker);
         }
       }
     }
     for (const [ref, row] of pool) {
       if (row.kind === "conversion_out" || row.kind === "conversion_in") {
-        const net = conversionNet.get(ref) ?? row.journal_broker_net_cents ?? 0;
-        const conversions = byDay.get(statementDayOf(row.ts))?.filter(m => compatible(ref, m.reference) && m.kind === "conversion" && m.usd === row.usd_cents && m.eur === net - row.eur_cents);
-        if (conversions?.length === 1) earlier.set(conversions[0]!.reference, row.journal_id == null ? [] : [row.journal_id]);
+        // The saved broker amount describes the original write. A monthly
+        // journal must also have a verified member for this particular event.
+        const id = row.journal_id, date = statementDayOf(row.ts);
+        if (id == null) continue;
+        const journal = byId.get(id), member = conversionNet.get(ref);
+        if (!journal?.registered || !onBroker(journal, scope) || journal.effective_date.slice(0, 10) !== row.effective_date) continue;
+        if (summaries.has(id) || member) {
+          if (member?.id !== id || member.date !== date) continue;
+        } else if (row.effective_date !== date || !uniqueJournal(ref, id)) continue;
+        let live: number;
+        try { live = journalBrokerNetCents(journal, broker); } catch { continue; }
+        if (live !== row.journal_broker_net_cents) continue;
+        const net = member?.paid ?? live;
+        const conversions = byDay.get(date)?.filter(m => compatible(ref, m.reference) && m.kind === "conversion" && m.usd === row.usd_cents && m.eur === net - row.eur_cents);
+        if (conversions?.length === 1) push(matches, conversions[0]!.reference, id);
       }
     }
     for (const j of input.journals) {
@@ -621,10 +637,13 @@ export function coverageOf(input: {
   // Dated up to the start, but not among what the owner confirmed.
   for (const row of input.known) {
     const { reference: key, date: day } = row;
-    if (day > since || row.kind === "none" && !row.transfer || row.part_of) continue;
+    // USD sweeps have no journal but the confirmed cash-plus-units balance
+    // depends on exactly the sweep evidence reviewed at the opening.
+    const sweep = row.kind === "none" && row.is_cash_fund;
+    if (day > since || row.kind === "none" && !row.transfer && !sweep || row.part_of) continue;
     if (day < start.seen_from && !input.list.get(key)?.rows.some(row => inOverlap(row, start.seen_from, since))) continue;
     const index = start.before.indexOf(key);
-    if (index >= 0 && (!start.versions || start.versions[index] === version(row))) continue;
+    if (index >= 0 && (start.versions ? start.versions[index] === version(row) : !sweep)) continue;
     const message = `It is dated ${day}, up to the start line (${since}), but ${index < 0 ? "appeared only" : "changed"} after the owner confirmed the start. Confirm the start of ${since} again with what Lightyear held then, or a later one.`;
     moves.set(key, row);
     states.set(key, { state: "disputed", ids: [], message });

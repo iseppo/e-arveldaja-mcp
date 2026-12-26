@@ -94,25 +94,57 @@ it("Z3: old references leave the dated amount available to the matching movement
   }
 }, 60_000);
 
-it.each(["csv", "mcp"] as const)("Z3: a conversion in a mixed summary has its own broker amount in %s", async source => {
+it.each(["csv", "mcp"] as const)("a cached conversion needs a unique unchanged journal in %s", async source => {
+  const old = OLD_BOOKS.kept!, rows = old.specs.map((spec, i) => movement({ ...spec, id: i + 1 }));
+  const expected_usd_holding = rows.reduce((usd, row) => usd + row.usd, old.opening ?? 0) / 100;
+  for (const edit of ["unchanged", "amount", "date", "number", "duplicate", "dimension"]) {
+    const books = oldBooks("kept"), journal = books.journals!.find(j => j.id === 9003)!;
+    if (edit === "amount") for (const p of journal.postings!) if ([1120, 8500].includes(p.accounts_id)) p.amount += 1;
+    if (edit === "date") journal.effective_date = next;
+    if (edit === "number") journal.document_number = "LY:CN-3GLK3PZ7RT";
+    if (edit === "duplicate") books.journals = [...books.journals!, { ...journal, id: 9123 }];
+    if (edit === "dimension") journal.postings!.find(p => p.accounts_id === 1120)!.accounts_dimensions_id = 71;
+    const { payload } = await tool("revaluation", books).run({ ...opening, ...input(statement(source), rows), expected_usd_holding, dry_run: true });
+    expect(payload.status).toBe("would_store_opening");
+    expect(JSON.stringify(payload.not_booked).includes("CN-20260310"), edit + JSON.stringify(payload.not_booked)).toBe(edit !== "unchanged");
+  }
+});
+
+it.each(["csv", "mcp"] as const)("a journal-free round trip with no fee or exchange difference needs no booking in %s", async source => {
+  const into = twinConversion(at(day), "EUR", 80, 100), back = twinConversion(at(next), "USD", 100, 80);
+  const earlier = [{ record: "event" as const, ts: Date.parse(at(next)) / 1000, state: "committed", journal_id: null,
+    journal_broker_net_cents: 0, pool_key: { lightyear_account, broker_account: 1120, broker_dimension_id: null },
+    ref: back.rows[0]![1]!, kind: "conversion_out", effective_date: next, usd_cents: -10000, eur_cents: -8000 }];
+  const env = tool("revaluation", { ...start("fifo", null, [deposit]), earlier });
+  const { dry } = await env.book({ ...opening, ...input(statement(source), [], [twinDeposit(at(first), 500), into, back]), expected_usd_holding: 0 });
+  expect(dry.payload.not_booked_count, JSON.stringify(dry.payload)).toBe(0);
+  expect(env.created).toEqual([]);
+});
+
+for (const edit of ["unchanged", "member date", "journal number"])
+it.each(["csv", "mcp"] as const)(`Z3: a conversion in a mixed summary checks its broker amount in %s (${edit})`, async source => {
   const conversion = twinConversion(at(day), "EUR", 80.35, 100, .35), buy = twinOrder(at(next), "Buy", "AMD", 1, 100);
   for (const row of conversion.rows) row[1] = "CN-9SLK3PQ7RT";
   buy.rows[0]![1] = "OR-3GLK3PZ7RT";
   const reference = "MONTH:TESTACCT1:2026-03", journal_id = 9001;
-  const journal = { ...hand(journal_id, mar, posting(1550, 80), posting(8335, .35), posting(1120, -80.35)), document_number: "LY:" + reference };
+  const journal = { ...hand(journal_id, mar, posting(1550, 80), posting(8335, .35), posting(1120, -80.35)), document_number: edit === "journal number" ? "LY:MONTH:OTHER:2026-03" : "LY:" + reference };
   const books = start("fifo", null, [deposit, journal]);
   const mixed_summary: NonNullable<EarlierTrade["mixed_summary"]> = { rows: [
-    { date: day, tradeType: "Conversion", reference: conversion.rows[0]![1]!, postings: [[1120, null, "C", 35], [8335, null, "D", 35]] },
+    { date: edit === "member date" ? next : day, tradeType: "Conversion", reference: conversion.rows[0]![1]!, postings: [[1120, null, "C", 35], [8335, null, "D", 35]] },
     { date: next, tradeType: "Buy", reference: buy.rows[0]![1]!, quantity: 1, ticker: "AMD", postings: [[1120, null, "C", 8000], [1550, null, "D", 8000]] },
   ] };
   earlierTradeStore.upsert([{ kind: "Mixed", date: mar, reference, lightyear_account, journal_id, mixed_summary }]);
   const earlier = mixed_summary.rows.map(({ date, reference: ref }, i) => ({
-    record: "event" as const, ts: Date.parse(at(date)) / 1000, state: "committed", journal_id, journal_broker_net_cents: -8035,
+    record: "event" as const, ts: Date.parse(at(i ? date : day)) / 1000, state: "committed", journal_id, journal_broker_net_cents: -8035,
     pool_key: { lightyear_account, broker_account: 1120, broker_dimension_id: null }, ref, kind: i ? "buy_relief" : "conversion_in",
     effective_date: mar, usd_cents: i ? -10000 : 10000, eur_cents: i ? -8000 : 8000,
   }));
   const env = tool("revaluation", { ...books, earlier });
   const { dry, exec } = await env.book({ ...opening, ...input(statement(source), [], [twinDeposit(at(first), 500), conversion, buy]), expected_usd_holding: 0 });
+  if (edit !== "unchanged") {
+    expect(JSON.stringify(dry.payload.not_booked), edit).toContain("CN-20260310");
+    return;
+  }
   expect(dry.payload.not_booked_count, JSON.stringify(dry.payload)).toBe(0);
   expect(dry.payload.carrying_value_difference).toBe(0);
   expect(exec.payload.status).toBe("opening_stored");
