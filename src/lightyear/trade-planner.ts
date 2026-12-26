@@ -7,6 +7,7 @@ import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCu
 import { replayPositions, type Opening, type Positions } from "./positions.js";
 import type { Replay } from "./replay.js";
 import type { Run } from "./run.js";
+import { selected, type BookingPeriod } from "./settlement.js";
 import { classifyTradeIntrinsicReadiness, extractTrades, fxReviewWarning, type InvestmentTrade } from "./trade-extraction.js";
 import { computeTradesProjection, IDENTITY_PROCEEDS_RELATIVE_BOUND, matchSellsToCapitalGains, withinProceedsTolerance, type TradeResultRow, type TradesProjection } from "./trade-projection.js";
 import { ecbValue, extractPoolConversions, valueConversion, valueTrade, type PoolConversion } from "./trade-valuation.js";
@@ -16,7 +17,7 @@ import { usdCentsToEurCents } from "./usd-pool.js";
 export interface LightyearTradesPlanInput {
   run: Run;
   /** The days to book. */
-  period: { from: string; to: string };
+  period: BookingPeriod;
   /** Confirmed positions, for a calculated cost. */
   opening?: Opening;
   reporting_method?: ReportingMethod;
@@ -54,7 +55,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const { run, period, opening, reporting_method, gainsRows, skipSet, accounts } = input;
   if (opening && (!reporting_method || gainsRows !== null)) throw new CostBasisError("Select the reporting method and supply reconciled opening lots without a broker gains file.");
   const { of } = run.coverage, warnings: string[] = [], isMicro = reporting_method === "efs_micro_abridged_cost";
-  const inPeriod = ({ date }: { date: string }) => date > run.since && date >= period.from && date <= period.to;
+  const inPeriod = (row: Pick<Row, "date" | "reference">) => selected(period, run.since, row);
   // A row without a name or a day is shown each time, whatever its period.
   const rows = [...run.rows, ...run.odd.map((row, index) => ({ ...row, row_index: run.rows.length + index }))], odd = new Set(run.odd.map(row => row.reference));
   if (opening) requireKnownMovements(rows.filter(row => parseLightyearDate(row.date) > run.since));
@@ -64,7 +65,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const all = extraction.trades.filter(trade => !isFund(trade)), trades = all.filter(trade => !isLeftOut(trade) && (isOdd(trade) || inPeriod(trade))), allConversions = extractPoolConversions(run.rows), conversions = allConversions.filter(inPeriod);
   const funds = all.filter(trade => isLeftOut(trade) && inPeriod(trade) && of(trade.reference).state === "open" && !KNOWN_CASH_EQUIVALENT_TICKERS.has(trade.ticker));
   if (funds.length) warnings.push(`${funds.length} trade(s) are left out because of skip_tickers and are not booked: ${funds.slice(0, 10).map(trade => `${wrap(trade.reference)} (${trade.date} ${trade.type} ${wrap(trade.ticker)})`).join(", ")}${funds.length > 10 ? `, and ${funds.length - 10} more` : ""}.`);
-  if (isMicro && run.journals.some(journal => !journal.is_deleted && /^(?:LY:)?OR-/i.test(journal.document_number?.trim() ?? "") && !journal.title?.endsWith("[efs_micro_abridged_cost]"))) {
+  if (isMicro && run.coverage.journals.some(journal => /^(?:LY:)?OR-/i.test(journal.document_number?.trim() ?? "") && !journal.title?.endsWith("[efs_micro_abridged_cost]"))) {
     warnings.push("Earlier Lightyear orders do not show the micro cost method. Reconcile their purchase fees and carrying values before approving these entries. Earlier journals are not adjusted automatically.");
   }
 

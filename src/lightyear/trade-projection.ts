@@ -72,8 +72,8 @@ export function withinStrictTwoCents(actual: number, expected: number): boolean 
 /**
  * A gains row outside the proceeds tolerance still names a non-EUR sell when the
  * sell's exact statement identity (date and time to the second, ticker, quantity)
- * belongs to that one gains row (no conflicting ISIN), no other sell of that day,
- * ticker and quantity could claim the row, and the proceeds are within IDENTITY_PROCEEDS_RELATIVE_BOUND.
+ * belongs to that one gains row (no conflicting ISIN), every competing sell
+ * has its own row, and the proceeds are within IDENTITY_PROCEEDS_RELATIVE_BOUND.
  * Lightyear values gains-file proceeds at its own reference rate, while the booked
  * consideration is the EUR actually received through the paired conversion (dealt
  * rate, conversion fee) — on larger sells that spread is 0.2–0.4 %. The bound keeps
@@ -114,25 +114,41 @@ export function matchSellsToCapitalGains(
   const consumedGains = new Set<number>();
   const outsideTolerance: Array<{ sell: InvestmentTrade; consideration: number }> = [];
 
+  // Resolve ownership before consuming any row. Already booked sells participate too.
+  const timedRows = new Map(sells.map(sell => [sell, [] as number[]]));
+  const ownersByGain = gains.map((gain, i) => {
+    const date = parseLightyearDate(gain.date);
+    const possible = sells.filter(sell => sell.date === date && gain.ticker === sell.ticker &&
+      Math.abs(gain.quantity - sell.quantity) < 0.000001 && !conflictingIsin(gain, sell));
+    const timed = possible.filter(sell => sameSellIdentity(gain, sell));
+    for (const sell of timed) timedRows.get(sell)!.push(i);
+    const eligible = (timed.length > 0 ? timed : possible).filter(sell =>
+      sell.pool?.kind === "sell_in" || withinProceedsTolerance(sellConsiderationEur(sell), gain.proceeds_eur));
+    return { date, timed: timed.length, count: eligible.length };
+  });
+  // Another sale on the same day is harmless when each sale has a distinct execution time and row.
+  const contested = (gain: CapitalGainsRow) => sells.some(sell => {
+    const matches = timedRows.get(sell)!;
+    return sameDayCandidate(gain, sell) && (matches.length !== 1 || ownersByGain[matches[0]!]!.timed !== 1);
+  });
+
   // A sell kept in USD is valued at ECB, not Lightyear's rate (plan D3): it
   // matches its gains row by identity — the exact statement date and time,
   // ticker, quantity and no conflicting ISIN. The planner checks proceeds
-  // against the ECB rate before admitting the sale into the pool. Decided first
-  // and only for the row's sole same-day owner, so no proceeds match and no
-  // statement order decides whose cost basis it is.
+  // against the ECB rate before admitting the sale into the pool. Each timestamp
+  // must identify exactly one sale and one gains row.
   for (const sell of sells) {
     if (sell.pool?.kind !== "sell_in") continue;
-    const identity = gains.flatMap((gain, i) => (sameSellIdentity(gain, sell) ? [i] : []));
-    const owners = identity.length === 1 ? sells.filter(other => sameDayCandidate(gains[identity[0]!]!, other)).length : 0;
-    if (identity.length === 1 && owners === 1 && !consumedGains.has(identity[0]!)) {
+    const identity = timedRows.get(sell)!;
+    if (identity.length === 1 && !contested(gains[identity[0]!]!)) {
       result.set(sell.reference, gains[identity[0]!]!);
       consumedGains.add(identity[0]!);
-    } else if (identity.length > 1 || owners > 1) {
+    } else if (identity.length) {
       warn(sell,
         `Ambiguous gains report match for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}): ` +
         (identity.length > 1
           ? `${identity.length} gains rows match date and time+ticker+qty. `
-          : `another sell of that day, ticker and quantity could claim its gains row. `) +
+          : `another sell of that day, ticker and quantity lacks its own unique gains row. `) +
         `Skipping — verify cost basis manually and book the journal by hand.`
       );
     } else if (gains.some(gain => gain.date.trim() === sell.datetime.trim() && gain.ticker === sell.ticker &&
@@ -144,19 +160,6 @@ export function matchSellsToCapitalGains(
     }
   }
 
-  // Resolve ownership before consuming any regular row. Already booked sells
-  // participate too. An exact timestamp reserves its row, even when an
-  // earlier sale happens to have the same ticker, quantity and proceeds.
-  const ownersByGain = gains.map(gain => {
-    const date = parseLightyearDate(gain.date);
-    const possible = sells.filter(sell => sell.date === date && gain.ticker === sell.ticker &&
-      Math.abs(gain.quantity - sell.quantity) < 0.000001 && !conflictingIsin(gain, sell));
-    const timed = possible.filter(sell => sameSellIdentity(gain, sell));
-    const eligible = (timed.length > 0 ? timed : possible).filter(sell =>
-      sell.pool?.kind === "sell_in" || withinProceedsTolerance(sellConsiderationEur(sell), gain.proceeds_eur));
-    return { date, timed: timed.length > 0, count: eligible.length };
-  });
-
   for (const sell of sells) {
     if (sell.pool?.kind === "sell_in") continue;
     const consideration = sellConsiderationEur(sell);
@@ -165,7 +168,7 @@ export function matchSellsToCapitalGains(
     const outsideMatches: number[] = [];
     let isinConflict = false;
     let timeConflict = false;
-    const hasTimedRow = gains.some(gain => sameSellIdentity(gain, sell));
+    const hasTimedRow = timedRows.get(sell)!.length > 0;
 
     for (let i = 0; i < gains.length; i++) {
       if (consumedGains.has(i)) continue;
@@ -234,16 +237,9 @@ export function matchSellsToCapitalGains(
   // Exact-identity fallback, run last so it never takes a row a proceeds or
   // sell_in match owns, and never depends on statement order.
   for (const { sell, consideration } of outsideTolerance) {
-    const identityRows = normalizedCurrency(sell.ccy) === "EUR" ? [] :
-      gains.flatMap((gain, i) => (sameSellIdentity(gain, sell) ? [i] : []));
-    // The row must belong to this sell alone: no other sell of that day, ticker and
-    // quantity (counted against the row itself, so overlapping quantity tolerances
-    // count too) could have claimed it in the order-dependent proceeds pass above.
-    // That makes the fallback independent of statement order and of what that pass
-    // consumed.
-    const owners = identityRows.length === 1 ? sells.filter(other => sameDayCandidate(gains[identityRows[0]!]!, other)).length : 0;
-    const idx = identityRows.length === 1 && owners === 1 && !consumedGains.has(identityRows[0]!) ? identityRows[0]! : null;
-    if (idx !== null && withinProceedsTolerance(consideration, gains[idx]!.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND)) {
+    const identity = timedRows.get(sell)!;
+    const idx = normalizedCurrency(sell.ccy) !== "EUR" && identity.length === 1 ? identity[0] : undefined;
+    if (idx !== undefined && !contested(gains[idx]!) && !consumedGains.has(idx) && withinProceedsTolerance(consideration, gains[idx]!.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND)) {
       const gain = gains[idx]!;
       warn(sell,
         `Gains report match by exact identity for sell ${sell.reference} (${sell.ticker} x${sell.quantity} at ${sell.datetime}): ` +

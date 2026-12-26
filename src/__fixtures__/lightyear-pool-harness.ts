@@ -63,7 +63,7 @@ export const BANK_JOURNAL: Journal = {
   postings: [{ accounts_id: 5000, type: "D", amount: 12.5 }, { accounts_id: 1020, type: "C", amount: 12.5 }],
 };
 
-export interface CreatedJournal { document_number?: string; title?: string; postings?: Array<{ accounts_id: number; type: string; amount: number; accounts_dimensions_id?: number }> }
+export interface CreatedJournal { effective_date?: string; document_number?: string; title?: string; postings?: Array<{ accounts_id: number; type: string; amount: number; accounts_dimensions_id?: number }> }
 
 type ToolResult = { content: Array<{ text: string }>; isError?: boolean };
 

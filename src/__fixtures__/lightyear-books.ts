@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -259,7 +260,7 @@ export const held = (books: Books): Held => books.settled!.held;
 const perSecurity = (lots: SavedLot[]) => [...lots].sort((a, b) => a.isin.localeCompare(b.isin));
 /** Everything the books hold, without references: the two sources have their own. */
 export const content = (books: Books) => [
-  ...ledger(books).map(journal => JSON.stringify([baseNumber(String(journal.document_number)), journal.effective_date, journal.title,
+  ...ledger(books).map(journal => JSON.stringify([journal.document_number?.startsWith("LY:MONTH:") ? journal.document_number : baseNumber(String(journal.document_number)), journal.effective_date, journal.title,
     (journal.postings ?? []).filter(p => !p.is_deleted).map(p => [p.accounts_id, p.accounts_dimensions_id ?? null, p.type, euros(p, journal.cl_currencies_id)]).sort()])),
   JSON.stringify(held(books)),
   JSON.stringify(perSecurity(books.lots as SavedLot[]).map(({ isin, reference, acquired_on, quantity, carrying_cents }) => [isin, reference, acquired_on, Number(quantity), carrying_cents])),
@@ -286,6 +287,21 @@ export const named = (books: Books, row: Row) => refsOf(row).some(ref => books.t
 export const EMPTY = { usd: 0, eur: 0 };
 /** What `skip_tickers: "MSFT"` leaves out (lightyear-moves.ts). The owner asked for it, so it is not named. */
 const isSkipped = (row: Row) => (row.kind === "buy" || row.kind === "sell") && row.id % 2 === 0;
+
+// The fixture chart leaves account types unset, so every posting contributes to the digest.
+function checkMonth(journal: Journal, found: string[]) {
+  const [base, digest] = journal.document_number!.split(" #");
+  const [prefix, count, ...members] = base!.split(" ");
+  if (!count) return; // 0.64 had no member list.
+  const [year, month] = prefix!.split(":")[3]!.split("-");
+  const end = new Date(Date.UTC(Number(year), Number(month), 0));
+  if (end.toISOString().slice(0, 10) !== journal.effective_date) found.push("2 monthly date");
+  const lines = (journal.postings ?? []).filter(p => !p.is_deleted).sort((a, b) => a.accounts_id - b.accounts_id ||
+    (a.accounts_dimensions_id ?? -1) - (b.accounts_dimensions_id ?? -1) || String(a.type).localeCompare(String(b.type)) || a.amount - b.amount)
+    .map(p => [p.accounts_id, p.accounts_dimensions_id ?? null, p.type, Math.round(euros(p) * 100)]);
+  const expected = createHash("sha256").update(JSON.stringify([base, journal.effective_date, lines])).digest("hex").slice(0, 12);
+  if (digest !== expected || Number(count) !== members.length) found.push("2 monthly digest");
+}
 
 /**
  * What must hold for books whatever way they were made: `rows` are all that were read, `before` the USD held at the start.
@@ -314,6 +330,7 @@ export function conserved(books: Books, rows: readonly Row[], before = EMPTY, al
   if (moved(1120) - booked.reduce((cash, row) => cash + row.eur, 0) !== after.eur - before.eur) found.push("2 carrying value from journal postings");
   const steps = new Map(booked.map(row => [`LY:${keyOf(row)}`, { step: model.steps.get(row.id)!, income: row.twin.item.type === "INTEREST" ? 8400 : 8320 }]));
   for (const journal of live) {
+    if (journal.document_number?.startsWith("LY:MONTH:")) checkMonth(journal, found);
     if (journal.postings?.some(p => !p.is_deleted && [8330, 8335, 8500].includes(p.accounts_id) && p.accounts_dimensions_id != null)) found.push("2 result dimension");
     if (journal.postings?.some(p => !p.is_deleted && p.accounts_id === 8610 && p.accounts_dimensions_id != null)) found.push("2 tax dimension");
     if (journal.postings?.some(p => !p.is_deleted && (p.accounts_id === 8320 || p.accounts_id === 8400) && p.accounts_dimensions_id != null)) found.push("2 income dimension");

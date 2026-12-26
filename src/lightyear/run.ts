@@ -62,7 +62,7 @@ export interface RunFailure { code: string; message: string }
 const incomeAccounts = (chart: Account[]) => new Set(chart.filter(a => a.account_type_est === "Tulud" && a.id !== 8500).map(a => a.id));
 
 // USD has its own replay. A first opening needs historical rates only for possible legacy receipts.
-async function incomeRates(rows: AccountStatementRow[], frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps, legacy?: Set<string>) {
+export async function incomeRates(rows: AccountStatementRow[], frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps, legacy?: Set<string>) {
   const days = new Map<string, string[]>(), rates: FrozenFxOutcomes = {};
   for (const row of rows) {
     if (row.ccy === "EUR" || !["Dividend", "Distribution", "Reward", "Interest"].includes(row.type)) continue;
@@ -178,6 +178,7 @@ export async function openRun(input: {
   scope: AnyScope;
   /** What was read. Without it the saved movements are used as they are. */
   reading?: Reading;
+  monthly?: boolean;
   isFile?: boolean;
   given?: readonly GivenAnswer[];
   /** Journals of an unclear write that the owner did not find. */
@@ -200,7 +201,7 @@ export async function openRun(input: {
   const { open, done } = openWrites(journals, isCovered, input.not_booked);
   if (open.length) return { code: "lightyear_write_unfinished", message: openWritesText(open) };
   const start = input.start ?? startOf(input.scope);
-  if (!start) return { code: "lightyear_start_missing", message: startMissing(reading?.rows ?? [], lastEntryDay(journals, input.scope), reading?.through ?? "") };
+  if (!start) return { code: "lightyear_start_missing", message: startMissing(reading?.rows ?? [], lastEntryDay(journals, input.scope), reading?.through ?? "", input.monthly) };
   const since = start.as_of, scope: AccountScope = { lightyear_account: start.lightyear_account, broker_account: start.broker_account, broker_dimension_id: start.broker_dimension_id }, saved = savedMovements(scope), before = coveredThrough(scope, since, saved);
   if (reading && reading.from > neededFrom(before) && reading.through > before) return { code: "lightyear_reading_start", message: startsTooLate(reading.from, before, input.isFile === true) + (before === since ? " If the movements cannot be recovered, confirm a new start." : "") };
 

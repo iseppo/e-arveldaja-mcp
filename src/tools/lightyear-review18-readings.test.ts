@@ -119,7 +119,7 @@ for (const source of ["csv", "mcp"] as const) {
     expect(saved.exec.payload.status).toBe("opening_stored");
   });
 
-  it("b c minor: partial " + source + " history cannot establish an opening difference", async () => {
+  it("b c minor: continuous " + source + " history compares from the February start", async () => {
     const jan = "2026-01-15", feb = "2026-02-20";
     const env = tool("revaluation", start("fifo", null, [deposit(jan, 1090), deposit(feb, 500, 8902)]));
     const conversion = twinConversion(at("2026-01-16"), "EUR", 90, 100);
@@ -127,10 +127,7 @@ for (const source of ["csv", "mcp"] as const) {
     for (const [from, through] of [["2026-01-01", basis.as_of], ["2026-02-15", mar]] as const) {
       const saved = await env.book({ ...input({ source, from, through, readFrom: from }, [], rows), mode: "opening", as_of: through, expected_usd_holding: 100, carrying_eur: 90 });
       expect(saved.exec.payload.status, JSON.stringify(saved.dry.payload)).toBe("opening_stored");
-      if (through === mar) {
-        expect(saved.dry.payload).not.toHaveProperty("carrying_value_difference");
-        expect(saved.dry.payload.carrying_value_unavailable).toMatchObject({ reason: "eur_replay_unproven" });
-      } else expect(saved.dry.payload.carrying_value_difference).toBe(0);
+      expect(saved.dry.payload).toMatchObject({ carrying_value_difference: 0, books_carrying_value: 90, carrying_value_basis: { lightyear_eur_cash: 1500 } });
     }
   });
 }

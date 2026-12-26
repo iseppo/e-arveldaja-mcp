@@ -12,6 +12,8 @@ import { brokerReferences, factsShown, inOverlap, latestRows, neededFrom, type L
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
 import { claimOf, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
 import { earlierPool, earlierTrades } from "./earlier-records.js";
+import { agreesToCent } from "./fx.js";
+import { statementDayOf } from "./pool-order.js";
 import { matchJournalsByRef } from "./journal-matching.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import type { Movement } from "./movements.js";
@@ -273,16 +275,66 @@ export function coverageOf(input: {
     const keys = new Map(input.earlier.map(row => [row.broker_reference ?? row.reference, row.reference]));
     const targets = input.earlier.map(row => ({ reference: row.broker_reference ?? row.reference, date: parseLightyearDate(row.date) }));
     for (const { reference, journal } of matchJournalsByRef(input.journals.filter(journal => !numberDigest(numberOf(journal))), targets)) push(earlier, keys.get(reference)!, journal.id!);
-    for (const trade of earlierTrades()) {
-      if (!trade.journal_id || !byId.has(trade.journal_id) || (trade.lightyear_account && trade.lightyear_account !== scope.lightyear_account)) continue;
-      for (const { reference } of [trade, ...trade.mixed_summary?.rows ?? []]) push(earlier, keys.get(reference) ?? reference, trade.journal_id);
-    }
-    for (const row of earlierPool(scope)) if (row.state === "committed" && row.ref && (row.journal_id == null || byId.has(row.journal_id))) {
-      earlier.set(keys.get(row.ref) ?? row.ref, row.journal_id == null ? [] : [row.journal_id]);
-    }
-    // MCP lacks the CSV reference. A 0.64 order can include its entire exchange on the same day.
-    const used = new Set([...earlier.values()].flat()), byDay = new Map<string, Movement[]>(), matches = new Map<string, number[]>();
+    // Missing CSV references leave the dated amounts available to MCP, one order per summary row.
+    const byDay = new Map<string, Movement[]>(), matches = new Map<string, number[]>();
     for (const row of input.known) push(byDay, row.date, row);
+    const pool = new Map(earlierPool(scope).filter(row => row.state === "committed" && row.ref && (row.journal_id == null || byId.has(row.journal_id))).map(row => [row.ref!, row]));
+    const conversionNet = new Map<string, number>();
+    const converted = new Set<string>();
+    const match = (date: string, paid: number, id: number, ref: string, type: string, quantity?: number, ticker?: string) => {
+      const day = byDay.get(date) ?? [];
+      // Older versions could fund one order partly from USD and partly from a conversion.
+      const held = pool.get(ref), exchanged = paid - (held?.eur_cents ?? 0);
+      const conversions = day.filter(c => c.kind === "conversion" && c.eur === exchanged);
+      const exchange = conversions.length === 1 ? conversions[0] : undefined;
+      const candidates = day.filter(m => {
+        if (type === "income") {
+          if (m.kind !== "income" || paid <= 0) return false;
+        } else if (m.trade?.type !== type || m.trade.quantity !== quantity || m.trade.ticker !== ticker) return false;
+        if (type === "income" && held?.kind === "distribution_in")
+          return held.journal_id === id && statementDayOf(held.ts) === date && held.usd_cents === m.usd && held.eur_cents === paid;
+        if (!m.usd || (type === "income" && !converted.has(ref))) return m.eur === paid;
+        if (exchanged === 0) return m.usd === held?.usd_cents;
+        return exchange?.usd && agreesToCent(m.usd / 100, ((held?.usd_cents ?? 0) - exchange.usd) / 100);
+      });
+      if (candidates.length !== 1) return;
+      push(matches, candidates[0]!.reference, id);
+      if (exchange && converted.has(ref)) push(matches, exchange.reference, id);
+    };
+    for (const trade of earlierTrades()) {
+      const id = trade.journal_id;
+      if (!id || !byId.has(id) || (trade.lightyear_account && trade.lightyear_account !== scope.lightyear_account)) continue;
+      const direct = (row: { reference: string; conversion_reference?: string }) => {
+        if (row.conversion_reference) converted.add(row.reference);
+        const key = keys.get(row.reference);
+        if (!key) return false;
+        push(earlier, key, id);
+        const conversion = row.conversion_reference && keys.get(row.conversion_reference);
+        if (conversion) push(earlier, conversion, id);
+        return true;
+      };
+      direct(trade);
+      for (const row of trade.mixed_summary?.rows ?? trade.monthly_summary?.rows ?? []) {
+        if (direct(row)) continue;
+        if ("cash_eur" in row) match(row.date, -Math.round(row.cash_eur * 100), id, row.reference, "Buy", row.quantity, row.ticker);
+        else if (Array.isArray(row.postings) && row.postings.every(Array.isArray)) {
+          const paid = row.postings.reduce((sum, [account, dimension, side, cents]) => account === scope.broker_account && dimension === scope.broker_dimension_id
+            ? sum + (side === "D" ? cents : -cents) : sum, 0);
+          if (row.tradeType === "Conversion") conversionNet.set(row.reference, paid);
+          else match(row.date, paid, id, row.reference, row.tradeType, row.quantity, row.ticker);
+        }
+      }
+    }
+    for (const [ref, row] of pool) {
+      let key = keys.get(ref);
+      if (!key && (row.kind === "conversion_out" || row.kind === "conversion_in")) {
+        const net = conversionNet.get(ref) ?? row.journal_broker_net_cents ?? 0;
+        const conversions = byDay.get(statementDayOf(row.ts))?.filter(m => m.kind === "conversion" && m.usd === row.usd_cents && m.eur === net - row.eur_cents);
+        if (conversions?.length === 1) key = conversions[0]!.reference;
+      }
+      if (key) earlier.set(key, row.journal_id == null ? [] : [row.journal_id]);
+    }
+    const used = new Set([...earlier.values()].flat());
     for (const j of input.journals) {
       if (used.has(j.id!) || !legacyNumber(numberOf(j)) || !onBroker(j, scope)) continue;
       const income = legacyIncome(numberOf(j));
@@ -290,11 +342,8 @@ export function coverageOf(input: {
       if (!income && (!title || !/^(?:LY:)?OR-/.test(numberOf(j)))) continue;
       let paid: number;
       try { paid = journalBrokerNetCents(j, broker); } catch { continue; }
-      const day = byDay.get(j.effective_date.slice(0, 10)) ?? [];
-      const candidates = day.filter(m => income ? m.kind === "income" && paid > 0 && m.eur === paid :
-        title && m.trade && m.trade.type === title[1] && m.trade.quantity === Number(title[2]) && m.trade.ticker === title[3] &&
-        (m.eur === paid || m.usd && day.some(c => c.kind === "conversion" && c.usd === -m.usd! && c.eur === paid)));
-      if (candidates.length === 1) push(matches, candidates[0]!.reference, j.id!);
+      const date = j.effective_date.slice(0, 10);
+      match(date, paid, j.id!, numberOf(j).replace(/^LY:/, ""), income ? "income" : title![1]!, Number(title?.[2]), title?.[3]);
     }
     for (const [key, ids] of matches) if (ids.length === 1 && !earlier.has(key)) earlier.set(key, ids);
   }

@@ -1,4 +1,5 @@
 import { isPosting } from "../lightyear/journal-evidence.js";
+import { addUtcDays } from "../date-utils.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Journal } from "../types/api.js";
@@ -49,6 +50,15 @@ export type OpeningCarryingValue =
   | { books_carrying_value: number; carrying_value_difference: number; carrying_value_basis: { broker_balance_eur: number; lightyear_eur_cash: number } }
   | { carrying_value_unavailable: { reason: "journals_unreadable" | "unregistered_drafts" | "opening_balance_unattributed" | "eur_replay_unproven" | "other_currency_cash" | "posting_eur_amount_unverified"; message: string } };
 
+/** A first visible deposit is not proof of a first deposit. Check both the books and the dates actually read. */
+function openingHistory(reading: Reading, through: string, previous: StartFact | undefined, asOf: string, scope: AccountScope, journals: Journal[]) {
+  if ((!previous || through < asOf) && reading.from > addUtcDays(through, 1)) return;
+  const earlier = previous?.first_movement && previous.first_movement < reading.from || journals.some(j =>
+    j.registered && !j.is_deleted && j.effective_date.slice(0, 10) < reading.from && j.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id)));
+  if (!earlier && (!previous || reading.from <= previous.as_of || previous.usd_cents === 0 && !previous.first_movement)) return "full";
+  if (previous) return "since";
+}
+
 /**
  * Books' USD carrying value at as_of = registered broker account/dimension balance at as_of minus the EUR
  * position Lightyear shows (EUR cash + BRICEKSP units at 1.00, replayed from the statement like the USD).
@@ -56,18 +66,20 @@ export type OpeningCarryingValue =
  */
 function openingCarryingValue(
   unread: boolean,
-  rows: readonly AccountStatementRow[],
+  rows: readonly AccountStatementRow[] | undefined,
   asOf: string,
   scope: AccountScope,
   journals: Journal[],
-  targetEurCents: number,
+  start: StartFact,
+  initial?: StartFact["eur_position"],
 ): OpeningCarryingValue {
   const unavailable = (reason: Extract<OpeningCarryingValue, { carrying_value_unavailable: unknown }>["carrying_value_unavailable"]["reason"], message: string): OpeningCarryingValue =>
     ({ carrying_value_unavailable: { reason, message } });
+  if (!rows) return unavailable("eur_replay_unproven", "The reading does not establish a continuous history. Read from the first deposit through the opening date to compare the carrying value.");
   const asOfTs = endOfDaySeconds(asOf);
   const replayRows = openingReplayRows(rows);
-  const eur = replayUsdOpening(replayRows, asOfTs, KNOWN_CASH_EQUIVALENT_TICKERS, "EUR");
-  if (!eur.ok) return unavailable("eur_replay_unproven", "The statement's EUR cash and BRICEKSP units cannot be replayed from an empty start (a negative balance, a fund row not priced at 1.00 or an amount finer than a cent).");
+  const eur = replayUsdOpening(replayRows, asOfTs, KNOWN_CASH_EQUIVALENT_TICKERS, "EUR", initial);
+  if (!eur.ok) return unavailable("eur_replay_unproven", "Check the statement's EUR cash and BRICEKSP units from the first deposit for negative balances, fund prices other than 1.00 or amounts finer than a cent.");
   const otherCash = new Map<string, number>();
   for (const row of replayRows) {
     const ccy = row.ccy.trim().toUpperCase();
@@ -93,10 +105,11 @@ function openingCarryingValue(
     return unavailable("posting_eur_amount_unverified", "Verify the EUR value of broker postings before comparing the opening balance.");
   }
   const eurCents = eur.value.cash_cents + eur.value.fund_units_cents;
+  start.eur_position = { cash_cents: eur.value.cash_cents, fund_units_cents: eur.value.fund_units_cents };
   const carrying = brokerCents - eurCents;
   return {
     books_carrying_value: carrying / 100,
-    carrying_value_difference: (carrying - targetEurCents) / 100,
+    carrying_value_difference: (carrying - start.eur_cents) / 100,
     carrying_value_basis: { broker_balance_eur: brokerCents / 100, lightyear_eur_cash: eurCents / 100 },
   };
 }
@@ -259,10 +272,10 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           return known.list.get(reference)?.changed !== "gone" || (state.state === "booked" && state.by === "owner");
         });
         const first = upTo.map(row => parseLightyearDate(row.date)).sort()[0];
-        const partial = previous && (!first || first > (previous.first_movement ?? previous.seen_from));
-        const whole = !partial && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
-        const later = previous && known.covered >= as_of && ![...coverage.movements.values()].some(row => row.date <= sinceDay)
-          ? upTo.filter(row => coverage.movements.has(row.reference)) : undefined;
+        const history = !unread && openingHistory(reading, through, previous, as_of, scope, journals);
+        const whole = history === "full" && isWholeHistory(upTo) ? replayUsdOpening(openingReplayRows(upTo), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS) : undefined;
+        const later = previous && history && ![...coverage.movements.values()].some(row => row.date <= sinceDay)
+          ? upTo.filter(row => parseLightyearDate(row.date) > sinceDay) : undefined;
         // A disputed amount might already be in the opening. Only the owner can settle the new quantity.
         const events = later && statementPool(later).events;
         const since = events?.every(event => event.usd !== null && coverage.of(event.ref).state !== "disputed")
@@ -309,9 +322,8 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           before, versions: before.map(coverage.version),
         };
         const page = not_booked_page ?? (list.length <= 20 ? 1 : undefined);
-        const carrying: OpeningCarryingValue = partial ? { carrying_value_unavailable: { reason: "eur_replay_unproven",
-          message: "Earlier cash movements are missing. Read from the first deposit to compare the carrying value." } }
-          : openingCarryingValue(!!evidence.unread.length, upTo, as_of, scope, journals, eur);
+        const initial = history === "since" ? previous?.eur_position : undefined;
+        const carrying = openingCarryingValue(!!evidence.unread.length, history === "full" ? upTo : initial ? later : undefined, as_of, scope, journals, start, initial);
         const warnings = residualNotes(start);
         if ("carrying_value_difference" in carrying && carrying.carrying_value_difference === 0) start.balanced = true;
         const shown: Shown = {
@@ -323,7 +335,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           note: [
             `This is the start of the bookings: these tools will never book a movement dated up to ${as_of}. Show the owner the USD held (usd_amount), its EUR value (target_eur) and what is not booked, and ask for confirmation.`,
             list.length ? `No entry known to these tools books ${list.length} movement(s) up to that day${page === undefined ? " (not_booked_page lists them)" : ""}. If the books do not hold a trade or income either, book it by hand.${list.some(row => row.type === "Conversion") ? " Versions up to 0.64 put a conversion and its fee into the entry of their trade. Do not book a conversion or its fee separately." : ""}` : "Every movement up to that day that this reading shows is booked.",
-            unread ? `But not all of the reading could be used: ${unread}` : first !== undefined && !whole?.ok ? `Movements before ${first} were not compared.` : "",
+            unread ? `But not all of the reading could be used: ${unread}` : history === "since" && "carrying_value_difference" in carrying ? `The cash comparison starts from the confirmed balance on ${sinceDay}.` : "",
             held === 0 && !eur ? "" : `target_eur is ${start.basis === "carried" ? "what the earlier records hold for this USD" : start.basis === "owner" ? "the owner's value" : "the ECB value of that day"}. books_carrying_value is what the broker account holds beyond Lightyear's EUR. If the owner wants another value, pass carrying_eur.`,
             held && kept === undefined ? "If part of carrying_eur was left at zero USD and has not been revalued, include that amount in residual_eur." : "",
             periods.length ? `The earlier entries show the cost method ${periods.map(({ method, from }) => COST_METHOD_NAMES[method] + (from ? ` from ${from}` : "")).join(", then ")}. It is saved as the company's method.` : "",

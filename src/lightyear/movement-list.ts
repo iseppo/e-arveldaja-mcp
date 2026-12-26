@@ -131,7 +131,10 @@ export function coveredThrough(scope: AccountScope, since: string, list?: Moveme
   const saved = factsOf("reading", scope)[0];
   if (!saved || saved.covered_through <= since) return since;
   // A lost list cannot vouch for a day, even when the file of account facts survived.
-  if (saved.movement_count !== undefined && saved.movement_count !== (list ?? savedMovements(scope)).size) return since;
+  const known = list ?? savedMovements(scope);
+  if (saved.movement_count !== undefined && saved.movement_count !== known.size) return since;
+  // A stale copy can have the right count while a settled conversion still appears pending.
+  for (const entry of known.values()) if (entry.pending && dayOf(entry) > since && dayOf(entry) <= saved.covered_through) return since;
   return saved.covered_through;
 }
 /** Months that lie wholly more than two weeks before the start are not needed. */

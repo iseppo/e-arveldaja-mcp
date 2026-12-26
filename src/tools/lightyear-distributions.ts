@@ -37,7 +37,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
     {
       file_path: z.string().optional().describe("AccountStatement path/base64 input. Provide exactly one of file_path, file_ref or mcp_activity."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
-      mcp_activity: activitySchema.optional().describe("Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window). Requires lightyear_account."),
+      mcp_activity: activitySchema.optional().describe("Use reconciled listActivity pages through today UTC and lightyear_account. Choose a closed month or a from/through window. Only earlier receipts selected by the parser for late settlement join a window."),
       broker_account: z.number().describe("Broker cash account (e.g. 1120 Lightyear konto)"),
       broker_dimension_id: z.number().optional().describe("Dimension ID for broker account (accounts_dimensions_id)"),
       income_account: z.number().describe("Income account for Dividend rows (dividends from directly-held shares → 8330 'Tulu aktsiatelt ja osadelt'). Fund Distribution rows use fund_distribution_account and Interest rows use interest_account."),
@@ -97,7 +97,7 @@ export function registerLightyearDistributions(server: McpServer, { api, runtime
         }
         const run = await runOf({ api, source, scope, answers: args, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
         if ("error" in run) return run;
-        const income = await incomeOf(run, { from: source.period.from, to: source.period.to }, deps.ecb, frozen);
+        const income = await incomeOf(run, source.period, deps.ecb, frozen);
         // Income of the last days is shown, never booked.
         const recent = new Map(activity?.perTradeHeld.map(row => [row.reference, row.reason]));
         const held = activity ? extractDistributions(activity.rows, new Set()).distributions.filter(row => recent.has(row.reference))

@@ -37,8 +37,10 @@ export function lastEntryDay(journals: readonly Journal[], scope: AnyScope, only
 const money = (cents: number, currency: string) => `${(cents / 100).toFixed(2)} ${currency}`;
 
 /** Why nothing is booked yet, and what the owner has to do. */
-export function startMissing(rows: readonly AccountStatementRow[], last: string | undefined, through: string): string {
-  const first = rows.map(row => parseLightyearDate(row.date)).sort()[0], as_of = last ?? (first === undefined ? through : addUtcDays(first, -1));
+export function startMissing(rows: readonly AccountStatementRow[], last: string | undefined, through: string, monthly = false): string {
+  const first = rows.map(row => parseLightyearDate(row.date)).sort()[0];
+  const before = first === undefined ? through : addUtcDays(monthly ? first.slice(0, 7) + "-01" : first, -1);
+  const as_of = last ?? (before < through ? before : through);
   return `This Lightyear account has no confirmed start yet, so nothing is booked. ` + (as_of > through
     ? `These tools booked entries dated up to ${as_of}, and the start has to be on that day or later. It can be confirmed from ${completeFrom(as_of)} on, when everything of that day has settled.`
     : `The owner confirms once what Lightyear held at the end of a day${last === undefined ? "" : ", here the last one with entries of these tools"}: run book_lightyear_fx_revaluation with mode "opening" and as_of ${as_of}, then repeat this preview. Movements up to that day are never booked by these tools.`);

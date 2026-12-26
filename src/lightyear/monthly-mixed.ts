@@ -3,6 +3,7 @@ import { z } from "zod";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { PlanRecord } from "../plan-store.js";
+import { addUtcDays } from "../date-utils.js";
 import { parseStrictMonth } from "../strict-date.js";
 import { methodTitle, type ReportingMethod } from "./cost-basis.js";
 import { moneyToSafeCents } from "./fx.js";
@@ -47,7 +48,7 @@ export function groupMonth(projection: TradesProjection, options: unknown, run: 
   const parsed = monthlyMixedSchema.safeParse(options);
   if (!parsed.success || !reporting_method || !parseStrictMonth(parsed.data.month)) return "Confirm the closed month, account, reporting method and reconciliation first.";
   const { month } = parsed.data, date = monthEnd(month), account = run.scope.lightyear_account;
-  if (`${month}-01` <= run.since) return `The month has to begin after the start line (${run.since}). Book the rest of that month with one entry per trade.`;
+  if (`${month}-01` <= run.since) return `The month has to begin after the start line (${run.since}). For a mid-month start, use save_lightyear_booking_frequency to set per_trade from ${month}-01 and monthly from ${addUtcDays(date, 1)}. Then book the rest of ${month} without monthly_mixed.`;
   if (date > run.covered) return `Everything up to ${run.covered} is known, but the month ends on ${date}. Repeat with a reading that goes on for at least 7 days after it.`;
   const booked = projection.planned.find(entry => entry.kind === "result" && entry.row.status === "duplicate"), held = projection.planned.find(entry => entry.kind === "result" && entry.row.status === "skipped");
   if (!projection.commands.length && !held) return undefined;

@@ -12,6 +12,7 @@ import { extractDistributions } from "./distribution-extraction.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
 import { LOGGED_POOL_ROLES, type StatementPoolEvent } from "./pool-statement.js";
 import { simulateLightyearBookings, type RebuildAccounts } from "./rebuild.js";
+import { incomeRates } from "./run.js";
 import { openingReplayRows } from "./statement-cash.js";
 import { statementPool } from "./statement-events.js";
 import { extractTrades, tradeReservedConversionRefs, type InvestmentTrade } from "./trade-extraction.js";
@@ -115,6 +116,7 @@ async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[
   }
   // Rate days: every movement booking values at the ECB rate.
   const rates = await resolveFrozenFxRange("USD", events.filter(event => ["distribution_in", "sell_in", "buy_relief"].includes(event.role)).map(day), ecb);
+  Object.assign(rates, await incomeRates(rows, undefined, ecb));
   // Booking may take an earlier rate when the ECB data lacks a publication day. The comparison does not.
   const missing = Object.entries(rates).find(([key, outcome]) => !outcome.ok || !isRateDayFor(outcome.rate.rate_date, key.slice(4)));
   if (missing) {

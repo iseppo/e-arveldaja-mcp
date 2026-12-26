@@ -1,0 +1,88 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { resolveFileInput } from "../file-validation.js";
+import { readFileCapped } from "../bounded-read.js";
+import { files, forgetBooks, input, start, TODAY, tool } from "../__fixtures__/lightyear-books.js";
+import { twinConversion, twinDeposit, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { at, generate, hand, mar, posting, trials } from "../__fixtures__/lightyear-property-history.js";
+import { seeds } from "../__fixtures__/lightyear-seeds.js";
+
+vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
+vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
+vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(TODAY + "T12:00:00Z"));
+  vi.mocked(resolveFileInput).mockImplementation(async path => ({ path }));
+  vi.mocked(readFileCapped).mockImplementation(async path => Buffer.from(files.get(String(path)) ?? ""));
+});
+afterEach(forgetBooks);
+
+const deposit = (day: string, amount: number, id: number) => ({ ...hand(id, day, posting(1120, amount), posting(1020, -amount, 71)), operation_type: "TRANSACTION" });
+const jan = "2026-01-31", feb = "2026-02-28", march = "2026-03-01";
+function opening(source: "csv" | "mcp", from: string, rows: Twin[], through = mar, usd = 0, eur = 0) {
+  return { ...input({ source, from, readFrom: from, through }, [], rows), mode: "opening", as_of: through, expected_usd_holding: usd, carrying_eur: eur };
+}
+
+for (const source of ["csv", "mcp"] as const) {
+  it("a b c: an empty opening before the first deposit in " + source, async () => {
+    const env = tool("revaluation", start("fifo", null, [deposit(march, 500, 8901)]));
+    const rows = [twinDeposit(at(march), 500)];
+    const saved = await env.book(opening(source, "2020-01-01", rows, feb));
+    expect(saved.exec.payload.status).toBe("opening_stored");
+    const next = await env.book(opening(source, "2020-01-01", rows));
+    expect(next.exec.payload).toMatchObject({ carrying_value_difference: 0, carrying_value_basis: { lightyear_eur_cash: 500 } });
+  });
+
+  it.each([0, 100])("a b c: first partial " + source + " reading cannot measure USD %i", async usd => {
+    const env = tool("revaluation", start("fifo", null, [deposit("2026-01-15", 1090, 8901), deposit("2026-02-20", 500, 8902)]));
+    const rows = [twinDeposit(at("2026-01-15"), 1090), twinDeposit(at("2026-02-20"), 500)];
+    if (usd) rows.push(twinConversion(at("2026-01-16"), "EUR", 90, 100));
+    for (const from of ["2026-02-15", march]) {
+      const { payload } = await env.run({ ...opening(source, from, rows, mar, usd, usd * .9), dry_run: true });
+      expect(payload).toMatchObject({ usd_amount: usd, carrying_value_unavailable: { reason: "eur_replay_unproven" } });
+      expect(payload).not.toHaveProperty("carrying_value_difference");
+    }
+    const full = await env.book(opening(source, "2026-01-01", rows, mar, usd, usd * .9));
+    expect(full.exec.payload).toMatchObject({ carrying_value_difference: 0, books_carrying_value: usd * .9 });
+  });
+
+  it("c: a recent first deposit can start today in " + source, async () => {
+    const rows = [twinDeposit(at("2026-10-29"), 500)], base = start("fifo", null);
+    const reading = input({ source, from: "2026-10-01", through: "2026-10-30" }, [], rows);
+    const env = tool("distributions", base);
+    const { payload } = await env.run({ ...reading, dry_run: true });
+    expect(payload.error).toContain('mode "opening" and as_of 2026-10-24');
+    const saved = await tool("revaluation", { ...base, env }).book({ ...reading, mode: "opening", as_of: "2026-10-24", expected_usd_holding: 0, carrying_eur: 0 });
+    expect(saved.exec.payload.status).toBe("opening_stored");
+  });
+
+  it("continues EUR fund units and cash from a " + source + " start", async () => {
+    const env = tool("revaluation", start("fifo", null, [deposit("2026-01-03", 600, 8901)]));
+    const rows = [twinDeposit(at("2026-01-03"), 600), twinOrder(at("2026-01-09"), "Buy", "BRICEKSP", 550, 1)];
+    const saved = await env.book(opening(source, "2026-01-01", rows, jan));
+    expect(saved.exec.payload.carrying_value_difference).toBe(0);
+    rows.push(twinOrder(at("2026-02-05"), "Sell", "BRICEKSP", 200, 1), twinConversion(at(march), "EUR", 90, 100));
+    const shorter = await env.book(opening(source, "2026-02-01", rows, mar, 100, 90));
+    expect(shorter.exec.payload).toMatchObject({ carrying_value_difference: 0, books_carrying_value: 90, carrying_value_basis: { lightyear_eur_cash: 510 } });
+  });
+}
+
+it(`Z2: only a continuous history compares cash across ${trials} starts`, async () => {
+  for (const seed of seeds) {
+    const { source, pick } = generate(seed);
+    const deposits = [["2026-01-25", pick(100, 800)], ["2026-02-20", pick(100, 1500)], ["2026-03-20", pick(100, 500)]] as const;
+    const env = tool("revaluation", start("fifo", null, deposits.map(([day, value], i) => deposit(day, value, 8901 + i))));
+    const rows = deposits.map(([day, value]) => twinDeposit(at(day), value));
+    vi.setSystemTime(new Date("2026-02-07T12:00:00Z"));
+    const initial = await env.book(opening(source, "2026-01-01", rows, jan));
+    expect(initial.exec.payload.carrying_value_difference, JSON.stringify(initial)).toBe(0);
+    vi.setSystemTime(new Date(TODAY + "T12:00:00Z"));
+    const gap = await env.run({ ...opening(source, march, rows), dry_run: true });
+    expect(gap.payload, JSON.stringify(gap.payload)).not.toHaveProperty("carrying_value_difference");
+    expect(gap.payload.carrying_value_unavailable).toMatchObject({ reason: "eur_replay_unproven" });
+    const complete = await env.book(opening(source, "2026-02-01", rows));
+    expect(complete.dry.payload.note).toContain("confirmed balance on " + jan);
+    expect(complete.exec.payload).toMatchObject({ carrying_value_difference: 0, carrying_value_basis: { lightyear_eur_cash: deposits.reduce((s, d) => s + d[1], 0) } });
+  }
+}, 120_000);

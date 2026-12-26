@@ -158,7 +158,7 @@ async function frequencyJournals(api: ApiContext, account: string, broker: numbe
     if (monthly) {
       const journal = row.postings?.length ? row : await api.journals.get(row.id);
       const assets = (journal.postings ?? []).filter(p => !p.is_deleted && covered(p.accounts_id));
-      if (!number.startsWith("LY:") && (!assets.length || number.startsWith("CN-") && !assets.some(p => p.accounts_id === broker))) continue;
+      if (!number.startsWith("LY:") && !assets.some(p => p.accounts_id === broker)) continue;
       if (assets.length && !assets.some(p => isPosting(p, broker, target)) &&
         (assets.some(p => p.accounts_id === broker) || isUnchanged(journal, covered))) continue;
     }
@@ -179,7 +179,7 @@ export function registerLightyearTools(
   const context = { api, runtimeSafetyContext, deps, bundleRequirement };
 
   registerTool(server, "parse_lightyear_statement",
-    "Review Lightyear MCP activity supplied by the host (a closed month or a from/through window) or an original statement CSV. Set include_rows=true for details.",
+    "Review Lightyear MCP activity supplied by the host (a closed month or a from/through window) or an original statement CSV. A window includes individual late settlements. Set include_rows=true for details.",
     {
       mcp_activity: activitySchema.optional().describe("Alternative to files and date filters. Use original listActivity pages, never invented transactions."),
       file_path: z.string().optional().describe("CSV only. Provide file_path or file_ref. Omit both with mcp_activity."),

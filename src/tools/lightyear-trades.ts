@@ -167,11 +167,11 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
     {
       file_path: z.string().optional().describe("CSV only. Provide file_path or file_ref. Omit both with mcp_activity."),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
-      mcp_activity: activitySchema.optional().describe("Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window, without monthly_mixed. Monthly: with monthly_mixed. Pass the same activity on both calls. No CSV or gains file."),
+      mcp_activity: activitySchema.optional().describe("Use the same MCP pages for preview and execution. A from/through window includes only the selected dates and earlier fills the parser includes for late settlement. Use a closed month for monthly_mixed. No CSV or gains file."),
       capital_gains_file: z.string().optional().describe("Lightyear gains CSV for sales, exported with the company's cost method (FIFO or average cost). Omit when using reconciled cost_basis."),
       capital_gains_file_ref: z.string().optional().describe("Opaque Lightyear capital-gains file reference; exclusive with capital_gains_file."),
       capital_gains_method: z.enum(["fifo", "weighted_average"]).optional().describe("Only when the gains file's name does not end with FIFO or AVERAGE_COST: the method the user confirms choosing at export."),
-      capital_gains_method_change: methodChangeSchema.optional().describe("As cost_basis.method_change, for sales from a gains file. Start the statement on the first day of the financial year unless restoring a lost decision with restore_from."),
+      capital_gains_method_change: methodChangeSchema.optional().describe("As cost_basis.method_change, for sales from a gains file. Start the statement on the first day of the financial year unless using restore_from. If overlap is needed, first save the longer reading with book_lightyear_distributions after approval."),
       earlier_gains_method: earlierGainsMethodSchema.optional().describe("Only when a refusal asks for it: the method the company has used until now, stated by the owner."),
       investment_account: z.number().describe("Investment/securities account (e.g. 1550 Finantsinvesteeringud)"),
       investment_dimension_id: z.number().optional().describe("Dimension ID for investment account (accounts_dimensions_id)"),
@@ -295,7 +295,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           snapshots.push(snapshot);
         }
 
-        const run = await runOf({ api, source, scope: await scopeOf(api, source.account, broker_account, broker_dimension_id), answers: args,
+        const run = await runOf({ api, source, scope: await scopeOf(api, source.account, broker_account, broker_dimension_id), answers: args, monthly: !!monthly_mixed,
           reconciliation: calculate && cost_basis ? { as_of: cost_basis.as_of, account: investment_account, dimension } : undefined,
           ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) });
         const question = checkOpening?.(run);
@@ -314,8 +314,8 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
             ? { ids: [], message: `Filled on ${date} (UTC), before this window, and settled after the previous read. ${month} is booked as one monthly journal: check that this trade is in it. Not booked individually.` } : undefined;
         };
 
-        const month = monthly_mixed?.month, period = month ? { from: `${month}-01`, to: monthEnd(month) } : { from: source.period.from, to: source.period.to < run.covered ? source.period.to : run.covered };
-        const planWith = (opening: Opening | undefined, days: { from: string; to: string }) => planLightyearTrades({
+        const month = monthly_mixed?.month, period = month ? { from: `${month}-01`, to: monthEnd(month) } : { ...source.period, to: source.period.to < run.covered ? source.period.to : run.covered };
+        const planWith = (opening: Opening | undefined, days: LightyearTradesPlanInput["period"]) => planLightyearTrades({
           run, period: days, ...(opening ? { opening } : {}), ...(reporting_method ? { reporting_method } : {}), gainsRows, ...(gainsMethod ? { gains_method: gainsMethod } : {}), skipSet, accounts, ...(hold ? { hold } : {}),
         });
         let opening: Opening | undefined;

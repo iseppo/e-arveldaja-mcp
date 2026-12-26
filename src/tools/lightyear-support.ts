@@ -29,7 +29,7 @@ import { openActivity, wholeReading, type ActivityInput, type LightyearActivity 
 import { fileThrough, neededFrom, type Reading } from "../lightyear/movement-list.js";
 import type { LyPosting } from "../lightyear/projection-types.js";
 import { openRun, type Run } from "../lightyear/run.js";
-import { completeThroughOf } from "../lightyear/settlement.js";
+import { completeThroughOf, type BookingPeriod } from "../lightyear/settlement.js";
 import { outsideNotes, rowName, startOf, type AnyScope } from "../lightyear/start.js";
 import { lightyearAccountFromFileName, statementPeriodFromFileName } from "../lightyear/file-names.js";
 import { poolConnectionIdentity } from "../lightyear/connection-identity.js";
@@ -78,7 +78,7 @@ export interface Source {
   /** All of the file, or the period of the activity without the days that are not complete. */
   rows: AccountStatementRow[];
   /** The days that were asked for. */
-  period: { from: string; to: string };
+  period: BookingPeriod;
   /** The dates of the file's name, or of the activity. */
   named: { from: string; to: string } | null;
   account: string | undefined;
@@ -105,10 +105,10 @@ export async function readSource(params: {
   if (exported_on !== undefined && (activity || !isStrictDate(exported_on) || exported_on > new Date().toISOString().slice(0, 10))) return { error: invalidArguments("statement_exported_on is the day (YYYY-MM-DD) on which the owner exported the CSV file, today at the latest.") };
   if (activity && input) {
     const through = completeThroughOf(activity.evidence.booked_through);
-    // An entry that was filled before the period can have settled in it.
-    const from = [activity.period.from, ...firstDay(activity.perTradeRows)].sort()[0]!;
+    const { from, to } = activity.period;
+    const earlier = new Set(activity.perTradeRows.filter(row => parseLightyearDate(row.date) < from).map(row => row.reference));
     return {
-      rows: activity.perTradeRows, period: { from, to: activity.period.to }, named: activity.period, account: given, notes,
+      rows: activity.perTradeRows, period: { from, to, earlier }, named: activity.period, account: given, notes,
       reading: since => {
         const read = (day: string) => wholeReading(activity, input, day);
         let rows: AccountStatementRow[];
@@ -142,14 +142,14 @@ export async function scopeOf(api: ApiContext, account: string | undefined, brok
 }
 
 /** The run of a booking tool, or why nothing can be booked. */
-export async function runOf(params: { api: ApiContext; source: Source | undefined; scope: AnyScope; answers: AnswerArguments; reconciliation?: Parameters<typeof openRun>[0]["reconciliation"]; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps; valuation?: string }): Promise<Run | { error: ToolError; code?: string }> {
+export async function runOf(params: { api: ApiContext; source: Source | undefined; scope: AnyScope; answers: AnswerArguments; monthly?: boolean; reconciliation?: Parameters<typeof openRun>[0]["reconciliation"]; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps; valuation?: string }): Promise<Run | { error: ToolError; code?: string }> {
   const { api, source, scope, answers } = params;
   let start;
   try { start = startOf(scope); }
   catch { return { error: planErrorResult("lightyear_history_unavailable", "The saved Lightyear account facts cannot be read. Restore the company’s rules folder (EARVELDAJA_RULES_DIR or the .data folder beside EARVELDAJA_RULES_FILE) before booking.") }; }
   const reading = source?.reading(start?.as_of);
   const run = await openRun({
-    api, scope, reconciliation: params.reconciliation, ...(reading ? { reading } : {}), isFile: source?.snapshot !== undefined,
+    api, scope, monthly: params.monthly === true, reconciliation: params.reconciliation, ...(reading ? { reading } : {}), isFile: source?.snapshot !== undefined,
     ...(answers.own_entries ? { given: answers.own_entries } : {}), ...(answers.not_booked ? { not_booked: answers.not_booked } : {}),
     ...(params.frozen ? { frozen: params.frozen } : {}), ...(params.ecb ? { ecb: params.ecb } : {}), ...(params.valuation ? { valuation: params.valuation } : {}),
   });

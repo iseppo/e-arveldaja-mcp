@@ -12,13 +12,15 @@ type Method = "fifo" | "weighted_average";
 export interface EarlierPoolRecord {
   record: "event" | "checkpoint"; kind: string; ts: number; usd_cents: number; eur_cents: number;
   pool_key: { lightyear_account: string; broker_account: number; broker_dimension_id: number | null };
-  as_of?: string; ref?: string; state?: string; journal_id?: number | null; effective_date?: string; gains_method?: Method;
+  as_of?: string; ref?: string; state?: string; journal_id?: number | null; journal_broker_net_cents?: number; effective_date?: string; gains_method?: Method;
 }
 export interface EarlierTrade {
-  reference: string; date: string; journal_id: number | null; kind: string; lightyear_account?: string;
+  reference: string; date: string; journal_id: number | null; kind: string; lightyear_account?: string; conversion_reference?: string;
   gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string };
   method_change?: { from: Method; reason: string; comparatives_considered: true };
-  mixed_summary?: { document_number?: string; rows: Array<{ reference: string; date: string; tradeType: string; gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string } }> };
+  monthly_summary?: { rows: Array<{ reference: string; date: string; ticker: string; quantity: number; cash_eur: number }> };
+  mixed_summary?: { document_number?: string; rows: Array<{ reference: string; date: string; tradeType: string; gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string };
+    ticker?: string; quantity?: number; conversion_reference?: string; postings?: Array<[number, number | null, string, number]> }> };
 }
 export const EARLIER_POOL_FILE = "lightyear-usd-pool.json", EARLIER_TRADES_FILE = "lightyear-trade-history.json";
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
@@ -28,8 +30,8 @@ const validBasis = (basis: EarlierTrade["cost_basis"]) => basis === undefined ||
   (isObject(basis) && ["fifo", "weighted_average"].includes(basis.method) && isStrictDate(basis.as_of));
 export function isEarlierTrade(row: EarlierTrade): boolean {
   if (!isObject(row) || typeof row.reference !== "string" || !isStrictDate(row.date) || typeof row.kind !== "string" || !validBasis(row.cost_basis)) return false;
-  if (row.mixed_summary !== undefined && (!Array.isArray(row.mixed_summary?.rows) || !row.mixed_summary.rows.every(member =>
-    isObject(member) && typeof member.reference === "string" && isStrictDate(member.date) && validBasis(member.cost_basis)))) return false;
+  for (const summary of [row.mixed_summary, row.monthly_summary]) if (summary !== undefined && (!Array.isArray(summary?.rows) || !summary.rows.every(member =>
+    isObject(member) && typeof member.reference === "string" && isStrictDate(member.date) && (!("cost_basis" in member) || validBasis(member.cost_basis))))) return false;
   if (row.gains_method !== undefined && (!["fifo", "weighted_average"].includes(row.gains_method) || !["Sell", "Mixed"].includes(row.kind))) return false;
   const basis = row.cost_basis ?? row.mixed_summary?.rows.find(member => member.cost_basis)?.cost_basis;
   return row.method_change === undefined || (!!basis && basis.method !== row.method_change?.from && methodChangeSchema.safeParse(row.method_change).success);

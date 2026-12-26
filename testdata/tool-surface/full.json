@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 265283,
-    "descriptionsBytes": 37055,
-    "inputSchemasBytes": 191489,
+    "toolsListBytes": 265496,
+    "descriptionsBytes": 37102,
+    "inputSchemasBytes": 191655,
     "largestTool": {
       "name": "book_lightyear_trades",
-      "bytes": 14984
+      "bytes": 15088
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 13107,
@@ -6087,7 +6087,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Review Lightyear MCP activity supplied by the host (a closed month or a from/through window) or an original statement CSV. Set include_rows=true for details.",
+      "description": "Review Lightyear MCP activity supplied by the host (a closed month or a from/through window) or an original statement CSV. A window includes individual late settlements. Set include_rows=true for details.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6353,7 +6353,7 @@
           },
           "capital_gains_method_change": {
             "additionalProperties": false,
-            "description": "As cost_basis.method_change, for sales from a gains file. Start the statement on the first day of the financial year unless restoring a lost decision with restore_from.",
+            "description": "As cost_basis.method_change, for sales from a gains file. Start the statement on the first day of the financial year unless using restore_from. If overlap is needed, first save the longer reading with book_lightyear_distributions after approval.",
             "properties": {
               "comparatives_considered": {
                 "const": true,
@@ -6623,7 +6623,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Fileless Lightyear MCP activity. Per trade: a closed month or a from/through window, without monthly_mixed. Monthly: with monthly_mixed. Pass the same activity on both calls. No CSV or gains file.",
+            "description": "Use the same MCP pages for preview and execution. A from/through window includes only the selected dates and earlier fills the parser includes for late settlement. Use a closed month for monthly_mixed. No CSV or gains file.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -6889,7 +6889,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Fileless income from reconciled listActivity pages read through today UTC (closed month or from/through window). Requires lightyear_account.",
+            "description": "Use reconciled listActivity pages through today UTC and lightyear_account. Choose a closed month or a from/through window. Only earlier receipts selected by the parser for late settlement join a window.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",

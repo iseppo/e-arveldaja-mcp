@@ -4,6 +4,7 @@ import { computeDistributionsProjection, type DistributionsProjection } from "./
 import { fxReason, type FxReviewReason } from "./fx.js";
 import type { Replay } from "./replay.js";
 import type { Run } from "./run.js";
+import { selected, type BookingPeriod } from "./settlement.js";
 import { tradeReservedConversionRefs } from "./trade-extraction.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 
@@ -11,9 +12,9 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
  * The income of some days, in EUR. Income converted on its own has the EUR of that conversion, the rest the ECB rate of its day.
  * The rates of the run come first. An execute passes the approved `frozen` ones and never fetches.
  */
-export async function incomeOf(run: Pick<Run, "rows" | "odd" | "since" | "rates">, period: { from: string; to: string }, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes): Promise<{ distributions: LightyearDistribution[]; warnings: string[]; fxOutcomes: FrozenFxOutcomes }> {
+export async function incomeOf(run: Pick<Run, "rows" | "odd" | "since" | "rates">, period: BookingPeriod, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes): Promise<{ distributions: LightyearDistribution[]; warnings: string[]; fxOutcomes: FrozenFxOutcomes }> {
   const rows = [...run.rows, ...run.odd.map((row, index) => ({ ...row, row_index: run.rows.length + index }))], reserved = tradeReservedConversionRefs(rows), odd = new Set(run.odd.map((_, index) => run.rows.length + index));
-  const isMeant = (row: LightyearDistribution) => odd.has(row.row_index) || (row.date > run.since && row.date >= period.from && row.date <= period.to);
+  const isMeant = (row: LightyearDistribution) => odd.has(row.row_index) || selected(period, run.since, row);
   const first = extractDistributions(rows, reserved), needed = new Set(first.distributions.filter(isMeant).map(row => `${row.currency}:${row.date}`));
   const fxOutcomes = frozen ?? { ...run.rates, ...await resolveFrozenFxOutcomes([...first.ecbKeys].filter(key => needed.has(key) && !(key in run.rates)), ecb) };
   const { distributions, warnings } = extractDistributions(rows, reserved, { fxOutcomes }), reviewed = distributions.filter(row => row.fx_review_reason !== null);

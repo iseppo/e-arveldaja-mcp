@@ -145,12 +145,13 @@ export function replayUsdOpening(
   fundTickers: ReadonlySet<string>,
   /** The same replay for another currency's cash + fund units (the opening's EUR position). */
   currency = "USD",
+  initial?: Pick<OpeningReplaySummary, "cash_cents" | "fund_units_cents">,
 ): UsdPoolResult<OpeningReplaySummary> {
   const relevant = rows.filter(row => row.ccy.trim().toUpperCase() === currency);
   if (relevant.some(row => row.ts === null)) return { ok: false, code: "usd_pool_opening_replay_unproven", detail: "invalid_timestamp" };
   const ordered = relevant.filter(row => row.ts! <= untilTs).sort((a, b) => a.ts! - b.ts! || a.row_index - b.row_index);
-  let cash = 0;
-  let units = 0;
+  let cash = initial?.cash_cents ?? 0;
+  let units = initial?.fund_units_cents ?? 0;
   for (let index = 0; index < ordered.length;) {
     const ts = ordered[index]!.ts!;
     // Rows sharing one timestamp settle together; only the end of the second is checked.

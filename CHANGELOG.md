@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+**Lightyear books the movements shown for the requested period.** If a March purchase settles in April, an April window can include that purchase. Other March entries stay open. The preview names movements that still need booking.
+
+Opening balances use continuous history from the first movement or a confirmed start. When a gap prevents comparison, the preview explains what to read. MCP can recognise older CSV bookings, including monthly totals from version 0.64. Two sales of the same quantity on one day can use their distinct times in the gains report.
+
 **Lightyear checks what each part of a hand entry covers.** Confirming the broker balance settles cash through that day. Confirming holdings settles the investment postings. If a bank payment came before the start and the purchase came after it, identify the deposit and purchase together. If the same entry records interest or a dividend still to be collected, identify the accrual and the later collection together, even when the journal has the payment reference. The tools use the verified EUR values of foreign postings and check the receipt after withholding. If only the gross receipt or tax was booked, the income and later USD spending wait for the missing part.
 
 For FIFO and weighted average, a hand purchase can supply its cost only when one investment debit belongs to that purchase alone and the payment explains it. A combined purchase or sale at two brokers, a shared fee or a correction requires confirmed lots. The sale preview gives the entries, the earliest reconciliation date and the investment balance. Confirm the affected holdings after those entries and before selling. Other securities can continue.
