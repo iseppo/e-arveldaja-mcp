@@ -272,7 +272,9 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
 
         // Even the first opening can identify conversions that need no journal, without historical ECB rates.
         const replay = (run ?? await valuedRun({ start: from, coverage, rows: upTo, odd: [], ratesOf: async () => ({}) })).replay(new Set());
-        const unbooked = upTo.filter(row => row.type !== "Deposit" && row.type !== "Withdrawal" && needsBooking(coverage, replay, row.reference));
+        // Those rates are not known here, so the replay cannot check the payment of an entry that names its movement.
+        const unbooked = upTo.filter(row => row.type !== "Deposit" && row.type !== "Withdrawal" &&
+          !(!run && coverage.of(row.reference).state === "booked") && needsBooking(coverage, replay, row.reference));
         const named = [...new Map(unbooked.map(row => [row.reference, row])).values()];
         // Conversions last: an earlier version put most of them into the entry of their trade.
         const list = [...named.filter(row => row.type !== "Conversion"), ...named.filter(row => row.type === "Conversion")], recorded = earlierHeld(scope, as_of);

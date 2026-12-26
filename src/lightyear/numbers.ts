@@ -11,9 +11,9 @@ import { isMovementKey, MONTH_NUMBER } from "./movement-key.js";
 const DIGEST = / #([0-9a-f]{12})$/;
 export const baseNumber = (number: string) => number.trim().replace(DIGEST, "");
 export const numberDigest = (number: string) => DIGEST.exec(number.trim())?.[1];
-/** The old monthly number and broker references used by releases through 0.64. */
+/** The old monthly number and broker references used by releases through 0.64. Lightyear prints ten letters and digits, often a digit first. */
 export const legacyNumber = (number: string) => MONTH_NUMBER.test(number) ||
-  /^(?:LY:)?(?:OR|CN|IN|RW|DD)-(?:[A-Z][A-Z0-9]*|\d{14,}|MCP-[A-Za-z0-9-]+|[0-9a-f]{32}(?:-\d+)?)$/.test(number);
+  /^(?:LY:)?(?:OR|CN|IN|RW|DD)-(?:[A-Z0-9]{10}|[A-Z][A-Z0-9]*|\d{14,}|MCP-[A-Za-z0-9-]+|[0-9a-f]{32}(?:-\d+)?)$/.test(number);
 
 type Postings = ReadonlyArray<Omit<Posting, "type"> & { type?: string }>;
 /** Which accounts the digest covers. An account that the chart does not know, or without a type, is covered too. */
