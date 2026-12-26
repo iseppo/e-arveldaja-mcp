@@ -200,8 +200,8 @@ function readActivity(input: unknown, whole = false) {
       const effective = utc(filled);
       if (execution) requireEvidence(day <= effective && effective <= booked);
       const date = effective.split("-").reverse().join("/") + " " + filled.slice(11,19);
-      // What is dated outside the period belongs to a period of its own (wholeReading shows it). A window also takes the EUR movements that settled in it.
-      if (effective > to || booked < from || (!whole && effective < from && (data.month !== undefined || i.type === "CONVERSION" || i.amount?.currency !== "EUR"))) {
+      // What is dated outside the period belongs to a period of its own (wholeReading shows it). A window also takes the earlier EUR movements that settled in it, not after it.
+      if (effective > to || booked < from || (!whole && effective < from && (booked > to || data.month !== undefined || i.type === "CONVERSION" || i.amount?.currency !== "EUR"))) {
         if (booked >= from) later++;
         continue;
       }

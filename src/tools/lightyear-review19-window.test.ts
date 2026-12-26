@@ -65,6 +65,25 @@ it("c major: a December fill settled in January cannot bring December interest i
   expect(b.env.created.map(j => j.postings)).toEqual([[posting(1120, .8), posting(8400, -.8)]]);
 });
 
+it("a window leaves an earlier fill that settles after it to the window of its settlement", async () => {
+  const b = start("fifo", null, [bank("2026-03-01")]);
+  const rows = [twinDeposit(at("2026-03-01"), 500), buy("2026-03-31", 101, "2026-04-02"),
+    twinIncome(at("2026-03-31"), "Interest", "EUR", 3, 0, at("2026-04-02")), buy("2026-04-01", 104, "2026-04-07")];
+  const args = (day: string) => input(windowOf(day, day), [], rows);
+  b.env = tool("revaluation", b);
+  expect((await b.env.book({ ...args("2026-04-01"), mode: "opening", as_of: basis.as_of, expected_usd_holding: 0 })).exec.payload.status).toBe("opening_stored");
+  const booked: unknown[] = [];
+  for (const day of ["2026-04-01", "2026-04-01", "2026-04-02", "2026-03-31"]) {
+    b.env = tool("distributions", b);
+    await b.env.book({ ...args(day), interest_account: 8400 });
+    const income = b.env.created.map(j => j.effective_date);
+    b.env = tool("trades", b);
+    await b.env.book({ ...args(day), ...trades, cost_basis: basis });
+    booked.push([day, income, b.env.created.map(j => j.effective_date)]);
+  }
+  expect(booked).toEqual([["2026-04-01", [], ["2026-04-01"]], ["2026-04-01", [], []], ["2026-04-02", ["2026-03-31"], ["2026-03-31"]], ["2026-03-31", [], []]]);
+});
+
 it("b rare: a pending conversion in an older list cannot prove a complete reading", async () => {
   const b = start("fifo", null, [bank("2026-02-01", 170)]);
   const rows = [twinDeposit(at("2026-02-01"), 170), twinConversion(at("2026-02-02"), "EUR", 90, 100),
