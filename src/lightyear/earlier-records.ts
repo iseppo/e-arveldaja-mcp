@@ -3,6 +3,7 @@ import { isStrictDate } from "../strict-date.js";
 import type { AccountScope } from "./account-facts.js";
 import { methodChangeSchema } from "./cost-basis.js";
 import { statementDayOf } from "./pool-order.js";
+import type { PoolPosting } from "./journal-evidence.js";
 
 /**
  * What versions up to 0.64 saved about the USD and the orders. It is read only while the owner has not confirmed a start yet: to
@@ -10,6 +11,7 @@ import { statementDayOf } from "./pool-order.js";
  */
 type Method = "fifo" | "weighted_average";
 export interface EarlierPoolRecord {
+  postings?: readonly PoolPosting[];
   record: "event" | "checkpoint"; kind: string; ts: number; usd_cents: number; eur_cents: number;
   pool_key: { lightyear_account: string; broker_account: number; broker_dimension_id: number | null };
   as_of?: string; ref?: string; state?: string; journal_id?: number | null; journal_broker_net_cents?: number; effective_date?: string; gains_method?: Method;

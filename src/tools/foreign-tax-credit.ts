@@ -11,6 +11,7 @@ import {
 import { sandboxExternalText } from "../external-text-renderer.js";
 import { captureFileInputSnapshot } from "../file-input-snapshot.js";
 import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
+import { isValidIsin } from "../isin.js";
 import {
   computeForeignTaxCredit,
   foreignIncomeFromLightyear,
@@ -183,7 +184,7 @@ const identity = (row: ForeignIncomeRow) => ({
   ...(row.instrument ? { instrument: show(row.instrument) } : {}),
   ...(row.isin ? { isin: show(row.isin) } : {}),
 });
-const instrumentKey = (row: ForeignIncomeRow) => row.isin || row.instrument || row.reference;
+const instrumentKey = (row: ForeignIncomeRow) => isValidIsin(row.isin) ? "isin:" + row.isin : "payment:" + row.reference;
 
 function lineDto(row: CreditLine) {
   return {

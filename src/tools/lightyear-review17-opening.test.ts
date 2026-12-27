@@ -142,6 +142,52 @@ it.each([1, 2])("X5: a legacy amount has to identify one order (%i candidates)",
   expect(result.dry.payload.not_booked_count).toBe(count === 1 ? 0 : count);
 });
 
+it.each(["missing", "edited"])("a partial opening cannot carry cached income when its journal is %s", async kind => {
+  const date = "2026-03-15", ref = "IN-0KZJLK1WM4";
+  const journal = { ...hand(9001, date, posting(1120, 27), posting(8400, -27)), document_number: "LY:" + ref, title: "Lightyear tulu: intress" };
+  const env = tool("revaluation", { ...start("fifo", null, [deposit(first, 500), ...kind === "edited" ? [journal] : []]),
+    earlier: [{ record: "event", ts: Date.parse(at(date)) / 1000, state: "committed", journal_id: 9001,
+      pool_key: { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null },
+      effective_date: date, ref, kind: "distribution_in", usd_cents: 3100, eur_cents: 2500 }] });
+  const result = await env.run({ ...data([], mar, "2026-03-20"), mode: "opening", as_of: mar, expected_usd_holding: 31 });
+  expect(result.payload).toMatchObject({ earlier_records: { usd: 31, eur: 25 }, target_eur: 24.8 });
+});
+
+it("asks for the verified USD balance if a split may explain more shares sold than purchased", async () => {
+  const env = tool("revaluation", start("fifo", null, [deposit(first, 500)]));
+  const rows = [cash(first, 500), twinOrder(at("2026-03-02"), "Buy", "SAP", 1, 200), twinOrder(at("2026-03-15"), "Sell", "SAP", 2, 100)];
+  const result = await env.run({ ...data(rows), mode: "opening", as_of: mar });
+  expect(result.payload).toMatchObject({ status: "review", review_reason: { detail: expect.stringMatching(/split.*expected_usd_holding/i) } });
+  expect(result.payload.plan_handle).toBeUndefined();
+  expect(env.created).toEqual([]);
+});
+
+it("requires confirmation of a corrected January conversion when confirming March again", async () => {
+  const jan = "2026-01-01";
+  const env = tool("revaluation", start("fifo", null, [deposit(jan, 160)]));
+  for (const dollars of [200, 190]) {
+    const conversion = twinConversion(at("2026-01-02"), "EUR", 160, dollars);
+    const args = { ...data([cash(jan, 160), conversion], mar, jan), mode: "opening", as_of: mar, expected_usd_holding: dollars, carrying_eur: 160 };
+    if (dollars === 190) {
+      const preview = await env.run({ ...args, expected_usd_holding: undefined });
+      expect(preview.payload).toMatchObject({ status: "review", review_reason: { detail: expect.stringContaining("expected_usd_holding") } });
+      expect(preview.payload.plan_handle).toBeUndefined();
+    }
+    const saved = await env.book(args);
+    expect(saved.exec.payload, JSON.stringify(saved.dry.payload)).toMatchObject({ status: "opening_stored", usd_amount: dollars });
+  }
+});
+
+it("an overlapping statement beginning with a later EUR deposit preserves confirmed USD", async () => {
+  const env = tool("revaluation", start("fifo", 20000));
+  const args = { ...input({ source: "csv", from: "2026-02-15", through: mar }, [], [cash("2026-03-10", 500)]),
+    mode: "opening", as_of: mar, carrying_eur: 160 };
+  for (let pass = 0; pass < 2; pass++) {
+    const saved = await env.book(args);
+    expect(saved.exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 200 });
+  }
+});
+
 it("X5 b: an overlapping February deposit does not replace January USD", async () => {
   const jan = "2026-01-15", feb = "2026-02-20";
   const env = tool("revaluation", start("fifo", null, [deposit(jan, 90), deposit(feb, 500, 8902)]));

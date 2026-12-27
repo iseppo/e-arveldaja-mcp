@@ -17,6 +17,7 @@ export interface Movement {
   trade?: InvestmentTrade;
   fee?: number;
   gross?: number;
+  incomeParts?: { tax?: number; fee?: number };
   title?: string;
   transfer?: "Deposit" | "Withdrawal";
   usd?: number;
@@ -35,6 +36,7 @@ export function movements(reading: readonly AccountStatementRow[], rates?: Froze
     ...extraction.trades.map((trade): Movement => ({ trade, reference: trade.reference, date: trade.date, kind: trade.cash_equivalent && isUsd(trade.ccy) ? "none" : "trade", ...(trade.cash_equivalent ? { is_cash_fund: true as const } : {}),
       title: `${trade.type} ${trade.quantity} ${trade.ticker}`, eur: cents(tradeCashEur(trade)), ...(trade.pool ? { usd: trade.type === "Buy" ? -trade.pool.pool_usd_cents : trade.pool.pool_usd_cents } : {}) })),
     ...income.map((row): Movement => ({ reference: row.reference, date: row.date, kind: "income", title: distributionTitle(row), eur: cents(row.net_eur),
+      incomeParts: { tax: cents(isUsd(row.currency) ? row.tax_amount : row.tax_eur), fee: cents(isUsd(row.currency) ? row.fee : row.fee_eur) },
       gross: cents(isUsd(row.currency) ? row.gross_amount : row.gross_eur), ...(isUsd(row.currency) ? { usd: cents(rows[row.row_index]!.net_amount) } : {}) })),
     ...extractPoolConversions(rows).map(({ reference, date, usd_cents, eur_cents, fee_eur_cents, review_reason }): Movement => ({ reference, date, ...(review_reason ? { kind: "other" } : { kind: "conversion", fee: fee_eur_cents, usd: usd_cents, eur: eur_cents }) })),
   ];

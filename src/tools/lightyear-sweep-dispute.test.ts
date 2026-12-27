@@ -17,6 +17,28 @@ beforeEach(() => {
 });
 afterEach(forgetBooks);
 
+it.each(["26/03/2026", "01/04/2026"])("keeps a disputed sweep moved to %s until a newer export restores it", async moved => {
+  const books = start("fifo", 20000);
+  const statement = (shift: boolean, readTo: string) => {
+    const sweep = twinOrder(at("2026-03-25"), "Buy", "ICSUSSDP", 100, shift ? 1.01 : 1);
+    sweep.rows[0]![0] = shift ? moved : "25/03/2026";
+    return input({ source: "csv", from: "2026-02-15", through: "2026-04-30", readTo }, [], [
+      sweep, twinOrder(at("2026-04-02"), "Buy", "AMD", 1, 50),
+    ]);
+  };
+  books.env = tool("revaluation", books);
+  const confirmed = await books.env.book({ ...statement(false, "2026-10-29"), mode: "opening", as_of: "2026-03-31", expected_usd_holding: 200, carrying_eur: 160 });
+  expect(confirmed.exec.payload.status).toBe("opening_stored");
+  books.env = tool("distributions", books);
+  await books.env.book(statement(true, "2026-10-30"));
+  books.env = tool("trades", books);
+  const buy = (day: string) => books.env!.book({ ...statement(false, day), reporting_method: "efs_fair_value" });
+  await buy("2026-10-30");
+  expect(books.env.created).toHaveLength(0);
+  await buy(TODAY);
+  expect(books.env.created.map(entry => entry.effective_date)).toEqual(["2026-04-02"]);
+});
+
 it.each(["absent", "moved", "saved move", "saved month change", "unchanged"])("checks a date-only sweep's raw reference after opening (%s)", async scenario => {
   const books = start("fifo", 20000);
   const statement = (initial: boolean) => {

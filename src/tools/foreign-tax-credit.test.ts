@@ -70,7 +70,7 @@ const facts = (applies_to: string[], over: Record<string, unknown> = {}) => ({
 const payment = (reference: string, over: Record<string, unknown> = {}) => ({
   reference, kind: "dividend", received_on: "2026-03-10", currency: "EUR", gross: 100, withheld_tax: 15, ...over,
 });
-const US: Row = ["10/03/2026", "DD-TESTUS0001", "EXUS", "US0000000001", "Dividend", "USD", "110.00", "93.50", "16.50"];
+const US: Row = ["10/03/2026", "DD-TESTUS0001", "EXUS", "US0378331005", "Dividend", "USD", "110.00", "93.50", "16.50"];
 const allLines = (data: Payload) => data.ready_lines_by_month.flatMap(month => month.lines);
 
 describe("check_foreign_tax_credit", () => {
@@ -178,8 +178,8 @@ describe("check_foreign_tax_credit", () => {
   it("counts interest without tax and keeps fund rows apart", async () => {
     const { data } = await run({ payer_facts: [facts(["DD-TESTETF001"], { is_fund: true })] }, [
       ["01/03/2026", "IN-TEST000001", "", "", "Interest", "EUR", "1.00", "1.00", "0"],
-      ["01/03/2026", "IN-TESTFUND01", "ICSUSSDP", "IE00B44QSF52", "Distribution", "USD", "8.00", "8.00", "0"],
-      ["02/03/2026", "IN-TESTFUND02", "ICSUSSDP", "IE00B44QSF52", "Distribution", "USD", "2.00", "2.00", "0"],
+      ["01/03/2026", "IN-TESTFUND01", "ICSUSSDP", "IE00B44QSF59", "Distribution", "USD", "8.00", "8.00", "0"],
+      ["02/03/2026", "IN-TESTFUND02", "ICSUSSDP", "IE00B44QSF59", "Distribution", "USD", "2.00", "2.00", "0"],
       ["03/03/2026", "DD-TESTETF001", "EXETF", "IE0000000003", "Dividend", "EUR", "10.00", "8.50", "1.50"],
     ]);
     expect(data.summary).toMatchObject({ ready: 0, not_ready: 0, interest_without_tax: 1, fund_distributions: 3, dividends_without_visible_tax: 0 });
@@ -218,7 +218,7 @@ describe("check_foreign_tax_credit", () => {
   });
 
   it("keeps contradictory facts, unreadable amounts and a missing ECB rate as not ready", async () => {
-    const { data } = await run({ payer_facts: [facts(["US0000000001"]), { applies_to: ["DD-TESTUS0001"], payer_country: "DK" }, facts(["DD-TESTBAD01", "DD-TESTNOW01"]), { applies_to: ["TYPO"], is_fund: true }] }, [
+    const { data } = await run({ payer_facts: [facts(["US0378331005"]), { applies_to: ["DD-TESTUS0001"], payer_country: "DK" }, facts(["DD-TESTBAD01", "DD-TESTNOW01"]), { applies_to: ["TYPO"], is_fund: true }] }, [
       US,
       ["11/03/2026", "DD-TESTBAD01", "EXBAD", "US0000000004", "Dividend", "USD", "100.00", "50.00", "15.00"],
       ["31/10/2026", "DD-TESTNOW01", "EXNOW", "US0000000005", "Dividend", "USD", "100.00", "85.00", "15.00"],
@@ -251,17 +251,17 @@ describe("check_foreign_tax_credit", () => {
 
 describe("check_foreign_tax_credit: independent review findings", () => {
   beforeEach(() => { vi.clearAllMocks(); fetch = rateFetch("1.25", { "2026-03-10": "1.10" }); });
-  const eur = (ref: string, isin = "US0000000001", over: Partial<Record<number, string>> = {}): Row =>
+  const eur = (ref: string, isin = "US0378331005", over: Partial<Record<number, string>> = {}): Row =>
     Object.assign(["10/03/2026", ref, "EXCO", isin, "Dividend", "EUR", "100.00", "85.00", "15.00"], over) as Row;
   // What is left after removing wrapped values must not hold imported free text.
   const outside = (text: string) => text.replace(/<<UNTRUSTED_OCR_START:([0-9a-f]+)>>[\s\S]*?<<UNTRUSTED_OCR_END:\1>>/g, "");
 
   it("1: normalises references alike in every source and refuses a collision", async () => {
-    const collision = await run({ payer_facts: [facts(["US0000000001"])], certificate_amounts: [{ reference: "DD-1 ", gross: 110, withheld_tax: 25 }] },
+    const collision = await run({ payer_facts: [facts(["US0378331005"])], certificate_amounts: [{ reference: "DD-1 ", gross: 110, withheld_tax: 25 }] },
       [eur("DD-1 "), eur("DD-1", "US0000000009", { 6: "200.00", 7: "170.00", 8: "30.00" })]);
     expect(collision.result.isError).toBe(true);
     expect(collision.data.repeated_references).toEqual(["DD-1"]);
-    const single = await run({ payer_facts: [facts(["us0000000001 "])], certificate_amounts: [{ reference: " DD-1", gross: 110, withheld_tax: 16 }] }, [eur("DD-1 ")]);
+    const single = await run({ payer_facts: [facts(["us0378331005 "])], certificate_amounts: [{ reference: " DD-1", gross: 110, withheld_tax: 16 }] }, [eur("DD-1 ")]);
     expect(allLines(single.data)[0]).toMatchObject({ reference: "DD-1", "7130_gross_eur": 110 });
   });
 
@@ -269,9 +269,9 @@ describe("check_foreign_tax_credit: independent review findings", () => {
     const repeated = await run({ payer_facts: [facts(["DD-1"])] }, [eur("DD-1"), eur("DD-1", "US0000000009")]);
     expect(repeated.result.isError).toBe(true);
     expect(repeated.data.repeated_references).toEqual(["DD-1"]);
-    const ambiguous = await run({ payer_facts: [facts(["US0000000001"])] }, [eur("DD-1"), eur("US0000000001", "US0000000009")]);
+    const ambiguous = await run({ payer_facts: [facts(["US0378331005"])] }, [eur("DD-1"), eur("US0378331005", "US0000000009")]);
     expect(ambiguous.result.isError).toBe(true);
-    expect(ambiguous.data.ambiguous_selectors).toEqual(["US0000000001"]);
+    expect(ambiguous.data.ambiguous_selectors).toEqual(["US0378331005"]);
   });
 
   it("3: converts gross and tax each directly from the amounts paid", async () => {
@@ -578,4 +578,23 @@ describe("check_foreign_tax_credit: second review findings", () => {
     await expect(run({ rows: [payment(`${long}y`)] })).rejects.toThrow();
     await expect(run({ rows: [payment(wrapped(`${long}y`))] })).rejects.toThrow();
   });
+});
+
+it("never shares payer evidence or groups instruments by a placeholder ISIN", async () => {
+  const rows = [payment("A", { isin: "N/A", instrument: "AAA" }), payment("B", { isin: "N/A", instrument: "BBB", received_on: "2026-03-11" })];
+  const { data } = await run({ rows, payer_facts: [facts(["N/A"])] });
+  expect(data.summary).toMatchObject({ ready: 0, not_ready: 2 });
+  expect(data.not_ready).toHaveLength(2);
+  const exact = await run({ rows: [...rows, payment("N/A", { received_on: "2026-03-12" })], payer_facts: [facts(["N/A"])] });
+  expect(allLines(exact.data).map(line => line.reference)).toEqual(["N/A"]);
+});
+
+it.each(["interest", "dividend", "certificate"])("holds a future zero-tax %s", async kind => {
+  const { data } = await run({
+    rows: [payment("A", { kind: kind === "interest" ? kind : "dividend", received_on: "2026-11-01", withheld_tax: 0 })],
+    payer_facts: [facts(["A"])],
+    certificate_amounts: kind === "certificate" ? [{ reference: "A", gross: 100, withheld_tax: 0 }] : [],
+  });
+  expect(data.summary).toMatchObject({ not_ready: 1, certificate_shows_no_tax: 0, interest_without_tax: 0, dividends_without_visible_tax: 0 });
+  expect(data.not_ready![0]!.needs).toContain("future_date");
 });

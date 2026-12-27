@@ -21,12 +21,12 @@ const FIELDS = ["date", "reference", "broker_reference", "ticker", "isin", "type
 const pack = (row: StatementRow) => JSON.stringify(FIELDS.map(field => row[field] ?? null));
 const unpack = (line: string) => Object.fromEntries((JSON.parse(line) as unknown[]).flatMap((value, index) => value === null ? [] : [[FIELDS[index]!, value]])) as unknown as StatementRow;
 export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone"; references?: string[]; last?: string[]; sinceReading?: number; pending?: true; observedOn?: string }> }
-function isPacked(lines: unknown, key: string, month: string): lines is string[] {
+function isPacked(lines: unknown, key: string, month: string, shiftedSweep = false): lines is string[] {
   return Array.isArray(lines) && lines.length > 0 && lines.every(line => {
     try {
       if (typeof line !== "string") return false;
       const row = unpack(line), day = parseLightyearDate(row.date);
-      return isStrictDate(day) && day.slice(0, 7) === month && row.reference === key && key.trim() !== "" &&
+      return isStrictDate(day) && (day.slice(0, 7) === month || shiftedSweep && dateOnlySweep(row)) && row.reference === key && key.trim() !== "" &&
         [row.type, row.ccy, row.ticker, row.isin].every(text => typeof text === "string") &&
         [row.broker_reference, row.quantity_text, row.security_name].every(text => text === undefined || typeof text === "string") &&
         [row.quantity, row.price_per_share, row.gross_amount, row.fee, row.fx_rate, row.net_amount, row.tax_amount].every(Number.isFinite) &&
@@ -39,8 +39,9 @@ export const isMovementMonth = (row: MovementMonth) => !!row && typeof row.light
     (entry.pending === undefined || entry.pending === true) && (entry.sinceReading === undefined || Number.isSafeInteger(entry.sinceReading)) &&
     (entry.observedOn === undefined || isStrictDate(entry.observedOn)) &&
     (entry.references === undefined || (Array.isArray(entry.references) && entry.references.every(ref => typeof ref === "string"))) &&
-    (entry.last === undefined || (entry.changed === "gone" && isPacked(entry.last, key, row.month))) &&
-    isPacked(entry.rows, key, row.month) && Number.isSafeInteger(entry.count) && entry.count > 0 && (entry.changed === undefined || entry.changed === "gone" || isPacked(entry.changed, key, row.month)));
+    isPacked(entry.rows, key, row.month) &&
+    (entry.last === undefined || (entry.changed === "gone" && isPacked(entry.last, key, row.month, entry.rows.every(line => dateOnlySweep(unpack(line)))))) &&
+    Number.isSafeInteger(entry.count) && entry.count > 0 && (entry.changed === undefined || entry.changed === "gone" || isPacked(entry.changed, key, row.month, entry.rows.every(line => dateOnlySweep(unpack(line))))));
 const monthKey = (row: AccountScope & { month: string }) => [row.lightyear_account, row.broker_account, row.broker_dimension_id, row.month].join("|");
 export function validateMovementMonths(rows: readonly MovementMonth[]): MovementMonth[] {
   if (!rows.every(isMovementMonth) || new Set(rows.map(monthKey)).size !== rows.length) throw new Error("Invalid Lightyear movements.");
@@ -53,7 +54,7 @@ export const movementStore = createConnectionScopedBundleStore<MovementMonth>({
   normalizeOwn: validateMovementMonths,
 });
 
-export const dayOf = (movement: Pick<ListedMovement, "rows">) => parseLightyearDate(movement.rows[0]!.date);
+export const dayOf = (movement: ListedMovement) => parseLightyearDate(latestRows(movement)[0]!.date);
 /** What the owner is asked to confirm. If the movement vanishes, keep its last known amounts. */
 export const latestRows = (entry: ListedMovement) => Array.isArray(entry.changed) ? entry.changed : entry.last ?? entry.rows;
 // Without a clock the CSV keeps the broker reference instead of a generated key.
@@ -117,12 +118,6 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     // Coverage is not export chronology. A file can cover the entire day and still
     // predate a correction. Only a strictly newer observation may undo a dispute.
     if (known.observedOn && reading.observedOn && reading.observedOn < known.observedOn) continue;
-    // Keep the entire date-only sweep under its actual month. The changed day
-    // invalidates the opening version even on a later, shorter reading.
-    if (known.rows.length === 1 && rows.length === 1 && dateOnlySweep(known.rows[0]!) && dateOnlySweep(rows[0]!) && dayOf(known) !== day) {
-      next.set(key, { rows, count, sinceReading: sequence, observedOn: reading.observedOn ?? known.observedOn });
-      continue;
-    }
     const unresolved = known.changed !== undefined && count === known.count &&
       !(known.observedOn && reading.observedOn && reading.observedOn > known.observedOn);
     // A reappearance must reopen decisions that relied on absence, even if its
@@ -173,8 +168,10 @@ export function coveredThrough(scope: AccountScope, since: string, list?: Moveme
 export function saveMovements(scope: AccountScope, list: MovementList, since: string, covered_through: string): void {
   const months = new Map<string, MovementMonth["movements"]>(), first = neededFrom(since);
   for (const [key, entry] of list) {
-    const day = dayOf(entry);
-    if (!entry.rows.some(row => inOverlap(row, first, since))) continue;
+    // Keep the original month as the storage key even if a corrected sweep
+    // crossed a month boundary. Both versions belong to one dispute.
+    const day = parseLightyearDate(entry.rows[0]!.date);
+    if (![...entry.rows, ...latestRows(entry)].some(row => inOverlap(row, first, since))) continue;
     const month = months.get(day.slice(0, 7)) ?? {};
     month[key] = { rows: entry.rows.map(pack), count: entry.count, observedOn: entry.observedOn, sinceReading: entry.sinceReading, pending: entry.pending, references: entry.references, last: entry.last?.map(pack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
     months.set(day.slice(0, 7), month);

@@ -7,11 +7,11 @@ import { addUtcDays } from "../date-utils.js";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type LotsFact, type StartFact, type ValuationFact } from "./account-facts.js";
-import { canonicalPoolPostings, isPosting, journalBrokerNetCents } from "./journal-evidence.js";
+import { canonicalPoolPostings, isPosting, journalBrokerNetCents, samePostings } from "./journal-evidence.js";
 import { brokerReferences, factsShown, inOverlap, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
 import { claimOf, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
-import { earlierPool, earlierTrades } from "./earlier-records.js";
+import { earlierPool, earlierTrades, type EarlierPoolRecord } from "./earlier-records.js";
 import { agreesToCent } from "./fx.js";
 import { statementDayOf } from "./pool-order.js";
 import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
@@ -176,6 +176,29 @@ export async function brokerJournals(api: ApiContext, listed: readonly Journal[]
 }
 const onBroker = (journal: Journal, scope: AccountScope) => journal.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id));
 
+/** A net receipt alone cannot establish the gross income or its deductions. */
+function legacyIncomeMatches(m: Movement, journal: Journal, scope: AccountScope, paid: number, held?: EarlierPoolRecord) {
+  const { tax, fee } = m.incomeParts ?? {}, net = m.usd ?? m.eur;
+  if (!net || net < 0 || tax === undefined || fee === undefined || tax < 0 || fee < 0 || m.gross !== net + tax + fee) return false;
+  try {
+    const live = canonicalPoolPostings(journal.postings ?? [], journal);
+    if (held?.postings !== undefined && (!Array.isArray(held.postings) || !samePostings(live, held.postings))) return false;
+    const other = live.filter(p => !isPosting(p, scope.broker_account, scope.broker_dimension_id));
+    const credits = other.filter(p => p.type === "C"), debits = other.filter(p => p.type === "D").map(p => p.amount_cents).sort((a, b) => a - b);
+    if (live.length !== other.length + 1 || credits.length !== 1 || credits[0]!.amount_cents !== paid + debits.reduce((a, b) => a + b, 0)) return false;
+    const deductions = [tax, fee].filter(value => value > 0).sort((a, b) => a - b);
+    if (debits.length !== deductions.length) return false;
+    if (!m.usd) return deductions.every((value, i) => value === debits[i]);
+    // Historical FX can differ from today's lookup. Each rounded amount must admit the same EUR per USD rate.
+    let low = (paid - 0.5) / net, high = (paid + 0.5) / net;
+    for (const [i, value] of deductions.entries()) {
+      low = Math.max(low, (debits[i]! - 0.5) / value);
+      high = Math.min(high, (debits[i]! + 0.5) / value);
+    }
+    return low < high;
+  } catch { return false; }
+}
+
 /** An entry can book a movement dated up to two months before it (a monthly entry) or a week after it. */
 export const isNear = (row: { date: string }, entry: { date: string }) => {
   const days = (Date.parse(row.date) - Date.parse(entry.date)) / 86_400_000;
@@ -298,7 +321,7 @@ export function coverageOf(input: {
       const candidates = day.filter(m => {
         if (!compatible(ref, m.reference)) return false;
         if (type === "income") {
-          if (m.kind !== "income" || paid <= 0) return false;
+          if (m.kind !== "income" || paid <= 0 || !legacyIncomeMatches(m, byId.get(id)!, scope, paid, held)) return false;
         } else if (m.trade?.type !== type || m.trade.quantity !== quantity || m.trade.ticker !== ticker) return false;
         if (type === "income" && held?.kind === "distribution_in")
           return held.journal_id === id && statementDayOf(held.ts) === date && held.usd_cents === m.usd && held.eur_cents === paid;

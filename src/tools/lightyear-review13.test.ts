@@ -233,6 +233,11 @@ it("b7 loss of the saved list cannot conceal a vanished pre-start conversion", a
   const part = { ...csv, through: april }, held = await call(saved, rows, part);
   expect(held.env.created).toEqual([]);
   expect(held.text).toMatch(/confirm.*start/i);
+  const check = await tool("revaluation", held).run({ ...input(part, [], rows), mode: "opening", as_of: march });
+  expect(check.payload).toMatchObject({ status: "review", review_reason: { detail: expect.stringContaining("expected_usd_holding") } });
+  expect(check.payload.plan_handle).toBeUndefined();
+  expect(check.payload.usd_amount).toBeUndefined();
   const fixed = await call(held, rows, part, open, "revaluation");
+  expect(fixed.exec).toMatchObject({ status: "opening_stored", usd_amount: 0 });
   created(await call(fixed, rows, part), posting(1120, -90), posting(1550, 80), posting(8500, 10));
 });

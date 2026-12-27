@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { earlierTradeStore, type EarlierTrade } from "../lightyear/earlier-records.js";
+import { canonicalPoolPostings } from "../lightyear/journal-evidence.js";
 import type { Journal } from "../types/api.js";
 import { files, forgetBooks, input, OLD_BOOKS, oldBooks, start, TODAY, tool, type Source } from "../__fixtures__/lightyear-books.js";
 import { movement } from "../__fixtures__/lightyear-moves.js";
@@ -51,7 +52,7 @@ async function purchase(source: Source, kind: "Buy" | "Monthly" | "Mixed", price
   expect(env.created).toEqual([]);
 }
 
-async function income(source: Source, dividends: boolean, eur = 25, dollars = eur * 1.2) {
+async function income(source: Source, dividends: boolean, eur = 25, dollars = eur * 1.2, omitTax = false) {
   const rows = [twinDeposit(at(first), 500)], journals: Journal[] = [deposit];
   const pool_key = { lightyear_account, broker_account: 1120, broker_dimension_id: null };
   const payments = [...dividends ? [{ date: day, usd: 50, eur: 40, tax: 6 }] : [], { date: next, usd: dollars, eur, tax: 0 }];
@@ -59,13 +60,19 @@ async function income(source: Source, dividends: boolean, eur = 25, dollars = eu
     const row = twinIncome(at(date), dividends ? "Dividend" : "Interest", "USD", usd + tax, tax);
     const ref = row.rows[0]![1] = i || !dividends ? "IN-0KZJLK1WM4" : "IN-9SLK3PQ7RT", journal_id = 9001 + i;
     rows.push(row);
-    journals.push({ ...hand(journal_id, date, posting(1120, eur), ...tax ? [posting(8610, 4.8)] : [], posting(dividends ? 8320 : 8400, -eur - tax * .8)),
+    const withheld = omitTax ? 0 : tax * .8;
+    journals.push({ ...hand(journal_id, date, posting(1120, eur), ...withheld ? [posting(8610, withheld)] : [], posting(dividends ? 8320 : 8400, -eur - withheld)),
       document_number: "LY:" + ref, title: dividends ? "Lightyear tulu: AMD" : "Lightyear tulu: intress" });
     return { record: "event" as const, ts: Date.parse(at(date)) / 1000, state: "committed", journal_id, pool_key,
       effective_date: date, ref, kind: "distribution_in", usd_cents: usd * 100, eur_cents: eur * 100 };
   });
   const env = tool("revaluation", { ...start("fifo", null, journals), earlier });
   const { dry, exec } = await env.book({ ...opening, ...input(statement(source), [], rows), expected_usd_holding: payments.reduce((sum, p) => sum + p.usd, 0) });
+  if (omitTax) {
+    expect(dry.payload.not_booked_count, JSON.stringify(dry.payload)).toBe(1);
+    expect(JSON.stringify(dry.payload.not_booked)).toContain("IN-20260310");
+    return;
+  }
   expect(dry.payload.not_booked_count, JSON.stringify(dry.payload)).toBe(0);
   expect(dry.payload.target_eur).toBe(eur + (dividends ? 40 : 0));
   expect(dry.payload.carrying_value_difference).toBe(0);
@@ -73,10 +80,29 @@ async function income(source: Source, dividends: boolean, eur = 25, dollars = eu
   expect(env.created).toEqual([]);
 }
 
+it.each(["unchanged", "missing fee", "changed account"])("checks legacy dividend deductions at the original rate with configured accounts (%s)", async edit => {
+  const row = twinIncome(at(day), "Dividend", "USD", 57, 6);
+  const ref = row.rows[0]![1] = "IN-9SLK3PQ7RT";
+  row.rows[0]![10] = "1";
+  row.rows[0]![11] = "50";
+  const journal_id = 9001;
+  const original = [posting(1120, 45), posting(8611, 5.4), posting(8336, .9), posting(8321, -51.3)];
+  const live = edit === "missing fee" ? [posting(1120, 45), posting(8611, 5.4), posting(8321, -50.4)] : [...original];
+  if (edit === "changed account") live[1] = posting(8336, 5.4);
+  const journal = { ...hand(journal_id, day, ...live), document_number: "LY:" + ref };
+  const earlier = [{ record: "event" as const, ts: Date.parse(at(day)) / 1000, state: "committed", journal_id, ref,
+    pool_key: { lightyear_account, broker_account: 1120, broker_dimension_id: null }, effective_date: day, kind: "distribution_in",
+    usd_cents: 5000, eur_cents: 4500, postings: canonicalPoolPostings(original) }];
+  const env = tool("revaluation", { ...start("fifo", null, [deposit, journal]), earlier });
+  const { dry } = await env.book({ ...opening, ...input(statement("csv"), [], [twinDeposit(at(first), 500), row]), expected_usd_holding: 50 });
+  expect(dry.payload.not_booked_count, JSON.stringify(dry.payload)).toBe(edit === "unchanged" ? 0 : 1);
+});
+
 for (const source of ["csv", "mcp"] as const) {
   it("Z3: a changed ECB rate leaves the booked amount intact in " + source, () => income(source, false, 25, 31));
   it("a19: 0.64 interest keeps €25 in " + source, () => income(source, false));
   it("c19: 0.64 net dividends keep €65 in " + source, () => income(source, true));
+  it("reopens a net dividend missing its withholding in " + source, () => income(source, true, 25, 30, true));
   it("a19: 0.64 monthly purchases include the two fees in " + source, () => purchase(source, "Monthly", 100, 1, 110));
   for (const kind of ["Buy", "Monthly", "Mixed"] as const)
     it("b19: 0.64 " + kind + " counts once in " + source, () => purchase(source, kind));

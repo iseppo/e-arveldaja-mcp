@@ -27,7 +27,7 @@ import { earlierHeld } from "../lightyear/earlier-records.js";
 import { residualNotes } from "../lightyear/replay.js";
 import { FX_REVIEW_MESSAGES, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "../lightyear/fx.js";
 import { activityHelp, activitySchema } from "../lightyear/mcp-activity.js";
-import { coveredThrough, inOverlap, neededFrom, saveMovements, savedMovements, withReading, type Reading } from "../lightyear/movement-list.js";
+import { coveredThrough, inOverlap, latestRows, neededFrom, saveMovements, savedMovements, withReading, type Reading } from "../lightyear/movement-list.js";
 import { claimOf, coveredAccounts } from "../lightyear/numbers.js";
 import { endOfDaySeconds } from "../lightyear/pool-order.js";
 import type { LyPosting } from "../lightyear/projection-types.js";
@@ -273,7 +273,21 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           return known.list.get(reference)?.changed !== "gone" || (state.state === "booked" && state.by === "owner");
         });
         const first = upTo.map(row => parseLightyearDate(row.date)).sort()[0];
-        const history = !unread && openingHistory(reading, through, previous, as_of, scope, journals);
+        let history = !unread && openingHistory(reading, through, previous, as_of, scope, journals);
+        // A missing movement that supported the previous opening makes both
+        // replaying from zero and carrying that opening forward unreliable.
+        if (previous?.before.some(key => !known.list.has(key))) history = undefined;
+        // A later first deposit cannot explain an existing USD balance.
+        // The earliest previously observed row alone cannot prove inception.
+        if (previous && history === "full" && previous.usd_cents !== 0) {
+          const prefix = upTo.filter(row => parseLightyearDate(row.date) <= sinceDay);
+          const opening = isWholeHistory(prefix) && replayUsdOpening(openingReplayRows(prefix), endOfDaySeconds(sinceDay), KNOWN_CASH_EQUIVALENT_TICKERS);
+          if (!opening || !opening.ok || opening.value.usd_cents !== previous.usd_cents) {
+            // A conflicting USD prefix of uncertain completeness cannot prove
+            // either quantity. Leave the choice to the owner.
+            history = prefix.some(row => normalizedCurrency(row.ccy) === "USD") ? undefined : "since";
+          }
+        }
         // Check before filtering vanished rows. A sweep is neutral only at par and without a dispute.
         const pool = statementPool(all);
         const unsafeSweep = pool.rows.some(row => normalizedCurrency(row.ccy) === "USD" && (row.type === "Buy" || row.type === "Sell") &&
@@ -291,7 +305,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         const shownUsd = whole?.ok ? whole.value.usd_cents : since;
         if (shownUsd !== null && expected !== null && shownUsd !== expected) return review(scope, "usd_pool_quantity_mismatch", `the reading leads to ${usd(shownUsd)} USD at the end of ${as_of}, not to the ${usd(expected)} USD given. Compare that day with Lightyear again`);
         const held = shownUsd ?? expected;
-        if (held === null || held < 0) return review(scope, "usd_pool_opening_day", `This reading does not start with the account, so it does not show the USD held. Repeat this with expected_usd_holding: the USD cash and USD savings that Lightyear shows at the end of ${as_of} (0 when there is none).`);
+        if (held === null || held < 0) return review(scope, "usd_pool_opening_day", `This reading cannot establish the USD balance. Check for missing history or share splits. Verify the total of USD cash and USD savings independently in Lightyear at the end of ${as_of}, then supply that amount as expected_usd_holding (0 when there is none).`);
 
         // Even the first opening can identify conversions that need no journal, without historical ECB rates.
         const replay = (run ?? await valuedRun({ start: from, coverage, list: known.list, rows: upTo, odd: [], ratesOf: async () => ({}) })).replay(new Set());
@@ -310,7 +324,10 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
             kept = at.eur_cents;
             residual = at.residual_cents;
           }
-        } else if (!unsafeSweep && !previous && recorded?.usd_cents === held && !unbooked.some(row => row.type === "Conversion" || normalizedCurrency(row.ccy) === "USD")) kept = recorded.eur_cents;
+        } else if (!previous && whole?.ok && recorded?.usd_cents === held && !unbooked.some(row => row.type === "Conversion" || normalizedCurrency(row.ccy) === "USD")) {
+          // On partial readings the old carrying value is only shown for comparison.
+          kept = recorded.eur_cents;
+        }
         const value = ownValue ?? kept ?? (held === 0 ? 0 : null);
         if (value === null && !outcome.ok) return review(scope, outcome.code);
         const eur = value ?? (outcome.ok ? usdCentsToEurCents(held, outcome.rate.rate) : null);
@@ -320,13 +337,14 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           residual = remainder;
         } else if (eur !== kept) residual = undefined;
         const seen_from = neededFrom(as_of), periods: CostMethodPeriod[] = earlierPeriods(journals);
-        const before = [...known.list].filter(([, entry]) => entry.rows.some(row => parseLightyearDate(row.date) <= as_of && inOverlap(row, seen_from, as_of))).map(([key]) => key).sort();
+        const before = [...known.list].filter(([, entry]) => latestRows(entry).some(row => parseLightyearDate(row.date) <= as_of && inOverlap(row, seen_from, as_of))).map(([key]) => key).sort();
         const start: StartFact = {
           ...scope, kind: "start", as_of, usd_cents: held, eur_cents: eur, basis: ownValue !== null ? "owner" : kept !== undefined ? "carried" : "ecb",
           ledger_sha256: startDigest(throughDay, scope, as_of, coverage), ...(residual ? { residual_cents: residual } : {}),
           ...(outcome.ok && held !== 0 ? { rate: outcome.rate.rate, rate_date: outcome.rate.rate_date } : { rate: "1", rate_date: as_of }),
           supporting: throughDay.flatMap(j => evidence.possible.has(j.id!) ? [j.id!] : []),
-          first_movement: [first, previous?.first_movement].sort()[0], last_journal_id: journals.reduce((max, journal) => Math.max(max, journal.id ?? 0), 0), seen_from,
+          first_movement: whole?.ok ? [first, previous?.first_movement].sort()[0] : previous?.first_movement,
+          last_journal_id: journals.reduce((max, journal) => Math.max(max, journal.id ?? 0), 0), seen_from,
           before, versions: before.map(coverage.version),
         };
         const page = not_booked_page ?? (list.length <= 20 ? 1 : undefined);

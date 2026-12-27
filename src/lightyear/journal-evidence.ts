@@ -52,7 +52,7 @@ export function canonicalPoolPostings(
     .sort(comparePostings);
 }
 
-function samePostings(a: readonly PoolPosting[], b: readonly PoolPosting[]): boolean {
+export function samePostings(a: readonly PoolPosting[], b: readonly PoolPosting[]): boolean {
   if (a.length !== b.length) return false;
   const left = [...a].sort(comparePostings);
   const right = [...b].sort(comparePostings);

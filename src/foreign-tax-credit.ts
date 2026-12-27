@@ -145,7 +145,7 @@ export function foreignIncomeFromLightyear(rows: readonly AccountStatementRow[])
 
 /** Whether a key of applies_to names this payment, by its reference or its ISIN. */
 export const selects = (key: string, row: ForeignIncomeRow): boolean =>
-  key === row.reference || (row.isin !== "" && normalizeIsin(key) === row.isin);
+  key === row.reference || (normalizeIsin(key) === row.isin && isValidIsin(row.isin));
 
 /** Fields with contradictory answers are left out of `facts`, so nothing depends on the order of the entries. */
 function mergeFacts(entries: readonly PayerFacts[]): { facts: PayerFacts; conflicting: string[] } {
@@ -365,7 +365,7 @@ export async function computeForeignTaxCredit(params: {
     const unusedAmounts = amounts !== undefined && !certified;
     if (unusedAmounts) result.certificateAmountsNotUsed.push({ reference: original.reference, conflicting });
     // With contradictory facts or an unused certificate the payment stays in review, so that the reason is visible.
-    if (row.withheld === 0 && problem === undefined && unambiguous && !unusedAmounts) {
+    if (row.date <= today && row.withheld === 0 && problem === undefined && unambiguous && !unusedAmounts) {
       if (certified) result.zeroTaxConfirmed++;
       else if (row.kind === "interest") result.zeroTaxInterest++;
       else result.zeroTaxDividends.push({ ...row, facts, gross_eur: null, withheld_eur: null, needs: [], documents: ["certificate"] });
