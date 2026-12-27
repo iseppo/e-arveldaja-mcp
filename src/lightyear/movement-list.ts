@@ -93,9 +93,8 @@ export function isReplacement(before: ListedMovement, after: ListedMovement): bo
   const old = latestRows(before), next = latestRows(after), a = old[0]!, b = next[0]!;
   if (a.type !== b.type || a.type !== "Conversion" && (a.ticker !== b.ticker || a.ccy !== b.ccy)) return false;
   const first = lightyearTimestampSeconds(a.date), second = lightyearTimestampSeconds(b.date);
-  // Income can change in amount as well as time. Only compare a vanished key with a new one,
-  // or a row missing from the older export with one it alone shows.
-  const payment = a.type === "Interest" || a.type === "Dividend" || a.type === "Distribution" || a.type === "Reward";
+  // Income can change in amount as well as time. With another amount the day has to be the same: interest is paid daily.
+  const payment = parseLightyearDate(a.date) === parseLightyearDate(b.date) && (a.type === "Interest" || a.type === "Dividend" || a.type === "Distribution" || a.type === "Reward");
   return first !== null && second !== null && (first === second ||
     (Math.abs(first - second) <= LIGHTYEAR_REPLACEMENT_DAYS * 86_400 && (payment || factsShown(old) === factsShown(next))));
 }
@@ -149,11 +148,12 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     if (key.trim() === "" || !isStrictDate(day) || !group.some(row => inOverlap(row, first, since))) continue;
     const rows = group.map(({ row_index: _, file_row: __, ...row }): StatementRow => row), count = rows.every(row => row.type === "Conversion")
       ? Math.max(Math.ceil(rows.length / 2), new Set(rows.flatMap(row => row.broker_reference ?? [])).size) : rows.length, known = next.get(key);
+    // Before the unsettled days: a pending row would reopen days that a newer reading has completed.
+    if ((!known || known.pending) && day <= covered && (readAgain(day) || newer().some(entry => isReplacement({ rows, count }, entry)))) { outdated.push(...group); continue; }
     if (day > reading.through) {
       if (!known || known.pending) next.set(key, { rows, count, pending: true });
       continue;
     }
-    if ((!known || known.pending) && day <= covered && (readAgain(day) || newer().some(entry => isReplacement({ rows, count }, entry)))) { outdated.push(...group); continue; }
     if (!known || known.pending) { next.set(key, { rows, count, sinceReading: sequence, observedOn: reading.observedOn }); if (day <= covered) added.push(key); continue; }
     // Coverage is not export chronology. A file can cover the entire day and still
     // predate a correction. Only a strictly newer observation may undo a dispute.

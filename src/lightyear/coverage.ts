@@ -8,7 +8,7 @@ import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type LotsFact, type StartFact, type ValuationFact } from "./account-facts.js";
 import { canonicalPoolPostings, isPosting, journalBrokerNetCents, samePostings } from "./journal-evidence.js";
-import { brokerReferences, factsShown, inOverlap, isReplacement, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
+import { brokerReferences, factsShown, inOverlap, isReplacement, latestRows, neededFrom, showsTheSame, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
 import { claimOf, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
 import { earlierPool, earlierTrades, type EarlierPoolRecord } from "./earlier-records.js";
@@ -487,7 +487,9 @@ export function coverageOf(input: {
     if (unchanged && !saved && foreign) return "assigned";
     const named = new Set([...names, ...saved?.books ?? [], ...saved?.former ?? []].filter((key): key is string => !!key && (moves.has(key) || key.startsWith(VALUATION))));
     for (const key of named) if (input.list.get(key)?.changed === "gone" && !replacements.has(key)) {
-      const peers = [...moves.keys()].filter(k => { const candidate = input.list.get(k); return candidate && candidate.changed !== "gone" && isReplacement(input.list.get(key)!, candidate); });
+      const gone = input.list.get(key)!, all = [...moves.keys()].filter(k => { const candidate = input.list.get(k); return candidate && candidate.changed !== "gone" && isReplacement(gone, candidate); });
+      // One with the same amounts is the likelier replacement. Another payment of that day does not wait for it.
+      const same = all.filter(k => showsTheSame(latestRows(gone), latestRows(input.list.get(k)!))), peers = same.length ? same : all;
       replacements.set(key, peers);
       if (peers.length) for (const peer of [key, ...peers]) displaced.add(peer);
     }
@@ -627,7 +629,7 @@ export function coverageOf(input: {
         const reason = listed.changed === "gone" ? "Lightyear showed this movement earlier and does not show it any more"
           : changedAmounts ? "Lightyear showed this movement earlier with other amounts" : "The Lightyear readings disagree about this movement";
         const until = listed.parts.find(part => part.undatedUntil)?.undatedUntil;
-        const retry = until ? ` A CSV had no export date. To confirm the original payment, read fresh MCP activity through today or use a CSV exported after ${until} with statement_exported_on.` : "";
+        const retry = until ? ` A CSV had no export date. To confirm the original payment, read MCP activity on a later day, or use a CSV exported after ${until} with statement_exported_on.` : "";
         return disputed(tool, `${wrap(row.title ?? key)}. ${reason}.${retry} Compare it with Lightyear and book it by hand if needed, then answer the question about that entry, or confirm a later start.`);
       }
       const valuation = approved.get(key);

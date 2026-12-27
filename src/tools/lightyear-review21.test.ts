@@ -74,6 +74,34 @@ it.each([true, false])("a correction to time and amount is not a second payment 
   }
 });
 
+const daily = (date: string, second: number, amount: number) => twinIncome(`${date}T09:00:0${second}Z`, "Interest", "EUR", amount);
+it.each([
+  ["with a corrected time", [daily("2026-03-10", 3, 10)]],
+  ["without its replacement", []],
+])("a vanished interest payment %s does not hold the ordinary interest of the next day", async (_name, twin) => {
+  const first = tool("distributions", start("fifo", 0));
+  await first.book(shown("csv", [daily("2026-03-10", 2, 10)], mar, "2026-04-10"));
+  const later = tool("distributions", next(first));
+  await later.book(shown("mcp", [...twin, daily("2026-03-11", 1, 12)], mar, TODAY));
+  expect(later.created.map(j => j.postings![0]!.amount)).toEqual([12]);
+});
+it("another payment of the same day does not wait when one with the same amount replaces the vanished one", async () => {
+  const first = tool("distributions", start("fifo", 0));
+  await first.book(shown("csv", [daily("2026-03-10", 2, 10)], mar, "2026-04-10"));
+  const later = tool("distributions", next(first));
+  await later.book(shown("mcp", [daily("2026-03-10", 3, 10), daily("2026-03-10", 7, 12)], mar, TODAY));
+  expect(later.created.map(j => j.postings![0]!.amount)).toEqual([12]);
+});
+it("an old export with unsettled last days does not reopen days that a newer reading completed", async () => {
+  const first = tool("distributions", start("fifo", 0));
+  await first.book(shown("mcp", [interest(3, 23)], mar, TODAY));
+  const unsettled = tool("distributions", next(first));
+  const { dry } = await unsettled.book(shown("csv", [interest(2, 17)], "2026-03-12", "2026-03-12"));
+  expect(JSON.stringify(dry.payload.warnings)).toMatch(/1 row\(s\) in it were left out/);
+  const older = tool("distributions", next(unsettled));
+  await older.book(shown("csv", [interest(2, 17)], mar, "2026-04-10"));
+  expect([...unsettled.created, ...older.created]).toHaveLength(0);
+});
 const near = (date: string) => twinDeposit(at(date), 61);
 it.each([
   ["the same day", [interest(3, 23)]],
