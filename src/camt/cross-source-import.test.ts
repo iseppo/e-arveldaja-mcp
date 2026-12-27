@@ -39,6 +39,8 @@ import { renderCamtDescriptionV1 } from "./marker-render-v1.js";
 import { CAMT_DAY_REVIEW_CODES } from "./day-reconciliation.js";
 import { resetPendingCamtWritesForTests } from "./pending-writes.js";
 import { isQuietSkipNeedingReview } from "./projection.js";
+import { camtReviewAcknowledgementStore } from "./review-acknowledgement-store.js";
+import { recordRetainedCamtStatements, resetRetainedCamtStatements } from "./statement-context.js";
 import type { CamtSkippedRow } from "./types.js";
 import type { StatementBalanceCheck } from "../statement-balance-check.js";
 
@@ -2093,6 +2095,42 @@ describe("MCP-sourced rows", () => {
       const result = await env.importOnce(env.camtFor([entry, payment.entry], OLDER.from, OLDER.to));
       expect(result.created).toBe(0);
       expect(isReview(result.skipped.find(row => row.date === "2026-03-02")!)).toBe(true);
+    });
+
+    describe("a stored acknowledgement of a journal another held row names (astra verify)", () => {
+      beforeEach(() => { process.env.EARVELDAJA_RULES_DIR = folder; camtReviewAcknowledgementStore.reset(); resetRetainedCamtStatements(); });
+      afterEach(() => { delete process.env.EARVELDAJA_RULES_DIR; camtReviewAcknowledgementStore.reset(); resetRetainedCamtStatements(); });
+
+      it.each([["native import", 803], ["own transfer", 801]] as const)("does not hide the missing payment of 03-01: %s", async (route, journalId) => {
+        const env = await crossSourceSetup();
+        const payment = bookedSupplierPayment(env, "2026-03-03", 150);
+        let booked: Camt08FixtureEntry;
+        let journal;
+        if (route === "native import") {
+          const id = env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-02", amount: 150, cl_currencies_id: "EUR",
+            description: "Synthetic native import", ref_number: "RF18539007547034", bank_account_name: SUPPLIER.name });
+          env.ledger.at(-1)!.status = "CONFIRMED";
+          booked = { ...movementAsCamtEntry({ id: 505, dtime: "2026-03-02T09:00:00Z", amount: -150, text: "Synthetic native import", counterparty: SUPPLIER }), reference: "RF18539007547034" };
+          journal = { ...payment.journal, id: journalId, effective_date: "2026-03-02", operations_id: id };
+        } else {
+          booked = movementAsCamtEntry(transfer(505, "2026-03-02"));
+          journal = otherSideJournal(journalId, "2026-03-02");
+        }
+        env.api.journals.listAllWithPostings.mockResolvedValue([journal, payment.journal]);
+        const missing = movementAsCamtEntry({ id: 506, dtime: "2026-03-01T09:00:00Z", amount: -150, text: "Synthetic purchase 8", counterparty: SUPPLIER });
+        const statement = env.camtFor([missing, booked, payment.entry], OLDER.from, OLDER.to);
+        const rowOf = (result: ImportOutcome, day: string) => result.skipped.find(row => row.date === day)!;
+        const before = rowOf(await env.importOnce(statement), "2026-03-01");
+        expect(before).toMatchObject({ review_code: "camt_journal_posting_review", journal_ids: [journalId] });
+        const { movement_identity, review_code, statement_digest } = before.acknowledgement!;
+        // Acknowledged by mistake while only the statement of 03-01 was imported.
+        camtReviewAcknowledgementStore.upsert([{ accounts_dimensions_id: DIMENSION, movement_identity, review_code, journal_ids: [journalId], acknowledged_at: "2026-03-04T00:00:00.000Z" }]);
+        recordRetainedCamtStatements([statement_digest!], new Map([[statement_digest!, [movement_identity]]]));
+        const after = await env.importOnce(statement);
+        expect(after.created).toBe(0);
+        expect(rowOf(after, "2026-03-01")).toMatchObject({ review_code: "camt_journal_posting_review", acknowledgement: { refused: "camt_ack_journal_already_claimed" } });
+        expect(rowOf(after, "2026-03-02")).toMatchObject({ skip_code: "cross_source_ambiguous", journal_ids: [journalId] });
+      });
     });
 
     /** The journal's own movement is an LHV row (an unconfirmed mirror) the CAMT import matches as a duplicate. */
