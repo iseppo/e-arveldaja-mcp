@@ -59,8 +59,12 @@ export type OpeningCarryingValue =
 function openingHistory(reading: Reading, through: string, previous: StartFact | undefined, asOf: string, scope: AccountScope, journals: Journal[]) {
   if ((!previous || through < asOf) && reading.from > addUtcDays(through, 1)) return;
   // An INITIAL entry sums up what came before its day, so on the first day read it stands for earlier movements as well.
-  const earlier = previous?.first_movement && previous.first_movement < reading.from || journals.some(j =>
-    j.registered && !j.is_deleted && (j.effective_date.slice(0, 10) < reading.from || isOpeningBalanceJournal(j) && j.effective_date.slice(0, 10) === reading.from) && j.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id)));
+  // It can lack the dimension, and then nobody knows whose balance it is.
+  const earlier = previous?.first_movement && previous.first_movement < reading.from || journals.some(j => {
+    const day = j.effective_date.slice(0, 10), initial = isOpeningBalanceJournal(j);
+    return j.registered && !j.is_deleted && (day < reading.from || initial && day === reading.from) &&
+      j.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id) || initial && !!p.amount && isPosting(p, scope.broker_account));
+  });
   if (!earlier && (!previous || reading.from <= previous.as_of || previous.usd_cents === 0 && !previous.first_movement)) return "full";
   if (previous) return "since";
 }

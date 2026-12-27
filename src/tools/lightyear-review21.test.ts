@@ -94,3 +94,20 @@ it.each([["shows another amount", [interest(0, 12)]], ["does not show the paymen
   await later.book(shown("mcp", [interest(0), ...end], mar, TODAY));
   expect(later.created.map(j => j.postings![0]!.amount)).toEqual([10]);
 });
+
+it.each([["on the first day read", "2026-01-01", true], ["after the first day read", "2025-12-01", false]])("3: an INITIAL balance without a dimension %s counts as earlier history", async (_name, from, isEarlier) => {
+  const jan = "2026-01-31", initial = { ...hand(8901, "2026-01-01", posting(1120, 800), posting(2910, -800)), operation_type: "INITIAL" };
+  const env = tool("revaluation", start("fifo", null, [initial, { ...hand(8910, "2026-01-10", posting(1120, 500, 77), posting(1020, -500, 71)), operation_type: "TRANSACTION" }]));
+  (await env.api.readonly.getAccounts()).find((account: { id: number }) => account.id === 1120)!.allows_dimensions = true;
+  env.api.readonly.getAccountDimensions.mockResolvedValue([...await env.api.readonly.getAccountDimensions(), { accounts_id: 1120, id: 77, is_deleted: false, title_est: "Lightyear" }]);
+  const ask = async (more = {}) => (await env.run({ ...shown("csv", [twinDeposit(at("2026-01-10"), 500)], jan, TODAY, from), broker_dimension_id: 77, mode: "opening", as_of: jan, ...more })).payload;
+  const [open, given] = [await ask(), await ask({ expected_usd_holding: 1000 })];
+  if (isEarlier) {
+    expect(open).toMatchObject({ status: "review", review_reason: { code: "usd_pool_opening_day" } });
+    expect(given).toMatchObject({ status: "would_store_opening", usd_amount: 1000 });
+  } else {
+    // The balance can belong to another broker on the same account. The whole history of this one is read.
+    expect(open).toMatchObject({ status: "would_store_opening", usd_amount: 0 });
+    expect(given).toMatchObject({ status: "review", review_reason: { code: "usd_pool_quantity_mismatch" } });
+  }
+});
