@@ -434,54 +434,29 @@ This now runs self-contained MCP surface checks by default against a locally spa
 EARVELDAJA_INTEGRATION_TEST=true npm run test:integration
 ```
 
-### Releasing to the MCP Registry
+### Releasing to npm and the MCP Registry
 
-Claude Cowork discovers public MCP servers through the [MCP Registry](https://registry.modelcontextprotocol.io). Pushing to GitHub is not enough: publish the same version to npm first, then publish this repo's `server.json` metadata to the registry.
+Update the changelog and match the version in `package.json`, both root version fields in `package-lock.json`, and the server and package versions in `server.json`. Keep `package.json`’s `mcpName` identical to `server.json`’s `name`.
 
-Before publishing, make sure these versions all match:
-
-- `package.json` `version`
-- `package-lock.json` root package `version`
-- `server.json` top-level `version`
-- `server.json` `packages[0].version`
-
-Also make sure `package.json` `mcpName` exactly matches `server.json` `name`; the registry uses that to verify npm package ownership.
-
-Run the full checks on the release commit before tagging it (metadata, build, unit and integration tests, packed-package smoke test):
+Run `npm run release:check` on the release commit and wait for CI to pass on that same commit on `master`. From the clean checkout of that commit, push a stable `vX.Y.Z` tag.
 
 ```bash
-npm run release:check
+version=$(node -p "require('./package.json').version")
+git tag -a "v$version" -m "Release v$version"
+git push origin "refs/tags/v$version"
 ```
 
-Publish the npm package. `prepublishOnly` reruns only the fast package checks (metadata, build, packed smoke test, about 30 s), so a one-time password from `--otp` is still valid when the upload starts; the full test suite runs in `release:check` and in CI.
+[Publish](.github/workflows/publish.yml) runs the release checks on Node.js 24 and uses GitHub OIDC to publish to npm first, then the MCP Registry. If publication is interrupted, rerun `gh workflow run publish.yml --ref "v$version"` on the same tag. The workflow skips versions already present in each registry.
+
+After Publish succeeds, verify the exact version in both registries.
 
 ```bash
-npm login
-npm publish --otp=<code>
+test "$(npm view --prefer-online "e-arveldaja-mcp@$version" version)" = "$version"
+curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.iseppo%2Fe-arveldaja-mcp/versions/$version" |
+  jq -e --arg v "$version" '.server | .version == $v and any(.packages[]; .identifier == "e-arveldaja-mcp" and .version == $v)'
 ```
 
-Use the official `mcp-publisher` binary from the [`modelcontextprotocol/registry` GitHub releases](https://github.com/modelcontextprotocol/registry/releases) rather than third-party snap/brew packages. Unofficial channels can lag behind the current schema and reject the `$schema` version as "deprecated". A one-liner to install the latest official binary into `~/.local/bin` (make sure that directory is on your `PATH`):
-
-```bash
-mkdir -p ~/.local/bin
-curl -sSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" \
-  | tar xz -C /tmp mcp-publisher
-install -m 0755 /tmp/mcp-publisher ~/.local/bin/mcp-publisher
-rm -f /tmp/mcp-publisher
-```
-
-Then authenticate and publish the registry entry:
-
-```bash
-npm run registry:login
-npm run registry:publish
-```
-
-Verify the published entry:
-
-```bash
-curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.iseppo/e-arveldaja-mcp"
-```
+Once both checks pass, publish the GitHub release notes for the existing tag using the matching changelog section.
 
 ## Good to know
 
