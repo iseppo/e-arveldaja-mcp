@@ -7,9 +7,11 @@ import {
   camtContainmentIdentity,
   camtMovementIdentity,
   buildDuplicateLookup,
+  buildPossibleDuplicateLookup,
   extractCamtDescriptionMetadata,
   findDuplicateTransactionIds,
   findMarkerSignatureMatches,
+  findPossibleDuplicateMatches,
   isTrustedCamtDescriptionMetadata,
   journalDocumentReferenceKeys,
 } from "./duplicate-identity.js";
@@ -57,6 +59,14 @@ describe("CAMT marker instruction id (instr=)", () => {
     bank_account_name: base.counterparty_name, bank_account_no: base.counterparty_iban,
     ref_number: null, bank_ref_number: null, description,
   }) as any;
+
+  it("uses the first stored row for each possible duplicate ID", () => {
+    const lookup = buildPossibleDuplicateLookup([
+      asStored("first", 7), asStored("second", 7), asStored("other", 8),
+    ], 100);
+    const matches = findPossibleDuplicateMatches(base, lookup);
+    expect(matches.map(row => [row.id, row.description])).toEqual([[7, "first"], [8, "other"]]);
+  });
 
   it("persists a numeric DBIT InstrId inside the signed marker", () => {
     const description = buildCamtDescriptionWithMetadata(base.description, { ...base, instruction_id: "68" });

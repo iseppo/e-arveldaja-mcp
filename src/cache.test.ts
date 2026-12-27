@@ -26,7 +26,7 @@ describe("Cache", () => {
     cache.set("key1", "value");
     expect(cache.get("key1")).toBe("value");
 
-    vi.advanceTimersByTime(11_000);
+    vi.advanceTimersByTime(10_000);
     expect(cache.get("key1")).toBeUndefined();
   });
 
@@ -97,8 +97,29 @@ describe("Cache", () => {
     expect(cache.get("b")).toBe(2);
   });
 
+  it("refreshes eviction order when overwriting a key", () => {
+    const cache = new Cache(300, 2);
+    cache.set("a", 1);
+    cache.set("b", 2);
+    cache.set("a", 3);
+    cache.set("c", 4);
+    expect(cache.get("a")).toBe(3);
+    expect(cache.get("b")).toBeUndefined();
+  });
+
+  it("enforces capacity even with an empty key or no storage", () => {
+    const cache = new Cache(300, 1);
+    cache.set("", 1);
+    cache.set("a", 2);
+    expect(cache.get("")).toBeUndefined();
+    const disabled = new Cache(300, 0);
+    disabled.set("a", 1);
+    expect(disabled.get("a")).toBeUndefined();
+  });
+
   it("treats ttlSeconds=0 as immediate expiry", () => {
     const cache = new Cache(10); // 10 second default
+    cache.set("zero-ttl", "old");
     cache.set("zero-ttl", "value", 0);
     // 0 means expire immediately
     expect(cache.get("zero-ttl")).toBeUndefined();

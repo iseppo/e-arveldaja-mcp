@@ -6045,6 +6045,17 @@ describe("draftConfirmationFields", () => {
     expect(fields.pending_duplicate_journal_ids).toEqual([7]);
   });
 
+  it("keeps a later block out of both confirmation and pending drafts", () => {
+    const fields = draftConfirmationFields([
+      { status: "created", journal_id: 5 },
+      { status: "created", journal_id: 6 },
+      { confirmation_blocked: true, journal_id: 5 },
+    ], { reason, pendingDuplicates: [pendingDraft(5), pendingDraft(6), pendingDraft(7)] });
+    expect(fields.blocked_journal_ids).toEqual([5]);
+    expect(fields.next_actions?.map(action => action.args.ids)).toEqual([[6]]);
+    expect(fields.pending_duplicate_journal_ids).toEqual([7]);
+  });
+
   it("returns no confirm call when nothing was created and no drafts are pending", () => {
     const fields = draftConfirmationFields([], { reason, pendingDuplicates: [] });
     expect(fields.next_actions).toBeUndefined();

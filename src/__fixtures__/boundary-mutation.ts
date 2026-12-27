@@ -985,7 +985,7 @@ export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
   size: "a size or safety limit on input, output or work (bytes, characters, items, nesting, pages, OCR crops): exceeding it refuses or truncates the input with an error or note, it never chooses between two bookings",
   budget: "a read or retry budget: exhausting it fails closed (an error, a hold, or work reported as unread), it never books on its own",
   display: "a display cap or page size: it bounds how much of an answer is listed (with a truncation flag or a cursor), not what is decided",
-  time: "a cache age, timeout, retry delay or lock wait in milliseconds: it decides when to re-read or give up, not what is booked",
+  time: "a cache age, timeout, retry delay or lock wait in seconds or milliseconds that determines when to re-read or give up",
   unit: "a unit conversion constant (milliseconds per day, bytes per pixel, render DPI, the OS pipe buffer): not a policy value",
   ocr_followon: "NOT AN EXEMPTION: a reading/OCR geometry or OCR-confidence threshold (line gaps, column windows, smudge and skew limits, OCR confidence floors); probing it needs rendered image or OCR-geometry fixtures, tracked as follow-on F-OCR-THRESHOLD-PROBES",
   unprobed: "OPEN GAP: a decision threshold (amount or ratio tolerance, confidence, count, geometry) that no probe moves yet; registering it in CONSTANT_BOUNDARIES with probes is owner-handoff work",
@@ -1019,10 +1019,11 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
   PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display", ZERO_WRITE_HELD_LIST_CHARS: "display",
-  // time (13)
+  // time (15)
   INITIAL_RETRY_DELAY_MS: "time", MAX_RATE_LIMIT_DELAY_MS: "time", MAX_RATE_LIMIT_TOTAL_DELAY_MS: "time",
   AUDIT_LABEL_FAILURE_RETRY_MS: "time", AUDIT_LOCK_SLOW_WAIT_MS: "time", BUNDLE_LOCK_MAX_WAIT_MS: "time", COMPANY_IDENTITY_RETRY_MS: "time",
   FAILURE_RETRY_MS: "time", LIST_BASE_MAX_AGE_MS: "time", LONG_RUNNING_SNAPSHOT_MS: "time", PROGRESS_THROTTLE_MS: "time",
+  REFERENCE_TTL_SECONDS: "time", STORE_TTL_SECONDS: "time",
   SENT_HISTORY_MS: "time", SLOWDOWN_STEP_MS: "time",
   // unit (6); CENT_SNAP_NOISE is float representation error of a cent value (1e-13 relative), no money bound;
   // FLOAT_NOISE_MIN_DIGITS is DBL_DIG + 1 (a double keeps every decimal of up to 15 significant digits), pinned both

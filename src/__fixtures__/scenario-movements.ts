@@ -745,8 +745,6 @@ export const booked = (dimension: number, client = "own", account = 1020): RowDe
 export const draft = (client: string | null = null): RowDeclaration => ({ state: "project", client: client === null ? null : `client:${client}` });
 /** Created, then deleted as the mirror of the other leg's confirmation. */
 export const deletedMirror = (client: string | null = null): RowDeclaration => ({ state: "deleted", client: client === null ? null : `client:${client}` });
-/** The Wise fee row, confirmed against the fee account. */
-export const wiseFee = (account: number, dimension: number): RowDeclaration => ({ state: "confirmed", counter: `${account}/${dimension}`, client: "client:Wise", fee: true });
 
 /** A leg's declared outcome: its rows (in creation order) and its last import decision. */
 export function movement(leg: Leg, name: string, rows: RowDeclaration[], lastImport: string[]): MovementSummary {

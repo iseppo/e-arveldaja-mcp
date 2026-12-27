@@ -1,4 +1,4 @@
-import type { Account, Journal, Posting, Transaction, BankAccount } from "../types/api.js";
+import type { Account, Journal, Posting, Transaction } from "../types/api.js";
 
 /** Create a test Account with sensible defaults. */
 export function makeAccount(
@@ -79,18 +79,4 @@ export function makeTransaction(
     bank_ref_number: "",
     ...overrides,
   } as Transaction;
-}
-
-/** Create a test BankAccount with sensible defaults. */
-export function makeBankAccount(
-  overrides: Partial<BankAccount> & Pick<BankAccount, "id">,
-): BankAccount {
-  return {
-    accounts_id: 1020,
-    is_deleted: false,
-    name: "Bank",
-    iban: "",
-    currency: "EUR",
-    ...overrides,
-  } as BankAccount;
 }

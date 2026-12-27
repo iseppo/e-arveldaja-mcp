@@ -1147,6 +1147,9 @@ describe("importApiKeyCredentials .env preservation (M28)", () => {
       "",
     ].join("\n"), { mode: 0o600 });
     const envFile = join(globalDir, ".env");
+    writeFileSync(envFile, "KEEP=value\n");
+    // A restrictive umask can turn a requested 0644 into 0600 at creation.
+    chmodSync(envFile, 0o644);
     for (const key of CONFIG_ENV_KEYS) delete process.env[key];
     process.env.EARVELDAJA_CONFIG_DIR = globalDir;
     return { tempDir, workDir, globalDir, apiKeyFile, envFile };
@@ -1154,7 +1157,6 @@ describe("importApiKeyCredentials .env preservation (M28)", () => {
 
   it("hardens an insecure regular env to 0600 without discarding existing bytes", async () => {
     const { tempDir, workDir, globalDir, apiKeyFile, envFile } = setup();
-    writeFileSync(envFile, "KEEP=value\n", { mode: 0o644 });
     process.chdir(workDir);
     try {
       const { importApiKeyCredentials } = await importFreshConfig(workDir);
@@ -1174,7 +1176,6 @@ describe("importApiKeyCredentials .env preservation (M28)", () => {
 
   it("preserves bytes and writes nothing when permission hardening fails", async () => {
     const { tempDir, workDir, globalDir, apiKeyFile, envFile } = setup();
-    writeFileSync(envFile, "KEEP=value\n", { mode: 0o644 });
     process.chdir(workDir);
     try {
       const cfg = await importFreshConfig(workDir);

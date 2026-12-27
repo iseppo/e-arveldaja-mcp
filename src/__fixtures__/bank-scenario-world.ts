@@ -53,20 +53,6 @@ export interface Leg {
 
 export type LhvFormat = "camt" | "lhv_mcp";
 
-export interface ImportRecord {
-  tool: "camt" | "wise";
-  file: string;
-  bank: WorldBank;
-  /** The rendered input legs. */
-  legs: Leg[];
-  dryText: string;
-  executeText?: string;
-  dryCreated: number;
-  executedCreated: number;
-  /** Ledger rows the execute call added. */
-  newRows: number;
-}
-
 export function legKey(leg: Leg): string {
   return leg.bank.kind === "wise" ? wiseId(leg) : camtRef(leg);
 }

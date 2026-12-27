@@ -1,7 +1,6 @@
 interface CacheEntry<T> {
   data: T;
   expiresAt: number;
-  generation: number;
 }
 
 export class Cache {
@@ -21,7 +20,7 @@ export class Cache {
   get<T>(key: string): T | undefined {
     const entry = this.store.get(key);
     if (!entry) return undefined;
-    if (Date.now() > entry.expiresAt) {
+    if (Date.now() >= entry.expiresAt) {
       this.store.delete(key);
       return undefined;
     }
@@ -32,14 +31,15 @@ export class Cache {
   }
 
   set<T>(key: string, data: T, ttlSeconds?: number): void {
-    if (ttlSeconds === 0) return; // Zero TTL = don't cache
-    // Evict oldest entries if at capacity
-    if (this.store.size >= this.maxEntries && !this.store.has(key)) {
+    // Reinsert overwrites as most recently used, or drop the old value on expiry.
+    this.store.delete(key);
+    const ttlMs = ttlSeconds === undefined ? this.defaultTtlMs : ttlSeconds * 1000;
+    if (ttlMs <= 0 || this.maxEntries <= 0) return;
+    if (this.store.size >= this.maxEntries) {
       const firstKey = this.store.keys().next().value;
-      if (firstKey) this.store.delete(firstKey);
+      if (firstKey !== undefined) this.store.delete(firstKey);
     }
-    const ttlMs = ttlSeconds !== undefined ? ttlSeconds * 1000 : this.defaultTtlMs;
-    this.store.set(key, { data, expiresAt: Date.now() + ttlMs, generation: this._generation });
+    this.store.set(key, { data, expiresAt: Date.now() + ttlMs });
   }
 
   /**
@@ -57,9 +57,8 @@ export class Cache {
       this.store.clear();
       return;
     }
-    const toDelete = [...this.store.keys()].filter(k => k.startsWith(pattern));
-    for (const key of toDelete) {
-      this.store.delete(key);
+    for (const key of this.store.keys()) {
+      if (key.startsWith(pattern)) this.store.delete(key);
     }
   }
 

@@ -1358,6 +1358,7 @@ export function findPossibleDuplicateMatches(
   entry: ParsedCamtEntry,
   lookup: PossibleDuplicateLookup,
 ): CamtPossibleDuplicateMatch[] {
+  const seenIds = new Set<Transaction["id"]>();
   const candidates = transactionTypesForDuplicateCompatibility(entry)
     .flatMap((type) => lookup.byCandidateKey.get(buildPossibleDuplicateCandidateKey(
       entry.date,
@@ -1365,7 +1366,11 @@ export function findPossibleDuplicateMatches(
       entry.currency,
       entry.amount,
     )) ?? [])
-    .filter((transaction, index, all) => all.findIndex((candidate) => candidate.id === transaction.id) === index);
+    .filter(({ id }) => {
+      if (seenIds.has(id)) return false;
+      seenIds.add(id);
+      return true;
+    });
   const entryCounterparty = normalizedCounterpartyName(entry.counterparty_name);
   // The text this import stores for an over-long unmarked entry is cut to the
   // cap: a row stored from it must still match on its description.

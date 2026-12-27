@@ -160,8 +160,6 @@ export function fakeEarveldaja(options: FakeEarveldajaOptions = {}) {
   return { state, client, purchaseInvoices, readonly, seed, writes, posts, totalsPatches, registers, invalidations, deletions, accountReads, get, post, patch };
 }
 
-export type FakeEarveldaja = ReturnType<typeof fakeEarveldaja>;
-
 /** Drops the response and reference-data caches the real API classes share across tests. */
 export function resetApiCaches(): void {
   cache.invalidate();

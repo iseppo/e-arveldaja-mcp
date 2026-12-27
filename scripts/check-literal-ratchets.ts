@@ -43,7 +43,6 @@ export const R1_CATEGORIES = {
   message: "user-facing text that names the markers",
   "source-row-label": "a `wise:` source-row ID in preflight output, not a marker",
 } as const;
-export type R1Category = keyof typeof R1_CATEGORIES;
 /** The baseline: as the snapshot, but R1 lines are filed by category (file → category → lines). */
 export interface RatchetBaseline extends Omit<RatchetSnapshot, "R1"> {
   R1: Record<string, Record<string, string[]>>;

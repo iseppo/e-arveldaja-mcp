@@ -118,10 +118,13 @@ export function draftConfirmationFields(
   results: ReadonlyArray<Record<string, unknown>>,
   opts: { reason: string; pendingDuplicates?: readonly LightyearPendingDuplicateJournal[] },
 ): LightyearDraftConfirmationFields {
-  const rows = results.flatMap(row => typeof row.journal_id === "number" ? [{ ...row, journal_id: row.journal_id }] : []) as Array<Record<string, unknown> & { journal_id: number }>;
-  const blocked = [...new Map(rows.filter(row => row.confirmation_blocked).map(row => [row.journal_id, row])).values()], blockedIds = blocked.map(row => row.journal_id);
-  const createdIds = rows.filter(row => row.status === "created" && !blockedIds.includes(row.journal_id)).map(row => row.journal_id);
-  const pending = (opts.pendingDuplicates ?? []).filter(draft => !createdIds.includes(draft.journal_id) && !blockedIds.includes(draft.journal_id));
+  const rows = results.filter((row): row is Record<string, unknown> & { journal_id: number } => typeof row.journal_id === "number");
+  const blockedById = new Map(rows.filter(row => row.confirmation_blocked).map(row => [row.journal_id, row]));
+  const blocked = [...blockedById.values()];
+  const blockedIds = [...blockedById.keys()];
+  const createdIds = rows.filter(row => row.status === "created" && !blockedById.has(row.journal_id)).map(row => row.journal_id);
+  const created = new Set(createdIds);
+  const pending = (opts.pendingDuplicates ?? []).filter(draft => !created.has(draft.journal_id) && !blockedById.has(draft.journal_id));
   if (!createdIds.length && !pending.length && !blocked.length) {
     return { note: "No new journal entries were created and no earlier Lightyear drafts are pending." };
   }

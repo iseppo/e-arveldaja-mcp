@@ -618,11 +618,12 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
   const metadata = loaded.statement_metadata;
   const completeDays = loaded.partial_page || metadata.provisional_day !== undefined || metadata.incomplete_day !== undefined
     ? {} : { from: metadata.period?.from?.slice(0, 10), to: metadata.period?.to?.slice(0, 10) };
-  const filteredEntries = parsed.entries.filter(entry => {
-    if (dateFrom && entry.date < dateFrom) return false;
-    if (dateTo && entry.date > dateTo) return false;
-    return true;
-  });
+  const filteredEntries: ParsedCamtEntry[] = [];
+  const excludedEntries: ParsedCamtEntry[] = [];
+  for (const entry of parsed.entries) {
+    if ((dateFrom && entry.date < dateFrom) || (dateTo && entry.date > dateTo)) excludedEntries.push(entry);
+    else filteredEntries.push(entry);
+  }
   const repeatedBankReferences = findRepeatedBankReferences(parsed.entries);
   const seenBatchDuplicateKeys = new Set(
     filteredEntries.filter(entry => entry.duplicate).map(entry => buildBatchDuplicateKey(entry)),
@@ -1018,7 +1019,6 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
   }
 
   applyReviewAcknowledgements(skipped, acknowledgeable, parsed.entries, accountsDimensionsId, input.reviewAcknowledgements ?? [], input.otherStatementOccurrences, input.statementDigest);
-  const excludedEntries = parsed.entries.filter(entry => !filteredEntries.includes(entry));
   const unusedTransferLegAcknowledgements = applyTransferLegAcknowledgements(skipped, parsed.entries, excludedEntries, input.transferLegAcknowledgements ?? []);
 
   // §3.3/§3.10: a pending write, the provisional day or a booking-date mismatch creates nothing that day.
@@ -1068,7 +1068,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     repeatedBankReferences,
     totalStatementEntries: parsed.entries.length,
     eligibleEntries: filteredEntries.length,
-    filteredOut: parsed.entries.length - filteredEntries.length,
+    filteredOut: excludedEntries.length,
     ...(unusedTransferLegAcknowledgements.length > 0 ? { unusedTransferLegAcknowledgements } : {}),
   };
 }
