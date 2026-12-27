@@ -810,6 +810,8 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         bank_reference: entry.bank_reference,
         ...heldRowParty(entry),
         duplicate_transaction_ids: ambiguity.ids,
+        // Named so that no acknowledgement of another row can claim this journal.
+        ...(keyNative !== undefined ? { journal_ids: [keyNative.journal_id] } : {}),
         movement_identity: camtMovementIdentity(entry),
         reason: (ambiguity.kind === "possible_duplicate"
           ? `The books already hold a row of ${heldRowDates(entry, ambiguity.ids, ledgerById)} with this amount and direction (transaction ${list || "without an id yet"}) that no statement row was matched to. ` +
