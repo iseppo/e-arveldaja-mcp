@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **The Lightyear opening preview no longer shows a made-up difference when your books start with an opening balance.** If the reading starts on the day of that balance, the preview says that the difference is unavailable and asks for the USD held then. Read from the first deposit to compare. Details: an `INITIAL` entry on the broker account dated on the first day read counts as earlier history.
+
 ## [0.66.1] - 2026-12-27
 
 - **Large bank imports and client balance checks finish faster.** The time spent comparing a statement with your books drops most when both hold many transactions. The results stay the same. Details: Wise and CAMT matching look rows up by identifier, date and amount instead of rereading the whole ledger for each statement row, and `compute_client_debt` reads the journal postings once for all accounts. Downloading data from e-arveldaja takes as long as before.

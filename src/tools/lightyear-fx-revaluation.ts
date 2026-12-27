@@ -58,8 +58,9 @@ export type OpeningCarryingValue =
 /** A first visible deposit is not proof of a first deposit. Check both the books and the dates actually read. */
 function openingHistory(reading: Reading, through: string, previous: StartFact | undefined, asOf: string, scope: AccountScope, journals: Journal[]) {
   if ((!previous || through < asOf) && reading.from > addUtcDays(through, 1)) return;
+  // An INITIAL entry sums up what came before its day, so on the first day read it stands for earlier movements as well.
   const earlier = previous?.first_movement && previous.first_movement < reading.from || journals.some(j =>
-    j.registered && !j.is_deleted && j.effective_date.slice(0, 10) < reading.from && j.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id)));
+    j.registered && !j.is_deleted && (j.effective_date.slice(0, 10) < reading.from || isOpeningBalanceJournal(j) && j.effective_date.slice(0, 10) === reading.from) && j.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id)));
   if (!earlier && (!previous || reading.from <= previous.as_of || previous.usd_cents === 0 && !previous.first_movement)) return "full";
   if (previous) return "since";
 }
