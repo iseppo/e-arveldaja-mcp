@@ -4,6 +4,7 @@
 
 - **Two equal Lightyear movements on one day are recognised as booked when you read through MCP.** This covers two equal payments, two equal purchases in a monthly entry and two exchanges of the same EUR amount from version 0.64. Before, the opening preview listed them as not booked. Details: when amounts and dates fit several movements, the recorded second decides. An exchange must also match the USD of its purchase. If more than one still fits, all stay open for review.
 - **The Lightyear opening preview no longer shows a made-up difference when your books start with an opening balance.** If the reading starts on the day of that balance, the preview says that the difference is unavailable and asks for the USD held then. Read from the first deposit to compare. Details: an `INITIAL` entry on the broker account dated on the first day read counts as earlier history.
+- **A supplier invoice numbered like `OR-2026030001` no longer moves the suggested first day for Lightyear.** Details: the suggestion reads the journal postings and counts only entries on the broker account.
 
 ## [0.66.1] - 2026-12-27
 

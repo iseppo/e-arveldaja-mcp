@@ -22,7 +22,7 @@ const keyOf = (row: Row) => statement([row])[0]!.reference;
 const [income, buy, late] = rows({ at: "2026-03-05T09:00:00Z", kind: "income", usd: 5000 }, { at: "2026-03-10T09:00:00Z", kind: "buy", usd: 6000 }, { at: "2026-04-10T09:00:00Z", kind: "buy", usd: 3000 }) as [Row, Row, Row];
 const read = (from: readonly Row[], more: Partial<Reading> = {}): Reading => ({ rows: statement(from), from: "2026-02-10", through: "2026-03-31", ...more });
 const ledger: Journal[] = [], fetch = rateFetch("1.25");
-const api = { readonly: { getAccounts: async () => [], getBankAccounts: async () => [], getAccountDimensions: async () => [] }, journals: { listAll: async () => ledger } } as unknown as ApiContext;
+const api = { readonly: { getAccounts: async () => [], getBankAccounts: async () => [], getAccountDimensions: async () => [] }, journals: { listAll: async () => ledger, listAllWithPostings: async () => ledger } } as unknown as ApiContext;
 const ecb = { fetch, today: () => "2026-10-31", now: () => new Date("2026-10-31T08:00:00Z"), cache: new Map() };
 const open = (reading?: Reading, more: object = {}) => openRun({ api, scope: SCOPE, ...(reading ? { reading } : {}), ecb, ...more });
 const run = async (...args: Parameters<typeof open>): Promise<Run> => { const made = await open(...args); if ("message" in made) throw new Error(made.message); return made; };

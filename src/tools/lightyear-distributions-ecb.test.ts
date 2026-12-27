@@ -77,6 +77,7 @@ function setup(options: { fetch?: FetchMock; today?: string; journals?: Journal[
       connectionFingerprint: "lightyear-ecb-test-connection",
       invalidateListCache: vi.fn(),
       listAll: vi.fn(async () => structuredClone(journals)),
+      listAllWithPostings: vi.fn(async () => structuredClone(journals)),
       create,
       get,
     },

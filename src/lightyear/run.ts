@@ -201,7 +201,7 @@ export async function openRun(input: {
   const { open, done } = openWrites(journals, isCovered, input.not_booked);
   if (open.length) return { code: "lightyear_write_unfinished", message: openWritesText(open) };
   const start = input.start ?? startOf(input.scope);
-  if (!start) return { code: "lightyear_start_missing", message: startMissing(reading?.rows ?? [], lastEntryDay(journals, input.scope), reading?.through ?? "", input.monthly) };
+  if (!start) return { code: "lightyear_start_missing", message: startMissing(reading?.rows ?? [], lastEntryDay(await api.journals.listAllWithPostings(), input.scope), reading?.through ?? "", input.monthly) };
   const since = start.as_of, scope: AccountScope = { lightyear_account: start.lightyear_account, broker_account: start.broker_account, broker_dimension_id: start.broker_dimension_id }, saved = savedMovements(scope), before = coveredThrough(scope, since, saved);
   if (reading && reading.from > neededFrom(before) && reading.through > before) return { code: "lightyear_reading_start", message: startsTooLate(reading.from, before, input.isFile === true) + (before === since ? " If the movements cannot be recovered, confirm a new start." : "") };
 

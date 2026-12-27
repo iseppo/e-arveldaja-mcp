@@ -92,3 +92,11 @@ it.each([[121, 2], [120, 4]])("Z3: of equal EUR conversions only the one that pa
   const payload = await opening("mcp", rows, [journal], [{ kind: "Buy", date: day, reference: "OR-" + refs[0], lightyear_account, journal_id: 9001, conversion_reference: "CN-" + refs[0], ticker: "AMD" }] as never, [], 0);
   expect(payload.not_booked_count).toBe(open);
 });
+
+it.each(["OR-2026030001", "CN-2026030001"])("Z4: supplier invoice %s without listed postings does not move the first start", async document_number => {
+  const supplier = { ...hand(8901, "2026-03-16", posting(1510, 12), posting(5000, 50), posting(2110, -62)), document_number, title: "Supplier invoice", operation_type: "PURCHASE_INVOICE" };
+  const books: Books = { ...start("fifo", null, [transfer("2026-03-03", 500), supplier]), bareList: true };
+  const { payload } = await tool("trades", books).run({ ...reading("csv", [twinDeposit(at("2026-03-03"), 500), twinOrder(at("2026-03-10"), "Buy", "SAP", 1, 100)]), reporting_method: "efs_fair_value" });
+  expect(payload.category).toBe("lightyear_start_missing");
+  expect(payload.error).not.toContain("2026-03-16");
+});
