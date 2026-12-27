@@ -4,6 +4,8 @@
 
 MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 133 tools on the standard profile, 17 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
 
+> **Review Lightyear income before confirming your opening balance (0.66.0).** Filter transactions by year or type, find related journal entries and check fees and withheld tax. If you’re upgrading from 0.64.x or earlier, confirm the opening balance for each Lightyear account before booking new transactions. Only transactions after the confirmed date can be booked by these tools. See the [changelog](CHANGELOG.md#0660---2026-12-27).
+>
 > **Fewer double bookings, duplicate decisions in the chat, cleaner receipt re-checks (0.53.0).** A Wise fee or own transfer booked by hand, a payment that may pay an open invoice, and an invoice entered while you approved it from a PDF are held instead of booked twice; a stopped PDF invoice can be compared and finished right in the chat; re-checking a folder of booked receipts no longer holds files just because it is large. See the [changelog](CHANGELOG.md).
 >
 > **Safer own transfers and hand-made bank rows (0.52.1).** A Wise transfer you already booked by hand a few days away is held instead of booked twice, and a hand-made bank row can no longer hide a bank-import marker. See the [changelog](CHANGELOG.md).

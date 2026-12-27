@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
-- Filter unverified Lightyear movements by year or kind in the opening preview. Income pages show each payment's gross amount, tax, fees and net amount, even when several payments share a movement key. Approval still covers the full opening.
-- Lightyear income previews now suggest up to five registered journals with the same broker reference, date, account and dimension. Check the amounts before deciding whether a journal records the payment.
-- Lightyear opening previews compare fees and withheld tax against journal entries. Set `income_tax_account` for tax checks and `income_fee_account` to override 8610. The preview distinguishes exact EUR matches from USD amounts consistent with a common exchange rate. Check net-only entries and unlinked deductions manually. Booking and approval are unchanged.
+## [0.66.0] - 2026-12-27
+
+- **Review unverified Lightyear transactions by year or type before confirming the opening balance.** Use `not_booked_year` or `not_booked_kind` in the opening preview. Choose `income` to see each payment’s gross amount, tax, fees and net amount, even when payments share a movement key. Approval covers all years and types, including those hidden by filters.
+- **Find existing journal entries that may record a Lightyear payment.** The income preview lists up to five registered entries with the same broker reference, date, account and dimension. Check the amounts before deciding whether an entry covers the payment.
+- **Check whether fees and withheld tax were recorded with the payment or separately.** The income summary includes all payments with deductions through the opening date in the selected years, even those already booked. Set `income_tax_account` for tax checks and `income_fee_account` to override the default fee account 8610. EUR amounts must match exactly. For USD, the check only establishes whether a single exchange rate could explain the rounded amounts. Review net-only entries and unlinked deductions manually. The checks leave bookings unchanged.
 
 ## [0.65.1] - 2026-12-27
 
