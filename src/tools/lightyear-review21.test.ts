@@ -81,6 +81,30 @@ it("1: an older export still adds a payment that no newer reading shows at anoth
   await older.book(shown("csv", [interest(1), interest(0)], mar, "2026-04-10"));
   expect(older.created).toHaveLength(1);
 });
+it("1: no tool counts a payment twice when an older export shows it at the time before the correction", async () => {
+  vi.setSystemTime(new Date("2026-04-20T12:00:00Z"));
+  const dollars = (second: number) => { const row = twinIncome(`2026-03-10T09:00:0${second}Z`, "Interest", "USD", 10); row.rows[0]![1] = "IN-TESTUSD01"; return row; };
+  const first = tool("distributions", start("fifo", 10_000));
+  await first.book(shown("csv", [dollars(1)], mar, "2026-04-20"));
+  // Both files have the same name, so the older one is written after the newer one was read.
+  const older = shown("csv", [dollars(0)], mar, "2026-04-10");
+  expect(first.created).toHaveLength(1);
+  const opening = tool("revaluation", next(first)), ask = async (more = {}) => (await opening.run({ ...older, mode: "opening", as_of: mar, ...more })).payload;
+  const payload = await ask();
+  expect(payload).toMatchObject({ status: "would_store_opening", usd_amount: 110, not_booked_count: 0 });
+  expect(JSON.stringify(payload.warnings)).toMatch(/1 row\(s\) in it were left out.*IN-20260310T090000-INTEREST-USD/);
+  expect(await ask({ expected_usd_holding: 110 })).toMatchObject({ status: "would_store_opening", usd_amount: 110 });
+  expect(await ask({ expected_usd_holding: 120 })).toMatchObject({ status: "review", review_reason: { code: "usd_pool_quantity_mismatch" } });
+  expect((await opening.run({ ...older, mode: "revalue", as_of: mar, expected_usd_holding: 110 })).payload.status).toBe("would_create");
+  for (const name of ["distributions", "trades"] as const) {
+    const env = tool(name, next(first));
+    await env.book({ ...older, ...(name === "trades" ? { reporting_method: "efs_fair_value" } : {}) });
+    expect(env.created).toHaveLength(0);
+  }
+  // The parser lists what the file itself holds.
+  const parsed = await tool("parse", next(first)).text({ ...older, statement_exported_on: undefined, broker_account: undefined, include_rows: true });
+  expect(parsed).toContain("## Distributions (1)");
+});
 
 it.each([["shows another amount", [interest(0, 12)]], ["does not show the payment", []]])("2: a dispute stays when a CSV without its export day %s and an older export is read again", async (_name, corrected) => {
   const end = [twinDeposit(at("2026-04-20"), 5)], save = async (env: Books, args: Record<string, unknown>) => { const trades = tool("trades", env); await trades.book({ ...args, reporting_method: "efs_fair_value" }); return trades; };
