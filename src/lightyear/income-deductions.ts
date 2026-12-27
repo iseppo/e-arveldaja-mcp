@@ -123,7 +123,7 @@ export function incomeDeductionChecks(rows: readonly AccountStatementRow[], evid
           grossEur += amount;
         } else {
           if (tax && fee && tax_account && tax_account === fee_account) return review("ambiguous_accounts");
-          const charge = p.accounts_id === tax_account ? result.tax : p.accounts_id === fee_account ? result.fee : undefined;
+          const charge = result.tax && p.accounts_id === tax_account ? result.tax : p.accounts_id === fee_account ? result.fee : undefined;
           if (!charge) return review(missingAccount ?? "account_mismatch");
           if (charge.journal_id) return review("ambiguous_deduction");
           charge.journal_id = id;

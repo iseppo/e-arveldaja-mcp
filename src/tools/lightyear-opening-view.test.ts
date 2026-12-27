@@ -158,12 +158,12 @@ it("checks a referenced tax gross-up outside the broker ledger without booking o
   expect(env.created).toEqual([]);
 });
 
-it("requires distinct chart accounts and confines deduction account arguments to income previews", async () => {
+it("requires chart accounts other than broker cash and confines deduction account arguments to income previews", async () => {
   const env = tool("revaluation", start("fifo", null)), args = opening();
   for (const invalid of [
     { income_tax_account: 8335 }, { income_fee_account: 8610, not_booked_kind: "trades" },
     { income_fee_account: 1120, not_booked_kind: "income" }, { income_tax_account: 1120, not_booked_kind: "income" },
-    { income_tax_account: 8610, not_booked_kind: "income" }, { income_tax_account: 9999, not_booked_kind: "income" },
+    { income_tax_account: 9999, not_booked_kind: "income" },
     { income_fee_account: 9999, not_booked_kind: "income" },
   ]) {
     const { payload, result } = await env.run({ ...args, ...invalid });

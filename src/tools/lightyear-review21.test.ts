@@ -129,3 +129,19 @@ it.each([["is there", {}, 850], ["was deleted", { is_deleted: true }, undefined]
   expect(payload.review_reason).toMatchObject({ detail: expect.stringContaining("carrying_eur") });
   expect((await env.run({ ...args, carrying_eur: 800, dry_run: true })).payload).toMatchObject({ status: "would_store_opening", target_eur: 800 });
 });
+
+it("6: tax and fees booked on the recommended 8610 can both be checked", async () => {
+  const check = async (cells: [fee: string, net: string, tax: string], ...lines: ReturnType<typeof posting>[]) => {
+    const row = twinIncome(at(day), "Dividend", "EUR", 12);
+    row.rows[0]![1] = "DD-TESTDIV001";
+    row.rows[0]!.splice(10, 3, ...cells);
+    const env = tool("revaluation", start("fifo", null, [{ ...hand(9001, day, ...lines), document_number: "LY:DD-TESTDIV001" }]));
+    (await env.api.readonly.getAccounts()).find((account: { id: number }) => account.id === 8320)!.account_type_est = "Tulud";
+    const { payload } = await env.run({ ...shown("csv", [row], mar, TODAY), mode: "opening", as_of: mar, expected_usd_holding: 0, not_booked_kind: "income", income_tax_account: 8610 });
+    return payload.income_deduction_summary ?? payload;
+  };
+  expect(await check(["0", "10.00", "2.00"], posting(1120, 10), posting(8610, 2), posting(8320, -12))).toMatchObject({ checked: 1, matched_eur: 1 });
+  expect(await check(["2.00", "10.00", "0"], posting(1120, 10), posting(8610, 2), posting(8320, -12))).toMatchObject({ checked: 1, matched_eur: 1 });
+  // One account cannot tell tax from a fee.
+  expect(await check(["1.00", "9.00", "2.00"], posting(1120, 9), posting(8610, 2), posting(8610, 1), posting(8320, -12))).toMatchObject({ checked: 1, matched_eur: 0, review: 1 });
+});

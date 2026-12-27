@@ -246,8 +246,8 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         ...(income_fee_account !== undefined ? [{ id: income_fee_account, label: "Income fee account", rejectEquity: true }] : []),
         ...(operation === "revalue" ? [{ id: fxAccount, label: "FX account", rejectEquity: true }] : []),
       ]);
-      if (kind === "income" && (broker_account === feeAccount || broker_account === income_tax_account || income_tax_account === feeAccount)) {
-        accountErrors.push("Choose distinct accounts for broker cash, withheld tax and fees.");
+      if (kind === "income" && (broker_account === feeAccount || broker_account === income_tax_account)) {
+        accountErrors.push("Choose another account than broker cash for withheld tax and fees.");
       }
       if (operation === "revalue" && fxAccount === broker_account) accountErrors.push("Choose separate broker cash and FX gain or loss accounts.");
       if (accountErrors.length > 0) return toolError({ error: "Account validation failed", details: accountErrors });
