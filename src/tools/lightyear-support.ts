@@ -101,8 +101,8 @@ export async function readSource(params: {
   file: FileInputSource; file_path?: string; binding?: unknown;
   lightyear_account?: string; exported_on?: string;
 }): Promise<Source | { error: ToolError }> {
-  const { activity, input, exported_on } = params, given = params.lightyear_account?.trim().toUpperCase(), notes: string[] = [];
-  if (exported_on !== undefined && (activity || !isStrictDate(exported_on) || exported_on > new Date().toISOString().slice(0, 10))) return { error: invalidArguments("statement_exported_on is the day (YYYY-MM-DD) on which the owner exported the CSV file, today at the latest.") };
+  const { activity, input, exported_on } = params, given = params.lightyear_account?.trim().toUpperCase(), notes: string[] = [], today = new Date().toISOString().slice(0, 10);
+  if (exported_on !== undefined && (activity || !isStrictDate(exported_on) || exported_on > today)) return { error: invalidArguments("statement_exported_on is the day (YYYY-MM-DD) on which the owner exported the CSV file, today at the latest.") };
   if (activity && input) {
     const through = completeThroughOf(activity.evidence.booked_through);
     const { from, to } = activity.period;
@@ -132,7 +132,7 @@ export async function readSource(params: {
   return {
     rows, period: { from, to }, named, account: fromName ?? given, snapshot, ...(path === undefined ? {} : { path }), notes,
     bound: planBoundFileReference(params.file, snapshot, FILE_REFERENCE_OPERATIONS.lightyearStatement) as PlanData,
-    reading: () => ({ rows, from, through: isStrictDate(to) ? fileThrough(to, exported_on) : to, observedOn: exported_on }),
+    reading: () => ({ rows, from, through: isStrictDate(to) ? fileThrough(to, exported_on) : to, observedOn: exported_on, ...(isStrictDate(to) && to <= today ? { observedFrom: to } : {}) }),
   };
 }
 

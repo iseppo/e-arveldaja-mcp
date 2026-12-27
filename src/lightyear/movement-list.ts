@@ -101,7 +101,8 @@ export const neededFrom = (covered: string) => addUtcDays(covered, 1 - LIGHTYEAR
 export const inOverlap = (row: StatementRow, first: string, since: string) => parseLightyearDate(row.date) >= first || (row.booked_on ?? "") > since;
 
 /** `from`: the first day read. `through`: the last day on which nothing can appear any more. */
-export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string; observedOn?: string }
+/** `observedOn`: when it was read. `observedFrom`: the earliest day possible, when only the owner knows when. */
+export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string; observedOn?: string; observedFrom?: string }
 /** The last complete day of a file: Lightyear shows a movement up to a week late, and only the owner knows when the file was made. */
 export function fileThrough(last: string, exported_on?: string): string {
   if (exported_on === undefined) return addUtcDays(last, -SETTLES_WITHIN);
@@ -117,6 +118,8 @@ export function withReading(list: MovementList, reading: Reading, since: string,
   const next = new Map(list), first = neededFrom(since), groups = new Map<string, AccountStatementRow[]>(), added: string[] = [], outdated: AccountStatementRow[] = [];
   // Remember when a key became present or absent. Two movements seen together cannot replace each other.
   const sequence = 1 + [...list.values()].reduce((max, entry) => Math.max(max, entry.sinceReading ?? 0), 0);
+  // An undated reading that ends later is newer than the last dated one. Without its day a dispute is not settled, but older exports stay older.
+  const observed = (known: string | undefined) => reading.observedOn ?? (known && reading.observedFrom && reading.observedFrom > known ? reading.observedFrom : known);
   for (const row of reading.rows) groups.set(row.reference, [...groups.get(row.reference) ?? [], row]);
   // What a newer reading showed on days that this one covers without it.
   const newer = () => replaced ??= [...list].flatMap(([key, entry]) => entry.observedOn && reading.observedOn && reading.observedOn < entry.observedOn &&
@@ -151,7 +154,7 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     // CSV omits the instrument name. Keep the name learnt from activity even when the amounts agree.
     if (rows[0]?.security_name && !before[0]?.security_name) before[0] = { ...before[0]!, security_name: rows[0].security_name };
     const references = [...new Set([...brokerReferences(known), ...referencesOf(rows)])];
-    next.set(key, { rows: before, count, references, observedOn: reading.observedOn ?? known.observedOn, sinceReading: known.changed === "gone" ? sequence : known.sinceReading, ...(!unresolved && showsTheSame(before, rows) ? {} : { changed: rows }) });
+    next.set(key, { rows: before, count, references, observedOn: observed(known.observedOn), sinceReading: known.changed === "gone" ? sequence : known.sinceReading, ...(!unresolved && showsTheSame(before, rows) ? {} : { changed: rows }) });
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);
@@ -166,7 +169,7 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     const absentSweep = key.trim() !== "" && entry.rows.every(dateOnlySweep) &&
       !groups.get(key)?.some(row => parseLightyearDate(row.date) === day);
     if (absentSweep || (!groups.has(key) && isMovementKey(key))) {
-      next.set(key, { ...entry, observedOn: reading.observedOn ?? entry.observedOn, ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), sinceReading: entry.changed === "gone" ? entry.sinceReading : sequence, changed: "gone" });
+      next.set(key, { ...entry, observedOn: observed(entry.observedOn), ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), sinceReading: entry.changed === "gone" ? entry.sinceReading : sequence, changed: "gone" });
     }
   }
   return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added, outdated };

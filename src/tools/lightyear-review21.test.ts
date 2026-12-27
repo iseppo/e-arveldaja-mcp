@@ -81,3 +81,16 @@ it("1: an older export still adds a payment that no newer reading shows at anoth
   await older.book(shown("csv", [interest(1), interest(0)], mar, "2026-04-10"));
   expect(older.created).toHaveLength(1);
 });
+
+it.each([["shows another amount", [interest(0, 12)]], ["does not show the payment", []]])("2: a dispute stays when a CSV without its export day %s and an older export is read again", async (_name, corrected) => {
+  const end = [twinDeposit(at("2026-04-20"), 5)], save = async (env: Books, args: Record<string, unknown>) => { const trades = tool("trades", env); await trades.book({ ...args, reporting_method: "efs_fair_value" }); return trades; };
+  const first = await save(start("fifo", 0), shown("csv", [interest(0)], mar, "2026-04-10"));
+  const second = await save(next(first), shown("csv", [...corrected, ...end], "2026-04-20"));
+  const older = tool("distributions", next(second));
+  const { dry } = await older.book(shown("csv", [interest(0)], "2026-04-02", "2026-04-11"));
+  expect(older.created, JSON.stringify(dry.payload)).toHaveLength(0);
+  // A newer reading that shows the first amount settles it.
+  const later = tool("distributions", next(older));
+  await later.book(shown("mcp", [interest(0), ...end], mar, TODAY));
+  expect(later.created.map(j => j.postings![0]!.amount)).toEqual([10]);
+});
