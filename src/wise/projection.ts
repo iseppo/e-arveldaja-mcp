@@ -969,6 +969,11 @@ function assignNumberedSplit(
   return matched;
 }
 
+/** The other currency in the `[14 USD @ 1.1667]` note, written only on a converted row. */
+function convertedToCurrency(tx: Transaction): string | undefined {
+  return /\[\d+(?:\.\d+)? ([A-Z]{3}) @ \d+(?:\.\d+)?\]/.exec(tx.description ?? "")?.[1];
+}
+
 /** Whether a stored WISE-tagged row accounts for an exported leg, by matching
  * pass: 1 currency and amount; 2 currency; 3 (plain tag) amount only — rows
  * stored before the currency fix carry EUR; 4 (plain tag, several exported
@@ -976,7 +981,8 @@ function assignNumberedSplit(
  * tag only ever matches a leg of its own booked currency. Passes 3 and 4 serve
  * only that EUR-stored legacy row, and only while no still-unclaimed exported
  * leg of the ID is in EUR: a row stored in another explicit currency is its own leg, so it never
- * hides a missing leg of a different currency. */
+ * hides a missing leg of a different currency. A lone outgoing leg is not that row either when the
+ * row's own text says it was converted to the leg's currency: it is the split's EUR leg. */
 function storedLegMatches(
   entry: StoredWiseLeg,
   leg: WiseRow,
@@ -994,7 +1000,7 @@ function storedLegMatches(
   switch (pass) {
     case 1: return sameCurrency && sameAmount;
     case 2: return sameCurrency;
-    case 3: return legacyEurRow && sameAmount;
+    case 3: return legacyEurRow && sameAmount && !(exportedLegs === 1 && sourceDirectionForWiseDirection(leg.direction) === "OUT" && convertedToCurrency(entry.tx) === value.currency);
     default: return legacyEurRow && exportedLegs > 1;
   }
 }
@@ -1383,7 +1389,7 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       legacyLegReviews.push(forRow(row, {
         wise_id: legId, code: "wise_legacy_leg_ambiguous", source_verified: false, target_verified: false,
         approval_required: false, ledger_transaction_ids: conflict.id === undefined ? [] : [conflict.id],
-        reason: "A stored Wise tag could identify this movement or fee. Check the existing transaction against the statement before importing this row.",
+        reason: "A stored Wise tag could identify this movement or fee. Check the existing transaction against the statement before importing this row. If the payment was made from several balances, use a Wise export that contains all its parts.",
       }));
       continue;
     }

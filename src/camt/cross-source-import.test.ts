@@ -1934,14 +1934,14 @@ describe("MCP-sourced rows", () => {
       ],
     });
     /** Two own accounts, and an LHV MCP row on 03-10 that makes a CAMT import of 03-10..03-12 cross-source. */
-    const crossSourceSetup = async () => {
+    const crossSourceSetup = async (withLhvRow = true) => {
       const env = setup();
       env.api.readonly.getBankAccounts.mockResolvedValue([
         fixtureBankAccount({ accounts_dimensions_id: DIMENSION, iban_code: LHV_FIXTURE_IBAN, account_no: LHV_FIXTURE_IBAN }),
         fixtureBankAccount({ id: 8, accounts_dimensions_id: 8, iban_code: OWN.iban, account_no: OWN.iban }),
       ]);
       env.api.readonly.getAccountDimensions.mockResolvedValue([fixtureAccountDimension({ id: DIMENSION }), fixtureAccountDimension({ id: 8 })]);
-      expect((await env.importOnce(env.lhvOf(DAY_10, M2), DAY_10)).created).toBe(1);
+      if (withLhvRow) expect((await env.importOnce(env.lhvOf(DAY_10, M2), DAY_10)).created).toBe(1);
       return env;
     };
     const camt = (env: ReturnType<typeof setup>, ...movements: CrossSourceMovement[]) =>
@@ -2055,6 +2055,44 @@ describe("MCP-sourced rows", () => {
       expect(result.skipped).toHaveLength(1);
       expect(result.skipped[0]!.journal_ids).toEqual([801]);
       expect(result.skipped[0]!.skip_code === "cross_source_ambiguous").toBe(held);
+    });
+
+    /** A supplier payment e-arveldaja's own import booked without a payment reference: the exact match takes it and its registration journal 802. */
+    const bookedSupplierPayment = (env: ReturnType<typeof setup>, day: string, amount: number) => {
+      const movement: CrossSourceMovement = { id: 601, dtime: `${day}T09:00:00Z`, amount: -amount, text: "Synthetic supplier payment", counterparty: SUPPLIER };
+      const id = env.land({ accounts_dimensions_id: DIMENSION, date: day, amount, cl_currencies_id: "EUR", description: movement.text, bank_account_name: SUPPLIER.name });
+      env.ledger.at(-1)!.status = "CONFIRMED";
+      return { id, entry: movementAsCamtEntry(movement), journal: {
+        id: 802, effective_date: day, registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: id, document_number: null,
+        postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "C", amount, base_amount: amount, cl_currencies_id: "EUR", is_deleted: false }],
+      } };
+    };
+
+    it.each([["with", crossSourceSetup, true], ["without", async () => crossSourceSetup(false), false]] as const)(
+      "silent skip guard: a missing own transfer next to an equal supplier payment is not booked by an earlier transfer's journal, %s a far LHV row (astra 1)", async (_label, prepare, lhv) => {
+        const env = await prepare();
+        const payment = bookedSupplierPayment(env, "2026-03-03", 150);
+        // Journal 801 books the transfer of 03-01, before the statement. The one of 03-02 is missing.
+        env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, "2026-03-01"), payment.journal]);
+        const xml = camt08Xml({ from: "2026-03-02", to: "2026-03-03", entries: [movementAsCamtEntry(transfer(503, "2026-03-02")), payment.entry] });
+        const result = await env.importOnce(`base64:${Buffer.from(xml).toString("base64")}`);
+        expect(result.created).toBe(0);
+        const missing = result.skipped.find(row => row.date === "2026-03-02")!;
+        expect(isReview(missing)).toBe(true);
+        if (lhv) expect(result.skipped.find(row => row.date === "2026-03-03")).toMatchObject({ duplicate_transaction_ids: [payment.id] });
+      });
+
+    it("silent skip guard: a native-import row far from the LHV row is not proven when a CAMT-only import would name two journals (astra 1)", async () => {
+      const env = await crossSourceSetup();
+      const payment = bookedSupplierPayment(env, "2026-03-03", 40);
+      const id = env.land({ accounts_dimensions_id: DIMENSION, date: "2026-03-02", amount: 40, cl_currencies_id: "EUR",
+        description: "Synthetic native import", ref_number: "RF18539007547034", bank_account_name: SUPPLIER.name });
+      env.ledger.at(-1)!.status = "CONFIRMED";
+      const entry = { ...movementAsCamtEntry({ id: 504, dtime: "2026-03-02T09:00:00Z", amount: -40, text: "Synthetic purchase 9", counterparty: SUPPLIER }), reference: "RF18539007547034" };
+      env.api.journals.listAllWithPostings.mockResolvedValue([{ ...payment.journal, id: 803, effective_date: "2026-03-02", operations_id: id }, payment.journal]);
+      const result = await env.importOnce(env.camtFor([entry, payment.entry], OLDER.from, OLDER.to));
+      expect(result.created).toBe(0);
+      expect(isReview(result.skipped.find(row => row.date === "2026-03-02")!)).toBe(true);
     });
 
     /** The journal's own movement is an LHV row (an unconfirmed mirror) the CAMT import matches as a duplicate. */

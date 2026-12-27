@@ -604,15 +604,21 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
   // §3: the exact match and (executor) the balance gate apply only when the
   // statement is an LHV MCP statement or the books hold LHV MCP rows near its dates.
   const crossSourceMode = isCrossSourceSituation(loaded.entries, ledgerTransactions, accountsDimensionsId, loaded.statement_metadata.period);
-  const crossSource = applyCrossSourceMatches(
-    enrichWithDuplicates(loaded, ledgerTransactions, accountsDimensionsId), ledgerTransactions, accountsDimensionsId, crossSourceMode);
+  const enriched = enrichWithDuplicates(loaded, ledgerTransactions, accountsDimensionsId);
+  const crossSource = applyCrossSourceMatches(enriched, ledgerTransactions, accountsDimensionsId, crossSourceMode);
   const parsed = crossSource.parsed;
-  const journalCoverage = buildCamtJournalCoverageContext({
+  const coverageFor = (entries: readonly ParsedCamtEntry[]) => buildCamtJournalCoverageContext({
     snapshot: input.journalCoverage,
     dimensionId: accountsDimensionsId,
-    entries: parsed.entries,
+    entries,
     ledgerTransactions,
   });
+  const journalCoverage = coverageFor(parsed.entries);
+  // What a CAMT-only import of this statement sees: a cross-source exact match
+  // takes its registration journal out of the scan, and with it the rival that
+  // would have kept an equal entry under review.
+  let camtOnlyCoverage: CamtJournalCoverageContext | undefined;
+  const camtOnly = () => camtOnlyCoverage ??= crossSource.proofs.size === 0 ? journalCoverage : coverageFor(enriched.entries);
   const existingTransactions = ledgerTransactions;
   // The statement days known to be complete: none when a day is provisional or incomplete.
   const metadata = loaded.statement_metadata;
@@ -760,12 +766,19 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // One LHV row near the period puts the whole statement in cross-source
     // mode. An entry without an LHV row in its own settlement window can only
     // be booked by a row of its own source, so the native-import match and an
-    // own-transfer journal prove it as in a CAMT-only import.
-    const nearLhv = () => isCrossSourceSituation([entry], ledgerTransactions, accountsDimensionsId);
+    // own-transfer journal prove it when a CAMT-only import would name the
+    // same journal.
+    const farFromLhv = () => !isCrossSourceSituation([entry], ledgerTransactions, accountsDimensionsId);
+    const camtOnlyBooks = (journalId: number) => {
+      const context = camtOnly();
+      const coverage = classifyCamtJournalCoverage(entry, context);
+      return (coverage.kind === "inter_account" ? coverage.journal_ids[0] : findCamtNativeImportMatch(entry, coverage, context)?.journal_id) === journalId;
+    };
     const keyAmbiguity = crossSource.ambiguous.get(entry);
-    const provenNative = keyAmbiguity?.kind === "key" && keyAmbiguity.released_twin !== true && keyAmbiguity.ids.length === 1 &&
-      findCamtNativeImportMatch(entry, classifyCamtJournalCoverage(entry, journalCoverage), journalCoverage)?.transaction_id === keyAmbiguity.ids[0] &&
-      !nearLhv();
+    const keyNative = keyAmbiguity?.kind === "key" && keyAmbiguity.released_twin !== true && keyAmbiguity.ids.length === 1
+      ? findCamtNativeImportMatch(entry, classifyCamtJournalCoverage(entry, journalCoverage), journalCoverage) : undefined;
+    const provenNative = keyNative !== undefined && keyNative.transaction_id === keyAmbiguity?.ids[0] &&
+      farFromLhv() && camtOnlyBooks(keyNative.journal_id);
     const ambiguity = provenNative ? undefined : keyAmbiguity;
     // The only booked row of this date, amount and direction is CONFIRMED and
     // its one registration journal books exactly this movement: the row is
@@ -907,17 +920,17 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // Across sources a row found only by amount, direction and name (the
     // native-import match, an own-transfer journal) is no proof: review. An
     // own-transfer journal that can stand for no other movement is.
-    if (crossSourceMode && (nativeMatch !== undefined || (coverage.kind === "inter_account" &&
-      !interAccountCoverageIsExclusive(entry, coverage.journal_ids[0]!, journalCoverage, completeDays))) && nearLhv()) {
-      const ids = nativeMatch ? [nativeMatch.journal_id] : coverage.kind === "inter_account" ? coverage.journal_ids : [];
+    const unproven = nativeMatch?.journal_id ?? (coverage.kind === "inter_account" &&
+      !interAccountCoverageIsExclusive(entry, coverage.journal_ids[0]!, journalCoverage, completeDays) ? coverage.journal_ids[0] : undefined);
+    if (crossSourceMode && unproven !== undefined && !(farFromLhv() && camtOnlyBooks(unproven))) {
       skipped.push({
         date: entry.date,
         amount: entry.amount,
         bank_reference: entry.bank_reference,
         duplicate_transaction_ids: nativeMatch ? [nativeMatch.transaction_id] : [],
-        journal_ids: ids,
+        journal_ids: [unproven],
         movement_identity: camtMovementIdentity(entry),
-        reason: `A booked row of ${entry.date} has this amount, direction and counterparty (journal ${ids.join(", ")}), but across statement sources ` +
+        reason: `A booked row of ${entry.date} has this amount, direction and counterparty (journal ${unproven}), but across statement sources ` +
           "that is no proof it is this movement. Not created and not skipped; compare it with the bank statement.",
         skip_code: CROSS_SOURCE_AMBIGUOUS,
       });
