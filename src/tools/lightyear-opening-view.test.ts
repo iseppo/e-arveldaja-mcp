@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { readFileCapped } from "../bounded-read.js";
+import { resolveFileInput } from "../file-validation.js";
+import { factsOf } from "../lightyear/account-facts.js";
+import { ExecutionPlanStore } from "../plan-store.js";
+import { assertMcpPayloadWithinHardBudget, RESPONSE_BUDGETS } from "../response-budget.js";
+import { files, forgetBooks, input, start, TODAY, tool } from "../__fixtures__/lightyear-books.js";
+import { movement } from "../__fixtures__/lightyear-moves.js";
+import { twinConversion, twinDeposit, twinIncome, twinOrder } from "../__fixtures__/lightyear-twin.js";
+
+vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
+vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
+vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(TODAY + "T12:00:00Z"));
+  vi.mocked(resolveFileInput).mockImplementation(async path => ({ path }));
+  vi.mocked(readFileCapped).mockImplementation(async path => Buffer.from(files.get(String(path)) ?? ""));
+});
+afterEach(forgetBooks);
+
+function opening(count = 1) {
+  const rows = [
+    twinDeposit("2025-12-01T10:00:00Z", 500),
+    twinIncome("2025-12-05T10:00:00Z", "Interest", "EUR", 3),
+    twinOrder("2026-03-01T10:00:00Z", "Buy", "SAP", 1, 45),
+    ...Array.from({ length: count }, (_, i) =>
+      twinIncome(new Date(Date.UTC(2026, 2, 2, 10, i)).toISOString(), "Dividend", "EUR", 5, 1)),
+  ];
+  return { ...input({ source: "csv", from: "2025-12-01", through: "2026-03-31" }, [], rows), mode: "opening", as_of: "2026-03-31", expected_usd_holding: 0 };
+}
+
+it("filters the complete list before paging and keeps overall totals and approval intact", async () => {
+  const env = tool("revaluation", start("fifo", null)), args = opening(21);
+  const { payload: all } = await env.run(args);
+  expect(all.not_booked_count).toBe(23);
+  expect(all.not_booked).toBeUndefined();
+  const { payload: unfilteredPage } = await env.run({ ...args, not_booked_page: 1 });
+  expect(unfilteredPage.not_booked_view).toMatchObject({ page_size: 100, count: 23, pages: 1 });
+  expect(unfilteredPage.not_booked).toHaveLength(23);
+  const filtered = { ...args, not_booked_year: "2026", not_booked_kind: "income" };
+  const { payload: first, result } = await env.run(filtered);
+  assertMcpPayloadWithinHardBudget(first, "detail");
+  expect(Buffer.byteLength(result.content[0]!.text)).toBeLessThanOrEqual(RESPONSE_BUDGETS.detail.hard);
+  expect(first).toMatchObject({
+    not_booked_count: 23, not_booked_by_year: all.not_booked_by_year,
+    not_booked_view: { year: "2026", kind: "income", count: 21, page: 1, page_size: 20, pages: 2 },
+  });
+  expect(first.not_booked).toHaveLength(20);
+  expect(first.not_booked_income).toHaveLength(20);
+  const { payload: last } = await env.run({ ...filtered, not_booked_page: 2 });
+  expect(last).toMatchObject({
+    not_booked_view: { count: 21, page: 2, pages: 2 },
+    not_booked: [expect.stringContaining("2026-03-02 Dividend")],
+    not_booked_income: [{ gross_amount: 5, net_amount: 4, tax_amount: 1, fee: 0, currency: "EUR" }],
+  });
+  const keys = JSON.stringify([first.not_booked, last.not_booked]).match(/IN-20260302T\d{6}-DIVIDEND/g);
+  expect(new Set(keys).size).toBe(21);
+  expect(last.note).toMatch(/all 23/i);
+  expect(last.plan_handle).toBeDefined();
+  const execute = { ...args, plan_handle: last.plan_handle, dry_run: false };
+  expect((await env.run({ ...execute, not_booked_kind: "income" })).result.isError).toBe(true);
+  const { payload: stored } = await env.run(execute);
+  expect(stored).toMatchObject({ status: "opening_stored", not_booked_count: 23 });
+  for (const field of ["not_booked_view", "not_booked", "not_booked_income"]) expect(stored[field]).toBeUndefined();
+  expect(env.created).toEqual([]);
+});
+
+it("keeps movements outside the selected kind in the approval evidence", async () => {
+  const env = tool("revaluation", start("fifo", null));
+  const { payload } = await env.run({ ...opening(1), not_booked_kind: "trades" });
+  expect(payload.not_booked).toHaveLength(1);
+  expect(factsOf("start")).toEqual([]);
+  const stale = await env.run({ ...opening(2), dry_run: false, plan_handle: payload.plan_handle });
+  expect(stale.payload).toMatchObject({ category: "plan_drift", mutation_occurred: false });
+  expect(factsOf("start")).toEqual([]);
+});
+
+it("supports either filter on its own and distinguishes empty results from a page past the end", async () => {
+  const env = tool("revaluation", start("fifo", null)), args = opening();
+  const { payload: byYear } = await env.run({ ...args, not_booked_year: 2025 });
+  expect(byYear).toMatchObject({ not_booked_view: { year: "2025", count: 1 }, not_booked: [expect.stringContaining("2025-12-05 Interest")] });
+  expect(byYear.not_booked_income).toBeUndefined();
+  const { payload: trades } = await env.run({ ...args, not_booked_kind: "trades" });
+  expect(trades).toMatchObject({ not_booked_view: { kind: "trades", count: 1 }, not_booked: [expect.stringContaining("Buy SAP")] });
+  const { payload: none } = await env.run({ ...args, not_booked_kind: "other" });
+  expect(none).toMatchObject({ not_booked_count: 3, not_booked_view: { count: 0, pages: 0 }, not_booked: [] });
+  expect((await env.run({ ...args, not_booked_kind: "trades", not_booked_page: 2 })).result.isError).toBe(true);
+  for (const mode of ["drop", "revalue"]) {
+    const invalid = await env.run({ ...args, mode, not_booked_year: 2026 });
+    expect(invalid.result.isError).toBe(true);
+    expect(invalid.payload.error).toMatch(/not_booked_year/);
+  }
+});
+
+it("counts a conversion once while retaining both currencies in the overall summary", async () => {
+  const env = tool("revaluation", start("fifo", null));
+  const rows = [twinDeposit("2026-03-01T10:00:00Z", 100), twinConversion("2026-03-02T10:00:00Z", "EUR", 81, 100, 1)];
+  const { payload } = await env.run({ ...input({ source: "csv", from: "2026-03-01", through: "2026-03-31" }, [], rows),
+    mode: "opening", as_of: "2026-03-31", expected_usd_holding: 100, not_booked_kind: "conversions" });
+  expect(payload).toMatchObject({
+    not_booked_view: { count: 1, pages: 1 }, not_booked: [expect.stringContaining("Conversion")],
+    not_booked_by_year: [{ year: "2026", kind: "conversions", count: 1, total: { EUR: 80, USD: 100 } }],
+  });
+});
+
+const interest = (id: number, usd: number) => movement({ id, at: "2026-03-12T10:00:00Z", kind: "income", interest: true, usd });
+const march = { source: "csv", from: "2026-03-01", through: "2026-03-31" } as const;
+
+it("keeps every income payment and broker reference for one paged movement key", async () => {
+  const env = tool("revaluation", start("fifo", null)), pair = [interest(1, 10000), interest(2, 12000)];
+  const args = { ...input(march, pair), mode: "opening", as_of: march.through, expected_usd_holding: 220 };
+  const { payload } = await env.run({ ...args, not_booked_kind: "income" });
+  expect(payload).toMatchObject({
+    not_booked_count: 1, not_booked_by_year: [{ count: 1, total: { USD: 220 } }],
+    not_booked_view: { count: 1, pages: 1, page_income_rows: 2 },
+    not_booked: [expect.stringContaining("2 income rows")],
+    not_booked_income: [
+      { broker_reference: expect.stringContaining(pair[0]!.ref), gross_amount: 100, net_amount: 100 },
+      { broker_reference: expect.stringContaining(pair[1]!.ref), gross_amount: 120, net_amount: 120 },
+    ],
+  });
+  const all = await env.run(args);
+  expect(all.payload.not_booked).toEqual([expect.stringContaining("2 income rows")]);
+  expect(all.payload.not_booked_income).toBeUndefined();
+});
+
+it("refuses an oversized income page instead of returning part of a group", async () => {
+  const env = tool("revaluation", start("fifo", null));
+  const many = Array.from({ length: 201 }, (_, i) => interest(i + 1, 100));
+  const { payload } = await env.run({ ...input(march, many), mode: "opening", as_of: march.through, expected_usd_holding: 201, not_booked_kind: "income" });
+  expect(payload).toMatchObject({ category: "invalid_arguments", error: expect.stringContaining("200 income rows") });
+  expect(payload.plan_handle).toBeUndefined();
+  expect(payload.not_booked_income).toBeUndefined();
+});
+
+it("refuses a grouped income page over the byte limit before issuing a handle", async () => {
+  const env = tool("revaluation", start("fifo", null));
+  const many = Array.from({ length: 150 }, (_, i) => interest(i + 1, 100));
+  const args = { ...input(march, many), mode: "opening", as_of: march.through, expected_usd_holding: 150 };
+  const issue = vi.spyOn(ExecutionPlanStore.prototype, "issue");
+  try {
+    const { payload, result } = await env.run({ ...args, not_booked_kind: "income" });
+    expect(issue).not.toHaveBeenCalled();
+    expect(result.isError).toBe(true);
+    expect(payload).toMatchObject({ category: "response_budget_exceeded", error: expect.stringMatching(/source statement/i) });
+    expect(payload.plan_handle).toBeUndefined();
+    expect(payload.not_booked_income).toBeUndefined();
+    expect(payload.not_booked).toBeUndefined();
+    expect((await env.run(args)).payload.plan_handle).toBeDefined();
+    expect(issue).toHaveBeenCalledTimes(1);
+  } finally { issue.mockRestore(); }
+});

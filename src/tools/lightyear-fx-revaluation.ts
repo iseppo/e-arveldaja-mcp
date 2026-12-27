@@ -7,10 +7,12 @@ import { resolveFxAccount } from "../account-resolution.js";
 import { listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { validateAccounts } from "../account-validation.js";
 import { batch } from "../annotations.js";
+import { sandboxExternalText } from "../external-text-renderer.js";
 import { storedSourceBindings } from "../file-input-snapshot.js";
 import { fxOutcomeKey, readFrozenFxOutcomes, replayFrozenFx, resolveFrozenFxOutcomes, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
+import { RESPONSE_BUDGETS } from "../response-budget.js";
 import { isOpeningBalanceJournal } from "../opening-balance-journal.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import type { PlanExecutionReport } from "../plan-execution.js";
@@ -24,6 +26,7 @@ import { savePeriods, type CostMethodPeriod } from "../lightyear/cost-method-per
 import { brokerSnapshot, startDigest, VALUATION, type EntryQuestion } from "../lightyear/coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
 import { earlierHeld } from "../lightyear/earlier-records.js";
+import { openingIncomeDetails } from "../lightyear/opening-income.js";
 import { residualNotes } from "../lightyear/replay.js";
 import { FX_REVIEW_MESSAGES, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "../lightyear/fx.js";
 import { activityHelp, activitySchema } from "../lightyear/mcp-activity.js";
@@ -124,7 +127,9 @@ export type LightyearFxRevaluationStatus =
   | "already_booked" | "review";
 
 /** Movements up to the start that no known entry books, of one kind and year. `total`: their amounts without a sign. */
-interface NotBookedGroup { kind: string; year: string; count: number; total: Record<string, number> }
+const notBookedKinds = ["trades", "income", "conversions", "other"] as const;
+type NotBookedKind = typeof notBookedKinds[number];
+interface NotBookedGroup { kind: NotBookedKind; year: string; count: number; total: Record<string, number> }
 
 export type LightyearFxRevaluationPayload = Partial<LightyearDraftConfirmationFields> & {
   /** Movements after the start that nothing books yet, and what the owner should know. */
@@ -148,6 +153,9 @@ export type LightyearFxRevaluationPayload = Partial<LightyearDraftConfirmationFi
   earlier_records?: { usd: number; eur: number };
   not_booked_count?: number;
   not_booked_by_year?: NotBookedGroup[];
+  /** Opening preview only. Counts and pages use movement keys. One income key can have several statement rows. */
+  not_booked_view?: { year?: string; kind?: NotBookedKind; count: number; page: number; page_size: number; pages: number; page_income_rows?: number };
+  not_booked_income?: ReturnType<typeof openingIncomeDetails>;
   not_booked?: string[];
   /** Opening: the company's cost method so far, as earlier versions show it. It is saved with the start. */
   cost_method?: Array<{ method: string; from: string | null }>;
@@ -162,13 +170,14 @@ export type LightyearFxRevaluationPayload = Partial<LightyearDraftConfirmationFi
   note?: string;
 };
 
-const usd = (cents: number) => (cents / 100).toFixed(2), PAGE = 100;
+const usd = (cents: number) => (cents / 100).toFixed(2), PAGE = 100, INCOME_PAGE = 20, MAX_INCOME_ROWS = 200;
 
-const kindOf = ({ type }: AccountStatementRow) => type === "Buy" || type === "Sell" ? "trades" : type === "Conversion" ? "conversions" : ["Distribution", "Dividend", "Interest", "Reward"].includes(type) ? "income" : "other";
+const yearOf = (row: AccountStatementRow) => parseLightyearDate(row.date).slice(0, 4);
+const kindOf = ({ type }: AccountStatementRow): NotBookedKind => type === "Buy" || type === "Sell" ? "trades" : type === "Conversion" ? "conversions" : ["Distribution", "Dividend", "Interest", "Reward"].includes(type) ? "income" : "other";
 function groupsOf(rows: readonly AccountStatementRow[]): NotBookedGroup[] {
   const groups = new Map<string, NotBookedGroup>(), counted = new Set<string>();
   for (const row of rows) {
-    const kind = kindOf(row), year = parseLightyearDate(row.date).slice(0, 4), group = groups.get(kind + year) ?? { kind, year, count: 0, total: {} }, currency = normalizedCurrency(row.ccy);
+    const kind = kindOf(row), year = yearOf(row), group = groups.get(kind + year) ?? { kind, year, count: 0, total: {} }, currency = normalizedCurrency(row.ccy);
     if (!counted.has(row.reference)) group.count++;
     counted.add(row.reference);
     group.total[currency] = Math.round(((group.total[currency] ?? 0) + Math.abs(row.net_amount)) * 100) / 100;
@@ -189,7 +198,9 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
       expected_usd_holding: z.number().optional().describe("USD cash + ICSUSSDP value Lightyear shows for as_of. Required for revalue. For opening only when the reading does not show it. If it does, both must agree."),
       residual_eur: z.number().optional().describe("Opening only. Part of carrying_eur left when USD last reached zero, still awaiting valuation. Give the signed EUR amount so it stays separate from the cost of new USD."),
       carrying_eur: z.number().optional().describe("Opening only. The signed EUR carrying value in the books, including any balance left at zero USD until valuation."),
-      not_booked_page: z.number().int().min(1).optional().describe(`opening only: list the not booked movements, ${PAGE} on a page.`),
+      not_booked_page: z.number().int().min(1).optional().describe(`Opening preview. Each page lists ${INCOME_PAGE} movement keys for not_booked_kind="income" or ${PAGE} otherwise. Filters default to page 1.`),
+      not_booked_year: z.union([z.string().regex(/^[1-9]\d{3}$/), z.number().int().min(1000).max(9999)]).optional().describe("Opening preview only. List one calendar year (YYYY) from not_booked_by_year. Approval covers all years and kinds."),
+      not_booked_kind: z.enum(notBookedKinds).optional().describe("Opening preview only. List one kind from not_booked_by_year. Income includes gross, net, tax and fees in not_booked_income. Omit filters when executing."),
       broker_account: z.number().describe("Broker cash account holding the USD (e.g. 1020 / 1120 Lightyear konto)"),
       broker_dimension_id: z.number().optional().describe("Dimension ID for broker account (accounts_dimensions_id)"),
       fx_account: z.number().optional().describe("FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500)."),
@@ -199,8 +210,11 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
       plan_handle: z.string().optional().describe("Required for dry_run=false. Preview again if supporting journals or confirmed records changed."),
     },
     { ...batch, openWorldHint: true, title: "Revalue Lightyear USD" },
-    async ({ file_path, file_ref, mcp_activity, not_booked_page, dry_run, plan_handle, ...args }) => {
+    async ({ file_path, file_ref, mcp_activity, not_booked_page, not_booked_year, not_booked_kind: kind, dry_run, plan_handle, ...args }) => {
       const operation = args.mode ?? "revalue", { as_of, broker_account, broker_dimension_id, lightyear_account } = args;
+      // These only select rows for display. Keep the plan and its fingerprint independent of the view.
+      const year = not_booked_year?.toString(), filtered = year !== undefined || kind !== undefined;
+      if (filtered && (operation !== "opening" || dry_run === false)) return invalidArguments("Use not_booked_year and not_booked_kind only in an opening preview. Omit them when executing the complete opening.");
       if (!isStrictDate(as_of)) return invalidArguments("as_of must be a calendar date YYYY-MM-DD.");
       const expected = args.expected_usd_holding === undefined ? null : moneyToSafeCents(args.expected_usd_holding), ownValue = args.carrying_eur === undefined ? null : moneyToSafeCents(args.carrying_eur);
       const remainder = args.residual_eur === undefined ? undefined : moneyToSafeCents(args.residual_eur);
@@ -347,7 +361,23 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           last_journal_id: journals.reduce((max, journal) => Math.max(max, journal.id ?? 0), 0), seen_from,
           before, versions: before.map(coverage.version),
         };
-        const page = not_booked_page ?? (list.length <= 20 ? 1 : undefined);
+        const view = filtered ? list.filter(row => (!year || yearOf(row) === year) && (!kind || kindOf(row) === kind)) : list;
+        const pageSize = kind === "income" ? INCOME_PAGE : PAGE;
+        const page = not_booked_page ?? (filtered || list.length <= 20 ? 1 : undefined), pages = Math.ceil(view.length / pageSize);
+        if (filtered && page !== undefined && page > Math.max(1, pages)) return { error: invalidArguments(`not_booked_page ${page} exceeds the filtered result (${view.length} movements, ${pages} pages). Start with page 1.`) };
+        const rows = page === undefined ? [] : view.slice((page - 1) * pageSize, page * pageSize);
+        // The key identifies a group. Never present its last payment as the whole amount.
+        const incomeCounts = new Map(rows.filter(row => kindOf(row) === "income").map(row => [row.reference, 0]));
+        const incomeRows: AccountStatementRow[] = [];
+        if (incomeCounts.size && dry_run !== false) for (const row of unbooked) {
+          const count = incomeCounts.get(row.reference);
+          if (count === undefined || kindOf(row) !== "income") continue;
+          incomeCounts.set(row.reference, count + 1);
+          if (kind === "income") {
+            if (incomeRows.length >= MAX_INCOME_ROWS) return { error: invalidArguments(`This page exceeds ${MAX_INCOME_ROWS} income rows. Filter by year or review the source statement for grouped payments. No partial details are shown.`) };
+            incomeRows.push(row);
+          }
+        }
         const initial = history === "since" ? previous?.eur_position : undefined;
         const carrying = openingCarryingValue(!!evidence.unread.length, history === "full" ? upTo : initial ? later : undefined, as_of, scope, journals, start, initial);
         const warnings = [...residualNotes(start), ...unsafeSweep ? [sweepNote] : []];
@@ -356,10 +386,20 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           status: "would_store_opening", usd_amount: held / 100, target_eur: eur / 100, ...(whole?.ok ? { replay: whole.value } : {}), ...ecbOf(fxOutcomes),
           ...(warnings.length ? { warnings } : {}),
           ...(recorded ? { earlier_records: { usd: recorded.usd_cents / 100, eur: recorded.eur_cents / 100 } } : {}), ...carrying,
-          not_booked_count: list.length, ...(list.length ? { not_booked_by_year: groupsOf(unbooked) } : {}), ...(page === undefined ? {} : { not_booked: list.slice((page - 1) * PAGE, page * PAGE).map(rowName) }),
+          not_booked_count: list.length, ...(list.length ? { not_booked_by_year: groupsOf(unbooked) } : {}),
+          ...(page === undefined || dry_run === false ? {} : {
+            not_booked_view: { ...(year && { year }), ...(kind && { kind }), count: view.length, page, page_size: pageSize, pages,
+              ...(kind === "income" ? { page_income_rows: incomeRows.length } : {}) },
+            not_booked: rows.map(row => {
+              const count = incomeCounts.get(row.reference) ?? 0;
+              return count > 1 ? `${sandboxExternalText(row.reference)} (${count} income rows sharing one movement key)` : rowName(row);
+            }),
+            ...(kind === "income" ? { not_booked_income: openingIncomeDetails(incomeRows) } : {}),
+          }),
           ...(periods.length ? { cost_method: periods.map(({ method, from }) => ({ method, from })) } : {}),
           note: [
             `This is the start of the bookings: these tools will never book a movement dated up to ${as_of}. Show the owner the USD held (usd_amount), its EUR value (target_eur) and what is not booked, and ask for confirmation.`,
+            filtered ? `Filters only change the rows shown. Review all ${list.length} unverified movements before approval. Approval covers every year and kind, including those omitted here. Omit the filters when executing.` : "",
             list.length ? `Could not verify the booking of ${list.length} movement(s) up to that day${page === undefined ? " (not_booked_page lists them)" : ""}. Check existing entries for corrections and duplicates before booking anything by hand.${list.some(row => row.type === "Conversion") ? " Versions up to 0.64 put a conversion and its fee into the entry of their trade. Do not book a conversion or its fee separately." : ""}` : "",
             !start.balanced || unread ? "Verify the opening balance and movements against the books before confirming." : "",
             unread ? `But not all of the reading could be used: ${unread}` : history === "since" && "carrying_value_difference" in carrying ? `The cash comparison starts from the confirmed balance on ${sinceDay}.` : "",
@@ -496,6 +536,14 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         if ("error" in result) return result.error;
         const { scope, shown, source, command, execute, fxOutcomes } = result;
         if (!execute) return answer("DRY_RUN", scope, shown);
+        if (shown.not_booked_income) {
+          // Measure the whole preview before issuing a plan. Allow room for the
+          // 43-character base64url handle and any quoting by the encoder.
+          const preview = answer("DRY_RUN", scope, { ...shown, plan_handle: "x".repeat(64) });
+          if (Buffer.byteLength(preview.content[0]!.text) > RESPONSE_BUDGETS.detail.hard) {
+            return planErrorResult("response_budget_exceeded", "This income page is too large to show in full. Filter by year or check the source statement manually. No partial details or approval handle were returned.");
+          }
+        }
         const handle = runtimeSafetyContext.planStore.issue(LIGHTYEAR_FX_REVALUATION_PLAN_DOMAIN, buildLightyearExecutionPlanInput({
           normalizedArgs,
           sourceIdentities: source?.snapshot ? [sourceIdentityRecord(source.snapshot)] : [],

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Filter unverified Lightyear movements by year or kind in the opening preview. Income pages show each payment's gross amount, tax, fees and net amount, even when several payments share a movement key. Approval still covers the full opening.
+
 ## [0.65.1] - 2026-12-27
 
 - Lightyear keeps a confirmed USD balance when a later deposit starts a partial statement. It also tracks corrections to cash fund trades across month boundaries.

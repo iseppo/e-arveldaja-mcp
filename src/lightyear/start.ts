@@ -1,9 +1,10 @@
 import { isPosting } from "./journal-evidence.js";
 import { addUtcDays } from "../date-utils.js";
-import { wrapUntrustedOcr } from "../mcp-json.js";
+import { sandboxExternalText } from "../external-text-renderer.js";
+import { isStrictDate } from "../strict-date.js";
 import type { Journal } from "../types/api.js";
 import { factsOf, type AccountScope, type StartFact } from "./account-facts.js";
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { parseLightyearDate, unknownLightyearTypes, type AccountStatementRow } from "./csv.js";
 import { earlierDays } from "./earlier-records.js";
 import { historyGap } from "./mcp-activity.js";
 import { claimOf, legacyNumber, numberDigest } from "./numbers.js";
@@ -46,7 +47,14 @@ export function startMissing(rows: readonly AccountStatementRow[], last: string 
     : `The owner confirms once what Lightyear held at the end of a day${last === undefined ? "" : ", here the last one with entries of these tools"}: run book_lightyear_fx_revaluation with mode "opening" and as_of ${as_of}, then repeat this preview. Movements up to that day are never booked by these tools.`);
 }
 
-export const rowName = (row: AccountStatementRow) => `${wrapUntrustedOcr(row.reference)} (${[parseLightyearDate(row.date), row.type, row.type === "Conversion" ? "" : row.ticker, money(Math.round(row.net_amount * 100), row.ccy)].filter(Boolean).join(" ")})`;
+export function rowName(row: AccountStatementRow): string {
+  const date = parseLightyearDate(row.date);
+  const type = unknownLightyearTypes([row]).count ? sandboxExternalText(row.type) : row.type;
+  const ticker = /^[A-Z0-9][A-Z0-9._+:/-]{0,31}$/.test(row.ticker) ? row.ticker : sandboxExternalText(row.ticker);
+  const currency = /^[A-Z]{3}$/.test(row.ccy) ? row.ccy : sandboxExternalText(row.ccy);
+  const parts = [isStrictDate(date) ? date : sandboxExternalText(date), type, row.type === "Conversion" ? "" : ticker, money(Math.round(row.net_amount * 100), currency)];
+  return `${sandboxExternalText(row.reference)} (${parts.filter(Boolean).join(" ")})`;
+}
 
 /** A preview says how much of the reading it leaves alone: what lies before the start line, and what is not complete yet. */
 export function outsideNotes(rows: readonly AccountStatementRow[], since: string, through: string): string[] {

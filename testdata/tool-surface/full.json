@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 265496,
+    "toolsListBytes": 266069,
     "descriptionsBytes": 37102,
-    "inputSchemasBytes": 191655,
+    "inputSchemasBytes": 192228,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 15088
@@ -7236,11 +7236,35 @@
             "minItems": 1,
             "type": "array"
           },
+          "not_booked_kind": {
+            "description": "Opening preview only. List one kind from not_booked_by_year. Income includes gross, net, tax and fees in not_booked_income. Omit filters when executing.",
+            "enum": [
+              "trades",
+              "income",
+              "conversions",
+              "other"
+            ],
+            "type": "string"
+          },
           "not_booked_page": {
-            "description": "opening only: list the not booked movements, 100 on a page.",
+            "description": "Opening preview. Each page lists 20 movement keys for not_booked_kind=\"income\" or 100 otherwise. Filters default to page 1.",
             "maximum": 9007199254740991,
             "minimum": 1,
             "type": "integer"
+          },
+          "not_booked_year": {
+            "anyOf": [
+              {
+                "pattern": "^[1-9]\\d{3}$",
+                "type": "string"
+              },
+              {
+                "maximum": 9999,
+                "minimum": 1000,
+                "type": "integer"
+              }
+            ],
+            "description": "Opening preview only. List one calendar year (YYYY) from not_booked_by_year. Approval covers all years and kinds."
           },
           "own_entries": {
             "description": "For each entry in needs_decision give journal_id, question_id and every reference the owner says it books, including any deposit or withdrawal. Use an empty list for unrelated entries or when everything it books is already in the start. Wait if it may cover unsettled rows. Identify the deposit and purchase together even if the bank payment preceded the start. For a separate investment correction confirm reconciled lots before selling. For income paid straight to the bank name both income and withdrawal. Identify accrual and collection together even after confirming cash or lots. Include both gross receipt and withholding. Compare corrected times and amounts with vanished rows. If a group changes, identify every entry left and reconcile any missing amount.",
