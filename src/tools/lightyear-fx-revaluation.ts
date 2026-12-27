@@ -394,12 +394,13 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
               const count = incomeCounts.get(row.reference) ?? 0;
               return count > 1 ? `${sandboxExternalText(row.reference)} (${count} income rows sharing one movement key)` : rowName(row);
             }),
-            ...(kind === "income" ? { not_booked_income: openingIncomeDetails(incomeRows) } : {}),
+            ...(kind === "income" ? { not_booked_income: openingIncomeDetails(incomeRows, { scope, journals: throughDay, journalStates: coverage.journalStates }) } : {}),
           }),
           ...(periods.length ? { cost_method: periods.map(({ method, from }) => ({ method, from })) } : {}),
           note: [
             `This is the start of the bookings: these tools will never book a movement dated up to ${as_of}. Show the owner the USD held (usd_amount), its EUR value (target_eur) and what is not booked, and ask for confirmation.`,
             filtered ? `Filters only change the rows shown. Review all ${list.length} unverified movements before approval. Approval covers every year and kind, including those omitted here. Omit the filters when executing.` : "",
+            kind === "income" ? "Use same_reference_journal_ids to inspect registered entries for that day and broker account. A reference alone does not prove a booking. Check gross income, withholding, fees and net payment before deciding." : "",
             list.length ? `Could not verify the booking of ${list.length} movement(s) up to that day${page === undefined ? " (not_booked_page lists them)" : ""}. Check existing entries for corrections and duplicates before booking anything by hand.${list.some(row => row.type === "Conversion") ? " Versions up to 0.64 put a conversion and its fee into the entry of their trade. Do not book a conversion or its fee separately." : ""}` : "",
             !start.balanced || unread ? "Verify the opening balance and movements against the books before confirming." : "",
             unread ? `But not all of the reading could be used: ${unread}` : history === "since" && "carrying_value_difference" in carrying ? `The cash comparison starts from the confirmed balance on ${sinceDay}.` : "",

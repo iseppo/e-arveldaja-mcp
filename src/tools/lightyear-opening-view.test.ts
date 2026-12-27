@@ -6,6 +6,7 @@ import { ExecutionPlanStore } from "../plan-store.js";
 import { assertMcpPayloadWithinHardBudget, RESPONSE_BUDGETS } from "../response-budget.js";
 import { files, forgetBooks, input, start, TODAY, tool } from "../__fixtures__/lightyear-books.js";
 import { movement } from "../__fixtures__/lightyear-moves.js";
+import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder } from "../__fixtures__/lightyear-twin.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
@@ -107,6 +108,24 @@ it("counts a conversion once while retaining both currencies in the overall summ
 
 const interest = (id: number, usd: number) => movement({ id, at: "2026-03-12T10:00:00Z", kind: "income", interest: true, usd });
 const march = { source: "csv", from: "2026-03-01", through: "2026-03-31" } as const;
+
+it("shows a same-reference journal for review without treating its net-only entry as a booked dividend", async () => {
+  const dividend = twinIncome("2026-03-12T10:00:00Z", "Dividend", "EUR", 12, 2);
+  dividend.rows[0]![1] = "DD-0KZJLK1WM4";
+  const netOnly = { ...hand(9001, "2026-03-12", posting(1120, 10), posting(8320, -10)), document_number: "LY:DD-0KZJLK1WM4" };
+  const env = tool("revaluation", start("fifo", null, [netOnly]));
+  const args = { ...input(march, [], [dividend]), mode: "opening", as_of: march.through, expected_usd_holding: 0 };
+  const { payload } = await env.run({ ...args, not_booked_kind: "income" });
+  expect(payload).toMatchObject({
+    status: "would_store_opening", not_booked_count: 1,
+    not_booked_income: [{ gross_amount: 12, net_amount: 10, tax_amount: 2,
+      same_reference_journal_ids: [9001], same_reference_journal_count: 1 }],
+    note: expect.stringMatching(/reference alone does not prove/i),
+  });
+  expect((await env.run(args)).payload.not_booked_income).toBeUndefined();
+  expect(factsOf("start")).toEqual([]);
+  expect(env.created).toEqual([]);
+});
 
 it("keeps every income payment and broker reference for one paged movement key", async () => {
   const env = tool("revaluation", start("fifo", null)), pair = [interest(1, 10000), interest(2, 12000)];

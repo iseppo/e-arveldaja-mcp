@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
+import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
+import type { Journal } from "../types/api.js";
 import { parseAccountStatement } from "./csv.js";
 import { openingIncomeDetails } from "./opening-income.js";
 import { rowName } from "./start.js";
@@ -37,4 +39,52 @@ it("keeps conflicting amounts visible and wraps external display text", () => {
   for (const raw of ["ref label", "ticker label", "currency label"]) {
     expect(label).toMatch(new RegExp(`<<UNTRUSTED_OCR_START:([a-f0-9]+)>>\\n${raw}\\n<<UNTRUSTED_OCR_END:\\1>>`));
   }
+});
+
+const ref = "DD-0KZJLK1WM4", date = "2026-02-01";
+const scope = { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: 71 };
+const payment = () => parseAccountStatement(lightyearStatementCsv([
+  ["01/02/2026 08:15:00", ref, "ABC", "", "Dividend", "0", "EUR", "0", "12", "0", "0", "10", "2"],
+]))[0]!;
+const journal = (id: number, number = ref) => ({
+  ...hand(id, date, posting(1120, 10, 71), posting(8320, -10)), document_number: number,
+});
+
+it("shows only registered, scoped journals with an exact income reference and matching day", () => {
+  const row = payment();
+  const journals: Journal[] = [
+    journal(91, "LY:" + ref), journal(81), journal(81),
+    { ...journal(1), registered: false }, { ...journal(2), is_deleted: true },
+    { ...journal(3), effective_date: "2026-02-02" },
+    { ...journal(4), postings: [{ accounts_id: 1120, accounts_dimensions_id: 72, type: "D", amount: 10 }] },
+    { ...journal(5), postings: [{ accounts_id: 1100, accounts_dimensions_id: 71, type: "D", amount: 10 }] },
+    { ...journal(6), postings: [{ accounts_id: 1120, accounts_dimensions_id: 71, type: "D", amount: 10, is_deleted: true }] },
+    { ...journal(7, "K-7"), title: ref }, journal(8, "LY:" + row.reference), journal(9),
+    journal(10, ref + "X"), journal(11, "LY:OR-0KZJLK1WM4"),
+  ];
+  const evidence = { scope, journals, journalStates: new Map([[9, "excluded" as const]]) };
+  const [detail] = openingIncomeDetails([row], evidence);
+  expect(detail).toMatchObject({
+    same_reference_journal_ids: [81, 91], same_reference_journal_count: 2, same_reference_ambiguous: true,
+  });
+  for (const broker_reference of [undefined, row.reference, "OR-0KZJLK1WM4", ref.toLowerCase()]) {
+    const [other] = openingIncomeDetails([{ ...row, broker_reference }], evidence);
+    expect(other).not.toHaveProperty("same_reference_journal_ids");
+  }
+});
+
+it("bounds duplicate journal hints without selecting one as a match", () => {
+  const journals = [7, 2, 1, 3, 5, 6, 4].map(id => journal(id));
+  const [detail] = openingIncomeDetails([payment()], { scope, journals, journalStates: new Map() });
+  expect(detail).toMatchObject({
+    same_reference_journal_ids: [1, 2, 3, 4, 5], same_reference_journal_count: 7,
+    same_reference_ambiguous: true, same_reference_truncated: true,
+  });
+});
+
+it("keeps journal hints separate for two payments with one movement key", () => {
+  const first = payment(), other = { ...first, broker_reference: "DD-9SLK3PQ7RT" };
+  const journals = [journal(91), journal(81, other.broker_reference)];
+  const details = openingIncomeDetails([first, other], { scope, journals, journalStates: new Map() });
+  expect(details).toMatchObject([{ same_reference_journal_ids: [91] }, { same_reference_journal_ids: [81] }]);
 });
