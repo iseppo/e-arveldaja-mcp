@@ -9,6 +9,7 @@
 - **A supplier invoice numbered like `OR-2026030001` no longer moves the suggested first day for Lightyear.** Details: the suggestion reads the journal postings and counts only entries on the broker account.
 - **The instructions for starting monthly booking in the middle of a month now work with a CSV.** They say to use a statement that ends with that month. The instructions for changing the cost method now say that saving the overlapping CSV also books all eligible income in it.
 - **An approved Lightyear plan no longer books at an old rate when the right one has been saved since.** This could happen when you previewed income on a day whose ECB rate was missing and another Lightyear booking saved the rate before you approved. Make a new preview, which uses the rate of the day. Details: execution returns `plan_drift`, books nothing and keeps the saved rate.
+- **Importing an older Lightyear export no longer books a payment a second time after Lightyear corrected its time.** The row of the older file is left out, the preview names it, and nothing else waits for it. If Lightyear still shows the row, read the period again through today. Details: this applies when the file's export day is known and lies before the saved reading, and the saved reading shows the same movement within the replacement window at a time that the file lacks.
 
 ## [0.66.1] - 2026-12-27
 

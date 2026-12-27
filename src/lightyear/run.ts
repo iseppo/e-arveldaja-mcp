@@ -45,6 +45,8 @@ export interface Run {
   later: AccountStatementRow[];
   /** Movements that appeared on a day that was known already. */
   added: string[];
+  /** Rows of an older reading that were left out, because a newer one shows the movement at another time. */
+  outdated: AccountStatementRow[];
   coverage: Coverage;
   /** Every journal of the company. */
   journals: readonly Journal[];
@@ -207,7 +209,7 @@ export async function openRun(input: {
   const since = start.as_of, scope: AccountScope = { lightyear_account: start.lightyear_account, broker_account: start.broker_account, broker_dimension_id: start.broker_dimension_id }, saved = savedMovements(scope), before = coveredThrough(scope, since, saved);
   if (reading && reading.from > neededFrom(before) && reading.through > before) return { code: "lightyear_reading_start", message: startsTooLate(reading.from, before, input.isFile === true) + (before === since ? " If the movements cannot be recovered, confirm a new start." : "") };
 
-  const { list, covered, added } = reading ? withReading(saved, reading, since, before) : { list: saved, covered: before, added: [] };
+  const { list, covered, added, outdated } = reading ? withReading(saved, reading, since, before) : { list: saved, covered: before, added: [], outdated: [] };
   const listed = rowsOfList(list, reading, covered);
   const foreign = await incomeRates(listed, input.frozen, input.ecb);
   const knownRows = movements(listed, foreign);
@@ -234,7 +236,7 @@ export async function openRun(input: {
     return missing.length ? { ...rates, ...await ratesOf(scope, missing, input.frozen, input.ecb) } : rates;
   } });
   return {
-    ...parts, hints, evidence, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
+    ...parts, hints, evidence, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, outdated, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     save: (facts = []) => {
       saveMovements(scope, list, since, covered);
       const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
@@ -259,7 +261,7 @@ export async function runOver(input: { start: StartFact; rows: readonly AccountS
   const rows = rowsOfList(list, reading, input.through), odd = input.rows.filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date))), isCovered = () => true;
   const coverage = coverageOf({ scope, start, covered: input.through, list, known: movements(rows), isCovered, valuations: [], saved: [], journals: [...journals], unread: [], banks: new Set() });
   const parts = await valuedRun({ start, rows, list, odd, coverage, ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
-  return { ...parts, hints: () => false, scope, chart: [], start, since, covered: input.through, rows, odd, later: [], added: [], coverage, journals, snapshot: brokerSnapshot({ journals, unread: [] }), resolvedWrites: new Set(), isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
+  return { ...parts, hints: () => false, scope, chart: [], start, since, covered: input.through, rows, odd, later: [], added: [], outdated: [], coverage, journals, snapshot: brokerSnapshot({ journals, unread: [] }), resolvedWrites: new Set(), isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
 }
 
 /** What the USD is worth in EUR at every step after the start. */

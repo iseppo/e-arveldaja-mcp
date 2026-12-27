@@ -161,7 +161,8 @@ export async function runOf(params: { api: ApiContext; source: Source | undefine
 /** What the owner has to know about the reading, before what is in it. `shown`: the rows of the call. */
 export function readingNotes(run: Run, source: Source, shown: readonly AccountStatementRow[], through = run.covered): string[] {
   const names = new Map(run.rows.map(row => [row.reference, row])), added = run.added.flatMap(key => { const row = names.get(key); return row && parseLightyearDate(row.date) > run.since ? [row] : []; });
-  return [...source.notes, ...outsideNotes(shown, run.since, through), ...(added.length ? [`${added.length} movement(s) appeared on days that were read before: ${added.slice(0, 20).map(rowName).join("; ")}${added.length > 20 ? ` and ${added.length - 20} more` : ""}.`] : [])];
+  return [...source.notes, ...outsideNotes(shown, run.since, through), ...(added.length ? [`${added.length} movement(s) appeared on days that were read before: ${added.slice(0, 20).map(rowName).join("; ")}${added.length > 20 ? ` and ${added.length - 20} more` : ""}.`] : []),
+    ...(run.outdated.length ? [`This reading is older than one already saved. ${run.outdated.length} row(s) in it were left out, because the newer reading shows the same movement at another time: ${run.outdated.slice(0, 20).map(rowName).join("; ")}${run.outdated.length > 20 ? ` and ${run.outdated.length - 20} more` : ""}. If Lightyear still shows them, read the period again through today.`] : [])];
 }
 /** A correction can change the evidence behind confirmed lots without changing the proposed sale. */
 export const approvedEvidence = ({ scope, snapshot, coverage }: Pick<Run, "scope" | "snapshot" | "coverage">, proposed?: readonly AccountFact[]): PlanRecord => {

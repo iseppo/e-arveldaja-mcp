@@ -48,3 +48,36 @@ it("5: an approved income plan is refused when the rate of its day was saved aft
   await again.book(args);
   expect(again.created.map(j => j.postings![0]!.amount)).toEqual([88]);
 });
+
+const interest = (second: number, amount = 10) => twinIncome(`2026-03-10T09:00:0${second}Z`, "Interest", "EUR", amount);
+const next = (env: NonNullable<Books["env"]>): Books => ({ method: "fifo", lots: [], text: "", usd: 0, env });
+it("1: an older export does not book a payment again whose time Lightyear has corrected since", async () => {
+  vi.setSystemTime(new Date("2026-04-20T12:00:00Z"));
+  const income = tool("distributions", start("fifo", 0)), rows = [interest(1), twinOrder(at("2026-03-12"), "Buy", "SAP", 1, 5)];
+  await income.book(shown("mcp", rows, mar, "2026-04-20"));
+  expect(income.created).toHaveLength(1);
+  const older = tool("distributions", next(income));
+  const { dry } = await older.book(shown("csv", [interest(0), rows[1]!], mar, "2026-04-10"));
+  expect(older.created, JSON.stringify(dry.payload)).toHaveLength(0);
+  expect(JSON.stringify(dry.payload.warnings)).toMatch(/1 row\(s\) in it were left out.*IN-20260310T090000-INTEREST-EUR/);
+  // Nothing else waits for the row of the older file.
+  const trades = tool("trades", next(older));
+  await trades.book({ ...shown("mcp", rows, mar, "2026-04-20"), reporting_method: "efs_fair_value" });
+  expect(trades.created).toHaveLength(1);
+});
+it("1: an older export whose day nobody knows does not book the payment again either", async () => {
+  vi.setSystemTime(new Date("2026-04-20T12:00:00Z"));
+  const income = tool("distributions", start("fifo", 0));
+  await income.book(shown("mcp", [interest(1)], mar, "2026-04-20"));
+  const older = tool("distributions", next(income));
+  await older.book(shown("csv", [interest(0)], "2026-04-10"));
+  expect(older.created).toHaveLength(0);
+});
+it("1: an older export still adds a payment that no newer reading shows at another time", async () => {
+  vi.setSystemTime(new Date("2026-04-20T12:00:00Z"));
+  const income = tool("distributions", start("fifo", 0));
+  await income.book(shown("mcp", [interest(1)], mar, "2026-04-20"));
+  const older = tool("distributions", next(income));
+  await older.book(shown("csv", [interest(1), interest(0)], mar, "2026-04-10"));
+  expect(older.created).toHaveLength(1);
+});
