@@ -87,6 +87,9 @@ export const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows
   ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
 export const showsTheSame = (one: readonly StatementRow[], other: readonly StatementRow[]) => factsShown(one) === factsShown(other);
 
+const INCOME = new Set<StatementRow["type"]>(["Interest", "Dividend", "Distribution", "Reward"]);
+export const isSameDayIncome = (one: StatementRow, other: StatementRow) => INCOME.has(one.type) && one.type === other.type && parseLightyearDate(one.date) === parseLightyearDate(other.date);
+
 /** A correction can change the key itself. Neither source supplies a permanent identity. */
 export function isReplacement(before: ListedMovement, after: ListedMovement): boolean {
   if ((after.sinceReading ?? 0) < (before.sinceReading ?? 0)) return false;
@@ -94,7 +97,7 @@ export function isReplacement(before: ListedMovement, after: ListedMovement): bo
   if (a.type !== b.type || a.type !== "Conversion" && (a.ticker !== b.ticker || a.ccy !== b.ccy)) return false;
   const first = lightyearTimestampSeconds(a.date), second = lightyearTimestampSeconds(b.date);
   // Income can change in amount as well as time. With another amount the day has to be the same: interest is paid daily.
-  const payment = parseLightyearDate(a.date) === parseLightyearDate(b.date) && (a.type === "Interest" || a.type === "Dividend" || a.type === "Distribution" || a.type === "Reward");
+  const payment = isSameDayIncome(a, b);
   return first !== null && second !== null && (first === second ||
     (Math.abs(first - second) <= LIGHTYEAR_REPLACEMENT_DAYS * 86_400 && (payment || factsShown(old) === factsShown(next))));
 }

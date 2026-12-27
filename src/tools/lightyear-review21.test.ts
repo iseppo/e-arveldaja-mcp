@@ -76,21 +76,31 @@ it.each([true, false])("a correction to time and amount is not a second payment 
 
 const daily = (date: string, second: number, amount: number) => twinIncome(`${date}T09:00:0${second}Z`, "Interest", "EUR", amount);
 it.each([
-  ["with a corrected time", [daily("2026-03-10", 3, 10)]],
-  ["without its replacement", []],
-])("a vanished interest payment %s does not hold the ordinary interest of the next day", async (_name, twin) => {
+  ["with a corrected time", [daily("2026-03-10", 3, 10)], 12],
+  ["with a corrected time, and the same amount the next day,", [daily("2026-03-10", 3, 10)], 10],
+  ["without its replacement", [], 12],
+])("a vanished interest payment %s does not hold the ordinary interest of the next day", async (_name, twin, amount) => {
   const first = tool("distributions", start("fifo", 0));
   await first.book(shown("csv", [daily("2026-03-10", 2, 10)], mar, "2026-04-10"));
   const later = tool("distributions", next(first));
-  await later.book(shown("mcp", [...twin, daily("2026-03-11", 1, 12)], mar, TODAY));
-  expect(later.created.map(j => j.postings![0]!.amount)).toEqual([12]);
+  await later.book(shown("mcp", [...twin, daily("2026-03-11", 1, amount)], mar, TODAY));
+  expect(later.created.map(j => j.postings![0]!.amount)).toEqual([amount]);
 });
-it("another payment of the same day does not wait when one with the same amount replaces the vanished one", async () => {
+it("a corrected amount is held although the next day has a payment of the old amount", async () => {
   const first = tool("distributions", start("fifo", 0));
   await first.book(shown("csv", [daily("2026-03-10", 2, 10)], mar, "2026-04-10"));
   const later = tool("distributions", next(first));
-  await later.book(shown("mcp", [daily("2026-03-10", 3, 10), daily("2026-03-10", 7, 12)], mar, TODAY));
-  expect(later.created.map(j => j.postings![0]!.amount)).toEqual([12]);
+  await later.book(shown("mcp", [daily("2026-03-10", 3, 12), daily("2026-03-11", 1, 10)], mar, TODAY));
+  expect(later.created.map(j => [j.effective_date, j.postings![0]!.amount])).toEqual([["2026-03-11", 10]]);
+});
+it("a corrected purchase is not booked beside the original when the next day has an order like the original", async () => {
+  const buy = (date: string, quantity: number) => twinOrder(at(date), "Buy", "SAP", quantity, 5);
+  const first = tool("trades", start("fifo", 0));
+  await first.book({ ...shown("csv", [buy("2026-03-10", 1)], mar, "2026-04-10"), reporting_method: "efs_fair_value" });
+  expect(first.created).toHaveLength(1);
+  const later = tool("trades", next(first));
+  await later.book({ ...shown("mcp", [buy("2026-03-10", 2), buy("2026-03-11", 1)], mar, TODAY), reporting_method: "efs_fair_value" });
+  expect(later.created).toHaveLength(0);
 });
 it("an old export with unsettled last days does not reopen days that a newer reading completed", async () => {
   const first = tool("distributions", start("fifo", 0));
