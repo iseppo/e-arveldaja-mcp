@@ -993,7 +993,8 @@ export const THRESHOLD_CATEGORIES: Record<ThresholdCategory, string> = {
 
 /** Every detected threshold that is not a registered constant boundary, by constant name. */
 export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
-  // size (56)
+  // size (58)
+  MAX_INCOME_ROWS: "size",
   MAX_DOCUMENT_ENTRY_BYTES: "size", BODY_SNIFF_MAX_CHARS: "size", RATE_LIMIT_LOG_MAX_BYTES: "size",
   ARIREGISTER_MAX_BYTES: "size", FAILURE_DETAIL_TEXT_MAX: "size", BINARY_RESPONSE_MAX_BYTES: "size", CACHE_MAX_ENTRIES: "size", CSV_MAX_SIZE_DEFAULT: "size",
   ECB_CACHE_MAX_ENTRIES: "size", ECB_MAX_BODY_BYTES: "size", EMTA_MAX_BODY_BYTES: "size", JOURNAL_TITLE_MAX_LENGTH: "size",
@@ -1008,11 +1009,12 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   PACKET_MAX_TEXT_BYTES: "size", PNG_CROP_MAX_INPUT_PIXELS: "size", PNG_CROP_MAX_OUTPUT_BYTES: "size", PROOF_MAX_BYTES: "size",
   READING_MAX_BYTES: "size", SALE_ITEM_TITLE_MAX_LENGTH: "size", STREAM_KEYWORD_MAX_COUNT: "size",
   TRANSACTION_DESCRIPTION_MAX_LENGTH: "size", WISE_BANK_ACCOUNT_NAME_MAX_LENGTH: "size",
-  // budget (12)
+  // budget (11)
   CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LIST_BASE_MIN_PAGES: "budget", MAX_ATTACHMENT_READS: "budget",
   MAX_MONTH_CANDIDATES: "budget", MAX_LOTS: "budget", QUESTIONS_SHOWN: "budget", MONTH_PAGE: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   MAX_PAYMENT_LINK_READS: "budget", PAYROLL_LINK_READ_LIMIT: "budget",
-  // display (13)
+  // display (15)
+  PAGE: "display", INCOME_PAGE: "display", MAX_JOURNAL_HINTS: "display",
   MAX_CANDIDATE_INVOICES: "display",
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
