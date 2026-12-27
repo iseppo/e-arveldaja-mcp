@@ -1,3 +1,4 @@
+import { isRateDayFor } from "../fx/target-days.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { AccountFact, SaleCostFact } from "./account-facts.js";
 import { CostBasisError, lotsDigest, MAX_LOTS, requireKnownMovements, type CostBasisSummary, type CostMethod, type OrderCostBasis, type ReportingMethod } from "./cost-basis.js";
@@ -88,6 +89,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     }
     const value = ecbValue(trade, run.rates);
     if ("code" in value) return value;
+    if (!isRateDayFor(value.ecb.rate_date, trade.date)) return fxReason("ecb_rate_day_missing");
     values.set(trade.reference, value);
     if (trade.pool.kind === "buy_relief" || opening) return undefined;
     const gain = gains.get(trade.reference);

@@ -73,6 +73,8 @@ export interface Books {
   journals?: readonly Journal[]; earlier?: EarlierPoolRecord[];
   /** The list of journals has no postings, as in e-arveldaja. */
   bareList?: true;
+  /** Another answer of the ECB. */
+  fetch?: ReturnType<typeof rateFetch>;
   settled?: Settled;
   /** How often the owner confirmed a starting balance. */
   confirmed?: number;
@@ -96,7 +98,7 @@ const RATES: Record<string, string> = { "2026-03-11": "1.20", "2026-04-11": "1.2
 export const rateOf = (day: string) => Number(RATES[day] ?? "1.25");
 export function tool(name: Name, { env, ...books }: Books): Env {
   return setupPoolTool<Payload>(DEFAULTS[name][0], { ...account, ...DEFAULTS[name][1] }, {
-    fetch: rateFetch("1.25", RATES), ...(books.bareList ? { bareList: true } : {}),
+    fetch: books.fetch ?? rateFetch("1.25", RATES), ...(books.bareList ? { bareList: true } : {}),
     ...(env ? { store: env.store, journals: [...env.ledger.values()].filter(journal => journal.id !== BANK_JOURNAL.id).map(journal => ({ ...journal, registered: true })) }
       : { journals: [...books.journals ?? []], ...(books.earlier ? { earlier: books.earlier } : {}), pool: books.opening ? [books.opening] : books.usd === null || books.earlier ? [] : [poolOpening(books.usd, books.usd * 0.9, "1.111111", "2026-02-28")] }) });
 }

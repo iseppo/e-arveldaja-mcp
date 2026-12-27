@@ -130,3 +130,40 @@ it.each(SOURCES)("Z4: after a mid-month start the instructions book the rest of 
   const { exec } = await env.book(march);
   expect(env.created.map(j => j.postings), JSON.stringify(exec.payload)).toEqual([[posting(1550, 100), posting(1120, -100)]]);
 });
+/** ECB answers without the rates of some days. */
+const without = (...gone: string[]) => {
+  const all = rateFetch("1.25", { "2026-03-10": "1.10", "2026-04-02": "1.10" });
+  return vi.fn(async (...args: Parameters<typeof all>) => {
+    const text = await (await all(...args)).text();
+    return ecbResponse(text.split("\n").filter(line => !gone.some(date => line.includes(`,${date},`))).join("\n"));
+  }) as unknown as ReturnType<typeof rateFetch>;
+};
+const usdBuy = (date: string) => [twinOrder(at(date), "Buy", "AMD", 1, 110)];
+const bookUsd = (date: string, fetch: ReturnType<typeof rateFetch>, env?: Books["env"], rows = usdBuy(date)) => {
+  // A confirmed start stays when the books go on.
+  const books: Books = env ? { method: "fifo", lots: [], text: "", usd: 50_000, env, fetch } : { ...start("fifo", 50_000), fetch }, trades = tool("trades", books);
+  return trades.book({ ...input({ source: "mcp", from: "2026-03-01", readFrom: begin, through: "2026-04-30" }, [], rows), reporting_method: "efs_fair_value" }).then(result => ({ ...result, env: trades }));
+};
+it("H: a trade waits when the ECB answer lacks the rate of its working day, and is booked once the rate is there", async () => {
+  const { dry, env } = await bookUsd(day, without(day));
+  expect(env.created).toHaveLength(0);
+  expect(JSON.stringify(dry.payload)).toContain("no rate for this working day");
+  // Other entries of the same day save the rates they used. A saved rate of an earlier day must not keep the trade waiting.
+  const later = await bookUsd(day, without(), env);
+  expect(later.env.created.map(j => j.postings!.find(p => p.accounts_id === 1550)?.amount)).toEqual([88]);
+});
+it("H: an earlier day's rate that income saved does not value or hold the trade for good", async () => {
+  const rows = [twinIncome(when(0), "Dividend", "USD", 30), ...usdBuy(day)], books: Books = { ...start("fifo", 50_000), fetch: without(day) };
+  const args = input({ source: "mcp", from: "2026-03-01", readFrom: begin, through: "2026-04-30" }, [], rows);
+  const income = tool("distributions", books);
+  await income.book(args);
+  expect(income.created).toHaveLength(1);
+  const held = await bookUsd(day, without(day), income, rows);
+  expect(held.env.created).toHaveLength(0);
+  const later = await bookUsd(day, without(), held.env, rows);
+  expect(later.env.created.map(j => j.postings!.find(p => p.accounts_id === 1550)?.amount)).toEqual([88]);
+});
+it.each([["a Saturday", "2026-03-14", ["2026-03-14", "2026-03-15"]], ["Good Friday", "2026-04-03", ["2026-04-03", "2026-04-04", "2026-04-05", "2026-04-06"]], ["Easter Monday", "2026-04-06", ["2026-04-03", "2026-04-04", "2026-04-05", "2026-04-06"]]])("H: %s takes the last published rate", async (_name, date, gone) => {
+  const { dry, env } = await bookUsd(date, without(...gone));
+  expect(env.created.map(j => j.postings!.find(p => p.accounts_id === 1550)?.amount), JSON.stringify(dry.payload)).toEqual([date < "2026-04" ? 88 : 100]);
+});

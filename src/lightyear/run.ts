@@ -2,6 +2,7 @@ import type { ApiContext } from "../tools/crud-tools.js";
 import type { Account, Journal } from "../types/api.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
 import { ecbSeries, fxOutcomeKey, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { isRateDayFor } from "../fx/target-days.js";
 import { isStrictDate } from "../strict-date.js";
 import { changed, accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
 import { canonicalPoolPostings } from "./journal-evidence.js";
@@ -367,11 +368,14 @@ function rowsOfList(list: MovementList, reading: Reading | undefined, covered: s
   }).map((row, row_index) => ({ ...row, row_index, ...("row_index" in row ? { file_row: row.file_row ?? (row as AccountStatementRow).row_index } : {}) }));
 }
 
-/** The rate of each day, once: a saved one stays, whatever the ECB corrects later. */
+/** The rate of each day, once: a saved one stays, whatever the ECB corrects later. Only a rate of an earlier day gives way to the day's own. */
 async function ratesOf(scope: AccountScope, days: readonly string[], frozen: FrozenFxOutcomes | undefined, ecb: EcbRateDeps | undefined): Promise<FrozenFxOutcomes> {
   if (frozen && Object.keys(frozen).length) return { ...frozen };
   const saved = new Map(factsOf("rate", scope).map(fact => [fact.day, fact])), needed = new Set(days);
   const known: FrozenFxOutcomes = Object.fromEntries([...saved.values()].filter(fact => needed.has(fact.day)).map(({ day, rate, rate_date }) => [fxOutcomeKey("USD", day),
     { ok: true, rate: { source: "ecb", series: ecbSeries("USD"), currency: "USD", rate, orientation: "foreign_per_eur", rate_date, requested_date: day, fetched_at: "", url: "" } }]));
-  return frozen ? known : { ...known, ...await resolveFrozenFxRange("USD", [...needed].filter(day => !saved.has(day)), ecb) };
+  if (frozen) return known;
+  const isOwn = (outcome: FrozenFxOutcomes[string] | undefined, day: string) => !!outcome?.ok && isRateDayFor(outcome.rate.rate_date, day);
+  const read = await resolveFrozenFxRange("USD", [...needed].filter(day => !isOwn(known[fxOutcomeKey("USD", day)], day)), ecb);
+  return { ...read, ...known, ...Object.fromEntries(Object.entries(read).filter(([key, outcome]) => isOwn(outcome, key.slice(4)))) };
 }
