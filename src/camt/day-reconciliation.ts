@@ -289,8 +289,14 @@ export function findCrossSourceMatches(input: {
   const ids = (rows: ReadonlyArray<{ id: number }>) => rows.map((row) => row.id).sort((left, right) => left - right);
   // Stored split legs (`l=`, §3.9): a movement of the other source on their
   // day may be their aggregate, which never matches a leg.
-  const legRows = input.ledger.filter((row): row is Transaction & { id: number } =>
-    isLiveRow(row, input.dimension) && !input.consumed.has(row.id!) && extractCamtDescriptionMetadata(row.description).leg !== undefined);
+  const legsByDate = new Map<string, Array<Transaction & { id: number }>>();
+  for (const row of input.ledger) {
+    if (!isLiveRow(row, input.dimension) || input.consumed.has(row.id) ||
+        extractCamtDescriptionMetadata(row.description).leg === undefined) continue;
+    const legs = legsByDate.get(row.date) ?? [];
+    legs.push(row);
+    legsByDate.set(row.date, legs);
+  }
   for (const entry of input.entries) {
     if (entry.duplicate || entry.hold !== undefined) continue;
     const key = entryKey(entry);
@@ -302,7 +308,7 @@ export function findCrossSourceMatches(input: {
       continue;
     }
     const entrySourceOfLegs = entry.source === "lhv" ? "lhv" : "camt";
-    const sameDayLegs = legRows.filter((row) => row.date === entry.date && rowSource(row) !== entrySourceOfLegs &&
+    const sameDayLegs = (legsByDate.get(entry.date) ?? []).filter((row) => rowSource(row) !== entrySourceOfLegs &&
       extractCamtDescriptionMetadata(row.description).source_direction === entry.direction);
     if (sameDayLegs.length > 0) {
       ambiguous.set(entry, { ids: ids(sameDayLegs), kind: "split_legs" });
@@ -402,13 +408,21 @@ export function findCrossSourceMatches(input: {
     for (const id of ambiguity.ids) namedByReview.add(id);
   }
   const sameKeyRows = new Map<string, Transaction[]>();
+  // Only identified, unaccounted rows can claim an entry across dates.
+  // Same-day evidence below also includes rows without an ID.
+  const byCents = new Map<string, Array<Transaction & { id: number }>>();
+  for (const entry of input.entries) {
+    if (!entry.duplicate && entry.hold === undefined && !matches.has(entry)) byCents.set(centsKey(entry.amount), []);
+  }
   for (const row of input.ledger) {
     if (row.accounts_dimensions_id !== input.dimension || row.is_deleted || !Number.isFinite(row.amount)) continue;
     if (row.id !== undefined && accounted.has(row.id)) continue;
+    const cents = centsKey(row.amount);
+    if (isLiveRow(row, input.dimension)) byCents.get(cents)?.push(row);
     // Only a signed marker proves a direction (a stored "C" may be wrong on old rows).
     const signed = signedBankTransactionDirection(row);
     for (const direction of signed === undefined ? ["CRDT", "DBIT"] : [signed === "incoming" ? "CRDT" : "DBIT"]) {
-      const key = [row.date, centsKey(row.amount), direction, row.cl_currencies_id ?? "EUR"].join("\0");
+      const key = [row.date, cents, direction, row.cl_currencies_id ?? "EUR"].join("\0");
       const rows = sameKeyRows.get(key) ?? [];
       rows.push(row);
       sameKeyRows.set(key, rows);
@@ -463,23 +477,26 @@ export function findCrossSourceMatches(input: {
   // be this entry's movement dated a day earlier by the other source, and a
   // missing payment of that day would hide the replay from the balance.
   const claimants = new Map<number, ParsedCamtEntry[]>();
+  const claimingEntries = new Set<ParsedCamtEntry>();
   const unheld = new Set(input.entries.filter(entry => !ambiguous.has(entry)));
   for (const entry of input.entries) {
     if (entry.duplicate || entry.hold !== undefined || matches.has(entry)) continue;
-    for (const row of input.ledger) {
-      if (!isLiveRow(row, input.dimension) || accounted.has(row.id)) continue;
-      if (centsKey(row.amount) !== centsKey(entry.amount) || (row.cl_currencies_id ?? "EUR") !== entry.currency) continue;
+    for (const row of byCents.get(centsKey(entry.amount)) ?? []) {
+      if ((row.cl_currencies_id ?? "EUR") !== entry.currency) continue;
       if (!withinSettlementWindow(row.date, entry.date)) continue;
       if (entry.source !== "lhv" && rowSource(row) !== "lhv") continue;
       const signed = signedBankTransactionDirection(row);
       if (signed !== undefined && (signed === "incoming" ? "CRDT" : "DBIT") !== entry.direction) continue;
-      claimants.set(row.id, [...claimants.get(row.id) ?? [], entry]);
+      const claiming = claimants.get(row.id) ?? [];
+      claiming.push(entry);
+      claimingEntries.add(entry);
+      claimants.set(row.id, claiming);
     }
   }
-  const rowDates = new Map(input.ledger.map(row => [row.id, row.date]));
+  const rowDates = input.openingDate ? new Map(input.ledger.map(row => [row.id, row.date])) : undefined;
   for (const [id, entries] of claimants) {
     const [lone] = entries;
-    const rowDate = rowDates.get(id);
+    const rowDate = rowDates?.get(id);
     if (input.openingDate && entries.length === 1 && lone !== undefined && !ambiguous.has(lone) && rowDate !== undefined &&
       rowDate < input.openingDate && rowDate !== lone.date) {
       ambiguous.set(lone, { ids: [id], kind: "possible_duplicate" });
@@ -593,9 +610,8 @@ export function findCrossSourceMatches(input: {
   // row. Any source, status or date in the window counts.
   for (const entry of input.entries) {
     if (entry.provisional_opt_in !== true || entry.duplicate || entry.hold !== undefined || matches.has(entry)) continue;
-    const near = input.ledger.filter((row): row is Transaction & { id: number } => {
-      if (!isLiveRow(row, input.dimension) || accounted.has(row.id)) return false;
-      if (centsKey(row.amount) !== centsKey(entry.amount) || (row.cl_currencies_id ?? "EUR") !== entry.currency) return false;
+    const near = (byCents.get(centsKey(entry.amount)) ?? []).filter(row => {
+      if ((row.cl_currencies_id ?? "EUR") !== entry.currency) return false;
       if (!withinSettlementWindow(row.date, entry.date)) return false;
       const signed = signedBankTransactionDirection(row);
       return signed === undefined || (signed === "incoming" ? "CRDT" : "DBIT") === entry.direction;
@@ -613,7 +629,6 @@ export function findCrossSourceMatches(input: {
     const named = [...ambiguous].some(([other, ambiguity]) => other !== entry && ambiguity.ids.includes(row.id!));
     if (!named) ambiguous.set(entry, { ...ambiguous.get(entry)!, identity_agreed: true });
   }
-  const claimingEntries = new Set([...claimants.values()].flat());
   const residual = new Set(input.entries.filter(entry => !entry.duplicate && entry.hold === undefined && !matches.has(entry) &&
     !ambiguous.has(entry) && (claimingEntries.has(entry) || overlapEntries.has(entry))));
   return { matches, ambiguous, residual };

@@ -7,7 +7,7 @@ import type { Journal, Account } from "../types/api.js";
 import { clearRuntimeCaches } from "../cache-control.js";
 import { makeAccount } from "../__fixtures__/accounting.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
-import type { AccountBalancePayload, AccountDimensionBalancesPayload, BalanceGroupRow } from "./account-balance.js";
+import type { AccountBalancePayload, AccountDimensionBalancesPayload, BalanceGroupRow, ClientDebtAccounts } from "./account-balance.js";
 
 // API-only fixture: the values below become normalized rows returned by the mock server.
 let apiOpeningFixture: Journal | null = null;
@@ -142,6 +142,31 @@ describe("verified balances and account selection", () => {
     registerAccountBalanceTools({} as never, api as never);
     return api;
   }
+  it("validates the requested client first in account request order", async () => {
+    registered([
+      journal({ id: 1, clients_id: 7, cl_currencies_id: "USD", postings: [posting(1200, "D", 10)] }),
+      journal({ id: 2, clients_id: 8, cl_currencies_id: "USD", postings: [posting(1300, "D", 20)] }),
+      journal({ id: 3, clients_id: 7, cl_currencies_id: "USD", postings: [posting(1300, "D", 30)] }),
+    ]);
+    await expect(capturedHandlers.compute_client_debt!({ clients_id: 7, account_ids: "1300,1200" }))
+      .rejects.toThrow("Journal 3, account 1300");
+  });
+
+  it("reads each account once and rounds the raw net separately from debit and credit", async () => {
+    const api = registered([
+      journal({ clients_id: 7, postings: [posting(1200, "D", 1.005), posting(1200, "C", 0.004)] }),
+      journal({ clients_id: 8, postings: [posting(1200, "C", 2)] }),
+      journal({ registered: false, postings: [posting(1200, "D", 99)] }),
+    ]);
+    const result = await capturedHandlers.compute_client_debt!({ clients_id: 7, account_ids: "1200,1300" });
+    expect(api.readonly.getAccount.mock.calls).toEqual([[1200], [1300]]);
+    expect(parseToolPayload<ClientDebtAccounts>(result.content[0]!.text).accounts).toMatchObject([
+      { account_id: 1200, debit_total: 1.01, credit_total: 0, balance: 1, entry_count: 2,
+        account_balance_all_clients: -1, other_client_entry_count: 1 },
+      { account_id: 1300, balance: 0, entry_count: 0 },
+    ]);
+  });
+
   it.each(["compute_account_balance", "compute_account_dimension_balances", "compute_client_debt"])(
     "%s refuses to add a foreign posting to the EUR ledger", async tool => {
       registered([journal({ clients_id: 7, cl_currencies_id: "USD", postings: [posting(1200, "D", 100)] })]);

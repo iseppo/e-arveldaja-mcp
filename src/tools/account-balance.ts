@@ -3,7 +3,7 @@ import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { type ApiContext, coerceId } from "./crud-tools.js";
-import type { Journal } from "../types/api.js";
+import type { Journal, Posting } from "../types/api.js";
 import { roundMoney } from "../money.js";
 import { readOnly } from "../annotations.js";
 import { DEFAULT_DEBT_CHECK_ACCOUNTS } from "../accounting-defaults.js";
@@ -103,9 +103,7 @@ export async function computeAccountBalance(
   // 1.01 instead of the correct 1.00) — this balance is compared directly
   // against other rounded figures, e.g. the §157 retained-earnings check
   // against the gross dividend.
-  const balance = roundMoney(
-    balanceType === "D" ? debitTotal - creditTotal : creditTotal - debitTotal,
-  );
+  const balance = roundMoney(signedNet(balanceType, debitTotal, creditTotal));
 
   // Round debitTotal/creditTotal now, for display only — `balance` above was
   // already derived from the raw (pre-rounding) sums.
@@ -315,6 +313,61 @@ function addToWindow(window: RawWindow, row: { date: string; type: "D" | "C"; am
 }
 
 const signedNet = (balanceType: string, debit: number, credit: number) => balanceType === "D" ? debit - credit : credit - debit;
+
+export interface ClientDebtAccounts {
+  accounts: Array<ReturnType<typeof debtTotals> & {
+    account_id: number;
+    account_name: string;
+    balance_type?: string;
+  }>;
+}
+
+interface DebtPosting {
+  journal: Journal;
+  posting: Posting;
+}
+
+// Keep ledger order for raw addition. Debt needs counts and sums only, so
+// avoid constructing and date-sorting the account balance detail lists.
+function debtPostingsByAccount(journals: Journal[], ids: readonly number[]) {
+  const groups = new Map(ids.map(id => [id, [] as DebtPosting[]]));
+  for (const journal of journals) {
+    if (journal.is_deleted || !journal.registered) continue;
+    for (const posting of journal.postings ?? []) {
+      if (posting.is_deleted || (posting.type !== "D" && posting.type !== "C")) continue;
+      groups.get(posting.accounts_id)?.push({ journal, posting });
+    }
+  }
+  return groups;
+}
+
+function debtTotals(rows: DebtPosting[], clientId: number, balanceType: string, opening: OpeningBalanceJournal | null) {
+  let debit = 0, credit = 0, count = 0;
+  // Validate this client's amounts first, as in compute_account_balance.
+  // An unrelated bad posting must not mask a valuation error for the client.
+  for (const { journal, posting } of rows) {
+    if (journal.clients_id !== clientId) continue;
+    const amount = verifiedPostingEurAmount(posting, journal);
+    if (posting.type === "D") debit += amount;
+    else credit += amount;
+    count++;
+  }
+  let allDebit = 0, allCredit = 0, openingCount = 0;
+  for (const { journal, posting } of rows) {
+    const amount = verifiedPostingEurAmount(posting, journal);
+    if (posting.type === "D") allDebit += amount;
+    else allCredit += amount;
+    if (opening && opening.journal.clients_id == null && journal.id === opening.journal.id) openingCount++;
+  }
+  return {
+    balance: roundMoney(signedNet(balanceType, debit, credit)),
+    debit_total: roundMoney(debit),
+    credit_total: roundMoney(credit),
+    entry_count: count,
+    account_balance_all_clients: roundMoney(signedNet(balanceType, allDebit, allCredit)),
+    other_client_entry_count: rows.length - openingCount - count,
+  };
+}
 
 /** Each figure is rounded once from its own raw accumulator — closing = round(raw opening + raw period). */
 function windowFigures(window: RawWindow, balanceType: string): WindowedBalanceFigures {
@@ -623,36 +676,17 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
       // Load journals once, share across all account balance computations
       const { journals: allJournals, opening } = await loadJournalsWithOpeningBalance(api, { reportOnly: true });
 
-      const results = [];
+      const results: ClientDebtAccounts["accounts"] = [];
       const partialAccounts: number[] = [];
-      for (const accountId of ids) {
-        const r = await computeAccountBalance(
-          api, accountId, clients_id, undefined, undefined, allJournals
-        );
-        // Same API journal set as compute_account_balance, so
-        // account_balance_all_clients matches that tool's figure.
-        const whole = await computeAccountBalance(
-          api, accountId, undefined, undefined, undefined, allJournals
-        );
-        // Header-client entries only: the client-less opening balance is
-        // reported by opening_balance_status, not counted as another client.
-        const openingEntries = opening && opening.journal.clients_id == null
-          ? whole.entries.filter(entry => entry.journal_id === opening.journal.id).length
-          : 0;
-        const otherClientEntries = whole.entries.length - openingEntries - r.entries.length;
-        if (otherClientEntries > 0 && r.entries.length > 0) partialAccounts.push(accountId);
+      for (const [accountId, rows] of debtPostingsByAccount(allJournals, ids)) {
+        const account = await api.readonly.getAccount(accountId);
+        const totals = debtTotals(rows, clients_id, account?.balance_type ?? "D", opening);
+        if (totals.other_client_entry_count > 0 && totals.entry_count > 0) partialAccounts.push(accountId);
         results.push({
           account_id: accountId,
-          account_name: r.account?.name_est ?? "Unknown",
-          balance_type: r.account?.balance_type,
-          balance: roundMoney(r.balance),
-          debit_total: roundMoney(r.debitTotal),
-          credit_total: roundMoney(r.creditTotal),
-          entry_count: r.entries.length,
-          // Whole-account context: entries under other (or no) header clients
-          // may be the offsetting side of this client's entries.
-          account_balance_all_clients: roundMoney(whole.balance),
-          other_client_entry_count: otherClientEntries,
+          account_name: account?.name_est ?? "Unknown",
+          balance_type: account?.balance_type,
+          ...totals,
         });
       }
 

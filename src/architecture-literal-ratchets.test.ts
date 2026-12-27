@@ -61,7 +61,7 @@ describe("literal ratchets (R1–R8)", () => {
     expect(Object.keys(R1_CATEGORIES)).not.toContain("reader");
     const filed = (category: string) => Object.values(baseline.R1).flatMap(byCategory => byCategory[category] ?? []).length;
     expect(Object.fromEntries(Object.keys(R1_CATEGORIES).map(category => [category, filed(category)])))
-      .toEqual({ writer: 4, "equality-key": 20, message: 4, "source-row-label": 3 });
+      .toEqual({ writer: 4, "equality-key": 16, message: 4, "source-row-label": 3 });
   });
 
   it("R1 refuses a baseline line filed under a reader or unknown category", () => {

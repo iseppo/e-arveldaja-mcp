@@ -55,10 +55,6 @@
           "const match = matchWiseLegTag(tag.toUpperCase(), `WISE:${kind === \"fee\" ? \"FEE:\" : \"\"}${row.id.toUpperCase()}`);",
           "const prefix = kind === \"main\" ? `WISE:${id}` : `WISE:FEE:${id}`;",
           "const prefix = kind === \"main\" ? `WISE:${id}` : `WISE:FEE:${id}`;",
-          "const storedMain = storedTagged(`WISE:${id}`);",
-          "const storedFee = storedTagged(`WISE:FEE:${id}`);",
-          "...storedTagged(`WISE:${legId}`).flatMap(registrationJournalIds),",
-          "...storedTagged(`WISE:FEE:${legId}`).flatMap(registrationJournalIds),",
           "const feeKeys = [...new Set([legId, row.id])].flatMap(id => [`WISE:FEE:${id}`, `FEE:${id}`])",
           "...existingTx.filter(tx => wiseTag(tx.description) === `WISE:${legId}`).flatMap(registrationJournalIds),"
         ],

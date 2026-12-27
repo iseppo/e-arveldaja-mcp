@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { findCrossSourceMatches } from "./day-reconciliation.js";
+import { buildCamtDescriptionWithMetadata } from "./duplicate-identity.js";
 import type { ParsedCamtEntry, Transaction } from "./types.js";
 
 // All data is SYNTHETIC.
@@ -15,6 +16,22 @@ const outcomes = (entries: ParsedCamtEntry[], ledger: Transaction[]) => {
   const result = findCrossSourceMatches({ entries, ledger, dimension: DIMENSION, consumed: new Set(), closingDate: "2026-12-31" });
   return entries.map(entry => result.matches.has(entry) ? "match" : (result.ambiguous.get(entry)?.kind ?? "create"));
 };
+
+it("keeps provisional evidence from either source but excludes consumed, deleted and foreign rows", () => {
+  const entry = lhvEntry({ date: "2026-11-02", amount: 0.1 + 0.2, direction: "DBIT", provisional_opt_in: true });
+  const row = camtRow({ id: 8, date: "2026-11-01", amount: 0.3, direction: "DBIT", text: "Payment" });
+  row.description = buildCamtDescriptionWithMetadata("Payment", {
+    date: row.date, amount: row.amount, direction: "DBIT", currency: "EUR", bank_reference: "P8",
+  });
+  const ledger = [
+    { ...row, id: 1 }, { ...row, id: 2, is_deleted: true }, { ...row, id: 3, cl_currencies_id: "USD" },
+    { ...row, id: 4, accounts_dimensions_id: 777 }, { ...row, id: 5, amount: 0.31 },
+    { ...row, id: undefined }, row, { ...row, id: 7, description: "Manual" },
+  ];
+  const camt = { ...entry, source: undefined };
+  const result = findCrossSourceMatches({ entries: [camt], ledger, dimension: DIMENSION, consumed: new Set([1]) });
+  expect(result.ambiguous.get(camt)).toEqual({ kind: "possible_duplicate", ids: [7, 8] });
+});
 
 describe("findCrossSourceMatches: rows another review names (review R2-L1)", () => {
   it("A unit: an after-close candidate list on another day does not un-hold a same-key booked row", () => {

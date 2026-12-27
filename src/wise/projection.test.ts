@@ -338,6 +338,33 @@ describe("Wise card payment split across two balances (same ID)", () => {
     `CARD_TRANSACTION-9101,COMPLETED,${direction},"${date} 10:00:00","${date} 10:00:01",${fee},EUR,,,"Test OÜ",${amount},EUR,"Hoster",${amount},EUR,1,,,"Test Person","Software",`;
 
   const numbered = ["50.00", "25.00"].map(amount => datedEurLeg("2026-07-05", amount, "1.20"));
+
+  it("reports the first conflict across fee aliases and mixed-case direct tags", () => {
+    const fee = stored(82, "wise: Fee:card_transaction-009101:EUR-2", 1.2);
+    const main = stored(12, "wise:CARD_TRANSACTION-9101", 50);
+    for (const ledger of [[fee, main], [main, fee]]) {
+      const out = project(rowsOf([numbered[0]!]), ledger);
+      expect(out.commands).toEqual([]);
+      expect(out.ownershipReviews).toMatchObject([{
+        code: "wise_legacy_leg_ambiguous", ledger_transaction_ids: [ledger[0]!.id],
+      }]);
+    }
+  });
+
+  it("matches interleaved plain and suffixed legs independently of their ledger order", () => {
+    const csv = [leg("12.00", "GBP"), leg("33.23", "EUR")];
+    const ledger = [
+      stored(4, "WISE:FEE:CARD_TRANSACTION-9001:EUR", 0.1),
+      stored(1, "WISE:CARD_TRANSACTION-9001", 12),
+      stored(3, "WISE:FEE:CARD_TRANSACTION-9001", 0.1),
+      stored(2, "WISE:CARD_TRANSACTION-9001:EUR", 33.23),
+    ];
+    for (const prior of [ledger, [...ledger].reverse()]) {
+      const out = project(rowsOf(csv), prior);
+      expect(out.commands).toEqual([]);
+      expect(out.skipped.filter(row => row.kind === "already_imported")).toHaveLength(4);
+    }
+  });
   it("holds the missing fee when only the second of two stored mains is exported", () => {
     const ledger = ledgerOf(project(rowsOf(numbered), []).commands);
     const mains = [ledger[0]!, ledger[2]!];
