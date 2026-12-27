@@ -5,6 +5,7 @@ import type { AccountScope } from "./account-facts.js";
 import type { Coverage } from "./coverage.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { normalizedCurrency } from "./fx.js";
+import { incomeDeductionChecks, type Evidence, type IncomeDeductionCheck } from "./income-deductions.js";
 import { isPosting } from "./journal-evidence.js";
 import { isMovementKey } from "./movement-key.js";
 import { legacyIncome } from "./numbers.js";
@@ -35,7 +36,7 @@ function journalHints(rows: readonly AccountStatementRow[], { scope, journals, j
 }
 
 /** Display the income page in statement order, preserving even amounts that do not reconcile. */
-export function openingIncomeDetails(rows: readonly AccountStatementRow[], evidence?: IncomeEvidence) {
+export function openingIncomeDetails(rows: readonly AccountStatementRow[], evidence?: IncomeEvidence, checks?: ReadonlyMap<AccountStatementRow, IncomeDeductionCheck>) {
   const hints = evidence && journalHints(rows, evidence);
   return rows.map(row => {
     const date = parseLightyearDate(row.date), currency = normalizedCurrency(row.ccy);
@@ -57,6 +58,40 @@ export function openingIncomeDetails(rows: readonly AccountStatementRow[], evide
       net_amount: row.net_amount,
       tax_amount: row.tax_amount,
       fee: row.fee,
+      ...(checks?.has(row) ? { deduction_check: checks.get(row) } : {}),
     };
   });
+}
+
+/** Count statement payments, not movement keys. Some covered payments are absent from every page. */
+export function openingIncomeReview(selected: readonly AccountStatementRow[], page: readonly AccountStatementRow[],
+  evidence: IncomeEvidence, deductions: Omit<Evidence, "scope" | "journalStates">, unbooked: ReadonlySet<AccountStatementRow>) {
+  const checks = incomeDeductionChecks(selected, { ...evidence, ...deductions });
+  const summary = { checked: 0, matched_eur: 0, consistent_usd: 0, review: 0 };
+  // A single movement may carry several payments with distinct deductions.
+  const byRow = new Map<AccountStatementRow, IncomeDeductionCheck>();
+  const covered = [];
+  let coveredCount = 0;
+  for (const [index, check] of checks.entries()) {
+    if (!check) continue;
+    summary.checked++;
+    summary[check.status]++;
+    const row = selected[index]!;
+    byRow.set(row, check);
+    if (check.status === "review" && !unbooked.has(row)) {
+      coveredCount++;
+      if (covered.length < MAX_JOURNAL_HINTS) {
+        const date = parseLightyearDate(row.date);
+        covered.push({
+          date: isStrictDate(date) ? date : sandboxExternalText(date), reason: check.reason,
+          ...(check.receipt_journal_id && { receipt_journal_id: check.receipt_journal_id }),
+          ...(row.broker_reference && { broker_reference: sandboxExternalText(row.broker_reference) }),
+        });
+      }
+    }
+  }
+  return {
+    income_deduction_summary: { ...summary, ...(coveredCount > 0 && { covered_review_count: coveredCount, covered_review_sample: covered }) },
+    not_booked_income: openingIncomeDetails(page, evidence, byRow),
+  };
 }

@@ -59,7 +59,7 @@ export interface Run {
 }
 export interface RunFailure { code: string; message: string }
 
-const incomeAccounts = (chart: Account[]) => new Set(chart.filter(a => a.account_type_est === "Tulud" && a.id !== 8500).map(a => a.id));
+export const incomeAccounts = (chart: Account[]) => new Set(chart.filter(a => a.account_type_est === "Tulud" && a.id !== 8500).map(a => a.id));
 
 // USD has its own replay. A first opening needs historical rates only for possible legacy receipts.
 export async function incomeRates(rows: AccountStatementRow[], frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps, legacy?: Set<string>) {

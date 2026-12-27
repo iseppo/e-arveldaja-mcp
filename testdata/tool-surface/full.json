@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 266069,
+    "toolsListBytes": 266468,
     "descriptionsBytes": 37102,
-    "inputSchemasBytes": 192228,
+    "inputSchemasBytes": 192627,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 15088
@@ -7108,6 +7108,18 @@
           "fx_account": {
             "description": "FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500).",
             "type": "number"
+          },
+          "income_fee_account": {
+            "description": "Opening income preview only. Account for comparing fees (default 8610). Omit when executing.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "income_tax_account": {
+            "description": "Opening income preview only. Account for comparing withheld tax. No default. Omit when executing.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
           },
           "lightyear_account": {
             "description": "Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it.",

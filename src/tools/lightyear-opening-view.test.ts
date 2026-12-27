@@ -40,16 +40,18 @@ it("filters the complete list before paging and keeps overall totals and approva
   const { payload: unfilteredPage } = await env.run({ ...args, not_booked_page: 1 });
   expect(unfilteredPage.not_booked_view).toMatchObject({ page_size: 100, count: 23, pages: 1 });
   expect(unfilteredPage.not_booked).toHaveLength(23);
-  const filtered = { ...args, not_booked_year: "2026", not_booked_kind: "income" };
+  const filtered = { ...args, not_booked_year: "2026", not_booked_kind: "income", income_tax_account: 8335, income_fee_account: 8610 };
   const { payload: first, result } = await env.run(filtered);
   assertMcpPayloadWithinHardBudget(first, "detail");
   expect(Buffer.byteLength(result.content[0]!.text)).toBeLessThanOrEqual(RESPONSE_BUDGETS.detail.hard);
   expect(first).toMatchObject({
     not_booked_count: 23, not_booked_by_year: all.not_booked_by_year,
+    income_deduction_summary: { checked: 21, matched_eur: 0, consistent_usd: 0, review: 21 },
     not_booked_view: { year: "2026", kind: "income", count: 21, page: 1, page_size: 20, pages: 2 },
   });
   expect(first.not_booked).toHaveLength(20);
   expect(first.not_booked_income).toHaveLength(20);
+  expect(first.income_deduction_summary).not.toHaveProperty("covered_review_count");
   const { payload: last } = await env.run({ ...filtered, not_booked_page: 2 });
   expect(last).toMatchObject({
     not_booked_view: { count: 21, page: 2, pages: 2 },
@@ -61,10 +63,11 @@ it("filters the complete list before paging and keeps overall totals and approva
   expect(last.note).toMatch(/all 23/i);
   expect(last.plan_handle).toBeDefined();
   const execute = { ...args, plan_handle: last.plan_handle, dry_run: false };
+  expect((await env.run({ ...execute, income_tax_account: 8335 })).result.isError).toBe(true);
   expect((await env.run({ ...execute, not_booked_kind: "income" })).result.isError).toBe(true);
   const { payload: stored } = await env.run(execute);
   expect(stored).toMatchObject({ status: "opening_stored", not_booked_count: 23 });
-  for (const field of ["not_booked_view", "not_booked", "not_booked_income"]) expect(stored[field]).toBeUndefined();
+  for (const field of ["not_booked_view", "not_booked", "not_booked_income", "income_deduction_summary"]) expect(stored[field]).toBeUndefined();
   expect(env.created).toEqual([]);
 });
 
@@ -109,22 +112,91 @@ it("counts a conversion once while retaining both currencies in the overall summ
 const interest = (id: number, usd: number) => movement({ id, at: "2026-03-12T10:00:00Z", kind: "income", interest: true, usd });
 const march = { source: "csv", from: "2026-03-01", through: "2026-03-31" } as const;
 
+async function setIncomeType(env: ReturnType<typeof tool>) {
+  const chart: { id: number; account_type_est?: string; is_valid: boolean }[] = await env.api.readonly.getAccounts();
+  chart.find(account => account.id === 8320)!.account_type_est = "Tulud";
+  return chart;
+}
+
 it("shows a same-reference journal for review without treating its net-only entry as a booked dividend", async () => {
   const dividend = twinIncome("2026-03-12T10:00:00Z", "Dividend", "EUR", 12, 2);
   dividend.rows[0]![1] = "DD-0KZJLK1WM4";
   const netOnly = { ...hand(9001, "2026-03-12", posting(1120, 10), posting(8320, -10)), document_number: "LY:DD-0KZJLK1WM4" };
   const env = tool("revaluation", start("fifo", null, [netOnly]));
+  await setIncomeType(env);
   const args = { ...input(march, [], [dividend]), mode: "opening", as_of: march.through, expected_usd_holding: 0 };
-  const { payload } = await env.run({ ...args, not_booked_kind: "income" });
+  const { payload } = await env.run({ ...args, not_booked_kind: "income", income_tax_account: 8335 });
   expect(payload).toMatchObject({
     status: "would_store_opening", not_booked_count: 1,
     not_booked_income: [{ gross_amount: 12, net_amount: 10, tax_amount: 2,
-      same_reference_journal_ids: [9001], same_reference_journal_count: 1 }],
+      same_reference_journal_ids: [9001], same_reference_journal_count: 1,
+      deduction_check: { status: "review", reason: "net_only" } }],
     note: expect.stringMatching(/reference alone does not prove/i),
   });
   expect((await env.run(args)).payload.not_booked_income).toBeUndefined();
   expect(factsOf("start")).toEqual([]);
   expect(env.created).toEqual([]);
+});
+
+it("checks a referenced tax gross-up outside the broker ledger without booking or changing coverage", async () => {
+  const date = "2026-03-12", document_number = "DD-0KZJLK1WM4";
+  const dividend = twinIncome(date + "T10:00:00Z", "Dividend", "EUR", 12, 2);
+  dividend.rows[0]![1] = document_number;
+  const net = { ...hand(9001, date, posting(1120, 10), posting(8320, -10)), document_number };
+  const tax = { ...hand(9002, date, posting(8335, 2), posting(8320, -2)), document_number };
+  const env = tool("revaluation", start("fifo", null, [net, tax]));
+  const chart = await setIncomeType(env);
+  chart.find(account => account.id === 8610)!.is_valid = false;
+  const args = { ...input(march, [], [dividend]), mode: "opening", as_of: march.through, expected_usd_holding: 0, not_booked_kind: "income" };
+  const { payload } = await env.run({ ...args, income_tax_account: 8335 });
+  expect(payload).toMatchObject({
+    not_booked_count: 1, not_booked_income: [{ same_reference_journal_ids: [9001],
+      deduction_check: { status: "matched_eur", tax: { account: 8335, journal_id: 9002 } } }],
+  });
+  expect((await env.run(args)).payload.not_booked_income).toMatchObject([{ deduction_check: { status: "review" } }]);
+  expect(factsOf("start")).toEqual([]);
+  expect(env.created).toEqual([]);
+});
+
+it("requires distinct chart accounts and confines deduction account arguments to income previews", async () => {
+  const env = tool("revaluation", start("fifo", null)), args = opening();
+  for (const invalid of [
+    { income_tax_account: 8335 }, { income_fee_account: 8610, not_booked_kind: "trades" },
+    { income_fee_account: 1120, not_booked_kind: "income" }, { income_tax_account: 1120, not_booked_kind: "income" },
+    { income_tax_account: 8610, not_booked_kind: "income" }, { income_tax_account: 9999, not_booked_kind: "income" },
+    { income_fee_account: 9999, not_booked_kind: "income" },
+  ]) {
+    const { payload, result } = await env.run({ ...args, ...invalid });
+    expect(result.isError).toBe(true);
+    expect(payload.plan_handle).toBeUndefined();
+  }
+  expect(factsOf("start")).toEqual([]);
+});
+
+it("includes covered platform fees in the selected year's checks without adding them to the unverified list", async () => {
+  const date = "2026-03-12", document_number = "IN-0KZJLK1WM4";
+  const fund = twinIncome(date + "T10:00:00Z", "Distribution", "EUR", 12);
+  fund.rows[0]![1] = document_number;
+  fund.rows[0]![10] = "2.00";
+  fund.rows[0]![11] = "10.00";
+  const receipt = { ...hand(9001, date, posting(1120, 10), posting(8610, 2), posting(8320, -12)), document_number };
+  const env = tool("revaluation", start("fifo", null, [receipt]));
+  const chart = await setIncomeType(env);
+  const args = { ...input(march, [], [fund]), mode: "opening", as_of: march.through, expected_usd_holding: 0 };
+  const { payload: unfiltered } = await env.run(args);
+  expect(unfiltered.not_booked_count).toBe(0);
+  expect(unfiltered.income_deduction_summary).toBeUndefined();
+  const filter = { ...args, not_booked_kind: "income" };
+  expect((await env.run(filter)).payload).toMatchObject({
+    not_booked_count: 0, not_booked_income: [],
+    income_deduction_summary: { checked: 1, matched_eur: 1, consistent_usd: 0, review: 0 },
+  });
+  expect((await env.run({ ...filter, income_fee_account: 8335 })).payload.income_deduction_summary).toMatchObject({
+    review: 1, covered_review_count: 1, covered_review_sample: [{ date, reason: expect.any(String), broker_reference: expect.stringContaining(document_number) }],
+  });
+  expect((await env.run({ ...filter, not_booked_year: "2025" })).payload.income_deduction_summary).toMatchObject({ checked: 0 });
+  chart.find(account => account.id === 8610)!.is_valid = false;
+  expect((await env.run(filter)).payload.income_deduction_summary).toMatchObject({ review: 1, matched_eur: 0 });
 });
 
 it("keeps every income payment and broker reference for one paged movement key", async () => {

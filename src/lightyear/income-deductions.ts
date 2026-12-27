@@ -1,0 +1,146 @@
+import { isStrictDate } from "../strict-date.js";
+import type { Journal } from "../types/api.js";
+import type { AccountScope } from "./account-facts.js";
+import type { Coverage } from "./coverage.js";
+import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { moneyToSafeCents, normalizedCurrency } from "./fx.js";
+import { isEurJournal, isPosting } from "./journal-evidence.js";
+import { isMovementKey } from "./movement-key.js";
+import { legacyIncome } from "./numbers.js";
+
+export interface Evidence {
+  scope: AccountScope;
+  journals: readonly Journal[];
+  journalStates: Coverage["journalStates"];
+  statementState?: Coverage["of"];
+  allRows?: readonly AccountStatementRow[];
+  incomeAccounts: ReadonlySet<number>;
+  tax_account?: number;
+  fee_account?: number;
+}
+
+interface Charge {
+  account?: number;
+  journal_id?: number;
+  amount_eur?: number;
+}
+
+export interface IncomeDeductionCheck {
+  status: "matched_eur" | "consistent_usd" | "review";
+  reason?: string;
+  receipt_journal_id?: number;
+  tax?: Charge;
+  fee?: Charge;
+}
+
+function cents(value: number) {
+  const amount = moneyToSafeCents(value);
+  return amount !== null && amount / 100 === value && amount >= 0 ? amount : null;
+}
+
+// Each independently rounded EUR amount must admit the same positive EUR/USD ratio.
+// This does not establish which historical rate should have been used.
+function consistentRate(pairs: [number, number][]): boolean {
+  let low = 0, high = Infinity;
+  for (const [usd, eur] of pairs) {
+    low = Math.max(low, (eur - 0.5) / usd);
+    high = Math.min(high, (eur + 0.5) / usd);
+  }
+  return low < high;
+}
+
+/** Reconcile only an exact-reference receipt and its linked deduction lines.
+ * The outcome is a preview diagnostic, never evidence for changing coverage. */
+export function incomeDeductionChecks(rows: readonly AccountStatementRow[], evidence: Evidence): (IncomeDeductionCheck | undefined)[] {
+  const { scope, journals, journalStates, tax_account, fee_account } = evidence;
+  const occurrences = new Map<string, number>(), byRef = new Map<string, Journal[]>();
+  for (const { broker_reference: ref } of evidence.allRows ?? rows) {
+    if (ref) occurrences.set(ref, (occurrences.get(ref) ?? 0) + 1);
+  }
+  for (const journal of journals) {
+    const number = journal.document_number;
+    if (journal.is_deleted || typeof number !== "string" || !legacyIncome(number) ||
+      (journal.id !== undefined && journalStates.get(journal.id) === "excluded")) continue;
+    const ref = number.replace(/^LY:/, "");
+    if (!occurrences.has(ref)) continue;
+    const found = byRef.get(ref);
+    if (found) found.push(journal);
+    else byRef.set(ref, [journal]);
+  }
+
+  return rows.map(row => {
+    if (row.tax_amount === 0 && row.fee === 0) return undefined;
+    const result: IncomeDeductionCheck = {
+      status: "review", ...(row.tax_amount ? { tax: { account: tax_account } } : {}), ...(row.fee ? { fee: { account: fee_account } } : {}),
+    };
+    const review = (reason: string): IncomeDeductionCheck => ({ ...result, reason });
+    const net = cents(row.net_amount), gross = cents(row.gross_amount), tax = cents(row.tax_amount), fee = cents(row.fee);
+    const date = parseLightyearDate(row.date), currency = normalizedCurrency(row.ccy);
+    if (!net || !gross || tax === null || fee === null || net + tax + fee !== gross || !isStrictDate(date)) return review("invalid_statement_amounts");
+    if (currency !== "EUR" && currency !== "USD") return review("unsupported_currency");
+    const ref = row.broker_reference;
+    if (!ref || ref === row.reference || isMovementKey(ref)) return review("no_broker_reference");
+    if (occurrences.get(ref) !== 1) return review("ambiguous_reference");
+    const candidates = byRef.get(ref);
+    if (!candidates) return review("no_linked_entry");
+    if (candidates.some(j => j.effective_date?.slice(0, 10) !== date)) return review("date_mismatch");
+    if (candidates.some(j => j.registered !== true)) return review("unregistered_entry");
+    if (new Set(candidates.map(j => j.id)).size !== candidates.length) return review("ambiguous_reference");
+    const state = evidence.statementState?.(row.reference);
+    // An unresolved hand entry can still be compared. An assigned one must
+    // belong to this movement, not an owner decision about another payment.
+    if (candidates.some(j => j.id !== undefined && journalStates.get(j.id) === "assigned" &&
+      !(state?.state === "booked" && state.ids.includes(j.id)))) return review("unresolved_assignment");
+
+    // Exactly one broker debit. A separate deduction can credit either the
+    // same income account (gross-up) or the scoped broker (cash withdrawal).
+    let grossEur = 0, netEur = 0, income: string | undefined, verifiedIncome = false;
+    const missingAccount = tax && !tax_account ? "tax_account_required" : fee && !fee_account ? "fee_account_required" : undefined;
+    const pairs: [number, number][] = [];
+    for (const journal of candidates) {
+      const id = journal.id;
+      if (!id || id < 0 || !Number.isSafeInteger(id) || !journal.postings?.length || !isEurJournal(journal)) return review("invalid_journal");
+      let total = 0, credits = 0, reducesCash = false;
+      for (const p of journal.postings) {
+        if (p.is_deleted) continue;
+        const amount = cents(p.amount);
+        if (!amount || !Number.isSafeInteger(p.accounts_id) || p.accounts_id <= 0 || (p.type !== "D" && p.type !== "C")) return review("invalid_journal");
+        const signed = p.type === "D" ? amount : -amount;
+        total += signed;
+        if (p.type === "C") credits++;
+        if (p.accounts_id === scope.broker_account) {
+          if (!isPosting(p, scope.broker_account, scope.broker_dimension_id)) return review("wrong_dimension");
+          if (p.type === "D") {
+            if (result.receipt_journal_id) return review("ambiguous_receipt");
+            result.receipt_journal_id = id;
+          } else reducesCash = true;
+          netEur += signed;
+        } else if (p.type === "C") {
+          const account = p.accounts_id + "/" + (p.accounts_dimensions_id ?? "");
+          if ((income && income !== account) || p.accounts_id === tax_account || p.accounts_id === fee_account) return review("account_mismatch");
+          income = account;
+          verifiedIncome = evidence.incomeAccounts.has(p.accounts_id);
+          grossEur += amount;
+        } else {
+          if (tax && fee && tax_account && tax_account === fee_account) return review("ambiguous_accounts");
+          const charge = p.accounts_id === tax_account ? result.tax : p.accounts_id === fee_account ? result.fee : undefined;
+          if (!charge) return review(missingAccount ?? "account_mismatch");
+          if (charge.journal_id) return review("ambiguous_deduction");
+          charge.journal_id = id;
+          charge.amount_eur = amount / 100;
+          pairs.push([charge === result.tax ? tax : fee, amount]);
+        }
+      }
+      if (credits !== 1 || total !== 0 || (reducesCash && result.receipt_journal_id === id)) return review("invalid_journal");
+    }
+    if (!result.receipt_journal_id || !income || netEur <= 0 || !Number.isSafeInteger(grossEur)) return review("no_receipt");
+    if (!result.tax?.journal_id && !result.fee?.journal_id) return review(currency === "EUR" && net !== netEur ? "amount_mismatch" : "net_only");
+    if (missingAccount) return review(missingAccount);
+    if (!verifiedIncome) return review("income_account_unverified");
+    if ((tax && !result.tax?.journal_id) || (fee && !result.fee?.journal_id)) return review("incomplete_deductions");
+    pairs.push([net, netEur], [gross, grossEur]);
+    if (currency === "EUR" ? pairs.some(([expected, actual]) => expected !== actual) : !consistentRate(pairs)) return review("amount_mismatch");
+    result.status = currency === "EUR" ? "matched_eur" : "consistent_usd";
+    return result;
+  });
+}

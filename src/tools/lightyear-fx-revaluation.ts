@@ -6,6 +6,7 @@ import type { Journal } from "../types/api.js";
 import { resolveFxAccount } from "../account-resolution.js";
 import { listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { validateAccounts } from "../account-validation.js";
+import { DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT } from "../accounting-defaults.js";
 import { batch } from "../annotations.js";
 import { sandboxExternalText } from "../external-text-renderer.js";
 import { storedSourceBindings } from "../file-input-snapshot.js";
@@ -26,7 +27,7 @@ import { savePeriods, type CostMethodPeriod } from "../lightyear/cost-method-per
 import { brokerSnapshot, startDigest, VALUATION, type EntryQuestion } from "../lightyear/coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
 import { earlierHeld } from "../lightyear/earlier-records.js";
-import { openingIncomeDetails } from "../lightyear/opening-income.js";
+import { openingIncomeReview } from "../lightyear/opening-income.js";
 import { residualNotes } from "../lightyear/replay.js";
 import { FX_REVIEW_MESSAGES, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "../lightyear/fx.js";
 import { activityHelp, activitySchema } from "../lightyear/mcp-activity.js";
@@ -34,7 +35,7 @@ import { coveredThrough, inOverlap, latestRows, neededFrom, saveMovements, saved
 import { claimOf, coveredAccounts } from "../lightyear/numbers.js";
 import { endOfDaySeconds } from "../lightyear/pool-order.js";
 import type { LyPosting } from "../lightyear/projection-types.js";
-import { openingCoverage, openRun, rowsForOpening, valuedRun, type Run } from "../lightyear/run.js";
+import { incomeAccounts, openingCoverage, openRun, rowsForOpening, valuedRun, type Run } from "../lightyear/run.js";
 import { completeFrom } from "../lightyear/settlement.js";
 import { isWholeHistory, lastEntryDay, rowName, startOf } from "../lightyear/start.js";
 import { statementPool } from "../lightyear/statement-events.js";
@@ -155,7 +156,8 @@ export type LightyearFxRevaluationPayload = Partial<LightyearDraftConfirmationFi
   not_booked_by_year?: NotBookedGroup[];
   /** Opening preview only. Counts and pages use movement keys. One income key can have several statement rows. */
   not_booked_view?: { year?: string; kind?: NotBookedKind; count: number; page: number; page_size: number; pages: number; page_income_rows?: number };
-  not_booked_income?: ReturnType<typeof openingIncomeDetails>;
+  not_booked_income?: ReturnType<typeof openingIncomeReview>["not_booked_income"];
+  income_deduction_summary?: ReturnType<typeof openingIncomeReview>["income_deduction_summary"];
   not_booked?: string[];
   /** Opening: the company's cost method so far, as earlier versions show it. It is saved with the start. */
   cost_method?: Array<{ method: string; from: string | null }>;
@@ -201,6 +203,8 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
       not_booked_page: z.number().int().min(1).optional().describe(`Opening preview. Each page lists ${INCOME_PAGE} movement keys for not_booked_kind="income" or ${PAGE} otherwise. Filters default to page 1.`),
       not_booked_year: z.union([z.string().regex(/^[1-9]\d{3}$/), z.number().int().min(1000).max(9999)]).optional().describe("Opening preview only. List one calendar year (YYYY) from not_booked_by_year. Approval covers all years and kinds."),
       not_booked_kind: z.enum(notBookedKinds).optional().describe("Opening preview only. List one kind from not_booked_by_year. Income includes gross, net, tax and fees in not_booked_income. Omit filters when executing."),
+      income_tax_account: z.number().int().positive().optional().describe("Opening income preview only. Account for comparing withheld tax. No default. Omit when executing."),
+      income_fee_account: z.number().int().positive().optional().describe(`Opening income preview only. Account for comparing fees (default ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT}). Omit when executing.`),
       broker_account: z.number().describe("Broker cash account holding the USD (e.g. 1020 / 1120 Lightyear konto)"),
       broker_dimension_id: z.number().optional().describe("Dimension ID for broker account (accounts_dimensions_id)"),
       fx_account: z.number().optional().describe("FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500)."),
@@ -210,11 +214,13 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
       plan_handle: z.string().optional().describe("Required for dry_run=false. Preview again if supporting journals or confirmed records changed."),
     },
     { ...batch, openWorldHint: true, title: "Revalue Lightyear USD" },
-    async ({ file_path, file_ref, mcp_activity, not_booked_page, not_booked_year, not_booked_kind: kind, dry_run, plan_handle, ...args }) => {
+    async ({ file_path, file_ref, mcp_activity, not_booked_page, not_booked_year, not_booked_kind: kind, income_tax_account, income_fee_account, dry_run, plan_handle, ...args }) => {
       const operation = args.mode ?? "revalue", { as_of, broker_account, broker_dimension_id, lightyear_account } = args;
       // These only select rows for display. Keep the plan and its fingerprint independent of the view.
       const year = not_booked_year?.toString(), filtered = year !== undefined || kind !== undefined;
       if (filtered && (operation !== "opening" || dry_run === false)) return invalidArguments("Use not_booked_year and not_booked_kind only in an opening preview. Omit them when executing the complete opening.");
+      if (kind !== "income" && (income_tax_account !== undefined || income_fee_account !== undefined)) return invalidArguments("Use income_tax_account and income_fee_account only in an opening preview with not_booked_kind set to income. Omit both when executing.");
+      const feeAccount = income_fee_account ?? DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT;
       if (!isStrictDate(as_of)) return invalidArguments("as_of must be a calendar date YYYY-MM-DD.");
       const expected = args.expected_usd_holding === undefined ? null : moneyToSafeCents(args.expected_usd_holding), ownValue = args.carrying_eur === undefined ? null : moneyToSafeCents(args.carrying_eur);
       const remainder = args.residual_eur === undefined ? undefined : moneyToSafeCents(args.residual_eur);
@@ -231,8 +237,13 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
       const chart = await api.readonly.getAccounts(), fxAccount = resolveFxAccount(chart, args.fx_account);
       const accountErrors = validateAccounts(chart, [
         { id: broker_account, label: "Broker account", rejectEquity: true },
+        ...(income_tax_account !== undefined ? [{ id: income_tax_account, label: "Income tax account", rejectEquity: true }] : []),
+        ...(income_fee_account !== undefined ? [{ id: income_fee_account, label: "Income fee account", rejectEquity: true }] : []),
         ...(operation === "revalue" ? [{ id: fxAccount, label: "FX account", rejectEquity: true }] : []),
       ]);
+      if (kind === "income" && (broker_account === feeAccount || broker_account === income_tax_account || income_tax_account === feeAccount)) {
+        accountErrors.push("Choose distinct accounts for broker cash, withheld tax and fees.");
+      }
       if (operation === "revalue" && fxAccount === broker_account) accountErrors.push("Choose separate broker cash and FX gain or loss accounts.");
       if (accountErrors.length > 0) return toolError({ error: "Account validation failed", details: accountErrors });
 
@@ -366,6 +377,10 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         const page = not_booked_page ?? (filtered || list.length <= 20 ? 1 : undefined), pages = Math.ceil(view.length / pageSize);
         if (filtered && page !== undefined && page > Math.max(1, pages)) return { error: invalidArguments(`not_booked_page ${page} exceeds the filtered result (${view.length} movements, ${pages} pages). Start with page 1.`) };
         const rows = page === undefined ? [] : view.slice((page - 1) * pageSize, page * pageSize);
+        const selectedIncome = kind === "income" ? upTo.filter(row => kindOf(row) === "income" && (!year || yearOf(row) === year)) : undefined;
+        // A missing chart default leaves affected fees in review without hiding unrelated tax checks.
+        const missingDefault = selectedIncome && income_fee_account === undefined &&
+          validateAccounts(chart, [{ id: feeAccount, label: "Income fee account", rejectEquity: true }]).length > 0;
         // The key identifies a group. Never present its last payment as the whole amount.
         const incomeCounts = new Map(rows.filter(row => kindOf(row) === "income").map(row => [row.reference, 0]));
         const incomeRows: AccountStatementRow[] = [];
@@ -394,13 +409,21 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
               const count = incomeCounts.get(row.reference) ?? 0;
               return count > 1 ? `${sandboxExternalText(row.reference)} (${count} income rows sharing one movement key)` : rowName(row);
             }),
-            ...(kind === "income" ? { not_booked_income: openingIncomeDetails(incomeRows, { scope, journals: throughDay, journalStates: coverage.journalStates }) } : {}),
+            ...(selectedIncome ? openingIncomeReview(
+              selectedIncome, incomeRows, { scope, journals: throughDay, journalStates: coverage.journalStates },
+              // A separate tax or fee journal can have no posting to the broker.
+              { journals: journals.filter(j => j.effective_date && beforeStart(j)), allRows: upTo,
+                statementState: coverage.of, incomeAccounts: incomeAccounts(chart),
+                tax_account: income_tax_account, fee_account: missingDefault ? undefined : feeAccount },
+              new Set(unbooked),
+            ) : {}),
           }),
           ...(periods.length ? { cost_method: periods.map(({ method, from }) => ({ method, from })) } : {}),
           note: [
             `This is the start of the bookings: these tools will never book a movement dated up to ${as_of}. Show the owner the USD held (usd_amount), its EUR value (target_eur) and what is not booked, and ask for confirmation.`,
             filtered ? `Filters only change the rows shown. Review all ${list.length} unverified movements before approval. Approval covers every year and kind, including those omitted here. Omit the filters when executing.` : "",
             kind === "income" ? "Use same_reference_journal_ids to inspect registered entries for that day and broker account. A reference alone does not prove a booking. Check gross income, withholding, fees and net payment before deciding." : "",
+            kind === "income" ? "income_deduction_summary counts all income payments with tax or fees through the opening in the selected years, including covered payments. consistent_usd checks rounding at a common rate only. Missing evidence does not prove a deduction is absent. Omit deduction accounts when executing." : "",
             list.length ? `Could not verify the booking of ${list.length} movement(s) up to that day${page === undefined ? " (not_booked_page lists them)" : ""}. Check existing entries for corrections and duplicates before booking anything by hand.${list.some(row => row.type === "Conversion") ? " Versions up to 0.64 put a conversion and its fee into the entry of their trade. Do not book a conversion or its fee separately." : ""}` : "",
             !start.balanced || unread ? "Verify the opening balance and movements against the books before confirming." : "",
             unread ? `But not all of the reading could be used: ${unread}` : history === "since" && "carrying_value_difference" in carrying ? `The cash comparison starts from the confirmed balance on ${sinceDay}.` : "",

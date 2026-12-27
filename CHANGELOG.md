@@ -4,6 +4,7 @@
 
 - Filter unverified Lightyear movements by year or kind in the opening preview. Income pages show each payment's gross amount, tax, fees and net amount, even when several payments share a movement key. Approval still covers the full opening.
 - Lightyear income previews now suggest up to five registered journals with the same broker reference, date, account and dimension. Check the amounts before deciding whether a journal records the payment.
+- Lightyear opening previews compare fees and withheld tax against journal entries. Set `income_tax_account` for tax checks and `income_fee_account` to override 8610. The preview distinguishes exact EUR matches from USD amounts consistent with a common exchange rate. Check net-only entries and unlinked deductions manually. Booking and approval are unchanged.
 
 ## [0.65.1] - 2026-12-27
 
