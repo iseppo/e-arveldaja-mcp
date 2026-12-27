@@ -54,6 +54,10 @@ export const EXEMPTIONS: readonly Exemption[] = [
     reason: "where the Wise CSV was read: the live run read the owner's file, capture and replay read the corpus inputs/ copy; the file's content is compared through source_identity and every row",
   },
   {
+    routes: ["book_lightyear_distributions"], path: "results[].fx_provenance.fetched_at", kind: "volatile",
+    reason: "the clock time at which this run asked the ECB for the rate; the rate, its date, the requested date and the query are compared",
+  },
+  {
     routes: ["process_camt053/dry_run"], path: "tips", kind: "notice",
     reason: "the LHV MCP pointer (fixed texts, src/lhv/lhv-tip.ts): shown once per process, so its presence depends on which call came first, not on the statement",
   },
