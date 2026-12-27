@@ -25,7 +25,7 @@
 
 - Lightyear keeps a confirmed USD balance when a later deposit starts a partial statement. It also tracks corrections to cash fund trades across month boundaries.
 - The opening preview checks gross income, withholding and fees on older Lightyear dividends, even when the net payment still matches.
-- The foreign tax credit summary keeps payments with invalid ISINs separate and flags future payment dates for review even when no tax was withheld.
+- The foreign tax credit summary keeps payments with invalid ISINs separate and flags dividends and interest with a future payment date for review even when no tax was withheld. It does not check the dates of payments outside the calculation, such as fund distributions.
 
 ## [0.65.0] - 2026-12-27
 
