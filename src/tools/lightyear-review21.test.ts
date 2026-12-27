@@ -51,6 +51,88 @@ it("5: an approved income plan is refused when the rate of its day was saved aft
 
 const interest = (second: number, amount = 10) => twinIncome(`2026-03-10T09:00:0${second}Z`, "Interest", "EUR", amount);
 const next = (env: NonNullable<Books["env"]>): Books => ({ method: "fifo", lots: [], text: "", usd: 0, env });
+it.each([true, false])("a correction to time and amount is not a second payment (newer first: %s)", async newerFirst => {
+  const first = tool("distributions", start("fifo", 0));
+  const original = () => shown("csv", [interest(2, 17)], mar, "2026-04-10");
+  const corrected = () => shown("mcp", [interest(3, 23)], mar, TODAY);
+  await first.book(newerFirst ? corrected() : original());
+  expect(first.created.map(j => j.postings![0]!.amount)).toEqual([newerFirst ? 23 : 17]);
+  const second = tool("distributions", next(first));
+  const { dry } = await second.book(newerFirst ? original() : corrected());
+  expect(second.created).toHaveLength(0);
+  expect(JSON.stringify(dry.payload)).toMatch(newerFirst ? /left out.*IN-20260310T090002/ : /own_entries/);
+  if (!newerFirst) {
+    // The owner corrects the entry, then identifies the replacement in the new preview.
+    const id = dry.payload.needs_decision![0]!.journal_id!;
+    for (const posting of second.ledger.get(id)!.postings!) posting.amount = 23;
+    const fixed = tool("distributions", next(second));
+    const question = (await fixed.run(corrected())).payload.needs_decision!.find(q => q.journal_id === id)!;
+    const own_entries = [{ journal_id: id, question_id: question.question_id, books: ["IN-20260310T090003-INTEREST-EUR"] }];
+    const { exec } = await fixed.book({ ...corrected(), own_entries });
+    expect(exec.payload.duplicates_skipped).toBe(1);
+    expect(fixed.created).toHaveLength(0);
+  }
+});
+
+const near = (date: string) => twinDeposit(at(date), 61);
+it.each([
+  ["the same day", [interest(3, 23)]],
+  ["the days before and after", [near("2026-03-05"), near("2026-03-20")]],
+])("an older export does not bring back a removed payment when a newer reading shows %s", async (_name, rows) => {
+  const first = tool("distributions", start("fifo", 0));
+  await first.book(shown("mcp", rows, mar, TODAY));
+  const before = first.created.length, older = tool("distributions", next(first));
+  const { dry } = await older.book(shown("csv", [...rows, interest(2, 23)], mar, "2026-04-10"));
+  expect(older.created).toHaveLength(0);
+  expect(JSON.stringify(dry.payload.warnings)).toMatch(/1 row\(s\) in it were left out.*IN-20260310T090002-INTEREST-EUR/);
+  // If Lightyear does show it, reading the period again through today books it.
+  const fresh = tool("distributions", next(older));
+  await fresh.book(shown("mcp", [...rows, interest(2, 23)], mar, TODAY));
+  expect(before + fresh.created.length).toBe(rows.length === 1 ? 2 : 1);
+  expect(fresh.created.map(j => j.postings![0]!.amount)).toEqual([23]);
+});
+it("an older export still adds a payment when newer readings only show later days", async () => {
+  const first = tool("distributions", start("fifo", 0));
+  await first.book(shown("mcp", [near("2026-03-20")], mar, TODAY));
+  const older = tool("distributions", next(first));
+  await older.book(shown("csv", [near("2026-03-20"), interest(2, 23)], mar, "2026-04-10"));
+  expect(older.created.map(j => j.postings![0]!.amount)).toEqual([23]);
+});
+
+it("books two nearby payments once, including a new one in the overlap", async () => {
+  const first = tool("distributions", start("fifo", 0));
+  await first.book(shown("csv", [interest(2, 17)], mar, "2026-04-10"));
+  expect(first.created).toHaveLength(1);
+  const both = [interest(2, 17), interest(3, 23)];
+  const second = tool("distributions", next(first));
+  await second.book(shown("csv", both, "2026-04-05", "2026-04-15", "2026-03-05"));
+  expect(second.created.map(j => j.postings![0]!.amount)).toEqual([23]);
+  const reread = tool("distributions", next(second));
+  const { dry } = await reread.book(shown("mcp", both, mar, TODAY));
+  expect(reread.created).toHaveLength(0);
+  expect(dry.payload.duplicates_skipped).toBe(2);
+});
+
+it.each(["changed", "missing"])("an intervening export cannot settle an undated CSV dispute (%s)", async scenario => {
+  vi.setSystemTime(new Date("2026-06-15T12:00:00Z"));
+  const save = async (books: Books, rows: Twin[], date?: string) => {
+    const trades = tool("trades", books);
+    await trades.book({ ...shown("csv", [...rows, twinDeposit(at("2026-03-29"), 61)], mar, date), reporting_method: "efs_fair_value" });
+    return trades;
+  };
+  const original = [interest(2, 17)];
+  const first = await save(start("fifo", 0), original, "2026-04-09");
+  const dispute = await save(next(first), scenario === "changed" ? [interest(2, 23)] : []);
+  const intervening = tool("distributions", next(dispute));
+  const { dry } = await intervening.book(shown("csv", original, mar, "2026-05-07"));
+  expect(intervening.created).toHaveLength(0);
+  expect(JSON.stringify(dry.payload)).toMatch(/after 2026-06-15 with statement_exported_on/);
+  vi.setSystemTime(new Date("2026-06-16T12:00:00Z"));
+  const restored = tool("distributions", next(intervening));
+  await restored.book(shown("csv", original, mar, "2026-06-16"));
+  expect(restored.created.map(j => j.postings![0]!.amount)).toEqual([17]);
+});
+
 it("1: an older export does not book a payment again whose time Lightyear has corrected since", async () => {
   vi.setSystemTime(new Date("2026-04-20T12:00:00Z"));
   const income = tool("distributions", start("fifo", 0)), rows = [interest(1), twinOrder(at("2026-03-12"), "Buy", "SAP", 1, 5)];
@@ -72,14 +154,6 @@ it("1: an older export whose day nobody knows does not book the payment again ei
   const older = tool("distributions", next(income));
   await older.book(shown("csv", [interest(0)], "2026-04-10"));
   expect(older.created).toHaveLength(0);
-});
-it("1: an older export still adds a payment that no newer reading shows at another time", async () => {
-  vi.setSystemTime(new Date("2026-04-20T12:00:00Z"));
-  const income = tool("distributions", start("fifo", 0));
-  await income.book(shown("mcp", [interest(1)], mar, "2026-04-20"));
-  const older = tool("distributions", next(income));
-  await older.book(shown("csv", [interest(1), interest(0)], mar, "2026-04-10"));
-  expect(older.created).toHaveLength(1);
 });
 it("1: no tool counts a payment twice when an older export shows it at the time before the correction", async () => {
   vi.setSystemTime(new Date("2026-04-20T12:00:00Z"));

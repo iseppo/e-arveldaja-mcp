@@ -119,7 +119,7 @@ export async function readSource(params: {
           rows = read(addUtcDays(since, 1));
           notes.push(`Something up to the start line cannot be read, so movements that appear late before it are not noticed: ${error.message}`);
         }
-        return { rows, from: activity.readFrom, through, observedOn: input.booked_through };
+        return { rows, from: activity.readFrom, through, observedOn: input.booked_through, currentActivity: activity.reconciled && activity.evidence.current_coverage };
       },
     };
   }
@@ -132,7 +132,8 @@ export async function readSource(params: {
   return {
     rows, period: { from, to }, named, account: fromName ?? given, snapshot, ...(path === undefined ? {} : { path }), notes,
     bound: planBoundFileReference(params.file, snapshot, FILE_REFERENCE_OPERATIONS.lightyearStatement) as PlanData,
-    reading: () => ({ rows, from, through: isStrictDate(to) ? fileThrough(to, exported_on) : to, observedOn: exported_on, ...(isStrictDate(to) && to <= today ? { observedFrom: to } : {}) }),
+    reading: () => ({ rows, from, through: isStrictDate(to) ? fileThrough(to, exported_on) : to, observedOn: exported_on,
+      ...(!exported_on ? { undatedUntil: today, ...(isStrictDate(to) && to <= today ? { observedFrom: to } : {}) } : {}) }),
   };
 }
 
@@ -158,8 +159,8 @@ export async function runOf(params: { api: ApiContext; source: Source | undefine
   return run;
 }
 
-/** Rows of an older reading that a newer one shows at another time. */
-export const outdatedNotes = (rows: readonly AccountStatementRow[]) => rows.length ? [`This reading is older than one already saved. ${rows.length} row(s) in it were left out, because the newer reading shows the same movement at another time: ${rows.slice(0, 20).map(rowName).join("; ")}${rows.length > 20 ? ` and ${rows.length - 20} more` : ""}. If Lightyear still shows them, read the period again through today.`] : [];
+/** Rows of an older reading that a newer one shows differently or not at all. */
+export const outdatedNotes = (rows: readonly AccountStatementRow[]) => rows.length ? [`This reading is older than one already saved. ${rows.length} row(s) in it were left out because the newer reading shows them with another time or amount, or not at all. Check these rows with Lightyear: ${rows.slice(0, 20).map(rowName).join("; ")}${rows.length > 20 ? ` and ${rows.length - 20} more` : ""}. If Lightyear still shows them, read the period again through today.`] : [];
 /** What the owner has to know about the reading, before what is in it. `shown`: the rows of the call. */
 export function readingNotes(run: Run, source: Source, shown: readonly AccountStatementRow[], through = run.covered): string[] {
   const names = new Map(run.rows.map(row => [row.reference, row])), added = run.added.flatMap(key => { const row = names.get(key); return row && parseLightyearDate(row.date) > run.since ? [row] : []; });

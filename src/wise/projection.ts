@@ -26,6 +26,7 @@ import { interAccountLaneBDates, type BookingGuard } from "../booking-guard.js";
 import type { findDuplicatePostingsInJournals } from "../bank-posting-duplicate-guard.js";
 import { canonicalRefNumber } from "../ref-number.js";
 import {
+  bankReferenceClipped,
   effectiveBankTransactionFields,
   refNumberCarriesImporterMarker,
   TRANSACTION_DESCRIPTION_MAX_LENGTH,
@@ -1000,7 +1001,15 @@ function storedLegMatches(
   switch (pass) {
     case 1: return sameCurrency && sameAmount;
     case 2: return sameCurrency;
-    case 3: return legacyEurRow && sameAmount && !(exportedLegs === 1 && sourceDirectionForWiseDirection(leg.direction) === "OUT" && convertedToCurrency(entry.tx) === value.currency);
+    case 3: {
+      if (!legacyEurRow || !sameAmount) return false;
+      if (exportedLegs !== 1 || sourceDirectionForWiseDirection(leg.direction) !== "OUT") return true;
+      const converted = convertedToCurrency(entry.tx);
+      // Older descriptions gave the woven reference priority over the FX note. The cut may trim a final space.
+      if (!converted && leg.id.startsWith("CARD_TRANSACTION-") &&
+          (entry.tx.description?.length ?? 0) >= TRANSACTION_DESCRIPTION_MAX_LENGTH - 1 && bankReferenceClipped(entry.tx)) return false;
+      return converted !== value.currency;
+    }
     default: return legacyEurRow && exportedLegs > 1;
   }
 }
@@ -1335,9 +1344,8 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const narrativeCategory = row.category && outsideOwnerAnswerSlot(withoutReviewedMarker(row.category));
     if (narrativeName) narrativeParts.push(narrativeName);
     if (narrativeCategory && narrativeCategory !== "General") narrativeParts.push(`(${narrativeCategory})`);
-    if (oppositeSide.currency !== transactionCurrency) {
-      narrativeParts.push(`[${oppositeSide.amount} ${oppositeSide.currency} @ ${row.exchangeRate}]`);
-    }
+    const fxNote = oppositeSide.currency !== transactionCurrency ? `[${oppositeSide.amount} ${oppositeSide.currency} @ ${row.exchangeRate}]` : "";
+    if (fxNote) narrativeParts.push(fxNote);
     const narrative = narrativeParts.join(" ");
     // Transactions.description maxLength is 150: trim only the narrative so the
     // WISE:{id} identity prefix and the trailing [source_direction=…] marker
@@ -1373,9 +1381,13 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
     const narrativeBudget = referenceWoven
       ? Math.max(mandatoryNarrative.length, fullNarrativeBudget - wovenReference.length - 1)
       : fullNarrativeBudget;
-    const cappedNarrative = narrative.length > narrativeBudget
-      ? narrative.slice(0, Math.max(0, narrativeBudget)).trimEnd()
-      : narrative;
+    let cappedNarrative = narrative.length > narrativeBudget ? narrative.slice(0, Math.max(0, narrativeBudget)).trimEnd() : narrative;
+    // Keep the conversion intact before the reference. Only the name and category can give way.
+    if (fxNote && narrative.length > narrativeBudget && transactionCurrency === "EUR" && sourceDirection === "OUT" &&
+        row.id.startsWith("CARD_TRANSACTION-") && fxNote.length + (mandatoryNarrative ? mandatoryNarrative.length + 1 : 0) <= narrativeBudget) {
+      const prefix = narrative.slice(0, Math.max(0, narrativeBudget - fxNote.length - 1)).trimEnd();
+      cappedNarrative = prefix ? `${prefix} ${fxNote}` : fxNote;
+    }
     const desc = withWiseSourceDirection(cappedNarrative ? `${wiseIdTag} ${cappedNarrative}` : wiseIdTag, sourceDirection);
     const bankAccountName = counterpartyName?.slice(0, WISE_BANK_ACCOUNT_NAME_MAX_LENGTH);
     // Only a WISE: identity proves the row is stored: an untagged lookalike

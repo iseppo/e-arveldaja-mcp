@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- **Lightyear income is no longer booked twice when both the time and the amount change.** The preview lists the row left out of an older export. If the original is already booked, check both versions, correct the entry and identify the replacement. Details: `lightyear_own_entry` and `own_entries`. The check covers payments of the same kind, currency and ticker within one day. Payments shown together stay separate.
+- **An older Lightyear export no longer brings back a payment that Lightyear has since removed.** The row is left out and the preview names it. If Lightyear still shows the payment, read the period again through today and it can be booked. Details: this applies to a row whose day a newer reading has read again, that is when it shows movements of that day, or of days before and after it.
+- **An older Lightyear file can no longer clear a dispute just because its export date falls after the last day in an undated CSV.** To confirm the original payment, use a file exported after the day the disputed CSV was imported, or fetch and reconcile fresh MCP activity through today. Details: `reference_journal_conflict`. Give the confirmed export date as `statement_exported_on`.
+- **A long Wise card reference no longer hides a missing part of a split payment.** If the EUR part is already stored and the other balance shows the same number, use an export with both parts. Details: `wise_legacy_leg_ambiguous`. The description keeps the conversion ahead of the payee name and category when space is tight. Older descriptions that may have lost the conversion go to review when only the foreign part is supplied.
+
 ## [0.66.2] - 2026-12-27
 
 - **Bank rows that are already booked are no longer held just because the LHV connection has rows from about the same time.** This happened when you imported an older bank file again after switching to LHV's own connection. Now a row is held for this reason only if an LHV row lies within 7 days of that row. Details: before, one LHV row within 7 days of the statement period applied the stricter check to the whole file. Further away, rows that e-arveldaja's own import booked and own transfers booked from the other account are recognised again, if importing the same file without any LHV rows would also find exactly that one journal entry. Otherwise the row stays open for review.

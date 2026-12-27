@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { forgetBooks, freshBooks } from "../__fixtures__/lightyear-books.js";
 import type { AccountStatementRow } from "./csv.js";
-import { coveredThrough, fileThrough, neededFrom, savedMovements, saveMovements, withReading, type MovementList } from "./movement-list.js";
+import { coveredThrough, fileThrough, movementStore, neededFrom, savedMovements, saveMovements, validateMovementMonths, withReading, type MovementList } from "./movement-list.js";
 
 const SCOPE = { lightyear_account: "ACC1", broker_account: 1120, broker_dimension_id: 5 }, SINCE = "2026-02-28";
 const row = (day: string, net: number, more: Partial<AccountStatementRow> = {}): AccountStatementRow => ({ row_index: 0, date: `${day.slice(8)}/${day.slice(5, 7)}/${day.slice(0, 4)} 09:00:00`, reference: `IN-${day.replaceAll("-", "")}T090000-INTEREST-EUR`, broker_reference: `IN-${net}`,
@@ -29,6 +29,36 @@ describe("the list of movements", () => {
     expect([...list.values()].filter(entry => entry.pending).map(entry => entry.rows[0]!.net_amount)).toEqual([3]);
     const settled = read(list, [MARCH], "2026-03-01", "2026-03-31");
     expect([...settled.list.values()].map(entry => entry.rows[0]!.net_amount)).toEqual([2, 8]);
+  });
+  it("adds previously unread history beside a later payment without treating it as a correction", () => {
+    const later = row("2026-03-11", 19);
+    const first = withReading(new Map(), { rows: [later], from: "2026-03-11", through: "2026-03-31", observedOn: "2026-05-01" }, SINCE, SINCE);
+    const older = withReading(first.list, { rows: [MARCH], from: "2026-02-15", through: "2026-03-10", observedOn: "2026-04-01" }, SINCE, first.covered);
+    expect(older.outdated).toEqual([]);
+    expect([...older.list.values()].map(entry => [entry.rows[0]!.net_amount, entry.changed])).toEqual([[19, undefined], [8, undefined]]);
+  });
+  it("keeps the latest possible export day through storage, overlapping dates and another undated CSV", () => {
+    const period = { from: "2026-02-15", through: "2026-03-24" };
+    const first = withReading(new Map(), { ...period, rows: [MARCH], observedOn: "2026-04-02" }, SINCE, SINCE);
+    saveMovements(SCOPE, first.list, SINCE, first.covered);
+    const legacy = movementStore.read()![0]!;
+    expect(legacy.movements[KEY]).not.toHaveProperty("undatedUntil");
+    expect(savedMovements(SCOPE).get(KEY)?.changed).toBeUndefined();
+    const disputed = withReading(savedMovements(SCOPE), { ...period, rows: [], observedFrom: "2026-03-31", undatedUntil: "2026-06-15" }, SINCE, first.covered);
+    saveMovements(SCOPE, disputed.list, SINCE, disputed.covered);
+    const month = movementStore.read()![0]!;
+    expect(month.movements[KEY]).toMatchObject({ changed: "gone", undatedUntil: "2026-06-15" });
+    expect(() => validateMovementMonths([{ ...month, movements: { [KEY]: { ...month.movements[KEY]!, undatedUntil: "2026-02-31" } } }])).toThrow();
+    const exportOf = (observedOn: string) => ({ ...period, rows: [MARCH], observedOn });
+    let list = savedMovements(SCOPE);
+    for (const reading of [exportOf("2026-05-01"), { ...period, rows: [], observedFrom: "2026-03-31", undatedUntil: "2026-06-01" }, exportOf("2026-06-15")]) {
+      list = withReading(list, reading, SINCE, first.covered).list;
+      expect(list.get(KEY)?.changed).toBeTruthy();
+      expect(list.get(KEY)?.undatedUntil).toBe("2026-06-15");
+    }
+    const fresh = withReading(list, { ...period, rows: [MARCH], observedFrom: "2026-06-16", undatedUntil: "2026-06-18" }, SINCE, first.covered);
+    expect(fresh.list.get(KEY)?.changed).toBeUndefined();
+    expect(fresh.list.get(KEY)?.undatedUntil).toBeUndefined();
   });
   it("only grows, and names what appears late, is gone or has changed", () => {
     const first = read(new Map(), [MARCH], "2026-02-15", "2026-03-20"), late = row("2026-03-12", 5);

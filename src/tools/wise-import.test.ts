@@ -9553,6 +9553,38 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
       expect((await preview(stored, [eurLeg])).execution.commands).toEqual([]);
     });
 
+    it("keeps the conversion evidence beside a 72-character reference and imports only the missing leg", async () => {
+      const reference = "Z".repeat(72);
+      const eur = buildM04Values({ id: "CARD_TRANSACTION-9101", date: "2026-07-05", sourceName: "Example Sender", targetName: "Example Store",
+        sourceAmount: "12.00", sourceFeeAmount: "0.10", targetAmount: "14.00", targetCurrency: "USD", exchangeRate: "1.1667", reference });
+      mockedReadFile.mockResolvedValue(buildCsvRows([eur]));
+      const first = setupWiseTool([]);
+      await runApprovedWiseImport(first, args);
+      const stored = first.api.transactions.create.mock.calls.map(([payload], i) =>
+        ({ ...payload, id: 9201 + i, status: "CONFIRMED", is_deleted: false }) as Record<string, unknown>);
+      expect(stored).toHaveLength(2);
+      expect(stored[0]!.description).toContain(reference);
+      expect(stored[0]!.description).toContain("[14 USD @ 1.1667]");
+      expect(stored[0]!.description).toMatch(/\[source_direction=OUT\]$/);
+      expect(String(stored[0]!.description).length).toBeLessThanOrEqual(150);
+      const alone = await preview(stored, [usdLeg]);
+      expect(alone.execution.commands).toEqual([]);
+      expect(alone.ownership_reviews).toContainEqual(expect.objectContaining({ code: "wise_legacy_leg_ambiguous" }));
+      // The description written by 0.66.2 can end halfway through the rate, or even before the note.
+      for (const text of ["Example Store [14 USD @ 1.1", "Example Store With Long Nam"]) {
+        const clipped = [{ ...stored[0], description: `WISE:CARD_TRANSACTION-9101 ${text} ${reference} [source_direction=OUT]` }, stored[1]!];
+        const partial = await preview(clipped, [usdLeg]);
+        expect(partial.execution.commands).toEqual([]);
+        expect(partial.ownership_reviews).toContainEqual(expect.objectContaining({ code: "wise_legacy_leg_ambiguous" }));
+        expect((await preview(clipped, [eur, usdLeg])).execution.commands.map(command => command.wise_id)).toEqual(["CARD_TRANSACTION-9101:USD"]);
+      }
+      const complete = await preview(stored, [usdLeg, eur]);
+      expect(complete.execution.commands.map(command => command.wise_id)).toEqual(["CARD_TRANSACTION-9101:USD"]);
+      const retry = setupWiseTool(stored, undefined, usdRates());
+      await runApprovedWiseImport(retry, args);
+      expect(retry.api.transactions.create.mock.calls.map(([payload]) => payload.cl_currencies_id)).toEqual(["USD"]);
+    });
+
     it("near-neighbour: a USD row an older release stored as EUR stays already imported", async () => {
       const [main] = await storedEurLeg();
       const legacy = { ...main, description: String(main!.description).replace(/ \[14 USD @ [\d.]+\]/, "") };
@@ -9560,6 +9592,12 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
       const result = await preview([legacy], [usdLeg]);
       expect(result.execution.commands).toEqual([]);
       expect(result.ownership_reviews ?? []).toEqual([]);
+      // The reference exceeded the reference field, but the description had plenty of room.
+      const ref = "Q".repeat(26);
+      const short = { ...legacy, ref_number: ref.slice(0, 20), description: `WISE:CARD_TRANSACTION-9101 Example Store ${ref} [source_direction=OUT]` };
+      const reread = await preview([short], [usdLeg]);
+      expect(reread.execution.commands).toEqual([]);
+      expect(reread.ownership_reviews ?? []).toEqual([]);
     });
   });
 
