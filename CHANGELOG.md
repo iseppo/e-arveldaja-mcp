@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.65.0] - 2026-12-27
+
+**After upgrading, confirm the opening balance for each Lightyear account before booking new movements.** Review any older movements flagged in the preview. The tools only book movements after the date you confirm.
+
 Lightyear now holds USD purchases that depend on a disputed cash fund movement. If a movement is disputed or cash and fund units did not exchange one for one, the opening preview asks you to confirm the USD balance independently. It also checks older currency conversions against the current journal entries before counting them as booked.
 
 The Lightyear opening preview flags purchases when older entries are ambiguous or the amounts no longer match. An older or same-day export cannot clear a disputed amount by repeating the original figure. Saved readings now retain cash fund price corrections away from par.
@@ -85,6 +89,8 @@ Details: an earlier rate is cached as final only over weekends and TARGET closin
 **When you prepare a dividend, the assistant reminds you to check for unused foreign tax.** The calculated tax and the entry do not change.
 
 Details: one sentence in `compliance_notes` of `prepare_dividend_package`.
+
+Updated `ibantools` to 4.5.5 for IBAN validation fixes.
 
 ## [0.64.0] - 2026-12-24
 
