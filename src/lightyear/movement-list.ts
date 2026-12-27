@@ -1,4 +1,4 @@
-import { LIGHTYEAR_OVERLAP_DAYS } from "../ledger-evidence/windows.js";
+import { LIGHTYEAR_OVERLAP_DAYS, LIGHTYEAR_REPLACEMENT_DAYS } from "../ledger-evidence/windows.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate } from "../strict-date.js";
@@ -85,13 +85,24 @@ export const factsShown = (rows: readonly StatementRow[]) => JSON.stringify(rows
   ...[row.gross_amount, row.fee, row.tax_amount, row.net_amount].map(amount => Math.round(amount * 100))].join("|")).sort());
 export const showsTheSame = (one: readonly StatementRow[], other: readonly StatementRow[]) => factsShown(one) === factsShown(other);
 
+/** A correction can change the key itself. Neither source supplies a permanent identity. */
+export function isReplacement(before: ListedMovement, after: ListedMovement): boolean {
+  if ((after.sinceReading ?? 0) < (before.sinceReading ?? 0)) return false;
+  const old = latestRows(before), next = latestRows(after), a = old[0]!, b = next[0]!;
+  if (a.type !== b.type || a.type !== "Conversion" && (a.ticker !== b.ticker || a.ccy !== b.ccy)) return false;
+  const first = lightyearTimestampSeconds(a.date), second = lightyearTimestampSeconds(b.date);
+  return first !== null && second !== null && (first === second ||
+    (Math.abs(first - second) <= LIGHTYEAR_REPLACEMENT_DAYS * 86_400 && factsShown(old) === factsShown(next)));
+}
+
 /** The first day that a reading has to show, when everything up to `covered` is known: movements can appear for two weeks. */
 export const neededFrom = (covered: string) => addUtcDays(covered, 1 - LIGHTYEAR_OVERLAP_DAYS);
 /** The overlap also keeps older fills that only settled after the start. */
 export const inOverlap = (row: StatementRow, first: string, since: string) => parseLightyearDate(row.date) >= first || (row.booked_on ?? "") > since;
 
 /** `from`: the first day read. `through`: the last day on which nothing can appear any more. */
-export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string; observedOn?: string }
+/** `observedOn`: when it was read. `observedFrom`: the earliest day possible, when only the owner knows when. */
+export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string; observedOn?: string; observedFrom?: string }
 /** The last complete day of a file: Lightyear shows a movement up to a week late, and only the owner knows when the file was made. */
 export function fileThrough(last: string, exported_on?: string): string {
   if (exported_on === undefined) return addUtcDays(last, -SETTLES_WITHIN);
@@ -99,12 +110,21 @@ export function fileThrough(last: string, exported_on?: string): string {
   return complete < last ? complete : last;
 }
 
-/** The list with one more reading. `added`: movements that are new although their day was known already. */
-export function withReading(list: MovementList, reading: Reading, since: string, covered: string): { list: MovementList; covered: string; added: string[] } {
-  const next = new Map(list), first = neededFrom(since), groups = new Map<string, AccountStatementRow[]>(), added: string[] = [];
+/**
+ * The list with one more reading. `added`: movements that are new although their day was known already. `outdated`: rows of an
+ * older reading that a newer one had already shown at another time. They are left out.
+ */
+export function withReading(list: MovementList, reading: Reading, since: string, covered: string): { list: MovementList; covered: string; added: string[]; outdated: AccountStatementRow[] } {
+  const next = new Map(list), first = neededFrom(since), groups = new Map<string, AccountStatementRow[]>(), added: string[] = [], outdated: AccountStatementRow[] = [];
   // Remember when a key became present or absent. Two movements seen together cannot replace each other.
   const sequence = 1 + [...list.values()].reduce((max, entry) => Math.max(max, entry.sinceReading ?? 0), 0);
+  // An undated reading that ends later is newer than the last dated one. Without its day a dispute is not settled, but older exports stay older.
+  const observed = (known: string | undefined) => reading.observedOn ?? (known && reading.observedFrom && reading.observedFrom > known ? reading.observedFrom : known);
   for (const row of reading.rows) groups.set(row.reference, [...groups.get(row.reference) ?? [], row]);
+  // What a newer reading showed on days that this one covers without it.
+  const newer = () => replaced ??= [...list].flatMap(([key, entry]) => entry.observedOn && reading.observedOn && reading.observedOn < entry.observedOn &&
+    !entry.pending && entry.changed !== "gone" && !groups.has(key) && dayOf(entry) >= reading.from && dayOf(entry) <= reading.through ? [entry] : []);
+  let replaced: ListedMovement[] | undefined;
   for (const [key, group] of groups) {
     const day = parseLightyearDate(group[0]!.date);
     if (key.trim() === "" || !isStrictDate(day) || !group.some(row => inOverlap(row, first, since))) continue;
@@ -114,6 +134,7 @@ export function withReading(list: MovementList, reading: Reading, since: string,
       if (!known || known.pending) next.set(key, { rows, count, pending: true });
       continue;
     }
+    if (!known && day <= covered && newer().some(entry => isReplacement({ rows, count }, entry))) { outdated.push(...group); continue; }
     if (!known || known.pending) { next.set(key, { rows, count, sinceReading: sequence, observedOn: reading.observedOn }); if (day <= covered) added.push(key); continue; }
     // Coverage is not export chronology. A file can cover the entire day and still
     // predate a correction. Only a strictly newer observation may undo a dispute.
@@ -133,7 +154,7 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     // CSV omits the instrument name. Keep the name learnt from activity even when the amounts agree.
     if (rows[0]?.security_name && !before[0]?.security_name) before[0] = { ...before[0]!, security_name: rows[0].security_name };
     const references = [...new Set([...brokerReferences(known), ...referencesOf(rows)])];
-    next.set(key, { rows: before, count, references, observedOn: reading.observedOn ?? known.observedOn, sinceReading: known.changed === "gone" ? sequence : known.sinceReading, ...(!unresolved && showsTheSame(before, rows) ? {} : { changed: rows }) });
+    next.set(key, { rows: before, count, references, observedOn: observed(known.observedOn), sinceReading: known.changed === "gone" ? sequence : known.sinceReading, ...(!unresolved && showsTheSame(before, rows) ? {} : { changed: rows }) });
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);
@@ -148,10 +169,10 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     const absentSweep = key.trim() !== "" && entry.rows.every(dateOnlySweep) &&
       !groups.get(key)?.some(row => parseLightyearDate(row.date) === day);
     if (absentSweep || (!groups.has(key) && isMovementKey(key))) {
-      next.set(key, { ...entry, observedOn: reading.observedOn ?? entry.observedOn, ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), sinceReading: entry.changed === "gone" ? entry.sinceReading : sequence, changed: "gone" });
+      next.set(key, { ...entry, observedOn: observed(entry.observedOn), ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), sinceReading: entry.changed === "gone" ? entry.sinceReading : sequence, changed: "gone" });
     }
   }
-  return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added };
+  return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added, outdated };
 }
 
 export function coveredThrough(scope: AccountScope, since: string, list?: MovementList): string {

@@ -1,4 +1,4 @@
-import { LIGHTYEAR_HAND_AMOUNT, LIGHTYEAR_ENTRY_AFTER_DAYS, LIGHTYEAR_ENTRY_BEFORE_DAYS, LIGHTYEAR_REPLACEMENT_DAYS } from "../ledger-evidence/windows.js";
+import { LIGHTYEAR_HAND_AMOUNT, LIGHTYEAR_ENTRY_AFTER_DAYS, LIGHTYEAR_ENTRY_BEFORE_DAYS } from "../ledger-evidence/windows.js";
 import { replayFrozenFx, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
 import type { ApiContext } from "../tools/crud-tools.js";
@@ -8,7 +8,7 @@ import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type LotsFact, type StartFact, type ValuationFact } from "./account-facts.js";
 import { canonicalPoolPostings, isPosting, journalBrokerNetCents, samePostings } from "./journal-evidence.js";
-import { brokerReferences, factsShown, inOverlap, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
+import { brokerReferences, factsShown, inOverlap, isReplacement, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
 import { claimOf, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
 import { earlierPool, earlierTrades, type EarlierPoolRecord } from "./earlier-records.js";
@@ -227,16 +227,6 @@ function addsUp(eur: number | undefined, rows: readonly Movement[]): string[] | 
 
 /** Every question fits one answer up to this number: the earliest ones come first. */
 const QUESTIONS_SHOWN = 20;
-
-/** A correction can change the key itself. Neither source supplies a permanent identity. */
-export function isReplacement(before: ListedMovement, after: ListedMovement): boolean {
-  if ((after.sinceReading ?? 0) < (before.sinceReading ?? 0)) return false;
-  const old = latestRows(before), next = latestRows(after), a = old[0]!, b = next[0]!;
-  if (a.type !== b.type || a.type !== "Conversion" && (a.ticker !== b.ticker || a.ccy !== b.ccy)) return false;
-  const first = lightyearTimestampSeconds(a.date), second = lightyearTimestampSeconds(b.date);
-  return first !== null && second !== null && (first === second ||
-    (Math.abs(first - second) <= LIGHTYEAR_REPLACEMENT_DAYS * 86_400 && factsShown(old) === factsShown(next)));
-}
 
 export function coverageOf(input: {
   scope: AccountScope;

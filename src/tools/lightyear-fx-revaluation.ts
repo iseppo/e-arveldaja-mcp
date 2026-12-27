@@ -26,7 +26,7 @@ import { earlierPeriods } from "../lightyear/cost-method.js";
 import { savePeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
 import { brokerSnapshot, startDigest, VALUATION, type EntryQuestion } from "../lightyear/coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
-import { earlierHeld } from "../lightyear/earlier-records.js";
+import { earlierHeld, lostValuations } from "../lightyear/earlier-records.js";
 import { openingIncomeReview } from "../lightyear/opening-income.js";
 import { residualNotes } from "../lightyear/replay.js";
 import { FX_REVIEW_MESSAGES, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "../lightyear/fx.js";
@@ -59,8 +59,12 @@ export type OpeningCarryingValue =
 function openingHistory(reading: Reading, through: string, previous: StartFact | undefined, asOf: string, scope: AccountScope, journals: Journal[]) {
   if ((!previous || through < asOf) && reading.from > addUtcDays(through, 1)) return;
   // An INITIAL entry sums up what came before its day, so on the first day read it stands for earlier movements as well.
-  const earlier = previous?.first_movement && previous.first_movement < reading.from || journals.some(j =>
-    j.registered && !j.is_deleted && (j.effective_date.slice(0, 10) < reading.from || isOpeningBalanceJournal(j) && j.effective_date.slice(0, 10) === reading.from) && j.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id)));
+  // It can lack the dimension, and then nobody knows whose balance it is.
+  const earlier = previous?.first_movement && previous.first_movement < reading.from || journals.some(j => {
+    const day = j.effective_date.slice(0, 10), initial = isOpeningBalanceJournal(j);
+    return j.registered && !j.is_deleted && (day < reading.from || initial && day === reading.from) &&
+      j.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id) || initial && !!p.amount && isPosting(p, scope.broker_account));
+  });
   if (!earlier && (!previous || reading.from <= previous.as_of || previous.usd_cents === 0 && !previous.first_movement)) return "full";
   if (previous) return "since";
 }
@@ -242,8 +246,8 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         ...(income_fee_account !== undefined ? [{ id: income_fee_account, label: "Income fee account", rejectEquity: true }] : []),
         ...(operation === "revalue" ? [{ id: fxAccount, label: "FX account", rejectEquity: true }] : []),
       ]);
-      if (kind === "income" && (broker_account === feeAccount || broker_account === income_tax_account || income_tax_account === feeAccount)) {
-        accountErrors.push("Choose distinct accounts for broker cash, withheld tax and fees.");
+      if (kind === "income" && (broker_account === feeAccount || broker_account === income_tax_account)) {
+        accountErrors.push("Choose another account than broker cash for withheld tax and fees.");
       }
       if (operation === "revalue" && fxAccount === broker_account) accountErrors.push("Choose separate broker cash and FX gain or loss accounts.");
       if (accountErrors.length > 0) return toolError({ error: "Account validation failed", details: accountErrors });
@@ -352,7 +356,9 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           }
         } else if (!previous && whole?.ok && recorded?.usd_cents === held && !unbooked.some(row => row.type === "Conversion" || normalizedCurrency(row.ccy) === "USD")) {
           // On partial readings the old carrying value is only shown for comparison.
-          kept = recorded.eur_cents;
+          const lost = held || recorded.eur_cents ? lostValuations(scope, as_of, journals) : [];
+          if (!lost.length) kept = recorded.eur_cents;
+          else if (ownValue === null) return review(scope, "usd_pool_opening_day", `An earlier version valued the USD on ${lost.slice(0, 5).join(", ")}, but the journal of that valuation is gone, not registered or changed. The recorded value of ${usd(recorded.eur_cents)} EUR may not be in the books. Restore the journal, or compare the broker account with Lightyear and pass the reconciled value as carrying_eur.`);
         }
         const value = ownValue ?? kept ?? (held === 0 ? 0 : null);
         if (value === null && !outcome.ok) return review(scope, outcome.code);
