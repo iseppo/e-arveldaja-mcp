@@ -8,6 +8,7 @@
 - **The Lightyear opening preview no longer shows a made-up difference when your books start with an opening balance.** If the reading starts on the day of that balance, the preview says that the difference is unavailable and asks for the USD held then. Read from the first deposit to compare. Details: an `INITIAL` entry on the broker account dated on the first day read counts as earlier history.
 - **A supplier invoice numbered like `OR-2026030001` no longer moves the suggested first day for Lightyear.** Details: the suggestion reads the journal postings and counts only entries on the broker account.
 - **The instructions for starting monthly booking in the middle of a month now work with a CSV.** They say to use a statement that ends with that month. The instructions for changing the cost method now say that saving the overlapping CSV also books all eligible income in it.
+- **An approved Lightyear plan no longer books at an old rate when the right one has been saved since.** This could happen when you previewed income on a day whose ECB rate was missing and another Lightyear booking saved the rate before you approved. Make a new preview, which uses the rate of the day. Details: execution returns `plan_drift`, books nothing and keeps the saved rate.
 
 ## [0.66.1] - 2026-12-27
 
