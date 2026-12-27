@@ -20,8 +20,8 @@ export interface EarlierTrade {
   reference: string; date: string; journal_id: number | null; kind: string; lightyear_account?: string; conversion_reference?: string;
   gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string };
   method_change?: { from: Method; reason: string; comparatives_considered: true };
-  monthly_summary?: { rows: Array<{ reference: string; date: string; ticker: string; quantity: number; cash_eur: number }> };
-  mixed_summary?: { document_number?: string; rows: Array<{ reference: string; date: string; tradeType: string; gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string };
+  monthly_summary?: { rows: Array<{ reference: string; date: string; datetime?: string; ticker: string; quantity: number; cash_eur: number }> };
+  mixed_summary?: { document_number?: string; rows: Array<{ reference: string; date: string; time?: string; tradeType: string; gains_method?: Method; at_par?: true; cost_basis?: { method: Method; as_of: string };
     ticker?: string; quantity?: number; conversion_reference?: string; postings?: Array<[number, number | null, string, number]> }> };
 }
 export const EARLIER_POOL_FILE = "lightyear-usd-pool.json", EARLIER_TRADES_FILE = "lightyear-trade-history.json";

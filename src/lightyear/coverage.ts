@@ -310,15 +310,17 @@ export function coverageOf(input: {
     const uniqueJournal = (ref: string, id: number) => journalRefs.get(ref)?.length === 1 && journalRefs.get(ref)![0] === id;
     const conversionNet = new Map<string, { id: number; date: string; paid: number }>();
     const converted = new Map<string, string>();
-    const match = (date: string, paid: number, id: number, ref: string, type: string, quantity?: number, ticker?: string) => {
+    const times = new Map(input.earlier.map(row => [row.reference, lightyearTimestampSeconds(row.date)]));
+    const match = (date: string, paid: number, id: number, ref: string, type: string, quantity?: number, ticker?: string, ts = pool.get(ref)?.ts) => {
       const day = byDay.get(date) ?? [];
       // Older versions could fund one order partly from USD and partly from a conversion.
       const held = pool.get(ref), exchanged = paid - (held?.eur_cents ?? 0);
       if (held?.journal_id != null && held.journal_id !== id) return;
       const conversion = converted.get(ref);
       const conversions = day.filter(c => c.kind === "conversion" && c.eur === exchanged && (!conversion || compatible(conversion, c.reference)));
-      const exchange = conversions.length === 1 ? conversions[0] : undefined;
-      const candidates = day.filter(m => {
+      // Several exchanges of one day can cost the same EUR. Only one with the USD of the movement can have paid for it.
+      const paidBy = new Map<Movement, Movement[]>();
+      let candidates = day.filter(m => {
         if (!compatible(ref, m.reference)) return false;
         if (type === "income") {
           if (m.kind !== "income" || paid <= 0 || !legacyIncomeMatches(m, byId.get(id)!, scope, paid, held)) return false;
@@ -327,9 +329,16 @@ export function coverageOf(input: {
           return held.journal_id === id && statementDayOf(held.ts) === date && held.usd_cents === m.usd && held.eur_cents === paid;
         if (!m.usd || (type === "income" && !converted.has(ref))) return m.eur === paid;
         if (exchanged === 0) return m.usd === held?.usd_cents;
-        return exchange?.usd && agreesToCent(m.usd / 100, ((held?.usd_cents ?? 0) - exchange.usd) / 100);
+        const paying = conversions.filter(({ usd }) => usd && agreesToCent(m.usd! / 100, ((held?.usd_cents ?? 0) - usd) / 100));
+        if (paying.length) paidBy.set(m, paying);
+        return paying.length > 0;
       });
+      // Movements of one day can have the same amounts. The recorded second then tells them apart, and never replaces an amount.
+      if (candidates.length > 1 && ts !== undefined) candidates = candidates.filter(m => times.get(m.reference) === ts);
       if (candidates.length !== 1) return;
+      const paying = paidBy.get(candidates[0]!) ?? conversions;
+      if (paidBy.has(candidates[0]!) && paying.length !== 1) return;
+      const exchange = paying.length === 1 ? paying[0] : undefined;
       push(matches, candidates[0]!.reference, id);
       if (exchange && converted.has(ref)) push(matches, exchange.reference, id);
     };
@@ -355,11 +364,12 @@ export function coverageOf(input: {
         if (members.reduce((sum, member) => sum + member.paid, 0) !== journalBrokerNetCents(journal, broker)) continue;
       } catch { continue; }
       for (const { row, paid } of members) {
-        if ("cash_eur" in row) match(row.date, paid, id, row.reference, "Buy", row.quantity, row.ticker);
+        const ts = lightyearTimestampSeconds("cash_eur" in row ? row.datetime ?? "" : `${row.date.split("-").reverse().join("/")} ${row.time}`) ?? undefined;
+        if ("cash_eur" in row) match(row.date, paid, id, row.reference, "Buy", row.quantity, row.ticker, ts);
         else {
           if (row.conversion_reference) converted.set(row.reference, row.conversion_reference);
           if (row.tradeType === "Conversion") conversionNet.set(row.reference, { id, date: row.date, paid });
-          else match(row.date, paid, id, row.reference, row.tradeType, row.quantity, row.ticker);
+          else match(row.date, paid, id, row.reference, row.tradeType, row.quantity, row.ticker, ts);
         }
       }
     }

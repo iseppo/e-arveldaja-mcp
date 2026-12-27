@@ -43,3 +43,52 @@ it.each(SOURCES)("Z2: an INITIAL balance from before the reading makes the diffe
   expect(partial).toHaveProperty("carrying_value_unavailable");
   expect(partial).not.toHaveProperty("carrying_value_difference");
 });
+
+it.each(SOURCES)("Z3: two equal USD receipts of one day are both booked in %s", async source => {
+  const rows = [named(twinIncome(when(0), "Dividend", "USD", 30), "DD-" + refs[0]), named(twinIncome(when(1), "Interest", "USD", 30), "IN-" + refs[1])];
+  const journals = rows.map((row, i) => ({ ...hand(9001 + i, day, posting(1120, 25), posting(i ? 8400 : 8320, -25)), document_number: "LY:" + row.rows[0]![1], title: "Lightyear tulu: " + (i ? "intress" : "AMD (US0079031078)") }));
+  const earlier = rows.map((row, i) => ({ record: "event", ts: Date.parse(when(i)) / 1000, state: "committed", journal_id: 9001 + i, pool_key: { lightyear_account, broker_account: 1120, broker_dimension_id: null },
+    effective_date: day, ref: row.rows[0]![1], kind: "distribution_in", usd_cents: 3000, eur_cents: 2500 }));
+  expect(await opening(source, rows, journals, [], earlier as never, 60)).toMatchObject({ not_booked_count: 0, target_eur: 50 });
+});
+
+for (const kind of ["Monthly", "Mixed"] as const) it.each(SOURCES)(`Z3: two equal purchases of one day in a ${kind} entry are both booked in %s`, async source => {
+  const rows = refs.map((ref, i) => named(twinOrder(when(i), "Buy", "SAP", 1, 100), "OR-" + ref)), reference = "MONTH:TESTACCT1:2026-03";
+  const common = { reference, lightyear_account, journal_id: 9001, date: mar, kind };
+  const members = refs.map((ref, i) => ({ reference: "OR-" + ref, date: day, quantity: 1, ticker: "SAP", time: `1${i}:15:01` }));
+  const record = kind === "Monthly" ? { ...common, monthly_summary: { rows: members.map(({ time, ...row }) => ({ ...row, datetime: `11/03/2026 ${time}`, cash_eur: 100 })) } }
+    : { ...common, mixed_summary: { rows: members.map(row => ({ ...row, tradeType: "Buy", postings: [[1120, null, "C", 10_000], [1550, null, "D", 10_000]] })) } };
+  const journal = { ...hand(9001, mar, posting(1120, -200), posting(1550, 200)), document_number: "LY:" + reference, title: "Lightyear 2026-03 trades (2) efs_fair_value 5ecf2253440933da" };
+  expect(await opening(source, rows, [journal], [record as never], [], 0)).toMatchObject({ not_booked_count: 0 });
+});
+
+it.each(SOURCES)("Z3: two equal EUR conversions with fees of one day are both booked in %s", async source => {
+  const rows: Twin[] = [], journals: Journal[] = [], history: unknown[] = [];
+  for (const [i, ref] of refs.entries()) {
+    const ticker = i ? "MSFT" : "AMD", usd = 120 + i, conversion = named(twinConversion(when(i), "EUR", 100, usd, 0.35), "CN-" + ref);
+    rows.push(conversion, named(twinOrder(when(i), "Buy", ticker, 1, usd), "OR-" + ref));
+    journals.push({ ...hand(9001 + i, day, posting(1550, 99.65), posting(8335, 0.35), posting(1120, -100)), document_number: "LY:OR-" + ref, title: `Lightyear Buy: 1.000000 ${ticker} (USD FX ${conversion.rows[0]![9]}) [efs_fair_value]` });
+    history.push({ kind: "Buy", date: day, reference: "OR-" + ref, lightyear_account, journal_id: 9001 + i, conversion_reference: "CN-" + ref, ticker });
+  }
+  expect(await opening(source, rows, journals, history as never, [], 0)).toMatchObject({ not_booked_count: 0 });
+});
+
+it("Z3: only the receipt of the recorded second is booked, the other equal one stays open through MCP", async () => {
+  const rows = [named(twinIncome(when(0), "Dividend", "USD", 30), "DD-" + refs[0]), named(twinIncome(when(1), "Interest", "USD", 30), "IN-" + refs[1])];
+  const journal = { ...hand(9001, day, posting(1120, 25), posting(8320, -25)), document_number: "LY:DD-" + refs[0], title: "Lightyear tulu: AMD (US0079031078)" };
+  const record = { record: "event", ts: Date.parse(when(0)) / 1000, state: "committed", journal_id: 9001, pool_key: { lightyear_account, broker_account: 1120, broker_dimension_id: null }, effective_date: day, ref: "DD-" + refs[0], kind: "distribution_in", usd_cents: 3000, eur_cents: 2500 };
+  const payload = await opening("mcp", rows, [journal], [], [record] as never, 60);
+  expect(payload.not_booked_count).toBe(1);
+  expect(JSON.stringify(payload.not_booked)).toContain("Interest 30.00 USD");
+  // A second that belongs to neither decides nothing.
+  expect(await opening("mcp", rows, [journal], [], [{ ...record, ts: record.ts + 1 }] as never, 60)).toMatchObject({ not_booked_count: 2 });
+});
+
+it.each([[121, 2], [120, 4]])("Z3: of equal EUR conversions only the one that paid the purchase is booked through MCP (USD %i)", async (spare, open) => {
+  const conversion = (i: number, usd: number) => named(twinConversion(when(i), "EUR", 100, usd, 0.35), "CN-" + refs[i]);
+  // One journal books AMD with its exchange. The second exchange and its purchase have none.
+  const rows = [conversion(0, 120), named(twinOrder(when(0), "Buy", "AMD", 1, 120), "OR-" + refs[0]), conversion(1, spare), named(twinOrder(when(1), "Buy", "MSFT", 1, spare), "OR-" + refs[1])];
+  const journal = { ...hand(9001, day, posting(1550, 99.65), posting(8335, 0.35), posting(1120, -100)), document_number: "LY:OR-" + refs[0], title: "Lightyear Buy: 1.000000 AMD (USD FX 1.2042) [efs_fair_value]" };
+  const payload = await opening("mcp", rows, [journal], [{ kind: "Buy", date: day, reference: "OR-" + refs[0], lightyear_account, journal_id: 9001, conversion_reference: "CN-" + refs[0], ticker: "AMD" }] as never, [], 0);
+  expect(payload.not_booked_count).toBe(open);
+});
