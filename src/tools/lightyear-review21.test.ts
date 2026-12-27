@@ -111,3 +111,21 @@ it.each([["on the first day read", "2026-01-01", true], ["after the first day re
     expect(given).toMatchObject({ status: "review", review_reason: { code: "usd_pool_quantity_mismatch" } });
   }
 });
+
+// The exchange lies more than two months before the valuation, so the entry of the valuation cannot book it.
+const january = "2026-01-05", paid = "2026-01-02";
+it.each([["is there", {}, 850], ["was deleted", { is_deleted: true }, undefined], ["was changed", { postings: [posting(1120, 40), posting(8500, -40)] }, undefined]])("4: a valuation of version 0.64 whose entry %s", async (_name, change, carried) => {
+  const pool_key = { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null }, ts = (iso: string) => Date.parse(iso) / 1000;
+  const journal = { ...hand(9001, mar, posting(1120, 50), posting(8500, -50)), document_number: "LY-FX:TESTACCT1:USD:" + mar, ...change } as Journal;
+  const earlier = [{ record: "event", pool_key, ref: "CN-TESTFX1", ts: ts(at(january)), kind: "conversion_in", usd_cents: 100_000, eur_cents: 80_000, state: "committed", journal_id: null },
+    { record: "checkpoint", pool_key, as_of: mar, ts: ts(mar + "T23:59:59Z"), kind: "revaluation", usd_cents: 100_000, eur_cents: 85_000, journal_id: 9001, fx_cents: 5000 }] as unknown as Books["earlier"];
+  const deposit = { ...hand(8910, paid, posting(1120, 800), posting(1020, -800, 71)), operation_type: "TRANSACTION" };
+  const env = tool("revaluation", { ...start("fifo", null, [deposit, journal]), earlier });
+  const args = { ...shown("csv", [twinDeposit(at(paid), 800), twinConversion(at(january), "EUR", 800, 1000)], mar, TODAY, begin), mode: "opening", as_of: mar };
+  const { payload } = await env.run({ ...args, dry_run: true });
+  if (carried) return expect(payload).toMatchObject({ status: "would_store_opening", target_eur: carried, carrying_value_difference: 0 });
+  expect(payload).toMatchObject({ status: "review" });
+  expect(payload.plan_handle).toBeUndefined();
+  expect(payload.review_reason).toMatchObject({ detail: expect.stringContaining("carrying_eur") });
+  expect((await env.run({ ...args, carrying_eur: 800, dry_run: true })).payload).toMatchObject({ status: "would_store_opening", target_eur: 800 });
+});

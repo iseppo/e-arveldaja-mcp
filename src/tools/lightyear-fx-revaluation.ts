@@ -26,7 +26,7 @@ import { earlierPeriods } from "../lightyear/cost-method.js";
 import { savePeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
 import { brokerSnapshot, startDigest, VALUATION, type EntryQuestion } from "../lightyear/coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
-import { earlierHeld } from "../lightyear/earlier-records.js";
+import { earlierHeld, lostValuations } from "../lightyear/earlier-records.js";
 import { openingIncomeReview } from "../lightyear/opening-income.js";
 import { residualNotes } from "../lightyear/replay.js";
 import { FX_REVIEW_MESSAGES, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "../lightyear/fx.js";
@@ -356,7 +356,9 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           }
         } else if (!previous && whole?.ok && recorded?.usd_cents === held && !unbooked.some(row => row.type === "Conversion" || normalizedCurrency(row.ccy) === "USD")) {
           // On partial readings the old carrying value is only shown for comparison.
-          kept = recorded.eur_cents;
+          const lost = held || recorded.eur_cents ? lostValuations(scope, as_of, journals) : [];
+          if (!lost.length) kept = recorded.eur_cents;
+          else if (ownValue === null) return review(scope, "usd_pool_opening_day", `An earlier version valued the USD on ${lost.slice(0, 5).join(", ")}, but the journal of that valuation is gone, not registered or changed. The recorded value of ${usd(recorded.eur_cents)} EUR may not be in the books. Restore the journal, or compare the broker account with Lightyear and pass the reconciled value as carrying_eur.`);
         }
         const value = ownValue ?? kept ?? (held === 0 ? 0 : null);
         if (value === null && !outcome.ok) return review(scope, outcome.code);

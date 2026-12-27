@@ -3,7 +3,8 @@ import { isStrictDate } from "../strict-date.js";
 import type { AccountScope } from "./account-facts.js";
 import { methodChangeSchema } from "./cost-basis.js";
 import { statementDayOf } from "./pool-order.js";
-import type { PoolPosting } from "./journal-evidence.js";
+import { journalBrokerNetCents, type PoolPosting } from "./journal-evidence.js";
+import type { Journal } from "../types/api.js";
 
 /**
  * What versions up to 0.64 saved about the USD and the orders. It is read only while the owner has not confirmed a start yet: to
@@ -14,7 +15,7 @@ export interface EarlierPoolRecord {
   postings?: readonly PoolPosting[];
   record: "event" | "checkpoint"; kind: string; ts: number; usd_cents: number; eur_cents: number;
   pool_key: { lightyear_account: string; broker_account: number; broker_dimension_id: number | null };
-  as_of?: string; ref?: string; state?: string; journal_id?: number | null; journal_broker_net_cents?: number; effective_date?: string; gains_method?: Method;
+  as_of?: string; ref?: string; state?: string; journal_id?: number | null; journal_broker_net_cents?: number; fx_cents?: number; effective_date?: string; gains_method?: Method;
 }
 export interface EarlierTrade {
   reference: string; date: string; journal_id: number | null; kind: string; lightyear_account?: string; conversion_reference?: string;
@@ -59,6 +60,14 @@ export const earlierDays = (scope: AnyScope): string[] => [
   ...earlierPool(scope).flatMap(row => [row.as_of ?? statementDayOf(row.ts), ...(row.effective_date ? [row.effective_date] : [])]),
   ...earlierTrades().flatMap(row => row.lightyear_account !== undefined && row.lightyear_account === scope.lightyear_account ? [row.date] : []),
 ];
+
+/** Days of valuations whose entry is gone, not registered or moves another amount. The books then do not hold the value recorded on that day. */
+export const lostValuations = (scope: AccountScope, as_of: string, journals: readonly Journal[]): string[] => earlierPool(scope).flatMap(row => {
+  if (row.record !== "checkpoint" || row.journal_id == null || statementDayOf(row.ts) > as_of) return [];
+  const journal = journals.find(j => j.id === row.journal_id && j.registered && !j.is_deleted);
+  try { if (journal && (row.fx_cents === undefined || journalBrokerNetCents(journal, scope) === row.fx_cents)) return []; } catch { /* An amount without a EUR value. */ }
+  return [row.as_of ?? statementDayOf(row.ts)];
+});
 
 /** The USD and its EUR value at the end of a day, added up as they were recorded. Nothing is checked: the owner compares the amounts. */
 export function earlierHeld(scope: AnyScope, as_of: string): { usd_cents: number; eur_cents: number } | undefined {
