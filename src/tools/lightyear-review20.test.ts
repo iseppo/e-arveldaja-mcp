@@ -100,3 +100,33 @@ it.each(["OR-2026030001", "CN-2026030001"])("Z4: supplier invoice %s without lis
   expect(payload.category).toBe("lightyear_start_missing");
   expect(payload.error).not.toContain("2026-03-16");
 });
+
+/** Monthly booking, a start on March 15, one purchase in March and one in April. */
+const midMonthRows = [twinDeposit(at("2026-03-16"), 500), twinOrder(at("2026-03-20"), "Buy", "SAP", 1, 100), twinOrder(at("2026-04-15"), "Buy", "SAP", 1, 125)];
+async function midMonth(source: Source) {
+  const rows = midMonthRows;
+  const books: Books = start("fifo", null, [transfer("2026-03-16", 500)]);
+  const save = async (frequency: string, effective_from: string) => (await setupPoolTool<{ saved?: boolean; error_code?: string }>("save_lightyear_booking_frequency", { broker_account: 1120, lightyear_account },
+    { store: books.env?.store, journals: [...books.env?.ledger.values() ?? books.journals ?? []] }).run({ frequency, effective_from })).payload;
+  expect((await save("monthly", "2026-03-01")).saved).toBe(true);
+  const data = (month: string) => ({ ...input({ source, from: begin, readFrom: begin, through: source === "csv" ? TODAY : month === "2026-03" ? mar : "2026-04-30", month }, [], rows), reporting_method: "efs_fair_value" });
+  const monthly = (month: string) => ({ ...data(month), monthly_mixed: { month, reconciliation_id: "REC", complete_statement_confirmed: true, balances_and_fees_reconciled: true } });
+  const { reporting_method: _method, ...read } = data("2026-04");
+  books.env = tool("revaluation", books);
+  expect((await books.env.book({ ...read, mode: "opening", as_of: "2026-03-15", expected_usd_holding: 0 })).exec.payload.status).toBe("opening_stored");
+  books.env = tool("trades", books);
+  return { books, save, data, monthly, env: books.env };
+}
+it.each(SOURCES)("Z4: after a mid-month start the instructions book the rest of March in %s", async source => {
+  const { save, data, monthly, env } = await midMonth(source);
+  const { error } = (await env.run(monthly("2026-03"))).payload;
+  expect(error).toMatch(/per_trade from 2026-03-01 and monthly from 2026-04-01.*ends on 2026-03-31.*statement_exported_on/);
+  expect((await save("per_trade", "2026-03-01")).saved).toBe(true);
+  expect((await save("monthly", "2026-04-01")).saved).toBe(true);
+  // The CSV through today shows April as well, which is booked by the month. The instructions name the reading that works.
+  if (source === "csv") expect((await env.run(data("2026-03"))).payload.category).toBe("lightyear_booking_frequency_mismatch");
+  const march = source === "mcp" ? data("2026-03")
+    : { ...input({ source, from: begin, readFrom: begin, through: mar }, [], midMonthRows), statement_exported_on: TODAY, reporting_method: "efs_fair_value" };
+  const { exec } = await env.book(march);
+  expect(env.created.map(j => j.postings), JSON.stringify(exec.payload)).toEqual([[posting(1550, 100), posting(1120, -100)]]);
+});
