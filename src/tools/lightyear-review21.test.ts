@@ -3,7 +3,7 @@ import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import type { Journal } from "../types/api.js";
 import { files, forgetBooks, input, start, TODAY, tool, type Books } from "../__fixtures__/lightyear-books.js";
-import { ecbResponse, rateFetch } from "../__fixtures__/lightyear-pool-harness.js";
+import { ecbResponse, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { at, hand, mar, posting } from "../__fixtures__/lightyear-property-history.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
 
@@ -144,4 +144,17 @@ it("6: tax and fees booked on the recommended 8610 can both be checked", async (
   expect(await check(["2.00", "10.00", "0"], posting(1120, 10), posting(8610, 2), posting(8320, -12))).toMatchObject({ checked: 1, matched_eur: 1 });
   // One account cannot tell tax from a fee.
   expect(await check(["1.00", "9.00", "2.00"], posting(1120, 9), posting(8610, 2), posting(8610, 1), posting(8320, -12))).toMatchObject({ checked: 1, matched_eur: 0, review: 1 });
+});
+
+it("7: a report shows no value for a trade that booking holds because the rate of its day is missing", async () => {
+  const rows = [twinOrder(at(day), "Buy", "AMD", 1, 110), twinOrder(at("2026-03-14"), "Buy", "AMD", 1, 110)], books = { ...start("fifo", 50_000), fetch: ecb(day) };
+  const args: Record<string, unknown> = { ...shown("csv", rows, mar, TODAY), broker_account: undefined, statement_exported_on: undefined };
+  const parsed = await tool("parse", books).text({ ...args, include_rows: true });
+  expect(parsed).toContain("no rate for this working day");
+  // Saturday takes the rate of Friday, as in the books.
+  expect(parsed).toMatch(/total_invested_eur"?: 88\b/);
+  expect(parsed).not.toMatch(/eur_amount"?: 100\b/);
+  const summary = await setupPoolTool<Record<string, unknown>>("lightyear_portfolio_summary", {}, { fetch: ecb(day) }).text({ file_path: args.file_path });
+  expect(summary).toContain("no rate for this working day");
+  expect(summary).not.toMatch(/: (?:100|188)\b/);
 });

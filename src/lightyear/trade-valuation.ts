@@ -18,6 +18,7 @@ import { statementPool } from "./statement-events.js";
 import { withDealtRates } from "./dealt-rates.js";
 import { statementDay } from "./conversion-reservations.js";
 import { replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type EcbRateRecord, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { isRateDayFor } from "../fx/target-days.js";
 import { statementDayOf } from "./pool-order.js";
 
 /** Half-up integer division for non-negative cents (BigInt, exact). */
@@ -98,8 +99,9 @@ export function withEcbValues(extraction: TradeExtractionResult, rates: FrozenFx
   const reasons = new Map<string, FxReviewReason | null>();
   const trades = extraction.trades.map(trade => {
     if (trade.fx_review_reason?.code !== "usd_pool_funded" || !trade.pool) return trade;
-    const outcome = replayFrozenFx(rates, "USD", trade.date), cents = outcome.ok ? usdCentsToEurCents(trade.pool.pool_usd_cents, outcome.rate.rate) : null;
-    const reason = !outcome.ok ? fxReason(outcome.code) : cents === null ? fxReason("trade_amount_conflict") : null;
+    const outcome = replayFrozenFx(rates, "USD", trade.date), missing = outcome.ok && !isRateDayFor(outcome.rate.rate_date, trade.date);
+    const cents = outcome.ok && !missing ? usdCentsToEurCents(trade.pool.pool_usd_cents, outcome.rate.rate) : null;
+    const reason = !outcome.ok ? fxReason(outcome.code) : missing ? fxReason("ecb_rate_day_missing") : cents === null ? fxReason("trade_amount_conflict") : null;
     reasons.set(trade.reference, reason);
     return { ...trade, fx_review_reason: reason, ...(outcome.ok && cents !== null ? { eur_amount: cents / 100, fx_rate: Number(outcome.rate.rate), fx_orientation: "foreign_per_eur" as const } : {}) };
   });
