@@ -2004,6 +2004,59 @@ describe("MCP-sourced rows", () => {
       expect(env.ledger).toHaveLength(2);
     });
 
+    // The LHV row of 03-10 is within 7 days of the period's end (03-03), so the statement is
+    // cross-source; an entry of 03-02 is 8 days from it, an entry of 03-03 exactly 7.
+    const OLDER = { from: "2026-03-01", to: "2026-03-03" };
+    const nativeRow = (env: ReturnType<typeof setup>, day: string) => {
+      const id = env.land({ accounts_dimensions_id: DIMENSION, date: day, amount: 40, cl_currencies_id: "EUR",
+        description: "Synthetic native import", ref_number: "RF18539007547034", bank_account_name: BUYER.name });
+      env.ledger.at(-1)!.status = "CONFIRMED";
+      return { id, entry: { ...movementAsCamtEntry({ id: 501, dtime: `${day}T09:00:00Z`, amount: 40, text: "Synthetic sale 9", counterparty: BUYER }), reference: "RF18539007547034" } };
+    };
+    const nativeJournal = (transactionId: number, day: string) => ({
+      id: 811, effective_date: day, registered: true, is_deleted: false, operation_type: "TRANSACTION", operations_id: transactionId, document_number: null,
+      postings: [{ accounts_id: 1020, accounts_dimensions_id: DIMENSION, type: "D", amount: 40, base_amount: 40, cl_currencies_id: "EUR", is_deleted: false }],
+    });
+
+    it.each([["2026-03-02", false], ["2026-03-03", true]] as const)("a native-import row with a payment reference on %s: held near the LHV row = %s", async (day, held) => {
+      const env = await crossSourceSetup();
+      const { id, entry } = nativeRow(env, day);
+      env.api.journals.listAllWithPostings.mockResolvedValue([nativeJournal(id, day)]);
+      const result = await env.importOnce(env.camtFor([entry], OLDER.from, OLDER.to));
+      expect(result.created).toBe(0);
+      expect(result.skipped).toHaveLength(1);
+      expect(result.skipped[0]).toMatchObject({ duplicate_transaction_ids: [id], skip_code: held ? "cross_source_ambiguous" : "camt_native_import_match" });
+    });
+
+    it("a hand-made row without a registration journal, far from the LHV row, stays held and nothing is created", async () => {
+      const env = await crossSourceSetup();
+      const { entry } = nativeRow(env, "2026-03-02");
+      const result = await env.importOnce(env.camtFor([entry], OLDER.from, OLDER.to));
+      expect(result.created).toBe(0);
+      expect(result.skipped).toHaveLength(1);
+      expect(isReview(result.skipped[0]!)).toBe(true);
+    });
+
+    it("two equal statement rows and one native-import row far from the LHV row: neither is skipped as booked", async () => {
+      const env = await crossSourceSetup();
+      const { id, entry } = nativeRow(env, "2026-03-02");
+      env.api.journals.listAllWithPostings.mockResolvedValue([nativeJournal(id, "2026-03-02")]);
+      const result = await env.importOnce(env.camtFor([entry, { ...entry, ref: "SYNTHETICREF2" }], OLDER.from, OLDER.to));
+      expect(result.created).toBe(0);
+      expect(result.skipped).toHaveLength(2);
+      expect(result.skipped.every(isReview)).toBe(true);
+    });
+
+    it.each([["2026-03-01", false], ["2026-03-03", true]] as const)("an own transfer at the edge of the statement on %s: held near the LHV row = %s", async (day, held) => {
+      const env = await crossSourceSetup();
+      env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, day)]);
+      const result = await env.importOnce(env.camtFor([movementAsCamtEntry(transfer(502, day))], OLDER.from, OLDER.to));
+      expect(result.created).toBe(0);
+      expect(result.skipped).toHaveLength(1);
+      expect(result.skipped[0]!.journal_ids).toEqual([801]);
+      expect(result.skipped[0]!.skip_code === "cross_source_ambiguous").toBe(held);
+    });
+
     /** The journal's own movement is an LHV row (an unconfirmed mirror) the CAMT import matches as a duplicate. */
     const mirrorNeighbourResult = async (journalDay: string, mirrorDay: string, missingDay: string, to: string) => {
       const env = await crossSourceSetup();

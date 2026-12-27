@@ -757,7 +757,16 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       });
       continue;
     }
-    const ambiguity = crossSource.ambiguous.get(entry);
+    // One LHV row near the period puts the whole statement in cross-source
+    // mode. An entry without an LHV row in its own settlement window can only
+    // be booked by a row of its own source, so the native-import match and an
+    // own-transfer journal prove it as in a CAMT-only import.
+    const nearLhv = () => isCrossSourceSituation([entry], ledgerTransactions, accountsDimensionsId);
+    const keyAmbiguity = crossSource.ambiguous.get(entry);
+    const provenNative = keyAmbiguity?.kind === "key" && keyAmbiguity.released_twin !== true && keyAmbiguity.ids.length === 1 &&
+      findCamtNativeImportMatch(entry, classifyCamtJournalCoverage(entry, journalCoverage), journalCoverage)?.transaction_id === keyAmbiguity.ids[0] &&
+      !nearLhv();
+    const ambiguity = provenNative ? undefined : keyAmbiguity;
     // The only booked row of this date, amount and direction is CONFIRMED and
     // its one registration journal books exactly this movement: the row is
     // booked as far as the books can tell. Without a matching reference that
@@ -899,7 +908,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // native-import match, an own-transfer journal) is no proof: review. An
     // own-transfer journal that can stand for no other movement is.
     if (crossSourceMode && (nativeMatch !== undefined || (coverage.kind === "inter_account" &&
-      !interAccountCoverageIsExclusive(entry, coverage.journal_ids[0]!, journalCoverage, completeDays)))) {
+      !interAccountCoverageIsExclusive(entry, coverage.journal_ids[0]!, journalCoverage, completeDays))) && nearLhv()) {
       const ids = nativeMatch ? [nativeMatch.journal_id] : coverage.kind === "inter_account" ? coverage.journal_ids : [];
       skipped.push({
         date: entry.date,
