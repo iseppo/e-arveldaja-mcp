@@ -350,9 +350,9 @@ export async function openingCoverage(api: ApiContext, scope: AccountScope, rows
   return { start, evidence, rates: source.rates, coverage: coverageOf({ ...source, ...evidence }) };
 }
 
-/** Opening also needs the history before the saved list begins. */
-export function rowsForOpening(list: MovementList, reading: Reading, through: string): AccountStatementRow[] {
-  const earlier = reading.rows.filter(row => !list.has(row.reference) && parseLightyearDate(row.date) <= through);
+/** Opening also needs the history before the saved list begins, but not the `outdated` rows that the list has at another time. */
+export function rowsForOpening(list: MovementList, reading: Reading, through: string, outdated: readonly AccountStatementRow[]): AccountStatementRow[] {
+  const left = new Set(outdated.map(row => row.reference)), earlier = reading.rows.filter(row => !list.has(row.reference) && !left.has(row.reference) && parseLightyearDate(row.date) <= through);
   return [...earlier, ...rowsOfList(list, reading, through)].map((row, row_index) => ({ ...row, row_index }));
 }
 

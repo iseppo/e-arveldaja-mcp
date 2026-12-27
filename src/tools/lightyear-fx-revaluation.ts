@@ -47,7 +47,7 @@ import { draftConfirmationFields, pendingDrafts, type LightyearDraftConfirmation
 import { buildLightyearExecutionPlanInput, LIGHTYEAR_FX_REVALUATION_CREATE_CATEGORY, LIGHTYEAR_FX_REVALUATION_PLAN_DOMAIN, lightyearFxRevaluationCommandId } from "./lightyear-plan.js";
 import {
   answerShape, approvedEvidence, consumePlan, executeLocked, fileInputSource, invalidArguments, LIGHTYEAR_ACCOUNT_RE, planDrift, planErrorResult, readActivity, readingNotes, readSource,
-  needsBooking, runOf, scopeOf, sourceIdentityRecord, stillOpen, validateProjectedPostings, type LightyearToolContext, type Source,
+  needsBooking, outdatedNotes, runOf, scopeOf, sourceIdentityRecord, stillOpen, validateProjectedPostings, type LightyearToolContext, type Source,
 } from "./lightyear-support.js";
 
 /** The books' USD carrying value next to an opening valuation, or why it cannot be read. */
@@ -285,7 +285,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         // The USD held: all movements of an account from its first day, or those since the start before this one.
         const sinceDay = previous?.as_of ?? as_of, through = coveredThrough(scope, sinceDay);
         const known = withReading(savedMovements(scope), reading, sinceDay, through);
-        const all = rowsForOpening(known.list, reading, as_of);
+        const all = rowsForOpening(known.list, reading, as_of, known.outdated);
         const given = args.own_entries;
         const opened = previous && !unread ? await openRun({ api, scope, reading, given, valuation: as_of, ...(frozen ? { frozen } : {}), ...(deps.ecb ? { ecb: deps.ecb } : {}) }) : undefined;
         const run = opened && !("code" in opened) ? opened : undefined;
@@ -402,7 +402,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         }
         const initial = history === "since" ? previous?.eur_position : undefined;
         const carrying = openingCarryingValue(!!evidence.unread.length, history === "full" ? upTo : initial ? later : undefined, as_of, scope, journals, start, initial);
-        const warnings = [...residualNotes(start), ...unsafeSweep ? [sweepNote] : []];
+        const warnings = [...residualNotes(start), ...outdatedNotes(known.outdated), ...unsafeSweep ? [sweepNote] : []];
         if ("carrying_value_difference" in carrying && carrying.carrying_value_difference === 0) start.balanced = true;
         const shown: Shown = {
           status: "would_store_opening", usd_amount: held / 100, target_eur: eur / 100, ...(whole?.ok ? { replay: whole.value } : {}), ...ecbOf(fxOutcomes),
