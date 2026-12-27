@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.66.1] - 2026-12-27
+
+- **Large bank imports and client balance checks finish faster.** The time spent comparing a statement with your books drops most when both hold many transactions. The results stay the same. Details: Wise and CAMT matching look rows up by identifier, date and amount instead of rereading the whole ledger for each statement row, and `compute_client_debt` reads the journal postings once for all accounts. Downloading data from e-arveldaja takes as long as before.
+- **Saved copies of e-arveldaja data expire on time.** Details: a cached answer is no longer served at the exact moment it expires. Updating a cached answer counts as recent use, so it is not dropped before older ones, and storing an answer that must not be cached removes the previous copy.
+
 ## [0.66.0] - 2026-12-27
 
 - **Review unverified Lightyear transactions by year or type before confirming the opening balance.** Use `not_booked_year` or `not_booked_kind` in the opening preview. Choose `income` to see each payment’s gross amount, tax, fees and net amount, even when payments share a movement key. Approval covers all years and types, including those hidden by filters.
