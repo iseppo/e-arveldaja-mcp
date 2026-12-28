@@ -25,7 +25,7 @@ import { CostBasisError, COST_METHOD_NAMES } from "../lightyear/cost-basis.js";
 import { earlierPeriods } from "../lightyear/cost-method.js";
 import { savePeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
 import { brokerSnapshot, startDigest, VALUATION, type EntryQuestion } from "../lightyear/coverage.js";
-import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
+import { isCashEquivalentTicker, lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "../lightyear/csv.js";
 import { earlierHeld, lostValuations } from "../lightyear/earlier-records.js";
 import { openingIncomeReview } from "../lightyear/opening-income.js";
 import { residualNotes } from "../lightyear/replay.js";
@@ -40,7 +40,7 @@ import { completeFrom } from "../lightyear/settlement.js";
 import { isWholeHistory, lastEntryDay, rowName, startOf } from "../lightyear/start.js";
 import { statementPool } from "../lightyear/statement-events.js";
 import { checkSweeps } from "../lightyear/pool-statement.js";
-import { openingReplayRows } from "../lightyear/statement-cash.js";
+import { getStatementRowCashDelta, openingReplayRows } from "../lightyear/statement-cash.js";
 import { replayUsdOpening, usdCentsToEurCents, USD_POOL_REVIEW_MESSAGES, type OpeningReplaySummary } from "../lightyear/usd-pool.js";
 import { executeLightyearJournals, executionNotes } from "./lightyear-executor.js";
 import { draftConfirmationFields, pendingDrafts, type LightyearDraftConfirmationFields } from "./lightyear-payloads.js";
@@ -164,6 +164,8 @@ export type LightyearFxRevaluationPayload = Partial<LightyearDraftConfirmationFi
   not_booked_income?: ReturnType<typeof openingIncomeReview>["not_booked_income"];
   income_deduction_summary?: ReturnType<typeof openingIncomeReview>["income_deduction_summary"];
   not_booked?: string[];
+  /** Latest ten unverified movement keys across the entire opening, newest first. */
+  latest_not_booked?: string[];
   /** Opening: the company's cost method so far, as earlier versions show it. It is saved with the start. */
   cost_method?: Array<{ method: string; from: string | null }>;
   /** Opening dry run: the books' USD carrying value and its difference to target_eur (shown, not booked). */
@@ -181,6 +183,33 @@ const usd = (cents: number) => (cents / 100).toFixed(2), PAGE = 100, INCOME_PAGE
 
 const yearOf = (row: AccountStatementRow) => parseLightyearDate(row.date).slice(0, 4);
 const kindOf = ({ type }: AccountStatementRow): NotBookedKind => type === "Buy" || type === "Sell" ? "trades" : type === "Conversion" ? "conversions" : ["Distribution", "Dividend", "Interest", "Reward"].includes(type) ? "income" : "other";
+const openingAmountsNote = "Individual rows show signed statement cash. not_booked_by_year sums absolute net amounts by currency.";
+
+function cashName(row: AccountStatementRow): string {
+  const delta = getStatementRowCashDelta(row);
+  if (!delta) return `${sandboxExternalText(row.reference)} (cash amount unavailable)`;
+  return rowName(delta.amount === row.net_amount ? row : { ...row, net_amount: delta.amount });
+}
+
+function latestNotBooked(rows: readonly AccountStatementRow[]): string[] {
+  const groups = new Map<string, AccountStatementRow[]>();
+  const timed = rows.map(row => {
+    const day = parseLightyearDate(row.date);
+    const ts = lightyearTimestampSeconds(row.date) ?? (isStrictDate(day) ? Date.parse(day) / 1000 : -Infinity);
+    return { row, ts };
+  });
+  for (const { row } of timed.sort((a, b) => b.ts - a.ts)) {
+    const group = groups.get(row.reference);
+    if (group) group.push(row);
+    else if (groups.size < 10) groups.set(row.reference, [row]);
+  }
+  return [...groups.values()].map(group => {
+    if (group.length === 1) return cashName(group[0]!);
+    if (group.length === 2 && group.every(row => row.type === "Conversion")) return group.map(cashName).join(" / ");
+    return `${sandboxExternalText(group[0]!.reference)} (${group.length} rows sharing one movement key)`;
+  });
+}
+
 function groupsOf(rows: readonly AccountStatementRow[]): NotBookedGroup[] {
   const groups = new Map<string, NotBookedGroup>(), counted = new Set<string>();
   for (const row of rows) {
@@ -431,7 +460,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
               ...(kind === "income" ? { page_income_rows: incomeRows.length } : {}) },
             not_booked: rows.map(row => {
               const count = incomeCounts.get(row.reference) ?? 0;
-              return count > 1 ? `${sandboxExternalText(row.reference)} (${count} income rows sharing one movement key)` : rowName(row);
+              return count > 1 ? `${sandboxExternalText(row.reference)} (${count} income rows sharing one movement key)` : cashName(row);
             }),
             ...(selectedIncome ? openingIncomeReview(
               selectedIncome, incomeRows, { scope, journals: throughDay, journalStates: coverage.journalStates },
@@ -449,6 +478,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
             kind === "income" ? "Use same_reference_journal_ids to inspect registered entries for that day and broker account. A reference alone does not prove a booking. Check gross income, withholding, fees and net payment before deciding." : "",
             kind === "income" ? "income_deduction_summary counts all income payments with tax or fees through the opening in the selected years, including covered payments. consistent_usd checks rounding at a common rate only. Missing evidence does not prove a deduction is absent. Omit deduction accounts when executing." : "",
             list.length ? `Could not verify the booking of ${list.length} movement(s) up to that day${page === undefined ? " (not_booked_page lists them)" : ""}. Check existing entries for corrections and duplicates before booking anything by hand.${list.some(row => row.type === "Conversion") ? " Versions up to 0.64 put a conversion and its fee into the entry of their trade. Do not book a conversion or its fee separately." : ""}` : "",
+            list.length ? openingAmountsNote : "",
             !start.balanced || unread ? "Verify the opening balance and movements against the books before confirming." : "",
             unread ? `But not all of the reading could be used: ${unread}` : history === "since" && "carrying_value_difference" in carrying ? `The cash comparison starts from the confirmed balance on ${sinceDay}.` : "",
             held === 0 && !eur ? "" : `target_eur is ${start.basis === "carried" ? "what the earlier records hold for this USD" : start.basis === "owner" ? "the owner's value" : "the ECB value of that day"}. books_carrying_value is what the broker account holds beyond Lightyear's EUR. If the owner wants another value, pass carrying_eur.`,
@@ -458,6 +488,25 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
             "No journal is booked. Set dry_run=false with the plan_handle only after the owner confirms.",
           ].filter(Boolean).join(" "),
         };
+        // Advancing the start permanently excludes intervening movements from booking.
+        // A missing comparison cannot establish that those movements are reconciled.
+        const holdOpening = "carrying_value_difference" in carrying
+          ? list.length > 0 && carrying.carrying_value_difference !== 0
+          : previous && as_of > previous.as_of && unbooked.some(row => parseLightyearDate(row.date) > previous.as_of);
+        if (holdOpening) {
+          const reason = "carrying_value_difference" in carrying
+            ? `The books differ from the opening by ${carrying.carrying_value_difference} EUR and ${list.length} movement(s) are unverified.`
+            : `The carrying value cannot be compared and advancing the start would skip unverified movements after ${sinceDay}. ${carrying.carrying_value_unavailable.message}`;
+          return review(scope, "usd_pool_opening_day",
+            `${reason} Reconcile the broker account and check the movements before setting the start. Never use carrying_eur to offset missing entries.`,
+            { ...shown, latest_not_booked: latestNotBooked(unbooked),
+              note: [
+                "No opening was saved. Review all years and kinds. latest_not_booked shows up to ten unverified movements, newest first. These amounts do not establish which entries are missing. Use not_booked_page for the full list.",
+                openingAmountsNote,
+                "An earlier version may have included conversions and fees in a trade. Check existing entries before booking anything by hand.",
+                kind === "income" ? "A reference alone does not prove a booking. Check gross income, withholding, fees and net payment. The deduction summary includes covered payments. A consistent USD rate only checks rounding. Missing evidence does not prove a deduction is absent." : "",
+              ].filter(Boolean).join(" ") });
+        }
         return {
           scope, source, fxOutcomes, shown, bound: { ...approvedEvidence({ scope, coverage, snapshot: brokerSnapshot(evidence) }, [start]), not_booked: list.map(row => row.reference), totals: groupsOf(unbooked), carrying, periods },
           execute: async () => {
@@ -583,15 +632,15 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         const result = await evaluate().catch(error => { if (error instanceof CostBasisError) return { error: planErrorResult("lightyear_activity_review", error.message) }; throw error; });
         if ("error" in result) return result.error;
         const { scope, shown, source, command, execute, fxOutcomes } = result;
-        if (!execute) return answer("DRY_RUN", scope, shown);
-        if (shown.not_booked_income) {
+        if (shown.not_booked_income || shown.latest_not_booked) {
           // Measure the whole preview before issuing a plan. Allow room for the
           // 43-character base64url handle and any quoting by the encoder.
-          const preview = answer("DRY_RUN", scope, { ...shown, plan_handle: "x".repeat(64) });
+          const preview = answer("DRY_RUN", scope, execute ? { ...shown, plan_handle: "x".repeat(64) } : shown);
           if (Buffer.byteLength(preview.content[0]!.text) > RESPONSE_BUDGETS.detail.hard) {
-            return planErrorResult("response_budget_exceeded", "This income page is too large to show in full. Filter by year or check the source statement manually. No partial details or approval handle were returned.");
+            return planErrorResult("response_budget_exceeded", "This opening page is too large to show in full. Filter by year or check the source statement manually. No partial details or approval handle were returned.");
           }
         }
+        if (!execute) return answer("DRY_RUN", scope, shown);
         const handle = runtimeSafetyContext.planStore.issue(LIGHTYEAR_FX_REVALUATION_PLAN_DOMAIN, buildLightyearExecutionPlanInput({
           normalizedArgs,
           sourceIdentities: source?.snapshot ? [sourceIdentityRecord(source.snapshot)] : [],

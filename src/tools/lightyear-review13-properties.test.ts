@@ -98,21 +98,25 @@ it(`T1: brokerless entries are identified before booking in ${trials} histories`
 it(`T2: investment-only edits before the start invalidate lots in ${trials} histories`, async () => {
   for (const seed of seeds) {
     const { cost, day, source } = generate(seed), date = day(3), row = buy(date, cost);
-    const h = history(seed, cost * 100, cost * 90, [hand(8960, date, posting(1550, cost * .9), posting(1120, -cost * .9))]);
-    const args = reading([row], mar, source), lot = (cents: number) => ({ ...basis, as_of: mar,
+    const deposit = twinDeposit(at("2026-03-02"), cost, "USD");
+    const transfer = { ...hand(8959, "2026-03-02", posting(1120, cost * .9), posting(1020, -cost * .9)), operation_type: "TRANSACTION" };
+    const h = history(seed, 0, 0, [transfer, hand(8960, date, posting(1550, cost * .9), posting(1120, -cost * .9))]);
+    const args = reading([deposit, row], mar, source), lot = (cents: number) => ({ ...basis, as_of: mar,
       lots: [{ isin: "US0079031078", acquired_on: date, quantity: "1", reference: "AMD", carrying_cents: cents }] });
-    expect((await h.call({ ...args, ...value(mar, 0), mode: "opening", carrying_eur: 0 }, "revaluation")).result.status).toBe("opening_stored");
-    expect(h.live()).toMatchObject([{ postings: [posting(1550, cost * .9), posting(1120, -cost * .9)] }]);
+    const opened = await h.call({ ...args, ...value(mar, 0), mode: "opening", carrying_eur: 0 }, "revaluation");
+    expect(opened.dry, opened.text).toMatchObject({ carrying_value_difference: 0 });
+    expect(opened.result.status).toBe("opening_stored");
+    expect(h.live()).toMatchObject([transfer, { postings: [posting(1550, cost * .9), posting(1120, -cost * .9)] }]);
     await h.call({ ...args, cost_basis: lot(cost * 90) });
-    await h.check(1, 0, 0, 0, [cost * 90]);
+    await h.check(2, 0, 0, 0, [cost * 90]);
     h.ledger().set(8960, hand(8960, date, posting(1550, cost * .8), posting(8500, cost * .1), posting(1120, -cost * .9)));
-    const full = reading([row, order(day(5), "AMD", cost + 10, "Sell")], jun, source);
+    const full = reading([deposit, row, order(day(5), "AMD", cost + 10, "Sell")], jun, source);
     const held = await h.call(full);
     expect(held.created, held.text).toHaveLength(0);
     expect(held.text).toMatch(/confirm.*lots|reconcile.*positions/i);
     const sold = await h.call({ ...full, cost_basis: lot(cost * 80) });
     expect(sold.created, sold.text).toMatchObject([{ postings: expect.arrayContaining([posting(1120, cost * .8 + 8), posting(1550, -cost * .8), posting(8330, -8)]) }]);
-    await h.check(2, 0, (cost + 10) * 100, (cost + 10) * 80, []);
+    await h.check(3, 0, (cost + 10) * 100, (cost + 10) * 80, []);
   }
 }, 600_000);
 

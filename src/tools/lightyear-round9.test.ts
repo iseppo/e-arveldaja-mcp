@@ -3,7 +3,7 @@ import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { book, content, times, files, forgetBooks, held, input, journals, keyOf, moveBooks, named, oldBooks, open, OTHER_ID, start, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
-import { twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { twinConversion, twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { poolOpening, POOL_KEY } from "../__fixtures__/lightyear-pool-harness.js";
 import type { EarlierPoolRecord } from "../lightyear/earlier-records.js";
 import { movementStore } from "../lightyear/movement-list.js";
@@ -190,8 +190,11 @@ describe("review 9, second part", () => {
       { ...common, ref: purchase.ref, kind: "buy_relief", usd_cents: -2000, eur_cents: -1600, document_number: `LY:${purchase.ref}`, journal_id: 8001, journal_broker_net_cents: -1600, effective_date: "2026-03-10",
         postings: postings.map(({ accounts_id, type, amount }) => ({ accounts_id, accounts_dimensions_id: null, type, amount_cents: Math.round(amount * 100) })) }] as unknown as EarlierPoolRecord[];
     const journal = { id: 8001, document_number: `LY:${purchase.ref}`, title: "Lightyear Buy: 1.000000 MSFT", operation_type: "ENTRY", effective_date: "2026-03-10", registered: true, is_deleted: false, postings } as unknown as Journal;
-    const books: Books = { ...start("fifo", 10000, [journal]), earlier }, small = rowsOf([{ at: "2026-04-10T09:00:00Z", kind: "buy", usd: 1000 }], 30);
-    const all = [...rows, ...small], opened = await open(all, MARCH, books, "2026-03-31");
+    const deposit = hand("2026-02-26", { 1120: 80, 1020: -80 }, { id: 8000, operation_type: "TRANSACTION" });
+    const first = [twinDeposit("2026-02-26T08:00:00Z", 80), twinConversion("2026-02-27T09:00:00Z", "EUR", 80, 100)];
+    const books: Books = { ...start("fifo", 10000, [deposit, journal]), earlier }, small = rowsOf([{ at: "2026-04-10T09:00:00Z", kind: "buy", usd: 1000 }], 30);
+    const all = [...rows, ...small], opened = await open(all, { ...MARCH, from: "2026-02-01" }, books, "2026-03-31", first);
+    expect(opened.text).toContain('"carrying_value_difference":0');
     expect(opened.unopened, opened.text).toBeUndefined();
     const april = await book(all, APRIL, ["trades"], opened);
     expect(made(april).map(lines), april.text).toEqual([{ 1550: 8, 1120: -8 }]);

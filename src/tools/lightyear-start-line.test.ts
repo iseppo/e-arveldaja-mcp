@@ -9,6 +9,7 @@ import { MAX_JSON_INPUT_SIZE } from "./crud/shared.js";
 import { files, forgetBooks, freshBooks, input, oldBooks, start, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Spec } from "../__fixtures__/lightyear-moves.js";
 import { twinDeposit } from "../__fixtures__/lightyear-twin.js";
+import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 
 vi.mock("../bounded-read.js", async () => {
   const actual = await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js");
@@ -33,6 +34,13 @@ const confirm = async (books: Books, rows: typeof USD, part: Part, as_of: string
   return { env, ...await env.book({ ...input(part, rows, first), mode: "opening", as_of, ...more }) };
 };
 
+const whole = () => [twinDeposit("2026-03-02T08:00:00Z", 1000)];
+const reconciled = (usd: number | null) => start("fifo", usd, [
+  hand(8901, "2026-03-02", posting(1120, 1000), posting(1020, -1000, 71)),
+  hand(8902, "2026-03-03", posting(8335, 0.28), posting(1120, -0.28)),
+  hand(8903, "2026-03-20", posting(1550, 32), posting(1120, -32)),
+]);
+
 describe("the start line of a Lightyear account", () => {
   it.each(SOURCES)("nothing is booked before the owner has confirmed it, in any tool (%s)", async source => {
     for (const name of ["trades", "distributions"] as const) {
@@ -54,9 +62,9 @@ describe("the start line of a Lightyear account", () => {
   it("asks for the USD held when the reading does not start with the account, and compares it when it does", async () => {
     const asked = await confirm(start("fifo", null), USD, { ...MARCH, from: "2026-03-10" }, "2026-03-31");
     expect(JSON.stringify(asked.dry.payload)).toContain("expected_usd_holding");
-    const whole = [twinDeposit("2026-03-02T08:00:00Z", 1000)], differs = await confirm(start("fifo", null), USD, MARCH, "2026-03-31", { expected_usd_holding: 61 }, whole);
+    const differs = await confirm(reconciled(null), USD, MARCH, "2026-03-31", { expected_usd_holding: 61 }, whole());
     expect(differs.dry.payload).toMatchObject({ status: "review", review_reason: { code: "usd_pool_quantity_mismatch" } });
-    expect((await confirm(start("fifo", null), USD, MARCH, "2026-03-31", {}, whole)).exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 60 });
+    expect((await confirm(reconciled(null), USD, MARCH, "2026-03-31", {}, whole())).exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 60 });
   });
   it("cannot be later than what has settled, and says from which day it can", async () => {
     vi.setSystemTime(new Date("2026-04-05T12:00:00Z"));
@@ -81,7 +89,8 @@ describe("the start line of a Lightyear account", () => {
     expect((stored as { basis?: string }).basis).toBe(basis);
   });
   it("can be confirmed again on a later day, but not before something that was valued from it", async () => {
-    const { exec, env } = await confirm(start("fifo", 0), USD, { ...MARCH, from: "2026-02-15", through: "2026-04-30" }, "2026-04-15");
+    const { exec, env } = await confirm(reconciled(0), USD, { ...MARCH, from: "2026-02-15", through: "2026-04-30" }, "2026-04-15", {}, whole());
+    expect(exec.payload.carrying_value_difference).toBe(0);
     expect(exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 60 });
     const back = await env.run({ ...input({ ...MARCH, from: "2026-02-15", through: "2026-04-30" }, USD), mode: "opening", as_of: "2026-04-10", dry_run: true });
     expect(back.payload).toMatchObject({ status: "review", review_reason: { code: "usd_pool_opening_exists" } });

@@ -75,6 +75,26 @@ it("preserves partial evidence and distinguishes a missing date from a missing a
   expect(check([{ ...inline, postings: inline.postings.map(p => ({ ...p, base_amount: p.amount + 1 })) }])).toMatchObject({ status: "review" });
 });
 
+it("hints at a single scoped off-day receipt without treating it as reconciled", () => {
+  const off = { ...receipt(), effective_date: "2026-02-02" };
+  for (const candidate of [off, { ...inline, effective_date: off.effective_date }]) {
+    expect(check([candidate])).toMatchObject({ status: "review", reason: "date_mismatch",
+      receipt_journal_id: candidate.id, receipt_journal_date: off.effective_date });
+  }
+  for (const candidates of [
+    [off, tax], [off, off], [{ ...off, registered: false }], [{ ...off, effective_date: "2026-02-30" }],
+    [{ ...journal(1, posting(1120, 10, 72), posting(8320, -10)), effective_date: off.effective_date }],
+    [{ ...journal(1, posting(1120, 10, 71), posting(1120, -10, 72)), effective_date: off.effective_date }],
+    [{ ...tax, effective_date: off.effective_date }],
+  ]) {
+    const result = check(candidates);
+    expect(result).toMatchObject({ status: "review", reason: "date_mismatch" });
+    expect(result).not.toHaveProperty("receipt_journal_id");
+    expect(result).not.toHaveProperty("receipt_journal_date");
+  }
+  expect(check([off], row, { journalStates: new Map([[1, "assigned"]]) })).not.toHaveProperty("receipt_journal_id");
+});
+
 it("never endorses an owner assignment to a different movement", () => {
   const journalStates = new Map([[4, "assigned" as const]]);
   expect(check([inline], row, { journalStates })).toMatchObject({ status: "review" });

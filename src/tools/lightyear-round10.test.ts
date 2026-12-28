@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
-import { book, content, conserved, files, forgetBooks, input, keyOf, named, open, start, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
+import { book, content, conserved, files, forgetBooks, input, keyOf, named, open, openings, start, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
-import { twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { twinConversion, twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { BANK_JOURNAL, POOL_KEY } from "../__fixtures__/lightyear-pool-harness.js";
 import { earlierTradeStore, type EarlierPoolRecord, type EarlierTrade } from "../lightyear/earlier-records.js";
 import { movementStore } from "../lightyear/movement-list.js";
@@ -192,9 +192,15 @@ describe("round 10: what a reading shows", () => {
 describe("round 10: the start line and valuations", () => {
   const usdBuy = rowsOf([{ at: "2026-04-10T09:00:00Z", kind: "buy", usd: 10000, fee: 100 }], 3);
   it.each(SOURCES)("the start lies on or after a valuation that these tools booked (%s)", async source => {
-    const rows = [...rowsOf([{ at: "2026-02-27T09:00:00Z", kind: "in", usd: 11250, fee: 28 }]), ...usdBuy], key = keyOf(rows[0]!);
+    // EUR 100 bought USD 112.50, worth EUR 90 at the March closing rate.
+    const at = "2026-02-27T09:00:00Z";
+    const twin = twinConversion(at, "EUR", 100.28, 112.5, 0.28);
+    const conversion = { ...movement({ id: 1, at, kind: "in", usd: 11250, fee: 28 }), eur: -10028, twin, ref: twin.rows[0]![1] };
+    const rows = [conversion, ...usdBuy], key = keyOf(conversion);
     const entries = [entry(8970, "2026-02-27", { 8335: 0.28, 1120: -0.28 }, { document_number: `LY:${key}` }), entry(8971, "2026-03-31", { 8500: 10, 1120: -10 }, { document_number: "LY-FX:TESTACCT1:USD:2026-03-31", title: "Lightyear USD" })];
-    const after = await book(rows, { ...MARCH, source, from: "2026-02-01", readFrom: "2026-02-01", through: "2026-04-30" }, ["trades"], { ...start("fifo", null, entries), unseen: 0 }, { first: [twinDeposit("2026-02-26T08:00:00Z", 90.28)] });
+    entries.push(entry(8969, "2026-02-26", { 1120: 100.28, 1020: -100.28 }, { operation_type: "TRANSACTION" }));
+    const after = await book(rows, { ...MARCH, source, from: "2026-02-01", readFrom: "2026-02-01", through: "2026-04-30" }, ["trades"], { ...start("fifo", null, entries), unseen: 0 }, { first: [twinDeposit("2026-02-26T08:00:00Z", 100.28)] });
+    expect(openings(after)).toMatchObject([{ as_of: "2026-03-31", eur_cents: 9000, usd_cents: 11250, balanced: true }]);
     expect(after.log).toMatch(/as_of 2026-03-31/);
     expect(made(after).map(journal => lines(journal)[8500]), after.text).toEqual([undefined]);
   });

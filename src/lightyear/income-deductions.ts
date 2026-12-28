@@ -29,6 +29,7 @@ export interface IncomeDeductionCheck {
   status: "matched_eur" | "consistent_usd" | "review";
   reason?: string;
   receipt_journal_id?: number;
+  receipt_journal_date?: string;
   tax?: Charge;
   fee?: Charge;
 }
@@ -83,7 +84,19 @@ export function incomeDeductionChecks(rows: readonly AccountStatementRow[], evid
     if (occurrences.get(ref) !== 1) return review("ambiguous_reference");
     const candidates = byRef.get(ref);
     if (!candidates) return review("no_linked_entry");
-    if (candidates.some(j => j.effective_date?.slice(0, 10) !== date)) return review("date_mismatch");
+    if (candidates.some(j => j.effective_date?.slice(0, 10) !== date)) {
+      // Only a navigation hint. A different day always blocks reconciliation.
+      const mismatch = review("date_mismatch");
+      if (candidates.length !== 1) return mismatch;
+      const journal = candidates[0]!, id = journal.id, day = journal.effective_date;
+      if (!id || id < 0 || !Number.isSafeInteger(id) || !isStrictDate(day) || journal.registered !== true ||
+        journalStates.get(id) === "assigned" || !journal.postings?.length || !isEurJournal(journal)) return mismatch;
+      const broker = journal.postings.filter(p => !p.is_deleted && p.accounts_id === scope.broker_account);
+      const debit = broker[0];
+      if (broker.length !== 1 || !debit || debit.type !== "D" || !cents(debit.amount) ||
+        !isPosting(debit, scope.broker_account, scope.broker_dimension_id)) return mismatch;
+      return { ...mismatch, receipt_journal_id: id, receipt_journal_date: day };
+    }
     if (candidates.some(j => j.registered !== true)) return review("unregistered_entry");
     if (new Set(candidates.map(j => j.id)).size !== candidates.length) return review("ambiguous_reference");
     const state = evidence.statementState?.(row.reference);

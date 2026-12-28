@@ -204,6 +204,8 @@ it("X5 b: exclude an unrelated draft at a later opening", async () => {
   const env = tool("revaluation", start("fifo", null, [deposit(first, 500)])), rows = [cash(first, 500)];
   await env.book({ ...data(rows), ...opening, as_of: mar });
   env.ledger.set(9991, { ...hand(9991, "2026-03-25", posting(1550, 420), posting(1020, -420, 71)), title: "Other SAP", registered: false });
+  env.ledger.set(8960, { ...hand(8960, "2026-04-15", posting(1550, 100), posting(1120, -100)),
+    title: "Lightyear Buy: 1.000000 SAP [efs_fair_value]", document_number: "LY:OR-9SLK3PQ7RT" });
   const args = { ...data([...rows, order("2026-04-15", "SAP", 100)], apr), ...opening, as_of: apr };
   const held = await env.book(args);
   const fixed = await env.book({ ...args, own_entries: [identify(held.dry.payload, 9991)] });

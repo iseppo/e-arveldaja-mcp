@@ -156,9 +156,16 @@ it("S8 a backdated draft assigned to a later purchase must register before valua
 });
 
 it("b6 the owner can separate residual EUR when opening over hand entries", async () => {
-  const call = books(10000, [hand("2026-03-10", { 1120: -80, 1550: 80 }), hand("2026-03-13", { 1120: 80, 8320: -80 }, { id: 8961 })]);
-  const rows = [amd("03-10"), twinIncome(time("03-13"), "Dividend", "USD", 100)];
+  // The February USD 100 cost EUR 90. The March purchase uses EUR 80, leaving EUR 10 at zero USD.
+  const call = books(10000, [
+    hand("2026-02-16", { 1120: 90, 1020: -90 }, { id: 8959, operation_type: "TRANSACTION", document_number: "DEP-1" }),
+    hand("2026-03-10", { 1120: -80, 1550: 80 }),
+    hand("2026-03-13", { 1120: 80, 8320: -80 }, { id: 8961 }),
+  ]);
+  const rows = [twinDeposit(time("02-16"), 90), twinConversion(time("02-17"), "EUR", 90, 100),
+    amd("03-10"), twinIncome(time("03-13"), "Dividend", "USD", 100)];
   const saved = await call("fx_revaluation", rows, { mode: "opening", ...fx(mar, 100), carrying_eur: 90, residual_eur: 10 }, mar);
+  expect(saved.dry).toMatchObject({ books_carrying_value: 90, carrying_value_difference: 0 });
   expect(saved.result.status).toBe("opening_stored");
   expect(JSON.stringify(saved.dry)).toContain("10.00 EUR");
   postings((await call("trades", [...rows, amd("04-15")], {})).created, { 1550: 80, 1120: -80 });

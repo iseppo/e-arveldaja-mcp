@@ -84,7 +84,8 @@ it.each(["reference", "Lightyear AMD", "Lightyear SAP"])("b1 a rare3 b rare2 c r
   const journal = { ...hand("2026-03-27", { 1550: amount, [separate ? 1120 : 1020]: -amount }), title };
   const rows = [twinDeposit(at("03-23"), amount), ...sap ? [] : [twinConversion(at("03-24"), "EUR", 90, 100)], twinOrder(at("03-27"), "Buy", sap ? "SAP" : "AMD", 1, 100)];
   const lots = (n: number) => cost(n, "fifo", sap ? "DE0007164600" : "US0079031078", "2026-03-27");
-  const opened = await call(start("fifo", null, [journal]), rows, csv, open, "revaluation");
+  const journals = separate ? [hand("2026-03-23", { 1120: amount, 1020: -amount }, 8903), journal] : [journal];
+  const opened = await call(start("fifo", null, journals), rows, csv, open, "revaluation");
   expect(opened.exec.status, opened.text).toBe("opening_stored");
   const saved = await call(opened, rows, csv, lots(amount));
   expect(saved.exec.cost_basis?.closing_lots, saved.text).toMatchObject([{ carrying_cents: amount * 100 }]);

@@ -32,8 +32,34 @@ function opening(count = 1) {
   return { ...input({ source: "csv", from: "2025-12-01", through: "2026-03-31" }, [], rows), mode: "opening", as_of: "2026-03-31", expected_usd_holding: 0 };
 }
 
+it("keeps a proven carrying difference in review even when the page hides all unresolved movements", async () => {
+  const env = tool("revaluation", start("fifo", null));
+  const args = { ...opening(), not_booked_year: "2024", not_booked_kind: "income" };
+  const { payload } = await env.run(args);
+  expect(payload).toMatchObject({
+    status: "review", not_booked_count: 3, not_booked_view: { count: 0 },
+    carrying_value_difference: -462, books_carrying_value: -462,
+    latest_not_booked: [expect.stringContaining("2026-03-02"), expect.stringContaining("2026-03-01"), expect.stringContaining("2025-12-05")],
+  });
+  expect(payload.plan_handle).toBeUndefined();
+  const override = await env.run({ ...args, carrying_eur: -461.99 });
+  expect(override.payload).toMatchObject({ status: "review", carrying_value_difference: -0.01 });
+  expect(override.payload.plan_handle).toBeUndefined();
+  const many = await env.run(opening(21));
+  expect(many.payload.latest_not_booked).toHaveLength(10);
+  expect(many.payload.latest_not_booked).toMatchObject(Array.from({ length: 10 }, (_, n) => expect.stringContaining(`T10${20 - n}00`)));
+  expect(factsOf("start")).toEqual([]);
+  expect(env.created).toEqual([]);
+});
+
+// A legacy aggregate matches the EUR cash, without identifying individual movements.
+function reconciledOpening(count: number) {
+  const cash = 500 + 3 - 45 + count * 4;
+  return tool("revaluation", start("fifo", null, [hand(9001, "2026-03-31", posting(1120, cash), posting(1020, -cash, 71))]));
+}
+
 it("filters the complete list before paging and keeps overall totals and approval intact", async () => {
-  const env = tool("revaluation", start("fifo", null)), args = opening(21);
+  const env = reconciledOpening(21), args = opening(21);
   const { payload: all } = await env.run(args);
   expect(all.not_booked_count).toBe(23);
   expect(all.not_booked).toBeUndefined();
@@ -72,8 +98,9 @@ it("filters the complete list before paging and keeps overall totals and approva
 });
 
 it("keeps movements outside the selected kind in the approval evidence", async () => {
-  const env = tool("revaluation", start("fifo", null));
+  const env = reconciledOpening(1);
   const { payload } = await env.run({ ...opening(1), not_booked_kind: "trades" });
+  expect(payload.plan_handle).toBeDefined();
   expect(payload.not_booked).toHaveLength(1);
   expect(factsOf("start")).toEqual([]);
   const stale = await env.run({ ...opening(2), dry_run: false, plan_handle: payload.plan_handle });
@@ -105,7 +132,48 @@ it("counts a conversion once while retaining both currencies in the overall summ
     mode: "opening", as_of: "2026-03-31", expected_usd_holding: 100, not_booked_kind: "conversions" });
   expect(payload).toMatchObject({
     not_booked_view: { count: 1, pages: 1 }, not_booked: [expect.stringContaining("Conversion")],
+    latest_not_booked: [expect.stringMatching(/-81\.00 EUR.*100\.00 USD/s)],
     not_booked_by_year: [{ year: "2026", kind: "conversions", count: 1, total: { EUR: 80, USD: 100 } }],
+  });
+});
+
+it.each(["2026-02-28", "2026-03-01"])("an unavailable comparison checks movements strictly after the existing start (%s)", async day => {
+  const deposit = hand(8901, "2026-01-03", posting(1120, 500), posting(1020, -500, 71));
+  const env = tool("revaluation", start("fifo", 10000, [deposit]));
+  const rows = [twinIncome(day + "T10:00:00Z", "Interest", "EUR", 5)];
+  const args = { ...input({ ...march, from: "2026-02-15" }, [], rows), mode: "opening", as_of: march.through,
+    expected_usd_holding: 100, carrying_eur: 90 };
+  const { payload } = await env.run(args);
+  expect(payload, JSON.stringify(payload)).toMatchObject({
+    carrying_value_unavailable: { reason: "eur_replay_unproven" }, not_booked_count: day > "2026-02-28" ? 1 : 0,
+  });
+  if (day > "2026-02-28") {
+    expect(payload.status).toBe("review");
+    expect(payload.plan_handle).toBeUndefined();
+    expect(payload.latest_not_booked).toHaveLength(1);
+  } else expect(payload.plan_handle).toBeDefined();
+  expect(factsOf("start")).toMatchObject([{ as_of: "2026-02-28" }]);
+  expect(env.created).toEqual([]);
+});
+
+it("orders a date-only movement with its own day in the latest list", async () => {
+  const env = tool("revaluation", start("fifo", null));
+  const later = twinIncome("2026-03-03T10:00:00Z", "Interest", "USD", 3);
+  later.rows[0]![0] = "03/03/2026";
+  const rows = [twinDeposit("2026-03-01T10:00:00Z", 200), twinOrder("2026-03-02T10:00:00Z", "Buy", "SAP", 1, 45), later];
+  const { payload } = await env.run({ ...input(march, [], rows), mode: "opening", as_of: march.through, expected_usd_holding: 0 });
+  expect(payload.latest_not_booked, JSON.stringify(payload)).toEqual([expect.stringContaining("2026-03-03"), expect.stringContaining("2026-03-02")]);
+});
+
+it("shows the purchase cash outflow including the fee while the opening is held", async () => {
+  const env = tool("revaluation", start("fifo", null));
+  const rows = [twinDeposit("2026-03-01T10:00:00Z", 200), twinOrder("2026-03-02T10:00:00Z", "Buy", "SAP", 1, 156.36, .16)];
+  const { payload } = await env.run({ ...input(march, [], rows), mode: "opening", as_of: march.through, expected_usd_holding: 0 });
+  expect(payload).toMatchObject({
+    status: "review", latest_not_booked: [expect.stringContaining("-156.52 EUR")],
+    not_booked: [expect.stringContaining("-156.52 EUR")],
+    not_booked_by_year: [{ total: { EUR: 156.36 } }],
+    note: expect.stringContaining("absolute net amounts"),
   });
 });
 
@@ -207,6 +275,7 @@ it("keeps every income payment and broker reference for one paged movement key",
     not_booked_count: 1, not_booked_by_year: [{ count: 1, total: { USD: 220 } }],
     not_booked_view: { count: 1, pages: 1, page_income_rows: 2 },
     not_booked: [expect.stringContaining("2 income rows")],
+    latest_not_booked: [expect.stringContaining("2 rows sharing one movement key")],
     not_booked_income: [
       { broker_reference: expect.stringContaining(pair[0]!.ref), gross_amount: 100, net_amount: 100 },
       { broker_reference: expect.stringContaining(pair[1]!.ref), gross_amount: 120, net_amount: 120 },
@@ -227,7 +296,9 @@ it("refuses an oversized income page instead of returning part of a group", asyn
 });
 
 it("refuses a grouped income page over the byte limit before issuing a handle", async () => {
-  const env = tool("revaluation", start("fifo", null));
+  // The legacy aggregate posted 119.50 EUR for 150 USD. The reporting-day rate gives 120 EUR.
+  const receipt = hand(9001, "2026-03-12", posting(1120, 119.50), posting(8320, -119.50));
+  const env = tool("revaluation", start("fifo", null, [receipt]));
   const many = Array.from({ length: 150 }, (_, i) => interest(i + 1, 100));
   const args = { ...input(march, many), mode: "opening", as_of: march.through, expected_usd_holding: 150 };
   const issue = vi.spyOn(ExecutionPlanStore.prototype, "issue");
@@ -239,7 +310,10 @@ it("refuses a grouped income page over the byte limit before issuing a handle", 
     expect(payload.plan_handle).toBeUndefined();
     expect(payload.not_booked_income).toBeUndefined();
     expect(payload.not_booked).toBeUndefined();
-    expect((await env.run(args)).payload.plan_handle).toBeDefined();
+    expect((await env.run(args)).payload.plan_handle).toBeUndefined();
+    const reconciled = await env.run({ ...args, carrying_eur: 119.50 });
+    expect(reconciled.payload).toMatchObject({ carrying_value_difference: 0, not_booked_count: 1 });
+    expect(reconciled.payload.plan_handle).toBeDefined();
     expect(issue).toHaveBeenCalledTimes(1);
   } finally { issue.mockRestore(); }
 });

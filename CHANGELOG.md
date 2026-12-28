@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.68.0] - 2026-12-29
+
+- **Lightyear pauses the opening when the EUR carrying values differ and movements remain unverified.** If the comparison is unavailable, you also cannot advance an existing start past unverified movements. The preview withholds the approval handle and shows up to ten of the newest unverified movements. Both lists show signed cash amounts for individual movements. Yearly totals still sum absolute net amounts by currency.
+- **The Lightyear income preview distinguishes net-only receipts, missing links and separately linked deductions.** A payment with a different journal date stays under review. When a single receipt can be identified on the broker account and dimension, the preview shows its ID and date.
+
 ## [0.67.3] - 2026-12-28
 
 - **Your company’s activity log follows the same credentials when the connection name changes.** The server now applies a previously verified company name on first use and remembers each company when you reuse a connection name. If it cannot establish which company owns an older file, it keeps the histories separate. Use `list_audit_logs` to find older files and `get_session_log` with `connection:env` to read the current connection named `env`.

@@ -6,6 +6,7 @@ import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { resetAccountingRulesCache } from "../accounting-rules.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
+import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "../__fixtures__/lightyear-pool-harness.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinPlan, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { useMovementKeys } from "../__fixtures__/lightyear-names.js";
@@ -541,7 +542,10 @@ describe("what the owner confirmed is what is used", () => {
     const changed = [...twins, twinDeposit("2026-02-10T09:00:00Z", 1000)];
     const args = (all: readonly Twin[]) => ({ ...input("mcp", all, "2026-03-01", "2026-03-31", "2020-01-01"), mode: "opening", as_of: "2026-02-28" });
     const opening = tool<LightyearFxRevaluationPayload>("revaluation", undefined, null);
+    opening.ledger.set(8100, { ...hand(8100, "2025-01-02", posting(1120, 5000), posting(1020, -5000)), operation_type: "TRANSACTION" });
+    opening.ledger.set(8101, hand(8101, "2025-02-10", posting(8335, 1), posting(1120, -1)));
     const dry = await opening.run(args(twins));
+    expect(dry.payload).toMatchObject({ books_carrying_value: 400, carrying_value_difference: 0 });
     expect(dry.payload.status, JSON.stringify(dry.payload)).toBe("would_store_opening");
     const exec = await opening.run({ ...args(changed), dry_run: false, plan_handle: dry.payload.plan_handle });
     expect((exec.payload as unknown as Payload).category, JSON.stringify(exec.payload)).toBe("plan_drift");

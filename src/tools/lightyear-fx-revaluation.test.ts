@@ -9,6 +9,7 @@ import { parseAccountStatement } from "../lightyear/csv.js";
 import { bookedIncome, refOf, poolEnd } from "../__fixtures__/lightyear-pool-view.js";
 import type { LightyearDistributionsPayload, LightyearFxRevaluationPayload } from "./lightyear-investments.js";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 
 vi.mock("../bounded-read.js", async () => {
   const actual = await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js");
@@ -441,17 +442,18 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
       postings: [{ accounts_id: 1120, type: cents >= 0 ? "D" : "C", amount: Math.abs(cents) / 100 }],
     });
 
-    it("shows the books' carrying value and its difference to target_eur", async () => {
+    it("shows the books' carrying value and holds the opening when it differs from target_eur", async () => {
       mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(OPENING_ROWS), "utf8"));
       // Books: 1000.50 EUR on the broker account at 30.09; Lightyear's EUR cash then is 1000 − 89 = 911.
       const env = setup({ pool: [], rate: "1.1236", journals: [brokerJournal(601, "2026-09-02", 100050), brokerJournal(602, "2026-10-05", 5000)] });
       const dry = await env.run({ dry_run: true, mode: "opening", as_of: "2026-09-30", expected_usd_holding: undefined });
       expect(dry.payload).toMatchObject({
-        status: "would_store_opening", target_eur: 89,
+        status: "review", review_reason: { code: "usd_pool_opening_day" }, target_eur: 89,
         books_carrying_value: 89.5, carrying_value_difference: 0.5,
         carrying_value_basis: { broker_balance_eur: 1000.5, lightyear_eur_cash: 911 },
       });
       expect(dry.payload.carrying_value_unavailable).toBeUndefined();
+      expect(dry.payload.plan_handle).toBeUndefined();
     });
 
     it.each([true, false])("preserves the opening preview without unverified carrying values (registered %s)", async registered => {
@@ -523,12 +525,16 @@ describe("book_lightyear_fx_revaluation — astra review 2026-11-04", () => {
     mockedResolveFileInput.mockImplementation(async (input: string) => ({ path: input }));
     mockedReadFileCapped.mockResolvedValue(Buffer.from(statement(rows), "utf8"));
     const fetch = rateFetch("1");
-    const opening = setupPoolTool<LightyearFxRevaluationPayload>("book_lightyear_fx_revaluation", { broker_account: 1120 }, { fetch });
+    const journals = [
+      hand(601, "2026-09-02", posting(1120, 1000), posting(1020, -1000, 71)),
+      bookedIncome(rows, 602, "DD-TESTLAST09", 1000, 8330),
+    ];
+    const opening = setupPoolTool<LightyearFxRevaluationPayload>("book_lightyear_fx_revaluation", { broker_account: 1120 }, { fetch, journals });
     const stored = await opening.book({ mode: "opening", as_of: "2026-09-30" });
     expect(stored.exec.payload.status).toBe("opening_stored");
     expect(factsOf("start")).toMatchObject([{ usd_cents: 11000, eur_cents: 11000 }]);
     const distributions = setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions",
-      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610 }, { fetch, store: opening.store });
+      { broker_account: 1120, income_account: 8330, tax_account: 8610, fee_account: 8610 }, { fetch, journals, store: opening.store });
     const dry = await distributions.run({ dry_run: true });
     expect(dry.payload.results).toEqual([]);
     expect(distributions.create).not.toHaveBeenCalled();

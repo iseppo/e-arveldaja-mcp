@@ -67,7 +67,10 @@ export function openingIncomeDetails(rows: readonly AccountStatementRow[], evide
 export function openingIncomeReview(selected: readonly AccountStatementRow[], page: readonly AccountStatementRow[],
   evidence: IncomeEvidence, deductions: Omit<Evidence, "scope" | "journalStates">, unbooked: ReadonlySet<AccountStatementRow>) {
   const checks = incomeDeductionChecks(selected, { ...evidence, ...deductions });
-  const summary = { checked: 0, matched_eur: 0, consistent_usd: 0, review: 0 };
+  const summary = {
+    checked: 0, matched_eur: 0, consistent_usd: 0, review: 0,
+    net_only: 0, no_linked_entry: 0, date_mismatch: 0, linked_separate: 0,
+  };
   // A single movement may carry several payments with distinct deductions.
   const byRow = new Map<AccountStatementRow, IncomeDeductionCheck>();
   const covered = [];
@@ -76,6 +79,12 @@ export function openingIncomeReview(selected: readonly AccountStatementRow[], pa
     if (!check) continue;
     summary.checked++;
     summary[check.status]++;
+    if (check.status === "review") {
+      const reason = check.reason;
+      if (reason === "net_only" || reason === "no_linked_entry" || reason === "date_mismatch") summary[reason]++;
+    } else if ([check.tax, check.fee].some(charge => charge?.journal_id && charge.journal_id !== check.receipt_journal_id)) {
+      summary.linked_separate++;
+    }
     const row = selected[index]!;
     byRow.set(row, check);
     if (check.status === "review" && !unbooked.has(row)) {
@@ -85,6 +94,7 @@ export function openingIncomeReview(selected: readonly AccountStatementRow[], pa
         covered.push({
           date: isStrictDate(date) ? date : sandboxExternalText(date), reason: check.reason,
           ...(check.receipt_journal_id && { receipt_journal_id: check.receipt_journal_id }),
+          ...(check.receipt_journal_date && { receipt_journal_date: check.receipt_journal_date }),
           ...(row.broker_reference && { broker_reference: sandboxExternalText(row.broker_reference) }),
         });
       }

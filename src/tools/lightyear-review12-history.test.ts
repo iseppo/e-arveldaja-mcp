@@ -82,7 +82,10 @@ it.each([[mcp, mcp], [csv, mcp], [mcp, csv]])("a4 a corrected quantity cannot be
   expect(held.text).toMatch(/confirm.*start|own_entries/i);
   const entry = held.env.ledger.get(9001)!;
   for (const posting of entry.postings!) posting.amount = 151.50;
+  held.env.ledger.set(8901, hand("2026-03-02", { 1120: 200, 1020: -200 }));
+  rows.unshift(twinDeposit(at("03-02"), 200));
   const confirmed = await call(held, rows, to, { mode: "opening", as_of: march, expected_usd_holding: 0 }, "revaluation");
+  expect(confirmed.dry.carrying_value_difference, confirmed.text).toBe(0);
   expect(confirmed.exec.status, confirmed.text).toBe("opening_stored");
   const after = await call(confirmed, [...rows, twinOrder(at("04-10"), "Buy", "SAP", 1, 155)], { ...to, through: april });
   created(after, posting(1550, 155), posting(1120, -155));

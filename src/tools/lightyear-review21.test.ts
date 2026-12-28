@@ -290,7 +290,8 @@ it.each([true, false])("a stale payment at a different time cannot replace an un
 it("a dated export cannot put a disputed receipt back into a full-history USD opening", async () => {
   const deposit = twinDeposit(at("2026-02-20"), 100, "USD");
   const income = twinIncome(at("2026-03-20"), "Interest", "USD", 10);
-  const first = tool("trades", start("fifo", 10_000));
+  const transfer = { ...hand(8959, "2026-02-20", posting(1120, 80), posting(1020, -80)), operation_type: "TRANSACTION" };
+  const first = tool("trades", { ...start("fifo", 10_000, [transfer]), opening: poolOpening(10_000, 8_000, "1.25", "2026-02-28") });
   await first.book({ ...shown("csv", [deposit, income], mar, "2026-04-10"), reporting_method: "efs_fair_value" });
   const correction = tool("trades", next(first));
   await correction.book({ ...shown("csv", [deposit], mar), reporting_method: "efs_fair_value" });
@@ -299,7 +300,16 @@ it("a dated export cannot put a disputed receipt back into a full-history USD op
   const { payload } = await opening.run(args);
   expect(payload).toMatchObject({ status: "review", review_reason: { detail: expect.stringContaining("expected_usd_holding") } });
   expect(payload.plan_handle).toBeUndefined();
-  expect((await opening.book({ ...args, expected_usd_holding: 100 })).exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 100 });
+  const held = await opening.run({ ...args, expected_usd_holding: 100 });
+  expect(held.payload).toMatchObject({ status: "review", usd_amount: 100, not_booked_count: 1,
+    carrying_value_unavailable: { reason: "eur_replay_unproven" } });
+  expect(held.payload.plan_handle).toBeUndefined();
+  // Only a later export confirms that the disputed receipt really disappeared.
+  vi.setSystemTime(new Date("2026-11-01T12:00:00Z"));
+  const { dry, exec } = await opening.book({ ...shown("csv", [deposit], mar, "2026-11-01"),
+    mode: "opening", as_of: mar, expected_usd_holding: 100 });
+  expect(dry.payload, JSON.stringify(dry.payload)).toMatchObject({ carrying_value_difference: 0 });
+  expect(exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 100 });
 });
 
 it.each(["csv", "mcp"] as const)("a corrected receipt from %s survives an opening, its approval and another opening", async source => {

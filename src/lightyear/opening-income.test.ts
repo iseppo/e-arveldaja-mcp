@@ -4,7 +4,7 @@ import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import type { Journal } from "../types/api.js";
 import { parseAccountStatement } from "./csv.js";
-import { openingIncomeDetails } from "./opening-income.js";
+import { openingIncomeDetails, openingIncomeReview } from "./opening-income.js";
 import { rowName } from "./start.js";
 
 it("shows the two references and each income component in the statement currency", () => {
@@ -71,6 +71,24 @@ it("shows only registered, scoped journals with an exact income reference and ma
     const [other] = openingIncomeDetails([{ ...row, broker_reference }], evidence);
     expect(other).not.toHaveProperty("same_reference_journal_ids");
   }
+});
+
+it("counts deduction evidence across pages and includes the covered off-day receipt", () => {
+  const rows = [0, 1, 2, 3, 4].map(i => ({ ...payment(), broker_reference: ref.slice(0, -1) + i }));
+  const journals = [
+    journal(1, rows[1]!.broker_reference),
+    { ...journal(2, rows[2]!.broker_reference), effective_date: "2026-01-31" },
+    journal(3, rows[3]!.broker_reference),
+    { ...hand(4, date, posting(1510, 2), posting(8320, -2)), document_number: rows[3]!.broker_reference },
+    { ...hand(5, date, posting(1120, 10, 71), posting(1510, 2), posting(8320, -12)), document_number: rows[4]!.broker_reference },
+  ];
+  const review = openingIncomeReview(rows, rows.slice(0, 1), { scope, journals, journalStates: new Map() },
+    { journals, incomeAccounts: new Set([8320]), tax_account: 1510 }, new Set(rows.filter((_, i) => i !== 2)));
+  expect(review.income_deduction_summary).toMatchObject({
+    checked: 5, review: 3, matched_eur: 2, linked_separate: 1, net_only: 1, no_linked_entry: 1, date_mismatch: 1,
+    covered_review_sample: [{ date, reason: "date_mismatch", receipt_journal_date: "2026-01-31", receipt_journal_id: 2 }],
+  });
+  expect(review.not_booked_income).toHaveLength(1);
 });
 
 it("bounds duplicate journal hints without selecting one as a match", () => {

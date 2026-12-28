@@ -48,7 +48,11 @@ async function purchase(source: Source, kind: "Buy" | "Monthly" | "Mixed", price
   const { dry, exec } = await env.book({ ...opening, ...input(statement(source), [], [twinDeposit(at(first), 500), ...orders]), expected_usd_holding: 0 });
   expect(dry.payload.not_booked_count, JSON.stringify(dry.payload)).toBe(change ? 1 : 0);
   expect(dry.payload.carrying_value_difference).toBe(change);
-  expect(exec.payload.status).toBe("opening_stored");
+  if (change) {
+    expect(dry.payload.status).toBe("review");
+    expect(dry.payload.plan_handle).toBeUndefined();
+    expect(exec.payload.status).not.toBe("opening_stored");
+  } else expect(exec.payload.status).toBe("opening_stored");
   expect(env.created).toEqual([]);
 }
 
@@ -131,7 +135,9 @@ it.each(["csv", "mcp"] as const)("a cached conversion needs a unique unchanged j
     if (edit === "duplicate") books.journals = [...books.journals!, { ...journal, id: 9123 }];
     if (edit === "dimension") journal.postings!.find(p => p.accounts_id === 1120)!.accounts_dimensions_id = 71;
     const { payload } = await tool("revaluation", books).run({ ...opening, ...input(statement(source), rows), expected_usd_holding, dry_run: true });
-    expect(payload.status).toBe("would_store_opening");
+    const mismatch = edit !== "unchanged";
+    expect(payload.status, edit + JSON.stringify(payload)).toBe(mismatch ? "review" : "would_store_opening");
+    if (mismatch) expect(payload.plan_handle).toBeUndefined();
     expect(JSON.stringify(payload.not_booked).includes("CN-20260310"), edit + JSON.stringify(payload.not_booked)).toBe(edit !== "unchanged");
   }
 });

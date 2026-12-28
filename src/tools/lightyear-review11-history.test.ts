@@ -4,6 +4,8 @@ import { readFileCapped } from "../bounded-read.js";
 import { book, files, forgetBooks, held, input, journals, keyOf, start, TODAY, tool, type Books, type Part } from "../__fixtures__/lightyear-books.js";
 import { movement, type Row } from "../__fixtures__/lightyear-moves.js";
 import { twinDeposit, twinOrder } from "../__fixtures__/lightyear-twin.js";
+import { poolOpening } from "../__fixtures__/lightyear-pool-harness.js";
+import { hand as journalEntry, posting } from "../__fixtures__/lightyear-property-history.js";
 import type { Journal } from "../types/api.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -47,10 +49,15 @@ function entry({ env, text }: Books, amounts: Record<number, number>) {
     expect(env!.created[0]!.postings, text).toContainEqual({ accounts_id: Number(id), type: amount < 0 ? "C" : "D", amount: Math.abs(amount) });
   }
 }
-async function opening(books: Books, rows: Row[], as_of: string, usd: number, eur: number) {
-  const env = tool("revaluation", books), { exec } = await env.book({ ...input({ ...csv, through: as_of }, rows), mode: "opening", as_of, expected_usd_holding: usd, carrying_eur: eur });
+function dividendBooks(net: number): Books {
+  const deposit = journalEntry(8901, "2026-01-15", posting(1120, 180), posting(1020, -180, 71));
+  return { ...start("fifo", 20000, [deposit, hand(net)]),
+    opening: { ...poolOpening(20000, 18000, "1.111111", "2026-02-28"), eur_position: { cash_cents: 0, fund_units_cents: 0 } } };
+}
+async function opening(books: Books, rows: Row[], as_of: string, usd: number, eur: number, deposits: ReturnType<typeof twinDeposit>[] = []) {
+  const env = tool("revaluation", books), { exec, dry } = await env.book({ ...input({ ...csv, through: as_of }, rows, deposits), mode: "opening", as_of, expected_usd_holding: usd, carrying_eur: eur });
   expect(exec.payload).toMatchObject({ status: "opening_stored", usd_amount: usd, target_eur: eur });
-  return { ...books, env };
+  return { ...books, env, preview: dry.payload };
 }
 
 describe("the proven days of a reading", () => {
@@ -89,12 +96,15 @@ describe("the proven days of a reading", () => {
 
 describe("what was confirmed", () => {
   it.each(["tax", "count"])("a7 asks to confirm the start again after a dividend changes its %s", async change => {
-    const original = income(8500, 1500), first = await opening(start("fifo", 20000), [original], "2026-03-10", 285, 248);
+    const original = income(8500, 1500), first = await opening(dividendBooks(68), [original], "2026-03-10", 285, 248);
+    expect(first.preview.carrying_value_difference).toBe(0);
     const updated = change === "tax" ? [income(10000)] : [original, income(1500, 0, 2)];
     const rows = [...updated, buy("2026-03-20T09:00:00Z", 1)], held = await trades(first, rows);
     expect(held.env.created).toEqual([]);
     expect(held.text).toMatch(/confirm.*start/i);
+    held.env.ledger.set(8960, hand(80));
     const corrected = await opening(held, updated, "2026-03-10", 300, 260);
+    expect(corrected.preview.carrying_value_unavailable).toMatchObject({ reason: "eur_replay_unproven" });
     entry(await trades(corrected, rows), { 1550: 120, 8500: 10, 1120: -130 });
   });
 
@@ -118,7 +128,9 @@ describe("what was confirmed", () => {
     expect(waiting.text).toMatch(/broker reference.*start/i);
     const [journal] = journals(first);
     waiting.env.ledger.set(journal!.id!, { ...journal!, registered: true, postings: journal!.postings!.map(posting => ({ ...posting, amount: 151.5 })) });
-    const corrected = await opening(waiting, [updated], march, 0, 0);
+    waiting.env.ledger.set(8901, journalEntry(8901, "2026-03-02", posting(1120, 200), posting(1020, -200, 71)));
+    const corrected = await opening(waiting, [updated], march, 0, 0, [twinDeposit("2026-03-02T09:00:00Z", 200)]);
+    expect(corrected.preview.carrying_value_difference).toBe(0);
     const next = await trades(corrected, [updated, sap("2026-04-15T10:00:00Z", "Sell", 170, 0, 1.01)], { ...csv, through: "2026-04-30" },
       { cost_basis: { ...lots(15150), lots: [{ ...lots(15150).lots[0], quantity: "1.01" }] } });
     entry(next, { 1120: 171.7, 1550: -151.5, 8330: -20.2 });
@@ -160,12 +172,15 @@ describe("what was confirmed", () => {
   });
 
   it("a7/b5 allows a new start after a dividend in its overlap was withdrawn", async () => {
-    const first = await opening(start("fifo", 20000), [income(10000)], "2026-03-10", 300, 260);
+    const first = await opening(dividendBooks(80), [income(10000)], "2026-03-10", 300, 260);
+    expect(first.preview.carrying_value_difference).toBe(0);
     const row = buy("2026-03-20T09:00:00Z");
     const waiting = await trades(first, [row]);
     expect(waiting.env.created).toEqual([]);
     expect(waiting.text).toMatch(/confirm.*start/i);
+    waiting.env.ledger.delete(8960);
     const corrected = await opening(waiting, [], "2026-03-10", 200, 180);
+    expect(corrected.preview.carrying_value_unavailable).toMatchObject({ reason: "eur_replay_unproven" });
     entry(await trades(corrected, [row]), { 1550: 120, 8500: 15, 1120: -135 });
   });
 
