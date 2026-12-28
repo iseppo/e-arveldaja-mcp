@@ -1,5 +1,7 @@
 # e-arveldaja MCP Server
 
+For clients without a prompt menu, call `recommend_workflow` with a goal. To read the instructions, pass `recommended_workflow.prompt` as `prompt`. Copy its `prompt_arguments` and add required fields as strings, such as `file_path` for `book-invoice`. Repeat with the same arguments and `cursor` set to `next_cursor` until it is null. Read all parts before acting. If a part exceeds 32 KiB, use `prompts/get` or reduce optional data. If the server returns `no_match`, resolve the missing information or capability first.
+
 [![npm](https://img.shields.io/npm/v/e-arveldaja-mcp)](https://www.npmjs.com/package/e-arveldaja-mcp)
 
 MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 133 tools on the standard profile, 17 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.

@@ -8,7 +8,7 @@ import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type LotsFact, type StartFact, type ValuationFact } from "./account-facts.js";
 import { canonicalPoolPostings, isPosting, journalBrokerNetCents, samePostings } from "./journal-evidence.js";
-import { brokerReferences, factsShown, inOverlap, isReplacement, latestRows, isSameDayIncome, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
+import { brokerReferences, factsShown, inOverlap, isReplacement, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
 import { claimOf, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
 import { earlierPool, earlierTrades, type EarlierPoolRecord } from "./earlier-records.js";
@@ -487,9 +487,13 @@ export function coverageOf(input: {
     if (unchanged && !saved && foreign) return "assigned";
     const named = new Set([...names, ...saved?.books ?? [], ...saved?.former ?? []].filter((key): key is string => !!key && (moves.has(key) || key.startsWith(VALUATION))));
     for (const key of named) if (input.list.get(key)?.changed === "gone" && !replacements.has(key)) {
-      const gone = input.list.get(key)!, all = [...moves.keys()].filter(k => { const candidate = input.list.get(k); return candidate && candidate.changed !== "gone" && isReplacement(gone, candidate); });
-      // Interest is paid daily. The payment of the next day does not wait when the same day has a possible replacement.
-      const sameDay = all.filter(k => isSameDayIncome(latestRows(gone)[0]!, latestRows(input.list.get(k)!)[0]!)), peers = sameDay.length ? sameDay : all;
+      // Even daily interest can move across midnight. A closer same-day payment
+      // cannot rule out a correction, so show the owner every possible replacement.
+      const gone = input.list.get(key)!;
+      const peers = [...moves.keys()].filter(k => {
+        const candidate = input.list.get(k);
+        return candidate && candidate.changed !== "gone" && isReplacement(gone, candidate);
+      });
       replacements.set(key, peers);
       if (peers.length) for (const peer of [key, ...peers]) displaced.add(peer);
     }

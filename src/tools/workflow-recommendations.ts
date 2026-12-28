@@ -1,10 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { readOnly } from "../annotations.js";
+import { normalizeGoal, workflowIntent } from "./workflow-intent.js";
 import { registerTool } from "../mcp-compat.js";
 import { toolResponse } from "../tool-response.js";
 import { buildWorkflowEnvelope } from "../workflow-response.js";
-import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
+import { getToolExposureConfig, type ToolExposureConfig, type CredentialSetupInfo } from "../config.js";
+import { readWorkflowInstructions } from "../workflow-instructions.js";
 import { currentToolProfile, projectActionForProfile, type ToolProfile } from "../tool-profile.js";
 import { toolMeta } from "../tool-catalog.js";
 import { resolvePromptSurface, type PromptToolAvailability } from "../prompt-registry.js";
@@ -204,7 +206,7 @@ const WORKFLOWS: WorkflowGuide[] = [
         unless_tool: "extract_pdf_invoice",
       },
     ],
-    keywords: ["invoice", "pdf", "supplier invoice", "purchase invoice", "book invoice", "book one invoice", "arve", "attach document"],
+    keywords: ["invoice", "supplier invoice", "purchase invoice", "book invoice", "book one invoice", "arve", "attach document"],
   },
   {
     id: "receipt-batch",
@@ -246,7 +248,7 @@ const WORKFLOWS: WorkflowGuide[] = [
       args: { mode: "dry_run", file_path: "<absolute CAMT.053 XML path>", accounts_dimensions_id: "<bank dimension id>" },
       why: "Imports should preview duplicate decisions through the merged CAMT entry point before creating transactions.",
     }],
-    keywords: ["camt", "bank statement", "xml", "lhv", "swedbank", "seb", "coop", "luminor", "transaction import"],
+    keywords: ["camt", "bank statement", "transaction import", "pangatehingute import"],
   },
   {
     id: "import-wise",
@@ -265,7 +267,7 @@ const WORKFLOWS: WorkflowGuide[] = [
       args: { file_path: "<absolute Wise transaction-history.csv path>", accounts_dimensions_id: "<Wise bank dimension id>", execute: false },
       why: "Wise imports should show skipped rows, fees, and transfer handling before execution.",
     }],
-    keywords: ["wise", "csv", "transaction-history", "fee", "jar", "transfer"],
+    keywords: ["wise", "transaction-history"],
   },
   {
     id: "classify-unmatched",
@@ -416,7 +418,7 @@ const WORKFLOWS: WorkflowGuide[] = [
       why: "Check drafts for each calendar month of the period before reading the reports.",
       unless_tool: "month_end_close_checklist",
     }],
-    keywords: ["overview", "dashboard", "report", "balance", "profit", "loss", "aging", "financial"],
+    keywords: ["overview", "dashboard", "report", "balance", "profit", "loss", "aging", "financial", "saldo", "saldot", "bilanss", "kasumiaruanne", "ülevaade"],
   },
   {
     id: "lightyear-booking",
@@ -435,7 +437,7 @@ const WORKFLOWS: WorkflowGuide[] = [
       args: { file_path: "<absolute Lightyear AccountStatement CSV path>" },
       why: "Without a file, use lightyear-booking with listAccounts and listActivity, passing mcp_activity instead of file_path. Otherwise parse the statement first so trades, distributions, FX warnings, and skipped entries are visible before booking.",
     }],
-    keywords: ["lightyear", "investment", "investments", "trades", "dividend", "dividends", "distribution", "capital gains", "broker", "portfolio", "csv"],
+    keywords: ["lightyear", "investment", "investments", "trades", "capital gains", "broker", "portfolio"],
   },
 ];
 
@@ -510,61 +512,45 @@ function ledgerReview(goal: string, hasTool: PromptToolAvailability): WorkflowGu
   }
 }
 
-function withoutNegatedFiles(words: string): string {
-  return words
-    .replace(/ (?:without|no)(?: using| downloading)?(?: an?)?(?: wise| lightyear)? (?:csv(?: file| export)?|file|export|statement)(?= )/g, " ")
-    .replace(/ (?:ilma )?(?:csv(?: failita| ta)?|failita|csvta|ekspordita|väljavõtteta|fileless)(?= )/g,
-      phrase => phrase === " csv" ? phrase : " ");
-}
-
-function wantsWiseReview(goal: string): boolean {
-  // Use Unicode word starts so Estonian "ülekanne" is a single word.
-  const words = " " + goal.replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
-  if (!/ wise(?:mcp|i|is|ist)? /.test(words)) return false;
-  // A named export wins even if the request also mentions the MCP client.
-  const positive = withoutNegatedFiles(words);
-  if (/ (?:csv|file|export|fail\p{L}*) /u.test(positive)) return false;
-  if (positive !== words || / (?:mcp|wisemcp|fileless|drafts?|mustand\p{L}*) /u.test(words)) return true;
-  if (/ (?:import|impordi|book|kanna raamatupidamisse)/.test(words)) return false;
-  if (/ (?:activity|activities|balances?) | (?:konto)?(?:saldo|jää[gk]|tehing|liikumis)/.test(words)) return true;
-  if (/ (?:transfer|ülekan)/.test(words) && / (?:arriv|deliver|eta |fund|status|jõu|saabu|laeku|rahasta|olek|millal)/.test(words)) return true;
-  return / (?:recent|last|show|view|list|review|check|look up|lookup|find|vaata|näita|otsi|hiljutis|viimas)/.test(words)
-    && / (?:transaction|transfer|payment|makse|ülekan)/.test(words);
-}
-
-function normalizeGoal(goal: string | undefined): string {
-  return (goal ?? "").toLowerCase().replace(/[_-]+/g, " ").trim();
-}
-
+// Match only deliberate synonyms. Incidental words in descriptions, tool
+// names and input hints used to outweigh a named provider or an invoice type.
 function scoreWorkflow(workflow: WorkflowGuide, goal: string): number {
-  if (!goal) return 0;
-  const searchable = [
-    workflow.id,
-    workflow.prompt,
-    workflow.title,
-    workflow.summary,
-    ...workflow.when_to_use,
-    ...workflow.required_inputs,
-    ...workflow.primary_tools,
-    ...workflow.keywords,
-  ].join(" ").toLowerCase().replace(/[_-]+/g, " ");
-
+  const words = " " + goal + " ";
+  if (words.includes(" " + normalizeGoal(workflow.id) + " ")) return 100;
+  const phrases = new Set(workflow.keywords.map(normalizeGoal));
   let score = 0;
-  for (const keyword of workflow.keywords) {
-    const normalizedKeyword = normalizeGoal(keyword);
-    if (goal.includes(normalizedKeyword)) {
-      score += Math.max(2, normalizedKeyword.split(/\s+/).length * 3);
-    }
-  }
-  for (const token of goal.split(/\s+/).filter(token => token.length > 2)) {
-    if (searchable.includes(token)) {
-      score += 1;
-    }
-  }
-  if (goal.includes(normalizeGoal(workflow.id)) || goal.includes(normalizeGoal(workflow.prompt))) {
-    score += 10;
+  for (const phrase of phrases) {
+    if (words.includes(" " + phrase + " ")) score += phrase.split(" ").length;
   }
   return score;
+}
+
+export interface UnmatchedWorkflow {
+  action: "no_match";
+  message: string;
+  next_actions: [];
+  alternatives: [];
+  workflow: ReturnType<typeof buildWorkflowEnvelope>;
+}
+
+function explainGap(gap: string | undefined, hasTool: PromptToolAvailability): string {
+  switch (gap) {
+    case "sales": {
+      const tool = ["manage_sale_invoice", "create_sale_invoice"].find(name => hasTool(name));
+      return "No dedicated sales invoice workflow." + (tool
+        ? ` For a new sales invoice, inspect ${tool} and obtain approval before creating a draft.`
+        : " Sales invoice creation is unavailable on this profile.");
+    }
+    case "dividend": return "No dedicated owner dividend workflow." + (hasTool("prepare_dividend_package")
+      ? " Review the proposed owner distribution with prepare_dividend_package before any payment."
+      : " The dividend preparation tool is unavailable on this profile.");
+    case "provider": return "Several providers were named. Choose one account and task first.";
+    case "invoice_direction": return "Specify a purchase from a supplier or a sale to a customer.";
+    case "source": return "Specify the source and whether the goal is review or booking.";
+    case "review": return "No dedicated read-only workflow matches the selected source. Keep all changes on hold.";
+    case "lightyear-booking": return "The Lightyear workflow is unavailable on this profile.";
+    default: return "No matching workflow is available for this goal on the current profile.";
+  }
 }
 
 export type CompactWorkflow = ReturnType<typeof compactWorkflow>;
@@ -626,17 +612,20 @@ function surfaceWorkflow(
 export function registerWorkflowRecommendationTools(
   server: McpServer,
   exposure: ToolExposureConfig = getToolExposureConfig(),
-  options: { setupMode?: boolean } = {},
+  options: { setupMode?: boolean; setupInfo?: CredentialSetupInfo } = {},
 ): void {
   registerTool(server, "recommend_workflow",
-    "Recommend the safest e-arveldaja workflow for a user goal. Use this when the user asks what to do next or when choosing among many tools.",
+    "Recommend an e-arveldaja workflow for a goal. To read instructions without prompts/get, call again with the prompt name and its arguments. Read every part before acting.",
     {
       goal: z.string().optional().describe("Natural-language goal, such as 'book this invoice PDF' or 'import bank statement'. Omit to list common workflows."),
+      prompt: z.string().optional().describe("Read a listed prompt instead of routing a goal."),
+      prompt_arguments: z.record(z.string(), z.string()).optional().describe("Same string arguments as prompts/get. Preserve recommended mode and source."),
+      cursor: z.string().optional().describe("Repeat prompt and arguments with next_cursor for the next part."),
       interaction_style: z.enum(["concise", "guided", "detailed"]).optional().describe("How much explanation/detail to include. Affects response depth ONLY — it never changes which workflow or steps are recommended, and never any safety behavior."),
       risk_tolerance: z.enum(["fast", "balanced", "careful"]).optional().describe("DEPRECATED — use interaction_style. Accepted for compatibility and mapped to detail depth only (fast→concise, balanced→guided, careful→detailed); it controls no safety behavior."),
     },
     { ...readOnly, title: "Recommend Workflow" },
-    async ({ goal, interaction_style, risk_tolerance }) => {
+    async ({ goal, interaction_style, risk_tolerance, prompt, prompt_arguments, cursor }) => {
       // interaction_style controls DETAIL DEPTH only (never workflow selection or
       // safety). risk_tolerance is deprecated: mapped ONLY to a detail depth.
       const mappedFromRisk = risk_tolerance === "fast" ? "concise"
@@ -646,24 +635,15 @@ export function registerWorkflowRecommendationTools(
       const resolvedInteractionStyle = interaction_style ?? mappedFromRisk ?? "guided";
       const surface = { toolProfile: currentToolProfile(), setupMode: options.setupMode === true };
       const { definitions, hasTool } = resolvePromptSurface({ ...surface, toolExposure: exposure });
+      if (prompt !== undefined || prompt_arguments !== undefined || cursor !== undefined) {
+        return readWorkflowInstructions({ goal, prompt, prompt_arguments, cursor }, { definitions, hasTool }, surface, options.setupInfo);
+      }
       const enabledPrompts = new Set<string>(definitions.map(definition => definition.name));
       const visibleWorkflows = WORKFLOWS
         .map(workflow => surfaceWorkflow(workflow, enabledPrompts, hasTool, surface.toolProfile))
         .filter((workflow): workflow is WorkflowGuide => workflow !== null);
       const normalizedGoal = normalizeGoal(goal);
-      // Keep CSV actions and other booking suggestions out of fileless review.
-      const reviewWise = enabledPrompts.has(WISE_REVIEW.prompt) && wantsWiseReview(normalizedGoal);
-      const draftWise = reviewWise && /(?:^|\s)(?:drafts?|mustand\p{L}*)(?:[^\p{L}]|$)/u.test(normalizedGoal) &&
-        /(?:^|\s)(?:prepare|create|make|draft|koosta|loo|valmista)\s/.test(normalizedGoal) &&
-        !/(?:^|\s)(?:no|never|don['’]t|do not|without drafts|ära|mitte|ilma mustanditeta)(?:\s|$)/u.test(normalizedGoal);
-      const lookup = reviewWise ? undefined : ledgerReview(normalizedGoal, hasTool);
-      const direct = reviewWise ? (draftWise ? WISE_DRAFTS : WISE_REVIEW)
-        : lookup && surfaceWorkflow(lookup, enabledPrompts, hasTool, surface.toolProfile);
-      const ranked = direct ? [{ workflow: direct, score: 1 }] : visibleWorkflows
-        .map(workflow => ({ workflow, score: scoreWorkflow(workflow, normalizedGoal) }))
-        .sort((a, b) => b.score - a.score || a.workflow.id.localeCompare(b.workflow.id));
-
-      if (!normalizedGoal || ranked[0]?.score === 0) {
+      if (!goal?.trim()) {
         return toolResponse({
           action: "listed",
           entity: "workflow",
@@ -690,16 +670,56 @@ export function registerWorkflowRecommendationTools(
         });
       }
 
-      const selected = ranked[0]!.workflow;
-      const request = withoutNegatedFiles(" " + normalizedGoal.replace(/[^\p{L}\p{N}]+/gu, " ") + " ");
-      const connected = selected.id === "lightyear-booking" && !/csv|file|fail|statement|väljavõt|offline/.test(request);
-      const lightyearReview = connected && / (?:view|review|show|check|list|vaata|näita|kontrolli|saldo|balance)/.test(request)
-        && !/ (?:book|import|draft|kirjenda|koondkan|raamatupidamis|mustand)/.test(request);
-      const best: WorkflowGuide = lightyearReview ? {
-        ...selected, title: "Review Lightyear activity or balances", summary: "Use the connected Lightyear account for a read-only check.",
-        prompt_arguments: { source: "lightyear_mcp" }, required_inputs: ["authorised Lightyear account"],
-        primary_tools: [], next_actions: [], risk_policy: { default_mode: "read_only", interrupt_when: ["ambiguous account"] },
-      } : connected ? { ...selected, next_actions: [] } : selected;
+      const intent = workflowIntent(normalizedGoal);
+      const lookup = !intent && ledgerReview(normalizedGoal, hasTool);
+      const ranked = intent || lookup ? [] : visibleWorkflows
+        .map(workflow => ({ workflow, score: scoreWorkflow(workflow, normalizedGoal) }))
+        .filter(entry => entry.score > 0)
+        .sort((a, b) => b.score - a.score || a.workflow.id.localeCompare(b.workflow.id));
+      const selected = intent ? ("id" in intent && visibleWorkflows.find(workflow => workflow.id === intent.id))
+        : lookup ? surfaceWorkflow(lookup, enabledPrompts, hasTool, surface.toolProfile)
+        : ranked[0]?.score !== ranked[1]?.score && ranked[0]?.workflow;
+      if (!selected) {
+        const message = explainGap(intent && ("gap" in intent ? intent.gap : intent.id), hasTool);
+        const result: UnmatchedWorkflow = {
+          action: "no_match", message, alternatives: [], next_actions: [],
+          workflow: buildWorkflowEnvelope({
+            summary: message,
+            fallback_actions: [{
+              kind: "answer_question", label: "Clarify the task", why: message,
+              question: "Which accounting task and source should be handled first?", approval_required: false,
+            }],
+          }),
+        };
+        return toolResponse({
+          action: result.action, entity: "workflow", message, raw: null, next_actions: result.next_actions,
+          extra: { workflow: result.workflow, alternatives: result.alternatives, interaction_style: resolvedInteractionStyle,
+            ...(risk_tolerance !== undefined ? { risk_tolerance } : {}) },
+        });
+      }
+
+      const variant = intent && "variant" in intent ? intent.variant : undefined;
+      const connectedLhv = variant === "lhv_mcp";
+      const reviewWise = variant === "wise_mcp" || variant === "wise_drafts";
+      const draftWise = variant === "wise_drafts";
+      const csvReview = variant === "csv_review";
+      const lightyearReview = csvReview || variant === "lightyear_review";
+      const connected = selected.id === "lightyear-booking" && (variant === "lightyear_mcp" ||
+        (!intent && !/ (?:csv|file|fail|offline) /.test(" " + normalizedGoal + " ")));
+      const best: WorkflowGuide = reviewWise ? (draftWise ? WISE_DRAFTS : WISE_REVIEW)
+        : connectedLhv ? {
+          ...selected, title: "Preview a connected LHV statement",
+          summary: "Verify the authorised LHV connection, IBAN and completed dates before previewing transactions.",
+          when_to_use: ["LHV import without a file"], required_inputs: ["authorised LHV account", "completed statement period"],
+          next_actions: [],
+        } : lightyearReview ? {
+          ...selected, title: "Review Lightyear activity or balances",
+          summary: csvReview ? "Review only the supplied Lightyear CSV." : "Use the connected Lightyear account for a read-only check.",
+          prompt_arguments: { source: csvReview ? "csv_file" : "lightyear_mcp", mode: "review" },
+          when_to_use: ["read-only Lightyear activity and balances"],
+          required_inputs: [csvReview ? "authorised Lightyear CSV" : "authorised Lightyear account"],
+          primary_tools: [], next_actions: [], risk_policy: { default_mode: "read_only", interrupt_when: ["ambiguous account"] },
+        } : connected ? { ...selected, next_actions: [] } : selected;
       return toolResponse({
         action: "recommended",
         entity: "workflow",
@@ -713,11 +733,23 @@ export function registerWorkflowRecommendationTools(
           recommended_workflow: compactWorkflow(best),
           risk_policy: best.risk_policy,
           alternatives: resolvedInteractionStyle === "concise" ? [] :
-            ranked.slice(1, 4).filter(entry => entry.score > 0).map(entry => compactWorkflow(entry.workflow)),
+            ranked.slice(1, 4).map(entry => compactWorkflow(entry.workflow)),
           workflow: buildWorkflowEnvelope({
             summary: `Recommended ${best.title}: ${best.summary}`,
             recommended_step: best.next_actions[0],
-            fallback_actions: lightyearReview ? [{
+            fallback_actions: connectedLhv ? [{
+              kind: "review_item",
+              label: "Verify the LHV account and period",
+              recommendation: "Use import-camt. Match the authorised LHV connection by IBAN. Fetch through yesterday in Tallinn at the latest with get_account_statement, includeBalances: true, limit: 10000. Split ranges on hasMore. Preview each complete answer unchanged with statement_period matching its exact fetch dates. Ask for CAMT only if the connection is unavailable.",
+              why: "A connected import needs a complete statement and the exact range before preview.",
+              approval_required: false,
+            }] : csvReview ? [{
+              kind: "review_item",
+              label: "Review the supplied Lightyear CSV",
+              recommendation: "Use the read-only review section for the authorised local CSV. Respect offline scope and report any coverage gaps.",
+              why: "A local file review needs no connection or ledger change.",
+              approval_required: false,
+            }] : lightyearReview ? [{
               kind: "review_item",
               label: "Review Lightyear in the connected client",
               recommendation: "Use listAccounts and the requested read-only balance or activity tools. No draft or ledger accounts needed.",

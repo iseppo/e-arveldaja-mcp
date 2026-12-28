@@ -114,6 +114,7 @@ export const MAXIMUM_VALID_PROMPT_ARGUMENTS: Readonly<Record<WorkflowPromptName,
   "new-supplier": Object.freeze({ identifier: "i".repeat(PROMPT_ARGUMENT_LIMITS.identifierCharacters) }),
   "company-overview": Object.freeze({}),
   "lightyear-booking": Object.freeze({
+    mode: "booking",
     source: "lightyear_mcp",
     month: "2026-02",
     file_path: MAX_PATH,

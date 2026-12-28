@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.67.0] - 2026-12-28
+
+- **Workflow recommendations understand more Estonian requests.** Ask to import a bank statement, close a month or start bookkeeping. A sales invoice no longer opens purchase booking. When a named provider is unavailable, the assistant can explain the gap instead of switching providers.
+- **Read-only Lightyear checks have separate instructions.** Use `mode=review` with the connected account or an offline CSV. Connected LHV imports start by checking the account and period.
+- **Clients without a prompt menu can read workflows in parts.** Call `recommend_workflow` with the returned prompt name and arguments. Read every part before acting. Existing approval requirements apply.
+- **Possible replacements stay under review across midnight.** An unrelated payment on the original day can no longer hide a corrected Lightyear dividend. An equal interest payment on the next day may also need checking.
+
 - **Lightyear income is no longer booked twice when both the time and the amount change.** The preview lists the row left out of an older export. If the original is already booked, check both versions, correct the entry and identify the replacement. Details: `lightyear_own_entry` and `own_entries`. The check covers payments of the same kind, currency and ticker on the same day. Payments shown together stay separate.
 - **An older Lightyear export no longer brings back a payment that Lightyear has since removed.** The row is left out and the preview names it. If Lightyear still shows the payment, read the period again through today and it can be booked. Details: this applies to a row whose day a newer reading has read again, that is when it shows movements of that day, or of days before and after it.
 - **An older Lightyear file can no longer clear a dispute just because its export date falls after the last day in an undated CSV.** To confirm the original payment, use a file exported after the day the disputed CSV was imported, or read MCP activity on a later day. Details: `reference_journal_conflict`. Give the confirmed export date as `statement_exported_on`.

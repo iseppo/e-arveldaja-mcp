@@ -106,7 +106,7 @@ export function registerDomainTools(ctx: RegisterDomainToolsContext): void {
   registerAccountingInboxTools(publicServer, api, runtimeSafetyContext, toolExposure);
   registerAnalyzeUnconfirmedTools(publicServer, api);
   registerAccountingDataTransferTool(publicServer, api, runtimeSafetyContext);
-  registerWorkflowRecommendationTools(publicServer, toolExposure, { setupMode });
+  registerWorkflowRecommendationTools(publicServer, toolExposure, { setupMode, setupInfo: setupMode ? setupInfo : undefined });
   registerPlanTools(publicServer, runtimeSafetyContext, { profile: toolProfile });
   registerOperationResultTools(publicServer, runtimeSafetyContext);
   // Registered unconditionally (mirrors the operation-result page tool); the

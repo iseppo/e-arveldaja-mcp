@@ -105,7 +105,7 @@ async function bootstrapSurface(surface: Surface) {
   }
   const listed = await client.callTool({ name: "recommend_workflow", arguments: {} });
   const recommendation = await client.callTool({ name: "recommend_workflow", arguments: { goal: "Import Wise CSV" } });
-  if (surface.setupMode && prompts.includes("lightyear-booking")) {
+  if (prompts.includes("lightyear-booking")) {
     const balance = await client.callTool({ name: "recommend_workflow", arguments: { goal: "Näita Lightyeari saldot" } });
     if (balance.isError || !Array.isArray(balance.content)) throw new Error("Missing Lightyear recommendation");
     const { recommended_workflow } = parseToolPayload<{ recommended_workflow: CompactWorkflow }>(firstText({ content: balance.content }));
@@ -185,12 +185,13 @@ describe.each(SURFACES.map(surface => [surface.name, surface] as const))("%s too
 });
 
 describe("profile-specific prompt content", () => {
-  it("opens the recommended Lightyear balance guide without ledger setup and keeps booking gated", async () => {
-    const { promptTexts } = await openSurface(SURFACES.find(entry => entry.name === "setup-standard")!);
+  it.each(["standard", "full", "setup-standard"])("isolates the recommended Lightyear balance guide on %s", async name => {
+    const { promptTexts } = await openSurface(SURFACES.find(entry => entry.name === name)!);
     const balance = promptTexts.get("lightyear-booking/balance");
+    expect(balance).toContain("listAccounts");
     expect(balance).toContain("Stop before booking");
-    expect(balance).not.toMatch(/get_setup_instructions|book_lightyear_trades|monthly_mixed/);
-    expect(promptTexts.get("lightyear-booking")).toContain("get_setup_instructions");
+    expect(balance).not.toMatch(/get_setup_instructions|book_lightyear|save_lightyear|monthly_mixed|Execute the reviewed plan/);
+    expect(promptTexts.get("lightyear-booking")).toContain(name === "setup-standard" ? "get_setup_instructions" : "book_lightyear_trades");
   });
 
   it("hides workflows whose tools the guided profile does not expose", async () => {

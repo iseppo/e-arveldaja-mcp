@@ -862,6 +862,53 @@ describe("registerPrompts", () => {
     expect(text).not.toContain("VAT number if any");
   });
 
+  it.each([false, true])("isolates connected and offline Lightyear reviews (setup=%s)", async setup => {
+    const server = setupPromptServer(setup ? { setupInfo: buildSetupInfo() } : {});
+    const connected = await getPromptText(server, "lightyear-booking", { mode: "review", source: "lightyear_mcp" });
+    const csv = await getPromptText(server, "lightyear-booking", { mode: "review", source: "csv_file", month: "2026-03", file_path: "/tmp/statement.csv" });
+    const inferred = await getPromptText(server, "lightyear-booking", { mode: "review", file_path: "/tmp/statement.csv" });
+    for (const review of [connected, csv, inferred]) {
+      expect(review).toContain("Stop before booking");
+      expect(review).toContain(GLOBAL_UNTRUSTED_TEXT_RAIL);
+      expect(review).not.toMatch(/get_setup_instructions|save_lightyear|book_lightyear|Booking frequency|Execute the reviewed plan/);
+    }
+    expect(connected).toContain("listAccounts");
+    expect(connected).toContain("listActivity");
+    expect(connected).not.toContain("parse_lightyear_statement");
+    for (const offline of [csv, inferred]) {
+      expect(offline).toContain("read only the authorised local file");
+      expect(offline).toContain("parse_lightyear_statement");
+      expect(offline).not.toMatch(/listAccounts|listActivity/);
+    }
+    expect(extractAuthenticatedRunData(csv).data).toMatchObject({
+      arguments: { file_path: "/tmp/statement.csv" },
+      derived: { date_from: "2026-03-01", date_to: "2026-03-31" },
+    });
+    const sourceOnly = await getPromptText(server, "lightyear-booking", { source: "lightyear_mcp" });
+    if (setup) {
+      expect(sourceOnly).toContain("listAccounts");
+      expect(sourceOnly).not.toMatch(/save_lightyear|book_lightyear|Booking frequency/);
+    } else {
+      expect(sourceOnly).toContain("save_lightyear_booking_frequency");
+    }
+    const booking = await getPromptText(server, "lightyear-booking", { mode: "booking", source: "lightyear_mcp" });
+    expect(booking).toContain(setup ? "get_setup_instructions" : "save_lightyear_booking_frequency");
+  });
+
+  it("rejects conflicting inputs instead of changing Lightyear review intent", async () => {
+    const server = setupPromptServer();
+    const schema = getPromptArgsSchema(server, "lightyear-booking");
+    expect(schema.mode?.safeParse("review").success).toBe(true);
+    expect(schema.mode?.safeParse("execute").success).toBe(false);
+    for (const args of [
+      { source: "lightyear_mcp", file_path: "/tmp/statement.csv" },
+      { source: "csv_file", file_path: "/tmp/statement.csv", file_ref: "A".repeat(43) },
+      { investment_account: 1520 },
+    ]) {
+      await expect(getPromptText(server, "lightyear-booking", { mode: "review", ...args })).rejects.toThrow(/Lightyear review/);
+    }
+  });
+
   it("distinguishes the Lightyear analytical WAC estimate from FIFO ledger cost", async () => {
     const server = setupPromptServer();
     const text = await getPromptText(server, "lightyear-booking", {

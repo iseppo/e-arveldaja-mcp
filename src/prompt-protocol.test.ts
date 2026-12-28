@@ -80,6 +80,7 @@ const EXPECTED_PROTOCOL_ARGUMENTS: Record<string, Record<string, boolean>> = {
   "new-supplier": { identifier: true },
   "company-overview": {},
   "lightyear-booking": {
+    mode: false,
     source: false,
     month: false,
     file_path: false,
@@ -142,6 +143,18 @@ afterEach(async () => {
 });
 
 describe("MCP prompt protocol", () => {
+  it("advertises connected imports, review and approval boundaries", async () => {
+    const client = await linkedPromptClient();
+    const { prompts } = await client.listPrompts();
+    const description = (name: string) => prompts.find(prompt => prompt.name === name)?.description;
+    expect(description("import-camt")).toMatch(/LHV MCP.*CAMT.*approval/);
+    expect(description("reconcile-bank")).toContain("after approval");
+    expect(description("lightyear-booking")).toContain("mode=review");
+    await expect(client.getPrompt({
+      name: "lightyear-booking", arguments: { mode: "review", source: "lightyear_mcp", broker_account: "1120" },
+    })).rejects.toMatchObject({ code: -32602 });
+  });
+
   it.each([
     ["2026-03-29", "2026-03-28T22:00:00.000Z", "2026-03-29T20:59:59.999Z"],
     ["2026-10-25", "2026-10-24T21:00:00.000Z", "2026-10-25T21:59:59.999Z"],

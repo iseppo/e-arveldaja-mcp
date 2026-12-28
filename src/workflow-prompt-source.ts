@@ -136,13 +136,26 @@ function wiseWorkflow(body: string, data: ReturnType<typeof buildWorkflowRunData
   return source === "wise_drafts" ? body.slice(drafts + 1, csv).trimEnd() : body.slice(0, drafts).trimEnd();
 }
 
-export function buildLightyearReviewPrompt(args: unknown): string | undefined {
+export function buildLightyearReviewPrompt(args: unknown, setupMode = false): string | undefined {
   const data = buildWorkflowRunData(args);
-  if (Object.keys(data.arguments).length !== 1 || ownDataValue(data.arguments, "source") !== "lightyear_mcp") return;
+  const keys = Object.keys(data.arguments);
+  const source = ownDataValue(data.arguments, "source");
+  const legacyReview = setupMode && keys.length === 1 && source === "lightyear_mcp";
+  if (!legacyReview && ownDataValue(data.arguments, "mode") !== "review") return;
+  const hasFile = keys.includes("file_path") || keys.includes("file_ref");
+  if (keys.some(key => !["mode", "source", "month", "file_path", "file_ref"].includes(key))
+    || (source === "lightyear_mcp" && hasFile)
+    || (keys.includes("file_path") && keys.includes("file_ref"))) {
+    throw new McpError(ErrorCode.InvalidParams, "Lightyear review accepts one statement source and no booking arguments");
+  }
+  // Stop at the next heading, even when a new booking section is inserted.
   const body = readWorkflowPromptSource("lightyear-booking");
-  const review = body.match(/^## Read-only Lightyear review\n[\s\S]*?(?=^## Choose the source before asking for downloads$)/m);
-  if (!review) throw new Error("Missing isolated Lightyear review instructions");
-  return renderPromptSurface(review[0].trimEnd(), data);
+  const review = body.match(/^## Read-only Lightyear review\n[\s\S]*?(?=^#+ )/m)?.[0];
+  if (!review?.includes("\n- CSV: ") || !review.includes("\n- Connected: ")) {
+    throw new Error("Missing isolated Lightyear review instructions");
+  }
+  const csv = source === "csv_file" || hasFile;
+  return renderPromptSurface(review.replace(csv ? /^- Connected: .*\n/m : /^- CSV: .*\n/m, "").trimEnd(), data);
 }
 
 export function buildWorkflowPromptSourceText(
@@ -151,6 +164,10 @@ export function buildWorkflowPromptSourceText(
   variants?: readonly PromptVariant[],
   surface: PromptToolSurfaceOptions | PromptToolAvailability = {},
 ): string {
+  if (slug === "lightyear-booking") {
+    const review = buildLightyearReviewPrompt(args);
+    if (review) return review;
+  }
   const promptVariants = variants
     ?? PROMPT_REGISTRY.find(definition => definition.slug === slug)?.variants
     ?? [];

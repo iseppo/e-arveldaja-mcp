@@ -413,6 +413,112 @@ describe("recommend_workflow", () => {
     return parseMcpResponse(result.content[0]!.text) as RecommendPayload;
   }
 
+  describe.each(["standard", "guided", "guided-sales", "full"] as const)("intent boundaries on %s", profile => {
+    it.each([
+      "Tee kliendile müügiarve", "Koosta arve kliendile", "Create a sales invoice",
+      "Send the customer an invoice PDF", "Create an invoice for ACME", "Maksa omanikule dividende",
+      "Prepare a dividend for shareholders", "Import CSV", "Show Wise and Lightyear balances",
+      "Arvesta ilmaga", "How is the weather?", "Tee arve", "Tee müügi- ja ostuarved",
+      "Review Wise activity in transaction-history.csv", "Review Wise CSV", "check LHV statement",
+      "do not import bank statement", "Kontrolli ostuarvet", "do not book this invoice PDF",
+      "send invoice PDF", "review a supplier invoice", "Ära impordi pangaväljavõtet",
+      "Ära kirjenda tšekke", "Do not classify my bank transactions", "check LHV balance",
+      "Show Wise transactions without connecting to MCP", "Import LHV statement without using the connection",
+      "Review Lightyear CSV via MCP", "Import Wise CSV via Wise MCP", "Import LHV CAMT XML via LHV MCP",
+      "Show Lightyear activity without CSV or MCP", "Ära kasuta Wise MCP-d",
+    ])("abstains without unrelated alternatives for %s", async goal => {
+      const result = await callOnProfile(profile, { goal });
+      expect(result).toMatchObject({
+        action: "no_match", alternatives: [], next_actions: [],
+        workflow: { recommended_next_action: { kind: "answer_question" } },
+      });
+      expect(result.recommended_workflow).toBeUndefined();
+      expect(result.available_workflows).toBeUndefined();
+    });
+
+    it.each([
+      ["Impordi panga väljavõte", "import-camt"],
+      ["Loe sisse pangaväljavõte", "import-camt"],
+      ["Lõpeta novembrikuu raamatupidamine", "month-end-close"],
+      ["Sulge eelmise kuu raamatupidamine", "month-end-close"],
+      ["Tee veebruari kuulõpp", "month-end-close"],
+      ["Tee mu raamatupidamine ära", "accounting-inbox"],
+      ["Do my bookkeeping", "accounting-inbox"],
+      ["Kirjenda ostuarve PDF-ist", "book-invoice"],
+      ["Kirjenda tarnija arve", "book-invoice"],
+      ["Näita e-arveldaja saldot", "company-overview"],
+      ["Töötle kaustas olevad tšekid", "receipt-batch"],
+    ])("finds the workflow for %s", async (goal, id) => {
+      expect((await callOnProfile(profile, { goal })).recommended_workflow.id).toBe(id);
+    });
+
+    it.each(["Kontrolli Wise’i makseid", "Kontrolli Wise makseid", "Vaata Wise'i teenustasusid",
+      "Näita Wise saldot, ära loo mustandeid", "Show Wise fees, do not import"])("reviews %s", async goal => {
+      expect(await callOnProfile(profile, { goal })).toMatchObject({
+        recommended_workflow: { id: "import-wise", default_mode: "read_only", prompt_arguments: { source: "wise_mcp" } },
+        alternatives: [], next_actions: [],
+      });
+    });
+
+    it.each(["Impordi LHV ühendusest novembri tehingud", "Import my LHV statement", "LHV MCP without an XML file"])(
+      "checks LHV account and dates first for %s", async goal => {
+        const result = await callOnProfile(profile, { goal });
+        expect(result).toMatchObject({
+          recommended_workflow: { id: "import-camt", default_mode: "dry_run", summary: expect.stringContaining("LHV") },
+          alternatives: [], next_actions: [],
+          workflow: { recommended_next_action: { kind: "review_item", recommendation: expect.stringContaining("statement_period") } },
+        });
+        expect(JSON.stringify(result)).not.toContain("XML path");
+      });
+
+    it("keeps an explicit LHV file on the ordinary CAMT preview", async () => {
+      const result = await callOnProfile(profile, { goal: "Impordi LHV CAMT XML failist" });
+      expect(result.next_actions[0]?.args.file_path).toContain("XML");
+    });
+
+    it("keeps bank fees away from Wise", async () => {
+      const result = await callOnProfile(profile, { goal: "LHV bank transfer fee" });
+      expect(result.recommended_workflow?.id).not.toBe("import-wise");
+      expect(JSON.stringify(result)).not.toContain("import-wise");
+    });
+
+    it.each([
+      ["Show Lightyear balance", "lightyear_mcp"], ["Show Lightyear fees", "lightyear_mcp"],
+      ["Näita Lightyeari saldot, ära kirjenda", "lightyear_mcp"],
+      ["Don't book Lightyear dividends, just check the balance", "lightyear_mcp"],
+      ["Kontrolli Lightyeari CSV saldot", "csv_file"],
+      ["Review my Lightyear activity offline", "csv_file"],
+      ["Check Lightyear holdings without connecting to MCP", "csv_file"],
+      ["Show Lightyear transactions without using the connection", "csv_file"],
+      ["Näita Lightyeari saldot ilma ühenduseta", "csv_file"],
+      ["Näita Lightyeari tegevust, ära kasuta MCP-d", "csv_file"],
+      ["Näita Lightyeari väljavõtet MCP kaudu", "lightyear_mcp"],
+      ["Review Lightyear account statement via MCP", "lightyear_mcp"],
+    ])("keeps the provider, source and read-only intent for %s", async (goal, source) => {
+      const result = await callOnProfile(profile, { goal });
+      if (profile.startsWith("guided")) {
+        expect(result).toMatchObject({ action: "no_match", message: expect.stringContaining("Lightyear") });
+        expect(result.recommended_workflow).toBeUndefined();
+      } else {
+        expect(result.recommended_workflow).toMatchObject({
+          id: "lightyear-booking", default_mode: "read_only", prompt_arguments: { mode: "review", source },
+        });
+        expect(JSON.stringify(result)).not.toMatch(/book_lightyear|save_lightyear|import-wise/);
+        if (source === "csv_file") expect(JSON.stringify(result)).not.toContain("listAccounts");
+      }
+      expect(result).toMatchObject({ alternatives: [], next_actions: [] });
+    });
+  });
+
+  it("explains an unavailable provider without leaking a competing import", async () => {
+    const { handler } = getRecommendWorkflowHarness({ enableLightyear: false });
+    const result = await handler({ goal: "book Lightyear CSV dividends and trades" });
+    expect(parseToolPayload<RecommendPayload>(result.content[0]!.text)).toMatchObject({
+      action: "no_match", message: expect.stringContaining("Lightyear"), alternatives: [], next_actions: [],
+    });
+    expect(result.content[0]!.text).not.toContain("import-wise");
+  });
+
   it.each(["guided", "guided-sales"] as const)("finds possible salary drafts before classifying on %s", async profile => {
     const result = await callOnProfile(profile, { goal: "Kontrolli palgaarvestuse jääki" });
     expect(result.recommended_workflow).toMatchObject({
@@ -519,7 +625,7 @@ describe("recommend_workflow", () => {
   });
 
   it.each([
-    ["guided", "Review Wise activity in transaction-history.csv"],
+    ["guided", "Import Wise activity in transaction-history.csv"],
     ["standard", "Import Wise CSV in e-arveldaja MCP"],
     ["guided", "Import Wise CSV without using Wise MCP"],
     ["standard", "Impordi Wise'i maksed CSV failist e-arveldaja MCP kaudu"],

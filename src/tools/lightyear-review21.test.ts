@@ -74,10 +74,33 @@ it.each([true, false])("a correction to time and amount is not a second payment 
   }
 });
 
+it.each([
+  ["Dividend", "csv"],
+  ["Dividend", "mcp"],
+  ["Distribution", "mcp"],
+  ["Interest", "csv"],
+  ["Interest", "mcp"],
+] as const)("%s moved across midnight stays under review beside a different same-day payment (%s)", async (kind, source) => {
+  const original = twinIncome("2026-03-10T23:59:59Z", kind, "EUR", 10);
+  const shifted = twinIncome("2026-03-11T00:00:01Z", kind, "EUR", 10);
+  original.rows[0]![1] = shifted.rows[0]![1] = "IN-ABCDEFGHIJ";
+  // The other payment is closer. With MCP we cannot even compare broker references.
+  const other = twinIncome("2026-03-10T23:59:58Z", kind, "EUR", 12);
+  const first = tool("distributions", start("fifo", 0));
+  await first.book(shown("csv", [original], mar, "2026-04-10"));
+  expect(first.created.map(j => j.postings![0]!.amount)).toEqual([10]);
+  const later = tool("distributions", next(first));
+  const { dry } = await later.book(shown(source, [other, shifted], mar, TODAY));
+  expect(later.created).toHaveLength(0);
+  const rows = dry.payload.needs_decision?.[0]?.rows;
+  for (const time of ["20260310T235958", "20260311T000001"]) {
+    expect(rows).toContainEqual(expect.objectContaining({ reference: expect.stringContaining(time) }));
+  }
+});
+
 const daily = (date: string, second: number, amount: number) => twinIncome(`${date}T09:00:0${second}Z`, "Interest", "EUR", amount);
 it.each([
   ["with a corrected time", [daily("2026-03-10", 3, 10)], 12],
-  ["with a corrected time, and the same amount the next day,", [daily("2026-03-10", 3, 10)], 10],
   ["without its replacement", [], 12],
 ])("a vanished interest payment %s does not hold the ordinary interest of the next day", async (_name, twin, amount) => {
   const first = tool("distributions", start("fifo", 0));
@@ -86,12 +109,15 @@ it.each([
   await later.book(shown("mcp", [...twin, daily("2026-03-11", 1, amount)], mar, TODAY));
   expect(later.created.map(j => j.postings![0]!.amount)).toEqual([amount]);
 });
-it("a corrected amount is held although the next day has a payment of the old amount", async () => {
+it.each([10, 12])("interest of €%i on the original day cannot rule out a correction on the next day", async amount => {
   const first = tool("distributions", start("fifo", 0));
   await first.book(shown("csv", [daily("2026-03-10", 2, 10)], mar, "2026-04-10"));
   const later = tool("distributions", next(first));
-  await later.book(shown("mcp", [daily("2026-03-10", 3, 12), daily("2026-03-11", 1, 10)], mar, TODAY));
-  expect(later.created.map(j => [j.effective_date, j.postings![0]!.amount])).toEqual([["2026-03-11", 10]]);
+  const { dry } = await later.book(shown("mcp", [daily("2026-03-10", 3, amount), daily("2026-03-11", 1, 10)], mar, TODAY));
+  expect(later.created).toHaveLength(0);
+  for (const time of ["20260310T090003", "20260311T090001"]) {
+    expect(dry.payload.needs_decision?.[0]?.rows).toContainEqual(expect.objectContaining({ reference: expect.stringContaining(time) }));
+  }
 });
 it("a corrected purchase is not booked beside the original when the next day has an order like the original", async () => {
   const buy = (date: string, quantity: number) => twinOrder(at(date), "Buy", "SAP", quantity, 5);

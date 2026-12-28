@@ -2,15 +2,15 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 136,
-    "toolsListBytes": 225433,
-    "descriptionsBytes": 32112,
-    "inputSchemasBytes": 160512,
+    "toolsListBytes": 225867,
+    "descriptionsBytes": 32144,
+    "inputSchemasBytes": 160914,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 15088
     },
     "serverInstructionsBytes": 762,
-    "promptMetadataBytes": 13107,
+    "promptMetadataBytes": 13387,
     "resourceMetadataBytes": 3316
   },
   "serverInstructions": "Setup mode:\n- No API credentials are configured, so e-arveldaja API-dependent tools and resources return setup guidance.\n- Local file-analysis tools such as accounting_inbox, extract_pdf_invoice, validate_invoice_data, parse_lightyear_statement, parse_lightyear_capital_gains, receipt_batch (mode=\"scan\") remain available.\n- Call get_setup_instructions for the exact credential setup steps.\n- list_connections returns the currently configured connections (0 until credentials are added).\n- Workflow prompts remain listed for discovery, but API-backed workflows require credentials and will tell you to run setup first.\n- Audit logs remain human-readable Markdown under logs/, but no audit log file exists until a configured connection performs a mutating action.",
@@ -8266,7 +8266,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Recommend the safest e-arveldaja workflow for a user goal. Use this when the user asks what to do next or when choosing among many tools.",
+      "description": "Recommend an e-arveldaja workflow for a goal. To read instructions without prompts/get, call again with the prompt name and its arguments. Read every part before acting.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -8274,6 +8274,10 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "description": "Repeat prompt and arguments with next_cursor for the next part.",
+            "type": "string"
+          },
           "goal": {
             "description": "Natural-language goal, such as 'book this invoice PDF' or 'import bank statement'. Omit to list common workflows.",
             "type": "string"
@@ -8286,6 +8290,20 @@
               "detailed"
             ],
             "type": "string"
+          },
+          "prompt": {
+            "description": "Read a listed prompt instead of routing a goal.",
+            "type": "string"
+          },
+          "prompt_arguments": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Same string arguments as prompts/get. Preserve recommended mode and source.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
           },
           "risk_tolerance": {
             "description": "DEPRECATED — use interaction_style. Accepted for compatibility and mapped to detail depth only (fast→concise, balanced→guided, careful→detailed); it controls no safety behavior.",
@@ -8569,7 +8587,7 @@
     {
       "arguments": [
         {
-          "description": "Absolute path to the CAMT.053 XML file",
+          "description": "Absolute path to a CAMT.053 XML file or saved LHV JSON statement. Omit for a connected LHV request.",
           "name": "file_path",
           "required": false
         },
@@ -8594,7 +8612,7 @@
           "required": false
         }
       ],
-      "description": "Parse a CAMT.053 statement, preview imported bank transactions, and only create them after approval.",
+      "description": "Preview bank transactions from connected LHV MCP or a CAMT.053 file. Create transactions only after approval.",
       "name": "import-camt",
       "title": "Import Camt"
     },
@@ -8690,7 +8708,7 @@
           "required": false
         }
       ],
-      "description": "Match bank transactions to invoices and optionally auto-confirm exact matches.",
+      "description": "Match bank transactions to invoices. Preview exact matches and confirm only after approval.",
       "name": "reconcile-bank",
       "title": "Reconcile Bank"
     },
@@ -8738,12 +8756,17 @@
     {
       "arguments": [
         {
+          "description": "Use review for read-only checks without ledger setup. Booking includes preview and approval steps.",
+          "name": "mode",
+          "required": false
+        },
+        {
           "description": "Default auto uses authorised connected activity unless a file is supplied.",
           "name": "source",
           "required": false
         },
         {
-          "description": "Closed calendar month YYYY-MM for the Lightyear import.",
+          "description": "Calendar month YYYY-MM to review or closed month to import.",
           "name": "month",
           "required": false
         },
@@ -8818,7 +8841,7 @@
           "required": false
         }
       ],
-      "description": "Book Lightyear investment trades and distributions into e-arveldaja journals. Use connected Lightyear activity or original CSV exports.",
+      "description": "Review Lightyear balances and activity read-only (mode=review), or preview trades and distributions for booking after approval. Use connected Lightyear activity or an original CSV.",
       "name": "lightyear-booking",
       "title": "Lightyear Booking"
     }

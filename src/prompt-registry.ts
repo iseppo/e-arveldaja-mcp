@@ -336,9 +336,9 @@ const PROMPT_DEFINITIONS = [
   {
     name: "import-camt",
     slug: "import-camt",
-    description: "Parse a CAMT.053 statement, preview imported bank transactions, and only create them after approval.",
+    description: "Preview bank transactions from connected LHV MCP or a CAMT.053 file. Create transactions only after approval.",
     argsSchema: {
-      file_path: optionalAbsolutePath("Absolute path to the CAMT.053 XML file"),
+      file_path: optionalAbsolutePath("Absolute path to a CAMT.053 XML file or saved LHV JSON statement. Omit for a connected LHV request."),
       file_ref: optionalFileReference("Statement file reference from the accounting inbox"),
       accounts_dimensions_id: optionalPositiveId("Optional bank-account dimension ID (integer dimension id, not the account number); if omitted, a unique bank account is resolved automatically or you are asked to confirm one"),
       date_from: optionalDate("Optional statement-entry lower bound (YYYY-MM-DD)"),
@@ -394,7 +394,7 @@ const PROMPT_DEFINITIONS = [
   {
     name: "reconcile-bank",
     slug: "reconcile-bank",
-    description: "Match bank transactions to invoices and optionally auto-confirm exact matches.",
+    description: "Match bank transactions to invoices. Preview exact matches and confirm only after approval.",
     argsSchema: {
       mode: z.enum(["auto", "review", "transaction"]).optional()
         .describe('Reconciliation mode: "auto" (default), "review", or "transaction"'),
@@ -470,10 +470,11 @@ const PROMPT_DEFINITIONS = [
   {
     name: "lightyear-booking",
     slug: "lightyear-booking",
-    description: "Book Lightyear investment trades and distributions into e-arveldaja journals. Use connected Lightyear activity or original CSV exports.",
+    description: "Review Lightyear balances and activity read-only (mode=review), or preview trades and distributions for booking after approval. Use connected Lightyear activity or an original CSV.",
     argsSchema: {
+      mode: z.enum(["review", "booking"]).optional().describe("Use review for read-only checks without ledger setup. Booking includes preview and approval steps."),
       source: z.enum(["auto", "lightyear_mcp", "csv_file"]).optional().describe("Default auto uses authorised connected activity unless a file is supplied."),
-      month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional().describe("Closed calendar month YYYY-MM for the Lightyear import."),
+      month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional().describe("Calendar month YYYY-MM to review or closed month to import."),
       file_path: optionalAbsolutePath("Absolute path to Lightyear AccountStatement CSV file"),
       file_ref: optionalFileReference("Statement file reference from the accounting inbox"),
       capital_gains_path: optionalAbsolutePath("Absolute path to Lightyear CapitalGainsStatement CSV for sales at the broker's cost (exported with FIFO or average cost)"),

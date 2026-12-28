@@ -73,16 +73,16 @@ After credentials are configured and the MCP server is restarted, run \`${workfl
   });
 }
 
-function renderRegisteredPrompt(
+export function renderRegisteredPrompt(
   definition: RegisteredPromptDefinition,
   setupInfo: CredentialSetupInfo | undefined,
   args: unknown,
   hasTool: PromptToolAvailability,
   toolProfile?: ToolProfile,
 ): PromptResult {
-  // Only the source-only balance/activity recommendation needs no ledger.
+  // Review needs no ledger. Preserve the legacy source-only setup shortcut.
   if (setupInfo && definition.slug === "lightyear-booking") {
-    const review = buildLightyearReviewPrompt(args);
+    const review = buildLightyearReviewPrompt(args, true);
     if (review) return promptText(review);
   }
   // The client uses its own Wise connection for this read-only route.
