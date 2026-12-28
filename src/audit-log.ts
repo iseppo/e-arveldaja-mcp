@@ -15,6 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "fs";
+import { createHash } from "node:crypto";
 import { join } from "path";
 import { z } from "zod";
 import { LOGS_DIR } from "./audit-log-directory.js";
@@ -24,6 +25,7 @@ import {
 } from "./audit-log-labels.js";
 import { withOwnedFileLockSync, type LockOptions } from "./file-lock.js";
 import { writePrivateFile } from "./config.js";
+import { asUpkeep } from "./invocation-stop.js";
 import { isStrictDate } from "./strict-date.js";
 
 // ---------------------------------------------------------------------------
@@ -97,6 +99,8 @@ export interface AuditLogLabelAssignment {
 }
 
 const LABELS_FILE = join(LOGS_DIR, ".audit-labels.json");
+// NUL cannot occur in an actual filename or environment variable.
+const RETIRED_ALIAS_PREFIX = "\0audit:";
 const AUDIT_LOG_LOCK = join(LOGS_DIR, ".audit-log.lock");
 const ENTRY_SEPARATOR = "\n---\n\n";
 
@@ -201,32 +205,57 @@ function parsePersistedAuditLabel(value: unknown): PersistedAuditLabel | null {
 function loadAuditLabelMap(): void {
   auditLabelByConnection.clear();
   const persistedLabels = readPersistedAuditLabels();
+  const labelsByFingerprint = new Map<string, Set<string>>();
   for (const [connectionName, persistedValue] of Object.entries(persistedLabels)) {
     const persisted = parsePersistedAuditLabel(persistedValue);
     if (!persisted) continue;
+    const label = normalizeAuditLabel(persisted.label);
+    if (persisted.fingerprint) {
+      const labels = labelsByFingerprint.get(persisted.fingerprint) ?? new Set<string>();
+      labels.add(label);
+      labelsByFingerprint.set(persisted.fingerprint, labels);
+    }
 
+    if (connectionName.startsWith(RETIRED_ALIAS_PREFIX)) continue;
     const expectedFingerprint = auditFingerprintByConnection.get(connectionName);
     if (expectedFingerprint && persisted.fingerprint !== expectedFingerprint) continue;
-
-    auditLabelByConnection.set(
-      connectionName,
-      normalizeAuditLabel(persisted.label),
-    );
+    auditLabelByConnection.set(connectionName, label);
+  }
+  // The same credentials can arrive as env, env-file or env-local. Reuse
+  // their binding only if there is exactly one label across those aliases.
+  for (const [name, fingerprint] of auditFingerprintByConnection) {
+    if (auditLabelByConnection.has(name)) continue;
+    const labels = labelsByFingerprint.get(fingerprint);
+    if (labels?.size === 1) auditLabelByConnection.set(name, [...labels][0]!);
   }
 }
 
-function persistAuditLabelMap(): void {
+function persistAuditLabelMap(changes: AuditLogLabelAssignment[], previous: Map<string, string>): void {
   ensureLogsDir();
-  const persisted = Object.fromEntries(
-    Array.from(auditLabelByConnection.entries()).map(([connectionName, label]) => {
-      const fingerprint = auditFingerprintByConnection.get(connectionName);
-      return [
-        connectionName,
-        fingerprint ? { label, fingerprint } : { label },
-      ];
-    }),
-  );
-  writePrivateTextFile(LABELS_FILE, `${JSON.stringify(persisted, null, 2)}\n`);
+  // Keep bindings of other processes, including fingerprints filtered out
+  // from this process's view. The caller holds the shared audit lock.
+  const persisted = new Map(Object.entries(readPersistedAuditLabels()));
+  for (const { connectionName, label } of changes) {
+    const fingerprint = auditFingerprintByConnection.get(connectionName);
+    // Reusing "env" for B must not lose A's only binding. Keep a private
+    // lookup key in the same JSON transaction for when A is selected again.
+    const displaced = parsePersistedAuditLabel(persisted.get(connectionName));
+    if (displaced?.fingerprint && displaced.fingerprint !== fingerprint) {
+      const key = createHash("sha256").update(JSON.stringify(displaced)).digest("hex");
+      persisted.set(RETIRED_ALIAS_PREFIX + key, displaced);
+    }
+    if (fingerprint) {
+      for (const [alias, value] of persisted) {
+        const binding = parsePersistedAuditLabel(value);
+        if (binding?.fingerprint === fingerprint && normalizeAuditLabel(binding.label) === previous.get(connectionName)) {
+          persisted.set(alias, { label, fingerprint });
+        }
+      }
+    }
+    persisted.set(connectionName, { label, fingerprint });
+  }
+  // Readers do not hold the writer lock. Publish the entire map at once.
+  asUpkeep(() => writePrivateFile(LABELS_FILE, `${JSON.stringify(Object.fromEntries(persisted), null, 2)}\n`));
 }
 
 /** Initialize the audit log with a function that returns the current connection name. */
@@ -247,7 +276,14 @@ export function initAuditLog(
 }
 
 function getAuditLabel(connectionName: string): string {
-  return auditLabelByConnection.get(connectionName) ?? connectionName;
+  const mapped = auditLabelByConnection.get(connectionName);
+  if (mapped) return mapped;
+  const fingerprint = auditFingerprintByConnection.get(connectionName);
+  if (!fingerprint) return connectionName;
+  // A raw alias such as "env" may have belonged to any company. Keep
+  // unresolved writes stable across restarts without publishing key metadata.
+  const token = createHash("sha256").update("audit:").update(fingerprint).digest("hex");
+  return `pending-${token.slice(0, 24)}`;
 }
 
 export function getCurrentAuditLogLabel(connectionName: string): string {
@@ -388,12 +424,27 @@ export function setAuditLogLabel(connectionName: string, label: string): void {
 }
 
 export function setAuditLogLabels(assignments: AuditLogLabelAssignment[]): void {
+  withAuditLogLock(() => {
+    loadAuditLabelMap();
+    relabelUnderLock(assignments);
+  });
+}
+
+function relabelUnderLock(assignments: AuditLogLabelAssignment[]): void {
+  const reserved = new Set(Object.values(readPersistedAuditLabels()).flatMap(value => {
+    const binding = parsePersistedAuditLabel(value);
+    return binding ? [sanitizeAuditLogName(binding.label).toLowerCase()] : [];
+  }));
   const changedAssignments = assignments
     .map((assignment) => ({
       connectionName: assignment.connectionName,
       label: normalizeAuditLabel(assignment.label),
     }))
-    .filter((assignment) => getAuditLabel(assignment.connectionName) !== assignment.label);
+    .filter((assignment) => getAuditLabel(assignment.connectionName) !== assignment.label)
+    // A company name alone cannot establish ownership of an existing
+    // destination. Keep the current binding until that history is reviewed.
+    .filter(({ connectionName, label }) => !auditFingerprintByConnection.has(connectionName)
+      || (!reserved.has(sanitizeAuditLogName(label).toLowerCase()) && !existsSync(getLogFilePathForLabel(label))));
 
   if (changedAssignments.length === 0) return;
 
@@ -403,7 +454,9 @@ export function setAuditLogLabels(assignments: AuditLogLabelAssignment[]): void 
     ...assignment,
     tempLabel: `${tempPrefix}_${index}`,
   }));
-  const touchedPaths = new Set<string>([LABELS_FILE]);
+  // The label map is replaced atomically as the final step. If that fails
+  // the old map is still intact and only migrated files need rollback.
+  const touchedPaths = new Set<string>();
 
   for (const assignment of tempAssignments) {
     touchedPaths.add(getLogFilePathForLabel(getAuditLabel(assignment.connectionName)));
@@ -416,43 +469,41 @@ export function setAuditLogLabels(assignments: AuditLogLabelAssignment[]): void 
   // re-reads the persisted labels inside it, so a concurrent append can never
   // land on (or recreate) a file mid-migration: it is either fully applied
   // before the relabel or serialized after it, resolving to the final label.
-  withAuditLogLock(() => {
-    const originalFiles = new Map<string, string | null>();
-    for (const path of touchedPaths) {
-      originalFiles.set(path, existsSync(path) ? readFileSync(path, "utf-8") : null);
+  const originalFiles = new Map<string, string | null>();
+  for (const path of touchedPaths) {
+    originalFiles.set(path, existsSync(path) ? readFileSync(path, "utf-8") : null);
+  }
+
+  try {
+    for (const assignment of tempAssignments) {
+      setAuditLogLabelInternal(assignment.connectionName, assignment.tempLabel);
     }
 
-    try {
-      for (const assignment of tempAssignments) {
-        setAuditLogLabelInternal(assignment.connectionName, assignment.tempLabel);
-      }
+    for (const assignment of tempAssignments) {
+      setAuditLogLabelInternal(assignment.connectionName, assignment.label);
+    }
 
-      for (const assignment of tempAssignments) {
-        setAuditLogLabelInternal(assignment.connectionName, assignment.label);
-      }
+    persistAuditLabelMap(changedAssignments, originalLabels);
+  } catch (error) {
+    auditLabelByConnection.clear();
+    for (const [connectionName, label] of originalLabels.entries()) {
+      auditLabelByConnection.set(connectionName, label);
+    }
 
-      persistAuditLabelMap();
-    } catch (error) {
-      auditLabelByConnection.clear();
-      for (const [connectionName, label] of originalLabels.entries()) {
-        auditLabelByConnection.set(connectionName, label);
-      }
-
-      for (const [path, content] of originalFiles.entries()) {
-        try {
-          if (content === null) {
-            if (existsSync(path)) unlinkSync(path);
-          } else {
-            writePrivateTextFile(path, content);
-          }
-        } catch {
-          // best-effort rollback
+    for (const [path, content] of originalFiles.entries()) {
+      try {
+        if (content === null) {
+          if (existsSync(path)) unlinkSync(path);
+        } else {
+          writePrivateTextFile(path, content);
         }
+      } catch {
+        // best-effort rollback
       }
-
-      throw error;
     }
-  });
+
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,6 +1081,7 @@ export function newestAuditEntries(content: string, maxChars: number): { text: s
 
 /** Read the current connection's audit log. Returns raw Markdown content. */
 export function getAuditLog(filter?: AuditLogFilter): string {
+  loadAuditLabelMap();
   return getAuditLogFromFile(getLogFilePath(), filter);
 }
 
@@ -1104,7 +1156,7 @@ export function listAuditLogs(): Array<{ connection: string; file: string; entri
 export function getAuditLogByConnection(connectionName: string, filter?: AuditLogFilter): string {
   loadAuditLabelMap();
   const mappedPath = getLogFilePathForConnection(connectionName);
-  if (existsSync(mappedPath)) {
+  if (auditFingerprintByConnection.has(connectionName) || existsSync(mappedPath)) {
     return getAuditLogFromFile(mappedPath, filter);
   }
 

@@ -32,8 +32,8 @@ export interface AuditLabelResolver {
  * the label-application step, and the deduped async resolution that fills in a
  * company name from the connection's first real API read.
  *
- * Moved verbatim from `createMcpServer`; the timing (lazy resolve, then
- * `applyAuditLogLabels`) is unchanged — only its file location.
+ * Pre-verified names need no API call but still need to be applied on first
+ * eligible use. Bootstrap and year checks must not migrate audit files.
  */
 export function createAuditLabelResolver(opts: {
   allConfigs: readonly NamedConfig[];
@@ -50,33 +50,41 @@ export function createAuditLabelResolver(opts: {
   });
   const auditLabelResolutionPromises = new Map<number, Promise<void>>();
   const failedResolutionAt = new Map<number, number>();
+  let labelsApplied = false;
 
   function applyAuditLogLabels(): void {
     const labels = buildAuditLogLabels(allConfigs.map((config, index) => ({
       connectionName: config.name,
       companyName: resolvedAuditCompanyNames.get(index) ?? undefined,
-      currentLabel: resolvedAuditCompanyNames.has(index)
-        ? config.name
-        : getCurrentAuditLogLabel(config.name),
+      currentLabel: getCurrentAuditLogLabel(config.name),
     })));
 
-    setAuditLogLabels(allConfigs.map((config) => {
-      return {
-        connectionName: config.name,
-        label: labels.get(config.name) ?? getCurrentAuditLogLabel(config.name),
-      };
+    setAuditLogLabels(allConfigs.flatMap(({ name }, index) => {
+      const label = labels.get(name);
+      return label && resolvedAuditCompanyNames.get(index) ? [{ connectionName: name, label }] : [];
     }));
+    labelsApplied = true;
   }
 
   async function ensureAuditLogLabelResolved(index: number): Promise<void> {
     if (setupMode || index < 0 || index >= connectionContexts.length) return;
-    if (resolvedAuditCompanyNames.has(index)) return;
+    if (resolvedAuditCompanyNames.has(index) && labelsApplied) return;
     const failedAt = failedResolutionAt.get(index);
     if (failedAt !== undefined && now() - failedAt < AUDIT_LABEL_FAILURE_RETRY_MS) return;
 
     const existing = auditLabelResolutionPromises.get(index);
     if (existing) {
       await existing;
+      return;
+    }
+
+    if (resolvedAuditCompanyNames.has(index)) {
+      try {
+        applyAuditLogLabels();
+      } catch (error) {
+        failedResolutionAt.set(index, now());
+        log("warning", `Failed to apply verified audit labels: ${error instanceof Error ? error.message : String(error)}`);
+      }
       return;
     }
 

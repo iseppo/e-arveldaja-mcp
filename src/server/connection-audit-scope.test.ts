@@ -12,6 +12,46 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+it.each([true, false])("routes the first call without adopting a former company's bare log (preverified: %s)", async preverified => {
+  vi.stubEnv("EARVELDAJA_DEFAULT_CONNECTION", "");
+  vi.resetModules();
+  useAuditDirectory(mkdtempSync(join(tmpdir(), "audit-reused-name-")));
+  const audit = await import("../audit-log.js");
+  const { createMcpServer } = await import("./create-server.js");
+  const { ReferenceDataApi } = await import("../api/readonly.api.js");
+  const lookup = vi.spyOn(ReferenceDataApi.prototype, "getInvoiceInfo").mockResolvedValue({ invoice_company_name: "Synthetic B" });
+  const write = (summary: string) => audit.logAudit({
+    tool: "create_client", entity_type: "client", entity_id: 1, action: "CREATED", summary, details: {},
+  });
+  audit.initAuditLog(() => "env");
+  expect(write("Company A legacy")).toBe(true);
+  const legacy = audit.getAuditLogByLabel("env");
+  const configs = [{
+    name: "env", verifiedCompanyName: preverified ? "Synthetic B" : null,
+    config: { apiKeyId: "b", apiPublicValue: "b-public", apiPassword: "b-fake", baseUrl: "https://demo-rmp-api.rik.ee/v1" },
+  }];
+  const { server } = await createMcpServer({ configs, toolProfile: "full", connect: false });
+  const client = new Client({ name: "audit-reused-name", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(b), client.connect(a)]);
+  try {
+    expect(write("Before first lookup")).toBe(true);
+    const read = await client.callTool({ name: "get_session_log", arguments: {} });
+    expect(read.isError).not.toBe(true);
+    expect(lookup).toHaveBeenCalledTimes(preverified ? 0 : 1);
+    expect(write("After first lookup")).toBe(true);
+    expect(audit.getCurrentAuditLogLabel("env")).toBe("Synthetic B");
+    expect(audit.getAuditLogByLabel("env")).toBe(legacy);
+    expect(JSON.stringify(read.content)).not.toContain("Company A legacy");
+    const current = audit.getAuditLogByConnection("env");
+    expect(current).toContain("Before first lookup");
+    expect(current).toContain("After first lookup");
+    expect(current).not.toContain("Company A legacy");
+  } finally {
+    await Promise.allSettled([client.close(), server.close()]);
+  }
+});
+
 it.each([false, true])("rejects a stale default audit read after switching companies (switched back: %s)", async switchedBack => {
   vi.stubEnv("EARVELDAJA_DEFAULT_CONNECTION", "");
   // audit-log binds its directory at import time. Keep all logs and label

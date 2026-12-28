@@ -610,6 +610,88 @@ describe("audit log labels", () => {
     expect(auditLog.getAuditLogByConnection("Acme OÜ")).toContain("#15");
   });
 
+  it("keeps an unrelated company's fingerprint when another process resolves a label", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-label-refresh-"));
+    const first = await loadAuditLogModule(tempDir);
+    const second = await loadAuditLogModule(tempDir);
+    first.initAuditLog(() => "env", { env: "company-one" });
+    second.initAuditLog(() => "other", { other: "company-two" });
+    first.setAuditLogLabel("env", "First");
+    second.setAuditLogLabel("other", "Second");
+    first.initAuditLog(() => "env", { env: "company-one" });
+    expect(first.getCurrentAuditLogLabel("env")).toBe("First");
+    second.initAuditLog(() => "other", { other: "company-two" });
+    expect(second.getCurrentAuditLogLabel("other")).toBe("Second");
+  });
+
+  it("follows a unique verified binding through credential source changes, including rename", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-label-source-change-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "env-file", { "env-file": "same-company" });
+    audit.setAuditLogLabel("env-file", "First");
+    expect(audit.logAudit({
+      tool: "create_client", action: "CREATED", entity_type: "client", summary: "First record", details: {},
+    })).toBe(true);
+    audit.initAuditLog(() => "env", { env: "same-company" });
+    expect(audit.getAuditLogByConnection("env")).toContain("First record");
+    audit.setAuditLogLabel("env", "Renamed");
+    for (const name of ["env-local", "env-file", "env"]) {
+      audit.initAuditLog(() => name, { [name]: "same-company" });
+      expect(audit.getAuditLog()).toContain("First record");
+      expect(audit.getCurrentAuditLogLabel(name)).toBe("Renamed");
+    }
+    audit.initAuditLog(() => "env", { env: "other-company" });
+    expect(audit.getAuditLog()).toBe("");
+  });
+
+  it("retains both histories when the same alias switches companies and back", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-alternating-company-"));
+    const audit = await loadAuditLogModule(tempDir);
+    for (const name of ["Alpha", "Beta"]) {
+      audit.initAuditLog(() => "env", { env: "key-" + name });
+      audit.setAuditLogLabel("env", name);
+      expect(audit.logAudit({
+        tool: "create_client", action: "CREATED", entity_type: "client", summary: name, details: {},
+      })).toBe(true);
+    }
+    for (const name of ["Alpha", "Beta"]) {
+      audit.initAuditLog(() => "env", { env: "key-" + name });
+      audit.setAuditLogLabel("env", name);
+      expect(audit.getAuditLog()).toContain(name);
+      expect(audit.getAuditLog()).not.toContain(name === "Alpha" ? "Beta" : "Alpha");
+    }
+  });
+
+  it("respects another credential's reserved filename even before its first write", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-reserved-label-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "env-file", { "env-file": "original" });
+    audit.setAuditLogLabel("env-file", "Shared");
+    audit.initAuditLog(() => "env", { env: "other" });
+    audit.setAuditLogLabel("env", "Shared");
+    expect(audit.getCurrentAuditLogLabel("env")).not.toBe("Shared");
+  });
+
+  it("does not adopt an unbound target or fall back to a legacy alias", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-label-unbound-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "env");
+    const write = (summary: string) => audit.logAudit({
+      tool: "create_client", action: "CREATED", entity_type: "client", summary, details: {},
+    });
+    expect(write("Unverified alias")).toBe(true);
+    audit.initAuditLog(() => "Company");
+    expect(write("Unverified target")).toBe(true);
+    audit.initAuditLog(() => "env", { env: "private-fingerprint" });
+    expect(audit.getAuditLogByConnection("env")).toBe("");
+    expect(write("New company")).toBe(true);
+    audit.setAuditLogLabel("env", "Company");
+    expect(audit.getAuditLogByLabel("Company")).not.toContain("New company");
+    expect(audit.getAuditLogByConnection("env")).not.toContain("Unverified");
+    expect(audit.getAuditLogByConnection("env")).toContain("New company");
+    expect(JSON.stringify(audit.listAuditLogs())).not.toContain("private-fingerprint");
+  });
+
   it("never writes a merge through a pre-planted predictable temp path", async () => {
     tempDir = await mkdtemp(join(tmpdir(), "e-arveldaja-audit-log-merge-temp-"));
     const auditLog = await loadAuditLogModule(tempDir);
@@ -713,13 +795,13 @@ describe("audit log labels", () => {
     const labelsPath = join(tempDir, "logs", ".audit-labels.json");
     let failLabelWrite = true;
     const auditLog = await loadAuditLogModule(tempDir, {
-      writeFileSync: ((filePath: Parameters<typeof actualFs.writeFileSync>[0], data: Parameters<typeof actualFs.writeFileSync>[1], options?: Parameters<typeof actualFs.writeFileSync>[2]) => {
-        if (String(filePath) === labelsPath && failLabelWrite) {
+      renameSync(source, destination) {
+        if (String(destination) === labelsPath && failLabelWrite) {
           failLabelWrite = false;
           throw new Error("simulated label-cache failure");
         }
-        return actualFs.writeFileSync(filePath, data as never, options as never);
-      }) as typeof actualFs.writeFileSync,
+        return actualFs.renameSync(source, destination);
+      },
     });
 
     auditLog.initAuditLog(() => "env");

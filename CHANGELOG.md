@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.67.3] - 2026-12-28
+
+- **Your company’s activity log follows the same credentials when the connection name changes.** The server now applies a previously verified company name on first use and remembers each company when you reuse a connection name. If it cannot establish which company owns an older file, it keeps the histories separate. Use `list_audit_logs` to find older files and `get_session_log` with `connection:env` to read the current connection named `env`.
+- **Running the project’s tests keeps test entries separate from your local activity logs.** Tests and the servers they start now write logs in temporary directories. Test cleanup previously could delete local records.
+
 ## [0.67.2] - 2026-12-28
 
 - **Connect accounts to your assistant.** The server’s tips and README link to the official setup guides for [LHV](https://lhv.ai/#setup), [Wise](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) and [Lightyear](https://lightyear.com/docs/mcp/connect). Add each provider’s MCP server separately. You can review recent Wise activity and balances without a file. A full Wise import still requires the Transactions CSV.
