@@ -59,7 +59,7 @@ export function twinIncome(time: string, kind: "Dividend" | "Interest" | "Distri
   };
 }
 /** A negative amount is a withdrawal. */
-export function twinDeposit(time: string, amount: number, currency: "EUR" | "USD" = "EUR"): Twin {
+export function twinDeposit(time: string, amount: number, currency: "EUR" | "USD" | "GBP" = "EUR"): Twin {
   const isIn = amount > 0;
   return {
     rows: [[csvTime(time), `${isIn ? "DT" : "WL"}-${time.replace(/\D/g, "")}`, "", "", isIn ? "Deposit" : "Withdrawal", "", currency, "", printed(amount), "0", "0", printed(amount), "0"]],

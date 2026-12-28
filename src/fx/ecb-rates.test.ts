@@ -3,6 +3,7 @@ import {
   ecbObservationsUrl,
   fetchEcbObservations,
   readFrozenFxOutcomes,
+  replayApplicableFx,
   replayFrozenFx,
   resolveEcbRate,
   resolveFrozenFxOutcomes,
@@ -39,6 +40,21 @@ function fakeFetch(...bodies: Array<EcbFetchResponse | Error>): ReturnType<typeo
 const deps = (fetch: EcbFetch, today = "2026-10-31") => ({ fetch, today: () => today, now: () => new Date("2026-10-31T08:00:00Z"), cache: new Map() });
 
 describe("ECB reference rates", () => {
+  it.each([
+    ["2026-03-13", "2026-03-12", false],
+    ["2026-03-15", "2026-03-12", false],
+    ["2026-03-15", "2026-03-13", true],
+    ["2026-12-27", "2026-12-24", true],
+    ["2026-12-27", "2026-12-23", false],
+  ] as const)("checks the applicable rate day for %s with only %s frozen", async (date, observed, applicable) => {
+    const fetch = fakeFetch(response(csv([[observed, "1.25"]])));
+    const frozen = await resolveFrozenFxOutcomes([`USD:${date}`], deps(fetch, "2027-01-01"));
+    const evidence = replayFrozenFx(frozen, "USD", date);
+    expect(evidence).toMatchObject({ ok: true, rate: { rate_date: observed } });
+    expect(replayApplicableFx(frozen, "USD", date)).toEqual(applicable ? evidence : { ok: false, code: "ecb_rate_day_missing" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("fetches the days of a long statement by the year, keeps final rates and stops asking an ECB that does not answer", async () => {
     const fetch = fakeFetch(response(csv([["2024-01-05", "1.10"], ["2024-06-03", "1.20"], ["2024-06-04", "1.21"]])), new Error("offline"));
     const options = deps(fetch);
@@ -80,10 +96,12 @@ describe("ECB reference rates", () => {
     expect(outcome.ok && outcome.rate).toMatchObject({ rate: "1.1225", rate_date: "2026-10-02", requested_date: "2026-10-04" });
   });
 
-  it("looks back over a holiday gap within seven days", async () => {
+  it("keeps the raw pre-Christmas observation as evidence but cannot book Monday with it", async () => {
     const fetch = fakeFetch(response(csv([["2026-12-23", "1.0900"], ["2026-12-29", "1.0950"]])));
     const outcome = await resolveEcbRate("USD", "2026-12-28", deps(fetch, "2027-01-10"));
     expect(outcome.ok && outcome.rate.rate_date).toBe("2026-12-23");
+    // Both 24 and 28 December are scheduled publication days.
+    expect(replayApplicableFx({ "USD:2026-12-28": outcome }, "USD", "2026-12-28")).toEqual({ ok: false, code: "ecb_rate_day_missing" });
   });
 
   it("an eight-day gap is unavailable", async () => {

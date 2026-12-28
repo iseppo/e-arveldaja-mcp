@@ -83,7 +83,7 @@ export const FX_REVIEW_MESSAGES: Record<FxReviewCode, string> = {
   fx_revaluation_conflict: "A journal with this revaluation's document number already exists but does not match the USD pool's checkpoint for the date; nothing is booked. Check the journal by hand.",
   ecb_rate_unavailable: "No ECB reference rate could be read for this day (no publication within 7 days, or the ECB data API did not answer); nothing is guessed. Retry the dry run later.",
   ecb_rate_not_final: "The ECB reference rate for this day is not final yet (today or later); retry the dry run on a later day.",
-  ecb_rate_day_missing: "The ECB data has no rate for this working day, although the ECB normally publishes one. An earlier day's rate is not used, so the trade waits. Repeat the preview when the ECB has published the rate. If it never does, the owner books the trades up to that day by hand at a documented rate and confirms a new start (mode opening) after that day, with reconciled opening lots if cost_basis is used.",
+  ecb_rate_day_missing: "The ECB data has no rate for this working day or for the last publication day before a weekend or TARGET holiday. An older rate cannot fill the gap. Repeat the preview when the missing rate is available. If it never appears, the owner can book the affected movements by hand at a documented rate and confirm a new start (mode opening) with the reconciled carrying_eur and opening lots if cost_basis is used.",
   ecb_response_invalid: "The ECB data API answered with data that failed validation; nothing is guessed.",
   fx_rate_unbound: "The reviewed plan never resolved this ECB rate.",
   ...USD_POOL_REVIEW_MESSAGES,

@@ -1,8 +1,9 @@
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Account, Journal } from "../types/api.js";
 import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
-import { ecbSeries, fxOutcomeKey, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { ecbSeries, fxOutcomeKey, replayApplicableFx, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
+import { decimalFraction } from "../money.js";
 import { isStrictDate } from "../strict-date.js";
 import { changed, accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
 import { canonicalPoolPostings } from "./journal-evidence.js";
@@ -239,7 +240,11 @@ export async function openRun(input: {
     ...parts, hints, evidence, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, outdated, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     save: (facts = []) => {
       saveMovements(scope, list, since, covered);
-      const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => outcome.ok && outcome.rate.currency === "USD" ? [{ ...scope, kind: "rate", day: outcome.rate.requested_date, rate: outcome.rate.rate, rate_date: outcome.rate.rate_date }] : []);
+      const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => {
+        if (!outcome.ok || outcome.rate.currency !== "USD") return [];
+        const { requested_date: day, rate, rate_date } = outcome.rate;
+        return isRateDayFor(rate_date, day) ? [{ ...scope, kind: "rate", day, rate, rate_date }] : [];
+      });
       // Replacing an answer about one member must not erase a valuation in the same journal.
       const manual = coverage.answers.flatMap(answer => answer.books.filter(key => key.startsWith(VALUATION))
         .map(key => ({ ...scope, kind: "valuation" as const, day: key.slice(3), has_journal: true })));
@@ -286,8 +291,14 @@ export async function valuedRun({ start, rows, list, odd, coverage, startIssue, 
   const valued = [...coverage.movements.values()].filter(row => row.kind === "valuation");
   const rates = await load([...days, ...valued.map(row => row.date), ...(newDay === undefined ? [] : [newDay])]);
   const conversions = new Map(extractPoolConversions(rows).map(conversion => [conversion.reference, conversion]));
-  const rateOn = (day: string) => { const outcome = replayFrozenFx(rates, "USD", day); return outcome.ok ? outcome.rate.rate : undefined; };
-  const valuationStep = (day: string): UsdStep => ({ key: VALUATION + day, date: day, order: { ts: endOfDaySeconds(day), rank: 2, ref: day }, usd: 0, cash: 0, value: { rate: rateOn(day) } });
+  // A past journal or checkpoint can depend on a rate accepted by an earlier version.
+  // An open movement on the very same day still needs the applicable publication.
+  const rateOn = (key: string, day: string) => {
+    const replay = coverage.of(key).state === "booked" ? replayFrozenFx : replayApplicableFx;
+    const outcome = replay(rates, "USD", day);
+    return outcome.ok ? outcome.rate.rate : undefined;
+  };
+  const valuationStep = (day: string): UsdStep => ({ key: VALUATION + day, date: day, order: { ts: endOfDaySeconds(day), rank: 2, ref: day }, usd: 0, cash: 0, value: { rate: rateOn(VALUATION + day, day) } });
 
   const steps: UsdStep[] = [];
   const imprecise = new Set(rows.filter(row => row.ccy === "USD" && [row.gross_amount, row.net_amount, row.fee, row.tax_amount].some(amount => Math.round(amount * 100) / 100 !== amount)).map(row => row.reference));
@@ -317,7 +328,7 @@ export async function valuedRun({ start, rows, list, odd, coverage, startIssue, 
       steps.push({ ...base, usd: conversion.usd_cents, cash: conversion.eur_cents, fee: conversion.fee_eur_cents, value: isIn ? { cents: -conversion.eur_cents - conversion.fee_eur_cents } : "average" });
       continue;
     }
-    const rate = rateOn(day), cents = rate === undefined ? null : usdCentsToEurCents(event.usd, rate);
+    const rate = rateOn(event.ref, day), cents = rate === undefined ? null : usdCentsToEurCents(event.usd, rate);
     const gross = event.role === "distribution_in" ? coverage.movements.get(event.ref)?.gross : undefined;
     steps.push({ ...base, cash: 0, ...(cents === null ? {} : { value: { cents } }),
       gross: rate && gross !== undefined && gross !== event.usd ? usdCentsToEurCents(gross, rate) ?? undefined : undefined });
@@ -371,15 +382,24 @@ function rowsOfList(list: MovementList, reading: Reading | undefined, covered: s
   }).map((row, row_index) => ({ ...row, row_index, ...("row_index" in row ? { file_row: row.file_row ?? (row as AccountStatementRow).row_index } : {}) }));
 }
 
-/** The rate of each day, once: a saved one stays, whatever the ECB corrects later. Only a rate of an earlier day gives way to the day's own. */
+/** A saved applicable rate stays, even through ECB corrections. Retry legacy fallbacks until the applicable rate is available. */
 async function ratesOf(scope: AccountScope, days: readonly string[], frozen: FrozenFxOutcomes | undefined, ecb: EcbRateDeps | undefined): Promise<FrozenFxOutcomes> {
   const saved = new Map(factsOf("rate", scope).map(fact => [fact.day, fact])), needed = new Set(days);
   const isOwn = (outcome: FrozenFxOutcomes[string] | undefined, day: string) => !!outcome?.ok && isRateDayFor(outcome.rate.rate_date, day);
   if (frozen && Object.keys(frozen).length) {
-    // The plan was approved with an earlier day's rate, and the day's own has been saved since.
-    const stale = [...saved.values()].find(({ day, rate_date }) => { const outcome = frozen[fxOutcomeKey("USD", day)]; return outcome?.ok && !isOwn(outcome, day) && isRateDayFor(rate_date, day); });
-    if (stale) throw new CostBasisError(`The ECB rate of ${stale.day} was saved after the plan was reviewed. The plan uses the rate of an earlier day.`);
-    return { ...frozen };
+    // Only replay and save the days requested here. A later valuation can ask
+    // for another day, which must pass the same check before it is used.
+    const replay: FrozenFxOutcomes = {};
+    for (const day of needed) {
+      const key = fxOutcomeKey("USD", day), outcome = frozen[key], prior = saved.get(day);
+      if (!outcome) continue;
+      if (outcome.ok && prior && isRateDayFor(prior.rate_date, day)) {
+        const [a, b] = decimalFraction(prior.rate), [c, d] = decimalFraction(outcome.rate.rate);
+        if (!isOwn(outcome, day) || a * d !== b * c) throw new CostBasisError(`The saved ECB rate of ${day} differs from the rate in the reviewed plan.`);
+      }
+      replay[key] = outcome;
+    }
+    return replay;
   }
   const known: FrozenFxOutcomes = Object.fromEntries([...saved.values()].filter(fact => needed.has(fact.day)).map(({ day, rate, rate_date }) => [fxOutcomeKey("USD", day),
     { ok: true, rate: { source: "ecb", series: ecbSeries("USD"), currency: "USD", rate, orientation: "foreign_per_eur", rate_date, requested_date: day, fetched_at: "", url: "" } }]));

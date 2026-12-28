@@ -8,7 +8,7 @@
  */
 import { roundMoney, roundMoneyExact } from "./money.js";
 import { numericPurchaseDraft, purchaseItemNet, samePurchaseCents, verifiedPurchaseNets } from "./purchase-invoice-readback-numbers.js";
-import { replayFrozenFx, fxOutcomeKey, type FrozenFxOutcomes, type EcbRateRecord } from "./fx/ecb-rates.js";
+import { replayApplicableFx, fxOutcomeKey, type FrozenFxOutcomes, type EcbRateRecord } from "./fx/ecb-rates.js";
 import { standardVatRateOn } from "./estonian-tax-rules.js";
 import { EX_SUPPLIER_TEXTS } from "./estonian-tax-rules-limited-vat.js";
 import { invoiceDeletionClear } from "./purchase-invoice-status.js";
@@ -420,7 +420,7 @@ export function computeLimitedVatMonth(
     const currency = (invoice.cl_currencies_id ?? "EUR").toUpperCase();
     let ecb: EcbRateRecord | undefined;
     if (currency !== "EUR") {
-      const outcome = replayFrozenFx(fx, currency, serviceDate);
+      const outcome = replayApplicableFx(fx, currency, serviceDate);
       if (!outcome.ok) {
         review("limited_vat_fx_unavailable", `No ECB rate for ${currency} on ${serviceDate} (${outcome.code}); never a guessed rate. Re-run the dry run later.`);
         continue;

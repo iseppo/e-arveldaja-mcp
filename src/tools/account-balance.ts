@@ -360,7 +360,8 @@ function debtTotals(rows: DebtPosting[], clientId: number, balanceType: string, 
     if (opening && opening.journal.clients_id == null && journal.id === opening.journal.id) openingCount++;
   }
   return {
-    balance: roundMoney(signedNet(balanceType, debit, credit)),
+    // Keep the client net raw until both the account row and the summary use it.
+    balance: signedNet(balanceType, debit, credit),
     debit_total: roundMoney(debit),
     credit_total: roundMoney(credit),
     entry_count: count,
@@ -678,25 +679,21 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
 
       const results: ClientDebtAccounts["accounts"] = [];
       const partialAccounts: number[] = [];
+      let totalDebt = 0, totalReceivable = 0;
       for (const [accountId, rows] of debtPostingsByAccount(allJournals, ids)) {
         const account = await api.readonly.getAccount(accountId);
         const totals = debtTotals(rows, clients_id, account?.balance_type ?? "D", opening);
+        if (account?.balance_type === "C") totalDebt += totals.balance;
+        if (account?.balance_type === "D") totalReceivable += totals.balance;
         if (totals.other_client_entry_count > 0 && totals.entry_count > 0) partialAccounts.push(accountId);
         results.push({
           account_id: accountId,
           account_name: account?.name_est ?? "Unknown",
           balance_type: account?.balance_type,
           ...totals,
+          balance: roundMoney(totals.balance),
         });
       }
-
-      const totalDebt = results
-        .filter(r => r.balance_type === "C") // liability accounts
-        .reduce((sum, r) => sum + r.balance, 0);
-
-      const totalReceivable = results
-        .filter(r => r.balance_type === "D") // asset accounts
-        .reduce((sum, r) => sum + r.balance, 0);
 
       const openingAppliedToClient = opening !== null && opening.journal.clients_id === clients_id &&
         opening.journal.registered && !opening.journal.is_deleted && opening.journal.postings.some(p => !p.is_deleted);

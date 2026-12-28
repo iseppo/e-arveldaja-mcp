@@ -13,15 +13,16 @@ import { completeThroughOf, SETTLES_WITHIN } from "./settlement.js";
  */
 type StatementRow = Omit<AccountStatementRow, "row_index" | "file_row">;
 /** `count`: how many movements have this key. `changed`: what a later reading showed instead.
- * `undatedUntil`: the day we received an undated CSV that disputes the movement, the latest possible export day. */
-export interface ListedMovement { rows: StatementRow[]; count: number; changed?: StatementRow[] | "gone"; references?: string[]; last?: StatementRow[]; sinceReading?: number; pending?: true; observedOn?: string; undatedUntil?: string }
+ * `observedOn` and `observedBy` bound an undated observation. Once disputed,
+ * `undatedUntil` records the latest possible export day involved in the dispute. */
+export interface ListedMovement { rows: StatementRow[]; count: number; changed?: StatementRow[] | "gone"; references?: string[]; last?: StatementRow[]; sinceReading?: number; pending?: true; observedOn?: string; observedBy?: string; undatedUntil?: string }
 export type MovementList = Map<string, ListedMovement>;
 
 // A row takes one line in the file, so that years of movements fit.
 const FIELDS = ["date", "reference", "broker_reference", "ticker", "isin", "type", "quantity", "quantity_text", "ccy", "price_per_share", "gross_amount", "fx_rate", "fee", "net_amount", "tax_amount", "rate_from_amounts", "booked_on", "security_name"] as const satisfies ReadonlyArray<keyof StatementRow>;
 const pack = (row: StatementRow) => JSON.stringify(FIELDS.map(field => row[field] ?? null));
 const unpack = (line: string) => Object.fromEntries((JSON.parse(line) as unknown[]).flatMap((value, index) => value === null ? [] : [[FIELDS[index]!, value]])) as unknown as StatementRow;
-export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone"; references?: string[]; last?: string[]; sinceReading?: number; pending?: true; observedOn?: string; undatedUntil?: string }> }
+export interface MovementMonth extends AccountScope { month: string; movements: Record<string, { rows: string[]; count: number; changed?: string[] | "gone"; references?: string[]; last?: string[]; sinceReading?: number; pending?: true; observedOn?: string; observedBy?: string; undatedUntil?: string }> }
 function isPacked(lines: unknown, key: string, month: string, shiftedSweep = false): lines is string[] {
   return Array.isArray(lines) && lines.length > 0 && lines.every(line => {
     try {
@@ -39,6 +40,7 @@ export const isMovementMonth = (row: MovementMonth) => !!row && typeof row.light
   typeof row.movements === "object" && row.movements !== null && !Array.isArray(row.movements) && Object.entries(row.movements).every(([key, entry]) => entry &&
     (entry.pending === undefined || entry.pending === true) && (entry.sinceReading === undefined || Number.isSafeInteger(entry.sinceReading)) &&
     (entry.observedOn === undefined || isStrictDate(entry.observedOn)) &&
+    (entry.observedBy === undefined || isStrictDate(entry.observedBy)) &&
     (entry.undatedUntil === undefined || (entry.changed !== undefined && isStrictDate(entry.undatedUntil))) &&
     (entry.references === undefined || (Array.isArray(entry.references) && entry.references.every(ref => typeof ref === "string"))) &&
     isPacked(entry.rows, key, row.month) &&
@@ -69,7 +71,7 @@ export const brokerReferences = (entry: ListedMovement) => entry.references ?? r
 export function savedMovements(scope: AccountScope): MovementList {
   movementStore.reset();
   return new Map((movementStore.read() ?? []).filter(row => isOfAccount(row, scope)).flatMap(({ movements }) => Object.entries(movements).map(([key, entry]) =>
-    [key, { rows: entry.rows.map(unpack), count: entry.count, observedOn: entry.observedOn, undatedUntil: entry.undatedUntil, sinceReading: entry.sinceReading, pending: entry.pending, references: entry.references, last: entry.last?.map(unpack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
+    [key, { rows: entry.rows.map(unpack), count: entry.count, observedOn: entry.observedOn, observedBy: entry.observedBy, undatedUntil: entry.undatedUntil, sinceReading: entry.sinceReading, pending: entry.pending, references: entry.references, last: entry.last?.map(unpack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(unpack) }) }] as const)));
 }
 
 // Keep existing answers for valid quantities, but notice a correction within the same nine-place key.
@@ -108,8 +110,8 @@ export const neededFrom = (covered: string) => addUtcDays(covered, 1 - LIGHTYEAR
 export const inOverlap = (row: StatementRow, first: string, since: string) => parseLightyearDate(row.date) >= first || (row.booked_on ?? "") > since;
 
 /** `from`: the first day read. `through`: the last day on which nothing can appear any more. */
-/** `observedOn`: when it was read. `observedFrom`: the earliest day possible, when only the owner knows when. */
-export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string; observedOn?: string; observedFrom?: string; undatedUntil?: string; currentActivity?: boolean }
+/** `observedOn`: export day. `observedFrom`: earliest possible export day. `readOn`: when these tools saw the reading. */
+export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string; observedOn?: string; observedFrom?: string; undatedUntil?: string; currentActivity?: boolean; readOn?: string }
 /** The last complete day of a file: Lightyear shows a movement up to a week late, and only the owner knows when the file was made. */
 export function fileThrough(last: string, exported_on?: string): string {
   if (exported_on === undefined) return addUtcDays(last, -SETTLES_WITHIN);
@@ -126,38 +128,64 @@ export function withReading(list: MovementList, reading: Reading, since: string,
   // Remember when a key became present or absent. Two movements seen together cannot replace each other.
   const sequence = 1 + [...list.values()].reduce((max, entry) => Math.max(max, entry.sinceReading ?? 0), 0);
   // Keep the lower bound for rejecting older exports. To settle a dispute, clear the upper bound too.
-  const observed = (known: string | undefined) => reading.observedOn ?? (known && reading.observedFrom && reading.observedFrom > known ? reading.observedFrom : known);
+  const observed = (known?: string) => reading.observedOn ?? (reading.observedFrom && (!known || reading.observedFrom > known) ? reading.observedFrom : known);
   const newerThan = (entry: ListedMovement) => {
     const earliest = reading.observedOn ?? reading.observedFrom;
-    if (!earliest || entry.observedOn && earliest <= entry.observedOn) return false;
-    if (!entry.undatedUntil) return !!entry.observedOn;
-    return earliest > entry.undatedUntil || (reading.currentActivity && earliest === entry.undatedUntil);
+    if (!earliest || entry.observedOn && (earliest < entry.observedOn || earliest === entry.observedOn && !reading.currentActivity)) return false;
+    const until = entry.undatedUntil ?? entry.observedBy;
+    if (!until) return !!entry.observedOn || !!reading.currentActivity;
+    return earliest > until || (reading.currentActivity && earliest === until);
   };
-  const undatedUntil = (entry: ListedMovement) => entry.undatedUntil && !newerThan(entry) &&
-    (!reading.undatedUntil || reading.undatedUntil < entry.undatedUntil) ? entry.undatedUntil : reading.undatedUntil;
+  const undatedUntil = (entry: ListedMovement, disputed = true) => {
+    // Older versions saved no dates for an undated CSV. In a dispute we
+    // know only that this old observation already existed when we read it.
+    const until = entry.undatedUntil ?? entry.observedBy ?? (disputed && !entry.observedOn ? reading.readOn : undefined);
+    return until && !newerThan(entry) && (!reading.undatedUntil || reading.undatedUntil < until) ? until : reading.undatedUntil;
+  };
+  const appeared = new Map<string, ListedMovement[]>();
   for (const row of reading.rows) groups.set(row.reference, [...groups.get(row.reference) ?? [], row]);
   // What a newer reading showed on days that this one covers without it.
   const newer = () => replaced ??= [...list].flatMap(([key, entry]) => entry.observedOn && reading.observedOn && reading.observedOn < entry.observedOn &&
     !entry.pending && entry.changed !== "gone" && !groups.has(key) && dayOf(entry) >= reading.from && dayOf(entry) <= reading.through ? [entry] : []);
   let replaced: ListedMovement[] | undefined;
-  // Days that a newer reading shows movements of. A day among them was read again, so what it lacks was removed or corrected.
-  let days: string[] | undefined;
+  // An old file cannot restore a payment on or between days observed later.
+  // This evidence survives even when an unsettled clue resets coveredThrough.
+  let span: { first: string; last: string } | undefined;
   const readAgain = (day: string) => {
-    days ??= [...list.values()].flatMap(entry => entry.observedOn && reading.observedOn && reading.observedOn < entry.observedOn && !entry.pending && entry.changed !== "gone" ? [dayOf(entry)] : []);
-    return days.includes(day) || (days.some(other => other < day) && days.some(other => other > day));
+    if (!reading.observedOn) return false;
+    if (!span) {
+      span = { first: "9999-12-31", last: "" };
+      for (const entry of list.values()) {
+        if (entry.pending || !entry.observedOn || reading.observedOn >= entry.observedOn) continue;
+        const seen = dayOf(entry);
+        if (seen < span.first) span.first = seen;
+        if (seen > span.last) span.last = seen;
+      }
+    }
+    return day >= span.first && day <= span.last;
   };
   for (const [key, group] of groups) {
     const day = parseLightyearDate(group[0]!.date);
     if (key.trim() === "" || !isStrictDate(day) || !group.some(row => inOverlap(row, first, since))) continue;
     const rows = group.map(({ row_index: _, file_row: __, ...row }): StatementRow => row), count = rows.every(row => row.type === "Conversion")
       ? Math.max(Math.ceil(rows.length / 2), new Set(rows.flatMap(row => row.broker_reference ?? [])).size) : rows.length, known = next.get(key);
-    // Before the unsettled days: a pending row would reopen days that a newer reading has completed.
-    if ((!known || known.pending) && day <= covered && (readAgain(day) || newer().some(entry => isReplacement({ rows, count }, entry)))) { outdated.push(...group); continue; }
+    if ((!known || known.pending) && (readAgain(day) || newer().some(entry => isReplacement({ rows, count }, entry)))) {
+      if (known?.pending && day <= reading.through) next.delete(key);
+      outdated.push(...group);
+      continue;
+    }
     if (day > reading.through) {
       if (!known || known.pending) next.set(key, { rows, count, pending: true });
       continue;
     }
-    if (!known || known.pending) { next.set(key, { rows, count, sinceReading: sequence, observedOn: reading.observedOn }); if (day <= covered) added.push(key); continue; }
+    if (!known || known.pending) {
+      const fresh = { rows, count, sinceReading: sequence, observedOn: observed(), observedBy: reading.undatedUntil };
+      next.set(key, fresh);
+      if (!appeared.has(day)) appeared.set(day, []);
+      appeared.get(day)!.push(fresh);
+      if (day <= covered) added.push(key);
+      continue;
+    }
     // Coverage is not export chronology. A file can cover the entire day and still
     // predate a correction. Only a strictly newer observation may undo a dispute.
     if (known.observedOn && reading.observedOn && reading.observedOn < known.observedOn) continue;
@@ -175,7 +203,9 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     // CSV omits the instrument name. Keep the name learnt from activity even when the amounts agree.
     if (rows[0]?.security_name && !before[0]?.security_name) before[0] = { ...before[0]!, security_name: rows[0].security_name };
     const references = [...new Set([...brokerReferences(known), ...referencesOf(rows)])];
-    next.set(key, { rows: before, count, references, observedOn: observed(known.observedOn), sinceReading: known.changed === "gone" ? sequence : known.sinceReading, ...(!unresolved && showsTheSame(before, rows) ? {} : { changed: rows, undatedUntil: undatedUntil(known) }) });
+    const disputed = unresolved || !showsTheSame(before, rows);
+    const until = undatedUntil(known, disputed);
+    next.set(key, { rows: before, count, references, observedOn: observed(known.observedOn), sinceReading: known.changed === "gone" ? sequence : known.sinceReading, ...(disputed ? { changed: rows, undatedUntil: until } : { observedBy: until }) });
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);
@@ -190,7 +220,27 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     const absentSweep = key.trim() !== "" && entry.rows.every(dateOnlySweep) &&
       !groups.get(key)?.some(row => parseLightyearDate(row.date) === day);
     if (absentSweep || (!groups.has(key) && isMovementKey(key))) {
-      next.set(key, { ...entry, observedOn: observed(entry.observedOn), undatedUntil: undatedUntil(entry), ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), sinceReading: entry.changed === "gone" ? entry.sinceReading : sequence, changed: "gone" });
+      const until = undatedUntil(entry);
+      // When the readings cannot be ordered, a different key does not make
+      // the replacement safe to book, even if the old key has no journal.
+      if ((until || entry.observedOn && entry.observedOn === reading.observedOn) && !newerThan(entry)) {
+        const candidates = (appeared.get(day) ?? []).filter(candidate => isReplacement(entry, candidate));
+        // As for journal coverage, prefer a same-day income correction over
+        // holding the next day's ordinary payment of the same amount.
+        if (!candidates.some(candidate => isSameDayIncome(latestRows(entry)[0]!, candidate.rows[0]!))) {
+          for (let i = 1; i <= LIGHTYEAR_REPLACEMENT_DAYS; i++) {
+            for (const shift of [-i, i]) for (const candidate of appeared.get(addUtcDays(day, shift)) ?? []) {
+              if (isReplacement(entry, candidate)) candidates.push(candidate);
+            }
+          }
+        }
+        for (const candidate of candidates) {
+          candidate.changed = candidate.rows;
+          if (until && (!candidate.undatedUntil || until > candidate.undatedUntil)) candidate.undatedUntil = until;
+          candidate.observedBy = undefined;
+        }
+      }
+      next.set(key, { ...entry, observedOn: observed(entry.observedOn), observedBy: undefined, undatedUntil: until, ...(Array.isArray(entry.changed) ? { last: entry.changed } : {}), sinceReading: entry.changed === "gone" ? entry.sinceReading : sequence, changed: "gone" });
     }
   }
   return { list: next, covered: reading.from <= neededFrom(covered) && reading.through > covered ? reading.through : covered, added, outdated };
@@ -215,7 +265,7 @@ export function saveMovements(scope: AccountScope, list: MovementList, since: st
     const day = parseLightyearDate(entry.rows[0]!.date);
     if (![...entry.rows, ...latestRows(entry)].some(row => inOverlap(row, first, since))) continue;
     const month = months.get(day.slice(0, 7)) ?? {};
-    month[key] = { rows: entry.rows.map(pack), count: entry.count, observedOn: entry.observedOn, undatedUntil: entry.undatedUntil, sinceReading: entry.sinceReading, pending: entry.pending, references: entry.references, last: entry.last?.map(pack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
+    month[key] = { rows: entry.rows.map(pack), count: entry.count, observedOn: entry.observedOn, observedBy: entry.observedBy, undatedUntil: entry.undatedUntil, sinceReading: entry.sinceReading, pending: entry.pending, references: entry.references, last: entry.last?.map(pack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
     months.set(day.slice(0, 7), month);
   }
   const others = (movementStore.read() ?? []).filter(row => !isOfAccount(row, scope));

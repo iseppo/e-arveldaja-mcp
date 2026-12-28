@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
-import { poolJournal, poolOpening, rateFetch, setupPoolTool, type FetchMock } from "../__fixtures__/lightyear-pool-harness.js";
+import { ecbResponse, poolJournal, poolOpening, rateFetch, setupPoolTool, type FetchMock } from "../__fixtures__/lightyear-pool-harness.js";
 import type { Account, AccountDimension, Journal } from "../types/api.js";
 import type { LightyearTradesPayload } from "../tools/lightyear-investments.js";
 import { canonicalPoolPostings } from "./journal-evidence.js";
@@ -186,6 +186,18 @@ describe("simulateLightyearYear (plan Q5)", () => {
       .reduce((sum, posting) => sum + (posting.type === "D" ? posting.amount_cents : -posting.amount_cents), 0);
     expect(fx).toBe(8);
     expect(sim.reviews).toEqual([]);
+  });
+
+  it("a Sunday month-end retains the carrying amount but has no automatic value when Friday is absent", async () => {
+    const all = rateFetch("1.25");
+    const fetch = vi.fn(async (...args: Parameters<typeof all>) =>
+      ecbResponse((await (await all(...args)).text()).split("\n").filter(line => !/,2026-05-(29|30|31),/.test(line)).join("\n")));
+    const sim = await simulate([dividend("15/05/2026 10:00:00", "DD-TESTGAP01", "10.00")],
+      { as_of: "2025-12-31", usd_cents: 10000, eur_cents: 10000, rate: "1" }, { fetch });
+    expect(sim.monthEnds.find(row => row.month === "2026-05")).toMatchObject({
+      usd_cents: 11000, eur_cents: 10800, ecb_rate: null, ecb_value_cents: null, unrealised_cents: null,
+    });
+    expect(sim.monthEnds.find(row => row.month === "2026-06")).toMatchObject({ ecb_value_cents: 8800 });
   });
 
   it("astra review 2026-11-04 #6: movements between the opening and --from are replayed, not dropped (USD 110, not 100)", async () => {

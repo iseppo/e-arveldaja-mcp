@@ -554,6 +554,7 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
 - **Accounts with dimensions**: If an expense account (e.g. 5120) has dimensions (sub-accounts), you MUST pass both `purchase_accounts_id` (the account ID) AND `purchase_accounts_dimensions_id` (the dimension ID) on each item. Passing only one fails with "Entry must be made to account's dimension." Use `list_account_dimensions` to find dimension IDs for an account.
 
 ### Inter-account transfer reconciliation
+- For a Wise card payment funded from more than one balance, compare the main rows and fees by Wise ID, currency and amount. A plain EUR entry may predate currency-aware imports. When `wise_legacy_leg_ambiguous` appears, retry with every leg. If even the complete statement leaves two possible matches, reconcile the original entry and book only the missing leg manually.
 - CAMT-imported transactions confirmed as inter-account transfers create journal entries touching both bank accounts
 - If the other side (e.g. Wise import) is also confirmed against the same bank account → **duplicate journal entries** and incorrect balance
 - **Always use `reconcile_inter_account_transfers`** (or `reconcile_bank_transactions` `mode="execute_inter_account"`) for inter-account confirmation — it checks existing journals before confirming. A live journal whose document number carries either leg's bank reference (plain, `BANK:` or the hashed marker key) on any date is the booking when it alone, registered, moves the transfer (both rows `already_handled`, nothing written); any other such claim, or a registered journal under another label that moves the transfer within `max_date_gap`, is a review whose reason names every such journal and confirms inline only for an owner-confirmed separate transfer. Execute re-reads the journals before the confirm and before the mirror delete (`transfer_journal_claimed`)
@@ -731,6 +732,7 @@ legitimate identical payments are possible).
 - **LHV statements** (`src/lhv/statement-adapter.ts`, `src/camt/day-reconciliation.ts`, `src/camt/executor.ts`). Fetch `get_account_statement` through yesterday in Tallinn with balances. On expired auth or missing `statements:read`, ask the owner to reconnect. Pass the unchanged JSON as a `.json` file (preferred; its save time marks a last day saved before it ended as incomplete), `json:<raw JSON>` or `base64:json:<data>`, with the exact plan-bound `statement_period`. Never echo inline statements. Preview first, ask the owner about holds and obtain approval before execution.
   - Closed LHV statements must balance (`lhv_statement_unbalanced`). Today's rows are provisional. A range ending today allows no cross-source creates. Exception: `statement_period.provisional_row_ids` (owner-approved, 1–10 LHV transaction IDs, `from` = `to` = today only) lets a booked outgoing EUR row of today be created when every ledger check passes and no unaccounted row of its amount, currency and a compatible direction lies within ±7 days (else `cross_source_possible_duplicate`); it is outside the balance gate, and the closed import of that day recognises it by bank reference and counts it in its gate. A stored LHV row whose marker carries the statement row's bank reference but another amount, currency or date holds it (`lhv_booked_row_mismatch`). Signed markers can carry `src=lhv`, settlement second `t=`, split leg `l=` and proof of a complete payment reference `r=p`.
   - Cross-source checks apply to LHV MCP statements and to CAMT with an LHV row on this dimension within seven days of the statement dates or period. Same-source identity still uses bank references (LHV transaction IDs). Journal labels are scoped to their marked source.
+  - For a CAMT row farther than seven days from every LHV row, check the original statement before accepting a journal match. Another row's cross-source match can take its registration journal out of the scan. Use the same evidence a CAMT-only import would see, including competing claims outside the requested date filter.
   - Across sources require one unique, unused ledger row matching Tallinn booking date, amount, currency, direction, payment reference and byte-identical text. Both references may be empty. EndToEndId alone is no reference. Compare settlement seconds when both are available. A draft needs signed direction. Unproved references, uncertain text, stored split legs and competing matches require review. Split CAMT entries never match (`camt_split_entry_day`). Amount and name alone cannot establish identity.
   - `cross_source_ambiguous` also covers possible replays that a net balance cannot detect. A twin released by its sibling's bank-reference match is still held (kind `key`, `released_twin`) while an unaccounted row of its amount and direction lies within the settlement window, or a complete signed split CAMT entry (`l=i/n`, every index once, one entry by its `t=` second or bank reference) whose legs add up to its amount: a missing or misdated row could offset the replay in the closing balance (Astra high B1; the split case astra r2, the review names every leg); legs without `t=` whose detail references differ are also read together: legs of one date, direction, currency and leg count that supply every `l=i/n` index once and add up to the twin's amount hold it, every such combination named, never created (astra final B2, `dateOnlySplitsOf`); an existing possible-duplicate or opposite-replay review keeps its kind and gains the rows. Compare nearby unmatched rows of the other source or unmarked rows by amount and plausible direction. Hold candidates booked after the close and possible duplicate debits and credits when both directions occur. These checks can only request review. A hold that names a booked row dated before the statement's first day (e.g. the lone claimant of such a row) says to start the statement period at least 7 days earlier, so the row is inside the period (`earlierStartNote`; the rule itself is unchanged).
   - `cross_source_possible_duplicate`: an unmatched booked row of the same date, cents, currency and direction holds the statement row (never created, listed as `camt_held_row`). A booked row is absorbed only by the entry whose counterparty name, IBAN (also the marker's) or text agrees; a row another review names holds every entry of its key. The one agreeing row of a key that is CONFIRMED with exactly one matching registration journal is a quiet `cross_source_ambiguous` skip (`quiet_cross_source: true`), listed for review again when the closing balance does not reconcile. Next step: compare the named transaction with the statement; confirm an existing draft instead of creating another.
@@ -794,7 +796,9 @@ legitimate identical payments are possible).
   statements, and the one journal still moves exactly the row's amount; never a
   booking. The candidate carries its statement digest, and prepare and execute
   refuse `camt_ack_needs_inbox_scan` unless that digest has scan context for the
-  active connection (also for a candidate saved before a restart).
+  active connection (also for a candidate saved before a restart). A second
+  statement row that could use that journal prevents acknowledgement, even if
+  a date filter or another review keeps that row out of the preview.
 
 ## Architecture
 
@@ -891,6 +895,7 @@ Journal postings (`src/api/journal-postings-cache.ts`): the `/journals` list omi
 - **Start** (`start.ts`). Confirm `book_lightyear_fx_revaluation` in opening mode for each Lightyear account and broker account or dimension, even with no USD or after an upgrade. It saves the day, USD quantity, EUR carrying value, keys in the overlap and highest journal ID. No journal is created. The start must cover earlier versions’ entries. Newer journals after that day are checked normally, even after losing local files. A previously unseen movement in the overlap or a newer journal dated up to the start needs review.
 - **Complete days** (`settlement.ts`, `movement-list.ts`). A reading can advance through its end or the UTC reading date minus seven days, whichever is earlier. For CSV assume the last file day as the reading date unless the owner confirms `statement_exported_on`. Ask for an export through today first. Overlap the last complete day or start by 14 days. The inbox reports `read_through` and `read_from`. A reading alone says nothing about booking.
 - **Movement list**. An executed run keeps the rows since the start and its overlap in `lightyear-movement-list.json`. The list combines both sources and preserves repeated keys, changes and missing rows. `openRun` in `run.ts` loads the company journals and the account’s movements, rates and answers for both booking tools and valuation. A lost list requires a fresh reading.
+- **Corrections**. For a CSV without a confirmed export date, keep the earliest and latest possible observation days with the movement. An older file cannot reinstate a superseded payment. When export order is uncertain, resolve conflicting rows with current MCP activity or a confirmed later export. If the USD total remains uncertain, check the actual holding before supplying `expected_usd_holding` for the opening.
 - **One coverage decision**. Only `coverageOf` in `src/lightyear/coverage.ts` decides whether a movement is booked, open, disputed or needs no entry. It uses live journals, movements and confirmed answers. A valid number and digest with no competing claim proves a booking. An unregistered draft also prevents a duplicate. Registration still requires separate approval. An absent journal can reopen its movement. A partly missing group stays disputed.
 - **Owner questions**. Each unmatched broker journal, including a changed or copied tool entry, gets one question covering nearby movements and any members the journal names. Matching totals are hints. A bank transfer between broker and bank accounts is excluded. `own_entries` carries `journal_id`, `question_id` and `books` with the exact references or an empty list. Changes to entry facts or new candidates invalidate the answer. A title edit alone does not. Multiple manual entries may cover a movement together.
 - **Execution**. `src/tools/lightyear-executor.ts` rechecks the books under the Lightyear lock before each journal. A write is marked unfinished before sending and resolved by an explicit rejection or verified readback. A later preview can find the exact number and digest. Otherwise all Lightyear bookings wait until the owner checks the books and supplies the absent number via `not_booked`. Never infer absence from a timeout.
@@ -904,23 +909,40 @@ Journal postings (`src/api/journal-postings-cache.ts`): the `/journals` list omi
 - **Unknown rows**: both booking tools warn about rows of an unknown or mis-cased type; a trade with an empty `Reference` is `reference_missing` (review)
 - **Dry run default**: `book_lightyear_trades`, `book_lightyear_distributions` and `book_lightyear_fx_revaluation` default to `dry_run=true`
 
-### ECB reference rates (Lightyear FX)
+### ECB reference rates
+
+Keep the transaction date and the observation date separate. For foreign-currency
+transactions and monetary balances use the rate in effect on the transaction date
+and reporting date respectively ([RTJ 1 §§93–94](https://www.fin.ee/sites/default/files/documents/2020-10/RTJ%201%20RAAMATUPIDAMISE%20AASTAARUANDE%20KOOSTAMISE%20%C3%9CLDP%C3%95HIM%C3%95TTED.pdf#page=17)).
+For the services covered by the limited VAT tool use the ECB rate in effect on
+the VAT date under [KMS §§11 and 29(13)](https://www.emta.ee/ariklient/maksud-ja-tasumine/kaibemaks/kaibemaksu-arvutamine-ja-tagastamine/arvestatud-kaibemaks).
+The [ECB publishes reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html)
+on working days except [TARGET closing days](https://www.ecb.europa.eu/ecb/contacts/working-hours/html/index.en.html).
+For Sunday 2026-12-27 the applicable publication is Thursday 2026-12-24.
+Friday 2026-12-25 was a TARGET closing day.
 
 `src/fx/ecb-rates.ts` reads the ECB euro reference rates from
 `https://data-api.ecb.europa.eu/service/data/EXR/D.{CCY}.EUR.SP00.A?startPeriod=…&endPeriod=…&format=csvdata`
 (public, no credentials; HTTPS, fixed host, 10 s timeout, ≤ 64 KiB body, every row's `KEY`,
 `TIME_PERIOD` and `OBS_VALUE` checked; `OBS_VALUE` is foreign units per 1 EUR, kept as the
-published string). Rule: the observation dated on the requested day, else the most recent
-earlier one within 7 calendar days (weekends, TARGET holidays); today or later (Europe/Tallinn)
-is `ecb_rate_not_final`; no observation / network / HTTP error is `ecb_rate_unavailable`; a
-malformed answer is `ecb_response_invalid`. A rate is cached as final only when it is the day's own rate or the
-last one before closing days (`isRateDayFor`; a cached entry that is neither is refetched), and the same
-response holds a later day's observation (the ECB may correct a rate until the next one is
-published); otherwise the next resolve refetches. The cache is public data and survives
-`switch_connection`. Dry runs freeze every outcome they used — successes and failures — in the
-plan's private `fx_outcomes`; execute replays them with `replayFrozenFx` and never fetches
-(a key the plan never resolved is `fx_rate_unbound` → `plan_drift`). A failure is always a
-review row, never a guessed rate.
+published string). A lookup can return the latest observation within seven calendar days.
+Before using it for a new booking, check `isRateDayFor` via `replayApplicableFx`.
+Only weekends and TARGET closing days may separate the observation from the requested day.
+A missing scheduled observation gives `ecb_rate_day_missing`. Retry the preview once the
+rate is available. An invoice comparison stays advisory. Today or later (Europe/Tallinn)
+gives `ecb_rate_not_final`. No observation, a network failure or an HTTP error gives
+`ecb_rate_unavailable`. A malformed answer gives `ecb_response_invalid`.
+
+Cache a rate as final only when `isRateDayFor` accepts its date and the response
+includes a later observation. Otherwise the next preview asks again. This cache
+holds public data and survives `switch_connection`.
+
+Dry runs freeze the outcomes they used, including failures, in the plan's private
+`fx_outcomes`. Execution checks applicability again without fetching. A key the
+plan never resolved gives `fx_rate_unbound`. If the commands change, execution
+stops with `plan_drift`. For historical evidence `replayFrozenFx` can still read
+the observation used by a previous version. Retain the EUR amount of a registered
+journal. Replacing a deleted journal requires an applicable rate.
 
 ### Lightyear USD balance and valuations
 

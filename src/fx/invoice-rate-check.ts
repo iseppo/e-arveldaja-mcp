@@ -1,5 +1,6 @@
 import { decimalFraction, quotedEuroAmount, roundMoney } from "../money.js";
 import { resolveEcbRate, type EcbRateDeps, type FxOutcome } from "./ecb-rates.js";
+import { isRateDayFor } from "./target-days.js";
 
 /**
  * Advisory ECB check of a foreign-currency purchase invoice's currency_rate
@@ -8,8 +9,8 @@ import { resolveEcbRate, type EcbRateDeps, type FxOutcome } from "./ecb-rates.js
  * difference to the EUR actually paid is booked at bank reconciliation).
  *
  * The invoice's rate is compared with the ECB reference rate for create_date
- * (ECB publishes none on weekends and TARGET holidays: resolveEcbRate takes
- * the last published rate on or before the date). A deviation is reported
+ * (weekends and TARGET holidays use the preceding publication day).
+ * A missing publication skips the comparison. A deviation is reported
  * with the EUR effect and a proposed correction that is NEVER applied here.
  * Fails open: an unreachable ECB yields a note, never a refusal.
  */
@@ -99,9 +100,10 @@ export async function checkInvoiceEcbRate(input: InvoiceRateCheckInput, deps: Ra
   if (currency === "EUR" || !finite(rate) || rate <= 0 || !date || !finite(input.gross_price)) return undefined;
   const lookupKey = `${currency}:${date}`;
   const outcome = deps.failedLookups?.get(lookupKey) ?? await resolveEcbRate(currency, date, deps);
-  if (!outcome.ok) deps.failedLookups?.set(lookupKey, outcome);
-  if (!outcome.ok) {
-    const why = outcome.code === "ecb_rate_not_final" ? `no final ECB rate exists yet for ${date}` : "the ECB rate could not be fetched";
+  if (!outcome.ok || !isRateDayFor(outcome.rate.rate_date, date)) {
+    deps.failedLookups?.set(lookupKey, outcome);
+    const why = outcome.ok ? `the ECB response has no applicable rate for ${date}`
+      : outcome.code === "ecb_rate_not_final" ? `no final ECB rate exists yet for ${date}` : "the ECB rate could not be fetched";
     const one = rate === 1 ? ` Note: currency_rate 1 for a ${currency} invoice is almost certainly wrong.` : "";
     return { status: "unavailable", note: `ECB rate check skipped: ${why}. The invoice's rate ${rate} ${currency} per EUR was not compared with ECB.${one}` };
   }
