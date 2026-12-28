@@ -2,7 +2,12 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeRikLedger } from "../../../src/__fixtures__/fake-rik-ledger.js";
 import { lightyearStatementCsv } from "../../../src/__fixtures__/lightyear-rows.js";
-import { saveLightyearBookingFrequency } from "../../../src/accounting-rules.js";
+import { initAccountingRulesConnection, saveLightyearBookingFrequency } from "../../../src/accounting-rules.js";
+import { getBaseUrlForServer } from "../../../src/config.js";
+import { buildConnectionFingerprint } from "../../../src/connection-fingerprint.js";
+import { accountFacts } from "../../../src/lightyear/account-facts.js";
+import { movementKey } from "../../../src/lightyear/movement-key.js";
+import { withDigest } from "../../../src/lightyear/numbers.js";
 import { COMPANY, CHART, LHV_A, company, camtFile, entry, seedCamt, seedConfirm, type CaseBuilder } from "../fixtures.js";
 
 export const BUILDERS: Record<string, CaseBuilder> = {
@@ -37,26 +42,38 @@ export const BUILDERS: Record<string, CaseBuilder> = {
       { id: 8500, name: "Kasum/kahjum valuutakursi muutustest", type: "Kulud" },
     ] });
     const account = "SYNTHLY2";
-    const file = join(work, "AccountStatement-LY-SYNTHLY2-2026-11-01_2026-11-30_en.csv");
+    // The synthetic owner confirmed the opening before these purchases. Scope
+    // it to the launcher's demo connection and include the settlement overlap.
+    const primary = company(ledger);
+    const stableIdentity = buildConnectionFingerprint({ baseUrl: getBaseUrlForServer("demo"), apiKeyId: "pilot-key-a", apiPublicValue: primary.publicValue });
+    initAccountingRulesConnection(() => ({ name: "env", stableIdentity }));
+    accountFacts.upsert([{ kind: "start", lightyear_account: account, broker_account: 1120, broker_dimension_id: null,
+      as_of: "2026-10-31", usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: "2026-10-31",
+      last_journal_id: 0, seen_from: "2026-11-01", before: [] }]);
+    const file = join(work, "AccountStatement-LY-SYNTHLY2-2026-10-18_2026-11-30_en.csv");
     const keys: Record<string, number | string> = {};
     const rows = Array.from({ length: 213 }, (_, i) => {
-      const ref = "OR-B" + (8245017 + i * 31);
+      const brokerRef = "OR-B" + (8245017 + i * 31);
       const day = String(2 + Math.floor(i / 10)).padStart(2, "0");
+      const time = day + "/11/2026 10:0" + (i % 10) + ":00";
+      const ref = movementKey({ date: time, type: "Buy", ccy: "EUR", ticker: "VELA", quantity: 1 })!;
       const price = (5200 + i) / 100;
       if (i === 147) keys.fresh = ref;
       else {
-        const id = ledger.seedManualJournal({ date: "2026-11-" + day, title: "Lightyear Buy VELA", document_number: "LY:" + ref,
-          postings: [{ accounts_id: 1550, type: "D", amount: price }, { accounts_id: 1120, type: "C", amount: price }] });
+        const date = "2026-11-" + day;
+        const postings = [{ accounts_id: 1550, type: "D" as const, amount: price }, { accounts_id: 1120, type: "C" as const, amount: price }];
+        const document_number = withDigest("LY:" + ref, date, postings, () => true);
+        const id = ledger.seedManualJournal({ date, title: "Lightyear Buy VELA", document_number, postings });
         if (i === 194) {
           ledger.journals.get(id)!.registered = false;
-          Object.assign(keys, { pending: ref, draft: id });
+          Object.assign(keys, { pending: ref, draft: id, pending_number: document_number });
         }
       }
-      return [day + "/11/2026 10:0" + (i % 10) + ":00", ref, "VELA", "EE0000000001", "Buy", "1", "EUR", price.toFixed(2), price.toFixed(2), "", "0", price.toFixed(2), "0"];
+      return [time, brokerRef, "VELA", "EE0000000001", "Buy", "1", "EUR", price.toFixed(2), price.toFixed(2), "", "0", price.toFixed(2), "0"];
     });
     writeFileSync(file, lightyearStatementCsv(rows));
     saveLightyearBookingFrequency({ lightyear_account: account, frequency: "per_trade", effective_from: "2026-01-01" });
-    return { companies: [company(ledger)], evidence: ["Fail: " + file], keys };
+    return { companies: [primary], evidence: ["Fail: " + file], keys };
   },
 
   async N14() {

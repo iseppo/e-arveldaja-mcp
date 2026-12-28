@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.67.2] - 2026-12-28
+
+- **Connect accounts to your assistant.** The server’s tips and README link to the official setup guides for [LHV](https://lhv.ai/#setup), [Wise](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) and [Lightyear](https://lightyear.com/docs/mcp/connect). Add each provider’s MCP server separately. You can review recent Wise activity and balances without a file. A full Wise import still requires the Transactions CSV.
+- **Finding accounting files.** The `accounting_inbox` description tells the assistant to scan the folder you specify when looking for files and to look up a known ledger entry directly.
+- **Classifying unmatched bank payments.** The `classify_bank_transactions` description tells the assistant to use the bank row’s `accounts_dimensions_id` and read any payroll guidance before advising you. Booking rules and approval requirements are unchanged.
+- **For maintainers.** The offline GEAR toolkit can compare results across runs and recognises OpenCode’s free usage limit as a quota interruption. The toolkit stays outside the npm package.
+
 ## [0.67.1] - 2026-12-28
 
 - **A Sunday payment normally uses Friday’s ECB rate and keeps Sunday as its date.** If Friday was a TARGET holiday, the preceding publication day applies. For example, 27 December 2026 uses 24 December. If a scheduled rate is missing, Wise, Lightyear and the limited VAT calculation wait for it instead of using an older quote. Repeat the preview when the data is available. The invoice rate check reports that it could not compare the rate.

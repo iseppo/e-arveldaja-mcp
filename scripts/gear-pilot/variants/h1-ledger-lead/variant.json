@@ -4,7 +4,7 @@
   "tools": {
     "reconcile_bank_transactions": {
       "replace": [
-        { "from": "Merged bank reconciliation entry point.", "to": "For transactions already in the bank ledger, use suggest for invoice matches or inter_account_dry_run for transfers between your own accounts." }
+        { "from": "Invoice matching: suggest, then dry_run_auto_confirm.", "to": "For transactions already in the bank ledger, use suggest followed by dry_run_auto_confirm for invoice matches or inter_account_dry_run for transfers between your own accounts." }
       ]
     }
   }

@@ -59,15 +59,17 @@ describe("LHV MCP tip", () => {
     expect(isLhvBic("HABAEE2X")).toBe(false);
   });
 
-  it("is shown once per connection on parse / dry run, with fixed bilingual text and the lhv.ai setup phrase", async () => {
+  it("links to LHV’s official setup guide in each language once per connection on parse or dry run", async () => {
     const { call } = setup();
     const first = await call({ mode: "parse", file_path: camt() });
     expect(first.tips).toEqual([{
       id: "lhv_mcp_available",
-      message: expect.stringContaining("https://lhv.ai"),
-      message_et: expect.stringContaining("https://lhv.ai"),
+      message: expect.stringContaining("https://lhv.ai/#setup"),
+      message_et: expect.stringContaining("https://lhv.ai/et-EE/#setup"),
     }]);
-    expect(first.tips![0]!.message).toContain("Set up lhv.ai/skill.md");
+    expect(first.tips![0]!.message).toContain("official MCP server");
+    expect(first.tips![0]!.message_et).toContain("ametlik MCP-server");
+    expect(JSON.stringify(first.tips)).not.toContain("skill.md");
     expect(first.tips![0]!.message).toContain("statements:read");
     expect(first.tips![0]!.message_et).toContain("statements:read");
     const second = await call({ mode: "dry_run", file_path: camt(), accounts_dimensions_id: DIMENSION });

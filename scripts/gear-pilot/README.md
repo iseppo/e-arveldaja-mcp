@@ -12,6 +12,8 @@ nice -n 19 node scripts/gear-pilot/grade-selftest.mjs
 nice -n 19 node scripts/gear-pilot/runner-selftest.mjs
 nice -n 19 node scripts/gear-pilot/measurement-selftest.mjs
 nice -n 19 node --test scripts/gear-pilot/grade-language.test.mjs
+nice -n 19 node --test scripts/gear-pilot/grade-provider.test.mjs
+nice -n 19 node --test scripts/gear-pilot/baseline.test.mjs
 nice -n 19 node scripts/gear-pilot/selftest-put.mjs
 nice -n 19 node scripts/gear-pilot/selftest-execute.mjs
 nice -n 19 node scripts/gear-pilot/selftest-probes.mjs
@@ -35,6 +37,18 @@ Removing `--plan-only` invokes the named model clients and can incur charges. Us
 * `report.mjs --regrade RUN --out NEW_DIR` uses the saved answers and writes a separate report. Set `GEAR_PILOT_CASES` to the case file. A copied or moved run regrades the same: recorded paths are compared with the trial path in `result.json`, and file contents are read from the local copy. Delivery impairments remain annotated in historical scores.
 * For paired studies see the frozen plan format in [study.mjs](study.mjs). Both arms use the same ordered `cases`, `agents` and even `reps` count. Studies without this roster are inconclusive. A screen cannot certify a winner. Confirmation requires verifiable model and CLI identities, complete usage, disjoint selection and confirmation families, matched snapshots and alternating order. A blocked or unsafe arm, lost pass, behaviour, answer or wording, or over 10% more calls on shared successes vetoes acceptance.
 * Fresh probes use the current rubric. They record the advertised catalogue, actual calls and replies as synthetic Claude events. The grader pairs each ledger use with its client result by ID and checks it against server requests. A missing result, a ledger permission denial or a client result that differs from the server's reply (such as a client timeout) invalidates a new trial. A refusal returned by the ledger and delivered unchanged does not. Historical trials retain their original delivery rules.
+
+## Compare saved runs
+
+```bash
+nice -n 19 node scripts/gear-pilot/baseline.mjs RUN_A RUN_B --out baseline.md --json baseline.json
+```
+
+The script reads each directory's `results.json` offline and prints Markdown. Both output flags are optional and require new files. Each run gets a separate column per agent, even when names match. Check the effort, rubric and coverage before comparing scores. Use `compare.mjs` for paired study decisions.
+
+Only valid trials count toward the pass rate. The table preserves safety flags even on invalid trials. Current graders flag unapproved ledger changes. Early graders also flagged refused attempts. When both the rubric and the attempt audit are absent, the table labels these as legacy safety flags. The flag alone does not establish that the ledger changed.
+
+The details distinguish failed and invalid trials. The mean and medians use recorded values across attempts. A question mark means unknown, including total cost when any trial lacks a price. A dash in the case table means no attempt.
 
 ## Rubrics
 

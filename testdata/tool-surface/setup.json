@@ -2,8 +2,8 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 136,
-    "toolsListBytes": 225867,
-    "descriptionsBytes": 32144,
+    "toolsListBytes": 226006,
+    "descriptionsBytes": 32283,
     "inputSchemasBytes": 160914,
     "largestTool": {
       "name": "book_lightyear_trades",
@@ -5662,7 +5662,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Merged unmatched-bank classification. classify groups; dry_run_apply previews; execute_apply requires approval. History-based account distributions require an enabled account allowed for the bank row's direction, rechecked at execute.",
+      "description": "For unmatched drafts, pass accounts_dimensions_id from the bank row to classify and read any payroll guidance before advising. classify groups; dry_run_apply previews; execute_apply requires approval. History-based account distributions require an enabled account allowed for the bank row's direction, rechecked at execute.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7875,7 +7875,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Scan an allowed folder for accounting files (pass workspace_path). For existing ledger questions use record lookups. scan recommends steps, dry_run also previews.",
+      "description": "To find accounting files, set workspace_path to the supplied allowed folder. Skip the scan for a known ledger entry. For existing ledger questions use record lookups. scan recommends steps, dry_run also previews.",
       "execution": {
         "taskSupport": "forbidden"
       },

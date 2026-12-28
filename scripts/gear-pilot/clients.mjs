@@ -27,7 +27,7 @@
 //              not loaded (login comes from the OS keyring). The per-trial
 //              ~/.gemini/config/mcp_config.json holds only the ledger server;
 //              session-only --settings allow mcp(ledger/*) and deny command,
-//              read_file and write_file. No --dangerously-skip-permissions.
+//              read_file, write_file, read_url and execute_url. No --dangerously-skip-permissions.
 //
 // normalize(trial) → { client, model, result_text, usage: { input_tokens,
 //   uncached_input_tokens, output_tokens, cost_usd, num_turns, duration_ms } }
@@ -157,6 +157,9 @@ const codex = {
 
 // ---------------------------------------------------------------- opencode
 
+export const isOpenCodeFreeLimit = event => event?.type === "error" && event.error?.type === "provider.free-limit";
+const openCodeStep = event => event.type === "step_finish" && event.part?.tokens;
+
 const OPENCODE_TOOLS_OFF = ["bash", "edit", "write", "read", "glob", "grep", "list", "patch", "multiedit", "webfetch", "websearch", "codesearch", "todowrite", "todoread", "task", "skill", "lsp", "question"];
 const opencode = {
   defaultModel: "google-vertex/gemini-3.8-flash",
@@ -184,12 +187,16 @@ const opencode = {
   },
   normalize(trial, model) {
     const events = readJsonl(join(trial, "transcript.jsonl"));
-    // Last assistant message's text parts form the answer.
-    const texts = events.filter(event => event.type === "text" && typeof event.part?.text === "string");
+    // A provider cutoff can leave progress text and completed tool steps.
+    // Require both a new answer and a completed step after the last cutoff.
+    const cutoff = events.findLastIndex(isOpenCodeFreeLimit);
+    const turn = cutoff < 0 ? events : events.slice(cutoff + 1);
+    const texts = turn.filter(event => event.type === "text" && typeof event.part?.text === "string");
+    const interrupted = cutoff >= 0 && (!texts.length || turn.findLastIndex(openCodeStep) < turn.lastIndexOf(texts.at(-1)));
     const lastMessage = texts.at(-1)?.part.messageID;
-    const resultText = texts.length ? texts.filter(event => event.part.messageID === lastMessage).map(event => event.part.text).join("\n") : null;
-    const steps = events.filter(event => event.type === "step_finish" && event.part?.tokens);
-    const error = events.find(event => event.type === "error");
+    const resultText = texts.length && !interrupted ? texts.filter(event => event.part.messageID === lastMessage).map(event => event.part.text).join("\n") : null;
+    const steps = events.filter(openCodeStep);
+    const error = interrupted ? events[cutoff] : events.find(event => event.type === "error" && !isOpenCodeFreeLimit(event));
     if (steps.length === 0) return { client: "opencode", model, result_text: null, usage: null, error: error?.error ?? "incomplete turn" };
     const sumOf = pick => steps.reduce((total, event) => total + (pick(event.part.tokens) ?? 0), 0);
     const hasInput = steps.every(s => Number.isFinite(s.part.tokens.input));

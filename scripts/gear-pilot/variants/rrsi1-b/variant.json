@@ -6,7 +6,7 @@
     "classify_bank_transactions": {
       "replace": [
         {
-          "from": "Merged unmatched-bank classification.",
+          "from": "For unmatched drafts, pass accounts_dimensions_id from the bank row to classify and read any payroll guidance before advising.",
           "to": "For unmatched bank rows still needing an account, start with classify; statement files belong to process_bank_input:prepare, and invoice or inter-account matching to reconcile_bank_transactions."
         }
       ]

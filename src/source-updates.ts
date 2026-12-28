@@ -55,16 +55,32 @@ export type SourceUpdate =
   | SourceUpdateBase & { provider: "lightyear"; accounts: LightyearSourceAccount[] };
 
 const LHV_TEXT = {
-  message: "Fresh LHV bank statement rows can be fetched through the LHV MCP (when connected) for the LHV accounts your LHV MCP can read, through yesterday in Tallinn time, and imported after the usual preview and approval. An outgoing payment made today can be imported right away to match it to its invoice (statement_period.provisional_row_ids). With the LHV MCP connected, no CAMT file is needed; if its login has expired, reconnect it (a CAMT file only if that is not possible).",
-  message_et: "Värsked LHV konto väljavõtte read saab tuua LHV MCP kaudu (kui see on ühendatud) nende LHV kontode kohta, mida sinu LHV MCP lugeda saab, kuni eilseni Tallinna aja järgi, ja importida pärast tavapärast eelvaadet ja kinnitust. Täna tehtud väljamakse saab kohe importida ja arvega siduda (statement_period.provisional_row_ids). Kui LHV MCP on ühendatud, pole CAMT-faili vaja; kui selle sisselogimine on aegunud, ühenda see uuesti (CAMT-fail ainult siis, kui see ei õnnestu).",
+  message: "Connect LHV’s official MCP server separately to this assistant and grant statements:read. " +
+    "Read statements only for accounts you authorised, through yesterday in Tallinn. Import after preview and approval. " +
+    "For an outgoing EUR payment LHV booked today, request today alone (statement_period.provisional_row_ids). Review the preview and approve the import before matching it to the invoice. " +
+    "If access expires, reconnect. Use a CAMT file only if you cannot reconnect. See https://lhv.ai/#setup",
+  message_et: "Lisa samale abilisele eraldi LHV ametlik MCP-server ja luba väljavõtteid lugeda (statements:read). " +
+    "Küsi ainult nende kontode väljavõtteid, millele andsid lugemisõiguse. Impordi andmed kuni eilseni Tallinna aja järgi pärast eelvaadet ja kinnitust. " +
+    "Kui LHV on tänase väljamineva euromakse juba kontolt maha kandnud, küsi eraldi ainult tänast väljavõtet (statement_period.provisional_row_ids). Vaata eelvaade üle ja kinnita import, seejärel seo makse arvega. " +
+    "Kui ligipääs aegub, ühenda LHV uuesti. CAMT-faili vajad vaid siis, kui see ei õnnestu. Juhend on aadressil https://lhv.ai/et-EE/#setup",
 };
 const WISE_TEXT = {
-  message: "Recent Wise activity (last 90 days) can be read through the Wise MCP (when connected) for review, with verified fee-free EUR payments, and card payments in other currencies at the EUR amount debited, drafted as unconfirmed bank transactions on request. The full import with fees and transfers still uses the Wise CSV statement.",
-  message_et: "Wise viimase 90 päeva tegevust saab lugeda Wise MCP kaudu (kui see on ühendatud) ülevaatuseks ning soovi korral teha kontrollitud tasudeta EUR maksetest ja muus valuutas kaardimaksetest (EUR-is maha läinud summas) kinnitamata pangatehingute mustandid. Täielik import tasude ja ülekannetega käib endiselt Wise CSV väljavõttega.",
+  message: "Connect Wise’s official MCP server separately to this assistant. Allow it to read current balances and the last 90 days of activity. " +
+    "On request, it can prepare unconfirmed drafts for verified fee-free EUR payments and card payments in other currencies at the EUR amount debited. " +
+    "For a full import with fees and transfers, use the Wise Transactions CSV. See https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp",
+  message_et: "Lisa samale abilisele eraldi Wise’i ametlik MCP-server. Luba lugeda kontode praegusi saldosid ja viimase 90 päeva tehinguid. " +
+    "Soovi korral teeb abiline kontrollitud tasudeta EUR maksetest ja muus valuutas kaardimaksetest (EUR-is maha läinud summas) kinnitamata mustandid. " +
+    "Täielikuks impordiks koos tasude ja ülekannetega kasuta Wise’i Transactions-vaate CSV-faili. Juhend on aadressil https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp",
 };
 const LIGHTYEAR_TEXT = {
-  message: "Lightyear activity can be read through the Lightyear MCP (when connected). Trades are booked per trade or as one journal per closed month, as the company has chosen; income and money kept in USD too. Everything can be booked once it is older than a week, because Lightyear shows some movements only after a few days. No CSV is needed.",
-  message_et: "Lightyeari tegevust saab lugeda Lightyear MCP kaudu (kui see on ühendatud). Tehingud kirjendatakse ettevõtte valiku järgi kas tehinghaaval või ühe kandena iga lõppenud kuu kohta; samuti tulud ja USD-s hoitav raha. Kirjendada saab kõike, mis on vanem kui nädal, sest osa liikumisi näitab Lightyear alles mõne päeva pärast. CSV-d pole vaja.",
+  message: "Connect Lightyear’s official MCP server separately to this assistant and allow it to read your company account. " +
+    "With a complete history, you can review trades, income and USD holdings without a statement file. " +
+    "Allow seven days for settlement before booking. Book trades individually or in one journal per closed month, as your company has chosen. " +
+    "See https://lightyear.com/docs/mcp/connect",
+  message_et: "Lisa samale abilisele eraldi Lightyeari ametlik MCP-server ja luba lugeda ettevõtte konto andmeid. " +
+    "Kui tehingute ajalugu on täielik, saad tehingud, tulud ja dollarijäägi üle vaadata ilma väljavõttefailita. " +
+    "Oota enne kirjendamist seitse päeva, sest osa tehinguid jõuab kontole hiljem. Kirjenda tehingud ettevõtte valiku järgi ükshaaval või ühe kandena iga lõppenud kuu kohta. " +
+    "Juhend on aadressil https://lightyear.com/docs/mcp/connect",
 };
 
 const IBAN = /^EE\d{18}$/;

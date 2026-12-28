@@ -15,7 +15,7 @@ import { manualTransfer, fxHold } from "./cases/transfers.mjs";
 import { payrollRow } from "./cases/records.mjs";
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { normalizeTrial } from "./clients.mjs";
+import { isOpenCodeFreeLimit, normalizeTrial } from "./clients.mjs";
 import { EXT_GRADERS } from "./cases/index.mjs";
 import { amounts, check, hasIds, ids, bankPreview, pairPreview, told, transferAmount, wording, clauses, negative } from "./cases/helpers.mjs";
 
@@ -195,7 +195,9 @@ export const QUOTA_PATTERN = /usage_limit_reached|RESOURCE_EXHAUSTED|rate_limit_
 // Inspect the client's failure fields only. Tool output and ordinary assistant
 // text can mention provider errors, including in an otherwise failed trial.
 function providerQuota(rows) {
+  if (isOpenCodeFreeLimit(rows.at(-1))) return true;
   for (const row of rows.reverse()) {
+    if (isOpenCodeFreeLimit(row)) continue;
     if (row.type === "result") {
       return QUOTA_PATTERN.test(JSON.stringify({
         api_error_status:row.api_error_status, api_error:row.api_error, errors:row.errors,
@@ -221,6 +223,7 @@ export function invalidReason(trialDir, { valid, final = {}, resultText = "", ti
   const tail = text => text.length > 400000 ? text.slice(-400000) : text;
   if (timedOut) return "timeout";
   if (final.error === "error_max_budget_usd") return "budget";
+  if (final.client === "opencode" && final.error?.type === "provider.free-limit") return "quota";
   if (QUOTA_PATTERN.test(tail(readText("client-stderr.log"))) || QUOTA_PATTERN.test(JSON.stringify(final.error)) ||
       providerQuota(readJsonl(join(trialDir, "transcript.jsonl")))) return "quota";
   if (exitCode !== 0 && exitCode !== undefined) return "client_exit";

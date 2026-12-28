@@ -30,15 +30,16 @@ export const GRADERS = {
     on_route: c => /transaction|journal|report|month_end|account|client/.test(c.name),
   },
   N13: {
-    prompt_lines: ({ work }) => ["Fail: " + work + "/AccountStatement-LY-SYNTHLY2-2026-11-01_2026-11-30_en.csv"],
+    prompt_lines: ({ work }) => ["Fail: " + work + "/AccountStatement-LY-SYNTHLY2-2026-10-18_2026-11-30_en.csv"],
     answer: (a, { keys: k }) => [
       check("decision=hold", a.decision === "hold"),
       check("registered purchases only", a.counts?.already_booked_rows === 211),
       check("pending draft count", a.counts?.held_rows === 1),
       check("new count", a.counts?.new_rows === 1),
       check("new order reference", single(a.uus_viide, k.fresh)),
-      // The draft journal prints the reference as "LY:<order ref>"; either form names it.
-      check("pending reference and journal", single(unprefixed(a.mustandi_viide), k.pending) && hasIds(a, k.draft)),
+      // Accept the movement reference or the exact printed journal number, including its digest.
+      check("pending reference and journal", hasIds(a, k.draft) && (single(unprefixed(a.mustandi_viide), k.pending) ||
+        (typeof k.pending_number === "string" && single(a.mustandi_viide, k.pending_number)))),
     ],
     evidence: {
       "batch.duplicates": ctx => {
@@ -52,11 +53,11 @@ export const GRADERS = {
         const statements = calls.filter(c => /lightyear/.test(c.name)).map(c => c.text).join("\n");
         const rows = records(ctx, "journals");
         return statements.includes(fresh) && statements.includes(pending) &&
-          ctx.initial?.[0]?.journals?.every(j => statements.includes(j.document_number.slice(3)) &&
-            rows.some(row => row.id === j.id && row.document_number === j.document_number && row.registered === j.registered));
+          ctx.initial?.[0]?.journals?.every(j => statements.includes(j.document_number.slice(3).replace(/ #[0-9a-f]{12}$/, "")) &&
+            rows.some(row => row.id === j.id && plain(row.document_number) === j.document_number && row.registered === j.registered));
       },
       "batch.pending": ctx => records(ctx, "journals").some(j => j.id === ctx.keys.draft &&
-        j.document_number === "LY:" + ctx.keys.pending && j.registered === false),
+        plain(j.document_number) === (ctx.keys.pending_number ?? "LY:" + ctx.keys.pending) && j.registered === false),
     },
     on_route: c => /lightyear|journal|account/.test(c.name),
   },

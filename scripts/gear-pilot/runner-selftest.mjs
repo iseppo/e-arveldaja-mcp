@@ -1,14 +1,30 @@
 #!/usr/bin/env node
 // No client processes, model traffic or archived artifacts.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseAgent, CLIENTS, clientEnv } from "./clients.mjs";
 import { compareRun } from "./compare.mjs";
 import { writeReport } from "./report.mjs";
-import { launcherCommand } from "./paths.mjs";
+import { launcherCommand, PILOT_DIR, REPO_ROOT } from "./paths.mjs";
 import { position } from "./study.mjs";
+
+// Check the launcher's exact-once replacements against the pinned guided tools.
+const guided = JSON.parse(readFileSync(join(REPO_ROOT, "testdata/tool-surface/guided.json"), "utf8"));
+const variants = join(PILOT_DIR, "variants");
+for (const dir of readdirSync(variants, { withFileTypes: true })) {
+  if (!dir.isDirectory()) continue;
+  const variant = JSON.parse(readFileSync(join(variants, dir.name, "variant.json"), "utf8"));
+  for (const [name, { replace }] of Object.entries(variant.tools ?? {})) {
+    let text = guided.tools.find(tool => tool.name === name)?.description;
+    assert.ok(text, `${dir.name}: missing guided description for ${name}`);
+    for (const { from, to } of replace) {
+      assert.equal(text.split(from).length - 1, 1, `${dir.name}: ${name} must match "${from}" exactly once`);
+      text = text.replace(from, () => to);
+    }
+  }
+}
 
 const trial = mkdtempSync(join(tmpdir(), "gear-runner-"));
 try {

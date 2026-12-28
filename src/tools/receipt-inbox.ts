@@ -712,7 +712,7 @@ export function registerReceiptInboxTools(
 
   registerTool(server,
     "classify_bank_transactions",
-    "Merged unmatched-bank classification. classify groups; dry_run_apply previews; execute_apply requires approval. History-based account distributions require an enabled account allowed for the bank row's direction, rechecked at execute.",
+    "For unmatched drafts, pass accounts_dimensions_id from the bank row to classify and read any payroll guidance before advising. classify groups; dry_run_apply previews; execute_apply requires approval. History-based account distributions require an enabled account allowed for the bank row's direction, rechecked at execute.",
     {
       mode: z.enum(["classify", "dry_run_apply", "execute_apply"]).optional().describe("Workflow phase to run. Defaults to classify."),
       accounts_dimensions_id: coerceId.optional().describe("Bank account dimension ID. Required for mode='classify'."),

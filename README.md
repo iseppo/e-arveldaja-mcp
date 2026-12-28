@@ -6,17 +6,25 @@ For clients without a prompt menu, call `recommend_workflow` with a goal. To rea
 
 MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 133 tools on the standard profile, 17 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
 
+**Read account data without downloading a file.** Connect each provider’s own official MCP server separately to the same AI assistant you use for e-arveldaja. Grant read access for the company account you want to use. You still review and approve changes to e-arveldaja separately.
+
+| Official setup guide | What your assistant can read |
+|---|---|
+| [LHV](https://lhv.ai/#setup) · [Juhend eesti keeles](https://lhv.ai/et-EE/#setup) | Bank statements with your `statements:read` permission |
+| [Wise](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) | Current balances and up to 90 days of activity. A full import requires the Wise **Transactions** CSV. |
+| [Lightyear](https://lightyear.com/docs/mcp/connect) | Account activity for trades, income and USD holdings. If you use Lightyear’s cost figures for sales, you also need its **Capital Gains** CSV. |
+
 > **Review Lightyear income before confirming your opening balance (0.66.0).** Filter transactions by year or type, find related journal entries and check fees and withheld tax. If you’re upgrading from 0.64.x or earlier, confirm the opening balance for each Lightyear account before booking new transactions. Only transactions after the confirmed date can be booked by these tools. See the [changelog](CHANGELOG.md#0660---2026-12-27).
 >
 > **Fewer double bookings, duplicate decisions in the chat, cleaner receipt re-checks (0.53.0).** A Wise fee or own transfer booked by hand, a payment that may pay an open invoice, and an invoice entered while you approved it from a PDF are held instead of booked twice; a stopped PDF invoice can be compared and finished right in the chat; re-checking a folder of booked receipts no longer holds files just because it is large. See the [changelog](CHANGELOG.md).
 >
 > **Safer own transfers and hand-made bank rows (0.52.1).** A Wise transfer you already booked by hand a few days away is held instead of booked twice, and a hand-made bank row can no longer hide a bank-import marker. See the [changelog](CHANGELOG.md).
 >
-> **Lightyear your way, Wise foreign-currency card payments, exchange difference with the payment, safer own transfers (0.52.0).** For Lightyear you choose per account between per-trade and monthly booking, both also through the Lightyear MCP. Foreign-currency card payments from the Wise euro balance can be drafted without the CSV. A foreign-currency invoice stays at the ECB rate and the small difference is booked as an exchange difference with the payment. An own transfer that takes a few days is no longer booked twice; when in doubt it is held and you can confirm it. See the [changelog](CHANGELOG.md).
+> **Lightyear your way, Wise foreign-currency card payments, exchange difference with the payment, safer own transfers (0.52.0).** For Lightyear you choose per account between per-trade and monthly booking, both also through [Lightyear’s official MCP server](https://lightyear.com/docs/mcp/connect). With [Wise’s official MCP server](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) connected, foreign-currency card payments from the Wise euro balance can be drafted without the CSV. A foreign-currency invoice stays at the ECB rate and the small difference is booked as an exchange difference with the payment. An own transfer that takes a few days is no longer booked twice; when in doubt it is held and you can confirm it. See the [changelog](CHANGELOG.md).
 >
-> **LHV statements through the LHV MCP, Node.js 22.12+ (0.51.0).** With the [LHV MCP](https://lhv.ai) connected, the assistant imports LHV statements without a CAMT download, and CAMT and LHV MCP imports can overlap safely: an already-booked payment is not booked again, and anything the import cannot prove is held for review. Own transfers, Lightyear distributions and Wise transfers raise fewer needless review items, and amounts are computed exactly in cents. **Node.js 22.12 or newer is now required**: check `node --version` and update Node before updating the server. See the [changelog](CHANGELOG.md).
+> **LHV statements through the LHV MCP, Node.js 22.12+ (0.51.0).** With [LHV’s official MCP server](https://lhv.ai/#setup) connected, the assistant imports LHV statements without a CAMT download, and CAMT and LHV MCP imports can overlap safely: an already-booked payment is not booked again, and anything the import cannot prove is held for review. Own transfers, Lightyear distributions and Wise transfers raise fewer needless review items, and amounts are computed exactly in cents. **Node.js 22.12 or newer is now required**: check `node --version` and update Node before updating the server. See the [changelog](CHANGELOG.md).
 >
-> **Lightyear and Wise through their own MCP connectors, safer writes (0.50.0).** With the Lightyear MCP connected, the assistant reads a month's activity and prepares one reviewed monthly trade journal without a CSV download (FIFO or weighted average). With the Wise MCP connected, it reviews Wise activity and balances and prepares unconfirmed drafts for verified EUR transfers and card payments. Every write to e-arveldaja now goes through one guarded path that checks the result and never retries an uncertain write blindly. Scanned and photographed invoices are read more reliably, and an unsure total, VAT or date is held for you. A bank statement downloaded before the day ended is flagged, and its provisional closing balance is not used. See the [changelog](CHANGELOG.md) for details.
+> **Lightyear and Wise through their own official MCP servers, safer writes (0.50.0).** With [Lightyear’s MCP server](https://lightyear.com/docs/mcp/connect) connected, the assistant reads a month's activity and prepares one reviewed monthly trade journal without a CSV download (FIFO or weighted average). With [Wise’s MCP server](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) connected, it reviews Wise activity and balances and prepares unconfirmed drafts for verified EUR transfers and card payments. Every write to e-arveldaja now goes through one guarded path that checks the result and never retries an uncertain write blindly. Scanned and photographed invoices are read more reliably, and an unsure total, VAT or date is held for you. A bank statement downloaded before the day ended is flagged, and its provisional closing balance is not used. See the [changelog](CHANGELOG.md) for details.
 >
 > **Google Cloud invoice dates read from the PDF (0.43.0).** The newer PDF reader (liteparse 2.21) keeps the date and number printed after a dotted line, so Google Cloud invoices no longer need the date typed; the verified-reading picture step that worked around it is removed. See the [changelog](CHANGELOG.md) for details.
 
@@ -231,15 +239,15 @@ The server includes 17 built-in workflow prompts that any MCP client can discove
 | `prepare-accounting-review-action` | Prepare the concrete next action for a resolved review item (delete duplicate, save rule, etc.) |
 | `book-invoice` | Book a purchase invoice from PDF: extract, validate, resolve supplier, preview, create, upload, confirm |
 | `receipt-batch` | Scan receipts and create/upload PROJECT purchase invoices through `receipt_batch`, then optionally confirm after separate approval |
-| `import-camt` | Parse CAMT.053 XML, preview imported bank transactions through `process_camt053`, then create after approval |
-| `import-wise` | Review Wise MCP activity, draft verified EUR payments or preview a CSV import with fees, duplicates and Jar skips |
+| `import-camt` | Preview a CAMT.053 XML file or a statement from [LHV’s official MCP server](https://lhv.ai/#setup) with `process_camt053`, then import after approval |
+| `import-wise` | Review activity and balances with [Wise’s official MCP server](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp), draft verified payments or preview a full Transactions CSV import with fees, duplicates and Jar skips |
 | `classify-unmatched` | Group unmatched bank transactions, preview suggested booking actions, then apply after approval |
 | `reconcile-bank` | Match bank transactions through `reconcile_bank_transactions`, then auto-confirm or review manually |
 | `month-end-close` | Blockers, missing docs, duplicates, trial balance, P&L, balance sheet |
 | `year-end-check` | Review a financial year, see up to ten questions and learn what evidence is missing |
 | `new-supplier` | Create supplier with Estonian business registry lookup |
 | `company-overview` | Financial dashboard: balance sheet, P&L, receivables, payables |
-| `lightyear-booking` | Review and book trades, income and USD valuations from Lightyear MCP or CSV |
+| `lightyear-booking` | Review and book trades, income and USD valuations from [Lightyear’s official MCP server](https://lightyear.com/docs/mcp/connect) or CSV |
 | `setup-credentials` | Verify and import API credentials from `apikey.txt` into `.env` storage |
 | `setup-e-arveldaja` | Explain how to configure API credentials when running in setup mode |
 
@@ -272,7 +280,9 @@ If invoice creation succeeds but a later step like document upload or confirmati
 
 ### Book Lightyear investment trades and income
 
-With the Lightyear MCP connected, authorise the assistant to read your company account. It can prepare the opening holdings, trades, dividends, interest, fund distributions, rewards and period-end USD valuation without files. If you prefer CSV, start with the original **Account Statement** export through today. Keep its file name and full date range. If a shorter file ends on the day you want to book, tell the assistant when you exported it.
+Connect [Lightyear’s official MCP server](https://lightyear.com/docs/mcp/connect) to the same assistant as e-arveldaja and authorise it to read your company account. With complete activity, the assistant can prepare the opening holdings, trades, dividends, interest, fund distributions, rewards and period-end USD valuation without downloading an account statement.
+
+If you prefer CSV, start with the original **Account Statement** export through today. Keep its file name and full date range. If a shorter file ends on the day you want to book, tell the assistant when you exported it.
 
 > “Read my Lightyear account and show me the trades and income for March. Check for entries already in e-arveldaja before preparing drafts.”
 
@@ -304,15 +314,17 @@ Download your bank statement as a CAMT.053 XML file (supported by LHV, Swedbank,
 
 The assistant will parse the ISO 20022 XML, create bank transactions with correct amounts and counterparties, detect duplicates by bank reference, and handle batched entries and mixed currencies. Dry run by default.
 
-**LHV without a file.** With the LHV MCP connected (see https://lhv.ai, or say "Set up lhv.ai/skill.md" to the assistant and approve statement reading, `statements:read`), ask:
+**LHV without a file.** Connect [LHV’s official MCP server](https://lhv.ai/#setup) to the same assistant as e-arveldaja. Grant permission to read statements (`statements:read`). The [setup guide is also available in Estonian](https://lhv.ai/et-EE/#setup).
 
 > "Import my LHV transactions for November into e-arveldaja"
 
-The assistant fetches the requested dates through yesterday in Tallinn and shows a dry run for approval. CAMT files and LHV MCP statements can overlap. The importer skips unique exact matches across sources and flags ambiguous rows for review. New rows must bring the books to the statement's closing balance to the cent. A range ending today creates nothing, except an outgoing payment you made today and approve for import so it can be matched to its invoice right away (the next day's import recognises it). Ask again tomorrow for today's other rows.
+The assistant fetches the requested dates through yesterday in Tallinn and shows a dry run for approval. CAMT files and LHV MCP statements can overlap. The importer skips unique exact matches across sources and flags ambiguous rows for review. New rows must bring the books to the statement's closing balance to the cent.
+
+A range ending today creates no new rows by default. To match an invoice today, request a separate statement for today alone. Only an outgoing EUR payment that LHV has booked today is eligible. Review the preview and approve the import before matching the payment to its invoice. Tomorrow’s import recognises that payment. Ask again tomorrow for today’s other rows.
 
 ### Review Wise activity without a file
 
-Connect [Wise MCP](https://docs.wise.com/mcp/wise-mcp) in the same assistant as e-arveldaja. Ask, for example,
+Connect [Wise’s official MCP server](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) to the same assistant as e-arveldaja. Allow it to read the company’s activity and current balances. A full import still requires the Wise **Transactions** CSV.
 
 > "Review last week's Wise transfers and show the current EUR balance for my company. Don't book anything."
 
@@ -324,9 +336,9 @@ The assistant uses Wise MCP directly. In the `import-wise` prompt, set `source=w
 
 > "Prepare drafts for the fee-free EUR payments I verify from last week’s Wise activity."
 
-Use `import-wise` with `source=wise_drafts` for up to 40 selected activities. The assistant checks the company, EUR balance and direction against separate Wise reads. Verify each payment against the original Wise record, including the booking date, amount, counterparty and absence of fees. Then review and approve the proposed drafts separately. The assistant rechecks the source before execution.
+Use `import-wise` with `source=wise_drafts` for up to 40 selected activities. The assistant checks the company, EUR balance and direction against separate Wise reads. Verify each payment against the original Wise record, including the booking date, amount, counterparty and any fees. Then review and approve the proposed drafts separately. The assistant rechecks the source before execution.
 
-Only completed third-party EUR transfers and outgoing EUR card payments qualify. This route creates unconfirmed drafts. Use the regular CSV for foreign currency, fees, transfers between your own accounts and full imports.
+This route creates unconfirmed drafts for completed, fee-free third-party EUR transfers and outgoing EUR card payments. It also supports outgoing card payments in another currency when Wise debits the EUR balance. Verify both amounts. The draft uses the EUR debit, including any Wise fee. Use the **Transactions** CSV for full imports, separate fees, foreign-currency transfers and transfers between your own accounts.
 
 The selected e-arveldaja bank dimension must specify EUR in its currency field or, if that field is absent, in the account or dimension name. Conflicting bank or beneficiary details, ambiguous client matches and possible duplicate entries stop the preview. If a create response lacks a usable transaction ID, the batch stops. Check the bank records before retrying.
 
@@ -334,7 +346,7 @@ The client supplies the selection and verification. The server cannot independen
 
 ### Import Wise bank transactions
 
-Download the regular Wise transactions CSV from the Transactions view, then:
+For a full import, download the regular CSV from the **Transactions** view in Wise.
 
 > "Import my Wise transactions from transaction-history.csv into e-arveldaja"
 

@@ -63,7 +63,7 @@ describe("buildSourceUpdates", () => {
     expect(updates).toEqual([{
       provider: "lhv", mcp_tools: ["get_account_statement"], workflow: "import-camt", workflow_source: "lhv_mcp",
       accounts: [{ accounts_dimensions_id: 101, iban: LHV_IBAN }],
-      message: expect.stringContaining("LHV MCP"), message_et: expect.stringContaining("LHV MCP"),
+      message: expect.stringContaining("https://lhv.ai/#setup"), message_et: expect.stringContaining("https://lhv.ai/et-EE/#setup"),
     }]);
   });
 
@@ -95,8 +95,29 @@ describe("buildSourceUpdates", () => {
     ], [fixtureAccountDimension({ id: 105, title_est: "Lightyear konto" })]), null, NOW);
     expect(updates).toHaveLength(1);
     expect(updates![0]!.accounts).toEqual([{ accounts_dimensions_id: 101, iban: LHV_IBAN }]);
-    expect(updates![0]!.message).toContain("for the LHV accounts your LHV MCP can read");
-    expect(updates![0]!.message_et).toContain("mida sinu LHV MCP lugeda saab");
+    expect(updates![0]!.message).toContain("only for accounts you authorised");
+    expect(updates![0]!.message_et).toContain("ainult nende kontode väljavõtteid, millele andsid lugemisõiguse");
+  });
+
+  it("points to each provider’s official server and keeps the full Wise import separate", async () => {
+    const updates = await buildSourceUpdates(api([fixtureBankAccount(), wiseBank()]), { fileAccounts: ["ABC123"] }, NOW);
+    const links = {
+      lhv: ["https://lhv.ai/#setup", "https://lhv.ai/et-EE/#setup"],
+      wise: ["https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp"],
+      lightyear: ["https://lightyear.com/docs/mcp/connect"],
+    };
+    expect(updates?.map(u => u.provider)).toEqual(["lhv", "wise", "lightyear"]);
+    for (const { provider, message, message_et } of updates!) {
+      const [en, et = en] = links[provider];
+      expect(message).toContain(en);
+      expect(message_et).toContain(et);
+      expect(message).toContain("official MCP server");
+      expect(message_et).toContain("ametlik MCP-server");
+    }
+    expect(updates![1]!.message).toContain("Wise Transactions CSV");
+    expect(updates![1]!.message_et).toContain("Wise’i Transactions");
+    expect(updates![2]!.message).not.toContain("No CSV is needed");
+    expect(updates![2]!.message_et).not.toContain("CSV-d pole vaja");
   });
 
   it("leaves out the broker dimension the Lightyear USD pool is keyed to", async () => {

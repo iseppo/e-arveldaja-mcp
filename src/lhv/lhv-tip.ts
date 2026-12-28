@@ -16,12 +16,12 @@ export interface LhvMcpTip {
 const TIP: LhvMcpTip = Object.freeze({
   id: "lhv_mcp_available",
   message:
-    "This bank account is at LHV. Its statement can be read directly through the LHV MCP: see https://lhv.ai, " +
-    "or say \"Set up lhv.ai/skill.md\" to the AI assistant, and approve statement reading (statements:read). " +
+    "To read this LHV statement without a file, connect LHV’s official MCP server separately to the same assistant you use for e-arveldaja. " +
+    "Follow https://lhv.ai/#setup and grant permission to read statements (statements:read). " +
     "Fetch through yesterday in Tallinn. You can mix CAMT and MCP imports. Review ambiguous rows and any closing balance difference.",
   message_et:
-    "See pangakonto on LHV-s. Konto väljavõtet saab lugeda otse LHV MCP kaudu: vaata https://lhv.ai " +
-    "või ütle tehisaru assistendile \"Set up lhv.ai/skill.md\" ja luba väljavõtte lugemine (statements:read). " +
+    "LHV väljavõtte saab kätte ilma failita. Lisa LHV ametlik MCP-server eraldi samale abilisele, millega kasutad e-arveldajat. " +
+    "Järgi juhendit https://lhv.ai/et-EE/#setup ja luba väljavõtteid lugeda (statements:read). " +
     "Küsi väljavõtet kuni eilseni Tallinna aja järgi. Võid kasutada nii CAMT-faile kui ka MCP-d. Kontrolli ebaselgeid ridu ja lõppsaldo erinevust.",
 }) as LhvMcpTip;
 
