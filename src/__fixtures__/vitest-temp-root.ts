@@ -12,6 +12,7 @@ import { mkdtempSync, readdirSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterAll } from "vitest";
+import { useAuditDirectory } from "./audit-directory.js";
 
 const PREFIX = "earveldaja-vitest-";
 const STALE_MS = 24 * 60 * 60 * 1000;
@@ -44,6 +45,8 @@ const root = mkdtempSync(join(systemTmp, PREFIX));
 process.env.TMPDIR = root;
 process.env.TEMP = root;
 process.env.TMP = root;
+// Audit files normally live under cwd, independently of EARVELDAJA_CONFIG_DIR.
+useAuditDirectory(root);
 
 afterAll(() => {
   process.env.TMPDIR = systemTmp;

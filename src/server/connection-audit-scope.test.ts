@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, expect, it, vi } from "vitest";
+import { useAuditDirectory } from "../__fixtures__/audit-directory.js";
 import type { NamedConfig } from "../config.js";
 
 afterEach(() => {
@@ -16,9 +17,8 @@ it.each([false, true])("rejects a stale default audit read after switching compa
   // audit-log binds its directory at import time. Keep all logs and label
   // migrations inside the Vitest temporary root, including the first load.
   vi.resetModules();
-  const cwd = vi.spyOn(process, "cwd").mockReturnValue(mkdtempSync(join(tmpdir(), "audit-scope-")));
+  useAuditDirectory(mkdtempSync(join(tmpdir(), "audit-scope-")));
   const { logAudit } = await import("../audit-log.js");
-  cwd.mockRestore();
   const { createMcpServer } = await import("./create-server.js");
   const { ReferenceDataApi } = await import("../api/readonly.api.js");
   const configs: NamedConfig[] = ["a", "b"].map(name => ({

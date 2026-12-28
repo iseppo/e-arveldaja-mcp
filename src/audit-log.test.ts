@@ -4,6 +4,7 @@ import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { LockBusyError, withOwnedFileLockSync } from "./file-lock.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useAuditDirectory } from "./__fixtures__/audit-directory.js";
 
 async function loadAuditLogModule(
   tempDir: string,
@@ -18,11 +19,10 @@ async function loadAuditLogModule(
   } else {
     vi.doUnmock("fs");
   }
-  const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(tempDir);
+  useAuditDirectory(tempDir);
   try {
     return await import("./audit-log.js");
   } finally {
-    cwdSpy.mockRestore();
     vi.doUnmock("fs");
   }
 }

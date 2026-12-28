@@ -17,6 +17,7 @@ import {
 } from "fs";
 import { join } from "path";
 import { z } from "zod";
+import { LOGS_DIR } from "./audit-log-directory.js";
 import {
   normalizeAuditLabel,
   sanitizeAuditLogName,
@@ -95,7 +96,6 @@ export interface AuditLogLabelAssignment {
   label: string;
 }
 
-const LOGS_DIR = join(process.cwd(), "logs");
 const LABELS_FILE = join(LOGS_DIR, ".audit-labels.json");
 const AUDIT_LOG_LOCK = join(LOGS_DIR, ".audit-log.lock");
 const ENTRY_SEPARATOR = "\n---\n\n";

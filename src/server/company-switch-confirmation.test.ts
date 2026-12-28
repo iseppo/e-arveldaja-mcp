@@ -1,5 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -170,13 +170,6 @@ describe("owner confirmation after switch_connection (GEAR S18)", () => {
     if (previousAllowed === undefined) delete process.env.EARVELDAJA_ALLOWED_PATHS;
     else process.env.EARVELDAJA_ALLOWED_PATHS = previousAllowed;
     rmSync(folder, { recursive: true, force: true });
-  });
-  afterAll(() => {
-    const logsDir = join(process.cwd(), "logs");
-    if (!existsSync(logsDir)) return;
-    for (const entry of readdirSync(logsDir)) {
-      if (/^Synthetic (Own|Second) OÜ\.audit\.md$|^(own|second)\.audit\.md$/.test(entry)) rmSync(join(logsDir, entry), { force: true });
-    }
   });
 
   it("offers the confirmation argument on every non-readonly tool only when several connections exist", async () => {

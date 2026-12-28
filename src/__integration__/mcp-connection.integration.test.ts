@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, writeFileS
 import { rm } from "fs/promises";
 import { join } from "path";
 import { tmpdir } from "os";
-import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { initAuditLog, logAudit, setAuditLogLabel } from "../audit-log.js";
@@ -10,11 +10,12 @@ import { parseMcpResponse } from "../__fixtures__/mcp-response.js";
 
 const RUN_LIVE_INTEGRATION = process.env.EARVELDAJA_INTEGRATION_TEST === "true";
 const DIST_ENTRYPOINT = join(process.cwd(), "dist", "index.js");
+const WITH_AUDIT_ROOT = join(process.cwd(), "src", "__integration__", "with-audit-root.mjs");
+// The built server does not inherit Vitest's module mocks. Its cwd must match
+// the per-file temporary root used by the in-process audit writer.
+const TEST_CWD = tmpdir();
 const TEST_AUDIT_CONNECTION = "integration-session-log-test";
-const TEST_AUDIT_LOG_PATH = join(process.cwd(), "logs", `${TEST_AUDIT_CONNECTION}.audit.md`);
 const TEST_AUDIT_LABEL = "Integration Session Label";
-const TEST_AUDIT_LABEL_PATH = join(process.cwd(), "logs", `${TEST_AUDIT_LABEL}.audit.md`);
-const TEST_AUDIT_LABELS_PATH = join(process.cwd(), "logs", ".audit-labels.json");
 
 function getEarveldajaEnvironment(): Record<string, string> {
   return Object.fromEntries(
@@ -32,20 +33,22 @@ function buildTransportEnv(
     ...getDefaultEnvironment(),
     ...(options.inheritEarveldaja === false ? {} : getEarveldajaEnvironment()),
     ...overrides,
+    // Keep diagnostics on stderr even when the live launcher inherits a log file.
+    EARVELDAJA_LOG_FILE: "",
   };
 }
 
-function createTransport(options?: { env?: Record<string, string>; cwd?: string }): StdioClientTransport {
+function createTransport(options: { env?: Record<string, string>; cwd?: string; credentialsCwd?: string }): StdioClientTransport {
   return new StdioClientTransport({
     command: "node",
-    args: [DIST_ENTRYPOINT],
-    cwd: options?.cwd ?? process.cwd(),
-    env: options?.env ?? buildTransportEnv(),
+    args: options.credentialsCwd ? [WITH_AUDIT_ROOT, options.credentialsCwd] : [DIST_ENTRYPOINT],
+    cwd: options.cwd ?? TEST_CWD,
+    env: options.env ?? buildTransportEnv(),
   });
 }
 
-async function seedAuditLog(entries: Array<{ timestamp: string; entityId: number; summary: string }>): Promise<void> {
-  initAuditLog(() => TEST_AUDIT_CONNECTION);
+async function seedAuditLog(connection: string, entries: Array<{ timestamp: string; entityId: number; summary: string }>): Promise<void> {
+  initAuditLog(() => connection);
   vi.useFakeTimers();
   try {
     for (const entry of entries) {
@@ -80,11 +83,13 @@ describe("MCP Server Integration", () => {
     chmodSync(apiKeyFile, 0o600);
 
     transport = createTransport({
+      // Exercise the opt-in live launcher with synthetic local credentials.
+      credentialsCwd: configDir,
       env: buildTransportEnv({
         EARVELDAJA_API_KEY_ID: "integration-test-key-id",
         EARVELDAJA_API_PUBLIC_VALUE: "integration-test-public-value",
         EARVELDAJA_API_PASSWORD: "integration-test-password",
-        EARVELDAJA_API_KEY_FILE: apiKeyFile,
+        EARVELDAJA_API_KEY_FILE: "apikey.txt",
         EARVELDAJA_SERVER: "demo",
         EARVELDAJA_CONFIG_DIR: configDir,
       }, { inheritEarveldaja: false }),
@@ -95,13 +100,6 @@ describe("MCP Server Integration", () => {
 
   afterAll(async () => {
     try { await client.close(); } catch {}
-  });
-
-  afterEach(async () => {
-    vi.useRealTimers();
-    await rm(TEST_AUDIT_LOG_PATH, { force: true });
-    await rm(TEST_AUDIT_LABEL_PATH, { force: true });
-    await rm(TEST_AUDIT_LABELS_PATH, { force: true });
   });
 
   it("lists 85+ tools", async () => {
@@ -226,7 +224,8 @@ describe("MCP Server Integration", () => {
   });
 
   it("get_session_log applies ISO date filters end-to-end", async () => {
-    await seedAuditLog([
+    const connection = "integration-date-filter";
+    await seedAuditLog(connection, [
       { timestamp: "2026-03-25T22:30:00Z", entityId: 101, summary: "Included entry" },
       { timestamp: "2026-03-25T23:30:00Z", entityId: 102, summary: "Excluded entry" },
     ]);
@@ -234,7 +233,7 @@ describe("MCP Server Integration", () => {
     const result = await client.callTool({
       name: "get_session_log",
       arguments: {
-        connection: TEST_AUDIT_CONNECTION,
+        connection,
         date_from: "2026-03-25T22:00:00",
         date_to: "2026-03-25T23:00:00",
       },
@@ -250,7 +249,7 @@ describe("MCP Server Integration", () => {
   });
 
   it("get_session_log reads by audit-log label and explicit raw connection selector", async () => {
-    await seedAuditLog([
+    await seedAuditLog(TEST_AUDIT_CONNECTION, [
       { timestamp: "2026-03-26T10:00:00Z", entityId: 103, summary: "Label-selected entry" },
     ]);
     setAuditLogLabel(TEST_AUDIT_CONNECTION, TEST_AUDIT_LABEL);
@@ -584,7 +583,7 @@ describe.skipIf(!RUN_LIVE_INTEGRATION)("Live API MCP Integration", () => {
   let transport: StdioClientTransport;
 
   beforeAll(async () => {
-    transport = createTransport();
+    transport = createTransport({ credentialsCwd: process.cwd() });
     client = new Client({ name: "integration-test-live", version: "1.0.0" });
     await client.connect(transport);
   });

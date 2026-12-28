@@ -1,6 +1,4 @@
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "./create-server.js";
@@ -45,13 +43,6 @@ function schemaProps(tools: Array<{ name: string; inputSchema: unknown }>, name:
 describe("connection guard (GitHub #61)", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
-  });
-  afterAll(() => {
-    const logsDir = join(process.cwd(), "logs");
-    if (!existsSync(logsDir)) return;
-    for (const entry of readdirSync(logsDir)) {
-      if (/^Guard Company [AB]\.audit\.md$|^guard-[ab]\.audit\.md$/.test(entry)) rmSync(join(logsDir, entry), { force: true });
-    }
   });
 
   it("adds an optional `connection` argument to non-readonly tools only when several connections exist", async () => {

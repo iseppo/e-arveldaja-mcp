@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, expect, it, vi } from "vitest";
+import { useAuditDirectory } from "../__fixtures__/audit-directory.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -11,9 +12,8 @@ afterEach(() => vi.restoreAllMocks());
 async function sessionLog(summaries: string[], args: Record<string, unknown> = {}): Promise<string> {
   // audit-log binds its directory at import time.
   vi.resetModules();
-  const cwd = vi.spyOn(process, "cwd").mockReturnValue(mkdtempSync(join(tmpdir(), "session-log-")));
+  useAuditDirectory(mkdtempSync(join(tmpdir(), "session-log-")));
   const { logAudit } = await import("../audit-log.js");
-  cwd.mockRestore();
   const { createMcpServer } = await import("./create-server.js");
   const { server } = await createMcpServer({ configs: [], toolProfile: "full", connect: false });
   const client = new Client({ name: "session-log-test", version: "1" });
