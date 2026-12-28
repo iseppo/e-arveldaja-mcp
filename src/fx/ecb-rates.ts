@@ -12,14 +12,15 @@ import { isRateDayFor } from "./target-days.js";
  *
  * `OBS_VALUE` is foreign currency units per 1 EUR (e.g. USD 1.1225), kept as the
  * published decimal string. Rule (owner Q9): the observation dated ON the
- * requested day; on a weekend or TARGET closing day the most recent earlier
- * observation within 7 calendar days. Today or later is never final
+ * requested day; on a weekend or TARGET closing day the preceding publication
+ * day's observation. Today or later is never final
  * (`ecb_rate_not_final`). Nothing here guesses a rate: every failure is an
  * outcome the caller turns into a review row.
  *
  * Dry runs store every outcome they used (success AND failure) in the plan's
  * private payload (`FrozenFxOutcomes`); execute replays that map with
- * `replayFrozenFx` and never fetches.
+ * `replayApplicableFx` for new bookings and `replayFrozenFx` for historical
+ * evidence. Neither fetches.
  */
 
 export const ECB_DATA_API_ORIGIN = "https://data-api.ecb.europa.eu";
@@ -343,6 +344,14 @@ export function replayFrozenFx(map: FrozenFxOutcomes, currency: string, date: st
     ? map[fxOutcomeKey(currency, date)]
     : undefined;
   return outcome ?? { ok: false, code: "fx_rate_unbound" };
+}
+
+/** A gap in the ECB response must not shift a new booking back another publication day. */
+export function replayApplicableFx(map: FrozenFxOutcomes, currency: string, date: string) {
+  const outcome = replayFrozenFx(map, currency, date);
+  return outcome.ok && !isRateDayFor(outcome.rate.rate_date, date)
+    ? { ok: false, code: "ecb_rate_day_missing" } as const
+    : outcome;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -37,6 +37,14 @@ describe("the list of movements", () => {
     expect(older.outdated).toEqual([]);
     expect([...older.list.values()].map(entry => [entry.rows[0]!.net_amount, entry.changed])).toEqual([[19, undefined], [8, undefined]]);
   });
+  it("persists and checks both bounds of the first undated observation", () => {
+    const reading = { from: "2026-02-15", through: "2026-03-24", observedFrom: "2026-03-31", undatedUntil: "2026-04-15", rows: [MARCH] };
+    const { list, covered } = withReading(new Map(), reading, SINCE, SINCE);
+    saveMovements(SCOPE, list, SINCE, covered);
+    expect(savedMovements(SCOPE).get(KEY)).toMatchObject({ observedOn: "2026-03-31", observedBy: "2026-04-15" });
+    const month = movementStore.read()![0]!;
+    expect(() => validateMovementMonths([{ ...month, movements: { [KEY]: { ...month.movements[KEY]!, observedBy: "2026-04-31" } } }])).toThrow();
+  });
   it("keeps the latest possible export day through storage, overlapping dates and another undated CSV", () => {
     const period = { from: "2026-02-15", through: "2026-03-24" };
     const first = withReading(new Map(), { ...period, rows: [MARCH], observedOn: "2026-04-02" }, SINCE, SINCE);

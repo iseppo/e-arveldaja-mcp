@@ -408,6 +408,7 @@ export function applyTransferLegAcknowledgements(
   entries: readonly ParsedCamtEntry[],
   excludedEntries: readonly ParsedCamtEntry[],
   acknowledgements: readonly CamtTransferLegAcknowledgement[],
+  otherClaims: ReadonlySet<number> = new Set(),
 ): Array<CamtTransferLegAcknowledgement & { refused: CamtTransferLegAckRefusal }> {
   const occurrences = new Map<string, number>();
   const entryByIdentity = new Map<string, ParsedCamtEntry>();
@@ -447,6 +448,7 @@ export function applyTransferLegAcknowledgements(
     else if (occurrences.get(identity) !== 1) refused = "transfer_leg_ack_nonunique_movement";
     else if ((journalRows.get(journalId) ?? 0) > 1) refused = "transfer_leg_ack_journal_already_claimed";
     else if (filterNeighbour(identity)) refused = "transfer_leg_ack_date_filter_neighbour";
+    else if (otherClaims.has(journalId)) refused = "transfer_leg_ack_journal_already_claimed";
     else if (acks.length > 1) refused = "transfer_leg_ack_listed_twice";
     else if (acks.length === 1 && acks[0]!.journal_id !== journalId) refused = "transfer_leg_ack_journal_mismatch";
     else if (acks.length === 1 && (ackJournalIdentities.get(journalId)?.size ?? 0) > 1) refused = "transfer_leg_ack_journal_acknowledged_twice";
@@ -502,6 +504,7 @@ function applyReviewAcknowledgements(
   skipped: CamtSkippedRow[],
   pending: ReadonlyMap<CamtSkippedRow, { entry: ParsedCamtEntry; booksExactly: boolean }>,
   entries: readonly ParsedCamtEntry[],
+  otherClaims: ReadonlySet<number>,
   accountsDimensionsId: number,
   records: readonly CamtReviewAcknowledgementRecord[],
   otherStatementOccurrences: ((movementIdentity: string) => number) | undefined,
@@ -526,7 +529,8 @@ function applyReviewAcknowledgements(
     if (journalIds.length !== 1) refused = "camt_ack_multiple_candidates";
     else if (occurrences.get(row.movement_identity) !== 1 || (otherStatementOccurrences?.(row.movement_identity) ?? 0) > 0) refused = "camt_ack_nonunique_movement";
     else if (!source.booksExactly) refused = "camt_ack_journal_mismatch";
-    else if ((journalRows.get(journalIds[0]!) ?? 0) > 1 || findClaimingAcknowledgement(records, key)) refused = "camt_ack_journal_already_claimed";
+    else if ((journalRows.get(journalIds[0]!) ?? 0) > 1 || otherClaims.has(journalIds[0]!) ||
+      findClaimingAcknowledgement(records, key)) refused = "camt_ack_journal_already_claimed";
     else if (otherStatementOccurrences === undefined) refused = "camt_ack_needs_inbox_scan";
     // §3.8: an LHV MCP entry never takes an acknowledgement (no inbox scan covers it).
     if (source.entry.source === "lhv") refused = "camt_ack_needs_inbox_scan";
@@ -619,6 +623,15 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
   // would have kept an equal entry under review.
   let camtOnlyCoverage: CamtJournalCoverageContext | undefined;
   const camtOnly = () => camtOnlyCoverage ??= crossSource.proofs.size === 0 ? journalCoverage : coverageFor(enriched.entries);
+  const originalCoverage = new Map<ParsedCamtEntry, CamtJournalCoverage>();
+  const camtCoverage = (entry: ParsedCamtEntry) => {
+    const prior = originalCoverage.get(entry);
+    if (prior) return prior;
+    const coverage = classifyCamtJournalCoverage(entry, camtOnly());
+    originalCoverage.set(entry, coverage);
+    return coverage;
+  };
+  const nearLhvByDay = new Map<string, boolean>();
   const existingTransactions = ledgerTransactions;
   // The statement days known to be complete: none when a day is provisional or incomplete.
   const metadata = loaded.statement_metadata;
@@ -646,6 +659,20 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
   const descriptors: CamtCreateDescriptor[] = [];
   const skipped: CamtSkippedRow[] = [];
   const acknowledgeable = new Map<CamtSkippedRow, { entry: ParsedCamtEntry; booksExactly: boolean }>();
+  const unscanned = new Set(parsed.entries.filter(entry => !entry.duplicate));
+  const farAckJournals = new Map<number, ParsedCamtEntry>();
+  const reportCoverage = (entry: ParsedCamtEntry, coverage: Exclude<CamtJournalCoverage, { kind: "none" }>, context: CamtJournalCoverageContext) => {
+    const row = journalCoverageSkip(entry, coverage);
+    if (coverage.kind === "review") {
+      const id = coverage.journal_ids.length === 1 ? coverage.journal_ids[0] : undefined;
+      const storedReview = isAcknowledgeableCamtReviewCode(coverage.code);
+      if (storedReview || coverage.code === CAMT_JOURNAL_TRANSFER_LEG_REVIEW) {
+        if (id !== undefined && context !== journalCoverage) farAckJournals.set(id, entry);
+        if (storedReview) acknowledgeable.set(row, { entry, booksExactly: id !== undefined && journalBooksEntryExactly(id, entry, context) });
+      }
+    }
+    skipped.push(row);
+  };
 
   for (let index = 0; index < filteredEntries.length; index++) {
     const entry = filteredEntries[index]!;
@@ -768,17 +795,21 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // be booked by a row of its own source, so the native-import match and an
     // own-transfer journal prove it when a CAMT-only import would name the
     // same journal.
-    const farFromLhv = () => !isCrossSourceSituation([entry], ledgerTransactions, accountsDimensionsId);
-    const camtOnlyBooks = (journalId: number) => {
-      const context = camtOnly();
-      const coverage = classifyCamtJournalCoverage(entry, context);
-      return (coverage.kind === "inter_account" ? coverage.journal_ids[0] : findCamtNativeImportMatch(entry, coverage, context)?.journal_id) === journalId;
+    const farFromLhv = () => {
+      if (entry.source === "lhv") return false;
+      if (!nearLhvByDay.has(entry.date)) nearLhvByDay.set(entry.date, isCrossSourceSituation([entry], ledgerTransactions, accountsDimensionsId));
+      return !nearLhvByDay.get(entry.date);
+    };
+    const camtOnlyJournal = () => {
+      const coverage = camtCoverage(entry);
+      return coverage.kind === "inter_account" || coverage.kind === "identity"
+        ? coverage.journal_ids[0] : findCamtNativeImportMatch(entry, coverage, camtOnly())?.journal_id;
     };
     const keyAmbiguity = crossSource.ambiguous.get(entry);
     const keyNative = keyAmbiguity?.kind === "key" && keyAmbiguity.released_twin !== true && keyAmbiguity.ids.length === 1
       ? findCamtNativeImportMatch(entry, classifyCamtJournalCoverage(entry, journalCoverage), journalCoverage) : undefined;
     const provenNative = keyNative !== undefined && keyNative.transaction_id === keyAmbiguity?.ids[0] &&
-      farFromLhv() && camtOnlyBooks(keyNative.journal_id);
+      farFromLhv() && camtOnlyJournal() === keyNative.journal_id;
     const ambiguity = provenNative ? undefined : keyAmbiguity;
     // The only booked row of this date, amount and direction is CONFIRMED and
     // its one registration journal books exactly this movement: the row is
@@ -867,6 +898,27 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
         continue;
       }
       const proof = crossSource.proofs.get(entry);
+      if (proof && farFromLhv()) {
+        // An unmarked native row can match the text and reference exactly
+        // even when its payee differs or another journal competes for it.
+        const context = camtOnly();
+        const registrations = context.registrationJournals.get(proof.transaction_id) ?? [];
+        const journalId = camtOnlyJournal();
+        if (journalId === undefined || registrations.length !== 1 || registrations[0]!.id !== journalId) {
+          const original = camtCoverage(entry);
+          if (original.kind === "review" && registrations.some(j => original.journal_ids.includes(j.id!))) {
+            reportCoverage(entry, original, context);
+          } else {
+            skipped.push({
+              date: entry.date, amount: entry.amount, bank_reference: entry.bank_reference,
+              ...heldRowParty(entry), duplicate_transaction_ids: entry.duplicate_transaction_ids,
+              movement_identity: camtMovementIdentity(entry), skip_code: CROSS_SOURCE_AMBIGUOUS,
+              reason: `Transaction ${proof.transaction_id} matches the statement text, but the CAMT evidence does not establish its journal. Compare it with the statement before booking.`,
+            });
+          }
+          continue;
+        }
+      }
       skipped.push({
         date: entry.date,
         amount: entry.amount,
@@ -915,6 +967,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       });
       continue;
     }
+    unscanned.delete(entry);
     const coverage = classifyCamtJournalCoverage(entry, journalCoverage);
     // A row e-arveldaja's own bank import created reads back with no bank
     // reference; its registration journal is then the only scan hit.
@@ -924,7 +977,7 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     // own-transfer journal that can stand for no other movement is.
     const unproven = nativeMatch?.journal_id ?? (coverage.kind === "inter_account" &&
       !interAccountCoverageIsExclusive(entry, coverage.journal_ids[0]!, journalCoverage, completeDays) ? coverage.journal_ids[0] : undefined);
-    if (crossSourceMode && unproven !== undefined && !(farFromLhv() && camtOnlyBooks(unproven))) {
+    if (crossSourceMode && unproven !== undefined && !(farFromLhv() && camtOnlyJournal() === unproven)) {
       skipped.push({
         date: entry.date,
         amount: entry.amount,
@@ -950,15 +1003,23 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
       });
       continue;
     }
-    if (coverage.kind !== "none") {
-      const row = journalCoverageSkip(entry, coverage);
-      if (coverage.kind === "review" && isAcknowledgeableCamtReviewCode(coverage.code)) {
-        acknowledgeable.set(row, {
-          entry,
-          booksExactly: coverage.journal_ids.length === 1 && journalBooksEntryExactly(coverage.journal_ids[0]!, entry, journalCoverage),
-        });
+    // Keep an existing hold. Otherwise a distant LHV row cannot remove a
+    // CAMT review, whether the result would be a create, a skip by label or
+    // a review that an earlier acknowledgement could now clear.
+    if (crossSource.proofs.size > 0 && farFromLhv() && (coverage.kind !== "review" ||
+        (coverage.journal_ids.length === 1 && (isAcknowledgeableCamtReviewCode(coverage.code) || coverage.code === CAMT_JOURNAL_TRANSFER_LEG_REVIEW)))) {
+      const original = camtCoverage(entry);
+      if (original.kind === "review") {
+        reportCoverage(entry, original, camtOnly());
+        continue;
       }
-      skipped.push(row);
+      if (coverage.kind === "none" && original.kind !== "none") {
+        reportCoverage(entry, { kind: "review", code: "camt_journal_conflict", journal_ids: original.journal_ids }, camtOnly());
+        continue;
+      }
+    }
+    if (coverage.kind !== "none") {
+      reportCoverage(entry, coverage, journalCoverage);
       continue;
     }
 
@@ -1042,8 +1103,31 @@ export async function computeCamtImportProjection(input: CamtProjectionInput): P
     seenBatchDuplicateKeys.add(batchDuplicateKey);
   }
 
-  applyReviewAcknowledgements(skipped, acknowledgeable, parsed.entries, accountsDimensionsId, input.reviewAcknowledgements ?? [], input.otherStatementOccurrences, input.statementDigest);
-  const unusedTransferLegAcknowledgements = applyTransferLegAcknowledgements(skipped, parsed.entries, excludedEntries, input.transferLegAcknowledgements ?? []);
+  const otherClaims = new Set<number>();
+  if (acknowledgeable.size > 0 || skipped.some(row => row.review_code === CAMT_JOURNAL_TRANSFER_LEG_REVIEW)) {
+    // Date filters and earlier holds can leave a claimant out of the reported
+    // journal rows. Acknowledgements apply to the whole statement even then.
+    for (const entry of unscanned) {
+      const coverage = classifyCamtJournalCoverage(entry, journalCoverage);
+      if (coverage.kind !== "none") for (const id of coverage.journal_ids) otherClaims.add(id);
+    }
+    // For far entries a cross-source match can remove the competing
+    // statement row or its registration journal from the scan.
+    if (farAckJournals.size > 0) {
+      for (const entry of parsed.entries) {
+        if (entry.duplicate && !crossSource.proofs.has(entry)) continue;
+        const original = camtCoverage(entry);
+        if (original.kind === "none") continue;
+        for (const id of original.journal_ids) {
+          const claimant = farAckJournals.get(id);
+          if (claimant && claimant !== entry) otherClaims.add(id);
+        }
+      }
+    }
+    applyReviewAcknowledgements(skipped, acknowledgeable, parsed.entries, otherClaims, accountsDimensionsId,
+      input.reviewAcknowledgements ?? [], input.otherStatementOccurrences, input.statementDigest);
+  }
+  const unusedTransferLegAcknowledgements = applyTransferLegAcknowledgements(skipped, parsed.entries, excludedEntries, input.transferLegAcknowledgements ?? [], otherClaims);
 
   // §3.3/§3.10: a pending write, the provisional day or a booking-date mismatch creates nothing that day.
   const dayHolds = computeCamtDayHolds({

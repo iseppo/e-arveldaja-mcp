@@ -135,6 +135,12 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     if (cost?.ok) costs.set(trade.reference, cost.basis);
     if (trade.fx_review_reason) warnings.push(fxReviewWarning(trade.reference, trade.fx_review_reason));
   }
+  // A dispute prevents valuation, but the statement's own arithmetic can
+  // already be wrong. Keep that warning alongside the reason for the hold.
+  for (const trade of trades) {
+    if (trade.fx_review_reason?.code === "trade_amount_conflict" && !isOdd(trade) && of(trade.reference).state === "disputed")
+      warnings.push(fxReviewWarning(trade.reference, trade.fx_review_reason));
+  }
   for (const conversion of openConversions) { const valued = replay.of(conversion.reference); conversion.review_reason = held.get(conversion.reference) ?? null; if (valued?.ok && !conversion.review_reason) valueConversion(conversion, valued.eur); }
   warnings.push(...replay.notes, ...positions?.notes ?? [], ...run.coverage.notes);
   const unbookable = [...run.coverage.movements.values()].filter(row => row.kind === "other" && inPeriod(row) && of(row.reference).state === "open" && !allConversions.some(conversion => conversion.reference === row.reference));

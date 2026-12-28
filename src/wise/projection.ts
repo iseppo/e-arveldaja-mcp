@@ -43,7 +43,7 @@ import { counterpartyIbanOf, feeDifferingTransferJournals, journalRegistersRowOn
 import { toUtcDay } from "../date-utils.js";
 import { findRegistrationJournal } from "../banking/receipt-ledger-check.js";
 import { journalBankDirection, provenBankDirection } from "../bank-transaction-journal-direction.js";
-import { ecbProvenanceFingerprint, fxOutcomeKey, replayFrozenFx, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { ecbProvenanceFingerprint, fxOutcomeKey, replayApplicableFx, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import {
   bookedAmountForWiseRow,
   bookedCurrencyForWiseRow,
@@ -982,8 +982,8 @@ function convertedToCurrency(tx: Transaction): string | undefined {
  * tag only ever matches a leg of its own booked currency. Passes 3 and 4 serve
  * only that EUR-stored legacy row, and only while no still-unclaimed exported
  * leg of the ID is in EUR: a row stored in another explicit currency is its own leg, so it never
- * hides a missing leg of a different currency. A lone outgoing leg is not that row either when the
- * row's own text says it was converted to the leg's currency: it is the split's EUR leg. */
+ * hides a missing leg of a different currency. For a lone outgoing card leg,
+ * check the stored conversion evidence before falling back to amount alone. */
 function storedLegMatches(
   entry: StoredWiseLeg,
   leg: WiseRow,
@@ -998,17 +998,29 @@ function storedLegMatches(
   const sameAmount = Math.abs(entry.tx.amount! - value.amount) < 0.005;
   const legacyEurRow = entry.suffixCurrency === undefined && storedCurrency === "EUR" &&
     !exportedCurrencies.includes(storedCurrency);
+  // Even a multi-row export can omit the EUR balance. Neither the amount
+  // fallback nor the last remaining leg may override a different conversion.
+  if (pass >= 3 && legacyEurRow && leg.id.startsWith("CARD_TRANSACTION-") &&
+      entry.tag === wiseJournalLabel(leg.id) && sourceDirectionForWiseDirection(leg.direction) === "OUT") {
+    const description = entry.tx.description ?? "";
+    const converted = convertedToCurrency(entry.tx);
+    const target = oppositeSideForWiseRow(leg);
+    const marked = wiseDirectionMarker(description) !== undefined;
+    if (marked && (converted || target.currency !== value.currency)) return false;
+    // Older releases stored every currency as EUR. Their FX note names
+    // the actual amount received by the merchant, not just its currency.
+    if (converted && (converted === value.currency || !description.includes(`[${target.amount} ${target.currency} @ ${leg.exchangeRate}]`))) return false;
+    // A long name, category or reference could have crowded out the FX note.
+    if (!converted && description.length + ` [1 ${value.currency} @ 1]`.length > TRANSACTION_DESCRIPTION_MAX_LENGTH &&
+        (marked || bankReferenceClipped(entry.tx))) return false;
+  }
   switch (pass) {
     case 1: return sameCurrency && sameAmount;
     case 2: return sameCurrency;
     case 3: {
       if (!legacyEurRow || !sameAmount) return false;
       if (exportedLegs !== 1 || sourceDirectionForWiseDirection(leg.direction) !== "OUT") return true;
-      const converted = convertedToCurrency(entry.tx);
-      // Older descriptions gave the woven reference priority over the FX note. The cut may trim a final space.
-      if (!converted && leg.id.startsWith("CARD_TRANSACTION-") &&
-          (entry.tx.description?.length ?? 0) >= TRANSACTION_DESCRIPTION_MAX_LENGTH - 1 && bankReferenceClipped(entry.tx)) return false;
-      return converted !== value.currency;
+      return convertedToCurrency(entry.tx) !== value.currency;
     }
     default: return legacyEurRow && exportedLegs > 1;
   }
@@ -1228,10 +1240,31 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
             const currencies = legs.filter(leg => !claimed.has(leg)).flatMap(leg => value(leg)?.currency ?? []);
             const candidates = legs.filter(candidate => {
               const candidateValue = value(candidate);
+              // A plain EUR fee alone does not identify a foreign card leg.
+              // Only use the pre-currency fallback alongside its plain EUR main.
+              if (pass >= 3 && claimed === claimedFeeLegs && id.startsWith("CARD_TRANSACTION-") &&
+                  sourceDirectionForWiseDirection(candidate.direction) === "OUT") {
+                const main = claimedMainLegs.get(candidate);
+                if (!main || wiseTag(main.description) !== wiseJournalLabel(id) || (main.cl_currencies_id ?? "EUR") !== "EUR") return false;
+              }
               return !claimed.has(candidate) && candidateValue !== undefined &&
                 storedLegMatches(entry, candidate, candidateValue, legs.length, currencies, pass);
             });
             if (candidates.length === 0) continue;
+            // Before currencies and direction markers, a plain EUR row could
+            // represent the USD leg instead. Check the remaining foreign legs
+            // before a EUR match consumes it and leaves that USD leg to create.
+            if (!legTagged && pass <= 2 && legs.length > 1 && id.startsWith("CARD_TRANSACTION-") &&
+                (entry.tx.cl_currencies_id ?? "EUR") === "EUR" && !wiseDirectionMarker(entry.tx.description) &&
+                legs.some(other => {
+                  const amount = value(other);
+                  return !claimed.has(other) && amount && amount.currency !== "EUR" &&
+                    sourceDirectionForWiseDirection(other.direction) === "OUT" &&
+                    storedLegMatches(entry, other, amount, 1, [], 3);
+                })) {
+              ambiguousLegacyIds.add(id);
+              break phases;
+            }
             // A same-currency row of another amount (pass 2) that fits several
             // legs cannot say which leg it is either.
             if (pass >= 2 && candidates.length > 1) {
@@ -1300,7 +1333,9 @@ export function projectWiseCommands(input: WiseProjectionInput): WiseProjectionO
       continue;
     }
     const mainAlreadyImported = claimedMainLegs.has(row) || (!numberedIds.has(row.id) && seenWiseIds.has(wiseIdTag));
-    const feeTagImported = claimedFeeLegs.has(row) || (!numberedIds.has(row.id) && seenWiseIds.has(feeWiseIdTag));
+    // Do not undo a refused card fee assignment by falling back to its tag.
+    const feeTagImported = claimedFeeLegs.has(row) || (!numberedIds.has(row.id) && seenWiseIds.has(feeWiseIdTag) &&
+      !(row.id.startsWith("CARD_TRANSACTION-") && sourceDirection === "OUT" && storedIndex.exact.has(feeWiseIdTag)));
     if (ambiguousLegacyIds.has(row.id) && (!claimedMainLegs.has(row) || (fee > 0 && !claimedFeeLegs.has(row)))) {
       legacyLegReviews.push(forRow(row, {
         wise_id: legId,
@@ -2969,7 +3004,7 @@ function applyFrozenWiseFx(
   for (const row of eligible) {
     if (failedById.has(row.id)) continue;
     for (const command of foreignCreatesOf(row)) {
-      const outcome = replayFrozenFx(fxOutcomes, command.booked_currency, command.date);
+      const outcome = replayApplicableFx(fxOutcomes, command.booked_currency, command.date);
       if (!outcome.ok) {
         failedById.set(row.id, { currency: command.booked_currency, date: command.date, code: outcome.code });
         break;
@@ -2997,7 +3032,7 @@ function applyFrozenWiseFx(
       continue;
     }
     for (const command of foreignCreatesOf(row)) {
-      const outcome = replayFrozenFx(fxOutcomes, command.booked_currency, command.date);
+      const outcome = replayApplicableFx(fxOutcomes, command.booked_currency, command.date);
       if (!outcome.ok) continue;
       const fx: WiseCommandFx = { ...ecbProvenanceFingerprint(outcome.rate), eur_amount: eurAmountAtRate(command.booked_amount, outcome.rate.rate) };
       command.fx = fx;

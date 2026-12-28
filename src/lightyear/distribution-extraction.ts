@@ -17,7 +17,7 @@ import {
 } from "./fx.js";
 import {
   fxOutcomeKey,
-  replayFrozenFx,
+  replayApplicableFx,
   type FrozenFxOutcomes,
 } from "../fx/ecb-rates.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
@@ -388,7 +388,7 @@ function valueAtEcbRate(
     distribution.fx_review_reason = fxReason("fx_rate_unbound");
     return;
   }
-  const outcome = replayFrozenFx(outcomes, distribution.currency, day);
+  const outcome = replayApplicableFx(outcomes, distribution.currency, day);
   if (!outcome.ok) {
     distribution.fx_review_reason = fxReason(outcome.code);
     return;

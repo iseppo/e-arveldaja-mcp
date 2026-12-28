@@ -25,6 +25,7 @@ import { wiseReviewBlocksApproval } from "../wise/types.js";
 import { buildCamtDescriptionWithMetadata } from "../camt/duplicate-identity.js";
 import { firstText } from "../__fixtures__/mcp-result.js";
 import { wiseEcbDeps, wiseEcbFetch } from "../__fixtures__/wise-ecb.js";
+import * as ecbRates from "../fx/ecb-rates.js";
 import { createWiseImportFixture, DEFAULT_WISE_DIMENSION } from "../__fixtures__/wise-import.js";
 import { roundMoney } from "../money.js";
 
@@ -9417,6 +9418,50 @@ describe("wise non-EUR rows at the frozen ECB rate", () => {
     expect(executed.execution.commands[0]).toMatchObject({ fx: { rate_date: "2026-07-03", requested_date: "2026-07-04" } });
   });
 
+  const sundaySplit = () => {
+    const shared = { id: "CARD_TRANSACTION-FX-S", date: "2026-03-15", targetName: "Shop", targetCurrency: "USD" };
+    mockedReadFile.mockResolvedValue(buildCsvRows([
+      buildM04Values({ ...shared, sourceAmount: "110", sourceCurrency: "USD", sourceFeeAmount: "0.25", targetAmount: "110" }),
+      buildM04Values({ ...shared, sourceAmount: "12", sourceFeeAmount: "0.10", targetAmount: "14", exchangeRate: "1.1667" }),
+    ]));
+    const fetch = wiseEcbFetch({ USD: "1.25" }, "1.25", { skipWeekends: true });
+    const incomplete = wiseEcbFetch({ USD: "1.10" }, "1.25", { skipWeekends: true });
+    fetch.mockImplementationOnce(async (url: string, init: { signal: AbortSignal }) => {
+      const response = await incomplete(url, init);
+      return { ...response, text: async () => (await response.text()).replace(/^.*2026-03-13.*\n/m, "") };
+    });
+    return { setup: setupWiseTool([], undefined, { ecb: wiseEcbDeps(fetch) }), fetch };
+  };
+
+  it("holds the Sunday split and both fees until Friday's observation arrives", async () => {
+    const { setup, fetch } = sundaySplit();
+    const held = parseWiseResponse(await setup.handler({ ...args, execute: false }));
+    expect(held.execution.commands).toEqual([]);
+    expect(held.ownership_reviews).toHaveLength(2);
+    for (const review of held.ownership_reviews!) {
+      expect(review).toMatchObject({ code: "wise_fx_rate_unavailable", reason: expect.stringContaining("ecb_rate_day_missing") });
+      expect(review.reason).toContain("Re-run the dry run later");
+    }
+    expectNoWiseMutations(setup.api);
+    const { executed } = await runApprovedWiseImport(setup, args);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(executed.results).toHaveLength(4);
+    expect(executed.results).toContainEqual(expect.objectContaining({ amount: 110, currency_rate_date: "2026-03-13", eur_amount: 88 }));
+    expect(executed.results).toContainEqual(expect.objectContaining({ amount: 0.25, currency_rate_date: "2026-03-13", eur_amount: 0.2 }));
+  });
+
+  it("rejects a Sunday split approved under the old fallback without refetching or writing", async () => {
+    const { setup, fetch } = sundaySplit();
+    const legacy = vi.spyOn(ecbRates, "replayApplicableFx").mockImplementation(ecbRates.replayFrozenFx);
+    const dry = await setup.handler({ ...args, execute: false }).finally(() => legacy.mockRestore());
+    const plan = parseWiseResponse(dry);
+    expect(plan.results).toContainEqual(expect.objectContaining({ amount: 110, currency_rate_date: "2026-03-12", eur_amount: 100 }));
+    const result = await setup.handler({ ...args, execute: true, approved_command_digest: plan.approved_command_digest, plan_handle: plan.plan_handle });
+    expect(parseWiseResponse<WiseFailurePayload>(result).code).toBe("plan_drift");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expectNoWiseMutations(setup.api);
+  });
+
   it("an ECB failure holds the USD row and its fee; the EUR row is still planned and created", async () => {
     mockedReadFile.mockResolvedValue(usdAndEurCsv());
     const setup = setupWiseTool([], undefined, { ecb: wiseEcbDeps(wiseEcbFetch({ USD: null })) });
@@ -9534,8 +9579,8 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
       mockedReadFile.mockResolvedValue(buildCsvRows(rows));
       return parseWiseResponse(await setupWiseTool(stored, undefined, usdRates()).handler({ ...args, execute: false }));
     };
-    const storedEurLeg = async () => {
-      mockedReadFile.mockResolvedValue(buildCsvRows([eurLeg]));
+    const storedEurLeg = async (row = eurLeg) => {
+      mockedReadFile.mockResolvedValue(buildCsvRows([row]));
       const first = setupWiseTool([]);
       await runApprovedWiseImport(first, args);
       return first.api.transactions.create.mock.calls.map(([payload], i) =>
@@ -9585,6 +9630,113 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
       expect(retry.api.transactions.create.mock.calls.map(([payload]) => payload.cl_currencies_id)).toEqual(["USD"]);
     });
 
+    it("holds an older card description that ran out of room for the rate even without a reference", async () => {
+      const name = "Hoster ".repeat(12) + "Ltd";
+      const eur = buildM04Values({ id: "CARD_TRANSACTION-9101", date: "2026-07-05", targetName: name,
+        sourceAmount: "12.00", sourceFeeAmount: "0.10", targetAmount: "14.00", targetCurrency: "USD", exchangeRate: "1.1667" });
+      const [main, fee] = await storedEurLeg(eur);
+      expect(main!.description).toContain("[14 USD @ 1.1667]");
+      const marker = " [source_direction=OUT]";
+      const description = `WISE:CARD_TRANSACTION-9101 ${name} [14 USD @ 1.1667]`.slice(0, 150 - marker.length).trimEnd() + marker;
+      expect(description).not.toContain("[14 USD @ 1.1667]");
+      const stored = [{ ...main, description }, fee!];
+      const alone = await preview(stored, [usdLeg]);
+      expect(alone.ownership_reviews).toContainEqual(expect.objectContaining({ code: "wise_legacy_leg_ambiguous" }));
+      expect(alone.execution.commands).toEqual([]);
+      expect((await preview(stored, [eur, usdLeg])).execution.commands.map(command => command.wise_id)).toEqual(["CARD_TRANSACTION-9101:USD"]);
+    });
+
+    it.each(["GBP", "EUR"])("does not claim a missing USD conversion and its fee for a %s payment", async targetCurrency => {
+      const common = { id: "CARD_TRANSACTION-9101", date: "2026-07-05", targetName: "Shop", sourceAmount: "12.00", targetCurrency };
+      const eur = buildM04Values({ ...common, ...(targetCurrency === "GBP" && { targetAmount: "10.20", exchangeRate: "0.85", sourceFeeAmount: "0.10" }) });
+      const usd = buildM04Values({ ...common, sourceCurrency: "USD", sourceFeeAmount: "0.10",
+        targetAmount: targetCurrency === "GBP" ? "9.00" : "10.80", exchangeRate: targetCurrency === "GBP" ? "0.75" : "0.9" });
+      const stored = await storedEurLeg(eur);
+      const alone = await preview(stored, [usd]);
+      expect(alone.ownership_reviews).toContainEqual(expect.objectContaining({ code: "wise_legacy_leg_ambiguous", ledger_transaction_ids: [9001] }));
+      expect(alone.execution.commands).toEqual([]);
+      const complete = await preview(stored, [usd, eur]);
+      expect(complete.execution.commands.map(command => command.wise_id)).toEqual(["CARD_TRANSACTION-9101:USD", "FEE:CARD_TRANSACTION-9101:USD"]);
+      const retry = setupWiseTool(stored, vi.fn()
+        .mockResolvedValueOnce({ created_object_id: 9201 })
+        .mockResolvedValueOnce({ created_object_id: 9202 }), usdRates());
+      const { executed } = await runApprovedWiseImport(retry, args);
+      expect(executed.execution.errors).toEqual([]);
+      const after: Array<Record<string, unknown>> = retry.api.transactions.create.mock.calls.map(([payload], i) =>
+        ({ ...payload, id: 9201 + i, status: "CONFIRMED", is_deleted: false }));
+      expect(after.map(tx => [tx.cl_currencies_id, tx.amount])).toEqual([["USD", 12], ["USD", 0.1]]);
+      for (const rows of [[eur, usd], [usd], [eur]]) {
+        const replay = await preview([...stored, ...after], rows);
+        expect(replay.execution.commands).toEqual([]);
+        expect(replay.ownership_reviews ?? []).toEqual([]);
+      }
+      // The pre-currency release used EUR for everything and omitted the direction marker.
+      const note = targetCurrency === "GBP" ? " [9 GBP @ 0.75]" : "";
+      const old = [{ ...stored[0], description: `WISE:CARD_TRANSACTION-9101 Shop${note}` },
+        { ...stored[0], id: 9202, amount: 0.1, description: "WISE:FEE:CARD_TRANSACTION-9101 Wise teenustasu" }];
+      const legacy = await preview(old, [usd]);
+      expect(legacy.execution.commands).toEqual([]);
+      expect(legacy.ownership_reviews ?? []).toEqual([]);
+    });
+
+    it.each(["fee only", "interrupted", "old conversion", "partial split"] as const)("a plain EUR card fee cannot pay a missing USD fee: %s", async kind => {
+      const common = { id: "CARD_TRANSACTION-9101", date: "2026-07-05", targetName: "Shop", sourceAmount: "12.00", sourceFeeAmount: "0.10", targetCurrency: "GBP" };
+      const eur = buildM04Values({ ...common, targetAmount: "10.20", exchangeRate: "0.85" });
+      const usd = buildM04Values({ ...common, sourceCurrency: "USD", targetAmount: "9.00", exchangeRate: "0.75" });
+      const cad = buildM04Values({ ...common, sourceAmount: "14.00", sourceCurrency: "CAD", targetAmount: "7.00", exchangeRate: "0.5", sourceFeeAmount: "0.13" });
+      const [main, fee] = await storedEurLeg(eur);
+      const usdMain = { ...main, id: 9201, cl_currencies_id: "USD", description: "WISE:CARD_TRANSACTION-9101:USD Shop [9 GBP @ 0.75] [source_direction=OUT]" };
+      const stored = kind === "fee only" ? [fee!] : kind === "interrupted" ? [main!, fee!, usdMain]
+        : kind === "old conversion" ? [main!, fee!].map(tx => ({ ...tx, description: String(tx.description).replace(" [source_direction=OUT]", "") }))
+        : [main!, fee!];
+      const alone = await preview(stored, kind === "partial split" ? [usd, cad] : [usd]);
+      expect(alone.ownership_reviews).toContainEqual(expect.objectContaining({ code: "wise_legacy_leg_ambiguous" }));
+      expect(alone.execution.commands).toEqual([]);
+      if (kind === "old conversion" || kind === "partial split") return;
+      const full = await preview(stored, [eur, usd]);
+      expect(full.execution.commands.map(command => command.wise_id)).toEqual(kind === "fee only"
+        ? ["CARD_TRANSACTION-9101:EUR", "CARD_TRANSACTION-9101:USD", "FEE:CARD_TRANSACTION-9101:USD"] : ["FEE:CARD_TRANSACTION-9101:USD"]);
+      const retry = setupWiseTool(stored, vi.fn().mockResolvedValueOnce({ created_object_id: 9301 })
+        .mockResolvedValueOnce({ created_object_id: 9302 }).mockResolvedValueOnce({ created_object_id: 9303 }), usdRates());
+      const { executed } = await runApprovedWiseImport(retry, args);
+      expect(executed.execution.errors).toEqual([]);
+      const after = retry.api.transactions.create.mock.calls.map(([payload], i) => ({ ...payload, id: 9301 + i, status: "CONFIRMED", is_deleted: false }));
+      for (const rows of [[eur, usd], [usd], [eur]]) {
+        const replay = await preview([...stored, ...after], rows);
+        expect(replay.execution.commands).toEqual([]);
+        expect(replay.ownership_reviews ?? []).toEqual([]);
+      }
+    });
+
+    it("does not rebook the unmarked pre-currency USD main as another USD payment on a complete export", async () => {
+      const [main] = await storedEurLeg();
+      const legacy = { ...main, description: "WISE:CARD_TRANSACTION-9101 Shop" };
+      const full = await preview([legacy], [usdLeg, eurLeg]);
+      expect(full.execution.commands).toEqual([]);
+      expect(full.ownership_reviews ?? []).toContainEqual(expect.objectContaining({ code: "wise_legacy_leg_ambiguous" }));
+      const converted = { ...main, description: "WISE:CARD_TRANSACTION-9101 Shop [14 USD @ 1.1667]" };
+      const proven = await preview([converted], [usdLeg, eurLeg]);
+      expect(proven.execution.commands.map(command => command.wise_id)).toEqual(["CARD_TRANSACTION-9101:USD", "FEE:CARD_TRANSACTION-9101:EUR"]);
+    });
+
+    it("keeps equal conversions on two IDs separate without the optional Batch and Created by columns", async () => {
+      const other = [...eurLeg];
+      other[0] = "CARD_TRANSACTION-9102";
+      const csv = [CSV_HEADER.split(","), eurLeg, other].map(row => row.filter((_, i) => i !== 17 && i !== 18).join(",")).join("\n");
+      mockedReadFile.mockResolvedValue(csv);
+      const first = setupWiseTool([]);
+      const { executed } = await runApprovedWiseImport(first, args);
+      expect(executed.execution.errors).toEqual([]);
+      expect(executed.execution.commands.map(command => command.wise_id)).toEqual([
+        "CARD_TRANSACTION-9101", "FEE:CARD_TRANSACTION-9101", "CARD_TRANSACTION-9102", "FEE:CARD_TRANSACTION-9102",
+      ]);
+      const stored = first.api.transactions.create.mock.calls.map(([payload], i) =>
+        ({ ...payload, id: 9001 + i, status: "CONFIRMED", is_deleted: false }));
+      const replay = await preview(stored, [other, eurLeg]);
+      expect(replay.execution.commands).toEqual([]);
+      expect(replay.ownership_reviews ?? []).toEqual([]);
+    });
+
     it("near-neighbour: a USD row an older release stored as EUR stays already imported", async () => {
       const [main] = await storedEurLeg();
       const legacy = { ...main, description: String(main!.description).replace(/ \[14 USD @ [\d.]+\]/, "") };
@@ -9598,6 +9750,10 @@ describe("C2 Wise card fee retried after an interrupted import", () => {
       const reread = await preview([short], [usdLeg]);
       expect(reread.execution.commands).toEqual([]);
       expect(reread.ownership_reviews ?? []).toEqual([]);
+      const long = { ...legacy, description: `WISE:CARD_TRANSACTION-9101 ${"Example ".repeat(12)}Ltd (Software services)` };
+      const previous = await preview([long], [usdLeg]);
+      expect(previous.execution.commands).toEqual([]);
+      expect(previous.ownership_reviews ?? []).toEqual([]);
     });
   });
 

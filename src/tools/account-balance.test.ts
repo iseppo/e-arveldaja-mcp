@@ -986,6 +986,33 @@ describe("compute_client_debt tool", () => {
     expect(result.content[0]!.text).toContain("excluded from net_position: 9999");
   });
 
+  it.each([
+    { name: "receivables", debits: [1.005, 1.005], credits: [2.01], balances: [1.01, 1.01, 2.01, 0], receivable: 2.01, debt: 2.01, net: 0 },
+    { name: "liabilities", debits: [2.01], credits: [1.005, 1.005], balances: [2.01, 0, 1.01, 1.01], receivable: 2.01, debt: 2.01, net: 0 },
+    { name: "net position", debits: [1.005], credits: [1.004], balances: [1.01, 0, 1, 0], receivable: 1.01, debt: 1, net: 0 },
+    { name: "ordinary cents", debits: [2.35, 0.1], credits: [1.25], balances: [2.35, 0.1, 1.25, 0], receivable: 2.45, debt: 1.25, net: 1.2 },
+  ])("rounds $name once across the selected client's accounts", async ({ debits, credits, balances, receivable, debt, net }) => {
+    const api = makeApi([
+      journal({ id: 1, clients_id: 7, postings: [
+        ...debits.map((amount, i) => posting(1200 + i * 100, "D", amount, amount)),
+        ...credits.map((amount, i) => posting(2110 + i * 100, "C", amount, amount)),
+        posting(9999, "D", 10),
+      ] }),
+      journal({ id: 2, clients_id: 8, postings: [posting(1200, "C", 50)] }),
+    ]);
+    api.readonly.getAccount.mockImplementation(async (id: number) => id === 9999 ? null :
+      id < 2000 ? makeAccount(id, "D", "Varad") : makeAccount(id, "C", "Kohustused"));
+    registerAccountBalanceTools({} as never, api as never);
+    const result = await capturedHandlers.compute_client_debt!({ clients_id: 7, account_ids: "1200,1300,2110,2210,9999" });
+    const data = parseToolPayload<ClientDebtAccounts>(result.content[0]!.text);
+    expect(data.accounts.map(row => row.balance)).toEqual([...balances, 10]);
+    expect(data).toMatchObject({
+      summary: { total_receivable_from_client: receivable, total_debt_to_client: debt, net_position: net,
+        net_position_status: "requires_counterpart_review" },
+      warnings: [expect.stringContaining("other header clients"), expect.stringContaining("excluded from net_position: 9999")],
+    });
+  });
+
   it("preserves client debt totals and cache metadata", async () => {
     const { data, listAllWithPostings } = await invokeClientDebtHandler();
 

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.67.1] - 2026-12-28
+
+- **A Sunday payment normally uses Friday’s ECB rate and keeps Sunday as its date.** If Friday was a TARGET holiday, the preceding publication day applies. For example, 27 December 2026 uses 24 December. If a scheduled rate is missing, Wise, Lightyear and the limited VAT calculation wait for it instead of using an older quote. Repeat the preview when the data is available. The invoice rate check reports that it could not compare the rate.
+- **A CAMT date filter can no longer hide a competing claim on a journal.** The preview checks the entire statement before accepting an earlier acknowledgement. For payments more than seven days from the nearest LHV row, a match elsewhere in the file cannot remove a competing journal from consideration. Compare the listed entries with the statement before confirming a match.
+- **A short Lightyear CSV can no longer undo a settled correction.** When readings disagree and their order is uncertain, a payment waits for a fresh reading. This also covers a payment that may have moved across midnight, even if another payment appears on its original day. If the USD opening is uncertain, verify the holding in Lightyear and pass `expected_usd_holding`.
+- **A Lightyear opening checks the EUR balance left after the last dollars were spent.** If an earlier valuation journal is missing or changed and the books cannot confirm a zero balance, restore the journal or pass the reconciled `carrying_eur`. This amount can be negative.
+- **A Lightyear approval cannot replace a saved ECB rate with a different value for the same day.** If another approval saved a different rate, the earlier plan stops with `plan_drift`. Preview again to use the saved rate.
+- **Wise checks all parts of a card payment even when two balances paid into the same currency.** If the stored description lost the conversion after a long payee name, use a statement with all parts. If an older version stored a foreign payment as EUR and the parts still cannot be distinguished, compare the entry with Wise and book only the missing part manually.
+- **Client debt totals round once across accounts.** When amounts include fractions of a cent, `compute_client_debt` calculates receivables, liabilities and the net position from the unrounded balances. Each account still displays its own rounded balance.
+
 ## [0.67.0] - 2026-12-28
 
 - **Workflow recommendations understand more Estonian requests.** Ask to import a bank statement, close a month or start bookkeeping. A sales invoice no longer opens purchase booking. When a named provider is unavailable, the assistant can explain the gap instead of switching providers.

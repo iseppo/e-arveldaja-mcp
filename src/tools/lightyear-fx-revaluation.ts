@@ -10,7 +10,7 @@ import { DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT } from "../accounting-defaults.
 import { batch } from "../annotations.js";
 import { sandboxExternalText } from "../external-text-renderer.js";
 import { storedSourceBindings } from "../file-input-snapshot.js";
-import { fxOutcomeKey, readFrozenFxOutcomes, replayFrozenFx, resolveFrozenFxOutcomes, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { fxOutcomeKey, readFrozenFxOutcomes, replayApplicableFx, resolveFrozenFxOutcomes, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { registerTool } from "../mcp-compat.js";
 import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { RESPONSE_BUDGETS } from "../response-budget.js";
@@ -260,7 +260,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         return { scope, shown: { ...more, status: "review", review_reason: { code, message, ...(detail === undefined ? {} : { detail }) }, note: ["Resolve the review and re-run the dry run before booking.", more.note].filter(Boolean).join(" ") } };
       };
       const ecbOf = (outcomes: FrozenFxOutcomes) => {
-        const outcome = replayFrozenFx(outcomes, "USD", as_of);
+        const outcome = replayApplicableFx(outcomes, "USD", as_of);
         return outcome.ok ? { ecb: { rate: outcome.rate.rate, rate_date: outcome.rate.rate_date, requested_date: outcome.rate.requested_date, fx_rate_text: `${outcome.rate.rate} USD/EUR ECB ${outcome.rate.rate_date}` } } : {};
       };
       const notSettled = (through: string) => `Everything up to ${through} is known in this reading, but not ${as_of}. Everything dated up to ${as_of} has settled on ${completeFrom(as_of)}. Repeat this with a reading made on that day or later` +
@@ -304,6 +304,10 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         });
         const first = upTo.map(row => parseLightyearDate(row.date)).sort()[0];
         let history = !unread && openingHistory(reading, through, previous, as_of, scope, journals);
+        // Full-history replay would otherwise treat the last file received as
+        // the latest export, even when the movement is still disputed.
+        if (all.some(row => normalizedCurrency(row.ccy) === "USD" && known.list.get(row.reference)?.undatedUntil &&
+          coverage.of(row.reference).state === "disputed")) history = undefined;
         // A missing movement that supported the previous opening makes both
         // replaying from zero and carrying that opening forward unreliable.
         if (previous?.before.some(key => !known.list.has(key))) history = undefined;
@@ -346,8 +350,8 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         // Conversions last: an earlier version put most of them into the entry of their trade.
         const list = [...named.filter(row => row.type !== "Conversion"), ...named.filter(row => row.type === "Conversion")], recorded = earlierHeld(scope, as_of);
         // The books keep the EUR value of USD that nothing unknown has touched: first by these tools, else by the records of an earlier version.
-        const fxOutcomes = run?.rates ?? frozen ?? { ...rates, ...await resolveFrozenFxOutcomes([fxOutcomeKey("USD", as_of)], deps.ecb) }, outcome = replayFrozenFx(fxOutcomes, "USD", as_of);
-        let kept: number | undefined, residual: number | undefined;
+        const fxOutcomes = run?.rates ?? frozen ?? { ...rates, ...await resolveFrozenFxOutcomes([fxOutcomeKey("USD", as_of)], deps.ecb) }, outcome = replayApplicableFx(fxOutcomes, "USD", as_of);
+        let kept: number | undefined, residual: number | undefined, recordedZero = false;
         if (!unsafeSweep && run && run.covered >= as_of) {
           const at = replay.at(as_of);
           if (!at.open && at.usd_cents === held) {
@@ -356,9 +360,10 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           }
         } else if (!previous && whole?.ok && recorded?.usd_cents === held && !unbooked.some(row => row.type === "Conversion" || normalizedCurrency(row.ccy) === "USD")) {
           // On partial readings the old carrying value is only shown for comparison.
-          const lost = held || recorded.eur_cents ? lostValuations(scope, as_of, journals) : [];
-          if (!lost.length) kept = recorded.eur_cents;
-          else if (ownValue === null) return review(scope, "usd_pool_opening_day", `An earlier version valued the USD on ${lost.slice(0, 5).join(", ")}, but the journal of that valuation is gone, not registered or changed. The recorded value of ${usd(recorded.eur_cents)} EUR may not be in the books. Restore the journal, or compare the broker account with Lightyear and pass the reconciled value as carrying_eur.`);
+          recordedZero = held === 0 && recorded.eur_cents === 0;
+          const lost = recordedZero ? [] : lostValuations(scope, as_of, journals);
+          if (!lost.length && !recordedZero) kept = recorded.eur_cents;
+          else if (lost.length && ownValue === null) return review(scope, "usd_pool_opening_day", `An earlier version valued the USD on ${lost.slice(0, 5).join(", ")}, but the journal of that valuation is gone, not registered or changed. The recorded value of ${usd(recorded.eur_cents)} EUR may not be in the books. Restore the journal, or compare the broker account with Lightyear and pass the reconciled value as carrying_eur.`);
         }
         const value = ownValue ?? kept ?? (held === 0 ? 0 : null);
         if (value === null && !outcome.ok) return review(scope, outcome.code);
@@ -402,6 +407,18 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         }
         const initial = history === "since" ? previous?.eur_position : undefined;
         const carrying = openingCarryingValue(!!evidence.unread.length, history === "full" ? upTo : initial ? later : undefined, as_of, scope, journals, start, initial);
+        // A full conversion can leave both recorded balances at zero even if a
+        // deleted valuation left EUR in the books. A reconciled zero still stands.
+        if (recordedZero && ownValue === null) {
+          if ("carrying_value_difference" in carrying && carrying.carrying_value_difference === 0) start.basis = "carried";
+          else if (lostValuations(scope, as_of, journals).length) {
+            const comparison = "carrying_value_unavailable" in carrying
+              ? carrying.carrying_value_unavailable.message
+              : `The books show ${carrying.books_carrying_value} EUR at zero USD.`;
+            return review(scope, "usd_pool_opening_day",
+              `The earlier USD valuation journal is missing or changed. ${comparison} Restore the journal or pass the reconciled amount as carrying_eur (0 if none).`, carrying);
+          }
+        }
         const warnings = [...residualNotes(start), ...outdatedNotes(known.outdated), ...unsafeSweep ? [sweepNote] : []];
         if ("carrying_value_difference" in carrying && carrying.carrying_value_difference === 0) start.balanced = true;
         const shown: Shown = {
@@ -498,7 +515,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           group.keys.some(key => { const row = run.coverage.movements.get(key); return row?.usd !== undefined && row.date <= as_of; }));
         if (future) return stop("usd_pool_prerequisite_unbooked", `Journal(s) ${future.ids.join(", ")} take effect after ${as_of}. Value the USD at the end of the month instead.`);
         if (!valued?.ok && valued?.first && at.open) return stop(at.open.reason, valued.reason.message);
-        const outcome = replayFrozenFx(run.rates, "USD", as_of);
+        const outcome = replayApplicableFx(run.rates, "USD", as_of);
         if (!valued?.ok) return stop(!outcome.ok && valued?.first === undefined ? outcome.code : valued?.reason ?? "usd_pool_validation_unavailable");
         const { before, eur: fx } = valued;
         if (before.usd_cents !== expected) return stop("usd_pool_quantity_mismatch", `replayed ${usd(before.usd_cents)} USD`);

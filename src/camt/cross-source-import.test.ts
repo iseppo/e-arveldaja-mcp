@@ -2084,6 +2084,34 @@ describe("MCP-sourced rows", () => {
         if (lhv) expect(result.skipped.find(row => row.date === "2026-03-03")).toMatchObject({ duplicate_transaction_ids: [payment.id] });
       });
 
+    it.each([150, 200])("a distant LHV row cannot free a transfer acknowledgement claimed by a supplier payment of %s", async amount => {
+      const env = await crossSourceSetup();
+      const payment = bookedSupplierPayment(env, "2026-03-03", amount);
+      env.api.journals.listAllWithPostings.mockResolvedValue([otherSideJournal(801, "2026-03-03"), payment.journal]);
+      const movement = movementAsCamtEntry(transfer(503, "2026-03-01"));
+      const preview = await env.importOnce(env.camtFor([movement], "2026-03-01", "2026-03-01"));
+      const ack = preview.skipped[0]!.transfer_leg_acknowledgement!;
+      expect(ack.refused).toBeUndefined();
+      const file = env.camtFor([movement, payment.entry], OLDER.from, OLDER.to);
+      const result = await env.call({ mode: "dry_run", file_path: file, accounts_dimensions_id: DIMENSION, detail: "full", acknowledged_transfer_legs: [ack] });
+      expect(result.payload.result.execution.skipped[0]).toMatchObject(amount === 150
+        ? { review_code: "camt_journal_transfer_leg_review", transfer_leg_acknowledgement: { refused: "transfer_leg_ack_journal_already_claimed" } }
+        : { skip_code: "camt_transfer_leg_acknowledged" });
+    });
+
+    it.each(["label", "no label"] as const)("a far payment keeps the CAMT review when an exact supplier match takes a journal out of the scan: %s", async kind => {
+      const env = await crossSourceSetup();
+      const payment = bookedSupplierPayment(env, "2026-03-03", 150);
+      const entry = movementAsCamtEntry({ id: 506, dtime: "2026-03-02T09:00:00Z", amount: -150, text: "Synthetic purchase 8", counterparty: SUPPLIER });
+      const labelled = { ...payment.journal, id: 801, effective_date: "2026-03-02", document_number: `BANK:${entry.ref}`, operation_type: "ENTRY", operations_id: null };
+      env.api.journals.listAllWithPostings.mockResolvedValue(kind === "label" ? [labelled, payment.journal] : [payment.journal]);
+      const result = await env.importOnce(env.camtFor([entry, payment.entry], OLDER.from, OLDER.to));
+      expect(result.created).toBe(0);
+      expect(result.skipped[0]).toMatchObject(kind === "label"
+        ? { review_code: "camt_journal_conflict", journal_ids: [801, 802] }
+        : { review_code: "camt_journal_posting_review", journal_ids: [802], acknowledgement: { refused: "camt_ack_journal_already_claimed" } });
+    });
+
     it("silent skip guard: a native-import row far from the LHV row is not proven when a CAMT-only import would name two journals (astra 1)", async () => {
       const env = await crossSourceSetup();
       const payment = bookedSupplierPayment(env, "2026-03-03", 40);
@@ -2100,6 +2128,32 @@ describe("MCP-sourced rows", () => {
     describe("a stored acknowledgement of a journal another held row names (astra verify)", () => {
       beforeEach(() => { process.env.EARVELDAJA_RULES_DIR = folder; camtReviewAcknowledgementStore.reset(); resetRetainedCamtStatements(); });
       afterEach(() => { delete process.env.EARVELDAJA_RULES_DIR; camtReviewAcknowledgementStore.reset(); resetRetainedCamtStatements(); });
+
+      it.each(["clean", "different payee", "rival"] as const)("an exact unmarked match eight days from LHV respects the CAMT review: %s", async kind => {
+        const env = await crossSourceSetup();
+        const payment = bookedSupplierPayment(env, "2026-03-02", 150);
+        if (kind === "different payee") env.ledger.at(-1)!.bank_account_name = "Synthetic Other OÜ";
+        const journals = kind === "rival" ? [payment.journal, otherSideJournal(801, "2026-03-01")] : [payment.journal];
+        env.api.journals.listAllWithPostings.mockResolvedValue(journals);
+        const statement = env.camtFor([payment.entry], OLDER.from, OLDER.to);
+        const result = await env.importOnce(statement);
+        expect(result.created).toBe(0);
+        const [row] = result.skipped;
+        if (kind === "clean") {
+          expect(isBookedAs(row!, payment.id)).toBe(true);
+          return;
+        }
+        expect(row).toMatchObject({ review_code: "camt_journal_posting_review", journal_ids: kind === "rival" ? [801, 802] : [802] });
+        const ack = row!.acknowledgement!;
+        recordRetainedCamtStatements([ack.statement_digest!], new Map([[ack.statement_digest!, [ack.movement_identity]]]));
+        if (kind === "rival") {
+          expect(ack.refused).toBe("camt_ack_multiple_candidates");
+          return;
+        }
+        expect((await env.importOnce(statement)).skipped[0]!.acknowledgement!.refused).toBeUndefined();
+        camtReviewAcknowledgementStore.upsert([{ accounts_dimensions_id: DIMENSION, movement_identity: ack.movement_identity, review_code: ack.review_code, journal_ids: [802], acknowledged_at: "2026-03-04T00:00:00.000Z" }]);
+        expect((await env.importOnce(statement)).skipped[0]).toMatchObject({ skip_code: "camt_review_acknowledged", journal_ids: [802] });
+      });
 
       it.each([["native import", 803], ["own transfer", 801]] as const)("does not hide the missing payment of 03-01: %s", async (route, journalId) => {
         const env = await crossSourceSetup();
@@ -2130,6 +2184,52 @@ describe("MCP-sourced rows", () => {
         expect(after.created).toBe(0);
         expect(rowOf(after, "2026-03-01")).toMatchObject({ review_code: "camt_journal_posting_review", acknowledgement: { refused: "camt_ack_journal_already_claimed" } });
         expect(rowOf(after, "2026-03-02")).toMatchObject({ skip_code: "cross_source_ambiguous", journal_ids: [journalId] });
+
+        const filtered = await env.call({ mode: "dry_run", file_path: statement, accounts_dimensions_id: DIMENSION, detail: "full", date_to: "2026-03-01" });
+        expect(filtered.payload.result.execution.skipped).toMatchObject([
+          { date: "2026-03-01", review_code: "camt_journal_posting_review", acknowledgement: { refused: "camt_ack_journal_already_claimed" } },
+        ]);
+      });
+
+      it("an unproved key match still claims its registration journal when another journal prevents a native match", async () => {
+        const env = await crossSourceSetup();
+        const payment = bookedSupplierPayment(env, "2026-03-02", 150);
+        const reference = "RF18539007547034";
+        env.ledger.at(-1)!.ref_number = reference;
+        const missing = movementAsCamtEntry({ id: 506, dtime: "2026-03-01T09:00:00Z", amount: -150, text: "Synthetic purchase 8", counterparty: SUPPLIER });
+        const statement = env.camtFor([missing, { ...payment.entry, reference }], OLDER.from, OLDER.to);
+        env.api.journals.listAllWithPostings.mockResolvedValue([payment.journal, otherSideJournal(801, "2026-03-03")]);
+        const before = (await env.importOnce(statement)).skipped[0]!.acknowledgement!;
+        camtReviewAcknowledgementStore.upsert([{ accounts_dimensions_id: DIMENSION, movement_identity: before.movement_identity, review_code: before.review_code, journal_ids: [802], acknowledged_at: "2026-03-04T00:00:00.000Z" }]);
+        recordRetainedCamtStatements([before.statement_digest!], new Map([[before.statement_digest!, [before.movement_identity]]]));
+        const result = await env.importOnce(statement);
+        expect(result.skipped[1]).toMatchObject({ skip_code: "cross_source_ambiguous", duplicate_transaction_ids: [payment.id] });
+        expect(result.skipped[0]).toMatchObject({ review_code: "camt_journal_posting_review", acknowledgement: { refused: "camt_ack_journal_already_claimed" } });
+      });
+
+      it.each([
+        ["two candidates", "2026-03-02", "2026-03-01", 150, "camt_ack_multiple_candidates"],
+        ["a competing claimant", "2026-03-01", "2026-03-02", 150, "camt_ack_journal_already_claimed"],
+        ["a claimant within posting tolerance", "2026-03-01", "2026-03-02", 150.01, "camt_ack_journal_already_claimed"],
+        ["a payment outside posting tolerance", "2026-03-01", "2026-03-02", 150.02, undefined],
+        ["an unrelated payment", "2026-03-01", "2026-03-02", 200, undefined],
+      ] as const)("an exact supplier match leaves the CAMT-only acknowledgement decision unchanged with %s", async (_label, day, journalDay, amount, refusal) => {
+        const env = await crossSourceSetup();
+        const payment = bookedSupplierPayment(env, "2026-03-03", amount);
+        const missing = movementAsCamtEntry({ id: 506, dtime: `${day}T09:00:00Z`, amount: -150, text: "Synthetic purchase 8", counterparty: SUPPLIER });
+        const earlier = otherSideJournal(801, journalDay);
+        env.api.journals.listAllWithPostings.mockResolvedValue([earlier]);
+        const before = (await env.importOnce(env.camtFor([missing], day, day))).skipped[0]!.acknowledgement!;
+        camtReviewAcknowledgementStore.upsert([{ accounts_dimensions_id: DIMENSION, movement_identity: before.movement_identity, review_code: before.review_code, journal_ids: [801], acknowledged_at: "2026-03-04T00:00:00.000Z" }]);
+        env.api.journals.listAllWithPostings.mockResolvedValue([earlier, payment.journal]);
+        const statement = env.camtFor([missing, payment.entry], OLDER.from, OLDER.to);
+        const digest = (await env.importOnce(statement)).skipped[0]!.acknowledgement!.statement_digest!;
+        recordRetainedCamtStatements([digest], new Map([[digest, [before.movement_identity]]]));
+        const result = await env.importOnce(statement);
+        expect(result.skipped[1]).toMatchObject({ duplicate_transaction_ids: [payment.id] });
+        expect(result.skipped[0]).toMatchObject(refusal === undefined
+          ? { skip_code: "camt_review_acknowledged", journal_ids: [801] }
+          : { review_code: "camt_journal_posting_review", journal_ids: refusal === "camt_ack_multiple_candidates" ? [801, 802] : [801], acknowledgement: { refused: refusal } });
       });
     });
 

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
+import * as targetDays from "../fx/target-days.js";
 import { earlierTradeStore, type EarlierTrade } from "../lightyear/earlier-records.js";
 import type { Journal } from "../types/api.js";
 import { files, forgetBooks, input, start, TODAY, tool, type Books, type Source } from "../__fixtures__/lightyear-books.js";
@@ -148,7 +149,7 @@ it("H: a trade waits when the ECB answer lacks the rate of its working day, and 
   const { dry, env } = await bookUsd(day, without(day));
   expect(env.created).toHaveLength(0);
   expect(JSON.stringify(dry.payload)).toContain("no rate for this working day");
-  // Other entries of the same day save the rates they used. A saved rate of an earlier day must not keep the trade waiting.
+  // The incomplete answer must not keep the trade waiting after publication.
   const later = await bookUsd(day, without(), env);
   expect(later.env.created.map(j => j.postings!.find(p => p.accounts_id === 1550)?.amount)).toEqual([88]);
 });
@@ -156,8 +157,16 @@ it("H: an earlier day's rate that income saved does not value or hold the trade 
   const rows = [twinIncome(when(0), "Dividend", "USD", 30), ...usdBuy(day)], books: Books = { ...start("fifo", 50_000), fetch: without(day) };
   const args = input({ source: "mcp", from: "2026-03-01", readFrom: begin, through: "2026-04-30" }, [], rows);
   const income = tool("distributions", books);
-  await income.book(args);
+  // The earlier version actually posted this income at Tuesday's rate and saved it for Wednesday.
+  const previous = vi.spyOn(targetDays, "isRateDayFor").mockReturnValue(true);
+  try { await income.book(args); } finally { previous.mockRestore(); }
   expect(income.created).toHaveLength(1);
+  expect(income.store.read()).toContainEqual(expect.objectContaining({ kind: "rate", day, rate_date: "2026-03-10" }));
+  const replay = tool("distributions", { ...books, env: income });
+  const { dry } = await replay.book(args);
+  expect(dry.payload).toMatchObject({ duplicates_skipped: 1, review_required: 0 });
+  expect(JSON.stringify(dry.payload)).not.toContain("ecb_rate_day_missing");
+  expect(replay.created).toHaveLength(0);
   const held = await bookUsd(day, without(day), income, rows);
   expect(held.env.created).toHaveLength(0);
   const later = await bookUsd(day, without(), held.env, rows);

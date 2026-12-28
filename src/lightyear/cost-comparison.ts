@@ -117,7 +117,7 @@ async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[
   // Rate days: every movement booking values at the ECB rate.
   const rates = await resolveFrozenFxRange("USD", events.filter(event => ["distribution_in", "sell_in", "buy_relief"].includes(event.role)).map(day), ecb);
   Object.assign(rates, await incomeRates(rows, undefined, ecb));
-  // Like a trade, the comparison never takes an earlier rate when the ECB data lacks a publication day. Income may.
+  // Like the booking tools, the comparison waits when a scheduled ECB publication is missing.
   const missing = Object.entries(rates).find(([key, outcome]) => !outcome.ok || !isRateDayFor(outcome.rate.rate_date, key.slice(4)));
   if (missing) {
     const [key, outcome] = missing;

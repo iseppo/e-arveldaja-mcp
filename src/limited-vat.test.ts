@@ -37,10 +37,10 @@ function invoice(id: number, clientsId: number, date: string, items: PurchaseInv
   };
 }
 
-const usdRate = (date: string, rate: string): FrozenFxOutcomes => ({
+const usdRate = (date: string, rate: string, rateDate = date): FrozenFxOutcomes => ({
   [`USD:${date}`]: {
     ok: true,
-    rate: { source: "ecb", series: "EXR.D.USD.EUR.SP00.A", currency: "USD", rate, orientation: "foreign_per_eur", rate_date: date, requested_date: date, fetched_at: "2026-04-01T00:00:00.000Z", url: "https://data-api.ecb.europa.eu/x" },
+    rate: { source: "ecb", series: "EXR.D.USD.EUR.SP00.A", currency: "USD", rate, orientation: "foreign_per_eur", rate_date: rateDate, requested_date: date, fetched_at: "2026-04-01T00:00:00.000Z", url: "https://data-api.ecb.europa.eu/x" },
   },
 });
 
@@ -322,6 +322,21 @@ describe("limited VAT month computation", () => {
       expect(linkedPaymentAmount(tx({ items: [] }), inv)).toBeNull();
       expect(linkedPaymentAmount(tx({ cl_currencies_id: "USD", items: [{ accounts_id: 2310, relation_table: "purchase_invoices", relation_id: 30, amount: 40 }] }), inv)).toBeNull();
     });
+  });
+
+  it.each(["2026-03-13", "2026-03-15"])("waits for Friday's missing rate for a full prepayment on %s", date => {
+    const prepaid = input(invoice(9, openai.id!, "2026-03-18", [item(110)], { cl_currencies_id: "USD" }), openai, [{ date, amount: 110 }]);
+    const other = input(invoice(10, aws.id!, date, [item(50)]), aws);
+    const run = (fx: FrozenFxOutcomes) => computeLimitedVatMonth("2026-03", [prepaid, other], counts(openai.id!, aws.id!), fx);
+    const missing = run(usdRate(date, "1.10", "2026-03-12"));
+    expect(missing.included.map(row => row.invoice_id)).toEqual([10]);
+    expect(missing.reviews).toMatchObject([{ invoice_id: 9, service_date: date, code: "limited_vat_fx_unavailable", message: expect.stringContaining("ecb_rate_day_missing") }]);
+    const retry = run(usdRate(date, "1.25", "2026-03-13"));
+    expect(retry.reviews).toEqual([]);
+    expect(retry.included).toMatchObject([
+      { invoice_id: 9, service_date: date, ecb: { rate_date: "2026-03-13" }, base_eur: 88, vat: 21.12 },
+      { invoice_id: 10, vat: 12 },
+    ]);
   });
 
   it("makes an ECB failure a review item, never a guessed rate", () => {

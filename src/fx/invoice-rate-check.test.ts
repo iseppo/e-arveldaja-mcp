@@ -49,6 +49,20 @@ describe("ECB rate check of a foreign-currency purchase invoice", () => {
     if (check?.status === "deviates") expect(check.finding.message).toContain("2026-11-06, the last rate published on or before 2026-11-07");
   });
 
+  it.each(["2026-03-13", "2026-03-15"])("skips both a false match and a false correction when Friday's rate is missing for %s", async date => {
+    const deps = wiseEcbDeps(async () => ({
+      ok: true, status: 200, headers: { get: () => null },
+      text: async () => "KEY,TIME_PERIOD,OBS_VALUE\nEXR.D.USD.EUR.SP00.A,2026-03-12,1.10\n",
+    }));
+    for (const rate of [1.10, 1.25]) {
+      const check = await checkInvoiceEcbRate(usdInvoice(rate, date), deps);
+      expect(check).toMatchObject({ status: "unavailable", note: expect.stringContaining(date) });
+      expect(ecbRateCheckFields(check)).toEqual({ ecb_rate_note: expect.stringContaining("ECB rate check skipped") });
+    }
+    const retry = await checkInvoiceEcbRate(usdInvoice(1.25, date), wiseEcbDeps(wiseEcbFetch({ USD: "1.25" }, "1.25", { skipWeekends: true })));
+    expect(retry).toEqual({ status: "matches", ecb_rate: 1.25, ecb_rate_date: "2026-03-13" });
+  });
+
   it("skips with a note (no finding) when the ECB is unavailable", async () => {
     const check = await checkInvoiceEcbRate(usdInvoice(1), wiseEcbDeps(wiseEcbFetch({ USD: null })));
     expect(check?.status).toBe("unavailable");

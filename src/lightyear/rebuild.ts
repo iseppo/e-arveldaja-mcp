@@ -8,7 +8,7 @@ import type { Config } from "../config.js";
 import type { Account, AccountDimension, Journal, Posting } from "../types/api.js";
 import { validatePostingDimensions } from "../account-validation.js";
 import { addUtcDays } from "../date-utils.js";
-import { fxOutcomeKey, replayFrozenFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { fxOutcomeKey, replayApplicableFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import type { StartFact } from "./account-facts.js";
 import type { ReportingMethod } from "./cost-basis.js";
 import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
@@ -249,7 +249,7 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
   }
   const monthEnds = !coversReplay ? [] : monthEndDays.map((day): RebuildMonthEnd => {
     const state = replay.at(day);
-    const outcome = replayFrozenFx(rates, "USD", day);
+    const outcome = replayApplicableFx(rates, "USD", day);
     const value = outcome.ok ? usdCentsToEurCents(state.usd_cents, outcome.rate.rate) : null;
     return {
       month: day.slice(0, 7), as_of: day, usd_cents: state.usd_cents, eur_cents: state.eur_cents,
