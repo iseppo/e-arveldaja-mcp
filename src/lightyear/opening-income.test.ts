@@ -1,9 +1,11 @@
 import { expect, it } from "vitest";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
+import { twinIncome, twinPages } from "../__fixtures__/lightyear-twin.js";
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import type { Journal } from "../types/api.js";
 import { parseAccountStatement } from "./csv.js";
+import { parseActivity } from "./mcp-activity.js";
 import { openingIncomeDetails, openingIncomeReview } from "./opening-income.js";
 import { rowName } from "./start.js";
 
@@ -100,9 +102,53 @@ it("bounds duplicate journal hints without selecting one as a match", () => {
   });
 });
 
+it("keeps USD amount uncertainty separate from EUR net-only and linked deduction counts", () => {
+  const usd = { ...payment(), ccy: "USD", gross_amount: 10, net_amount: 8 };
+  const debit = { ...hand(1, date, posting(1120, 7.2, 71), posting(8320, -7.2)), document_number: ref };
+  const tax = { ...hand(2, date, posting(1510, 1.8), posting(8320, -1.8)), document_number: ref };
+  const review = (journals: Journal[]) => openingIncomeReview([usd], [usd], { scope, journals, journalStates: new Map() },
+    { journals, incomeAccounts: new Set([8320]), tax_account: 1510 }, new Set([usd])).income_deduction_summary;
+  expect(review([debit])).toMatchObject({ review: 1, fx_amount_unverified: 1, net_only: 0 });
+  expect(review([debit, tax])).toMatchObject({ review: 0, consistent_usd: 1, linked_separate: 1 });
+});
+
 it("keeps journal hints separate for two payments with one movement key", () => {
   const first = payment(), other = { ...first, broker_reference: "DD-9SLK3PQ7RT" };
   const journals = [journal(91), journal(81, other.broker_reference)];
   const details = openingIncomeDetails([first, other], { scope, journals, journalStates: new Map() });
   expect(details).toMatchObject([{ same_reference_journal_ids: [91] }, { same_reference_journal_ids: [81] }]);
+});
+
+it.each(["Dividend", "Distribution"] as const)("distinguishes local %s activity IDs from CSV references", kind => {
+  const twin = twinIncome("2026-02-01T08:15:00Z", kind, "EUR", 12, 2);
+  const document = kind === "Dividend" ? ref : "IN-0KZJLK1WM4";
+  twin.rows[0]![1] = document;
+  const csv = parseAccountStatement(lightyearStatementCsv(twin.rows));
+  const activity = parseActivity({ account_id: "example", month: "2026-02", read_from: date, booked_through: "2026-02-28", pages: twinPages([twin]) })!.rows;
+  expect(activity[0]!.reference).toBe(csv[0]!.reference);
+  const review = (rows: typeof activity, journals: Journal[], covered = false) => openingIncomeReview(rows, covered ? [] : rows,
+    { scope, journals, journalStates: new Map() }, {
+      journals, incomeAccounts: new Set([8320]), tax_account: 1510,
+      statementState: () => covered ? { state: "booked", by: "tool", ids: [3] } : { state: "open" },
+    }, new Set(covered ? [] : rows));
+  const same = journal(1, document), off = { ...same, effective_date: "2026-01-31" };
+  const other = { ...hand(2, date, posting(1120, 10, 72), posting(8320, -10)), document_number: document };
+  expect(review(csv, []).income_deduction_summary).toMatchObject({ no_linked_entry: 1, original_reference_unavailable: 0 });
+  for (const candidate of [same, off]) {
+    const result = review(activity, [candidate, other]);
+    expect(result.income_deduction_summary).toMatchObject({ review: 1, no_linked_entry: 0, original_reference_unavailable: 1 });
+    expect(result.not_booked_income[0]).not.toHaveProperty("broker_reference");
+    expect(result.not_booked_income[0]!.deduction_check).toMatchObject({
+      status: "review", reason: "original_reference_unavailable",
+      receipt_hint: { journal_id: 1, date: candidate.effective_date, basis: "nearby_eur_net" },
+    });
+  }
+  for (const candidates of [[], [same, journal(2, document)], [{ ...same, registered: false }], [{ ...same, effective_date: "2026-01-30" }]]) {
+    expect(review(activity, candidates).not_booked_income[0]!.deduction_check).not.toHaveProperty("receipt_hint");
+  }
+  const gross = { ...hand(3, date, posting(1120, 10, 71), posting(1510, 2), posting(8320, -12)), document_number: document };
+  expect(review(csv, [gross]).income_deduction_summary).toMatchObject({ matched_eur: 1 });
+  expect(review(activity, [gross], true).income_deduction_summary).toMatchObject({
+    matched_eur: 0, covered_review_sample: [{ reason: "original_reference_unavailable", receipt_hint: { journal_id: 3, date, basis: "coverage" } }],
+  });
 });

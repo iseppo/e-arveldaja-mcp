@@ -40,6 +40,13 @@ export type { LightyearToolDeps } from "./lightyear-support.js";
 export type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-payloads.js";
 export type { LightyearFxRevaluationPayload } from "./lightyear-fx-revaluation.js";
 
+const statementScope = {
+  summary_scope: "statement_only",
+  ledger_eligibility: "requires_booking_preview",
+  scope_note: "bookable_count counts rows with complete source amounts and EUR values. Cash reconciliation checks statement arithmetic. Run a booking preview to check the opening, existing entries and other holds.",
+} as const;
+export type LightyearStatementScope = typeof statementScope;
+
 type PortfolioTradeBaseDto = {
   reference: string;
   ticker: string;
@@ -187,7 +194,7 @@ export function registerLightyearTools(
       date_from: z.string().optional().describe("Only include entries from this date (YYYY-MM-DD)"),
       date_to: z.string().optional().describe("Only include entries up to this date (YYYY-MM-DD)"),
       include_rows: z.boolean().optional().describe("Include individual trade/distribution rows (default false — summary only)"),
-      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Short Lightyear account code (e.g. EXAMPLE). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it."),
+      lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Short Lightyear account code (e.g. EXAMPLE). Shows the company's booking frequency (bookable) and, with mcp_activity, period coverage. A CSV with its original file name carries it."),
     },
     { ...readOnly, openWorldHint: true, title: "Parse Lightyear Account Statement" },
     async ({ file_path, file_ref, mcp_activity, date_from, date_to, include_rows, lightyear_account }) => {
@@ -421,6 +428,7 @@ export function registerLightyearTools(
         }
       }
       const summaryJson = {
+        ...statementScope,
         ...(activity ? { mcp_activity: activity.evidence, activity_ref } : {}),
         ...(bookable ? { bookable } : {}),
         total_rows: rows.length,
@@ -486,7 +494,7 @@ export function registerLightyearTools(
 
       const eurCell = (value: number | null): string => value === null ? "—" : value.toFixed(2);
       const distRows = distributions.map(d => {
-        const status = isBookableDistribution(d) ? "bookable" : `manual_review:${d.fx_review_reason!.code}`;
+        const status = isBookableDistribution(d) ? "statement_ready" : `manual_review:${d.fx_review_reason!.code}`;
         const fx = d.currency === "EUR"
           ? "source_eur"
           : d.fx_provenance?.source === "statement_conversion"

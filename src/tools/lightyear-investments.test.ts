@@ -1480,7 +1480,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(payload.unhandled).toBeUndefined();
     expect(payload.needs_review).toBeUndefined();
     expect(result.content[0]!.text).toContain("| 2026-03-01 |");
-    expect(result.content[0]!.text).toContain("| GBP | 100.00 | 15.00 | 0.00 | 85.00 | 90.00 | 13.50 | 0.00 | 76.50 | bookable |");
+    expect(result.content[0]!.text).toContain("| GBP | 100.00 | 15.00 | 0.00 | 85.00 | 90.00 | 13.50 | 0.00 | 76.50 | statement_ready |");
     expect(result.content[0]!.text).toContain("0.9 eur_per_foreign via");
   });
 
@@ -2963,7 +2963,7 @@ describe("H17 distribution currency and EUR provenance", () => {
     expect(summary.warnings).toBeUndefined();
 
     const text = (await setupLightyearTool("parse_lightyear_statement").handler({ file_path: "/tmp/lightyear.csv", include_rows: true })).content[0]!.text;
-    expect(text).toContain("| EUR | 0.29 | 0.00 | 0.00 | 0.29 | 0.29 | 0.00 | 0.00 | 0.29 | bookable | source_eur |");
+    expect(text).toContain("| EUR | 0.29 | 0.00 | 0.00 | 0.29 | 0.29 | 0.00 | 0.00 | 0.29 | statement_ready | source_eur |");
 
     const run = setupLightyearTool("book_lightyear_distributions");
     const payload = parseMcpResponse((await run.handler({ file_path: "/tmp/lightyear.csv", broker_account: 1120, income_account: 8320, dry_run: false })).content[0]!.text) as any;
@@ -3173,9 +3173,9 @@ describe("H17 distribution currency and EUR provenance", () => {
     const lines = text.split("\n");
     expect(lines.find(line => line.startsWith("| Date | Ref | Ticker | CCY"))).toBe("| Date | Ref | Ticker | CCY | Gross CCY | Tax CCY | Fee CCY | Net CCY | Gross EUR | Tax EUR | Fee EUR | Net EUR | Status | FX |");
     const distributionSection = text.split("## Distributions")[1]!;
-    const row = distributionSection.match(/\| 2026-03-01 \|[\s\S]*?\| bookable \| 0\.9 eur_per_foreign via[\s\S]*?\|/)![0];
+    const row = distributionSection.match(/\| 2026-03-01 \|[\s\S]*?\| statement_ready \| 0\.9 eur_per_foreign via[\s\S]*?\|/)![0];
     expect(row.match(/\|/g)).toHaveLength(15);
-    expect(row).toContain("| USCO | GBP | 100.00 | 15.00 | 0.00 | 85.00 | 90.00 | 13.50 | 0.00 | 76.50 | bookable | 0.9 eur_per_foreign via");
+    expect(row).toContain("| USCO | GBP | 100.00 | 15.00 | 0.00 | 85.00 | 90.00 | 13.50 | 0.00 | 76.50 | statement_ready | 0.9 eur_per_foreign via");
   });
 
 });

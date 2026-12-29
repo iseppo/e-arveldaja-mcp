@@ -66,16 +66,18 @@ it.each([[81, "fifo"], [90, "fifo"], [90, "weighted_average"]] as const)("a1 b1 
 });
 
 it("c2 earlier EUR fee correction and a second purchase leave exactly €100 in investments", async () => {
+  const deposit = hand("2026-02-28", { 1120: 200, 1020: -200 }, 8902);
   const prior = hand("2026-03-01", { 1550: 90, 8335: 1, 1120: -91 });
-  const rows = [twinOrder(at("03-01"), "Buy", "SAP", 1, 90, 1)];
-  const opened = await call(start("fifo", null, [prior]), rows, csv, open, "revaluation");
+  const rows = [twinDeposit(at("02-28"), 200), twinOrder(at("03-01"), "Buy", "SAP", 1, 90, 1)];
+  const opened = await call(start("fifo", null, [deposit, prior]), rows, csv, open, "revaluation");
+  expect(opened.dry.carrying_value_difference).toBe(0);
   expect(opened.exec.status).toBe("opening_stored");
   const lots = (n: number) => cost(n, "fifo", "DE0007164600", "2026-03-01");
   rows.push(twinOrder(at("04-08"), "Buy", "SAP", 1, 100));
   const saved = await call(opened, rows, { ...csv, through: april }, lots(90));
   created(saved, posting(1550, 100), posting(1120, -100));
   saved.env.ledger.get(8901)!.postings = [posting(1550, 89), posting(8335, 2), posting(1120, -91)];
-  rows[0] = twinOrder(at("03-01"), "Buy", "SAP", 1, 89, 2);
+  rows[1] = twinOrder(at("03-01"), "Buy", "SAP", 1, 89, 2);
   rows.push(twinOrder(at("05-05"), "Sell", "SAP", 1, 120));
   const period = { ...mcp, through: "2026-05-31" }, held = await call(saved, rows, period);
   expect(held.env.created).toEqual([]);

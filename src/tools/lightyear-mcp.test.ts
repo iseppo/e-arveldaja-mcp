@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { poolOpening, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { poolJournal, poolOpening, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { activityFailure, parseActivity } from "../lightyear/mcp-activity.js";
-import type { LightyearTradesPayload } from "./lightyear-investments.js";
+import type { LightyearDistributionsPayload, LightyearStatementScope, LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 
@@ -30,6 +30,27 @@ const args = {
 };
 const trades = (pool = [poolOpening(0, 0, "1.25", "2026-01-31")]) => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", args, { pool });
 describe("host supplied Lightyear activity", () => {
+  it("keeps a balanced, already posted receipt separate from ledger eligibility without a start", async () => {
+    const mcp_activity = activity([{
+      type: "DIVIDEND", state: "COMPLETE", time, bookedTime: time, instrumentId: "asset", amount: amount(10),
+      details: { grossAmount: amount(10), netAmount: amount(10), originalCurrency: "EUR", payoutCurrency: "EUR" },
+    }]);
+    const source = { file_path: undefined, lightyear_account: args.lightyear_account, mcp_activity };
+    const books = { journals: [{ ...poolJournal(301, "DD-TEST001", 1000, 8330), effective_date: "2026-02-28" }] };
+    const parser = setupPoolTool<LightyearStatementScope>("parse_lightyear_statement", source, books);
+    expect((await parser.run()).payload).toMatchObject({
+      summary_scope: "statement_only", ledger_eligibility: "requires_booking_preview",
+      distributions: { bookable_count: 1, review_count: 0 }, cash_reconciliation: { is_balanced: true },
+    });
+    const booking = setupPoolTool<LightyearDistributionsPayload>("book_lightyear_distributions", {
+      ...source, broker_account: 1120, income_account: 8330,
+    }, books);
+    const { payload } = await booking.run({ dry_run: true });
+    expect(payload).toMatchObject({ category: "lightyear_start_missing" });
+    expect(payload.plan_handle).toBeUndefined();
+    expect(booking.create).not.toHaveBeenCalled();
+  });
+
   it("holds unexplained order or conversion tax and pending prior orders", () => {
     const taxed = { ...conversion, details: { ...conversion.details, taxAmount: amount(1) } };
     expect(parseActivity(activity([fill("USD"), taxed], "USD"))).toBeUndefined();

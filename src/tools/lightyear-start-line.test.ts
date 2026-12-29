@@ -51,7 +51,7 @@ describe("the start line of a Lightyear account", () => {
     expect(payload).toMatchObject({ category: "lightyear_start_missing" });
   });
   it("lists what no entry known to the tools books, and saves nothing before the owner approves", async () => {
-    const books = start("fifo", null), env = tool("revaluation", books), args = { ...input(MARCH, USD), mode: "opening", as_of: "2026-03-31", expected_usd_holding: 60 };
+    const books = reconciled(null), env = tool("revaluation", books), args = { ...input(MARCH, USD, whole()), mode: "opening", as_of: "2026-03-31", expected_usd_holding: 60 };
     const { payload } = await env.run({ ...args, dry_run: true });
     expect(payload).toMatchObject({ status: "would_store_opening", usd_amount: 60, not_booked_count: 2, not_booked: [expect.stringContaining("Buy"), expect.stringContaining("Conversion")] });
     expect(env.store.read()).toEqual([]);
@@ -82,7 +82,10 @@ describe("the start line of a Lightyear account", () => {
     expect(exec.payload).toMatchObject({ status: "opening_stored" });
   });
   it.each([["the owner's own value", { carrying_eur: 50.5 }, 5050, "owner"], ["the ECB value when nothing is recorded", {}, 4800, "ecb"]] as const)("starts from %s", async (_name, more, eur_cents, basis) => {
-    const { exec, dry, env } = await confirm(start("fifo", null), USD, MARCH, "2026-03-31", { expected_usd_holding: 60, ...more });
+    const day = "2026-03-02", amount = eur_cents / 100;
+    const books = start("fifo", null, [hand(8901, day, posting(1120, amount), posting(1020, -amount, 71))]);
+    const { exec, dry, env } = await confirm(books, [], MARCH, "2026-03-31", { expected_usd_holding: 60, ...more }, [twinDeposit(day + "T08:00:00Z", 60, "USD")]);
+    expect(dry.payload.carrying_value_difference).toBe(0);
     expect(exec.payload, JSON.stringify(dry.payload)).toMatchObject({ status: "opening_stored" });
     const [stored] = env.store.read()!;
     expect(stored).toMatchObject({ usd_cents: 6000, eur_cents });

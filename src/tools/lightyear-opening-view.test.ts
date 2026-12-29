@@ -125,16 +125,60 @@ it("supports either filter on its own and distinguishes empty results from a pag
   }
 });
 
-it("counts a conversion once while retaining both currencies in the overall summary", async () => {
+it.each([false, true])("shows a conversion once with both cash legs and the included fee (reversed %s)", async reversed => {
   const env = tool("revaluation", start("fifo", null));
-  const rows = [twinDeposit("2026-03-01T10:00:00Z", 100), twinConversion("2026-03-02T10:00:00Z", "EUR", 81, 100, 1)];
-  const { payload } = await env.run({ ...input({ source: "csv", from: "2026-03-01", through: "2026-03-31" }, [], rows),
-    mode: "opening", as_of: "2026-03-31", expected_usd_holding: 100, not_booked_kind: "conversions" });
+  const conversion = twinConversion("2026-03-02T10:00:00Z", "EUR", 100, 108, 0.35);
+  if (reversed) conversion.rows.reverse();
+  const rows = [twinDeposit("2026-03-01T10:00:00Z", 100), conversion];
+  const { payload } = await env.run({ ...input(march, [], rows),
+    mode: "opening", as_of: march.through, expected_usd_holding: 108, not_booked_kind: "conversions" });
+  const label = expect.stringMatching(/Conversion -100\.00 EUR \/ \+108\.00 USD.*fee 0\.35 EUR included/);
   expect(payload).toMatchObject({
-    not_booked_view: { count: 1, pages: 1 }, not_booked: [expect.stringContaining("Conversion")],
-    latest_not_booked: [expect.stringMatching(/-81\.00 EUR.*100\.00 USD/s)],
-    not_booked_by_year: [{ year: "2026", kind: "conversions", count: 1, total: { EUR: 80, USD: 100 } }],
+    not_booked_view: { count: 1, pages: 1 }, not_booked: [label], latest_not_booked: [label],
+    not_booked_by_year: [{ year: "2026", kind: "conversions", count: 1, total: { EUR: 99.65, USD: 108 } }],
   });
+});
+
+it("orders keys newest first before paging without splitting a conversion at the boundary", async () => {
+  const env = tool("revaluation", start("fifo", null));
+  const trade = (minute: number) => twinOrder(new Date(Date.UTC(2026, 2, 2, 10, minute)).toISOString(), "Buy", "SAP", 1, 1);
+  const rows = [twinDeposit("2026-03-01T10:00:00Z", 500),
+    ...Array.from({ length: 105 }, (_, i) => trade(i)),
+    twinConversion("2026-03-02T10:10:30Z", "EUR", 100, 108, 0.35),
+    ...[109, 105, 108, 106, 107].map(trade)];
+  const args = { ...input(march, [], rows), mode: "opening", as_of: march.through, expected_usd_holding: 108 };
+  const first = await env.run({ ...args, not_booked_page: 1 });
+  const second = await env.run({ ...args, not_booked_page: 2 });
+  expect(first.payload.not_booked).toHaveLength(100);
+  expect(second.payload.not_booked).toHaveLength(11);
+  const keys = JSON.stringify([first.payload.not_booked, second.payload.not_booked]).match(/(?:OR|CN)-20260302T\d{6}/g);
+  expect(keys?.[99]).toBe("CN-20260302T101030");
+  expect(new Set(keys).size).toBe(111);
+  expect(keys).toEqual([...keys!].sort((a, b) => b.slice(3).localeCompare(a.slice(3))));
+  expect(JSON.stringify(first.payload.not_booked)).toContain("-100.00 EUR / +108.00 USD");
+});
+
+it("blocks a first opening with unverified movements and an unavailable comparison regardless of filters", async () => {
+  const env = tool("revaluation", start("fifo", null, [
+    hand(9001, "2026-02-28", posting(1120, 100), posting(1020, -100, 71)),
+    hand(9002, "2026-03-02", posting(1120, -100), posting(1020, 100, 71)),
+  ]));
+  const rows = [
+    twinOrder("2026-03-02T10:00:00Z", "Sell", "SAP", 1, 100),
+    twinDeposit("2026-03-02T11:00:00Z", -100),
+    twinIncome("2026-03-03T10:00:00Z", "Dividend", "USD", 1),
+  ];
+  const args = { ...input(march, [], rows), mode: "opening", as_of: march.through, expected_usd_holding: 1 };
+  for (const filter of [{}, { not_booked_kind: "income" }, { not_booked_year: 2025, carrying_eur: 0 }]) {
+    const { payload } = await env.run({ ...args, ...filter });
+    expect(payload).toMatchObject({
+      status: "review", carrying_value_unavailable: { reason: "eur_replay_unproven" }, not_booked_count: 2,
+      latest_not_booked: [expect.stringContaining("1.00 USD"), expect.stringContaining("Sell SAP 100.00 EUR")],
+    });
+    expect(payload.plan_handle).toBeUndefined();
+  }
+  expect(factsOf("start")).toEqual([]);
+  expect(env.created).toEqual([]);
 });
 
 it.each(["2026-02-28", "2026-03-01"])("an unavailable comparison checks movements strictly after the existing start (%s)", async day => {
@@ -275,7 +319,7 @@ it("keeps every income payment and broker reference for one paged movement key",
     not_booked_count: 1, not_booked_by_year: [{ count: 1, total: { USD: 220 } }],
     not_booked_view: { count: 1, pages: 1, page_income_rows: 2 },
     not_booked: [expect.stringContaining("2 income rows")],
-    latest_not_booked: [expect.stringContaining("2 rows sharing one movement key")],
+    latest_not_booked: [expect.stringContaining("2 income rows sharing one movement key")],
     not_booked_income: [
       { broker_reference: expect.stringContaining(pair[0]!.ref), gross_amount: 100, net_amount: 100 },
       { broker_reference: expect.stringContaining(pair[1]!.ref), gross_amount: 120, net_amount: 120 },

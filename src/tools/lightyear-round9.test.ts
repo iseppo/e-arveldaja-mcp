@@ -282,7 +282,15 @@ describe("the review of the redesign", () => {
   it("10: the conversion and its fee in an entry of version 0.64 are not offered for booking", async () => {
     const rows = rowsOf([{ ...into("2026-03-10T09:00:00Z") }, buy("2026-03-10T09:00:01Z"), { at: "2026-03-11T09:00:00Z", kind: "fund", usd: 5000 }]);
     const old = hand("2026-03-10", { 1550: 79.2, 8335: 1.08, 1120: -80.28 }, { document_number: `LY:${rows[1]!.ref}`, title: "Lightyear Buy: 1.000000 MSFT [efs_fair_value]" });
-    const begin = { ...start("fifo", null, [old]), unseen: 0 }, asked = await open(rows, MARCH, begin, "2026-03-31");
+    // Fund the purchase and the USD savings sweep. At 1.25 USD/EUR the USD 50 deposit adds EUR 40.
+    const deposits = [twinDeposit("2026-03-02T09:00:00Z", 300), twinDeposit("2026-03-03T09:00:00Z", 50, "USD")];
+    const begin = { ...start("fifo", null, [old,
+      hand("2026-03-02", { 1120: 300, 1020: -300 }, { id: 8961, document_number: "KD-8" }),
+      hand("2026-03-03", { 1120: 40, 1020: -40 }, { id: 8962, document_number: "KD-9" }),
+    ]), unseen: 5000 };
+    const asked = await open(rows, MARCH, begin, "2026-03-31", deposits);
+    expect(asked.text).toContain('"carrying_value_difference":0');
+    expect(asked.text).toContain('"status":"opening_stored"');
     expect(asked.text).toContain('"not_booked_count":1');
     expect(asked.text).toContain("Do not book a conversion or its fee separately");
     expect(asked.text).not.toContain(keyOf(rows[2]!));

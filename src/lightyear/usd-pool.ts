@@ -118,6 +118,16 @@ export interface OpeningReplayRow {
   cash_delta: number | null;
 }
 
+export interface OpeningReplayFailure {
+  currency: string;
+  reason: "invalid_timestamp" | "fund_price_not_one" | "invalid_fund_quantity" | "invalid_cash_delta" | "negative_cash" | "negative_fund_units";
+  ts: number | null;
+  row_index?: number;
+  value?: number;
+  cash_cents?: number;
+  fund_units_cents?: number;
+}
+
 export interface OpeningReplaySummary {
   usd_cents: number;
   cash_cents: number;
@@ -146,9 +156,18 @@ export function replayUsdOpening(
   /** The same replay for another currency's cash + fund units (the opening's EUR position). */
   currency = "USD",
   initial?: Pick<OpeningReplaySummary, "cash_cents" | "fund_units_cents">,
-): UsdPoolResult<OpeningReplaySummary> {
+): { ok: true; value: OpeningReplaySummary } | { ok: false; code: UsdPoolReviewCode; detail: string; failure: OpeningReplayFailure } {
+  function failed(reason: OpeningReplayFailure["reason"], row: OpeningReplayRow, value?: number) {
+    return {
+      ok: false,
+      code: reason === "fund_price_not_one" ? "usd_pool_fund_price_not_stable" : "usd_pool_opening_replay_unproven",
+      detail: reason === "invalid_timestamp" ? reason : String(row.row_index),
+      failure: { currency, reason, ts: row.ts, row_index: row.row_index, ...(Number.isFinite(value) ? { value } : {}) },
+    } as const;
+  }
   const relevant = rows.filter(row => row.ccy.trim().toUpperCase() === currency);
-  if (relevant.some(row => row.ts === null)) return { ok: false, code: "usd_pool_opening_replay_unproven", detail: "invalid_timestamp" };
+  const undated = relevant.find(row => row.ts === null);
+  if (undated) return failed("invalid_timestamp", undated);
   const ordered = relevant.filter(row => row.ts! <= untilTs).sort((a, b) => a.ts! - b.ts! || a.row_index - b.row_index);
   let cash = initial?.cash_cents ?? 0;
   let units = initial?.fund_units_cents ?? 0;
@@ -158,18 +177,21 @@ export function replayUsdOpening(
     for (; index < ordered.length && ordered[index]!.ts === ts; index++) {
       const row = ordered[index]!;
       if (fundTickers.has(row.ticker) && (row.type === "Buy" || row.type === "Sell")) {
-        if (row.price_per_share !== 1) return { ok: false, code: "usd_pool_fund_price_not_stable", detail: String(row.row_index) };
+        if (row.price_per_share !== 1) return failed("fund_price_not_one", row, row.price_per_share);
         const qty = exactCents(Math.abs(row.quantity));
-        if (qty === null) return { ok: false, code: "usd_pool_opening_replay_unproven", detail: String(row.row_index) };
+        if (qty === null) return failed("invalid_fund_quantity", row, row.quantity);
         units += row.type === "Buy" ? qty : -qty;
       }
       if (row.cash_delta !== null) {
         const delta = exactCents(row.cash_delta);
-        if (delta === null) return { ok: false, code: "usd_pool_opening_replay_unproven", detail: String(row.row_index) };
+        if (delta === null) return failed("invalid_cash_delta", row, row.cash_delta);
         cash += delta;
       }
     }
-    if (cash < 0 || units < 0) return { ok: false, code: "usd_pool_opening_replay_unproven", detail: String(ts) };
+    if (cash < 0 || units < 0) return {
+      ok: false, code: "usd_pool_opening_replay_unproven", detail: String(ts),
+      failure: { currency, reason: cash < 0 ? "negative_cash" : "negative_fund_units", ts, cash_cents: cash, fund_units_cents: units },
+    };
   }
   return {
     ok: true,

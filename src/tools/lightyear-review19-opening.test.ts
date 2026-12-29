@@ -24,7 +24,35 @@ function opening(source: "csv" | "mcp", from: string, rows: Twin[], through = ma
   return { ...input({ source, from, readFrom: from, through }, [], rows), mode: "opening", as_of: through, expected_usd_holding: usd, carrying_eur: eur };
 }
 
+it.each([null, 0])("never substitutes empty history for unreadable activity (prior USD %s)", async prior => {
+  const env = tool("revaluation", start("fifo", prior));
+  const rows = [twinDeposit(at("2026-01-03"), 1, "GBP"), twinOrder(at(march), "Sell", "SAP", 1, 100)];
+  const reading = input({ source: "mcp", from: march, readFrom: "2020-01-01", through: mar }, [], rows);
+  const { payload } = await env.run({ ...reading, mode: "opening", as_of: mar, expected_usd_holding: 0, dry_run: true });
+  expect(payload).toMatchObject({ status: "review", review_reason: { detail: expect.stringContaining("full activity history") } });
+  expect(payload).not.toHaveProperty("plan_handle");
+  expect(env.api.journals.listAllWithPostings).not.toHaveBeenCalled();
+});
+
 for (const source of ["csv", "mcp"] as const) {
+  it("locates the first negative EUR second and allows simultaneous funding in " + source, async () => {
+    const env = tool("revaluation", start("fifo", null));
+    const sweep = at("2026-01-09");
+    const rows = [
+      twinDeposit(at("2026-01-03"), 100.50),
+      twinOrder(at("2026-01-04"), "Buy", "BRICEKSP", 100, 1),
+      twinOrder(sweep, "Buy", "BRICEKSP", 1, 1),
+    ];
+    const preview = () => env.run({ ...opening(source, "2026-01-01", rows, jan), dry_run: true });
+    const { payload } = await preview();
+    expect(payload.carrying_value_unavailable).toMatchObject({
+      reason: "eur_replay_unproven",
+      replay_failure: { currency: "EUR", reason: "negative_cash", ts: Date.parse(sweep) / 1000, cash_cents: -50, fund_units_cents: 10100 },
+    });
+    rows.push(twinDeposit(sweep, 1));
+    expect((await preview()).payload.carrying_value_basis).toMatchObject({ lightyear_eur_cash: 101.50 });
+  });
+
   it("a b c: an empty opening before the first deposit in " + source, async () => {
     const env = tool("revaluation", start("fifo", null, [deposit(march, 500, 8901)]));
     const rows = [twinDeposit(at(march), 500)];

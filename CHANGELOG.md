@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.68.1] - 2026-12-29
+
+- **Lightyear now pauses even the first opening if it cannot compare balances and would skip unverified movements.** The preview shows where the EUR calculation stopped. It lists the newest movements first and shows both sides of each currency exchange with the included fee.
+- **The statement summary now explains what still needs checking in the books.** Income checks distinguish missing original references from unsuccessful searches and flag unverified USD amounts. Suggested receipts are for manual review only.
+
 ## [0.68.0] - 2026-12-29
 
 - **Lightyear pauses the opening when the EUR carrying values differ and movements remain unverified.** If the comparison is unavailable, you also cannot advance an existing start past unverified movements. The preview withholds the approval handle and shows up to ten of the newest unverified movements. Both lists show signed cash amounts for individual movements. Yearly totals still sum absolute net amounts by currency.

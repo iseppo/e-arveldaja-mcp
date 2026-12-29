@@ -102,7 +102,7 @@
         "lightyear/coverage.ts": 1,
         "lightyear/pool-statement.ts": 1,
         "lightyear/run.ts": 3,
-        "lightyear/usd-pool.ts": 8,
+        "lightyear/usd-pool.ts": 6,
         "receipts/batch-operations.ts": 1,
         "receipts/classification-operations.ts": 2,
         "receipts/classification-presenter.ts": 12,

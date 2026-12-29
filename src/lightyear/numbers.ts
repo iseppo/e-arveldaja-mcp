@@ -18,6 +18,9 @@ export const legacyNumber = (number: string) => MONTH_NUMBER.test(number) ||
 
 export const legacyIncome = (number: string) => /^(?:LY:)?(?:IN|DD|RW)-/.test(number) && legacyNumber(number);
 
+/** Activity readings use local identifiers, not the document numbers printed on a CSV. */
+export const isActivityReference = (ref: string) => /^(?:OR|CN|IN|RW|DD)-(?:MCP-[A-Za-z0-9-]+|[0-9a-f]{32}(?:-\d+)?)$/.test(ref);
+
 type Postings = ReadonlyArray<Omit<Posting, "type"> & { type?: string }>;
 /** Which accounts the digest covers. An account that the chart does not know, or without a type, is covered too. */
 export type IsCovered = (account: number) => boolean;

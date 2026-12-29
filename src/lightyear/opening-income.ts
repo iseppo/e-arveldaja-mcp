@@ -8,7 +8,7 @@ import { normalizedCurrency } from "./fx.js";
 import { incomeDeductionChecks, type Evidence, type IncomeDeductionCheck } from "./income-deductions.js";
 import { isPosting } from "./journal-evidence.js";
 import { isMovementKey } from "./movement-key.js";
-import { legacyIncome } from "./numbers.js";
+import { isActivityReference, legacyIncome } from "./numbers.js";
 
 interface IncomeEvidence {
   scope: AccountScope;
@@ -18,12 +18,17 @@ interface IncomeEvidence {
 
 const MAX_JOURNAL_HINTS = 5;
 
+function originalReference(row: AccountStatementRow) {
+  const ref = row.broker_reference;
+  return ref && ref !== row.reference && !isMovementKey(ref) && !isActivityReference(ref) ? ref : undefined;
+}
+
 /** Navigation hints only. Coverage still decides whether the journal books the movement. */
 function journalHints(rows: readonly AccountStatementRow[], { scope, journals, journalStates }: IncomeEvidence) {
   const ids = new Map<string, Set<number>>();
   for (const row of rows) {
-    const ref = row.broker_reference, date = parseLightyearDate(row.date);
-    if (ref && ref !== row.reference && !isMovementKey(ref) && isStrictDate(date)) ids.set(date + "/" + ref, new Set());
+    const ref = originalReference(row), date = parseLightyearDate(row.date);
+    if (ref && isStrictDate(date)) ids.set(date + "/" + ref, new Set());
   }
   for (const journal of journals) {
     const { id, document_number: document } = journal;
@@ -40,10 +45,11 @@ export function openingIncomeDetails(rows: readonly AccountStatementRow[], evide
   const hints = evidence && journalHints(rows, evidence);
   return rows.map(row => {
     const date = parseLightyearDate(row.date), currency = normalizedCurrency(row.ccy);
-    const ids = row.broker_reference && hints?.get(date + "/" + row.broker_reference);
+    const ref = originalReference(row);
+    const ids = ref && hints?.get(date + "/" + ref);
     return {
       reference: sandboxExternalText(row.reference),
-      ...(row.broker_reference && row.broker_reference !== row.reference ? { broker_reference: sandboxExternalText(row.broker_reference) } : {}),
+      ...(ref ? { broker_reference: sandboxExternalText(ref) } : {}),
       ...(ids && ids.size ? {
         same_reference_journal_ids: [...ids].sort((a, b) => a - b).slice(0, MAX_JOURNAL_HINTS),
         same_reference_journal_count: ids.size,
@@ -69,7 +75,7 @@ export function openingIncomeReview(selected: readonly AccountStatementRow[], pa
   const checks = incomeDeductionChecks(selected, { ...evidence, ...deductions });
   const summary = {
     checked: 0, matched_eur: 0, consistent_usd: 0, review: 0,
-    net_only: 0, no_linked_entry: 0, date_mismatch: 0, linked_separate: 0,
+    net_only: 0, fx_amount_unverified: 0, original_reference_unavailable: 0, no_linked_entry: 0, date_mismatch: 0, linked_separate: 0,
   };
   // A single movement may carry several payments with distinct deductions.
   const byRow = new Map<AccountStatementRow, IncomeDeductionCheck>();
@@ -81,7 +87,8 @@ export function openingIncomeReview(selected: readonly AccountStatementRow[], pa
     summary[check.status]++;
     if (check.status === "review") {
       const reason = check.reason;
-      if (reason === "net_only" || reason === "no_linked_entry" || reason === "date_mismatch") summary[reason]++;
+      if (reason === "net_only" || reason === "fx_amount_unverified" || reason === "original_reference_unavailable" ||
+        reason === "no_linked_entry" || reason === "date_mismatch") summary[reason]++;
     } else if ([check.tax, check.fee].some(charge => charge?.journal_id && charge.journal_id !== check.receipt_journal_id)) {
       summary.linked_separate++;
     }
@@ -90,12 +97,13 @@ export function openingIncomeReview(selected: readonly AccountStatementRow[], pa
     if (check.status === "review" && !unbooked.has(row)) {
       coveredCount++;
       if (covered.length < MAX_JOURNAL_HINTS) {
-        const date = parseLightyearDate(row.date);
+        const date = parseLightyearDate(row.date), ref = originalReference(row);
         covered.push({
           date: isStrictDate(date) ? date : sandboxExternalText(date), reason: check.reason,
           ...(check.receipt_journal_id && { receipt_journal_id: check.receipt_journal_id }),
           ...(check.receipt_journal_date && { receipt_journal_date: check.receipt_journal_date }),
-          ...(row.broker_reference && { broker_reference: sandboxExternalText(row.broker_reference) }),
+          ...(check.receipt_hint && { receipt_hint: check.receipt_hint }),
+          ...(ref && { broker_reference: sandboxExternalText(ref) }),
         });
       }
     }

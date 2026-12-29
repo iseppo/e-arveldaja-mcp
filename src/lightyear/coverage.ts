@@ -10,7 +10,7 @@ import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, led
 import { canonicalPoolPostings, isPosting, journalBrokerNetCents, samePostings } from "./journal-evidence.js";
 import { brokerReferences, factsShown, inOverlap, isReplacement, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
-import { claimOf, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
+import { claimOf, isActivityReference, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
 import { earlierPool, earlierTrades, type EarlierPoolRecord } from "./earlier-records.js";
 import { agreesToCent } from "./fx.js";
 import { statementDayOf } from "./pool-order.js";
@@ -287,9 +287,8 @@ export function coverageOf(input: {
     const keys = new Map(input.earlier.map(row => [row.broker_reference ?? row.reference, row.reference]));
     // MCP generates local names because activity has no broker reference.
     // Only then may a dated amount bridge two different names.
-    const localName = (ref: string) => /^(?:OR|CN|IN|RW|DD)-(?:MCP-[A-Za-z0-9-]+|[0-9a-f]{32}(?:-\d+)?)$/.test(ref);
-    const localKeys = new Set(input.earlier.filter(row => localName(row.broker_reference ?? row.reference)).map(row => row.reference));
-    const compatible = (ref: string, key: string) => keys.has(ref) ? keys.get(ref) === key : localName(ref) || localKeys.has(key);
+    const localKeys = new Set(input.earlier.filter(row => isActivityReference(row.broker_reference ?? row.reference)).map(row => row.reference));
+    const compatible = (ref: string, key: string) => keys.has(ref) ? keys.get(ref) === key : isActivityReference(ref) || localKeys.has(key);
     // A reference narrows the search but cannot prove an amount. Use the same
     // dated cash checks for CSV and MCP, one order per summary row.
     const byDay = new Map<string, Movement[]>(), matches = new Map<string, number[]>();

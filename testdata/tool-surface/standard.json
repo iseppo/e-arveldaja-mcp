@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 133,
-    "toolsListBytes": 222922,
+    "toolsListBytes": 222921,
     "descriptionsBytes": 31731,
-    "inputSchemasBytes": 159125,
+    "inputSchemasBytes": 159124,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 15088
@@ -5634,7 +5634,7 @@
             "type": "boolean"
           },
           "lightyear_account": {
-            "description": "Short Lightyear account code (e.g. EXAMPLE). Shows the company's booking frequency (bookable); with mcp_activity also what is bookable. A CSV with its original file name carries it.",
+            "description": "Short Lightyear account code (e.g. EXAMPLE). Shows the company's booking frequency (bookable) and, with mcp_activity, period coverage. A CSV with its original file name carries it.",
             "pattern": "^[A-Z0-9]{3,32}$",
             "type": "string"
           },

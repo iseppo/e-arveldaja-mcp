@@ -67,6 +67,40 @@ it("qualifies USD comparisons as common-rate consistency and never assumes parit
   expect(check([inline], { ...row, ccy: "GBP" })).toMatchObject({ status: "review" });
 });
 
+it("does not call an unverified EUR debit a net USD match, even at a plausible rate", () => {
+  const usd = { ...row, ccy: "USD", gross_amount: 10, net_amount: 8, tax_amount: 2, fee: 0 };
+  const linked = journal(2, posting(1510, 1.8), posting(8320, -1.8));
+  for (const amount of [250, 7.2]) {
+    expect(check([receipt(amount), { ...linked, document_number: "batch" }], usd))
+      .toMatchObject({ status: "review", reason: "fx_amount_unverified", receipt_journal_id: 1 });
+  }
+  expect(check([receipt(7.2), linked], usd)).toMatchObject({ status: "consistent_usd", tax: { journal_id: 2 } });
+  expect(check([receipt(250), linked], usd)).toMatchObject({ status: "review", reason: "amount_mismatch" });
+});
+
+it("reserves a receipt covered by a movement outside the selected year", () => {
+  const earlier = { ...row, date: "31/12/2025 08:15:00", reference: "IN-20251231T081500-DIVIDEND-EUR-ABC" };
+  const next = { ...row, date: "01/01/2026 08:15:00", reference: "IN-20260101T081500-DIVIDEND-EUR-ABC",
+    broker_reference: "IN-" + "a".repeat(32) + "-0" };
+  const candidate = { ...receipt(), effective_date: "2025-12-31" };
+  const evidence: Partial<Evidence> = {
+    journalStates: new Map([[1, "unresolved"]]),
+    statementState: key => key === earlier.reference ? { state: "booked", by: "tool", ids: [1] } : { state: "open" },
+  };
+  expect(check([candidate], next, evidence)?.receipt_hint).toMatchObject({ journal_id: 1 });
+  expect(check([candidate], next, { ...evidence, allRows: [earlier, next] })).not.toHaveProperty("receipt_hint");
+});
+
+it("never guesses a USD activity link from nominal parity or a locally generated document number", () => {
+  const activity = { ...row, ccy: "USD", broker_reference: "IN-" + "a".repeat(32) + "-0" };
+  for (const candidate of [receipt(), { ...inline, document_number: activity.broker_reference }]) {
+    const result = check([candidate], activity);
+    expect(result).toMatchObject({ status: "review", reason: "original_reference_unavailable" });
+    expect(result).not.toHaveProperty("receipt_hint");
+    expect(result).not.toHaveProperty("receipt_journal_id");
+  }
+});
+
 it("preserves partial evidence and distinguishes a missing date from a missing account", () => {
   expect(check([receipt(), fee])).toMatchObject({ status: "review", reason: "incomplete_deductions",
     receipt_journal_id: 1, fee: { journal_id: 3, amount_eur: 0.5 }, tax: { account: 1510 } });
