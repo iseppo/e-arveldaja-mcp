@@ -293,6 +293,10 @@ export function fxFeeToEur(
 ): number | null {
   const eurFee = eurConv.fee;
   const foreignFee = foreignConv.fee;
+  // Direct trade pairing books the fee on top of the amount exchanged.
+  // A fee withheld from the proceeds would be counted twice. The USD pool
+  // values its two cash legs separately and can handle that case.
+  if ((eurFee > 0 && eurConv.gross_amount > 0) || (foreignFee > 0 && foreignConv.gross_amount > 0)) return null;
   if (!isFiniteNonNegative(eurFee) || !isFiniteNonNegative(foreignFee)) return null;
   if (eurFee > 0 && foreignFee > 0) return null;
   if (eurFee > 0) return roundMoney(eurFee);
@@ -354,6 +358,8 @@ export function validateTradeAmounts(row: AccountStatementRow): FxReviewReason |
   return null;
 }
 
+const wholeCents = (value: number) => Math.round(value * 100) / 100 === value;
+
 export function validateConversionAmounts(
   eurConv: AccountStatementRow,
   foreignConv: AccountStatementRow,
@@ -369,6 +375,13 @@ export function validateConversionAmounts(
     return fxReason("conversion_fee_conflict");
   }
   if (eurConv.tax_amount !== 0 || foreignConv.tax_amount !== 0) return fxReason("conversion_tax_conflict");
+  // Rounding the legs independently can move a cent from fees into principal.
+  // Only legacy fee-free, non-pool conversions allow sub-cent evidence.
+  const usd = normalizedCurrency(foreignConv.ccy) === "USD";
+  if ((usd || eurConv.fee > 0 || foreignConv.fee > 0) &&
+      ![eurGross, eurNet, eurConv.fee, foreignGross, foreignNet, foreignConv.fee].every(wholeCents)) {
+    return fxReason(usd ? "usd_pool_source_unbound" : "conversion_amount_conflict");
+  }
   if (
     !isFinitePositive(eurGross) ||
     !isFinitePositive(foreignGross) ||
@@ -392,6 +405,9 @@ function conversionFeeMatches(gross: number, net: number, fee: number): boolean 
   // Both magnitudes are positive even on an outgoing leg. A fee reduces
   // what gets exchanged, never the gross debit. Keep the existing rounding
   // tolerance for fee-free sub-cent evidence evaluated by the legacy matcher.
-  return fee === 0 ? gross >= net && agreesToCent(gross - net, 0) :
-    gross > net && hasExactRoundedMoneyBalance(gross, net, 0, fee);
+  if (fee === 0) {
+    if (wholeCents(gross) && wholeCents(net)) return gross === net;
+    return gross >= net && agreesToCent(gross - net, 0);
+  }
+  return gross > net && hasExactRoundedMoneyBalance(gross, net, 0, fee);
 }

@@ -96,6 +96,14 @@ export const isSameDayIncome = (one: StatementRow, other: StatementRow) => INCOM
 export function isReplacement(before: ListedMovement, after: ListedMovement): boolean {
   if ((after.sinceReading ?? 0) < (before.sinceReading ?? 0)) return false;
   const old = latestRows(before), next = latestRows(after), a = old[0]!, b = next[0]!;
+  // A receipt can change its name between CSV and activity (e.g. fund income
+  // reported as interest). Only a disappeared receipt needs a replacement.
+  if (INCOME.has(a.type) && INCOME.has(b.type) && a.ccy === b.ccy &&
+      a.gross_amount === b.gross_amount && a.net_amount === b.net_amount &&
+      a.tax_amount === b.tax_amount && a.fee === b.fee) {
+    const time = lightyearTimestampSeconds(a.date);
+    if (time !== null && time === lightyearTimestampSeconds(b.date)) return true;
+  }
   if (a.type !== b.type || a.type !== "Conversion" && (a.ticker !== b.ticker || a.ccy !== b.ccy)) return false;
   const first = lightyearTimestampSeconds(a.date), second = lightyearTimestampSeconds(b.date);
   // Income can change in amount as well as time. With another amount the day has to be the same: interest is paid daily.

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { resolveFileInput } from "../file-validation.js";
 import { readFileCapped } from "../bounded-read.js";
 import { files, forgetBooks, input, start, TODAY, tool } from "../__fixtures__/lightyear-books.js";
-import { twinConversion, twinDeposit, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { twinConversion, twinDeposit, twinIncome, twinOrder, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { at, generate, hand, mar, posting, trials } from "../__fixtures__/lightyear-property-history.js";
 import { seeds } from "../__fixtures__/lightyear-seeds.js";
 
@@ -35,6 +35,43 @@ it.each([null, 0])("never substitutes empty history for unreadable activity (pri
 });
 
 for (const source of ["csv", "mcp"] as const) {
+  it.each([jan, feb])("holds a late EUR trade when replacing the opening on %s in " + source, async through => {
+    const first = "2026-01-03", rows = [twinDeposit(at(first), 500)];
+    const env = tool("revaluation", start("fifo", null, [deposit(first, 500, 8901)]));
+    expect((await env.book(opening(source, first, rows, jan))).exec.payload.status).toBe("opening_stored");
+    rows.push(twinOrder(at("2026-01-30"), "Buy", "SAP", 1, 100, 0, at("2026-02-02")));
+    const { payload } = await env.run({ ...opening(source, "2026-01-18", rows, through), dry_run: true });
+    expect(payload).toMatchObject({ status: "review", not_booked_count: 1, carrying_value_unavailable: { reason: "eur_replay_unproven" } });
+    expect(payload.plan_handle).toBeUndefined();
+    env.ledger.set(8902, hand(8902, "2026-01-30", posting(1120, -100), posting(1550, 100)));
+    const checked = await env.book(opening(source, first, rows, through));
+    expect(checked.exec.payload).toMatchObject({ status: "opening_stored", carrying_value_difference: 0 });
+  });
+
+  it("accepts explicit same-day USD reconfirmation from a partial " + source + " reading", async () => {
+    const first = "2026-01-03", rows = [twinDeposit(at(first), 500)];
+    const env = tool("revaluation", start("fifo", null, [deposit(first, 500, 8901)]));
+    expect((await env.book(opening(source, first, rows, jan))).exec.payload.status).toBe("opening_stored");
+    rows.push(twinIncome(at("2026-01-30"), "Interest", "USD", 5, 0, at("2026-02-02")));
+    const { dry, exec } = await env.book(opening(source, "2026-01-18", rows, jan, 5, 4));
+    expect(dry.payload).toMatchObject({ not_booked_count: 1, carrying_value_unavailable: { reason: "eur_replay_unproven" } });
+    expect(exec.payload).toMatchObject({ status: "opening_stored", usd_amount: 5, target_eur: 4 });
+  });
+
+  it("does not reset changed opening books to the ECB value in " + source, async () => {
+    const first = "2026-01-03", rows = [twinDeposit(at(first), 100, "USD")];
+    const env = tool("revaluation", start("fifo", null, [deposit(first, 90, 8901)]));
+    expect((await env.book(opening(source, first, rows, jan, 100, 90))).exec.payload.status).toBe("opening_stored");
+    const args = { ...opening(source, first, rows, feb, 100), carrying_eur: undefined, dry_run: true };
+    expect((await env.run(args)).payload).toMatchObject({ status: "would_store_opening", target_eur: 90 });
+    env.ledger.set(8901, deposit(first, 91, 8901));
+    const { payload } = await env.run(args);
+    expect(payload).toMatchObject({ status: "review", books_carrying_value: 91, target_eur: 80, carrying_value_difference: 11 });
+    expect(payload.plan_handle).toBeUndefined();
+    const checked = await env.book(opening(source, first, rows, feb, 100, 91));
+    expect(checked.exec.payload).toMatchObject({ status: "opening_stored", target_eur: 91, carrying_value_difference: 0 });
+  });
+
   it("locates the first negative EUR second and allows simultaneous funding in " + source, async () => {
     const env = tool("revaluation", start("fifo", null));
     const sweep = at("2026-01-09");

@@ -21,7 +21,7 @@ import type { Run } from "../lightyear/run.js";
 import { executeLightyearCommands, type LightyearExecutionCommand } from "./lightyear-plan.js";
 
 export interface JournalCommand { reference: string; date: string; title: string; postings: LyPosting[]; auditSummary: string }
-export type CreatedByIndex = Map<number, { journal_id?: number; status: string; upstream_detail?: string; confirmation_blocked?: true }>;
+export type CreatedByIndex = Map<number, { journal_id?: number; status: string; upstream_detail?: string; confirmation_blocked?: true; registered?: true }>;
 /** The approved plan no longer fits the books. Nothing was saved or booked. */
 export class LightyearPlanDrift extends Error {}
 
@@ -121,7 +121,7 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
         outcome = await guard.createJournalOnce(key, { title: command.title, effective_date: command.date, cl_currencies_id: "EUR", postings: command.postings }, {
           confirm: false,
           findLegacyDuplicate: async journals => { code = await changed(journals, index); if (code) throw stop; return undefined; },
-          assertCreateAllowed: () => { try { beginWrite(scope, number, command.date); isNoted = true; } catch { code = "lightyear_reservation_failed"; throw stop; } },
+          assertCreateAllowed: () => { try { beginWrite(scope, number, command.date, command); isNoted = true; } catch { code = "lightyear_reservation_failed"; throw stop; } },
           // The candidate stays visible even when its first reading fails.
           onRecoveryCandidate: journal_id => { createdByIndex.set(index, { journal_id, status: "indeterminate", confirmation_blocked: true }); },
         });
@@ -131,6 +131,7 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
         if (!rejection) {
           // Nothing was sent when the books could not be read.
           if (!isNoted && !(error instanceof RecoveredJournalRejectedError)) return failed("lightyear_journal_lookup_failed");
+          if (!createdByIndex.has(index)) createdByIndex.set(index, { status: "indeterminate", confirmation_blocked: true });
           throw error;
         }
         if (isNoted) endWrite(scope, number);
@@ -147,12 +148,12 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
         rememberBrokerless(scope, journal);
         known.set(journal_id, brokerDigest(journal));
         endWrite(scope, number);
+        createdByIndex.set(index, { journal_id, status: "created", ...(journal.registered && { registered: true }) });
       } catch {
         // The journal is there, but nobody has seen that it is right. The note stays until a later run finds it as approved.
         createdByIndex.set(index, { journal_id, status: "created", confirmation_blocked: true });
         return { outcome: "indeterminate", error_code: "lightyear_entry_unverified", known_objects: objects };
       }
-      createdByIndex.set(index, { journal_id, status: "created" });
       return { outcome: "completed", known_objects: objects };
     },
   })));

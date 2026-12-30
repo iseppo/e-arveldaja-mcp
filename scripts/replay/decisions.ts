@@ -269,6 +269,13 @@ function exactMatch(result: Obj): Decisions {
 // --- Lightyear -----------------------------------------------------------------
 
 function lightyear(tool: string, result: Obj): Decisions {
+  if (tool === "book_lightyear_trades" && (result.status === "opening_cost_review_required" || result.status === "opening_confirmation_required")) {
+    return {
+      counts: { create: 0, skip: 0, hold: 1 }, creates: [], skips: [],
+      holds: [{ row: `opening ${str(result.as_of)}`, code: result.status,
+        detail: fields(result, ["method", "total_carrying_eur", "opening_cost_review"]) }],
+    };
+  }
   const creates: string[] = [];
   const holds: Hold[] = [];
   for (const row of arr(result.results)) {

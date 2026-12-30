@@ -22,7 +22,8 @@ import {
   costBasisArgument, CostBasisError, COST_METHOD_NAMES, earlierGainsMethodSchema, methodChangeSchema, openingLots,
   type CostBasisInput, type CostMethod, type CostMethodChangeReview, type MethodChange, type ReportingMethod,
 } from "../lightyear/cost-basis.js";
-import { openingFromHistory } from "../lightyear/cost-comparison.js";
+import { openingFromHistory, savedSaleSplitReview } from "../lightyear/cost-comparison.js";
+import { openingCostReview } from "../lightyear/opening-cost-review.js";
 import { duplicateMethodWarnings, methodEvidence, planCostMethod, type CostMethodPlan, type MethodDecision } from "../lightyear/cost-method.js";
 import { parseCapitalGains, type CapitalGainsRow } from "../lightyear/csv.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "../lightyear/fx.js";
@@ -112,7 +113,7 @@ function bookingFrequencyMismatch(history: readonly LightyearBookingFrequencyEnt
 }
 
 /** The confirmed positions that a plan is calculated from: the saved ones, unless the owner gives the first ones or changes the method. */
-function openingOf(run: Run, given: CostBasisInput | undefined, target: { account: number; dimension: number | null }): Opening | undefined {
+function openingOf(run: Run, given: CostBasisInput | undefined, target: { account: number; dimension: number | null; gainAccount: number; fxAccount: number }): Opening | undefined {
   const fact = factsOf("lots", run.scope).find(row => row.as_of >= run.since);
   const orders = [...run.coverage.movements.values()].filter(row => row.kind === "trade" && !row.is_cash_fund && row.date > run.since);
   const evidence = (day: string) => ordersEvidence(run.coverage, orders, run.since, day, target);
@@ -120,16 +121,27 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
   if (stale && !given) throw new CostBasisError(`The orders or investment entries up to ${fact.as_of} changed. Confirm the reconciled lots again with cost_basis, after checking the corrected entries, or give lots from before the affected orders.`);
   const saved = fact && !stale ? { as_of: fact.as_of, method: fact.method, reconciliation_id: fact.reconciliation_id, lots: fact.lots, supporting: fact.supporting, ledger_sha256: fact.ledger_sha256 } : undefined;
   if (!given && !saved) return undefined;
+  // Only a whole monthly journal can be checked against its investment postings.
+  const cutoff = given?.as_of ?? saved!.as_of;
+  const months = new Set(orders.filter(row => row.date <= cutoff).map(row => run.coverage.monthlyOf(row.reference)?.id));
+  for (const row of orders) {
+    if (row.date <= cutoff) continue;
+    const journal = run.coverage.monthlyOf(row.reference);
+    if (journal && months.has(journal.id)) throw new CostBasisError(`The opening lots of ${cutoff} split monthly entry ${journal.id}. Confirm reconciled lots at month-end (${journal.effective_date.slice(0, 10)}) or later.`);
+  }
   const report = new Set(factsOf("sale_cost", run.scope).filter(row => row.day > run.since).map(row => row.key));
-  const purchases = new Set(run.rows.filter(row => row.type === "Buy").map(row => row.reference));
+  const trades = new Map(orders.map(row => [row.reference, row.trade?.type]));
+  const untypedResults = new Set([target.gainAccount, target.fxAccount].filter(id => !run.chart.find(a => a.id === id)?.account_type_est));
   for (const group of run.coverage.groups) {
     if (group.keys.some(key => report.has(key))) throw new CostBasisError("A sale since the start uses the cost from a gains report. Confirm a new start on or after that sale with reconciled lots before calculating costs.");
-    if (!fact || group.by !== "tool") continue;
-    const buys = group.keys.some(key => {
-      const row = run.coverage.movements.get(key);
-      return row && row.date > run.since && !row.is_cash_fund && purchases.has(key);
-    });
-    if (buys && !group.journals.some(journal => journal.postings?.some(posting => isPosting(posting, target.account, target.dimension)))) {
+    if (group.by !== "tool") continue;
+    const buys = group.keys.some(key => trades.get(key) === "Buy");
+    const sells = group.keys.some(key => trades.get(key) === "Sell");
+    const postings = group.journals.flatMap(j => j.postings ?? []);
+    // A zero-cost sale has no investment credit. A credit on another dimension is not zero.
+    const wrongCredit = sells && postings.some(p => !p.is_deleted && p.type === "C" && run.isCovered(p.accounts_id) &&
+      !untypedResults.has(p.accounts_id) && !isPosting(p, run.scope.broker_account, run.scope.broker_dimension_id) && !isPosting(p, target.account, target.dimension));
+    if (wrongCredit || (fact && buys && !postings.some(p => isPosting(p, target.account, target.dimension)))) {
       throw new CostBasisError(`The investment account or dimension differs from entry ${group.ids.join(", ")}. For an account transfer, confirm a new start with reconciled lots after the transfer.`);
     }
   }
@@ -213,7 +225,11 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           const { method, as_of, reconciliation_id } = typedOpening as CostBasisInput;
           if (as_of !== dayBefore(activity.period.from)) throw new CostBasisError(`as_of must be ${dayBefore(activity.period.from)}, the day before the period.`);
           const { confirmed_opening, ...splits } = opening_from_history;
-          const opening = await openingFromHistory(wholeHistory(activity, input, as_of), activity.rows, { ...splits, method, reporting_method }, deps.ecb);
+          const history = wholeHistory(activity, input, as_of);
+          const opening = await openingFromHistory(history, activity.rows, { ...splits, method, reporting_method }, deps.ecb);
+          const historyDigest = createHash("sha256").update(canonicalPlanJson([history.rows, opening.orderCosts])).digest("hex");
+          const splitNote = splits.splits?.some(s => s.first_day === dayAfter(as_of))
+            ? "Compare the post-split quantities before the first day's trades. The EUR cost is unchanged from the prior close. " : "";
           const inBooks = {
             investment_account, investment_dimension_id: await resolvedDimension(api, investment_account, investment_dimension_id),
             broker_account, broker_dimension_id: await resolvedDimension(api, broker_account, broker_dimension_id),
@@ -222,19 +238,24 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           // Use the journals of the very same run that will cost the sale. Before the start we can only show an estimate.
           checkOpening = run => {
             if ("error" in run && run.code !== "lightyear_start_missing") return;
-            const opening_confirmation = "error" in run ? undefined : createHash("sha256").update(canonicalPlanJson(stripUndefinedDeep([String(api.journals.connectionFingerprint), lightyear_account!.toUpperCase(), activity.period.account_digest,
-              as_of, method, reporting_method, reconciliation_id, splits, opening.opening_sha256, inBooks, approvedEvidence(run)]) as PlanData)).digest("hex");
+            const review = "error" in run ? undefined : openingCostReview(history.rows, opening.orderCosts,
+              run.evidence ?? { journals: [], unread: [] }, { ...inBooks, gainAccount, lossAccount, feeAccount });
+            const opening_confirmation = "error" in run || review?.differences ? undefined : createHash("sha256").update(canonicalPlanJson(stripUndefinedDeep([String(api.journals.connectionFingerprint), lightyear_account!.toUpperCase(), activity.period.account_digest,
+              as_of, method, reporting_method, reconciliation_id, splits, opening.opening_sha256, historyDigest, review, inBooks, approvedEvidence(run)]) as PlanData)).digest("hex");
             if (opening_confirmation && confirmed_opening === opening_confirmation) return;
             return { content: [{ type: "text", text: toMcpJson({
-              status: "opening_confirmation_required", mutation_occurred: false, method, as_of, reconciliation_id,
+              status: review?.differences ? "opening_cost_review_required" : "opening_confirmation_required", mutation_occurred: false, method, as_of, reconciliation_id,
+              opening_cost_review: review,
               opening_confirmation, holdings: opening.holdings.map(holding => ({ ...holding, ticker: wrapUntrustedOcr(holding.ticker) ?? "" })), total_carrying_eur: opening.total_carrying_eur, lots: opening.lots,
               ...splits, ...inBooks,
               ...(confirmed_opening ? { warning: "The holdings, their supporting journals or what they are used for changed. Reconcile them again." } : {}),
-              next_action: !opening_confirmation ? 'First confirm the start with book_lightyear_fx_revaluation in mode "opening". Then repeat this preview.' :
+              next_action: splitNote + (review?.differences ? "Individual investment postings differ from the calculated costs even if the closing total agrees. Check the entries and fee treatment. Correct the differences or supply explicit reconciled cost_basis.lots without opening_from_history." :
+                !opening_confirmation ? 'First confirm the start with book_lightyear_fx_revaluation in mode "opening". Then repeat this preview.' :
+                (review?.unchecked ? "Review unchecked trades separately, including foreign, combined, missing or ambiguous entries. Tentative differences are only possible matches. " : "") +
                 `Show the owner these holdings at the end of ${as_of}, with their lots. Compare the quantities with Lightyear and the total with investment account ${named(investment_account, inBooks.investment_dimension_id)} in the books (compute_account_balance, date_to ${as_of}). ` +
                 `Purchases and sales will go through broker account ${named(broker_account, inBooks.broker_dimension_id)}. ` +
                 "They can differ if earlier trades were booked in another way (other fee treatment, other exchange rates, a revaluation): then use the books' values as lots. " +
-                "When the owner confirms, repeat this call with opening_from_history.confirmed_opening = opening_confirmation. Nothing is booked yet.",
+                "When the owner confirms, repeat this call with opening_from_history.confirmed_opening = opening_confirmation. Nothing is booked yet."),
             }) }] };
           };
           cost_basis = { ...typedOpening, lots: opening.lots, balances_and_fees_reconciled: true } as CostBasisInput;
@@ -320,12 +341,16 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         });
         let opening: Opening | undefined;
         try {
-          if (calculate) opening = openingOf(run, cost_basis, { account: investment_account, dimension });
+          if (calculate) opening = openingOf(run, cost_basis, { account: investment_account, dimension, gainAccount, fxAccount });
         } catch (error) {
           if (!(error instanceof CostBasisError)) throw error;
           return { error: toolError({ error: error.message, category: "lightyear_cost_basis_review", retry: "never", mutation_occurred: false, needs_decision: run.coverage.questions }) };
         }
         const projection = planWith(opening, period);
+        if (opening && !cost_basis?.complete_statement_confirmed) {
+          const issue = savedSaleSplitReview(run.rows, opening, projection.commands);
+          if (issue) return { error: planErrorResult("lightyear_cost_basis_review", issue) };
+        }
         if (projection.gainsMethodMissing) return askMethod();
         // Fee treatment changes the carrying value, including on future sales. Renaming a journal does not change it.
         const policy = reporting_method ?? "efs_fair_value";

@@ -3,7 +3,7 @@ import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import type { Journal } from "../types/api.js";
 import { parseAccountStatement } from "./csv.js";
-import { incomeDeductionChecks, type Evidence } from "./income-deductions.js";
+import { changedIncomeAmounts, incomeDeductionChecks, type Evidence } from "./income-deductions.js";
 
 const ref = "DD-0KZJLK1WM4", date = "2026-02-01";
 const row = parseAccountStatement(lightyearStatementCsv([
@@ -14,6 +14,30 @@ const receipt = (net = 10) => journal(1, posting(1120, net, 71), posting(8320, -
 const tax = journal(2, posting(1510, 1.5), posting(8320, -1.5));
 const fee = { ...journal(3, posting(8610, 0.5), posting(8320, -0.5)), document_number: "LY:" + ref };
 const inline = journal(4, posting(1120, 10, 71), posting(1510, 1.5), posting(8610, 0.5), posting(8320, -12));
+
+it("first adoption checks generated gross and deduction amounts without assuming an unavailable rate", () => {
+  const scope = { lightyear_account: "EXAMPLE", broker_account: 1120, broker_dimension_id: 71 };
+  const usd = { reference: ref, date, kind: "income" as const, usd: 2000, gross: 2400, incomeParts: { tax: 300, fee: 100 } };
+  expect(changedIncomeAmounts(inline, usd, scope)).toBe(false);
+  expect(changedIncomeAmounts(receipt(), usd, scope)).toBe(true);
+  const shifted = journal(5, posting(1120, 10, 71), posting(1510, 1), posting(8610, 1), posting(8320, -12));
+  expect(changedIncomeAmounts(shifted, usd, scope)).toBe(true);
+  const eur = { ...usd, usd: undefined, eur: 1000, gross: 1200, incomeParts: { tax: 150, fee: 50 } };
+  expect(changedIncomeAmounts(inline, eur, scope)).toBe(false);
+  expect(changedIncomeAmounts(receipt(), eur, scope)).toBe(true);
+  expect(changedIncomeAmounts(shifted, eur, scope)).toBe(true);
+});
+
+it("preserves covered cash on a fee gross-up but catches reduced or fractional fees", () => {
+  const scope = { lightyear_account: "EXAMPLE", broker_account: 1120, broker_dimension_id: 71 };
+  const eur = { reference: ref, date, kind: "income" as const, eur: 237, gross: 247, incomeParts: { tax: 0, fee: 10 } };
+  const adjusted = (amount: number) => journal(1, posting(1120, 2.37, 71), posting(8610, amount), posting(8320, -(2.37 + amount)));
+  expect(changedIncomeAmounts(adjusted(0.2), eur, scope)).toBe("additional_fee");
+  expect(changedIncomeAmounts(adjusted(0.09), eur, scope)).toBe(true);
+  expect(changedIncomeAmounts(adjusted(0.201), eur, scope)).toBe(true);
+  expect(changedIncomeAmounts(receipt(2.37), eur, scope)).toBe(true);
+});
+
 function check(journals: Journal[], source = row, extra: Partial<Evidence> = {}) {
   return incomeDeductionChecks([source], {
     scope: { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: 71 },

@@ -79,6 +79,36 @@ describe("host supplied Lightyear activity", () => {
     expect(parseActivity(activity([fill(), { ...canceled({ filledQuantity: 1 }), time: "2026-01-30T12:00:00Z" }]))).toBeUndefined();
   });
 
+  it.each(["INVESTMENT_PLAN_ORDER", "ORDER_DRAFT"])("checks %s children before ignoring cancellations and requires exact parent cents", type => {
+    const plan = { ...fill(), type, details: { orders: [fill()] } };
+    expect(parseActivity(activity([plan]))?.rows).toHaveLength(1);
+    const withChild = (value?: ReturnType<typeof amount>) =>
+      parseActivity(activity([{ ...plan, details: { orders: [{ ...fill(), amount: value }] } }]));
+    expect(withChild()?.rows).toHaveLength(1);
+    for (const value of [amount(-102), amount(101), amount(0), amount(-101, "USD"), amount(-101.004)]) {
+      expect(withChild(value)).toBeUndefined();
+    }
+    for (const value of [-101.004, -101.005, -101.01]) {
+      expect(parseActivity(activity([{ ...plan, amount: amount(value) }]))).toBeUndefined();
+    }
+    for (const state of ["CANCELLED", "REJECTED", "EXPIRED"]) {
+      const cancelled = { ...plan, state, amount: undefined };
+      expect(parseActivity(activity([fill(), cancelled]))).toBeUndefined();
+      const mixed = (value?: number) => parseActivity(activity([{ ...plan, details: {
+        orders: [fill(), { state, instrumentId: "asset", amount: value === undefined ? undefined : amount(value), details: { filledQuantity: 0 } }],
+      } }]));
+      expect(mixed()?.evidence.ignored_unfilled).toBe(1);
+      expect(mixed(0)?.evidence.ignored_unfilled).toBe(1);
+      expect(mixed(-1)).toBeUndefined();
+      expect(mixed(1)).toBeUndefined();
+      const unfilled = (fee: number) => ({ ...cancelled, details: {
+        orders: [{ state, details: { filledQuantity: 0, fees: { commission: amount(fee) } } }],
+      } });
+      expect(parseActivity(activity([fill(), unfilled(0)]))?.evidence.ignored_unfilled).toBe(1);
+      expect(parseActivity(activity([fill(), unfilled(0.01)]))).toBeUndefined();
+    }
+  });
+
   it.each(["SAVINGS_DEPOSIT", "SAVINGS_WITHDRAWAL"])("recognises unfilled cancelled %s sweeps", type => {
     const sweep = { ...fill(), type, state: "CANCELLED", amount: undefined,
       details: { filledQuantity: 0, fees: {}, conversions: [] } };

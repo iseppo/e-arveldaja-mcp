@@ -32,6 +32,22 @@ function opening(count = 1) {
   return { ...input({ source: "csv", from: "2025-12-01", through: "2026-03-31" }, [], rows), mode: "opening", as_of: "2026-03-31", expected_usd_holding: 0 };
 }
 
+it("suggests the unique manual trade on its page without changing coverage or clearing a difference", async () => {
+  const entry = { ...hand(9001, "2026-03-01", posting(1120, -45), posting(1550, 45)),
+    title: "aktsiad SAP +1 @45", document_number: undefined };
+  const env = tool("revaluation", start("fifo", null, [entry]));
+  const args = opening();
+  const { payload } = await env.run({ ...args, not_booked_kind: "trades" });
+  expect(payload).toMatchObject({
+    status: "review", not_booked_count: 3, not_booked_view: { count: 1 },
+    trade_journal_hints: [{ journal_id: 9001, reference: expect.stringContaining("BUY-EUR-SAP-1") }],
+  });
+  expect(payload.plan_handle).toBeUndefined();
+  const income = await env.run({ ...args, not_booked_kind: "income" });
+  expect(income.payload.trade_journal_hints).toBeUndefined();
+  expect(factsOf("start")).toEqual([]);
+});
+
 it("keeps a proven carrying difference in review even when the page hides all unresolved movements", async () => {
   const env = tool("revaluation", start("fifo", null));
   const args = { ...opening(), not_booked_year: "2024", not_booked_kind: "income" };

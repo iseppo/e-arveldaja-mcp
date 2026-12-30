@@ -2,6 +2,7 @@ import { isPosting } from "./journal-evidence.js";
 import { z } from "zod";
 import { dayAfter, dayBefore } from "../financial-period.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import { exactDecimal } from "../money-cents.js";
 import { isStrictDate } from "../strict-date.js";
 import { resolveFrozenFxRange, type EcbRateDeps } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
@@ -11,11 +12,13 @@ import { withDealtRates } from "./dealt-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
 import { LOGGED_POOL_ROLES, type StatementPoolEvent } from "./pool-statement.js";
+import type { Opening } from "./positions.js";
 import { simulateLightyearBookings, type RebuildAccounts } from "./rebuild.js";
 import { incomeRates } from "./run.js";
 import { openingReplayRows } from "./statement-cash.js";
 import { statementPool } from "./statement-events.js";
 import { extractTrades, tradeReservedConversionRefs, type InvestmentTrade } from "./trade-extraction.js";
+import type { TradeCommand } from "./trade-projection.js";
 import { extractPoolConversions } from "./trade-valuation.js";
 import { replayUsdOpening } from "./usd-pool.js";
 
@@ -49,45 +52,92 @@ function checkSplits(splits: NonNullable<Options["splits"]>, through: string): v
   }
 }
 
-/** A split changes the share count, not the cost: earlier orders are restated in new shares. */
+const byTime = (a: AccountStatementRow, b: AccountStatementRow) => lightyearTimestampSeconds(a.date)! - lightyearTimestampSeconds(b.date)!;
+const signedShares = (row: AccountStatementRow) => units(row.quantity_text ?? String(row.quantity)) * (row.type === "Buy" ? 1n : -1n);
+
+/** Only restate the open position. An earlier round trip has no shares left to split. */
 function withSplits(rows: AccountStatementRow[], splits: Options["splits"] = []): AccountStatementRow[] {
-  return splits.reduce((current, { isin, first_day, new_shares, old_shares }) => {
-    let restated = false;
-    const next = current.map(row => {
-      if (row.isin !== isin || (row.type !== "Buy" && row.type !== "Sell") || !(parseLightyearDate(row.date) < first_day)) return row;
+  return [...splits].sort((a, b) => a.first_day.localeCompare(b.first_day)).reduce((current, { isin, first_day, new_shares, old_shares }) => {
+    const earlier = current.filter(row => row.isin === isin && (row.type === "Buy" || row.type === "Sell") && parseLightyearDate(row.date) < first_day).sort(byTime);
+    if (!earlier.length) throw new CostBasisError(`The statement has no trades in ${isin} before ${first_day}. Check the split.`);
+    const open = new Set<AccountStatementRow>();
+    let held = 0n;
+    for (const row of earlier) {
+      held += signedShares(row);
+      open.add(row);
+      if (held === 0n) open.clear();
+    }
+    return current.map(row => {
+      if (!open.has(row)) return row;
       const scaled = units(row.quantity_text ?? String(row.quantity)) * BigInt(new_shares);
       if (scaled % BigInt(old_shares)) throw new CostBasisError(`The split of ${isin} on ${first_day} leaves a fraction of a share. Check the ratio.` + REMEDY);
-      restated = true;
       const quantity_text = decimal(scaled / BigInt(old_shares));
       return { ...row, quantity_text, quantity: Number(quantity_text), price_per_share: row.price_per_share * old_shares / new_shares };
     });
-    if (!restated) throw new CostBasisError(`The statement has no trades in ${isin} before ${first_day}. Check the split.`);
-    return next;
   }, rows);
 }
 
 /** The printed price in exact units, in shares after all listed splits: `price / divisor`. */
 function exactPrice(row: AccountStatementRow, splits: NonNullable<Options["splits"]>) {
   const later = splits.filter(split => split.isin === row.isin && parseLightyearDate(row.date) < split.first_day);
-  return { price: units(String(row.price_per_share)) * later.reduce((product, split) => product * BigInt(split.old_shares), 1n),
-    divisor: later.reduce((product, split) => product * BigInt(split.new_shares), 1n) };
+  const price = exactDecimal(row.price_per_share);
+  if (!price || price.units <= 0n) throw new CostBasisError("Check the original share price.");
+  return { price: price.units * later.reduce((product, split) => product * BigInt(split.old_shares), 1n),
+    divisor: later.reduce((product, split) => product * BigInt(split.new_shares), 10n ** BigInt(price.scale)) };
+}
+
+function priceJump(previous: AccountStatementRow, current: AccountStatementRow, splits: NonNullable<Options["splits"]> = []) {
+  const a = exactPrice(previous, splits), b = exactPrice(current, splits);
+  const old = a.price * b.divisor, now = b.price * a.divisor;
+  return old * 10n >= now * 18n || now * 10n >= old * 18n;
+}
+const quote = (order: AccountStatementRow) => `${order.price_per_share} ${normalizedCurrency(order.ccy)} on ${parseLightyearDate(order.date)}`;
+
+/** A saved reconciliation does not confirm later corporate actions. Remember
+ * a jump on a purchase too, but only interrupt a sale from that position. */
+export function savedSaleSplitReview(rows: readonly AccountStatementRow[], opening: Opening, commands: readonly TradeCommand[]): string | undefined {
+  const sales = commands.filter(command => command.tradeType === "Sell" && command.cost_basis);
+  if (!sales.length) return;
+  const references = new Set(sales.map(command => command.reference)), securities = new Set(sales.map(command => command.isin));
+  const balances = new Map<string, bigint>(), last = new Map<string, AccountStatementRow>(), questions = new Map<string, string>();
+  const originals = new Map(opening.lots.map(lot => [lot.reference, lot]));
+  for (const lot of opening.lots) balances.set(lot.isin, (balances.get(lot.isin) ?? 0n) + units(lot.quantity));
+  const trades = rows.filter(row => securities.has(row.isin) && !skip.has(row.ticker) && validStatementOrder(row)).sort(byTime);
+  for (const row of trades) {
+    const { isin } = row, before = last.get(isin), held = balances.get(isin) ?? 0n;
+    if (parseLightyearDate(row.date) <= opening.as_of) {
+      // Only carry the last historical quote across reconciliation when the
+      // purchase survives intact. Adjusted and partial lots give no price.
+      const lot = originals.get(row.reference);
+      if (row.type === "Buy" && lot?.isin === isin && lot.acquired_on === parseLightyearDate(row.date) &&
+        units(lot.quantity) === signedShares(row)) last.set(isin, row);
+      else last.delete(isin);
+      continue;
+    }
+    if (held > 0n && before && normalizedCurrency(before.ccy) === normalizedCurrency(row.ccy) && priceJump(before, row)) {
+      questions.set(isin, `${row.ticker} (${isin}) traded at ${quote(before)} and then at ${quote(row)}.`);
+    }
+    const question = questions.get(isin);
+    if (question && references.has(row.reference)) return question +
+      " Ask the owner whether there was a split. If so, reconcile the adjusted lots in cost_basis before the sale. Otherwise supply cost_basis again after confirming no corporate action in this interval.";
+    const remaining = held + signedShares(row);
+    if (remaining === 0n) questions.delete(isin);
+    balances.set(isin, remaining);
+    last.set(isin, row);
+  }
 }
 
 /** Lightyear shows splits nowhere. A sale beyond the holding or a price jump while shares are held is a question for the owner, never an answer. */
 function refuseUnexplainedSplit(rows: AccountStatementRow[], printed: ReadonlyMap<number, AccountStatementRow>, options: Pick<Options, "splits" | "no_split_isins">): void {
   const last = new Map<string, { row: AccountStatementRow; held: bigint }>();
   const orders = rows.filter(row => (row.type === "Buy" || row.type === "Sell") && !skip.has(row.ticker) && validStatementOrder(row) && !options.no_split_isins?.includes(row.isin))
-    .sort((a, b) => lightyearTimestampSeconds(a.date)! - lightyearTimestampSeconds(b.date)!);
+    .sort(byTime);
   for (const row of orders) {
     const before = last.get(row.isin);
-    const quantity = units(row.quantity_text ?? String(row.quantity));
-    const held = (before?.held ?? 0n) + (row.type === "Buy" ? quantity : -quantity);
+    const held = (before?.held ?? 0n) + signedShares(row);
     if (before && before.held > 0n) {
-      const [a, b] = [before.row, row].map(order => exactPrice(printed.get(order.row_index)!, options.splits ?? []));
-      const [old, now] = [a!.price * b!.divisor, b!.price * a!.divisor];
-      if (held < 0n || old * 10n >= now * 18n || now * 10n >= old * 18n) {
-        const at = (order: AccountStatementRow) => `${order.price_per_share} ${normalizedCurrency(order.ccy)} on ${parseLightyearDate(order.date)}`;
-        throw new CostBasisError(`${row.ticker} (${row.isin}) traded at ${at(before.row)} and then at ${at(row)}` + (held < 0n ? ", and more was sold than was held" : "") +
+      if (held < 0n || priceJump(printed.get(before.row.row_index)!, printed.get(row.row_index)!, options.splits)) {
+        throw new CostBasisError(`${row.ticker} (${row.isin}) traded at ${quote(before.row)} and then at ${quote(row)}` + (held < 0n ? ", and more was sold than was held" : "") +
           ". Lightyear's statement does not show share splits. Ask the owner whether there was one. List it in splits, or the security in no_split_isins if there was none.");
       }
     }
@@ -190,6 +240,8 @@ export async function openingFromHistory(history: { rows: AccountStatementRow[];
   }
   return {
     lots, opening_sha256: lotsDigest(lots),
+    orderCosts: result?.commands.flatMap(command => command.cost_basis
+      ? [{ reference: command.reference, cents: command.cost_basis.carrying_cents }] : []) ?? [],
     holdings: [...positions].map(([isin, { quantity, cents }]) => ({ isin, ticker: history.rows.find(row => row.isin === isin)!.ticker, quantity: decimal(quantity), carrying_eur: cents / 100 })),
     total_carrying_eur: lots.reduce((sum, entry) => sum + entry.carrying_cents, 0) / 100,
   };

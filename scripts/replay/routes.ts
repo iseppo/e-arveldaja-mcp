@@ -236,7 +236,7 @@ const INTER_EXECUTE_ONLY = [
 ];
 /** buildBatchExecutionContract gets no needs_review from buildInterAccountPayload; renderExactMatchPayload's skipped are its salary_payment_rows. */
 const INTER_EMPTY = ["execution.needs_review"];
-const LIGHTYEAR_EXECUTE_ONLY = ["execution_report", "unconfirmed_journal_ids", "next_actions", "blocked_journals", "blocked_journal_ids"];
+const LIGHTYEAR_EXECUTE_ONLY = ["execution_report", "unconfirmed_journal_ids", "registered_journal_ids", "next_actions", "blocked_journals", "blocked_journal_ids"];
 const LIGHTYEAR_TRADES_EXECUTE_ONLY = [...LIGHTYEAR_EXECUTE_ONLY, "method_change.status"];
 /**
  * src/workflow-response.ts remapHiddenGranularWorkflowEnvelope adds these only for an action
@@ -456,9 +456,15 @@ const tradeRun = refined(omitPaths(lightyearTradesConcrete.extend({ plan_handle:
  * confirmation): the computed opening holdings, no plan handle and nothing else of a trade run.
  */
 const openingQuestion = refined(z.strictObject({
-  status: z.literal("opening_confirmation_required"), mutation_occurred: z.literal(false),
+  status: z.enum(["opening_confirmation_required", "opening_cost_review_required"]), mutation_occurred: z.literal(false),
   method: z.enum(["fifo", "weighted_average"]), as_of: z.string(), reconciliation_id: z.string(),
-  opening_confirmation: z.string().regex(/^[a-f0-9]{64}$/),
+  opening_cost_review: z.strictObject({
+    checked: z.number().int().nonnegative(), unchecked: z.number().int().nonnegative(),
+    differences: z.number().int().nonnegative(), possible_differences: z.number().int().nonnegative(),
+    samples: z.array(z.strictObject({ journal_id: z.number(), date: z.string(), type: z.enum(["Buy", "Sell"]),
+      calculated_eur: z.number(), booked_eur: z.number(), tentative: z.boolean() })),
+  }).optional(),
+  opening_confirmation: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   lots: z.array(z.strictObject({ isin: z.string(), reference: z.string(), acquired_on: z.string(), quantity: z.string(), carrying_cents: z.number() })),
   holdings: z.array(z.strictObject({ isin: z.string(), ticker: z.string(), quantity: z.string(), carrying_eur: z.number() })),
   total_carrying_eur: z.number(),
@@ -467,8 +473,18 @@ const openingQuestion = refined(z.strictObject({
   investment_account: z.number(), investment_dimension_id: z.number().nullable(), broker_account: z.number(), broker_dimension_id: z.number().nullable(),
   warning: z.string().optional(),
   next_action: z.string(),
-}), payload => Math.round(payload.holdings.reduce((sum, holding) => sum + holding.carrying_eur, 0) * 100) === Math.round(payload.total_carrying_eur * 100) ? []
-  : [{ message: "total_carrying_eur is not the sum of the holdings", path: ["total_carrying_eur"] }]);
+}), payload => {
+  const review = payload.opening_cost_review;
+  const issues: Issue[] = [];
+  if ((payload.status === "opening_cost_review_required") !== !!review?.differences)
+    issues.push({ message: "opening status disagrees with cost differences", path: ["status"] });
+  // Before the start the tool can only estimate. Confirmed differences also withhold the digest.
+  if (!!payload.opening_confirmation !== (review?.differences === 0))
+    issues.push({ message: "opening confirmation disagrees with cost review", path: ["opening_confirmation"] });
+  if (Math.round(payload.holdings.reduce((sum, holding) => sum + holding.carrying_eur, 0) * 100) !== Math.round(payload.total_carrying_eur * 100))
+    issues.push({ message: "total_carrying_eur is not the sum of the holdings", path: ["total_carrying_eur"] });
+  return issues;
+});
 const tradesInner = z.union([tradeRun, openingQuestion]);
 
 /** src/lightyear/distribution-projection.ts distributionSourceFields (fx_provenance: src/lightyear/fx.ts DistributionFxProvenance). */

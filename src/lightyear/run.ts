@@ -35,6 +35,7 @@ export interface Run {
   scope: AccountScope;
   chart: Account[];
   start: StartFact;
+  startIssue?: string;
   since: string;
   /** Everything up to this day is known, and nothing can appear any more. */
   covered: string;
@@ -65,6 +66,13 @@ export interface Run {
 export interface RunFailure { code: string; message: string }
 
 export const incomeAccounts = (chart: Account[]) => new Set(chart.filter(a => a.account_type_est === "Tulud" && a.id !== 8500).map(a => a.id));
+export function investmentAccounts(chart: readonly Account[]) {
+  const investments = new Set([1550, 1551]);
+  for (const a of chart) {
+    if (/finantsinvesteering|väärtpaber|financial investment|securities/i.test(a.name_est + " " + a.name_eng)) investments.add(a.id);
+  }
+  return investments;
+}
 
 // USD has its own replay. A first opening needs historical rates only for possible legacy receipts.
 export async function incomeRates(rows: AccountStatementRow[], frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps, legacy?: Set<string>) {
@@ -90,18 +98,18 @@ export async function incomeRates(rows: AccountStatementRow[], frozen?: FrozenFx
 type ReadEvidence = Omit<Parameters<typeof coverageOf>[0], keyof Parameters<Hints>[1]> & { rates: FrozenFxOutcomes };
 function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Account[], reading?: Reading, frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps): Hints {
   const { scope, start, rates, list } = source;
-  const investments = new Set([1550, 1551]), results = new Set([8320, 8330, 8335, 8400, 8500, 8600, 8610]);
+  const investments = source.investments ?? investmentAccounts(chart), results = new Set([8320, 8330, 8335, 8400, 8500, 8600, 8610]);
   const brokers = new Set(factsOf("start").map(f => f.broker_account));
   brokers.add(scope.broker_account);
   for (const a of chart) {
     if (/broker|maakler/i.test(a.name_est + " " + a.name_eng)) brokers.add(a.id);
-    if (/finantsinvesteering|väärtpaber|financial investment|securities/i.test(a.name_est + " " + a.name_eng)) investments.add(a.id);
     if (/aktsiatelt|fondiosakute|finantstulud|finantskulud|intressitulu|valuutakursi/i.test(a.name_est)) results.add(a.id);
   }
   const normal = (s: string) => " " + s.toUpperCase().replace(/[^\p{L}\d]+/gu, " ").trim() + " ";
   const securities = new Set<string>(), names = new Set<string>(), references = new Set<string>();
   const extra = start.as_of === "1970-01-01" ? reading?.rows.filter(r => !list.has(r.reference)) ?? [] : [];
   const types = new Map(chart.map(a => [a.id, a.account_type_est]));
+  const receivables = new Set(chart.filter(a => a.account_type_est === "Varad" && /nõu(?:e|d)|receivable/i.test(a.name_est + " " + a.name_eng)).map(a => a.id));
   const banks = new Set([...source.banks].map(key => Number(key.split("/")[0])));
   const all = extra.length || [...list.values()].some(entry => entry.pending || dayOf(entry) > source.covered)
     ? [...list.values()].flatMap(latestRows).concat(extra).map((row, row_index) => ({ ...row, row_index })) : rows;
@@ -133,6 +141,13 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
       return relevant || postings.some(({ accounts_id: id }) => id !== DEFAULT_VAT_ACCOUNT && !banks.has(id) && ["Varad", "Tulud"].includes(types.get(id) ?? ""));
     if (!relevant) return false;
     if (postings.some(p => brokers.has(p.accounts_id))) return false;
+    // A prior receivable is not collected by confirming the broker balance.
+    // Require both an income accrual and the security of an upcoming payment.
+    if (journal.effective_date <= start.as_of && postings.some(p => p.type === "D" && receivables.has(p.accounts_id)) &&
+        postings.some(p => p.type === "C" && source.income?.has(p.accounts_id)) && all.some(row =>
+          (row.type === "Dividend" || row.type === "Distribution" || row.type === "Interest") &&
+          ((row.ticker && words.includes(row.ticker.toUpperCase())) || (row.isin && words.includes(row.isin.toUpperCase()))) &&
+          parseLightyearDate(row.date) > start.as_of && isNear({ date: journal.effective_date }, { date: parseLightyearDate(row.date) }))) return true;
     const title = normal(text);
     // A ticker first seen today cannot make old unrelated journals part of the confirmed opening.
     if ((journal.effective_date > start.as_of || !journal.registered || journal.id! > start.last_journal_id || start.supporting?.includes(journal.id!)) && (words.some(w => securities.has(w)) || [...names].some(name => title.includes(name)))) return true;
@@ -237,7 +252,7 @@ export async function openRun(input: {
     return missing.length ? { ...rates, ...await ratesOf(scope, missing, input.frozen, input.ecb) } : rates;
   } });
   return {
-    ...parts, hints, evidence, scope, chart, start, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, outdated, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
+    ...parts, hints, evidence, scope, chart, start, startIssue, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, outdated, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     save: (facts = []) => {
       saveMovements(scope, list, since, covered);
       const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => {
@@ -354,7 +369,9 @@ export async function openingCoverage(api: ApiContext, scope: AccountScope, rows
   const chart = await api.readonly.getAccounts();
   const legacy = new Set(journals.filter(j => !j.is_deleted && legacyIncome(String(j.document_number ?? "").trim())).map(j => j.effective_date.slice(0, 10)));
   const rates = !previous && legacy.size ? await incomeRates(rows, frozen, ecb, legacy) : {};
-  const source = { scope, start, covered, list, given, income: incomeAccounts(chart), known: movements(rows, rates), valuations: factsOf("valuation", scope),
+  const source = { scope, start, covered, list, given, investments: investmentAccounts(chart), income: incomeAccounts(chart),
+    expenses: new Set(chart.filter(a => a.account_type_est === "Kulud").map(a => a.id)),
+    known: movements(rows, rates), valuations: factsOf("valuation", scope),
     isCovered: coveredAccounts(chart), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)), rates, ...(!previous ? { earlier: rows } : {}) };
   const hints = handHints(source, rows, chart, reading, frozen, ecb);
   const evidence = await brokerJournals(api, journals, scope, start, hints);

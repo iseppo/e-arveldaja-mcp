@@ -7,14 +7,13 @@ import { addUtcDays } from "../date-utils.js";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type LotsFact, type StartFact, type ValuationFact } from "./account-facts.js";
-import { canonicalPoolPostings, isPosting, journalBrokerNetCents, samePostings } from "./journal-evidence.js";
+import { canonicalPoolPostings, isPosting, journalBrokerNetCents } from "./journal-evidence.js";
 import { brokerReferences, factsShown, inOverlap, isReplacement, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
-import { claimOf, isActivityReference, isUnchanged, legacyIncome, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
-import { earlierPool, earlierTrades, type EarlierPoolRecord } from "./earlier-records.js";
-import { agreesToCent } from "./fx.js";
-import { statementDayOf } from "./pool-order.js";
-import { lightyearTimestampSeconds, type AccountStatementRow } from "./csv.js";
+import { claimOf, isUnchanged, legacyNumber, numberDigest, type IsCovered } from "./numbers.js";
+import { earlierMatches, numberOf, onBroker } from "./earlier-matches.js";
+import { changedIncomeAmounts } from "./income-deductions.js";
+import type { AccountStatementRow } from "./csv.js";
 import type { Movement } from "./movements.js";
 import { buyFeeCents, tradeFeeInEur, type InvestmentTrade } from "./trade-extraction.js";
 
@@ -30,7 +29,7 @@ import { buyFeeCents, tradeFeeInEur, type InvestmentTrade } from "./trade-extrac
  */
 export type State =
   | { state: "booked"; by: "tool" | "owner"; ids: number[] }
-  | { state: "disputed"; ids: number[]; message: string; asked?: true }
+  | { state: "disputed"; ids: number[]; message: string; asked?: true; proximityOnly?: true }
   | { state: "open" }
   | { state: "none" };
 
@@ -120,7 +119,7 @@ export function ordersEvidence(coverage: Coverage, orders: Movement[], since: st
     } };
 }
 
-const wrap = (text: string) => wrapUntrustedOcr(text) ?? "", numberOf = (journal: Journal) => String(journal.document_number ?? "").trim();
+const wrap = (text: string) => wrapUntrustedOcr(text) ?? "";
 /** What the owner looked at. A change of title alone does not reopen the question. */
 export const entryDigest = (journal: Journal): string => sha([journal.id, journal.registered === true, journal.effective_date.slice(0, 10), journal.cl_currencies_id ?? "EUR", (journal.postings ?? []).filter(posting => posting.is_deleted !== true)
   .map(({ accounts_id, accounts_dimensions_id, type, amount, base_amount, cl_currencies_id }) => [accounts_id, accounts_dimensions_id ?? null, type, amount, base_amount ?? null, cl_currencies_id ?? null].join("|")).sort()]);
@@ -173,30 +172,6 @@ export async function brokerJournals(api: ApiContext, listed: readonly Journal[]
   }
   const byId = (a: Journal, b: Journal) => a.id! - b.id!;
   return { journals: journals.sort(byId), unread: unread.sort(byId), drafts: drafts.sort(byId), possible, brokerless, saved };
-}
-const onBroker = (journal: Journal, scope: AccountScope) => journal.postings?.some(p => isPosting(p, scope.broker_account, scope.broker_dimension_id));
-
-/** A net receipt alone cannot establish the gross income or its deductions. */
-function legacyIncomeMatches(m: Movement, journal: Journal, scope: AccountScope, paid: number, held?: EarlierPoolRecord) {
-  const { tax, fee } = m.incomeParts ?? {}, net = m.usd ?? m.eur;
-  if (!net || net < 0 || tax === undefined || fee === undefined || tax < 0 || fee < 0 || m.gross !== net + tax + fee) return false;
-  try {
-    const live = canonicalPoolPostings(journal.postings ?? [], journal);
-    if (held?.postings !== undefined && (!Array.isArray(held.postings) || !samePostings(live, held.postings))) return false;
-    const other = live.filter(p => !isPosting(p, scope.broker_account, scope.broker_dimension_id));
-    const credits = other.filter(p => p.type === "C"), debits = other.filter(p => p.type === "D").map(p => p.amount_cents).sort((a, b) => a - b);
-    if (live.length !== other.length + 1 || credits.length !== 1 || credits[0]!.amount_cents !== paid + debits.reduce((a, b) => a + b, 0)) return false;
-    const deductions = [tax, fee].filter(value => value > 0).sort((a, b) => a - b);
-    if (debits.length !== deductions.length) return false;
-    if (!m.usd) return deductions.every((value, i) => value === debits[i]);
-    // Historical FX can differ from today's lookup. Each rounded amount must admit the same EUR per USD rate.
-    let low = (paid - 0.5) / net, high = (paid + 0.5) / net;
-    for (const [i, value] of deductions.entries()) {
-      low = Math.max(low, (debits[i]! - 0.5) / value);
-      high = Math.min(high, (debits[i]! + 0.5) / value);
-    }
-    return low < high;
-  } catch { return false; }
 }
 
 /** An entry can book a movement dated up to two months before it (a monthly entry) or a week after it. */
@@ -252,6 +227,8 @@ export function coverageOf(input: {
   given?: readonly GivenAnswer[];
   /** Only the first opening preview can use references from before movement keys. */
   earlier?: readonly AccountStatementRow[];
+  investments?: ReadonlySet<number>;
+  expenses?: ReadonlySet<number>;
 }): Coverage {
   const { scope, start, covered } = input, since = start.as_of, broker = { broker_account: scope.broker_account, broker_dimension_id: scope.broker_dimension_id };
   const all = new Map(input.known.filter(row => row.date > since && row.part_of === undefined).map(row => [row.reference, row]));
@@ -282,117 +259,7 @@ export function coverageOf(input: {
   // 1. What an unchanged journal of these tools says itself.
   const claims = new Map<string, number[]>(), entries = new Map<number, Entry>(), byId = new Map(input.journals.map(journal => [journal.id!, journal])), ourKeys = new Map<number, string[]>();
   const push = <K, V>(map: Map<K, V[]>, key: K, value: V) => { map.set(key, [...map.get(key) ?? [], value]); };
-  const earlier = new Map<string, number[]>();
-  if (input.earlier) {
-    const keys = new Map(input.earlier.map(row => [row.broker_reference ?? row.reference, row.reference]));
-    // MCP generates local names because activity has no broker reference.
-    // Only then may a dated amount bridge two different names.
-    const localKeys = new Set(input.earlier.filter(row => isActivityReference(row.broker_reference ?? row.reference)).map(row => row.reference));
-    const compatible = (ref: string, key: string) => keys.has(ref) ? keys.get(ref) === key : isActivityReference(ref) || localKeys.has(key);
-    // A reference narrows the search but cannot prove an amount. Use the same
-    // dated cash checks for CSV and MCP, one order per summary row.
-    const byDay = new Map<string, Movement[]>(), matches = new Map<string, number[]>();
-    for (const row of input.known) push(byDay, row.date, row);
-    const pool = new Map(earlierPool(scope).filter(row => row.state === "committed" && row.ref && (row.journal_id == null || byId.get(row.journal_id)?.registered)).map(row => [row.ref!, row]));
-    const journalRefs = new Map<string, number[]>();
-    for (const journal of [...input.journals, ...input.unread]) push(journalRefs, numberOf(journal).replace(/^LY:/, ""), journal.id!);
-    const uniqueJournal = (ref: string, id: number) => journalRefs.get(ref)?.length === 1 && journalRefs.get(ref)![0] === id;
-    const conversionNet = new Map<string, { id: number; date: string; paid: number }>();
-    const converted = new Map<string, string>();
-    const times = new Map(input.earlier.map(row => [row.reference, lightyearTimestampSeconds(row.date)]));
-    const match = (date: string, paid: number, id: number, ref: string, type: string, quantity?: number, ticker?: string, ts = pool.get(ref)?.ts) => {
-      const day = byDay.get(date) ?? [];
-      // Older versions could fund one order partly from USD and partly from a conversion.
-      const held = pool.get(ref), exchanged = paid - (held?.eur_cents ?? 0);
-      if (held?.journal_id != null && held.journal_id !== id) return;
-      const conversion = converted.get(ref);
-      const conversions = day.filter(c => c.kind === "conversion" && c.eur === exchanged && (!conversion || compatible(conversion, c.reference)));
-      // Several exchanges of one day can cost the same EUR. Only one with the USD of the movement can have paid for it.
-      const paidBy = new Map<Movement, Movement[]>();
-      let candidates = day.filter(m => {
-        if (!compatible(ref, m.reference)) return false;
-        if (type === "income") {
-          if (m.kind !== "income" || paid <= 0 || !legacyIncomeMatches(m, byId.get(id)!, scope, paid, held)) return false;
-        } else if (m.trade?.type !== type || m.trade.quantity !== quantity || m.trade.ticker !== ticker) return false;
-        if (type === "income" && held?.kind === "distribution_in")
-          return held.journal_id === id && statementDayOf(held.ts) === date && held.usd_cents === m.usd && held.eur_cents === paid;
-        if (!m.usd || (type === "income" && !converted.has(ref))) return m.eur === paid;
-        if (exchanged === 0) return m.usd === held?.usd_cents;
-        const paying = conversions.filter(({ usd }) => usd && agreesToCent(m.usd! / 100, ((held?.usd_cents ?? 0) - usd) / 100));
-        if (paying.length) paidBy.set(m, paying);
-        return paying.length > 0;
-      });
-      // Movements of one day can have the same amounts. The recorded second then tells them apart, and never replaces an amount.
-      if (candidates.length > 1 && ts !== undefined) candidates = candidates.filter(m => times.get(m.reference) === ts);
-      if (candidates.length !== 1) return;
-      const paying = paidBy.get(candidates[0]!) ?? conversions;
-      if (paidBy.has(candidates[0]!) && paying.length !== 1) return;
-      const exchange = paying.length === 1 ? paying[0] : undefined;
-      push(matches, candidates[0]!.reference, id);
-      if (exchange && converted.has(ref)) push(matches, exchange.reference, id);
-    };
-    const summaries = new Set<number>();
-    for (const trade of earlierTrades()) {
-      const id = trade.journal_id;
-      if (!id || (trade.lightyear_account && trade.lightyear_account !== scope.lightyear_account)) continue;
-      const journal = byId.get(id);
-      if (!journal?.registered || journal.effective_date.slice(0, 10) !== trade.date) continue;
-      if (trade.conversion_reference) converted.set(trade.reference, trade.conversion_reference);
-      const rows = trade.mixed_summary?.rows ?? trade.monthly_summary?.rows;
-      if (!rows) continue;
-      summaries.add(id);
-      if (!uniqueJournal(trade.reference, id) || new Set(rows.map(row => row.reference)).size !== rows.length) continue;
-      const members = rows.map(row => {
-        const paid = "cash_eur" in row ? -Math.round(row.cash_eur * 100)
-          : Array.isArray(row.postings) && row.postings.every(Array.isArray)
-            ? row.postings.reduce((sum, [account, dimension, side, cents]) => account === scope.broker_account && dimension === scope.broker_dimension_id
-              ? sum + (side === "D" ? cents : -cents) : sum, 0) : NaN;
-        return { row, paid };
-      });
-      try {
-        if (members.reduce((sum, member) => sum + member.paid, 0) !== journalBrokerNetCents(journal, broker)) continue;
-      } catch { continue; }
-      for (const { row, paid } of members) {
-        const ts = lightyearTimestampSeconds("cash_eur" in row ? row.datetime ?? "" : `${row.date.split("-").reverse().join("/")} ${row.time}`) ?? undefined;
-        if ("cash_eur" in row) match(row.date, paid, id, row.reference, "Buy", row.quantity, row.ticker, ts);
-        else {
-          if (row.conversion_reference) converted.set(row.reference, row.conversion_reference);
-          if (row.tradeType === "Conversion") conversionNet.set(row.reference, { id, date: row.date, paid });
-          else match(row.date, paid, id, row.reference, row.tradeType, row.quantity, row.ticker, ts);
-        }
-      }
-    }
-    for (const [ref, row] of pool) {
-      if (row.kind === "conversion_out" || row.kind === "conversion_in") {
-        // The saved broker amount describes the original write. A monthly
-        // journal must also have a verified member for this particular event.
-        const id = row.journal_id, date = statementDayOf(row.ts);
-        if (id == null) continue;
-        const journal = byId.get(id), member = conversionNet.get(ref);
-        if (!journal?.registered || !onBroker(journal, scope) || journal.effective_date.slice(0, 10) !== row.effective_date) continue;
-        if (summaries.has(id) || member) {
-          if (member?.id !== id || member.date !== date) continue;
-        } else if (row.effective_date !== date || !uniqueJournal(ref, id)) continue;
-        let live: number;
-        try { live = journalBrokerNetCents(journal, broker); } catch { continue; }
-        if (live !== row.journal_broker_net_cents) continue;
-        const net = member?.paid ?? live;
-        const conversions = byDay.get(date)?.filter(m => compatible(ref, m.reference) && m.kind === "conversion" && m.usd === row.usd_cents && m.eur === net - row.eur_cents);
-        if (conversions?.length === 1) push(matches, conversions[0]!.reference, id);
-      }
-    }
-    for (const j of input.journals) {
-      if (!j.registered || summaries.has(j.id!) || !legacyNumber(numberOf(j)) || !onBroker(j, scope)) continue;
-      const income = legacyIncome(numberOf(j));
-      const title = /^Lightyear (Buy|Sell): (\S+) (\S+)/.exec(j.title ?? "");
-      if (!income && (!title || !/^(?:LY:)?OR-/.test(numberOf(j)))) continue;
-      let paid: number;
-      try { paid = journalBrokerNetCents(j, broker); } catch { continue; }
-      const date = j.effective_date.slice(0, 10);
-      match(date, paid, j.id!, numberOf(j).replace(/^LY:/, ""), income ? "income" : title![1]!, Number(title?.[2]), title?.[3]);
-    }
-    for (const [key, ids] of matches) if (ids.length === 1 && !earlier.has(key)) earlier.set(key, ids);
-  }
+  const earlier = earlierMatches(input, byId);
   const brokerKeys = new Map<string, string[]>();
   for (const [key, entry] of input.list) if (!entry.pending) for (const ref of new Set(brokerReferences(entry))) push(brokerKeys, ref, key);
   const conflicting = new Set([...brokerKeys.values()].filter(keys => {
@@ -496,7 +363,14 @@ export function coverageOf(input: {
       replacements.set(key, peers);
       if (peers.length) for (const peer of [key, ...peers]) displaced.add(peer);
     }
-    const correction = !!unchanged && names.some(key => key && list.get(key)?.changed);
+    const receipt = unchanged && claim.kind === "movement" && !saved && list.get(claim.key)?.count === 1 && moves.get(claim.key);
+    // When the number already binds every posting, no result leg was editable.
+    const changedReceipt = !!receipt && receipt.kind === "income" &&
+      journal.postings?.some(p => !p.is_deleted && !input.isCovered(p.accounts_id)) &&
+      changedIncomeAmounts(journal, receipt, scope, input.rates);
+    if (changedReceipt === "additional_fee") notes.push(`Check entry ${id}. Its gross income and fee exceed the receipt by the same amount. The cash is still counted as booked.`);
+    if (changedReceipt === true) notes.push(`Check entry ${id}. Its gross income, withholding or fee differs from the receipt. Correct the amounts or identify the entries that together settle the payment.`);
+    const correction = changedReceipt === true || (!!unchanged && names.some(key => key && list.get(key)?.changed));
     if (unchanged && !saved && !correction) {
       if (last <= since && id <= start.last_journal_id) return "confirmed";
       // Lightyear does not show the movement, although all of that day has been read.
@@ -625,7 +499,10 @@ export function coverageOf(input: {
       : changedAmounts ? "Lightyear now shows it with other amounts" : "the Lightyear readings disagree about this movement";
     const gone = (lost.get(key) ?? []).filter(id => own.length ? own.some(owner => !inForce.get(owner)?.missing?.includes(`${key}|${id}`))
       : !byId.has(id) && savedOf.get(id)?.claims?.some(([ref, journal]) => ref === key && tool.includes(journal)));
-    const disputed = (ids: readonly number[], message: string, isAsked = naming_.length + near_.length > 0): State => ({ state: "disputed", ids: [...new Set([...ids, ...naming_, ...near_])], message: isAsked && !message ? askText([...naming_, ...near_]) : message, ...(isAsked ? { asked: true as const } : {}) });
+    const disputed = (ids: readonly number[], message: string, isAsked = naming_.length + near_.length > 0): State => ({
+      state: "disputed", ids: [...new Set([...ids, ...naming_, ...near_])],
+      message: isAsked && !message ? askText([...naming_, ...near_]) : message, ...(isAsked ? { asked: true as const } : {}),
+    });
     const open = (): State => {
       if (occupied.has(key)) return disputed([occupied.get(key)!], `Entry ${occupied.get(key)} still has this movement's number but books something else. Ask the owner to renumber it and preview again.`);
       if (listed?.changed) {
@@ -635,10 +512,20 @@ export function coverageOf(input: {
         const retry = until ? ` A CSV had no export date. To confirm the original payment, read MCP activity on a later day, or use a CSV exported after ${until} with statement_exported_on.` : "";
         return disputed(tool, `${wrap(row.title ?? key)}. ${reason}.${retry} Compare it with Lightyear and book it by hand if needed, then answer the question about that entry, or confirm a later start.`);
       }
-      const valuation = approved.get(key);
-      if (valuation && !valuation.has_journal) return near_.length ? disputed([], "") : { state: "booked", by: "tool", ids: [] };
       const unread = input.unread.filter(journal => isNear(row, { date: journal.effective_date.slice(0, 10) }));
-      return near_.length ? disputed([], "") : unread.length ? disputed(unread.map(journal => journal.id!), `Entry ${names(unread.map(journal => journal.id!))} may already book this row, but it could not be read. Repeat later.`) : { state: "open" };
+      // Only a nearby manual journal, never a named claim or a changed tool
+      // entry. This remains disputed for all ordinary booking operations.
+      const nearby = (): State => {
+        const state = disputed([], "");
+        if (state.state === "disputed" && !naming_.length && !unread.length && near_.every(id => {
+          const entry = entries.get(id);
+          return entry?.journal.registered && !entry.ours && !entry.correction && !savedOf.has(id);
+        })) state.proximityOnly = true;
+        return state;
+      };
+      const valuation = approved.get(key);
+      if (valuation && !valuation.has_journal) return near_.length ? nearby() : { state: "booked", by: "tool", ids: [] };
+      return near_.length ? nearby() : unread.length ? disputed(unread.map(journal => journal.id!), `Entry ${names(unread.map(journal => journal.id!))} may already book this row, but it could not be read. Repeat later.`) : { state: "open" };
     };
     const state: State = list.get(key)?.parts.some(part => conflicting.has(part.rows[0]!.reference))
       ? disputed([...tool, ...own], "The same broker reference identifies different movements. Check the original statement, correct the books and confirm a new start after them.")

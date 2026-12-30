@@ -456,6 +456,10 @@ export function extractTrades(rows: AccountStatementRow[]): TradeExtractionResul
     }
     const eurConv = eurRows[0]!;
     const foreignConv = foreignRows[0]!;
+    if (eurConv.date.trim() !== foreignConv.date.trim()) {
+      failures.set(trade, { reason: fxReason("invalid_conversion_pair"), conversionRef: ref });
+      continue;
+    }
     const conversionFailure = validateConversionAmounts(eurConv, foreignConv);
     if (conversionFailure) { failures.set(trade, { reason: conversionFailure, conversionRef: ref }); continue; }
     const resolution = resolveFxPair(Math.abs(eurConv.net_amount), Math.abs(foreignConv.net_amount), [eurConv.fx_rate, foreignConv.fx_rate]);

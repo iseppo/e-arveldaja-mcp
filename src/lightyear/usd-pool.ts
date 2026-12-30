@@ -22,7 +22,7 @@ export type UsdPoolReviewCode =
   | "usd_pool_row_unplaceable";
 
 export const USD_POOL_REVIEW_MESSAGES: Record<UsdPoolReviewCode, string> = {
-  usd_pool_source_unbound: "The USD amounts must be in whole cents. Check the original statement before booking.",
+  usd_pool_source_unbound: "USD amounts and both legs of a USD conversion must be in whole cents. Check the original statement before booking.",
   usd_pool_unavailable: "Cannot check prior Lightyear bookings. Restore the company's rules folder (EARVELDAJA_RULES_DIR, or the .data folder beside EARVELDAJA_RULES_FILE) including its USD history, then preview again. Reconcile existing bookings before proceeding. Never reset history to clear a hold.",
   usd_pool_account_unknown: "The Lightyear account could not be read from the statement file name (AccountStatement-LY-<ACCOUNT>-…); pass lightyear_account.",
   usd_pool_event_unregistered: "Check the draft before valuing the USD. If unrelated, answer its question with books: []. Otherwise check and register the entry first.",
@@ -156,6 +156,27 @@ export function replayUsdOpening(
   /** The same replay for another currency's cash + fund units (the opening's EUR position). */
   currency = "USD",
   initial?: Pick<OpeningReplaySummary, "cash_cents" | "fund_units_cents">,
+) {
+  return replayOpening(rows, untilTs, fundTickers, currency, initial, false);
+}
+
+/** Only for comparison against a separately supplied historical cash AND fund
+ * close. A cash shortfall may be covered by existing fund units temporarily. */
+export function replayEurForHistoricalClose(
+  rows: readonly OpeningReplayRow[],
+  untilTs: number,
+  fundTickers: ReadonlySet<string>,
+) {
+  return replayOpening(rows, untilTs, fundTickers, "EUR", undefined, true);
+}
+
+function replayOpening(
+  rows: readonly OpeningReplayRow[],
+  untilTs: number,
+  fundTickers: ReadonlySet<string>,
+  currency: string,
+  initial: Pick<OpeningReplaySummary, "cash_cents" | "fund_units_cents"> | undefined,
+  historicalClose: boolean,
 ): { ok: true; value: OpeningReplaySummary } | { ok: false; code: UsdPoolReviewCode; detail: string; failure: OpeningReplayFailure } {
   function failed(reason: OpeningReplayFailure["reason"], row: OpeningReplayRow, value?: number) {
     return {
@@ -188,7 +209,8 @@ export function replayUsdOpening(
         cash += delta;
       }
     }
-    if (cash < 0 || units < 0) return {
+    const covered = historicalClose && index < ordered.length && cash + units >= 0;
+    if ((cash < 0 && !covered) || units < 0) return {
       ok: false, code: "usd_pool_opening_replay_unproven", detail: String(ts),
       failure: { currency, reason: cash < 0 ? "negative_cash" : "negative_fund_units", ts, cash_cents: cash, fund_units_cents: units },
     };

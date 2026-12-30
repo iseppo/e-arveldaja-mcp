@@ -119,7 +119,9 @@ export async function readSource(params: {
           rows = read(addUtcDays(since, 1));
           notes.push(`Something up to the start line cannot be read, so movements that appear late before it are not noticed: ${error.message}`);
         }
-        return { rows, from: activity.readFrom, through, observedOn: input.booked_through, readOn: today, currentActivity: activity.reconciled && activity.evidence.current_coverage };
+        // A cached page may predate a correction seen later on the same UTC day.
+        return { rows, from: activity.readFrom, through, observedOn: input.booked_through, readOn: today,
+          currentActivity: !activity.cached && activity.reconciled && activity.evidence.current_coverage };
       },
     };
   }

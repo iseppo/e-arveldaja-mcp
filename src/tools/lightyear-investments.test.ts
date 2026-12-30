@@ -1150,9 +1150,9 @@ describe("lightyear investments tools", () => {
     // number and skips. Without the duplicate guard, a foreign-currency Buy
     // would post both the trade and the conversion twice.
     const csvBytes = buildStatementCsv([
-      ["10/11/2025 13:40:29", "CN-GU9UMA8EDX", "", "", "Conversion", "", "EUR", "", "-1126.28", "1.15709", "0.00", "-1126.28", ""],
-      ["10/11/2025 13:40:29", "CN-GU9UMA8EDX", "", "", "Conversion", "", "GBP", "", "1307.80", "0.86423", "4.58", "1303.22", ""],
-      ["10/11/2025 13:50:00", "OR-GBPBUY1", "AAPL", "US0378331005", "Buy", "5.000000000", "GBP", "261.560000000", "1307.80", "", "0.00", "1307.80", ""],
+      ["10/11/2025 13:40:29", "CN-GU9UMA8EDX", "", "", "Conversion", "", "EUR", "", "-1130.24", "1.15709", "3.96", "-1126.28", ""],
+      ["10/11/2025 13:40:29", "CN-GU9UMA8EDX", "", "", "Conversion", "", "GBP", "", "1303.22", "0.86423", "0.00", "1303.22", ""],
+      ["10/11/2025 13:50:00", "OR-GBPBUY1", "AAPL", "US0378331005", "Buy", "5.000000000", "GBP", "260.644000000", "1303.22", "", "0.00", "1303.22", ""],
     ]);
 
     // First pass — no journals yet, expect the trade to book.
@@ -3659,6 +3659,21 @@ describe("H16 Lightyear handler provenance", () => {
       expect.objectContaining({ reference: "OR-H16-LEGACY", status: "skipped", skip_reason: "The statement date is not a valid calendar day." }),
     ]);
     expect(booking.api.journals.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["receiving fee on a buy", h16Pair({ conversionFeeSide: "GBP" }), "conversion_fee_conflict"],
+    ["receiving fee on a sell", h16Pair({ tradeType: "Sell", conversionFeeSide: "EUR" }), "conversion_fee_conflict"],
+    ["legs on different days", h16Pair().map((row, i) => i ? row : ["08/03/2026 13:40:29", ...row.slice(1)]), "invalid_conversion_pair"],
+  ] as const)("H16 holds a direct trade conversion with %s", async (_label, rows, reason) => {
+    mockedReadFile.mockResolvedValue(buildStatementCsv(rows));
+    const { api, handler } = setupLightyearTool("book_lightyear_trades");
+    const result = await handler({
+      file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: false,
+    });
+    const payload = parseToolPayload<lightyearInvestments.LightyearTradesPayload>(result.content[0]!.text);
+    expect(payload.warnings?.join("\n")).toContain(`FX review [${reason}]`);
+    expect(api.journals.create).not.toHaveBeenCalled();
   });
 
   it("H16 legacy-trade-shortlist books the cent-rounded conversion through the public handler", async () => {

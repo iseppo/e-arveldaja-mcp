@@ -147,7 +147,7 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
         expect(factsOf("unfinished")).toHaveLength(1);
       }
       const { dry, exec } = await env.book(method);
-      if (["missing", "wrong date", "changed postings"].includes(mode)) {
+      if (["missing", "wrong date", "wrong method", "changed postings"].includes(mode)) {
         expect(dry.payload).toMatchObject({ category: "lightyear_write_unfinished" });
         expect(dry.payload.plan_handle).toBeUndefined();
         expect(factsOf("unfinished")).toHaveLength(1);
@@ -183,6 +183,13 @@ describe("book_lightyear_trades — USD sells kept in USD and pool-paid buys", (
       if (mode === "changed statement") load([buy("16/03/2026 14:16:27", "OR-TESTLATE", "65")]);
       if (mode === "duplicate statement row") load([...statementRows, [statementRows[0]![0]!, "OR-SECOND", ...statementRows[0]!.slice(2)]]);
       const { dry } = await env.book(method);
+      if (mode === "wrong title") {
+        // A later edit is allowed only after the original write was verified.
+        expect(dry.payload).toMatchObject({ category: "lightyear_write_unfinished" });
+        expect(dry.payload.plan_handle).toBeUndefined();
+        expect(env.create).toHaveBeenCalledOnce();
+        return;
+      }
       expect(dry.payload.created).toBe(0);
       if (mode.includes("statement")) expect(dry.payload.skipped).toBeGreaterThan(0);
       else expect(dry.payload.pending_duplicate_journal_ids).toEqual([9001]);

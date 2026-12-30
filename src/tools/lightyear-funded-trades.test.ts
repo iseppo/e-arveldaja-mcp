@@ -427,6 +427,23 @@ describe("book_lightyear_trades — astra review 2026-11-04", () => {
   // A later 10 USD buy paid 100 % from the pool: it must not be valued past a held earlier spend.
   const LATER_BUY = ["21/10/2026 10:00:00", "OR-TESTLATER1", "NVDA", "US67066G1040", "Buy", "0.05", "USD", "200", "10.00", "0", "0", "10.00", "0"];
 
+  it.each([
+    ["-101.01", "1.005", "-100"],
+    ["-101.005", "1.005", "-100"],
+    ["-100.01", "0", "-100"],
+  ])("holds inconsistent EUR funding (%s gross, %s fee, %s net) before downstream USD spending", async (gross, fee, net) => {
+    loadStatement([
+      ["19/10/2026 14:43:48", "CN-TESTFUND1", "", "", "Conversion", "0", "EUR", "0", gross, "1.25", fee, net, "0"],
+      ["19/10/2026 14:43:48", "CN-TESTFUND1", "", "", "Conversion", "0", "USD", "0", "125", "0.8", "0", "125", "0"],
+      LATER_BUY,
+    ]);
+    const env = setup({ pool: [opening(0, 0, "1")], fetch: rateFetch("1") });
+    const { dry } = await env.book();
+    expect(resultFor(dry.payload, "CN-TESTFUND1")).toMatchObject({ status: "skipped" });
+    expect(resultFor(dry.payload, "OR-TESTLATER1")).toMatchObject({ status: "skipped" });
+    expect(env.created).toHaveLength(0);
+  });
+
   it("#1 a fee on the conversion's receiving USD leg never reaches the pool", async () => {
     // EUR 80 buys USD 101, of which 100 arrive: 79.21 of the EUR is in them, 0.79 is the fee.
     loadStatement([

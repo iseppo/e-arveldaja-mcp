@@ -1241,6 +1241,7 @@ const LightyearOwnEntryQuestionSchema = z.strictObject({
 });
 
 const LightyearTradesPayloadSchema = z.strictObject({
+  registered_journal_ids: z.array(z.number()).optional(),
   blocked_journal_ids: z.array(z.number()).optional(),
   blocked_journals: z.array(z.strictObject({ journal_id: z.number(), confirmation_blocked: z.literal(true), reference: z.string().optional(), approved_effective_date: z.string().optional() })).optional(),
   unconfirmed_journal_ids: z.array(z.number()).optional(),
@@ -1320,6 +1321,7 @@ const LightyearTradesPayloadSchema = z.strictObject({
 });
 
 const LightyearDistributionsPayloadSchema = z.strictObject({
+  registered_journal_ids: z.array(z.number()).optional(),
   blocked_journal_ids: z.array(z.number()).optional(),
   blocked_journals: z.array(z.strictObject({ journal_id: z.number(), confirmation_blocked: z.literal(true), reference: z.string().optional(), approved_effective_date: z.string().optional() })).optional(),
   unconfirmed_journal_ids: z.array(z.number()).optional(),

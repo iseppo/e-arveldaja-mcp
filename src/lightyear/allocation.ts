@@ -54,7 +54,10 @@ export function allocate<T extends UsdStep, R>(coverage: Books, rows: T[],
     if (group.by === "owner" && kind === "income") {
       const net = !first ? cash : typeof first.value === "object" && "cents" in first.value ? first.value.cents : undefined;
       if (net === undefined) { fail(group, "has no verified ECB value."); continue; }
-      if (!netReceipt(posted, net, first ? first.gross ?? net : undefined)) {
+      // The EUR rounding allowance must not accept a small gross payment
+      // in place of its net when the entire deduction is one or two cents.
+      const gross = coverage.movements?.get(group.keys[0]!)?.gross;
+      if ((!first && posted === gross && gross !== net) || !netReceipt(posted, net, first ? first.gross ?? net : undefined)) {
         fail(group, `shows ${euros(posted)} EUR instead of the net ${euros(net)} EUR. Check for a missing ${posted < net ? "gross receipt" : "withholding"}.`);
         continue;
       }

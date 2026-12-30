@@ -7,7 +7,8 @@ import { keyed } from "./movement-key.js";
 // gains report does not cover these, so we book buy/sell only for EUR-denominated
 // sweeps where proceeds equal cost basis 1:1. Non-EUR sweeps (e.g. ICSUSSDP in USD)
 // would need a proper cost-basis source to avoid FX drift on the investment account.
-export const KNOWN_CASH_EQUIVALENT_TICKERS = new Set(["BRICEKSP", "ICSUSSDP"]);
+export const CASH_FUND_BY_CURRENCY = { EUR: "BRICEKSP", USD: "ICSUSSDP" } as const;
+export const KNOWN_CASH_EQUIVALENT_TICKERS = new Set<string>(Object.values(CASH_FUND_BY_CURRENCY));
 
 export function isCashEquivalentTicker(ticker: string): boolean {
   return KNOWN_CASH_EQUIVALENT_TICKERS.has(ticker);

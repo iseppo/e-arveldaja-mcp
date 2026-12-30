@@ -101,6 +101,7 @@ export const pendingDrafts = ({ groups, questions }: Pick<Coverage, "groups" | "
  * account silently disagrees with the statement. Name the created ids and the confirm call.
  */
 export interface LightyearDraftConfirmationFields {
+  registered_journal_ids?: number[];
   blocked_journal_ids?: number[];
   blocked_journals?: Array<{ journal_id: number; confirmation_blocked: true; reference?: string; approved_effective_date?: string }>;
   unconfirmed_journal_ids?: number[];
@@ -122,19 +123,24 @@ export function draftConfirmationFields(
   const blockedById = new Map(rows.filter(row => row.confirmation_blocked).map(row => [row.journal_id, row]));
   const blocked = [...blockedById.values()];
   const blockedIds = [...blockedById.keys()];
-  const createdIds = rows.filter(row => row.status === "created" && !blockedById.has(row.journal_id)).map(row => row.journal_id);
-  const created = new Set(createdIds);
+  const verified = rows.filter(row => row.status === "created" && !blockedById.has(row.journal_id));
+  const registeredIds = verified.filter(row => row.registered === true).map(row => row.journal_id);
+  const createdIds = verified.filter(row => row.registered !== true).map(row => row.journal_id);
+  const created = new Set([...createdIds, ...registeredIds]);
+  const unknown = results.some(row => row.status === "indeterminate" && row.journal_id === undefined);
   const pending = (opts.pendingDuplicates ?? []).filter(draft => !created.has(draft.journal_id) && !blockedById.has(draft.journal_id));
-  if (!createdIds.length && !pending.length && !blocked.length) {
+  if (!created.size && !pending.length && !blocked.length && !unknown) {
     return { note: "No new journal entries were created and no earlier Lightyear drafts are pending." };
   }
   const parts: string[] = [];
+  if (unknown) parts.push("A journal may have been saved without a response. Do not recreate or confirm it. Repeat the preview and reconcile the uncertain entry first.");
+  if (registeredIds.length) parts.push(`Journal IDs ${registeredIds.join(", ")} are already registered. Do not confirm them again.`);
   if (blocked.length) {
     parts.push(`Journal IDs ${blockedIds.join(", ")} require manual review. Read each with get_journal and compare the document number, date, accounts, dimensions and EUR amounts with the approved entry. Then make a new preview. Do not recreate or substitute another ID. Confirm only after verification and separate owner approval.`);
   }
   if (createdIds.length) {
     parts.push(`${createdIds.length} journal entr${createdIds.length === 1 ? "y was" : "ies were"} created as DRAFTS. Balances and reports exclude drafts until they are registered — offer the user to confirm them now.`);
-  } else if (!blocked.length) {
+  } else if (!blocked.length && !unknown && !registeredIds.length) {
     parts.push("No new journal entries were created.");
   }
   if (pending.length) {
@@ -152,6 +158,7 @@ export function draftConfirmationFields(
         ...(typeof row.reference === "string" ? { reference: row.reference } : {}), ...(typeof row.date === "string" ? { approved_effective_date: row.date } : {}),
       })),
     } : {}),
+    ...(registeredIds.length ? { registered_journal_ids: registeredIds } : {}),
     ...(createdIds.length ? { unconfirmed_journal_ids: createdIds } : {}),
     ...(pending.length ? { pending_duplicate_journal_ids: pending.map(draft => draft.journal_id), pending_duplicate_journals: pending } : {}),
     note: parts.join(" "),
@@ -170,8 +177,9 @@ function previewConfirmationFields(pendingDuplicates?: readonly LightyearPending
 }
 
 /** What a run created for one command, as fields of its result row. */
-const createdFields = (created: { journal_id?: number; status: string; upstream_detail?: string; confirmation_blocked?: true } | undefined) => ({
+const createdFields = (created: ReturnType<CreatedByIndex["get"]>) => ({
   status: created?.status ?? "not_created",
+  ...(created?.registered ? { registered: true } : {}),
   ...(created?.confirmation_blocked ? { confirmation_blocked: true as const } : {}),
   ...(created?.journal_id !== undefined ? { journal_id: created.journal_id } : {}),
   ...(created?.upstream_detail !== undefined ? { upstream_detail: created.upstream_detail } : {}),

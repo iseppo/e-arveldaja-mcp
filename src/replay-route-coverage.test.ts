@@ -13,6 +13,7 @@ import { z } from "zod";
 import { lightyearFixtures } from "./__fixtures__/replay-lightyear-fixtures.js";
 import { presenterFixtures, toolRunFixtures, type RouteFixture } from "./__fixtures__/replay-route-fixtures.js";
 import { ROUTE_IDS, ROUTES, validateRoute } from "../scripts/replay/routes.js";
+import { normalizeDecisions } from "../scripts/replay/decisions.js";
 import { coverageRequirements, unreachedLeaves } from "../scripts/replay/coverage.js";
 import { OPEN_RECORDS } from "../scripts/replay/open-records.js";
 import { elementOf, nodeKind, recordValueOf, schemaNodes, shapeOf, tupleItemsOf, unionMembers } from "../scripts/replay/schema-walk.js";
@@ -111,13 +112,28 @@ describe("replay route inventories", () => {
  * `toMcpJson(` site, or one whose call changes, fails until it is classified.
  */
 const LIGHTYEAR_ANSWER_SITES: ReadonlyArray<{ site: string; tool: keyof typeof ROUTES; variants: readonly string[] } | { site: string; notDryRun: string }> = [
-  { site: 'toMcpJson({ status: "opening_confirmation_required",', tool: "book_lightyear_trades", variants: ["opening_question"] },
+  { site: 'toMcpJson({ status: review?.differences ?', tool: "book_lightyear_trades", variants: ["opening_question"] },
   { site: 'toMcpJson(renderTradesPayload({ mode: "DRY_RUN",', tool: "book_lightyear_trades", variants: ["trade_run"] },
   { site: 'toMcpJson(renderTradesPayload({ mode: "EXECUTED",', notDryRun: "the execute branch (dry_run false with a plan handle)" },
   { site: "toMcpJson(payload)", tool: "book_lightyear_distributions", variants: ["distribution_run", "zero_bookable"] },
 ];
 
 describe("replay route variants", () => {
+  it("only a reviewed Lightyear opening without confirmed differences can carry a confirmation", () => {
+    const route = ROUTES.book_lightyear_trades;
+    const answer = (name: string) => toolRuns.find(f => f.route === route.id && f.name === name)!.payload as Record<string, unknown>;
+    const estimate = answer("MCP opening before start"), difference = answer("MCP opening cost difference"), reviewed = answer("MCP opening question");
+    expect(estimate.opening_cost_review).toBeUndefined();
+    expect(reviewed.opening_confirmation).toBeTypeOf("string");
+    expect(normalizeDecisions(route, false, difference)).toMatchObject({
+      counts: { create: 0, skip: 0, hold: 1 }, holds: [{ code: "opening_cost_review_required" }],
+    });
+    for (const payload of [estimate, difference])
+      expect(validateRoute(route, { ...payload, opening_confirmation: reviewed.opening_confirmation }).ok).toBe(false);
+    expect(validateRoute(route, { ...difference, status: reviewed.status }).ok).toBe(false);
+    expect(validateRoute(route, { ...reviewed, opening_confirmation: undefined }).ok).toBe(false);
+  });
+
   it("every Lightyear booking answer site is a named route variant or an execute answer", () => {
     const block = ["trades", "distributions"].map(name => readFileSync(new URL(`./tools/lightyear-${name}.ts`, import.meta.url), "utf8")).join("\n");
     const sites = [...block.matchAll(/toMcpJson\(/g)].map(match => block.slice(match.index, match.index + 80).replace(/\s+/g, " "));

@@ -10,7 +10,7 @@ import { KNOWN_CASH_EQUIVALENT_TICKERS, matchesOrderPrice, moneyToSafeCents } fr
 import { statementPool } from "./statement-events.js";
 import { extractTrades } from "./trade-extraction.js";
 import { withDealtRates } from "./dealt-rates.js";
-import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { CASH_FUND_BY_CURRENCY, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { completeFrom, completeThroughOf, SETTLES_WITHIN } from "./settlement.js";
 import { CostBasisError } from "./cost-basis.js";
 import { getStatementRowCashDelta } from "./statement-cash.js";
@@ -62,35 +62,60 @@ const order = z.object({
 // Failure to parse a positive quantity is not evidence that an order was
 // unfilled. Check for partial executions and fees even on older orders.
 const zeroMoney = money.extend({ amount: z.literal(0) });
+const cancelledState = z.enum(["CANCELLED", "REJECTED", "EXPIRED"]);
 const unfilledOrder = z.object({
+  fee: zeroMoney.optional(),
   taxAmount: z.never().optional(), filledQuantity: z.literal(0).optional(), fillTime: z.never().optional(),
   fees: z.record(z.string(), zeroMoney).optional(), conversions: z.array(z.unknown()).length(0).optional(),
   valueExcludingFees: zeroMoney.optional(), totalCostOrProceeds: zeroMoney.optional(),
 });
+// A cancelled plan can still contain an execution. Check every child before
+// ignoring it, even when the parent reports no cash movement.
+const unfilledGroup = unfilledOrder.extend({
+  orders: z.array(z.object({
+    state: cancelledState, amount: zeroMoney.optional(), details: unfilledOrder,
+  })).optional(),
+});
+const isGroup = (type: string) => type === "INVESTMENT_PLAN_ORDER" || type === "ORDER_DRAFT";
 /** Anything else that was cancelled before it moved cash (e.g. a stock transfer). */
 const cancelledOther = z.object({ fee: zeroMoney.optional(), taxAmount: z.never().optional() });
 const conversion = z.object({ taxAmount: z.never().optional(), fromAmount: money, toAmount: money, rate: z.number().positive(), fee: money, waivedFee: money.optional() });
 const income = z.object({ grossAmount: receipt, netAmount: receipt, taxAmount: receipt.optional(), fee: receipt.optional(),
   originalCurrency: z.string(), payoutCurrency: z.string(), isSavingsInstrument: z.boolean().optional(), conversion: z.never().optional() });
 /** Orders executed together: the outer amount already covers them, so they are read one by one and must add up to it. */
-const grouped = z.object({ taxAmount: z.never().optional(), orders: z.array(z.object({ instrumentId: z.string(), state: z.string(), details: z.unknown() })).min(1) });
+const grouped = z.object({ taxAmount: z.never().optional(), orders: z.array(z.object({
+  instrumentId: z.string(), state: z.string(), amount: money.optional(), details: z.unknown(),
+})).min(1) });
 const groupedPart = z.object({ side: z.enum(["BUY", "SELL"]), totalCostOrProceeds: money, fillTime: z.string() });
 type ActivityItem = z.infer<typeof itemSchema>;
 function singleOrders(item: ActivityItem): ActivityItem[] {
-  if (!["INVESTMENT_PLAN_ORDER", "ORDER_DRAFT"].includes(item.type) || item.state !== "COMPLETE" || !item.amount) return [item];
+  if (!isGroup(item.type) || item.state !== "COMPLETE" || !item.amount) return [item];
   const parts = grouped.safeParse(item.details);
   if (!parts.success) return [item];
-  const orders = parts.data.orders.map(({ instrumentId, state, details }): ActivityItem => {
-    const part = groupedPart.safeParse(details);
-    if (!part.success) return { type: "ORDER", state, time: item.time, bookedTime: item.bookedTime, instrumentId, details };
-    const { side, totalCostOrProceeds, fillTime } = part.data;
-    return { type: "ORDER", state, time: fillTime, bookedTime: item.bookedTime, instrumentId, details,
-      amount: { ...totalCostOrProceeds, amount: side === "BUY" ? -totalCostOrProceeds.amount : totalCostOrProceeds.amount } };
-  });
+  const orders: ActivityItem[] = [];
   const { currency } = item.amount;
-  const total = orders.reduce((sum, { amount }) => sum + (amount ? amount.currency === currency ? Math.round(amount.amount * 100) : NaN : 0), 0);
+  const outer = activityCents(item.amount, currency);
+  let total = 0;
+  for (const { instrumentId, state, details, amount } of parts.data.orders) {
+    const child = { type: "ORDER", state, bookedTime: item.bookedTime, instrumentId, details };
+    if (state !== "COMPLETE") {
+      if (amount && activityCents(amount, currency) !== 0) return [item];
+      orders.push({ ...child, time: item.time }); // checked as an unfilled order below
+      continue;
+    }
+    const part = groupedPart.safeParse(details);
+    if (!part.success) return [item];
+    const { side, totalCostOrProceeds, fillTime } = part.data;
+    const proceeds = activityCents(totalCostOrProceeds, currency);
+    if (proceeds === null) return [item];
+    const cash = side === "BUY" ? -proceeds : proceeds;
+    if (amount && activityCents(amount, currency) !== cash) return [item];
+    orders.push({ ...child, time: fillTime, amount: { currency, amount: cash / 100 } });
+    total += cash;
+    if (!Number.isSafeInteger(total)) return [item];
+  }
   // Left as it is, the item is refused by name below.
-  return total === Math.round(item.amount.amount * 100) ? orders : [item];
+  return total === outer ? orders : [item];
 }
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 function requireEvidence(ok: unknown): asserts ok {
@@ -105,9 +130,13 @@ function utc(s: string) {
     isStrictDate(s.slice(0,10)) && new Date(s).toISOString().slice(0,19) === s.slice(0,19));
   return s.slice(0,10);
 }
-function cents(m: z.infer<typeof receipt>, currency: string) {
+function activityCents(m: z.infer<typeof receipt>, currency: string) {
   const c = moneyToSafeCents(m.amount);
-  requireEvidence(currency === m.currency && c !== null && c / 100 === m.amount && Math.abs(c) < 1e14);
+  return currency === m.currency && c !== null && c / 100 === m.amount && Math.abs(c) < 1e14 ? c : null;
+}
+function cents(m: z.infer<typeof receipt>, currency: string) {
+  const c = activityCents(m, currency);
+  requireEvidence(c !== null);
   return c;
 }
 const utcToday = () => new Date().toISOString().slice(0, 10);
@@ -171,6 +200,22 @@ function readActivity(input: unknown, whole = false) {
   /** Items seen, and how often. */
   const seen = new Map<string, number>();
   const instruments = new Map<string,string>();
+  // The opening may need a savings instrument last traded before the requested
+  // window. Keep this lookup local to the reading, outside serialized evidence.
+  const savingsTrades: { booked: string; effective: string; id: string; ticker: string }[] = [];
+  function savingsInstruments(asOf: string): ReadonlyMap<string, string> {
+    const matched = new Map<string, string>();
+    for (const { effective, id, ticker } of savingsTrades) {
+      if (effective > asOf) continue;
+      const previous = matched.get(id);
+      matched.set(id, previous === undefined || previous === ticker ? ticker : "");
+    }
+    // Replay includes late settlements by fill day. They can contradict
+    // an earlier instrument ID, but cannot establish a new ID at the close.
+    const established = new Set(savingsTrades.filter(row => row.booked <= asOf).map(row => row.id));
+    for (const id of matched.keys()) if (!established.has(id)) matched.set(id, "");
+    return matched;
+  }
   let ignored = 0, later = 0, before = 0, last = Infinity;
   const readFrom = data.read_from ?? from;
   requireEvidence(isStrictDate(readFrom));
@@ -189,8 +234,9 @@ function readActivity(input: unknown, whole = false) {
         last = Date.parse(i.bookedTime);
       }
       const isOrder = ["ORDER", "SAVINGS_DEPOSIT", "SAVINGS_WITHDRAWAL"].includes(i.type);
-      if (["CANCELLED","REJECTED","EXPIRED"].includes(i.state)) {
-        requireEvidence(!i.amount && (isOrder ? unfilledOrder : cancelledOther).safeParse(i.details).success);
+      if (cancelledState.options.some(state => state === i.state)) {
+        const check = isOrder ? unfilledOrder : isGroup(i.type) ? unfilledGroup : cancelledOther;
+        requireEvidence(!i.amount && check.safeParse(i.details).success);
         ignored++;
         continue;
       }
@@ -199,6 +245,14 @@ function readActivity(input: unknown, whole = false) {
       const filled = execution?.fillTime ?? i.time;
       const effective = utc(filled);
       if (execution) requireEvidence(day <= effective && effective <= booked);
+      if (i.instrumentId && (i.type === "SAVINGS_DEPOSIT" || i.type === "SAVINGS_WITHDRAWAL")) {
+        const parsed = instrument.safeParse(page.instruments[i.instrumentId]);
+        const currency = i.amount?.currency;
+        const fund = parsed.success && parsed.data.type === "MUTUAL_FUND" && parsed.data.currency === currency &&
+          (currency === "EUR" || currency === "USD") && parsed.data.symbol === CASH_FUND_BY_CURRENCY[currency]
+          ? parsed.data.symbol : "";
+        savingsTrades.push({ booked, effective, id: i.instrumentId, ticker: fund });
+      }
       const date = effective.split("-").reverse().join("/") + " " + filled.slice(11,19);
       // What is dated outside the period belongs to a period of its own (wholeReading shows it). A window also takes the earlier EUR movements that settled in it, not after it.
       if (effective > to || booked < from || (!whole && effective < from && (booked > to || data.month !== undefined || i.type === "CONVERSION" || i.amount?.currency !== "EUR"))) {
@@ -291,7 +345,7 @@ function readActivity(input: unknown, whole = false) {
   const perTradeHeld = once(all.slice(kept.length)).map(r => ({ reference: r.reference, type: r.type, date: r.date, ticker: r.ticker, ccy: r.ccy, amount: r.gross_amount,
     reason: `An earlier movement can take up to ${SETTLES_WITHIN} days to appear. Book it from ${completeFrom(parseLightyearDate(r.date))} on, with a period that includes its day.` }));
   const eligible = data.month !== undefined && currentCoverage && (trades.length > 0 || exchanged) && to <= settled;
-  return { rows: all, perTradeRows, perTradeHeld, readFrom, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
+  return { rows: all, perTradeRows, perTradeHeld, readFrom, savingsInstruments, window: data.month === undefined, reconciled: data.reconciled === true, period:{from,to,account_digest},
     evidence:{ source:"lightyear_mcp" as const, ...(data.month !== undefined ? { month:data.month } : { from, through: to }),
       booked_through:data.booked_through, current_coverage: currentCoverage, pages:data.pages.length,
       account_digest, activity_sha256:digest(canonicalPlanJson({from,to,account_digest,rows})), ignored_unfilled:ignored, ...(data.short_pages ? { short_pages: data.short_pages } : {}),
@@ -326,7 +380,7 @@ export const activityHelp = "Use complete unfiltered listActivity pages from the
 /** Pages passed today, per company, so that later calls need not carry them again. In memory only. */
 const readings = new Map<string, { scope: string; data: ActivityInput; read_from: string; open: boolean }>();
 const MAX_READINGS = 8;
-type LoadedActivity = { input: ActivityInput; activity_ref: string } | { failure: { code: string; reason: string } };
+type LoadedActivity = { input: ActivityInput; activity_ref: string; cached: boolean } | { failure: { code: string; reason: string } };
 
 const fail = (code: string, reason: string) => ({ failure: { code, reason } });
 /** Turn the tool argument into a complete input: read page files, take up an earlier reading, add pages to it. */
@@ -386,7 +440,7 @@ async function loadActivity(raw: unknown, scope: string, readFile: (path: string
   readings.set(ref, { scope, data: input, read_from: readFrom, open: missing !== undefined });
   while (readings.size > MAX_READINGS) readings.delete(readings.keys().next().value!);
   if (missing) return fail(missing.code, `${missing.message} Repeat this call with activity_ref ${ref} and only the new pages (page numbers go on). The ${input.pages.length} page(s) passed so far are kept.`);
-  return { activity_ref: ref, input: { ...input, read_from: readFrom } };
+  return { activity_ref: ref, input: { ...input, read_from: readFrom }, cached: !!earlier };
 }
 
 /**
@@ -414,7 +468,7 @@ export function historyGap(rows: readonly AccountStatementRow[]): string | undef
   return undefined;
 }
 
-export type LightyearActivity = ReturnType<typeof readActivity>;
+export type LightyearActivity = ReturnType<typeof readActivity> & { cached?: boolean };
 /** What a tool needs from its mcp_activity argument: the checked activity, or the named reason there is none. */
 export async function openActivity(raw: unknown, scope: string, readFile: (path: string) => Promise<string>): Promise<
   { activity: LightyearActivity; input: ActivityInput; activity_ref: string; failure?: undefined } |
@@ -423,7 +477,7 @@ export async function openActivity(raw: unknown, scope: string, readFile: (path:
   const loaded = await loadActivity(raw, scope, readFile);
   if ("failure" in loaded) return loaded;
   const activity = parseActivity(loaded.input);
-  if (activity) return { ...loaded, activity };
+  if (activity) return { input: loaded.input, activity_ref: loaded.activity_ref, activity: { ...activity, cached: loaded.cached } };
   const failure = activityFailure(loaded.input);
   return failure ? { failure } : fail("activity_unreadable", "The activity cannot be read.");
 }

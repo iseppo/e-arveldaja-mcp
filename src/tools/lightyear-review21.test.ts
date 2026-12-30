@@ -172,6 +172,26 @@ it.each(["fallback", "changed", "equal"])("5: an approved income plan respects t
 const interest = (second: number, amount = 10) => twinIncome(`2026-03-10T09:00:0${second}Z`, "Interest", "EUR", amount);
 const next = (env: NonNullable<Books["env"]>): Books => ({ method: "fifo", lots: [], text: "", usd: 0, env });
 const following = twinIncome("2026-03-11T09:00:02Z", "Interest", "EUR", 23);
+it.each(["mcp", "csv", "unchanged"] as const)("a cached reading respects same-day evidence (%s)", async source => {
+  const original = shown("mcp", [interest(3, 23)], mar, TODAY);
+  const parser = tool("parse", start("fifo", 0));
+  const { payload: { activity_ref } } = await parser.run(original);
+  expect(activity_ref).toMatch(/^LYA-/);
+  const first = tool("trades", next(parser));
+  await first.book({ ...original, reporting_method: "efs_fair_value" });
+  const corrected = tool("trades", next(first));
+  if (source !== "unchanged") {
+    await corrected.book({ ...shown(source, [interest(3, 17)], mar, TODAY), reporting_method: "efs_fair_value" });
+    expect(JSON.stringify(movementStore.read())).toContain("changed");
+  }
+  const cached = tool("distributions", next(corrected));
+  await cached.book({ mcp_activity: { activity_ref, reconciled: true } });
+  if (source === "unchanged") return expect(cached.created.map(j => j.postings![0]!.amount)).toEqual([23]);
+  expect(cached.created).toHaveLength(0);
+  const fresh = tool("distributions", next(cached));
+  await fresh.book(original);
+  expect(fresh.created.map(j => j.postings![0]!.amount)).toEqual([23]);
+});
 it.each([
   ["the same day", interest(2, 17), 17, [interest(2, 17)]],
   ["the same day with both keys", interest(2, 17), 17, [interest(3, 23), interest(2, 17)]],

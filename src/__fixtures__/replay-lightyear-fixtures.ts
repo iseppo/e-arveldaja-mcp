@@ -314,12 +314,21 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
         mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1), mcpOrder("2026-03-16T15:00:01Z", "BUY", 100, 1, "USD", "usd")]),
       }));
       // The opening computed from the whole history, before the owner confirms it (again after another figure was confirmed).
-      for (const dimensions of [{}, { investment_dimension_id: 31, broker_dimension_id: 32 }]) trades("MCP opening question", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
-        ...dimensions,
+      const openingArgs = {
         mcp_activity: { ...mcpActivity([mcpOrder("2026-02-10T10:00:00Z", "BUY", 100, 1), mcpDeposit("2026-02-09T10:00:00Z", 500)]), read_from: "2020-01-01" },
         reporting_method: "efs_micro_abridged_cost",
         cost_basis: { method: "fifo", as_of: "2026-02-28", reconciliation_id: "LY-2026-02", complete_statement_confirmed: true, opening_from_history: {
-          splits: [{ isin: EUR_ASSET.isin, first_day: "2026-02-20", new_shares: 2, old_shares: 1 }], no_split_isins: [USD_ASSET.isin], confirmed_opening: "0".repeat(64) } } }));
+          splits: [{ isin: EUR_ASSET.isin, first_day: "2026-02-20", new_shares: 2, old_shares: 1 }], no_split_isins: [USD_ASSET.isin], confirmed_opening: "0".repeat(64) } } };
+      for (const dimensions of [{}, { investment_dimension_id: 31, broker_dimension_id: 32 }])
+        trades("MCP opening question", await dryRun("book_lightyear_trades", mcpDefaults, {}, { ...openingArgs, ...dimensions }));
+      // The book expensed the fee while the historical cost calculation capitalizes it.
+      trades("MCP opening cost difference", await dryRun("book_lightyear_trades", mcpDefaults, { journals: [{
+        id: 8801, effective_date: "2026-02-10", registered: true, operation_type: "ENTRY", title: "Lightyear Buy: 1.000000 SAP",
+        postings: [{ accounts_id: 1550, type: "D", amount: 100 }, { accounts_id: 8335, type: "D", amount: 1 },
+          { accounts_id: 1120, type: "C", amount: 101 }],
+      }] }, openingArgs));
+      const estimate = setupTool<unknown>("book_lightyear_trades", mcpDefaults, {});
+      trades("MCP opening before start", decodeAnswer((await estimate.run({ ...openingArgs, dry_run: true })).result));
       trades("MCP sale against reconciled lots", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
         mcp_activity: mcpActivity([mcpOrder("2026-03-11T10:00:00Z", "SELL", 120, 1)]),
         reporting_method: "efs_fair_value",

@@ -5,10 +5,13 @@ import type { Journal } from "../types/api.js";
 import type { AccountScope } from "./account-facts.js";
 import type { Coverage } from "./coverage.js";
 import { parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { moneyToSafeCents, normalizedCurrency } from "./fx.js";
+import { boundedIeeeNoise, moneyToSafeCents, normalizedCurrency } from "./fx.js";
 import { isEurJournal, isPosting } from "./journal-evidence.js";
 import { isMovementKey } from "./movement-key.js";
 import { isActivityReference, legacyIncome } from "./numbers.js";
+import { replayFrozenFx, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
+import { usdCentsToEurCents } from "./usd-pool.js";
+import type { Movement } from "./movements.js";
 
 export interface Evidence {
   scope: AccountScope;
@@ -62,6 +65,51 @@ function consistentRate(pairs: [number, number][]): boolean {
     high = Math.min(high, (eur + 0.5) / usd);
   }
   return low < high;
+}
+
+/** Generated receipt numbers bind the balance sheet only. Reclassifying income
+ * is fine, but dropping a deduction can leave the broker debit unchanged.
+ * Only true requires reassignment. An additional fee is advisory. */
+export function changedIncomeAmounts(journal: Journal, row: Movement, scope: AccountScope, rates?: FrozenFxOutcomes): boolean | "additional_fee" {
+  const { tax, fee } = row.incomeParts ?? {};
+  if (tax === undefined || fee === undefined) return false;
+  const deductions: number[] = [];
+  let net = 0, gross = 0;
+  for (const p of journal.postings ?? []) {
+    if (p.is_deleted) continue;
+    const amount = moneyToSafeCents(p.amount);
+    if (!amount || amount < 0 || Math.abs(amount / 100 - p.amount) > boundedIeeeNoise(p.amount) ||
+      (p.type !== "D" && p.type !== "C")) return true;
+    if (isPosting(p, scope.broker_account, scope.broker_dimension_id)) {
+      if (p.type !== "D") return true;
+      net += amount;
+    } else if (p.type === "C") gross += amount;
+    else deductions.push(amount);
+  }
+  if (gross !== net + deductions.reduce((sum, amount) => sum + amount, 0)) return true;
+  // Splitting the original income across credits is a reclassification.
+  // Adding a deduction where none existed changes the gross receipt.
+  if (!tax && !fee) return deductions.length !== 0;
+  const expected = [tax, fee].sort((a, b) => b - a);
+  deductions.sort((a, b) => b - a);
+  if (deductions.length > expected.length) return true;
+  if (row.usd === undefined) {
+    // An owner can gross up a fee-only receipt without losing any of the
+    // original deduction. Flag that difference but keep the covered cash.
+    if (!tax && row.eur === net && deductions.length === 1 && deductions[0]! > fee) return "additional_fee";
+    return row.eur !== net || expected.some((x, i) => (deductions[i] ?? 0) !== x);
+  }
+  const rate = replayFrozenFx(rates ?? {}, "USD", row.date);
+  if (rate.ok) return usdCentsToEurCents(row.usd, rate.rate.rate) !== net ||
+    expected.some((x, i) => (deductions[i] ?? 0) !== usdCentsToEurCents(x, rate.rate.rate));
+  // At first adoption a rate may be unavailable. Still require the receipt
+  // and both deductions to admit one common exchange rate after rounding.
+  const pairs: [number, number][] = [[row.usd, net]];
+  for (const [i, x] of expected.entries()) {
+    if (x) pairs.push([x, deductions[i] ?? 0]);
+    else if (deductions[i]) return true;
+  }
+  return !consistentRate(pairs);
 }
 
 /** Reconcile only an exact-reference receipt and its linked deduction lines.

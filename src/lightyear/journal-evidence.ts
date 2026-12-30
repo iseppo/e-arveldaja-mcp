@@ -82,6 +82,14 @@ export function isEurJournal(journal: Journal): boolean {
       (p.base_amount == null || Number(p.base_amount) === Number(p.amount)))));
 }
 
+/** Before accepting a write, never round live EUR values to fit the plan. */
+export function exactJournalAmounts(journal: Journal) {
+  return (journal.postings ?? []).every(p => {
+    const cents = Math.round(p.amount * 100);
+    return p.is_deleted === true || (Number.isSafeInteger(cents) && cents / 100 === p.amount);
+  });
+}
+
 /** Compare each visible fact independently. Only a detail can prove the entire entry. */
 function compareJournal(journal: Journal, expected: JournalExpectation, source: "list" | "detail"): JournalCheck {
   if (expected.title !== undefined && (source === "detail" || journal.title != null) && journal.title !== expected.title) return "mismatch";
@@ -92,7 +100,7 @@ function compareJournal(journal: Journal, expected: JournalExpectation, source: 
     if (!expected.effective_date || String(journal.effective_date ?? "").slice(0, 10) !== expected.effective_date) return "mismatch";
   }
   try {
-    if (!isEurJournal(journal)) return "postings";
+    if (!isEurJournal(journal) || !exactJournalAmounts(journal)) return "postings";
     if (source === "detail" || (expected.postings && journal.postings?.length)) {
       const { broker, postings } = expected;
       if (broker && journalBrokerNetCents(journal, broker.key) !== broker.netCents) return "mismatch";

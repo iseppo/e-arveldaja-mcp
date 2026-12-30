@@ -401,6 +401,7 @@ describe("the whole history from MCP activity", () => {
     const before = (await trades.run(january(split, { splits: [{ isin: "DE0007164600", first_day: "2026-01-01", new_shares: 10, old_shares: 1 }] }))).payload as unknown as Payload;
     expect(before.status, JSON.stringify(before)).toBe("opening_confirmation_required");
     expect(before.holdings).toContainEqual(expect.objectContaining({ isin: "DE0007164600", quantity: "30" }));
+    expect(before.next_action).toContain("post-split");
   });
 });
 

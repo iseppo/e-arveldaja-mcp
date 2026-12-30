@@ -1,4 +1,4 @@
-import { isPosting } from "./journal-evidence.js";
+import { canonicalPoolPostings, exactJournalAmounts, isPosting } from "./journal-evidence.js";
 import { createHash } from "node:crypto";
 import type { Journal } from "../types/api.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
@@ -42,7 +42,7 @@ export interface RateFact extends AccountScope { kind: "rate"; day: string; rate
 /** The cost of a sale from Lightyear's report, which cannot be worked out here. */
 export interface SaleCostFact extends AccountScope { kind: "sale_cost"; key: string; day: string; method: Method; cost_cents: number }
 /** A journal that was sent and of which nobody knows yet whether e-arveldaja has it. */
-export interface UnfinishedFact extends AccountScope { kind: "unfinished"; number: string; date: string; at: string }
+export interface UnfinishedFact extends AccountScope { kind: "unfinished"; number: string; date: string; at: string; ledger_sha256?: string }
 /** What the owner said that an entry made by hand books. `digest`: the entry as the owner saw it. `shown`: the movements shown with it. */
 export interface AnswerFact extends AccountScope {
   kind: "answer"; journal_id: number; date: string; digest: string; books: string[]; shown: string[]; versions?: string[];
@@ -112,8 +112,11 @@ export function factsOf<K extends AccountFact["kind"]>(kind: K, scope?: AccountS
   return (accountFacts.read() ?? []).filter((row): row is OfKind<K> => row.kind === kind && (scope === undefined || isOfAccount(row, scope)));
 }
 
+const writeDigest = (title: Journal["title"], postings: Journal["postings"]) => evidenceDigest([title, canonicalPoolPostings(postings)]);
 /** Before the journal is sent. Throws when it cannot be saved, and then nothing may be sent. */
-export const beginWrite = (scope: AccountScope, number: string, date: string) => accountFacts.upsert([{ ...scope, kind: "unfinished", number, date, at: new Date().toISOString() }]);
+export const beginWrite = (scope: AccountScope, number: string, date: string, approved?: Pick<Journal, "title" | "postings">) =>
+  accountFacts.upsert([{ ...scope, kind: "unfinished", number, date, at: new Date().toISOString(),
+    ...(approved && { ledger_sha256: writeDigest(approved.title, approved.postings) }) }]);
 /** The journal is there, or e-arveldaja has refused it. */
 export const endWrite = (scope: AccountScope, number: string) => accountFacts.remove([factKey({ ...scope, kind: "unfinished", number, date: "", at: "" })]);
 /**
@@ -122,8 +125,16 @@ export const endWrite = (scope: AccountScope, number: string) => accountFacts.re
  * ones are removed with `removeFacts` when a plan is executed, so a preview changes nothing.
  */
 export function openWrites(journals: readonly Journal[], isCovered: IsCovered, gone: readonly string[] = []): { open: UnfinishedFact[]; done: UnfinishedFact[] } {
-  const live = new Map(journals.flatMap(journal => journal.is_deleted ? [] : [[String(journal.document_number ?? "").trim(), journal] as const]));
-  const all = factsOf("unfinished"), done = all.filter(write => { const journal = live.get(write.number); return gone.includes(write.number) || (journal !== undefined && isUnchanged(journal, isCovered)); });
+  const all = factsOf("unfinished"), done = all.filter(write => {
+    const live = journals.filter(j => !j.is_deleted && String(j.document_number ?? "").trim() === write.number);
+    if (!live.length) return gone.includes(write.number);
+    const journal = live[0]!;
+    if (live.length !== 1 || !isUnchanged(journal, isCovered) || !exactJournalAmounts(journal)) return false;
+    // Older reservations only carry the permanent asset digest. Until a new
+    // write is verified, include every result, tax and fee posting too.
+    return !write.ledger_sha256 || (journal.document_number === write.number && journal.effective_date.slice(0, 10) === write.date &&
+      Number.isSafeInteger(journal.id) && journal.id! > 0 && writeDigest(journal.title, journal.postings) === write.ledger_sha256);
+  });
   return { open: all.filter(write => !done.includes(write)), done };
 }
 // A zero-net month can disappear after renumbering. A copy can match income down to the cent.
@@ -138,4 +149,4 @@ export function removeFacts(facts: readonly AccountFact[], journals: readonly Jo
 }
 export const openWritesText = (open: readonly UnfinishedFact[]) => `Nothing is booked, because e-arveldaja gave no clear answer to ${open.length} earlier entr${open.length === 1 ? "y" : "ies"} of these tools: ` +
   `${open.map(write => `${write.lightyear_account} ${wrapUntrustedOcr(write.number)} dated ${write.date}, sent ${write.at.slice(0, 16).replace("T", " ")} UTC`).join("; ")}. ` +
-  "Repeat this preview in a few minutes: when e-arveldaja shows the entry, the bookings go on by themselves. If the owner has looked and the entry is not there, pass its number in not_booked.";
+  "Repeat the preview in a few minutes. If a journal is present, compare its title, date and all postings with the approved entry and resolve differences or duplicates. Only if the owner has checked that it is absent, pass its number in not_booked.";

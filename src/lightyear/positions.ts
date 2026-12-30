@@ -40,7 +40,7 @@ interface PositionInput {
   orders: ReadonlyArray<{ trade: InvestmentTrade; row: AccountStatementRow }>;
   /** EUR cents that a purchase adds to the investment account. Undefined when they are not known. */
   debitOf(trade: InvestmentTrade): number | undefined;
-  coverage: Pick<Coverage, "of" | "groups"> & Partial<Pick<Coverage, "ledger" | "unsettled">>;
+  coverage: Pick<Coverage, "of" | "groups"> & Partial<Pick<Coverage, "ledger" | "unsettled" | "monthlyOf">>;
   planned: ReadonlySet<string>;
   /** Why an order cannot be booked, whatever is before it. */
   held: ReadonlyMap<string, string>;
@@ -98,6 +98,7 @@ export function replayPositions(input: PositionInput): Positions {
   for (const lot of opening?.lots ?? []) add({ ...lot, quantity: decimal(units(lot.quantity)) });
 
   const changed: number[] = [];
+  const purchases = new Set<string>(), reviewMonths = new Set<number>();
   const snapshot = () => {
     const lots = [...positions.values()].flat().map(lot => ({ ...lot }));
     const open = [...blocked.values()][0] ?? [...positions.values()].map(held => tied(held)).find(Boolean);
@@ -116,6 +117,10 @@ export function replayPositions(input: PositionInput): Positions {
     if (state.state === "booked") {
       const cents = amount(trade, isBuy ? input.debitOf(trade) : undefined);
       if (typeof cents === "string") { block(cents); continue; }
+      if (!isBuy && state.by === "tool" && purchases.has(isin)) {
+        const journal = coverage.monthlyOf?.(reference);
+        if (journal?.id) reviewMonths.add(journal.id);
+      }
       if (!source || trade.date <= as_of) continue;
       if (isOdd) { block("Check its quantity, price and fee against the original statement."); continue; }
       if (isBuy) {
@@ -146,6 +151,7 @@ export function replayPositions(input: PositionInput): Positions {
     const held = input.held.get(reference) ?? (state.state === "disputed" ? state.message : undefined);
     if (held !== undefined) { stop(held); continue; }
     if (!input.planned.has(reference)) { block("Book it first or restore the original entry."); continue; }
+    if (isBuy && isin) purchases.add(isin);
     if (!source) {
       if (!isBuy && before) stop(before);
       continue;
@@ -165,6 +171,7 @@ export function replayPositions(input: PositionInput): Positions {
   // Without opening lots, sale costs come from the gains report and cannot be replayed.
   const failed = source && verify();
   if (failed) return replayPositions({ ...input, failed });
+  if (reviewMonths.size) notes.push(`A planned purchase precedes a sale of the same security in monthly ${reviewMonths.size === 1 ? "entry" : "entries"} ${[...reviewMonths].join(", ")}. Check the gains and losses on individual sales even if the total cost agrees. Existing entries stay unchanged.`);
   if (changed.length) notes.push(`Sales in ${changed.length > 5 ? `${changed.length} entries` : `entry ${changed.join(", ")}`} were booked at another cost than all orders give now. They stay as they are, and the difference stays in the remaining positions of the security.`);
   return { of: reference => costs.get(reference), ...closing ?? snapshot(), notes };
 }
