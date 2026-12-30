@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { assertConstantBoundary, edgeProbes } from "../__fixtures__/boundary-mutation.js";
 import { useMovementKeys } from "../__fixtures__/lightyear-names.js";
 import { movement, type Row, type Spec } from "../__fixtures__/lightyear-moves.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
@@ -6,7 +7,8 @@ import { twinRows } from "../__fixtures__/lightyear-twin.js";
 import type { Account, Journal } from "../types/api.js";
 import type { AnswerFact, StartFact, ValuationFact } from "./account-facts.js";
 import { movements } from "./movements.js";
-import { coverageOf, type GivenAnswer } from "./coverage.js";
+import { coverageOf, reviewedLedgerDigest, type GivenAnswer } from "./coverage.js";
+import { isAccountFact } from "./account-facts.js";
 import { parseAccountStatement } from "./csv.js";
 import { monthReference } from "./movement-key.js";
 import { latestRows, withReading, type MovementList } from "./movement-list.js";
@@ -21,6 +23,51 @@ const statement = (rows: readonly Row[]) => parseAccountStatement(lightyearState
 const keyOf = (row: Row) => statement([row])[0]!.reference;
 const journal = (id: number, date: string, number: string | null, amounts: Record<number, number>, more: Partial<Journal> = {}) => ({ id, document_number: number, effective_date: date, registered: true, is_deleted: false, title: "", operation_type: "ENTRY",
   postings: Object.entries(amounts).map(([account, amount]) => ({ accounts_id: Number(account), type: amount < 0 ? "C" : "D", amount: Math.abs(amount) })), ...more }) as unknown as Journal;
+describe("reviewed opening evidence", () => {
+  const investment = { investment_account: 1550, investment_dimension_id: null };
+  const receipt = journal(1, S, "IN-OLD", { 1120: 10, 8330: -10 });
+  const adjustment = journal(2, S, "cost", { 1550: -1, 8335: 1 });
+  const digest = (...entries: Journal[]) => reviewedLedgerDigest(entries, SCOPE, S, investment);
+  const ledger_sha256 = digest(receipt, adjustment);
+  const historical_review = { ...investment, as_of: S, ledger_sha256, review_id: "a".repeat(64), positions_sha256: "b".repeat(64), links: [],
+    account_digest: "c".repeat(64), reporting_method: "efs_fair_value" } satisfies StartFact["historical_review"];
+  it("binds the reference, parent and non-cash corrections through the cutoff", () => {
+    expect(digest({ ...receipt, document_number: "IN-NEW" }, adjustment)).not.toBe(ledger_sha256);
+    expect(digest({ ...receipt, parent_id: 3 }, adjustment)).not.toBe(ledger_sha256);
+    expect(digest({ ...receipt, currency_rate: 1.1 }, adjustment)).not.toBe(ledger_sha256);
+    const target = { investment_account: 1550, investment_dimension_id: 8 };
+    expect(reviewedLedgerDigest([receipt, adjustment], SCOPE, S, target))
+      .not.toBe(reviewedLedgerDigest([receipt], SCOPE, S, target));
+    expect(digest(receipt, { ...adjustment, registered: false })).not.toBe(ledger_sha256);
+    expect(digest(receipt)).not.toBe(ledger_sha256);
+    expect(digest(adjustment, receipt, journal(3, COVERED, "", { 1550: 10 }),
+      journal(4, S, "", { 1020: 10 }))).toBe(ledger_sha256);
+  });
+  it("binds a saved review to the exact start date", () => {
+    expect(isAccountFact({ ...start, historical_review })).toBe(true);
+    expect(isAccountFact({ ...start, historical_review: { ...historical_review, as_of: "2026-02-27" } })).toBe(false);
+    expect(isAccountFact({ ...start, historical_review: { ...historical_review, as_of: COVERED } })).toBe(false);
+  });
+  it("accepts at most 50 links on a saved review", async () => {
+    await assertConstantBoundary("lightyear_saved_review_links", edgeProbes<typeof import("./account-facts.js")>("saved links", [
+      [49, 1, "inside", true], [50, 1, "inside", true], [51, 1, "outside", false],
+    ], (module, count) => module.isAccountFact({ ...start, historical_review: { ...historical_review,
+      links: Array.from({ length: count }, (_, i) => ({ journal_id: i + 1, reference: "OR-EXAMPLE" + i })),
+    } })));
+  });
+  it("refuses partial review records and keeps older starts readable", () => {
+    expect(isAccountFact(start)).toBe(true);
+    expect(isAccountFact({ ...start, historical_review: { ...historical_review, review_id: "" } })).toBe(false);
+    expect(isAccountFact({ ...start, historical_review: { ...historical_review, positions_sha256: "" } })).toBe(false);
+    for (const key of ["account_digest", "reporting_method"]) {
+      const partial = { ...historical_review };
+      Reflect.deleteProperty(partial, key);
+      expect(isAccountFact({ ...start, historical_review: partial })).toBe(false);
+      Reflect.set(partial, key, "invalid");
+      expect(isAccountFact({ ...start, historical_review: partial })).toBe(false);
+    }
+  });
+});
 /** As these tools write it. */
 const ours = (id: number, date: string, base: string, amounts: Record<number, number>) => { const made = journal(id, date, null, amounts); return { ...made, document_number: withDigest(base, date, made.postings!, covered) } as Journal; };
 interface World { rows: readonly Row[]; journals?: Journal[]; unread?: Journal[]; saved?: AnswerFact[]; given?: GivenAnswer[]; valuations?: string[]; start?: Partial<StartFact>; list?: (list: MovementList) => MovementList; through?: string }

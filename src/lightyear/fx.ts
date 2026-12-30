@@ -1,8 +1,9 @@
 import type { EcbRateRecord, FxFailureCode } from "../fx/ecb-rates.js";
 import { USD_POOL_REVIEW_MESSAGES, type UsdPoolReviewCode } from "./usd-pool.js";
-import { roundMoney } from "../money.js";
+import { MAX_UNAMBIGUOUS_MONEY_CENTS, roundMoney } from "../money.js";
 import type { AccountStatementRow } from "./csv.js";
 
+export { MAX_UNAMBIGUOUS_MONEY_CENTS };
 export { isCashEquivalentTicker, KNOWN_CASH_EQUIVALENT_TICKERS } from "./csv.js";
 
 export type FxRateOrientation = "eur_per_foreign" | "foreign_per_eur";
@@ -104,13 +105,6 @@ export type EcbFxProvenance = EcbRateRecord;
 export type DistributionFxProvenance = StatementConversionFxProvenance | EcbFxProvenance;
 
 export const MIN_FX_RATE = 1e-4;
-
-// Account-statement decimals are parsed through Number, so accepting values all
-// the way to Number.MAX_SAFE_INTEGER cents would pretend adjacent source cents
-// remain distinguishable where the binary ULP is already larger than a cent.
-// At this deliberately conservative ceiling (10 trillion EUR), the ULP stays
-// below half a cent and decimal -> Number -> integer-cent recovery is unambiguous.
-export const MAX_UNAMBIGUOUS_MONEY_CENTS = 1_000_000_000_000_000;
 
 export function fxReason(code: FxReviewCode, guidance?: string): FxReviewReason {
   return { code, message: FX_REVIEW_MESSAGES[code] + (guidance ? " " + guidance : "") };

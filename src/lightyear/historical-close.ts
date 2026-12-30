@@ -30,18 +30,28 @@ export const historicalCloseSchema = z.object({
   savings: z.array(savings).max(2).refine(uniqueCurrencies, "Duplicate savings currency."),
 }).describe("One getBalanceHistory day for as_of with the listAccounts account_id. Include both cash and savings arrays, even when empty.");
 
-/** Caller must establish full activity coverage and check the books independently. */
-export function checkHistoricalClose(input: unknown, context: {
+interface CashContext {
   as_of: string;
   account_digest: string | undefined;
   savingsInstruments: ReadonlyMap<string, string> | undefined;
   rows: readonly OpeningReplayRow[];
-  usd_cents: number;
-}): { ok: true; cash_cents: number; fund_units_cents: number } | { ok: false; message: string } {
+  /** Opening exceptions need this only when repeated references require independent cash evidence. */
+  allowSuccessfulReplay?: boolean;
+}
+
+interface CashAmounts {
+  cash_cents: number; savings_cents: number;
+  replay_cash_cents: number; replay_savings_cents: number;
+  matches: boolean;
+}
+
+/** Caller must establish full activity coverage. A successful replay can still disagree with the broker. */
+export function compareHistoricalCash(input: unknown, context: CashContext):
+  { ok: true; eur: CashAmounts; usd: CashAmounts } | { ok: false; message: string } {
   const parsed = historicalCloseSchema.safeParse(input);
   if (!parsed.success) return { ok: false, message: "Check both cash and savings in the original Lightyear closing day." };
   const { account_id, date, cash, savings } = parsed.data;
-  const { rows, account_digest, as_of, usd_cents } = context;
+  const { rows, account_digest, as_of } = context;
   if (date !== as_of || createHash("sha256").update(account_id).digest("hex") !== account_digest) {
     return { ok: false, message: "The closing day and account must match the opening date and activity account." };
   }
@@ -54,7 +64,7 @@ export function checkHistoricalClose(input: unknown, context: {
   const until = endOfDaySeconds(date);
   const tickers = KNOWN_CASH_EQUIVALENT_TICKERS;
   const strict = replayUsdOpening(rows, until, tickers, "EUR");
-  if (strict.ok || strict.failure.reason !== "negative_cash") {
+  if (strict.ok ? !context.allowSuccessfulReplay : strict.failure.reason !== "negative_cash") {
     return { ok: false, message: "Only a temporary EUR cash shortfall can be checked against a historical close." };
   }
   // Bound both component sums and their total before replaying in integer cents.
@@ -76,17 +86,29 @@ export function checkHistoricalClose(input: unknown, context: {
       }
     }
   }
-  const eur = replayEurForHistoricalClose(rows, until, tickers);
+  const eur = strict.ok ? strict : replayEurForHistoricalClose(rows, until, tickers);
   const usd = replayUsdOpening(rows, until, tickers);
-  if (!eur.ok || !usd.ok || usd.value.usd_cents !== usd_cents) {
+  if (!eur.ok || !usd.ok) {
     return { ok: false, message: "The full replay cannot verify the EUR and USD holdings at the close." };
   }
-  for (const [currency, value] of [["EUR", eur.value], ["USD", usd.value]] as const) {
-    const cashCents = moneyToSafeCents(cash.find(row => row.currency === currency)?.amount ?? 0);
-    const units = moneyToSafeCents(savings.find(row => row.currency === currency)?.amount ?? 0);
-    if (cashCents !== value.cash_cents || units !== value.fund_units_cents) {
-      return { ok: false, message: currency + " cash and savings must each match Lightyear's closing day." };
-    }
-  }
-  return { ok: true, cash_cents: eur.value.cash_cents, fund_units_cents: eur.value.fund_units_cents };
+  const compare = (currency: "EUR" | "USD", value: typeof eur.value): CashAmounts => {
+    const cash_cents = moneyToSafeCents(cash.find(row => row.currency === currency)?.amount ?? 0)!;
+    const savings_cents = moneyToSafeCents(savings.find(row => row.currency === currency)?.amount ?? 0)!;
+    return { cash_cents, savings_cents, replay_cash_cents: value.cash_cents, replay_savings_cents: value.fund_units_cents,
+      matches: cash_cents === value.cash_cents && savings_cents === value.fund_units_cents };
+  };
+  return { ok: true, eur: compare("EUR", eur.value), usd: compare("USD", usd.value) };
+}
+
+/** An opening also requires agreement with the separately established USD position. */
+export function checkHistoricalClose(input: unknown, context: CashContext & { usd_cents: number }):
+  { ok: true; cash_cents: number; fund_units_cents: number } | { ok: false; message: string } {
+  const compared = compareHistoricalCash(input, context);
+  if (!compared.ok) return compared;
+  const { eur, usd } = compared;
+  if (usd.replay_cash_cents + usd.replay_savings_cents !== context.usd_cents)
+    return { ok: false, message: "The full replay cannot verify the EUR and USD holdings at the close." };
+  if (!eur.matches || !usd.matches)
+    return { ok: false, message: (eur.matches ? "USD" : "EUR") + " cash and savings must each match Lightyear's closing day." };
+  return { ok: true, cash_cents: eur.cash_cents, fund_units_cents: eur.savings_cents };
 }

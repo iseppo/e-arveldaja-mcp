@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.70.0] - 2026-12-30
+
+- **You can try a month of Lightyear bookings without creating drafts or saving an opening.** Start with the previous day's holdings and USD balances. The preview shows what each movement would post, which entries already exist and which should wait because earlier transactions may still appear. Ask for `lightyear_portfolio_summary` with `simulate_month`. Compare pages only when their `comparison_id` agrees.
+- **After registration, check the entries against Lightyear before revaluing USD.** The simulation compares the projected postings with the ledger. Add `simulate_month.closing` and complete activity history to check cash, savings, security quantities and carrying values. The result depends on the opening and accounting methods supplied. A difference calls for investigation and never authorises another booking.
+- **A reused document number can now be checked against the original movements.** For a first opening, the owner can identify distinct, simple EUR entries in a separate preview. The check requires a complete broker history, closing balances, a dedicated investment account or dimension and verified FIFO lots. Reversals, ambiguous matches and cost differences still block approval. The approved `historical_review` preserves the original journals and binds future bookings to the reviewed evidence.
+- **Reviewed FIFO lots carry forward through confirmed share splits.** Check the closing quantities and the next day's opening separately. A split changes the share count and preserves the total cost. A backdated change to the reviewed investment ledger stops further bookings until the evidence is checked again.
+
 ## [0.69.0] - 2026-12-30
 
 - **Lightyear can flag earlier trades even when the closing balances agree.** The opening preview pauses for reversed trades or repeated document references and suggests possible journal matches for manual review. If the EUR cash balance temporarily went negative, you can check the first opening against historical cash and savings balances.

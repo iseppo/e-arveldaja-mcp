@@ -64,6 +64,8 @@ export interface Run {
   save(facts?: readonly AccountFact[]): void;
 }
 export interface RunFailure { code: string; message: string }
+export const HISTORICAL_REVIEW_CHANGED = "lightyear_historical_review_changed";
+const ACTIVITY_REVIEW = "lightyear_activity_review";
 
 export const incomeAccounts = (chart: Account[]) => new Set(chart.filter(a => a.account_type_est === "Tulud" && a.id !== 8500).map(a => a.id));
 export function investmentAccounts(chart: readonly Account[]) {
@@ -213,14 +215,17 @@ export async function openRun(input: {
   const { api, reading } = input, chart = await api.readonly.getAccounts(), isCovered = coveredAccounts(chart);
   api.journals.invalidateListCache?.();
   const pending = new Set(factsOf("unfinished").map(write => write.number));
-  const journals = await Promise.all((await api.journals.listAll()).map(async journal => {
+  const start = input.start ?? startOf(input.scope), review = start?.historical_review;
+  if (review && reading?.accountDigest !== undefined && reading.accountDigest !== review.account_digest) {
+    return { code: ACTIVITY_REVIEW, message: "The activity belongs to a different Lightyear account from the reviewed opening. Check listAccounts and read the matching account again." };
+  }
+  const journals = review ? await api.journals.listAllWithPostings(undefined, { fresh: true }) : await Promise.all((await api.journals.listAll()).map(async journal => {
     if (journal.postings?.length || journal.is_deleted || !pending.has(journal.document_number?.trim() ?? "")) return journal;
     const detail = await api.journals.get(journal.id!).catch(() => undefined);
     return detail?.id === journal.id ? detail ?? journal : journal;
   }));
   const { open, done } = openWrites(journals, isCovered, input.not_booked);
   if (open.length) return { code: "lightyear_write_unfinished", message: openWritesText(open) };
-  const start = input.start ?? startOf(input.scope);
   if (!start) return { code: "lightyear_start_missing", message: startMissing(reading?.rows ?? [], lastEntryDay(await api.journals.listAllWithPostings(), input.scope), reading?.through ?? "", input.monthly) };
   const since = start.as_of, scope: AccountScope = { lightyear_account: start.lightyear_account, broker_account: start.broker_account, broker_dimension_id: start.broker_dimension_id }, saved = savedMovements(scope), before = coveredThrough(scope, since, saved);
   if (reading && reading.from > neededFrom(before) && reading.through > before) return { code: "lightyear_reading_start", message: startsTooLate(reading.from, before, input.isFile === true) + (before === since ? " If the movements cannot be recovered, confirm a new start." : "") };
@@ -240,6 +245,9 @@ export async function openRun(input: {
   let lookup: Hints | undefined;
   const hints: Hints = (...args) => (lookup ??= handHints(source, listed, chart, reading, input.frozen, input.ecb))(...args);
   const evidence = await brokerJournals(api, journals, scope, start, hints);
+  if (review && evidence.reviewChanged) {
+    return { code: HISTORICAL_REVIEW_CHANGED, message: `The reviewed broker or investment journals through ${review.as_of} changed or could not be verified. Repeat the historical opening review at ${start.as_of} with fresh evidence.` };
+  }
   const coverage = coverageOf({ ...source, ...evidence, ledger: journals, reconciliation: input.reconciliation });
 
   const rows = coverage.superseded.size ? listed.filter(row => !coverage.superseded.has(row.reference)).map((row, row_index) => ({ ...row, row_index })) : listed;

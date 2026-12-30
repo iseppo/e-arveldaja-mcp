@@ -4,6 +4,7 @@ import type { Journal } from "../types/api.js";
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { isStrictDate } from "../strict-date.js";
+import type { ReportingMethod } from "./cost-basis.js";
 import { isUnchanged, type IsCovered } from "./numbers.js";
 
 /**
@@ -14,11 +15,22 @@ export interface AccountScope { lightyear_account: string; broker_account: numbe
 type Method = "fifo" | "weighted_average";
 export interface SavedLot { isin: string; reference: string; acquired_on: string; quantity: string; carrying_cents: number }
 
+/** A historical review must show and retain a link for every blocking journal. */
+export const MAX_BLOCKING_JOURNALS = 50;
+
 /** The end of a day at which the owner has confirmed what Lightyear held. These tools never book a movement up to it. */
 export interface StartFact extends AccountScope {
   kind: "start"; as_of: string; usd_cents: number; eur_cents: number;
   /** Part of the total EUR left from a prior zero USD balance, pending valuation. */
   residual_cents?: number; ledger_sha256?: string; balanced?: true;
+  /** A documented exception relies on both the broker and investment journals. */
+  historical_review?: {
+    review_id: string; as_of: string; investment_account: number; investment_dimension_id: number | null;
+    account_digest: string; reporting_method: ReportingMethod;
+    ledger_sha256: string; positions_sha256: string; split_decisions_sha256?: string;
+    /** The owner's source links are audit evidence only, never movement coverage. */
+    links: { journal_id: number; reference: string }[];
+  };
   /** Where the EUR value comes from. */
   basis: "ecb" | "carried" | "owner"; rate: string; rate_date: string;
   /** The highest journal id at that time. A later journal dated up to the start is asked about. */
@@ -63,11 +75,23 @@ export function ledgerDigest(journals: readonly Journal[], account: number, dime
   return evidenceDigest([account, dimension, members, lines.sort()]);
 }
 
+const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const cents = (value: unknown) => Number.isSafeInteger(value), keys = (value: unknown) => Array.isArray(value) && value.every(key => typeof key === "string"), method = (value: unknown) => value === "fifo" || value === "weighted_average";
 const rate = (row: { rate: unknown; rate_date: unknown }) => typeof row.rate === "string" && /^\d+(\.\d+)?$/.test(row.rate) && Number(row.rate) > 0 && Number.isFinite(Number(row.rate)) && isStrictDate(row.rate_date as string);
 export function isAccountFact(row: AccountFact): boolean {
   if (!row || typeof row.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(row.lightyear_account) || !cents(row.broker_account) || (row.broker_dimension_id !== null && !cents(row.broker_dimension_id))) return false;
-  if ("ledger_sha256" in row && row.ledger_sha256 !== undefined && !/^[a-f0-9]{64}$/.test(row.ledger_sha256)) return false;
+  if ("ledger_sha256" in row && row.ledger_sha256 !== undefined && !digest(row.ledger_sha256)) return false;
+  if (row.kind === "start" && row.historical_review !== undefined) {
+    const review = row.historical_review;
+    if (!review || !digest(review.review_id) || !digest(review.ledger_sha256) || !digest(review.positions_sha256) ||
+      (review.split_decisions_sha256 !== undefined && !digest(review.split_decisions_sha256)) ||
+      !digest(review.account_digest) || (review.reporting_method !== "efs_micro_abridged_cost" && review.reporting_method !== "efs_fair_value") ||
+      !Array.isArray(review.links) || review.links.length > MAX_BLOCKING_JOURNALS || !review.links.every(link =>
+        link && cents(link.journal_id) && link.journal_id > 0 && typeof link.reference === "string" && link.reference.length > 0 && link.reference.length <= 128) ||
+      review.as_of !== row.as_of ||
+      !cents(review.investment_account) || review.investment_account <= 0 ||
+      (review.investment_dimension_id !== null && (!cents(review.investment_dimension_id) || review.investment_dimension_id <= 0))) return false;
+  }
   switch (row.kind) {
     case "brokerless": return cents(row.id) && typeof row.number === "string" && isStrictDate(row.day);
     case "start": return (row.balanced === undefined || row.balanced === true) && isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&

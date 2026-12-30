@@ -1,3 +1,7 @@
+/** At this ceiling the spacing between adjacent Number values stays below
+ * half a cent, so decimal amounts retain distinct cents after parsing. */
+export const MAX_UNAMBIGUOUS_MONEY_CENTS = 1_000_000_000_000_000;
+
 export function roundedFraction(numerator: bigint, denominator: bigint): number {
   const magnitude = numerator < 0n ? -numerator : numerator;
   const cents = (200n * magnitude + denominator) / (2n * denominator);

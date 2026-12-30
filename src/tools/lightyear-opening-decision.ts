@@ -9,7 +9,7 @@ export interface HistoricalCloseEvidence {
   eur_cash: number;
   eur_savings: number;
   usd_holding: number;
-  replay_failure: OpeningReplayFailure;
+  replay_failure?: OpeningReplayFailure;
 }
 
 /** What the broker ledger carries beyond the EUR position, or why that cannot be established. */

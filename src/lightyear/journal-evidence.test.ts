@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Journal } from "../types/api.js";
-import { canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
+import { MAX_UNAMBIGUOUS_MONEY_CENTS } from "./fx.js";
+import { balancedEuroPostings, canonicalPoolPostings, checkJournalDetail, listedJournalConflicts, type JournalExpectation } from "./journal-evidence.js";
 
 const draft: Journal = {
   id: 12, effective_date: "2026-04-01", document_number: "LY:OR-1", registered: false,
@@ -15,6 +16,25 @@ const expected: JournalExpectation = {
 };
 
 describe("Lightyear journal evidence", () => {
+  it("balances exact cents despite binary multiplication noise and refuses unsafe evidence", () => {
+    const pair = (amount: number) => draft.postings.map(p => ({ ...p, amount }));
+    const max = MAX_UNAMBIGUOUS_MONEY_CENTS / 100;
+    expect(balancedEuroPostings(pair(0.29))).toBe(true);
+    expect(balancedEuroPostings(pair(max))).toBe(true);
+    for (const amount of [-1, 0.001, 1.005, 0.1 + 0.2, max + 0.01, NaN, Infinity])
+      expect(balancedEuroPostings([...pair(25), ...pair(amount)])).toBe(false);
+    expect(balancedEuroPostings(Array.from({ length: 10 }, () => pair(max)).flat())).toBe(false);
+    expect(balancedEuroPostings([draft.postings[0]!, { ...draft.postings[1]!, amount: 24.99 }])).toBe(false);
+  });
+
+  it("rejects foreign currency evidence even when the EUR base matches the approval", () => {
+    const postings = draft.postings.map(p => ({ ...p, base_amount: p.amount }));
+    expect(checkJournalDetail({ ...draft, postings }, expected)).toBe("ok");
+    expect(checkJournalDetail({ ...draft, postings, cl_currencies_id: "USD" }, expected)).toBe("postings");
+    const foreign = postings.map(p => ({ ...p, cl_currencies_id: "USD" }));
+    expect(checkJournalDetail({ ...draft, postings: foreign }, expected)).toBe("postings");
+  });
+
   it("allows an abbreviated listing but requires complete detail and original approval", () => {
     const listed = { ...draft, effective_date: "", postings: [] };
     expect(listedJournalConflicts(listed, expected)).toBe(false);

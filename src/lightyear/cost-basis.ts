@@ -13,6 +13,8 @@ const lot = z.object({
   isin: z.string().regex(isinPattern), reference: id, acquired_on: date,
   quantity: z.string().regex(quantityPattern), carrying_cents: z.number().int().min(0).max(1_000_000_000_000_000),
 }).strict();
+export const holdingsSchema = z.array(lot.pick({ isin: true, quantity: true })).max(2000)
+  .describe("All securities at the broker close, one quantity per ISIN. Exclude cash and savings.");
 
 const method = z.enum(["fifo", "weighted_average"]);
 export const methodChangeSchema = z.object({
@@ -109,6 +111,19 @@ export function decimal(value: bigint): string {
   if (!quantityPattern.test(result)) throw new CostBasisError("Position quantity exceeds the supported range.");
   return result.replace(/\.?0+$/, "");
 }
+/** Aggregate lots by ISIN without rounding fractional units or their carrying cost. */
+export function holdingsFromLots(lots: readonly Lot[]) {
+  const positions = new Map<string, { quantity: bigint; cents: number }>();
+  for (const lot of lots) {
+    const position = positions.get(lot.isin) ?? { quantity: 0n, cents: 0 };
+    position.quantity += units(lot.quantity);
+    position.cents += lot.carrying_cents;
+    if (!Number.isSafeInteger(position.cents)) throw new CostBasisError("Position cost exceeds the exact cents range.");
+    positions.set(lot.isin, position);
+  }
+  return [...positions].map(([isin, { quantity, cents }]) => ({ isin, quantity: decimal(quantity), carrying_cents: cents }));
+}
+
 function checked(cents: number): number {
   if (!Number.isSafeInteger(cents) || cents < 0 || cents > 1_000_000_000_000_000 ||
       moneyToSafeCents(cents / 100) !== cents) throw new CostBasisError("Check the carrying amount in EUR cents.");
@@ -138,7 +153,13 @@ export function validStatementOrder(row: AccountStatementRow): boolean {
 export function openingLots(options: CostBasisInput): CostBasisInput {
   const parsed = costBasisSchema.safeParse(options);
   if (!parsed.success) throw new CostBasisError("Confirm the method, full statement, reconciliation and exact opening lots.");
-  const { method, as_of, lots } = parsed.data, refs = new Set<string>(), lastDate = new Map<string, string>();
+  validateOpeningLots(parsed.data);
+  return parsed.data;
+}
+
+/** Validate parsed lots independently of any booking confirmation. */
+export function validateOpeningLots({ method, as_of, lots }: Pick<CostBasisInput, "method" | "as_of" | "lots">): void {
+  const refs = new Set<string>(), lastDate = new Map<string, string>();
   if (!isStrictDate(as_of)) throw new CostBasisError("Give the day of the opening positions in as_of.");
   for (const opening of lots) {
     if (!isStrictDate(opening.acquired_on) || opening.acquired_on > as_of || refs.has(opening.reference) ||
@@ -150,7 +171,6 @@ export function openingLots(options: CostBasisInput): CostBasisInput {
     units(opening.quantity);
     checked(opening.carrying_cents);
   }
-  return parsed.data;
 }
 
 export const MAX_LOTS = 2000;

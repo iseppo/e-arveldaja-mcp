@@ -874,11 +874,12 @@ describe("registerPrompts", () => {
     }
     expect(connected).toContain("listAccounts");
     expect(connected).toContain("listActivity");
+    expect(connected).toContain("simulate_month");
     expect(connected).not.toContain("parse_lightyear_statement");
     for (const offline of [csv, inferred]) {
       expect(offline).toContain("read only the authorised local file");
       expect(offline).toContain("parse_lightyear_statement");
-      expect(offline).not.toMatch(/listAccounts|listActivity/);
+      expect(offline).not.toMatch(/listAccounts|listActivity|simulate_month/);
     }
     expect(extractAuthenticatedRunData(csv).data).toMatchObject({
       arguments: { file_path: "/tmp/statement.csv" },
@@ -893,6 +894,12 @@ describe("registerPrompts", () => {
     }
     const booking = await getPromptText(server, "lightyear-booking", { mode: "booking", source: "lightyear_mcp" });
     expect(booking).toContain(setup ? "get_setup_instructions" : "save_lightyear_booking_frequency");
+    if (!setup) {
+      expect(booking).toContain("comparison_id");
+      expect(booking).toContain("historical_review_id");
+      expect(booking).toContain("distinct movement keys");
+      expect(booking).toMatch(/batch_confirm_journals[\s\S]*simulate_month\.closing[\s\S]*Never rebook from this check[\s\S]*### Step 7/);
+    }
   });
 
   it("rejects conflicting inputs instead of changing Lightyear review intent", async () => {

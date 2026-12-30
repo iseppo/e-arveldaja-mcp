@@ -119,7 +119,12 @@ export const inOverlap = (row: StatementRow, first: string, since: string) => pa
 
 /** `from`: the first day read. `through`: the last day on which nothing can appear any more. */
 /** `observedOn`: export day. `observedFrom`: earliest possible export day. `readOn`: when these tools saw the reading. */
-export interface Reading { rows: readonly AccountStatementRow[]; from: string; through: string; observedOn?: string; observedFrom?: string; undatedUntil?: string; currentActivity?: boolean; readOn?: string }
+export interface Reading {
+  rows: readonly AccountStatementRow[]; from: string; through: string;
+  observedOn?: string; observedFrom?: string; undatedUntil?: string; currentActivity?: boolean; readOn?: string;
+  /** MCP only. The selected listAccounts ID is distinct from the short statement code. */
+  accountDigest?: string;
+}
 /** The last complete day of a file: Lightyear shows a movement up to a week late, and only the owner knows when the file was made. */
 export function fileThrough(last: string, exported_on?: string): string {
   if (exported_on === undefined) return addUtcDays(last, -SETTLES_WITHIN);

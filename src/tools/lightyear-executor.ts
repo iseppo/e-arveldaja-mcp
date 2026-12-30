@@ -70,7 +70,6 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
   const { api, run, costMethod } = params, { scope, isCovered } = run;
   const commands = params.commands.map(command => ({ ...command, title: journalTitle(command.title) }));
   const guard = await BookingGuard.load(api), createdByIndex: CreatedByIndex = new Map();
-  const onBroker = async (journals: readonly Journal[]) => { const { journals: read, unread } = await brokerJournals(api, journals, scope, run.start, run.hints); return new Map([...read.map(journal => [journal.id!, journal] as const), ...unread.map(journal => [journal.id!, undefined] as const)]); };
   const known = new Map(run.snapshot);
   const numbers = commands.map(command => withDigest(params.numberOf?.(command) ?? `LY:${command.reference}`, command.date, command.postings, isCovered));
   let isSaved = false;
@@ -83,7 +82,10 @@ export async function executeLightyearJournals<C extends JournalCommand>(params:
   };
   /** Why this journal must not be created on the books as they are now. */
   const changed = async (journals: readonly Journal[], index: number): Promise<string | undefined> => {
-    const now = await onBroker(journals), base = baseNumber(numbers[index] ?? ""), claim = claimOf(base);
+    const { journals: read, unread, reviewChanged } = await brokerJournals(api, journals, scope, run.start, run.hints);
+    if (reviewChanged) return "lightyear_books_changed";
+    const now = new Map([...read.map(journal => [journal.id!, journal] as const), ...unread.map(journal => [journal.id!, undefined] as const)]);
+    const base = baseNumber(numbers[index] ?? ""), claim = claimOf(base);
     if (factsOf("unfinished").some(write => isSaved || !run.resolvedWrites.has(write.number))) return "lightyear_books_changed";
     if (base) for (const journal of journals) if (!journal.is_deleted && !known.has(journal.id!) && baseNumber(String(journal.document_number ?? "")) === base) return "duplicate_appeared";
     if (now.size !== known.size || [...now].some(([id, journal]) => known.get(id) !== brokerDigest(journal))) {

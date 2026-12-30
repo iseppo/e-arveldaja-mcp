@@ -3,8 +3,12 @@ import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { accountFacts, ledgerDigest } from "../lightyear/account-facts.js";
 import type { CostBasisInput } from "../lightyear/cost-basis.js";
+import { savePeriods } from "../lightyear/cost-method-periods.js";
+import { reviewedLedgerDigest } from "../lightyear/coverage.js";
 import { movementStore } from "../lightyear/movement-list.js";
+import { positionsDigest } from "../lightyear/positions.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
@@ -20,11 +24,19 @@ const cost: CostBasisInput = {
   method: "fifo", as_of: "2025-12-31", reconciliation_id: "TEST-OPEN", lots: [opening],
   complete_statement_confirmed: true, balances_and_fees_reconciled: true,
 };
-function tool() {
+function tool(start = poolOpening(12000, 10800, "1.1111")) {
   return setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", {
     investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330,
     loss_account: 8335, fx_account: 8500, statement_exported_on: "2026-12-01", reporting_method: micro, cost_basis: cost,
-  }, { pool: [poolOpening(12000, 10800, "1.1111")], fetch: rateFetch("1.2500") });
+  }, { pool: [start], fetch: rateFetch("1.2500") });
+}
+function reviewedStart(lots = cost.lots) {
+  const start = poolOpening(12000, 10800, "1.1111");
+  const investment = { investment_account: 1550, investment_dimension_id: null };
+  start.historical_review = { ...investment, as_of: start.as_of, review_id: "a".repeat(64), links: [],
+    account_digest: "b".repeat(64), reporting_method: micro,
+    ledger_sha256: reviewedLedgerDigest([], start, start.as_of, investment), positions_sha256: positionsDigest(lots, "fifo") };
+  return start;
 }
 function trade(day: string, type: "Buy" | "Sell", currency = "EUR", qty = "1", price = "100") {
   const net = type === "Buy" ? "100" : "99";
@@ -38,6 +50,75 @@ beforeEach(() => {
 });
 
 describe("Lightyear reconciled security cost", () => {
+  it("binds the reviewed FIFO opening across sources while accepting renamed lots and decimal padding", async () => {
+    load(trade("10", "Sell"));
+    const env = tool(reviewedStart());
+    const change = { from: "fifo", reason: "Reflect actual performance", comparatives_considered: true };
+    for (const changes of [
+      { method: "weighted_average" }, { lots: [] }, { lots: [{ ...opening, carrying_cents: 5001 }] },
+      { lots: [{ ...opening, quantity: "1.000000001" }] }, { lots: [{ ...opening, acquired_on: "2025-11-29" }] },
+      { method: "weighted_average", method_change: { ...change, restore_from: "2025-01-01" } },
+      { method: "weighted_average", method_change: change, lots: [] },
+    ]) {
+      const { payload } = await env.run({ cost_basis: { ...cost, ...changes } });
+      expect(payload).toMatchObject({ category: "lightyear_cost_basis_review", mutation_occurred: false });
+      expect(payload.plan_handle).toBeUndefined();
+    }
+    for (const changes of [{ investment_account: 1390 }, { investment_account: 1390, cost_basis: undefined },
+      { investment_dimension_id: 71, cost_basis: undefined }, { reporting_method: fair }, { cost_basis: undefined },
+      { cost_basis: { ...cost, as_of: "2026-01-01", lots: [{ ...opening, carrying_cents: 5001 }] } }]) {
+      const { payload } = await env.run(changes);
+      expect(payload).toMatchObject({ category: "lightyear_cost_basis_review", mutation_occurred: false });
+      expect(payload.plan_handle).toBeUndefined();
+    }
+    const same = await env.run({ cost_basis: { ...cost, lots: [{ ...opening, reference: "CSV", quantity: "1.000" }] } });
+    expect(same.payload.plan_handle).toBeDefined();
+    expect(env.create).not.toHaveBeenCalled();
+    const switched = await env.book({ cost_basis: { ...cost, method: "weighted_average", method_change: change } });
+    expect(switched.exec.payload, JSON.stringify(switched.exec.payload)).toMatchObject({ created: 1,
+      method_change: { status: "recorded", to: "weighted_average", financial_year: { from: "2026-01-01" } } });
+    expect((await env.run({ cost_basis: undefined })).payload).toMatchObject({ duplicates_skipped: 1, cost_basis: { method: "weighted_average" } });
+  });
+
+  it("holds same-day FIFO order across quiet days and follows a company-wide year change", async () => {
+    const lots = [opening, { ...opening, reference: "OPEN-B", carrying_cents: 5200 }];
+    const start = reviewedStart(lots), env = tool(start);
+    const saved = { kind: "lots", lightyear_account: start.lightyear_account, broker_account: 1120, broker_dimension_id: null,
+      method: "fifo", as_of: start.as_of, lots, reconciliation_id: cost.reconciliation_id, ledger_sha256: ledgerDigest([], 1550, null, []) } as const;
+    accountFacts.upsert([saved]);
+    load(trade("10", "Sell"));
+    const later = { ...cost, as_of: "2026-01-02", lots };
+    expect((await env.run({ cost_basis: later })).payload.results[0]?.cost_basis).toBe(50);
+    expect((await env.run({ cost_basis: { ...later, lots: [...lots].reverse() } })).payload.plan_handle).toBeUndefined();
+    const other = { ...later, method: "weighted_average" };
+    expect((await env.run({ cost_basis: other })).payload.plan_handle).toBeUndefined();
+    savePeriods([{ method: "fifo", from: null }, { from: "2026-01-01", method: "weighted_average",
+      reason: "Confirmed in the company's other portfolio", comparatives_considered: true }], "2026-02-01");
+    const switched = await env.run({ cost_basis: other });
+    expect(switched.payload, JSON.stringify(switched.payload)).toMatchObject({ results: [{ cost_basis: 51 }] });
+    expect((await env.run({ cost_basis: { ...other, lots: [...lots].reverse() } })).payload.plan_handle).toBeUndefined();
+    accountFacts.upsert([{ ...saved, lots: [...lots].reverse() }]);
+    expect((await env.run({ cost_basis: undefined })).payload).toMatchObject({ category: "lightyear_cost_basis_review" });
+    expect(env.create).not.toHaveBeenCalled();
+  });
+
+  it("cannot bypass a reviewed opening with a gains report or ticker filter", async () => {
+    const start = reviewedStart();
+    start.historical_review!.reporting_method = fair;
+    const env = tool(start);
+    const gains = ["Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)",
+      `10/03/2026 10:00:00,AMD,AMD,${isin},United States,equity,1,1,51.00,100.00,49.00`].join("\n");
+    vi.mocked(readFileCapped).mockImplementation(async path => Buffer.from(/gains/i.test(JSON.stringify(path))
+      ? gains : lightyearStatementCsv([trade("10", "Sell")])));
+    const capital_gains_file = "/tmp/CapitalGainsStatement-gains,FIFO.csv";
+    for (const extra of [{ capital_gains_file }, { capital_gains_file, investment_account: 1390 }, { skip_tickers: "none" }]) {
+      const { payload } = await env.run({ ...extra, cost_basis: undefined, reporting_method: fair });
+      expect(payload).toMatchObject({ category: "lightyear_cost_basis_review", mutation_occurred: false });
+      expect(payload.plan_handle).toBeUndefined();
+    }
+    expect(env.create).not.toHaveBeenCalled();
+  });
+
   it.each([
     [micro, "fifo", 5000, 10100], [fair, "fifo", 5000, 10000],
     [micro, "weighted_average", 7550, 7550], [fair, "weighted_average", 7500, 7500],

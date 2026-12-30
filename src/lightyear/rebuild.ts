@@ -10,11 +10,13 @@ import { validatePostingDimensions } from "../account-validation.js";
 import { addUtcDays } from "../date-utils.js";
 import { fxOutcomeKey, replayApplicableFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import type { StartFact } from "./account-facts.js";
-import type { ReportingMethod } from "./cost-basis.js";
+import { CostBasisError, type ReportingMethod } from "./cost-basis.js";
 import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
 import { incomeOf, planLightyearDistributions } from "./distribution-planner.js";
+import { isBookableDistribution } from "./distribution-extraction.js";
+import { incomeAccount } from "./distribution-projection.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "./fx.js";
-import { canonicalPoolPostings, isEurJournal, isPosting, type PoolPosting } from "./journal-evidence.js";
+import { balancedEuroPostings, canonicalPoolPostings, isEurJournal, isPosting, type PoolPosting } from "./journal-evidence.js";
 import { baseNumber, withDigest } from "./numbers.js";
 import { statementDayOf } from "./pool-order.js";
 import type { Opening } from "./positions.js";
@@ -158,6 +160,8 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
   type Command = { reference: string; date: string; title: string; postings: LyPosting[] };
   // As the booking tools: every posting is checked against the chart first (an account's only dimension is filled in). Any error refuses them all.
   const book = (source: ProposedJournal["source"], commands: readonly Command[]) => {
+    if (commands.some(command => !balancedEuroPostings(command.postings)))
+      throw new CostBasisError("The simulated postings do not balance in exact EUR cents. Check the source amounts and accounts.");
     const { chart } = params, failures = !chart ? [] : commands.flatMap(command => { const errors = validatePostingDimensions(command.postings as Posting[], chart.accounts, chart.dimensions); return errors.length ? [{ command, errors }] : []; });
     for (const { command, errors } of failures) reviews.push({ reference: command.reference, source, status: "account_validation_failed", reason: errors.join("; ") });
     if (failures.length) { warnings.push(`${source}: account validation failed for ${failures.length} of ${commands.length} command(s); the booking tool refuses the whole run, so none is applied.`); return; }
@@ -169,6 +173,12 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
 
   const first = await look(), period = { from: addUtcDays(opening.as_of, 1), to: params.period.to };
   const { distributions, warnings: valued } = await incomeOf(first, period, params.ecb, params.frozen);
+  const payable = distributions.filter(isBookableDistribution);
+  const incomeAccounts = new Set([accounts.income_account, ...payable.map(row => incomeAccount(row.type, accounts))]);
+  const tax = payable.some(row => (row.tax_eur ?? 0) > 0), fees = payable.some(row => (row.fee_eur ?? 0) > 0);
+  if (tax && !accounts.tax_account) throw new CostBasisError("Supply tax_account for the withheld tax.");
+  if ((tax && incomeAccounts.has(accounts.tax_account!)) || (fees && incomeAccounts.has(accounts.distribution_fee_account)))
+    throw new CostBasisError("Use separate accounts for income and deductions.");
   const income = planLightyearDistributions({
     run: first, distributions, warnings: valued,
     accounts: {

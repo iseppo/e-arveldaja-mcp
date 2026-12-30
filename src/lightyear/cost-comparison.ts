@@ -4,10 +4,10 @@ import { dayAfter, dayBefore } from "../financial-period.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { exactDecimal } from "../money-cents.js";
 import { isStrictDate } from "../strict-date.js";
-import { resolveFrozenFxRange, type EcbRateDeps } from "../fx/ecb-rates.js";
+import { fxOutcomeKey, replayApplicableFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
 import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
-import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, lotsDigest, requireKnownMovements, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
+import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, holdingsFromLots, lotsDigest, requireKnownMovements, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
 import { withDealtRates } from "./dealt-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
@@ -55,9 +55,17 @@ function checkSplits(splits: NonNullable<Options["splits"]>, through: string): v
 const byTime = (a: AccountStatementRow, b: AccountStatementRow) => lightyearTimestampSeconds(a.date)! - lightyearTimestampSeconds(b.date)!;
 const signedShares = (row: AccountStatementRow) => units(row.quantity_text ?? String(row.quantity)) * (row.type === "Buy" ? 1n : -1n);
 
+/** A split changes share units, never the EUR amount of an order or lot. */
+export function splitQuantity(quantity: string, { isin, first_day, new_shares, old_shares }: NonNullable<Options["splits"]>[number]): string {
+  const scaled = units(quantity) * BigInt(new_shares);
+  if (scaled % BigInt(old_shares)) throw new CostBasisError(`The split of ${isin} on ${first_day} leaves a fraction of a share. Check the ratio.` + REMEDY);
+  return decimal(scaled / BigInt(old_shares));
+}
+
 /** Only restate the open position. An earlier round trip has no shares left to split. */
-function withSplits(rows: AccountStatementRow[], splits: Options["splits"] = []): AccountStatementRow[] {
-  return [...splits].sort((a, b) => a.first_day.localeCompare(b.first_day)).reduce((current, { isin, first_day, new_shares, old_shares }) => {
+export function withSplits(rows: AccountStatementRow[], splits: Options["splits"] = []): AccountStatementRow[] {
+  return [...splits].sort((a, b) => a.first_day.localeCompare(b.first_day)).reduce((current, split) => {
+    const { isin, first_day, new_shares, old_shares } = split;
     const earlier = current.filter(row => row.isin === isin && (row.type === "Buy" || row.type === "Sell") && parseLightyearDate(row.date) < first_day).sort(byTime);
     if (!earlier.length) throw new CostBasisError(`The statement has no trades in ${isin} before ${first_day}. Check the split.`);
     const open = new Set<AccountStatementRow>();
@@ -69,9 +77,7 @@ function withSplits(rows: AccountStatementRow[], splits: Options["splits"] = [])
     }
     return current.map(row => {
       if (!open.has(row)) return row;
-      const scaled = units(row.quantity_text ?? String(row.quantity)) * BigInt(new_shares);
-      if (scaled % BigInt(old_shares)) throw new CostBasisError(`The split of ${isin} on ${first_day} leaves a fraction of a share. Check the ratio.` + REMEDY);
-      const quantity_text = decimal(scaled / BigInt(old_shares));
+      const quantity_text = splitQuantity(row.quantity_text ?? String(row.quantity), split);
       return { ...row, quantity_text, quantity: Number(quantity_text), price_per_share: row.price_per_share * old_shares / new_shares };
     });
   }, rows);
@@ -118,8 +124,7 @@ export function savedSaleSplitReview(rows: readonly AccountStatementRow[], openi
       questions.set(isin, `${row.ticker} (${isin}) traded at ${quote(before)} and then at ${quote(row)}.`);
     }
     const question = questions.get(isin);
-    if (question && references.has(row.reference)) return question +
-      " Ask the owner whether there was a split. If so, reconcile the adjusted lots in cost_basis before the sale. Otherwise supply cost_basis again after confirming no corporate action in this interval.";
+    if (question && references.has(row.reference)) return question + " Ask the owner whether there was a split.";
     const remaining = held + signedShares(row);
     if (remaining === 0n) questions.delete(isin);
     balances.set(isin, remaining);
@@ -146,7 +151,7 @@ function refuseUnexplainedSplit(rows: AccountStatementRow[], printed: ReadonlyMa
 }
 
 /** The ECB rates and the closing balance of the kept USD, or the earliest reason it cannot be valued. */
-async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[], ecb: EcbRateDeps | undefined) {
+async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[], ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes) {
   const { events } = statementPool(rows);
   const byIndex = new Map(rows.map(row => [row.row_index, row]));
   const day = (event: StatementPoolEvent) => parseLightyearDate(byIndex.get(event.row_index)!.date);
@@ -165,8 +170,14 @@ async function preparePool(rows: AccountStatementRow[], trades: InvestmentTrade[
       : "The statement takes out more USD than it shows arriving, so it does not start with an empty USD balance. Use a statement from the first purchase.");
   }
   // Rate days: every movement booking values at the ECB rate.
-  const rates = await resolveFrozenFxRange("USD", events.filter(event => ["distribution_in", "sell_in", "buy_relief"].includes(event.role)).map(day), ecb);
-  Object.assign(rates, await incomeRates(rows, undefined, ecb));
+  const dates = events.filter(event => ["distribution_in", "sell_in", "buy_relief"].includes(event.role)).map(day);
+  const rates: FrozenFxOutcomes = frozen ? {} : await resolveFrozenFxRange("USD", dates, ecb);
+  if (frozen) for (const date of dates) {
+    const outcome = replayApplicableFx(frozen, "USD", date);
+    if (!outcome.ok) throw new CostBasisError("The opening needs a USD rate outside the approved history. Preview again.");
+    rates[fxOutcomeKey("USD", date)] = outcome;
+  }
+  Object.assign(rates, await incomeRates(rows, frozen, ecb));
   // Like the booking tools, the comparison waits when a scheduled ECB publication is missing.
   const missing = Object.entries(rates).find(([key, outcome]) => !outcome.ok || !isRateDayFor(outcome.rate.rate_date, key.slice(4)));
   if (missing) {
@@ -187,13 +198,13 @@ function compared(cents: Record<CostMethod, number>, to: CostMethod) {
 }
 
 /** The booking engine over a whole history from an empty account. Undefined without securities trades. */
-async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: Options["reporting_method"], ecb: EcbRateDeps | undefined) {
+async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: Options["reporting_method"], ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes) {
   requireKnownMovements(rows);
   const trades = extractTrades(rows).trades.filter(t => !skip.has(t.ticker));
   if (!trades.length) return undefined;
   const first = [...trades].sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime))[0]!;
   if (first.type === "Sell") throw new CostBasisError(`The history starts with a sale (${first.date}), so earlier purchases are missing. Use a statement from the first purchase.`);
-  const pool = await preparePool(rows, trades, ecb);
+  const pool = await preparePool(rows, trades, ecb, frozen);
   const as_of = dayBefore(period.from);
   const run = async (method: CostMethod) => {
     const simulated = await simulateLightyearBookings({
@@ -217,7 +228,7 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
  * `later` are the rows read for the period to book: a price jump there is a split question too. Those dated before it are in `history`.
  */
 export async function openingFromHistory(history: { rows: AccountStatementRow[]; period: Year }, later: readonly AccountStatementRow[],
-  options: Pick<Options, "splits" | "no_split_isins"> & { method: CostMethod; reporting_method: Options["reporting_method"] }, ecb?: EcbRateDeps) {
+  options: Pick<Options, "splits" | "no_split_isins"> & { method: CostMethod; reporting_method: Options["reporting_method"] }, ecb?: EcbRateDeps, frozen?: FrozenFxOutcomes) {
   const { splits = [], method, reporting_method } = options;
   const inside = splits.find(split => split.first_day > dayAfter(history.period.to));
   if (inside) {
@@ -227,22 +238,26 @@ export async function openingFromHistory(history: { rows: AccountStatementRow[];
   const all = [...history.rows, ...later.filter(row => parseLightyearDate(row.date) > history.period.to)].map((row, row_index) => ({ ...row, row_index }));
   refuseUnexplainedSplit(withSplits(all, splits), new Map(all.map(row => [row.row_index, row])), options);
   const { rows } = withDealtRates(withSplits(history.rows, splits));
-  const simulated = await simulatedHistory(rows, history.period, reporting_method, ecb);
+  const simulated = await simulatedHistory(rows, history.period, reporting_method, ecb, frozen);
   const result = await simulated?.run(method);
   if (result && result.pool.usd !== simulated!.pool.closingUsdCents) {
     throw new CostBasisError("The USD left at Lightyear does not match the history's own movements, so the opening holdings cannot be computed from it.");
   }
   const lots = result?.cost_basis!.closing_lots ?? [];
-  const positions = new Map<string, { quantity: bigint; cents: number }>();
-  for (const entry of lots) {
-    const position = positions.get(entry.isin) ?? { quantity: 0n, cents: 0 };
-    positions.set(entry.isin, { quantity: position.quantity + units(entry.quantity), cents: position.cents + entry.carrying_cents });
+  // The actual broker leg can differ from consideration (fees or USD carried at cost).
+  const orderBrokerCents = new Map<string, number>();
+  for (const order of result?.commands ?? []) {
+    const broker = order.postings.filter(p => isPosting(p, accounts.broker_account));
+    if (order.cost_basis && broker.length === 1)
+      orderBrokerCents.set(order.reference, Math.round(broker[0]!.amount * 100) * (broker[0]!.type === "D" ? 1 : -1));
   }
   return {
-    lots, opening_sha256: lotsDigest(lots),
+    lots, opening_sha256: lotsDigest(lots), fxOutcomes: simulated?.pool.rates ?? {}, orderBrokerCents,
     orderCosts: result?.commands.flatMap(command => command.cost_basis
       ? [{ reference: command.reference, cents: command.cost_basis.carrying_cents }] : []) ?? [],
-    holdings: [...positions].map(([isin, { quantity, cents }]) => ({ isin, ticker: history.rows.find(row => row.isin === isin)!.ticker, quantity: decimal(quantity), carrying_eur: cents / 100 })),
+    holdings: holdingsFromLots(lots).map(({ isin, quantity, carrying_cents }) => ({
+      isin, ticker: history.rows.find(row => row.isin === isin)!.ticker, quantity, carrying_eur: carrying_cents / 100,
+    })),
     total_carrying_eur: lots.reduce((sum, entry) => sum + entry.carrying_cents, 0) / 100,
   };
 }

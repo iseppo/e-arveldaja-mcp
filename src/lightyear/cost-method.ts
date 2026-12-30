@@ -196,6 +196,13 @@ export function planCostMethod(trades: readonly MethodTrade[], shown: readonly M
         { method: to, from, reason: confirmed.reason, comparatives_considered: confirmed.comparatives_considered }];
     }
   }
+  // A reviewed FIFO opening is company evidence even when no journal title
+  // records the method. An earlier_gains_method correction cannot rewrite it.
+  if (!periods.length && method) periods = [{ method, from: null }];
+  for (const { historical_review } of factsOf("start")) {
+    if (historical_review && periodAt(periods, historical_review.as_of)?.method !== "fifo")
+      return { hold: `The reviewed opening of ${historical_review.as_of} confirms FIFO. Use a documented method change from a later financial year.` };
+  }
   const other = periods.length ? evidence.find(e => contradicts(periods, e)) : undefined;
   if (other) return { hold: `The trade ${sandboxExternalText("LY:" + other.reference)} of ${other.date} is booked with ${names(other.method!)}, but the company's saved method for that day is ${names(periodAt(periods, other.date)!.method)}. ` +
     "One method applies to all securities and Lightyear accounts of a company for the whole financial year. Check the entry with the owner before booking anything else. " +
@@ -203,7 +210,6 @@ export function planCostMethod(trades: readonly MethodTrade[], shown: readonly M
     `If the company changed to it at the start of that financial year, give the change again (capital_gains_method_change or cost_basis.method_change).` };
   const plan = () => ({ periods, ...(stated || change ? { before } : {}) });
   if (!method) return plan();
-  if (!periods.length) periods = [{ method, from: null }];
   for (const { date } of trades) {
     const period = periodAt(periods, date)!;
     if (period.method === method) continue;

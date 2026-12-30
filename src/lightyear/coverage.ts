@@ -4,6 +4,7 @@ import { usdCentsToEurCents } from "./usd-pool.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { Journal, Posting } from "../types/api.js";
 import { addUtcDays } from "../date-utils.js";
+import { isStrictDate } from "../strict-date.js";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type LotsFact, type StartFact, type ValuationFact } from "./account-facts.js";
@@ -126,6 +127,28 @@ export const entryDigest = (journal: Journal): string => sha([journal.id, journa
 
 /** The exact evidence on which a plan was built, including the numbers that claim movements. */
 export const brokerDigest = (journal: Journal | undefined) => journal ? JSON.stringify([journal.document_number, journal.title, journal.operation_type, entryDigest(journal)]) : "";
+
+export function reviewedDocumentDigest(journal: Journal) {
+  const rates = journal.postings?.filter(p => !p.is_deleted).map(p => p.currency_rate ?? null).sort();
+  return sha([journal.parent_id, journal.currency_rate, rates, brokerDigest(journal)]);
+}
+
+/** Recheck the documents used to resolve a historical conflict, including non-cash corrections. */
+export function reviewedLedgerDigest(journals: readonly Journal[], scope: AccountScope, day: string,
+  target: { investment_account: number; investment_dimension_id?: number | null }) {
+  const dimension = target.investment_dimension_id ?? null;
+  const documents: string[] = [];
+  for (const j of journals) {
+    if (j.is_deleted || j.effective_date.slice(0, 10) > day) continue;
+    const relevant = onBroker(j, scope) || j.postings?.some(p =>
+      isPosting(p, target.investment_account, dimension) || isPosting(p, target.investment_account) ||
+      (j.operation_type === "INITIAL" && isPosting(p, scope.broker_account)));
+    if (!relevant) continue;
+    documents.push(reviewedDocumentDigest(j));
+  }
+  documents.sort();
+  return sha([scope.lightyear_account, scope.broker_account, scope.broker_dimension_id, day, target.investment_account, dimension, documents]);
+}
 export const brokerSnapshot = ({ journals, unread }: { journals: readonly Journal[]; unread: readonly Journal[] }) =>
   new Map([...journals.map(journal => [journal.id!, brokerDigest(journal)] as const), ...unread.map(journal => [journal.id!, ""] as const)]);
 
@@ -136,9 +159,10 @@ export const journalWords = (journal: Journal) => ((journal.document_number ?? "
 export type Hints = (journal: Journal, direct: Direct) => boolean | Promise<boolean>;
 
 /** Select evidence once. A possible match can raise a question but is never a claim. `unread`: their postings could not be read. The list of e-arveldaja carries the postings, so a journal is seldom read alone. */
-export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: Pick<StartFact, "as_of" | "supporting">, hints: Hints) {
+export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: Pick<StartFact, "as_of" | "supporting" | "historical_review">, hints: Hints) {
   const prior = new Set(start.supporting), possible = new Set<number>(), other: Journal[] = [];
   const journals: Journal[] = [], unread: Journal[] = [], drafts: Journal[] = [];
+  const review = start.historical_review, checked = new Map<number, Journal>();
   const answers = factsOf("answer", scope), named = new Set(answers.map(f => f.journal_id));
   // Older assignments still identify the entries behind the opening lots.
   const first = neededFrom(start.as_of), saved = answers.filter(f => !f.books.length || f.date >= first || f.books.some(key => (key.startsWith(VALUATION) ? key.slice(3) : keyDay(key)) > start.as_of));
@@ -151,6 +175,13 @@ export async function brokerJournals(api: ApiContext, listed: readonly Journal[]
       catch (error) { if (!(error instanceof HttpError)) throw error; journal = undefined; }
     }
     if (!journal?.postings?.length || journal.id !== row.id) { unread.push(row); return; }
+    // A correction can affect only investments and never reach the broker
+    // snapshot. Reuse these same fresh details before filtering them out.
+    if (review && !journal.is_deleted && journal.id && journal.id > 0 && Number.isSafeInteger(journal.id) &&
+      isStrictDate(journal.effective_date?.slice(0, 10)) && typeof journal.registered === "boolean") {
+      const visible = journal === row ? journal : { ...journal, ...row, postings: row.postings?.length ? row.postings : journal.postings };
+      if (visible === journal || reviewedDocumentDigest(visible) === reviewedDocumentDigest(journal)) checked.set(journal.id, journal);
+    }
     // A monthly journal can have zero broker net. Its number still names every member.
     const number = numberOf(journal), claim = claimOf(number);
     if (journal.is_deleted) return;
@@ -171,7 +202,9 @@ export async function brokerJournals(api: ApiContext, listed: readonly Journal[]
     }
   }
   const byId = (a: Journal, b: Journal) => a.id! - b.id!;
-  return { journals: journals.sort(byId), unread: unread.sort(byId), drafts: drafts.sort(byId), possible, brokerless, saved };
+  const reviewChanged = !!review && (checked.size !== listed.filter(j => !j.is_deleted).length ||
+    changed(review, reviewedLedgerDigest([...checked.values()], scope, review.as_of, review)));
+  return { journals: journals.sort(byId), unread: unread.sort(byId), drafts: drafts.sort(byId), possible, brokerless, saved, reviewChanged };
 }
 
 /** An entry can book a movement dated up to two months before it (a monthly entry) or a week after it. */

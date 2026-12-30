@@ -120,7 +120,7 @@ export async function readSource(params: {
           notes.push(`Something up to the start line cannot be read, so movements that appear late before it are not noticed: ${error.message}`);
         }
         // A cached page may predate a correction seen later on the same UTC day.
-        return { rows, from: activity.readFrom, through, observedOn: input.booked_through, readOn: today,
+        return { rows, from: activity.readFrom, through, observedOn: input.booked_through, readOn: today, accountDigest: activity.evidence.account_digest,
           currentActivity: !activity.cached && activity.reconciled && activity.evidence.current_coverage };
       },
     };

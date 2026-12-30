@@ -25,11 +25,12 @@ import {
 import { openingFromHistory, savedSaleSplitReview } from "../lightyear/cost-comparison.js";
 import { openingCostReview } from "../lightyear/opening-cost-review.js";
 import { duplicateMethodWarnings, methodEvidence, planCostMethod, type CostMethodPlan, type MethodDecision } from "../lightyear/cost-method.js";
+import { periodAt, storedPeriods } from "../lightyear/cost-method-periods.js";
 import { parseCapitalGains, type CapitalGainsRow } from "../lightyear/csv.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "../lightyear/fx.js";
 import { activityHelp, activitySchema, wholeHistory } from "../lightyear/mcp-activity.js";
 import { groupMonth, monthEnd, monthlyMixedSchema } from "../lightyear/monthly-mixed.js";
-import { samePositions, type Opening } from "../lightyear/positions.js";
+import { positionsDigest, samePositions, type Opening } from "../lightyear/positions.js";
 import type { Run } from "../lightyear/run.js";
 import { rowName } from "../lightyear/start.js";
 import { planLightyearTrades, type LightyearTradesPlanInput } from "../lightyear/trade-planner.js";
@@ -112,15 +113,25 @@ function bookingFrequencyMismatch(history: readonly LightyearBookingFrequencyEnt
   return undefined;
 }
 
+const reviewedSplitRemedy = "For a confirmed split, review the preceding close with historical_review.positions.splits.";
+
 /** The confirmed positions that a plan is calculated from: the saved ones, unless the owner gives the first ones or changes the method. */
-function openingOf(run: Run, given: CostBasisInput | undefined, target: { account: number; dimension: number | null; gainAccount: number; fxAccount: number }): Opening | undefined {
+function openingOf(run: Run, given: CostBasisInput | undefined,
+  target: { account: number; dimension: number | null; gainAccount: number; fxAccount: number },
+  replayThrough: (opening: Opening, day: string) => Opening["lots"] | undefined): Opening | undefined {
+  const review = run.start.historical_review;
   const fact = factsOf("lots", run.scope).find(row => row.as_of >= run.since);
   const orders = [...run.coverage.movements.values()].filter(row => row.kind === "trade" && !row.is_cash_fund && row.date > run.since);
   const evidence = (day: string) => ordersEvidence(run.coverage, orders, run.since, day, target);
-  const old = fact && evidence(fact.as_of), stale = fact && changed(fact, old?.ledger_sha256);
+  const old = fact && evidence(fact.as_of);
+  const stale = fact && (changed(fact, old?.ledger_sha256) ||
+    (review?.as_of === fact.as_of && positionsDigest(fact.lots, "fifo") !== review.positions_sha256));
   if (stale && !given) throw new CostBasisError(`The orders or investment entries up to ${fact.as_of} changed. Confirm the reconciled lots again with cost_basis, after checking the corrected entries, or give lots from before the affected orders.`);
   const saved = fact && !stale ? { as_of: fact.as_of, method: fact.method, reconciliation_id: fact.reconciliation_id, lots: fact.lots, supporting: fact.supporting, ledger_sha256: fact.ledger_sha256 } : undefined;
-  if (!given && !saved) return undefined;
+  if (!given && !saved) {
+    if (review) throw new CostBasisError(`Restore the reviewed FIFO lots of ${review.as_of} with cost_basis before booking trades.`);
+    return undefined;
+  }
   // Only a whole monthly journal can be checked against its investment postings.
   const cutoff = given?.as_of ?? saved!.as_of;
   const months = new Set(orders.filter(row => row.date <= cutoff).map(row => run.coverage.monthlyOf(row.reference)?.id));
@@ -155,6 +166,23 @@ function openingOf(run: Run, given: CostBasisInput | undefined, target: { accoun
     const early = orders.filter(row => row.date <= as_of && !["booked", "none"].includes(run.coverage.of(row.reference).state)), rows = new Map(run.rows.map(row => [row.reference, row]));
     if (early.length) throw new CostBasisError(`${early.length} trade(s) dated up to ${as_of}, the day of the opening lots, are not booked: ${early.slice(0, 10).map(row => rowName(rows.get(row.reference)!)).join("; ")}. The lots do not cover them, so nothing is booked. ` +
       "Book them first, with opening lots from before them. Once they are in the books, the opening lots must include them.");
+  }
+  // A later date alone cannot replace a reviewed position. The total investment
+  // balance would miss swapped FIFO costs and changes in the number of shares.
+  if (review) {
+    const baseline = as_of === review.as_of ? "fifo" : saved?.method;
+    // A documented change starts the following day. Another account may
+    // have confirmed the change already, but the original lots still stand.
+    const closingMethod = given.method_change && !given.method_change.restore_from ? given.method_change.from : method;
+    if (closingMethod !== baseline && (given.method_change || periodAt(storedPeriods(), dayAfter(as_of))?.method !== method))
+      throw new CostBasisError("Use the method of the reviewed opening until an approved change at the start of a financial year.");
+    let expected = as_of === review.as_of ? review.positions_sha256 : undefined;
+    if (!expected && saved) {
+      const positions = as_of === saved.as_of ? saved.lots : replayThrough(saved, as_of);
+      if (positions) expected = positionsDigest(positions, saved.method);
+    }
+    if (!baseline || positionsDigest(lots, baseline) !== expected)
+      throw new CostBasisError(`The lots of ${as_of} must follow from the reviewed opening and booked orders. Omit cost_basis to carry them forward, or repeat the historical review after corrections. ${reviewedSplitRemedy}`);
   }
   if (!saved || given.method_change || method !== saved.method) return opening;
   if (as_of > saved.as_of) {
@@ -341,15 +369,26 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         });
         let opening: Opening | undefined;
         try {
-          if (calculate) opening = openingOf(run, cost_basis, { account: investment_account, dimension, gainAccount, fxAccount });
+          const review = run.start.historical_review;
+          if (review && (review.investment_account !== investment_account || review.investment_dimension_id !== dimension))
+            throw new CostBasisError("Use the investment account and dimension of the reviewed historical opening.");
+          if (review && (!calculate || reporting_method !== review.reporting_method))
+            throw new CostBasisError(`Use the reviewed positions with reporting_method ${review.reporting_method}. Omit the gains file and ticker filters.`);
+          if (calculate) opening = openingOf(run, cost_basis, { account: investment_account, dimension, gainAccount, fxAccount },
+            (saved, to) => planWith(saved, { from: dayAfter(run.since), to }).cost_basis?.closing_lots);
         } catch (error) {
           if (!(error instanceof CostBasisError)) throw error;
           return { error: toolError({ error: error.message, category: "lightyear_cost_basis_review", retry: "never", mutation_occurred: false, needs_decision: run.coverage.questions }) };
         }
         const projection = planWith(opening, period);
+        if (run.start.historical_review && projection.planned.some(p => p.kind === "result" && p.row.type === "Sell" && p.row.status === "skipped"))
+          projection.warnings.push(reviewedSplitRemedy);
         if (opening && !cost_basis?.complete_statement_confirmed) {
           const issue = savedSaleSplitReview(run.rows, opening, projection.commands);
-          if (issue) return { error: planErrorResult("lightyear_cost_basis_review", issue) };
+          if (issue) {
+            const remedy = run.start.historical_review ? reviewedSplitRemedy : "If so, reconcile the adjusted lots in cost_basis before the sale.";
+            return { error: planErrorResult("lightyear_cost_basis_review", issue + " " + remedy + " Otherwise supply cost_basis again after confirming no corporate action in this interval.") };
+          }
         }
         if (projection.gainsMethodMissing) return askMethod();
         // Fee treatment changes the carrying value, including on future sales. Renaming a journal does not change it.

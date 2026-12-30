@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { assertConstantBoundary, edgeProbes } from "../__fixtures__/boundary-mutation.js";
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { twinIncome, twinOrder } from "../__fixtures__/lightyear-twin.js";
@@ -54,6 +55,7 @@ describe("opening anomaly evidence", () => {
   it("finds the opposite cash direction despite a correct buy and a reused unrelated document", () => {
     const report = openingAnomalies(rows, [entry(1, -15.07), entry(2, -15, "LY:OR-ABCDEF0123")], scope, investments);
     expect(report).toMatchObject({ blocking_count: 2, review_count: 0, counts: { reversed_trade: 1, reused_reference: 1 } });
+    expect(report?.blocking_journal_ids).toEqual([1, 2]);
     expect(report?.samples).toContainEqual(expect.objectContaining({ kind: "reversed_trade", journal_id: 2, broker_eur: -15 }));
     expect(openingAnomalies([...rows, { ...rows[1]!, type: "Buy" }], [entry(2, -15)], scope, investments)).toBeUndefined();
   });
@@ -94,10 +96,32 @@ describe("opening anomaly evidence", () => {
     });
     expect(openingAnomalies([...rows, rows[1]!], events, scope, investments)).toBeUndefined();
   });
+  it("lists both sides of every conflict beyond the samples, excluding advisory journals", () => {
+    const groups = ["DD-EXAMPLE1", "DD-EXAMPLE2", "DD-EXAMPLE3"].flatMap((doc, i) =>
+      [entry(i + 10, 5, doc, "Dividend"), entry(i + 1, 7, doc, "Dividend")]);
+    const report = openingAnomalies(rows, [...groups, entry(4, 10, "", "Adjustment")], scope, investments);
+    expect(report?.blocking_count).toBe(3);
+    expect(report?.blocking_journal_ids).toEqual([1, 2, 3, 10, 11, 12]);
+    expect(report?.blocking_journal_ids_omitted).toBeUndefined();
+  });
+  it("withholds every repeated document group if even one blocking journal is omitted", async () => {
+    await assertConstantBoundary("lightyear_blocking_journals", edgeProbes<typeof import("./opening-anomalies.js")>("distinct journals", [
+      [49, 1, "inside", { shown: 49, omitted: 0, groups: [2, 47] }],
+      [50, 1, "inside", { shown: 50, omitted: 0, groups: [2, 48] }],
+      [51, 1, "outside", { shown: 50, omitted: 1, groups: [] }],
+    ], (module, count) => {
+      const repeats = Array.from({ length: count }, (_, i) => entry(i + 1, 5, i < 2 ? "DD-EXAMPLE1" : "DD-EXAMPLE2", "Dividend"));
+      const report = module.openingAnomalies(rows, repeats, scope, investments);
+      return { shown: report?.blocking_journal_ids?.length, omitted: report?.blocking_journal_ids_omitted ?? 0,
+        groups: report?.reused_references?.map(group => group.journal_ids.length) ?? [] };
+    }, "multi"));
+  });
   it("bounds each category even for many repeats", () => {
     const repeats = Array.from({ length: 60 }, (_, i) => entry(i + 1, 5, "DD-ABCDEF0123", "Dividend"));
     const report = openingAnomalies(rows, [...repeats, entry(61, 10, "", "Adjustment")], scope, investments);
     expect(report?.counts.reused_reference).toBe(59);
+    expect(report?.blocking_journal_ids).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
+    expect(report?.blocking_journal_ids_omitted).toBe(10);
     expect(report?.samples).toHaveLength(3);
     expect(report?.samples.at(-1)?.kind).toBe("unexplained_adjustment");
   });

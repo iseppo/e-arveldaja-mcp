@@ -1,6 +1,6 @@
 import { isStrictDate } from "../strict-date.js";
 import type { Journal } from "../types/api.js";
-import type { AccountScope } from "./account-facts.js";
+import { MAX_BLOCKING_JOURNALS, type AccountScope } from "./account-facts.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { moneyToSafeCents } from "./fx.js";
 import { canonicalPoolPostings, isEurJournal, isPosting, journalBrokerNetCents, samePostings } from "./journal-evidence.js";
@@ -14,6 +14,10 @@ interface Finding {
 }
 export interface OpeningAnomalies {
   blocking_count: number; review_count: number; counts: Record<Kind, number>; samples: Finding[];
+  /** Distinct journals to inspect, including both sides of shared references. */
+  blocking_journal_ids?: number[];
+  blocking_journal_ids_omitted?: number;
+  reused_references?: Array<{ document_number: string; journal_ids: number[] }>;
 }
 
 // Only individual broker documents. A shared statement/month number is normal.
@@ -23,12 +27,12 @@ function reference(text: string) {
 }
 export function tradeTitle(title: string) {
   const old = /^aktsiad\s+([A-Z0-9._-]+?)\s*([+-])\s*(\d+(?:[.,]\d+)?)(?:\s*@\s*\d+(?:[.,]\d+)?)?$/i.exec(title);
-  if (old) return { ticker: old[1]!.toUpperCase(), buy: old[2] === "+", quantity: Number(old[3]!.replace(",", ".")) };
+  if (old) return { ticker: old[1]!.toUpperCase(), buy: old[2] === "+", quantity: Number(old[3]!.replace(",", ".")), units: old[3]!.replace(",", ".") };
   const generated = title.replace(/ \[efs_(?:fair_value|micro_abridged_cost)\]$/, "");
   const tool = /^Lightyear (?:Buy|Sell): (\d+(?:\.\d+)?) ([A-Z0-9._-]+)(?: kasum\/kahjum [+-]?\d+(?:\.\d+)? EUR)?(?: \((?:FIFO|kaalutud keskmine)\))?$/i.exec(generated);
-  if (tool) return { ticker: tool[2]!.toUpperCase(), buy: /^Lightyear Buy:/i.test(title), quantity: Number(tool[1]) };
+  if (tool) return { ticker: tool[2]!.toUpperCase(), buy: /^Lightyear Buy:/i.test(title), quantity: Number(tool[1]), units: tool[1]! };
   const plain = /^aktsiad\s+([A-Z0-9._-]+)\s+(müük|ost)$/i.exec(title);
-  return plain && { ticker: plain[1]!.toUpperCase(), buy: plain[2]!.toLowerCase() === "ost", quantity: undefined };
+  return plain && { ticker: plain[1]!.toUpperCase(), buy: plain[2]!.toLowerCase() === "ost", quantity: undefined, units: undefined };
 }
 const tradeKey = (day: string, ticker: string, quantity: number | undefined, cash: number) => JSON.stringify([day, ticker, quantity, cash]);
 interface Entry { journal: Journal; id: number; day: string; title: string; ref?: string; cents: number }
@@ -63,8 +67,13 @@ export function openingAnomalies(rows: readonly AccountStatementRow[], journals:
   scope: AccountScope, investments: ReadonlySet<number>): OpeningAnomalies | undefined {
   const counts = { reversed_trade: 0, reused_reference: 0, date_mismatch: 0, unexplained_adjustment: 0 };
   const result: OpeningAnomalies = { blocking_count: 0, review_count: 0, counts, samples: [] };
+  const blockingIds = new Set<number>();
   function report(kind: Kind, entry: Entry, blocking: boolean, extra: Pick<Finding, "related_journal_id" | "movement_date"> = {}) {
     result[blocking ? "blocking_count" : "review_count"]++;
+    if (blocking) {
+      blockingIds.add(entry.id);
+      if (extra.related_journal_id !== undefined) blockingIds.add(extra.related_journal_id);
+    }
     if (++counts[kind] <= 2) result.samples.push({ kind, blocking, journal_id: entry.id, journal_date: entry.day, broker_eur: entry.cents / 100, ...extra });
   }
   const trades = new Set<string>(), settlements = new Set<string>(), originals = new Map<string, AccountStatementRow | null>();
@@ -119,6 +128,7 @@ export function openingAnomalies(rows: readonly AccountStatementRow[], journals:
     if (original) { entries.delete(original.id); entries.delete(entry.id); }
   }
   const first = new Map<string, Entry>();
+  const repeated = new Map<string, number[]>();
   for (const entry of entries.values()) {
     const { journal, title, ref, day, cents } = entry;
     if (!journal.document_number?.trim() && /^(korrigeerimine|adjustment|correction)[.!]?$/i.test(title))
@@ -126,7 +136,12 @@ export function openingAnomalies(rows: readonly AccountStatementRow[], journals:
     // A separate tax or fee can legitimately carry the receipt's reference.
     if (ref && (ref.startsWith("OR-") || cents > 0)) {
       const earlier = first.get(ref);
-      if (earlier) report("reused_reference", entry, true, { related_journal_id: earlier.id });
+      if (earlier) {
+        report("reused_reference", entry, true, { related_journal_id: earlier.id });
+        const group = repeated.get(ref) ?? [earlier.id];
+        group.push(entry.id);
+        repeated.set(ref, group);
+      }
       else first.set(ref, entry);
       const row = originals.get(ref);
       if (row) {
@@ -163,6 +178,16 @@ export function openingAnomalies(rows: readonly AccountStatementRow[], journals:
     else if ((!ref || !originals.has(ref)) && candidate && (!quantity || quantity === candidate.quantity)) {
       const date = parseLightyearDate(candidate.date);
       if (day !== date && day !== candidate.booked_on) report("date_mismatch", entry, false, { movement_date: date });
+    }
+  }
+  if (blockingIds.size) {
+    result.blocking_journal_ids = [...blockingIds].sort((a, b) => a - b).slice(0, MAX_BLOCKING_JOURNALS);
+    const omitted = blockingIds.size - result.blocking_journal_ids.length;
+    if (omitted) result.blocking_journal_ids_omitted = omitted;
+    else if (repeated.size) {
+      result.reused_references = [...repeated].map(([document_number, ids]) => ({
+        document_number, journal_ids: ids.sort((a, b) => a - b),
+      })).sort((a, b) => a.journal_ids[0]! - b.journal_ids[0]!);
     }
   }
   return result.samples.length ? result : undefined;

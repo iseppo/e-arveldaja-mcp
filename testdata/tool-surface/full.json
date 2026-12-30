@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 268013,
-    "descriptionsBytes": 37273,
-    "inputSchemasBytes": 194001,
+    "toolsListBytes": 277023,
+    "descriptionsBytes": 37303,
+    "inputSchemasBytes": 202981,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 15088
@@ -7110,7 +7110,7 @@
             "type": "number"
           },
           "historical_close": {
-            "description": "First opening only, after temporary negative EUR cash. Pass the selected listAccounts account_id and the as_of day's date, cash and savings from getBalanceHistory with full MCP activity from 2020-01-01. No carrying or residual override.",
+            "description": "First opening after temporary negative EUR cash or repeated references, or replacing a reviewed opening. Pass the selected listAccounts account_id and the as_of day's date, cash and savings from getBalanceHistory with full MCP activity from 2020-01-01. No carrying or residual override.",
             "properties": {
               "account_id": {
                 "pattern": "^[A-Za-z0-9_-]{3,96}$",
@@ -7183,6 +7183,225 @@
               "date",
               "cash",
               "savings"
+            ],
+            "type": "object"
+          },
+          "historical_review": {
+            "additionalProperties": false,
+            "description": "Only after the owner checked historical_review_id. Pass it as review_id with each repeated document's journal IDs linked to distinct movement keys, and independent closing positions. Never confirms a journal or marks a movement booked.",
+            "properties": {
+              "links": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "journal_id": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "reference": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "journal_id",
+                    "reference"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 50,
+                "type": "array"
+              },
+              "owner_confirmed": {
+                "const": true,
+                "type": "boolean"
+              },
+              "positions": {
+                "additionalProperties": false,
+                "properties": {
+                  "cost_basis": {
+                    "additionalProperties": false,
+                    "description": "Include splits through as_of in both holdings and FIFO lots. A split dated the next calendar day changes only the next opening.",
+                    "properties": {
+                      "as_of": {
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "type": "string"
+                      },
+                      "balances_and_fees_reconciled": {
+                        "const": true,
+                        "description": "Owner verified the preceding day's quantities and EUR carrying cents including fees and all valuation adjustments. Same-day FIFO lots are in acquisition order.",
+                        "type": "boolean"
+                      },
+                      "complete_statement_confirmed": {
+                        "const": true,
+                        "description": "The portfolio history is complete, with no missing orders, separate valuation adjustments or undeclared corporate actions.",
+                        "type": "boolean"
+                      },
+                      "lots": {
+                        "description": "Remaining opening lots, oldest first per ISIN. Empty only for a verified empty opening. Weighted average accepts one combined position per ISIN or complete individual lots.",
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "acquired_on": {
+                              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                              "type": "string"
+                            },
+                            "carrying_cents": {
+                              "maximum": 1000000000000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "isin": {
+                              "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                              "type": "string"
+                            },
+                            "quantity": {
+                              "pattern": "^\\d{1,15}(?:\\.\\d{1,9})?$",
+                              "type": "string"
+                            },
+                            "reference": {
+                              "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "isin",
+                            "reference",
+                            "acquired_on",
+                            "quantity",
+                            "carrying_cents"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 2000,
+                        "type": "array"
+                      },
+                      "method": {
+                        "const": "fifo",
+                        "type": "string"
+                      },
+                      "reconciliation_id": {
+                        "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "as_of",
+                      "reconciliation_id",
+                      "balances_and_fees_reconciled",
+                      "complete_statement_confirmed",
+                      "lots"
+                    ],
+                    "type": "object"
+                  },
+                  "holdings": {
+                    "description": "All securities at the broker close, one quantity per ISIN. Exclude cash and savings.",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "isin": {
+                          "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                          "type": "string"
+                        },
+                        "quantity": {
+                          "pattern": "^\\d{1,15}(?:\\.\\d{1,9})?$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "isin",
+                        "quantity"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 2000,
+                    "type": "array"
+                  },
+                  "investment_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "investment_dimension_id": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "no_split_isins": {
+                    "description": "Securities whose large price change the owner confirms was not a split.",
+                    "items": {
+                      "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                      "type": "string"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  },
+                  "reporting_method": {
+                    "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                    "enum": [
+                      "efs_micro_abridged_cost",
+                      "efs_fair_value"
+                    ],
+                    "type": "string"
+                  },
+                  "splits": {
+                    "description": "Share splits confirmed by the owner, which the statement does not show. 10:1 is new_shares 10, old_shares 1.",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "first_day": {
+                          "description": "First day traded at the new share count.",
+                          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                          "type": "string"
+                        },
+                        "isin": {
+                          "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                          "type": "string"
+                        },
+                        "new_shares": {
+                          "maximum": 1000,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "old_shares": {
+                          "maximum": 1000,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "isin",
+                        "first_day",
+                        "new_shares",
+                        "old_shares"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "investment_account",
+                  "reporting_method",
+                  "holdings",
+                  "cost_basis"
+                ],
+                "type": "object"
+              },
+              "review_id": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "review_id",
+              "owner_confirmed",
+              "links",
+              "positions"
             ],
             "type": "object"
           },
@@ -7416,7 +7635,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Analytical weighted-average-cost (WAC) estimate of current Lightyear holdings from an account statement. This estimate cannot verify booked values. For sales use book_lightyear_trades with reconciled fifo or weighted_average holdings, or the broker's gains CSV if applicable. compare_cost_methods instead calculates exact holdings and results under both FIFO and weighted average.",
+      "description": "Estimate Lightyear holdings at weighted average cost (WAC). This estimate cannot verify booked values. Use simulate_month for a read-only comparison with registered entries and optional closing balances. Use compare_cost_methods for exact FIFO and weighted average holdings and results. For sales use book_lightyear_trades with reconciled fifo or weighted_average lots, or the broker's gains CSV if applicable.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7524,7 +7743,7 @@
           },
           "mcp_activity": {
             "additionalProperties": false,
-            "description": "Instead of the file: the whole history, read from 2020-01-01.",
+            "description": "Instead of the file: the whole history from 2020-01-01, or the simulation period with simulate_month.",
             "properties": {
               "account_id": {
                 "description": "Selected listAccounts id, distinct from the LY statement code.",
@@ -7624,6 +7843,291 @@
                 "type": "string"
               }
             },
+            "type": "object"
+          },
+          "simulate_month": {
+            "additionalProperties": false,
+            "description": "Read-only simulation from fresh MCP pages for one month or a from/through window within it. Supply the preceding day's opening lots and USD balances. Compares registered postings and investment cost. Add closing with full history for cash and quantities. No confirmation or booking. Omit compare_cost_methods.",
+            "properties": {
+              "accounts": {
+                "additionalProperties": false,
+                "properties": {
+                  "broker_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "broker_dimension_id": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "distribution_fee_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "fund_distribution_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "fx_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "gain_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "income_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "interest_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "investment_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "investment_dimension_id": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "loss_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "reward_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "tax_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "trade_fee_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "broker_account",
+                  "investment_account",
+                  "income_account",
+                  "interest_account",
+                  "fund_distribution_account",
+                  "reward_account",
+                  "trade_fee_account",
+                  "distribution_fee_account",
+                  "gain_account",
+                  "loss_account",
+                  "fx_account"
+                ],
+                "type": "object"
+              },
+              "as_of": {
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              "closing": {
+                "description": "Optional independent close for the last day. Supply getBalanceHistory cash and savings, plus all security quantities by ISIN. Read activity from 2020-01-01.",
+                "properties": {
+                  "account_id": {
+                    "pattern": "^[A-Za-z0-9_-]{3,96}$",
+                    "type": "string"
+                  },
+                  "cash": {
+                    "items": {
+                      "properties": {
+                        "amount": {
+                          "minimum": 0,
+                          "type": "number"
+                        },
+                        "currency": {
+                          "enum": [
+                            "EUR",
+                            "USD"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "currency",
+                        "amount"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 2,
+                    "type": "array"
+                  },
+                  "date": {
+                    "type": "string"
+                  },
+                  "holdings": {
+                    "description": "All securities at the broker close, one quantity per ISIN. Exclude cash and savings.",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "isin": {
+                          "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                          "type": "string"
+                        },
+                        "quantity": {
+                          "pattern": "^\\d{1,15}(?:\\.\\d{1,9})?$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "isin",
+                        "quantity"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 2000,
+                    "type": "array"
+                  },
+                  "savings": {
+                    "items": {
+                      "properties": {
+                        "amount": {
+                          "minimum": 0,
+                          "type": "number"
+                        },
+                        "currency": {
+                          "enum": [
+                            "EUR",
+                            "USD"
+                          ],
+                          "type": "string"
+                        },
+                        "instrumentId": {
+                          "maxLength": 128,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "type": {
+                          "const": "MUTUAL_FUND",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "currency",
+                        "amount",
+                        "instrumentId"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 2,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "account_id",
+                  "date",
+                  "cash",
+                  "savings",
+                  "holdings"
+                ],
+                "type": "object"
+              },
+              "lightyear_account": {
+                "pattern": "^[A-Z0-9]{3,32}$",
+                "type": "string"
+              },
+              "lots": {
+                "description": "Remaining opening lots, oldest first per ISIN. Empty only for a verified empty opening. Weighted average accepts one combined position per ISIN or complete individual lots.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "acquired_on": {
+                      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                      "type": "string"
+                    },
+                    "carrying_cents": {
+                      "maximum": 1000000000000000,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "isin": {
+                      "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                      "type": "string"
+                    },
+                    "quantity": {
+                      "pattern": "^\\d{1,15}(?:\\.\\d{1,9})?$",
+                      "type": "string"
+                    },
+                    "reference": {
+                      "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "isin",
+                    "reference",
+                    "acquired_on",
+                    "quantity",
+                    "carrying_cents"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 2000,
+                "type": "array"
+              },
+              "method": {
+                "description": "One method for all the company's securities and Lightyear accounts, kept from year to year.",
+                "enum": [
+                  "fifo",
+                  "weighted_average"
+                ],
+                "type": "string"
+              },
+              "page": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "reporting_method": {
+                "enum": [
+                  "efs_micro_abridged_cost",
+                  "efs_fair_value"
+                ],
+                "type": "string"
+              },
+              "usd_carrying_eur_cents": {
+                "description": "EUR carrying cost of the opening USD, including savings. Both balances are in cents.",
+                "maximum": 1000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "usd_cents": {
+                "maximum": 1000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "as_of",
+              "method",
+              "lots",
+              "lightyear_account",
+              "usd_cents",
+              "usd_carrying_eur_cents",
+              "reporting_method",
+              "accounts"
+            ],
             "type": "object"
           }
         },

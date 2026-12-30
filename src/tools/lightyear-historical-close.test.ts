@@ -3,6 +3,8 @@ import { forgetBooks, input, start, TODAY, tool } from "../__fixtures__/lightyea
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { twinDeposit, twinIncome, twinOrder, twinPages } from "../__fixtures__/lightyear-twin.js";
 import { factsOf } from "../lightyear/account-facts.js";
+import { savePeriods, storedPeriods } from "../lightyear/cost-method-periods.js";
+import type { LightyearFxRevaluationPayload } from "./lightyear-fx-revaluation.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -49,6 +51,157 @@ const journal = (amount: number) => ({
 const setup = (balance = 109) => tool("revaluation", start("fifo", null, [journal(balance)]));
 
 describe("Lightyear historical close for the first opening", () => {
+  it.each([99, 100])("checks repeated orders and FIFO with an initial deposit of €%i", async deposit => {
+    const env = setup(deposit + 10), isin = "DE0007164600";
+    const trades = [2.01, 2.05].map((price, i) => {
+      const id = 9002 + i, day = "2026-03-0" + (6 + i);
+      env.ledger.set(id, { ...hand(id, day, posting(1120, -price), posting(1550, price)), title: "aktsiad SAP+1", document_number: "OR-ABCDEFGHI1" });
+      return twinOrder(day + "T10:00:00Z", "Buy", "SAP", 1, price);
+    });
+    const args = { ...opening(), ...activity([twinDeposit("2026-03-01T10:00:00Z", deposit), ...rows.slice(1), ...trades]),
+      historical_close: { ...close, cash: [{ currency: "EUR", amount: deposit === 99 ? 0.94 : 1.94 }, close.cash[1]] } };
+    const incorrect = (await env.run({ ...args, historical_close: close })).payload;
+    expect(incorrect.historical_review_id).toBeUndefined();
+    expect(incorrect.plan_handle).toBeUndefined();
+    expect((await env.run({ ...args, historical_close: undefined })).payload.plan_handle).toBeUndefined();
+    const first = (await env.run(args)).payload;
+    expect(first, JSON.stringify(first)).toMatchObject({ status: "review", historical_review_id: expect.any(String) });
+    if (deposit === 100) expect(first.historical_close).not.toHaveProperty("replay_failure");
+    const lots = [201, 205].map((carrying_cents, i) => ({ carrying_cents, acquired_on: "2026-03-0" + (6 + i), quantity: "1", isin, reference: "LOT" + i }));
+    const links = [{ journal_id: 9002, reference: "OR-20260306T100000-BUY-EUR-SAP-1" }, { journal_id: 9003, reference: "OR-20260307T100000-BUY-EUR-SAP-1" }];
+    const positions = { investment_account: 1550, reporting_method: "efs_fair_value", holdings: [{ isin, quantity: "2" }],
+      cost_basis: { method: "fifo", as_of, balances_and_fees_reconciled: true, complete_statement_confirmed: true, reconciliation_id: "CHECKED", lots } };
+    const historical_review = { review_id: first.historical_review_id, owner_confirmed: true, links, positions };
+    const before = env.ledger.get(9002)!;
+    env.ledger.set(9002, { ...before, title: "aktsiad SAP +1" });
+    expect((await env.run({ ...args, historical_review })).payload.plan_handle).toBeUndefined();
+    env.ledger.set(9002, { ...before, parent_id: 9999 });
+    const fresh = (await env.run(args)).payload.historical_review_id;
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(first.historical_review_id);
+    const correction = (await env.run({ ...args, historical_review: { ...historical_review, review_id: fresh } })).payload;
+    expect(correction.status).toBe("review");
+    expect(correction.plan_handle).toBeUndefined();
+    env.ledger.set(9002, before);
+    const dry = (await env.run({ ...args, historical_review })).payload;
+    expect(dry, JSON.stringify(dry)).toMatchObject({ status: "would_store_opening", plan_handle: expect.any(String),
+      historical_review: { holdings: 1, carrying_cents: 406 } });
+    const mismatch = { ...historical_review, positions: { ...positions, holdings: [{ isin, quantity: "1" }] } };
+    const refused = (await env.run({ ...args, historical_review: mismatch })).payload;
+    expect(refused.plan_handle).toBeUndefined();
+    expect(refused.note).not.toContain("dry_run=false");
+    const result = await env.run({ ...args, historical_review, dry_run: false, plan_handle: dry.plan_handle });
+    expect(result.payload.status).toBe("opening_stored");
+    expect(factsOf("lots")).toMatchObject([{ method: "fifo", as_of, lots, reconciliation_id: "CHECKED" }]);
+    expect(storedPeriods()).toEqual([{ method: "fifo", from: null }]);
+    expect(env.create).not.toHaveBeenCalled();
+
+    // The trade tool must carry these approved lots without asking for them again.
+    const sales = tool("trades", { env, method: "fifo", lots: [], usd: null, text: "" });
+    const sale = twinOrder("2026-04-08T10:00:00Z", "Sell", "SAP", 1, 3.07);
+    const period = { from: "2026-04-01", through: "2026-04-30", source: "mcp" } as const;
+    const next = { ...input(period, [], [sale]), reporting_method: positions.reporting_method };
+    const confirmed = { ...positions.cost_basis, as_of: period.from };
+    const preview = (await sales.run(next)).payload;
+    expect(preview, JSON.stringify(preview)).toMatchObject({ plan_handle: expect.any(String),
+      cost_basis: { method: "fifo", closing_lots: [lots[1]] }, results: [{ cost_basis: 2.01 }] });
+    expect((await sales.run({ ...next, cost_basis: confirmed })).payload.plan_handle).toBeDefined();
+    const firstLot = lots[0]!, lastLot = lots[1]!;
+    for (const changes of [{ method: "weighted_average" }, { lots: [] },
+      { lots: [{ ...firstLot, quantity: "1.000000001" }, lastLot] },
+      { lots: [{ ...firstLot, carrying_cents: 202 }, { ...lastLot, carrying_cents: 204 }] }]) {
+      const { payload } = await sales.run({ ...next, cost_basis: { ...confirmed, ...changes } });
+      expect(payload).toMatchObject({ category: "lightyear_cost_basis_review", mutation_occurred: false });
+      expect(payload.plan_handle).toBeUndefined();
+    }
+    const changed = await sales.run({ ...next, earlier_gains_method: { method: "weighted_average", owner_confirmed: true } });
+    expect(changed.payload.plan_handle).toBeUndefined();
+    expect(sales.create).not.toHaveBeenCalled();
+    const booked = await sales.run({ ...next, dry_run: false, plan_handle: preview.plan_handle });
+    expect(booked.payload, JSON.stringify(booked.payload)).toMatchObject({ created: 1 });
+    const id = Math.max(...sales.ledger.keys());
+    sales.ledger.get(id)!.registered = true;
+    const after = { ...confirmed, as_of: "2026-04-08", lots: [lastLot] };
+    expect((await sales.run({ ...next, cost_basis: after })).payload.plan_handle).toBeDefined();
+    expect((await sales.run({ ...next, cost_basis: { ...after, lots: [{ ...lastLot, quantity: "2" }] } })).payload.plan_handle).toBeUndefined();
+  });
+
+  it("renews a ten-share review for a confirmed split and books fifteen shares on the first trading day", async () => {
+    const env = setup(200), isin = "DE0007164600", first_day = "2026-04-01";
+    const splits = [{ isin, first_day, new_shares: 2, old_shares: 1 }];
+    const lots = ["2026-03-06", "2026-03-07"].map((acquired_on, i) =>
+      ({ isin, acquired_on, reference: "LOT" + i, quantity: "5", carrying_cents: 5000 }));
+    const purchases = lots.map(({ acquired_on }, i) => {
+      const id = 9002 + i;
+      env.ledger.set(id, { ...hand(id, acquired_on, posting(1120, -50), posting(1550, 50)), title: "aktsiad SAP+5", document_number: "OR-ABCDEFGHI1" });
+      return twinOrder(acquired_on + "T10:00:00Z", "Buy", "SAP", 5, 10);
+    });
+    const prior = [twinDeposit("2026-03-01T10:00:00Z", 200), ...purchases];
+    const args = { ...input({ ...period, source: "mcp", readFrom: period.from }, [], prior), mode: "opening", as_of,
+      expected_usd_holding: 0, historical_close: { account_id: close.account_id, date: as_of, cash: [{ currency: "EUR", amount: 100 }], savings: [] } };
+    const links = [{ journal_id: 9002, reference: "OR-20260306T100000-BUY-EUR-SAP-5" }, { journal_id: 9003, reference: "OR-20260307T100000-BUY-EUR-SAP-5" }];
+    const positions = { investment_account: 1550, reporting_method: "efs_fair_value", holdings: [{ isin, quantity: "10" }],
+      cost_basis: { method: "fifo", as_of, balances_and_fees_reconciled: true, complete_statement_confirmed: true, reconciliation_id: "CHECKED", lots } };
+    const review = async (ratios?: typeof splits) => {
+      const first = (await env.run(args)).payload;
+      expect(first, JSON.stringify(first)).toMatchObject({ status: "review", historical_review_id: expect.any(String) });
+      return { ...args, historical_review: { review_id: first.historical_review_id, owner_confirmed: true, links,
+        positions: { ...positions, splits: ratios } } };
+    };
+    const initial = await review(), before = (await env.run(initial)).payload;
+    expect(before, JSON.stringify(before)).toMatchObject({ status: "would_store_opening", plan_handle: expect.any(String) });
+    expect((await env.run({ ...initial, dry_run: false, plan_handle: before.plan_handle })).payload.status).toBe("opening_stored");
+    const sales = tool("trades", { env, method: "fifo", lots: [], usd: null, text: "" });
+    const sale = twinOrder(first_day + "T10:00:00Z", "Sell", "SAP", 15, 5.5);
+    const april = { source: "mcp", from: first_day, through: "2026-04-30" } as const;
+    const next = { ...input(april, [], [sale]), reporting_method: positions.reporting_method };
+    const adjusted = lots.map(lot => ({ ...lot, quantity: "10" }));
+    const held = (await sales.run(next)).payload;
+    expect(held, JSON.stringify(held)).toMatchObject({ results: [{ status: "skipped" }] });
+    expect(held.warnings).toContainEqual(expect.stringContaining("historical_review.positions.splits"));
+    const override = (await sales.run({ ...next, cost_basis: { ...positions.cost_basis, lots: adjusted } })).payload;
+    expect(override.error).toContain("historical_review.positions.splits");
+    const renewed = await review(splits), dry = (await env.run(renewed)).payload;
+    expect(dry, JSON.stringify(dry)).toMatchObject({ status: "would_store_opening", plan_handle: expect.any(String),
+      historical_review: { splits, next_opening: [{ isin, first_day, closing_quantity: "10", opening_quantity: "20", carrying_cents: 10000 }] } });
+    const changed = await review([{ ...splits[0]!, new_shares: 3 }]);
+    expect((await env.run({ ...changed, dry_run: false, plan_handle: dry.plan_handle })).payload.mutation_occurred).toBe(false);
+    expect(factsOf("lots")[0]?.lots).toEqual(lots);
+    const approved = (await env.run(renewed)).payload;
+    expect((await env.run({ ...renewed, dry_run: false, plan_handle: approved.plan_handle })).payload.status).toBe("opening_stored");
+    expect(factsOf("lots")[0]?.lots).toEqual(adjusted);
+    expect(factsOf("start")[0]?.historical_review?.split_decisions_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(env.create).not.toHaveBeenCalled();
+
+    const expected = { plan_handle: expect.any(String), results: [{ cost_basis: 75 }],
+      cost_basis: { method: "fifo", closing_lots: [{ quantity: "5", carrying_cents: 2500 }] } };
+    const preview = (await sales.run(next)).payload;
+    expect(preview, JSON.stringify(preview)).toMatchObject(expected);
+    const doubled = { ...positions.cost_basis, lots: adjusted.map(lot => ({ ...lot, quantity: "20" })) };
+    expect((await sales.run({ ...next, cost_basis: doubled })).payload.plan_handle).toBeUndefined();
+    const history = (confirmed_opening?: unknown) => sales.run({ ...next, ...input({ ...april, readFrom: period.from }, [], [...prior, sale]),
+      cost_basis: { method: "fifo", as_of, complete_statement_confirmed: true, reconciliation_id: "CHECKED", opening_from_history: { splits, confirmed_opening } } });
+    const calculated = (await history()).payload;
+    expect(calculated, JSON.stringify(calculated)).toMatchObject({ opening_confirmation: expect.any(String), holdings: [{ isin, quantity: "20" }] });
+    expect((await history(calculated.opening_confirmation)).payload).toMatchObject(expected);
+    const booked = await sales.run({ ...next, dry_run: false, plan_handle: preview.plan_handle });
+    expect(booked.payload, JSON.stringify(booked.payload)).toMatchObject({ created: 1 });
+    const saleId = Math.max(...sales.ledger.keys()), sold = sales.ledger.get(saleId)!;
+    env.ledger.set(saleId, { ...sold, registered: true, operation_type: "ENTRY" });
+    const after = { ...args, ...input({ ...april, from: period.from, readFrom: period.from }, [], [...prior, sale]), as_of: april.through,
+      historical_close: { ...args.historical_close, date: april.through, cash: [{ currency: "EUR", amount: 182.5 }] } };
+    const checked = (await env.run(after)).payload;
+    expect(checked, JSON.stringify(checked)).toMatchObject({ status: "review", historical_review_id: expect.any(String) });
+    const remaining = { ...positions, holdings: [{ isin, quantity: "5" }], cost_basis: { ...positions.cost_basis,
+      as_of: april.through, lots: [{ ...lots[1]!, carrying_cents: 2500 }] } };
+    const later = { review_id: checked.historical_review_id, owner_confirmed: true, links, positions: remaining };
+    expect((await env.run({ ...after, historical_review: later })).payload.plan_handle).toBeUndefined();
+    const valid = (await env.run({ ...after, historical_review: { ...later, positions: { ...remaining, splits } } })).payload;
+    expect(valid, JSON.stringify(valid)).toMatchObject({ status: "would_store_opening", plan_handle: expect.any(String),
+      historical_review: { carrying_cents: 2500, splits } });
+    expect(valid.historical_review).not.toHaveProperty("next_opening");
+  });
+
   it("checks a second savings ID by fill date even when settled after the close", async () => {
     const env = setup();
     const read = (id: string, day: string) => {
@@ -76,7 +229,73 @@ describe("Lightyear historical close for the first opening", () => {
       historical_close: { ...close, cash: [{ currency: "EUR", amount: 4.93 }, close.cash[1]] } });
     expect(payload, JSON.stringify(payload)).toMatchObject({ status: "review", carrying_value_difference: 0,
       opening_anomalies: { blocking_count: 1, samples: [{ kind: "reversed_trade", journal_id: 9003 }] } });
+    expect(payload.historical_review_id).toBeUndefined();
     expect(payload.plan_handle).toBeUndefined();
+  });
+
+  it("reviews distinct receipts, binds the whole approval and requires fresh evidence after a document edit", async () => {
+    const env = setup(103);
+    for (const account of await env.api.readonly.getAccounts()) if (account.id === 8400) account.account_type_est = "Tulud";
+    const args = { ...opening(), ...activity([...rows, twinIncome("2026-03-06T10:00:00Z", "Interest", "EUR", 2)]),
+      historical_close: { ...close, cash: [{ currency: "EUR", amount: 7 }, close.cash[1]] } };
+    for (const [id, day, amount] of [[9002, "2026-03-03", 6], [9003, "2026-03-06", 2]] as const) {
+      env.ledger.set(id, { ...hand(id, day, posting(1120, amount), posting(8400, -amount)), title: "Interest", document_number: "IN-ABCDEFGHI1" });
+    }
+    const preview = async () => (await env.run(args)).payload as Partial<LightyearFxRevaluationPayload>;
+    const first = await preview();
+    expect(first, JSON.stringify(first)).toMatchObject({ status: "review", historical_review_id: expect.any(String),
+      opening_anomalies: { reused_references: [{ document_number: "IN-ABCDEFGHI1", journal_ids: [9002, 9003] }] } });
+    expect(first.plan_handle).toBeUndefined();
+    const links = [{ journal_id: 9002, reference: "IN-20260303T100000-INTEREST-EUR" }, { journal_id: 9003, reference: "IN-20260306T100000-INTEREST-EUR" }];
+    const positions = { investment_account: 1550, reporting_method: "efs_fair_value", holdings: [],
+      cost_basis: { method: "fifo", as_of, balances_and_fees_reconciled: true, complete_statement_confirmed: true, reconciliation_id: "CHECKED", lots: [] } };
+    const historical_review = { review_id: first.historical_review_id, owner_confirmed: true, links, positions };
+    const reviewed = { ...args, historical_review };
+    for (const changes of [{ links: links.slice(1) }, { review_id: "0".repeat(64) }, { owner_confirmed: false },
+      { positions: { ...positions, investment_account: 1120 } }, { positions: { ...positions, investment_dimension_id: 71 } },
+      { links: links.map(l => ({ ...l, reference: links[0]!.reference })) }]) {
+      expect((await env.run({ ...args, historical_review: { ...historical_review, ...changes } })).payload.plan_handle).toBeUndefined();
+    }
+    const { payload } = await env.run(reviewed);
+    expect(payload, JSON.stringify(payload)).toMatchObject({ status: "would_store_opening", plan_handle: expect.any(String),
+      historical_review: { resolved_count: 1, journal_ids: [9002, 9003], holdings: 0, carrying_cents: 0 } });
+    expect(factsOf("start")).toEqual([]);
+    savePeriods([{ method: "weighted_average", from: null }], TODAY);
+    const incompatible = await preview();
+    expect(incompatible.historical_review_id).toBeUndefined();
+    expect(incompatible.plan_handle).toBeUndefined();
+    expect(incompatible.review_reason?.detail).toContain("weighted-average");
+    savePeriods([], TODAY);
+    const original = env.ledger.get(9003)!;
+    env.ledger.set(9003, { ...original, title: "Intress" });
+    const stale = await env.run({ ...reviewed, dry_run: false, plan_handle: payload.plan_handle });
+    expect(stale.payload).toMatchObject({ category: "plan_drift", mutation_occurred: false });
+    expect(factsOf("start")).toEqual([]);
+    env.ledger.set(9003, original);
+    const handle = (await env.run(reviewed)).payload.plan_handle;
+    expect((await env.run({ ...reviewed, dry_run: false, plan_handle: handle })).payload.status).toBe("opening_stored");
+    expect(factsOf("start")[0]?.historical_review?.review_id).toBe(first.historical_review_id);
+    expect(factsOf("start")[0]?.historical_review?.links).toEqual(links);
+    expect(factsOf("start")[0]?.historical_review?.account_digest).toMatch(/^[a-f0-9]{64}$/);
+    const wrongAccount = { ...args, mcp_activity: { ...args.mcp_activity, account_id: "other-account" },
+      historical_close: { ...args.historical_close, account_id: "other-account" } };
+    expect((await env.run(wrongAccount)).payload.historical_review_id).toBeUndefined();
+    const later = { ...args, as_of: "2026-04-01", mcp_activity: { ...args.mcp_activity, through: "2026-04-01" } };
+    expect((await env.run({ ...later, historical_close: undefined })).payload.plan_handle).toBeUndefined();
+    expect((await env.run({ ...later, historical_close: { ...args.historical_close, date: later.as_of } })).payload.historical_review_id).toBeDefined();
+    env.ledger.set(9003, { ...original, document_number: "IN-ABCDEFGHI2" });
+    expect((await env.run(wrongAccount)).payload.historical_review_id).toBeUndefined();
+    const blocked = await env.run({ ...args, historical_close: undefined });
+    expect(blocked.payload.status).toBe("review");
+    expect(blocked.payload.plan_handle).toBeUndefined();
+    const fresh = await preview();
+    expect(fresh.plan_handle).toBeUndefined();
+    expect(fresh.historical_review_id).not.toBe(first.historical_review_id);
+    const replacement = { ...args, historical_review: { ...historical_review, review_id: fresh.historical_review_id, links: [] } };
+    const again = (await env.run(replacement)).payload;
+    expect(again, JSON.stringify(again)).toMatchObject({ status: "would_store_opening", plan_handle: expect.any(String) });
+    expect((await env.run({ ...replacement, dry_run: false, plan_handle: again.plan_handle })).payload.status).toBe("opening_stored");
+    expect(env.create).not.toHaveBeenCalled();
   });
 
   it("holds reused documents across all pages and rechecks them before saving an approved opening", async () => {
@@ -91,7 +310,7 @@ describe("Lightyear historical close for the first opening", () => {
     env.ledger.set(9003, income(9003, 6, "LY:IN-ABCDEFGHI1"));
     const blocked = await env.run({ ...args, not_booked_kind: "income" });
     expect(blocked.payload).toMatchObject({ status: "review", carrying_value_difference: 0,
-      opening_anomalies: { blocking_count: 1, counts: { reused_reference: 1 } },
+      opening_anomalies: { blocking_count: 1, counts: { reused_reference: 1 }, blocking_journal_ids: [9002, 9003] },
       not_booked_view: { kind: "income", page: 1 } });
     expect(blocked.payload.plan_handle).toBeUndefined();
     const result = await env.run({ ...args, dry_run: false, plan_handle: payload.plan_handle });

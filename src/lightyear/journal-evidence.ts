@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { verifiedPostingEurAmount } from "../account-postings.js";
+import { MAX_UNAMBIGUOUS_MONEY_CENTS } from "../money.js";
 import type { Journal, Posting } from "../types/api.js";
 
 /** One journal posting in canonical form: integer cents, explicit null dimension. */
@@ -14,6 +15,11 @@ type BrokerScope = { broker_account: number; broker_dimension_id: number | null 
 
 export const isPosting = (p: Pick<Posting, "accounts_id" | "accounts_dimensions_id" | "is_deleted">, account: number, dimension: number | null = null) =>
   !p.is_deleted && p.accounts_id === account && (p.accounts_dimensions_id ?? null) === dimension;
+
+/** A possible correction cannot independently prove an original movement. */
+export function hasCorrectionMarker(journal: Journal): boolean {
+  return !!journal.parent_id || /^(storno|tühist|revers)/i.test(journal.title?.trim() ?? "");
+}
 
 /** A selected journal ID and the original approval. Null broker means an ordinary EUR command. */
 export interface JournalExpectation {
@@ -82,12 +88,28 @@ export function isEurJournal(journal: Journal): boolean {
       (p.base_amount == null || Number(p.base_amount) === Number(p.amount)))));
 }
 
-/** Before accepting a write, never round live EUR values to fit the plan. */
+/** Recover e.g. 0.29 * 100 without rounding a sub-cent amount to fit the plan. */
+function exactCents(amount: number): number | null {
+  const cents = Math.round(amount * 100);
+  return Number.isSafeInteger(cents) && cents / 100 === amount ? cents : null;
+}
+
 export function exactJournalAmounts(journal: Journal) {
-  return (journal.postings ?? []).every(p => {
-    const cents = Math.round(p.amount * 100);
-    return p.is_deleted === true || (Number.isSafeInteger(cents) && cents / 100 === p.amount);
-  });
+  return (journal.postings ?? []).every(p => p.is_deleted === true || exactCents(p.amount) !== null);
+}
+
+/** Before using a EUR journal as evidence, check both sides in exact cents. */
+export function balancedEuroPostings(postings: readonly Posting[]) {
+  let debit = 0, credit = 0;
+  for (const p of postings) {
+    if (p.is_deleted) continue;
+    const cents = exactCents(p.amount);
+    if (cents === null || cents < 0 || cents > MAX_UNAMBIGUOUS_MONEY_CENTS) return false;
+    if (p.type === "D") debit += cents;
+    else if (p.type === "C") credit += cents;
+    else return false;
+  }
+  return debit > 0 && Number.isSafeInteger(debit) && debit === credit;
 }
 
 /** Compare each visible fact independently. Only a detail can prove the entire entry. */

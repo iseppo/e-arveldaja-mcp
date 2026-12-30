@@ -1,5 +1,5 @@
 import { wrapUntrustedOcr } from "../mcp-json.js";
-import type { LotsFact } from "./account-facts.js";
+import { evidenceDigest, type LotsFact } from "./account-facts.js";
 import { decimal, units, validStatementOrder, type OrderCostBasis } from "./cost-basis.js";
 import { investmentAmounts, type Coverage } from "./coverage.js";
 import { reconcile, type Failed } from "./allocation.js";
@@ -24,10 +24,18 @@ export interface Positions {
 }
 
 /** Do two openings hold the same? The names of the lots are not compared: a file and Lightyear itself named the orders differently before. */
-export const samePositions = (a: readonly Lot[], b: readonly Lot[], method: Opening["method"]) => {
-  const text = (lots: readonly Lot[]) => { const held = new Map<string, string[]>(); for (const lot of lots) held.set(lot.isin, [...held.get(lot.isin) ?? [], JSON.stringify([decimal(units(lot.quantity)), lot.carrying_cents, method === "fifo" ? lot.acquired_on : ""])]); return JSON.stringify([...held].sort(([x], [y]) => x < y ? -1 : 1)); };
-  return text(a) === text(b);
-};
+export function positionsDigest(lots: readonly Lot[], method: Opening["method"]): string {
+  const held = new Map<string, [string, number, string][]>();
+  for (const lot of lots) {
+    const entries = held.get(lot.isin) ?? [];
+    entries.push([decimal(units(lot.quantity)), lot.carrying_cents, method === "fifo" ? lot.acquired_on : ""]);
+    held.set(lot.isin, entries);
+  }
+  return evidenceDigest([method, [...held].sort(([x], [y]) => x < y ? -1 : 1)]);
+}
+
+export const samePositions = (a: readonly Lot[], b: readonly Lot[], method: Opening["method"]) =>
+  positionsDigest(a, method) === positionsDigest(b, method);
 
 const quantityOf = (row: AccountStatementRow) => row.quantity_text ?? String(row.quantity), name = (reference: string) => wrapUntrustedOcr("LY:" + reference) ?? "", euros = (cents: number) => (cents / 100).toFixed(2);
 
