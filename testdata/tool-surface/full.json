@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 152,
-    "toolsListBytes": 267040,
+    "toolsListBytes": 268013,
     "descriptionsBytes": 37273,
-    "inputSchemasBytes": 193028,
+    "inputSchemasBytes": 194001,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 15088
@@ -7108,6 +7108,83 @@
           "fx_account": {
             "description": "FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500).",
             "type": "number"
+          },
+          "historical_close": {
+            "description": "First opening only, after temporary negative EUR cash. Pass the selected listAccounts account_id and the as_of day's date, cash and savings from getBalanceHistory with full MCP activity from 2020-01-01. No carrying or residual override.",
+            "properties": {
+              "account_id": {
+                "pattern": "^[A-Za-z0-9_-]{3,96}$",
+                "type": "string"
+              },
+              "cash": {
+                "items": {
+                  "properties": {
+                    "amount": {
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "currency": {
+                      "enum": [
+                        "EUR",
+                        "USD"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "currency",
+                    "amount"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 2,
+                "type": "array"
+              },
+              "date": {
+                "type": "string"
+              },
+              "savings": {
+                "items": {
+                  "properties": {
+                    "amount": {
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "currency": {
+                      "enum": [
+                        "EUR",
+                        "USD"
+                      ],
+                      "type": "string"
+                    },
+                    "instrumentId": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": {
+                      "const": "MUTUAL_FUND",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "currency",
+                    "amount",
+                    "instrumentId"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 2,
+                "type": "array"
+              }
+            },
+            "required": [
+              "account_id",
+              "date",
+              "cash",
+              "savings"
+            ],
+            "type": "object"
           },
           "income_fee_account": {
             "description": "Opening income preview only. Account for comparing fees (default 8610). Omit when executing.",

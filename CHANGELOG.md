@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.69.0] - 2026-12-30
+
+- **Lightyear can flag earlier trades even when the closing balances agree.** The opening preview pauses for reversed trades or repeated document references and suggests possible journal matches for manual review. If the EUR cash balance temporarily went negative, you can check the first opening against historical cash and savings balances.
+- **The preview checks the cost of individual trades when rebuilding your opening holdings.** Conflicting costs need review before approval. When carrying FIFO lots forward, a large price change can prompt you to check for a missing share split before a sale.
+- **Switching between a statement and a direct connection can reveal a possible duplicate payment.** The preview flags income that reappears under a different label and checks gross income, withholding and fees even when the net payment agrees.
+- **If a booking was interrupted, check the existing journal before retrying.** For new attempts, the server compares the title, dates and postings with the approved entry. After upgrading, run a fresh preview before continuing an earlier plan.
+
 ## [0.68.1] - 2026-12-29
 
 - **Lightyear now pauses even the first opening if it cannot compare balances and would skip unverified movements.** The preview shows where the EUR calculation stopped. It lists the newest movements first and shows both sides of each currency exchange with the included fee.
